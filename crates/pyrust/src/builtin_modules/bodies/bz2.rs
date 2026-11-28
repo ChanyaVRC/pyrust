@@ -1,515 +1,580 @@
-// `bz2` module — body for the `bz2 @inject` entry in
-// `pyrust_builtin_modules!` (issue #3224).
+// `bz2` module — 100% native Rust port of CPython 3.12.3's `Lib/bz2.py`
+// (issues #3224, #3499).
 //
-// Pure-Rust BZip2 compression and decompression backed by `bzip2`
-// (`libbz2-rs-sys`, zero C dependencies).  The public Python 3.12 surface
-// (`BZ2Compressor`, `BZ2Decompressor`, `BZ2File`, `open`, `compress`,
-// `decompress`) is injected from `bz2_py.py`.
+// `BZ2Compressor` / `BZ2Decompressor` come from the native `_bz2` module
+// (`bodies/_bz2.rs`, over the pure-Rust `bzip2` / `libbz2-rs-sys` port, no C
+// dependency).  This body holds the rest of the source: `BZ2File` (a
+// `_compression.BaseStream` whose read side is the `BufferedReader` +
+// `DecompressReader` pair in `bz2/reader.rs`), `open`, `compress` and
+// `decompress` (multi-stream).  Text-mode `open` wraps the file in the
+// hidden `_io.TextIOWrapper` of `bz2/text.rs`, as this runtime's `io` has no
+// `TextIOWrapper`.  No Python-source injection.
 //
-// Reference: <https://docs.python.org/3/library/bz2.html>
+// Reference: CPython 3.12 `Lib/bz2.py`
 
-use std::any::Any;
+#[path = "bz2/docs.rs"]
+mod docs;
+#[path = "bz2/file.rs"]
+mod file;
+#[path = "bz2/reader.rs"]
+mod reader;
+#[path = "bz2/support.rs"]
+mod support;
+#[path = "bz2/text.rs"]
+mod text;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bzip2::{
-    Action as BzAction, Compress as BzCompress, Compression, Decompress as BzDecompress,
-    Error as BzError, Status as BzStatus,
-};
-use pyrust_core::BuiltinTypeOps;
 use pyrust_derive::pyrust_module;
 
-use crate::error::{PyError, Result};
-use crate::interpreter::{
-    ExpandedCallArg, Interpreter, builtin_data_backing, reject_keyword_args_expanded,
-    value_type_name_str,
+use self::support::{
+    ClassRc, State, call, call_kw, global, install_state, method, repr_of, str_text,
+    text_wrapper_class, truthy, value_error,
 };
-use crate::value::{PyKey, PyToPrimitive, Value, ValueKind};
+use crate::builtin_modules::_bz2::{
+    CompressorState, DecompressError, DecompressorState, buffer_arg, c_int_arg,
+};
+use crate::builtin_modules::json::args::{Sig, bind};
+use crate::builtin_modules::macros::link_class_bases;
+use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::PyValueRef;
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
 
-/// Python-source definitions for the public `bz2` surface.
-const BZ2_PY_SOURCE: &str = include_str!("bz2_py.py");
+const SIG_OPEN: Sig = Sig {
+    qualname: "open",
+    params: &[
+        "filename",
+        "mode",
+        "compresslevel",
+        "encoding",
+        "errors",
+        "newline",
+    ],
+    defaults: 5,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_COMPRESS: Sig = Sig {
+    qualname: "compress",
+    params: &["data", "compresslevel"],
+    defaults: 1,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_DECOMPRESS: Sig = Sig {
+    qualname: "decompress",
+    params: &["data"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
 
-/// Private native helpers seeded into the injected exec namespace and removed
-/// from `bz2.__dict__` after injection so `dir(bz2)` matches CPython.
-const BZ2_NATIVE_HELPERS: [&str; 5] = [
-    "_compressor_new",
-    "_compressor_compress",
-    "_compressor_flush",
-    "_decompressor_new",
-    "_decompressor_decompress",
-];
+/// The docstring of a native `bz2` / `_bz2` callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
+}
 
-/// Public names exported from `BZ2_PY_SOURCE` onto the `bz2` module.
-const BZ2_PY_EXPORTS: [&str; 6] = [
+/// `needle in mode` (`str.__contains__` for a `str` mode, the full protocol
+/// otherwise).
+fn mode_contains(interp: &mut Interpreter, mode: &Value, needle: &str) -> Result<bool> {
+    if let Some(text) = str_text(mode) {
+        return Ok(text.contains(needle));
+    }
+    let result = interp.eval_in(mode.clone(), Value::string(needle))?;
+    truthy(interp, &result)
+}
+
+/// `io.text_encoding(encoding)`.
+fn text_encoding(interp: &mut Interpreter, encoding: Value) -> Result<Value> {
+    if !encoding.is_none() {
+        return Ok(encoding);
+    }
+    let sys = interp.load_module("sys")?;
+    let flags = interp.get_attr(&sys, "flags")?;
+    let utf8 = interp.get_attr(&flags, "utf8_mode")?;
+    Ok(Value::string(if truthy(interp, &utf8)? {
+        "utf-8"
+    } else {
+        "locale"
+    }))
+}
+
+/// `bz2.open(filename, mode="rb", compresslevel=9, encoding=None,
+/// errors=None, newline=None)`.
+fn open_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut b = bind(&SIG_OPEN, args)?;
+    let filename = b.take_or_none(0);
+    let mode = b.take_or(1, || Value::string("rb"));
+    let compresslevel = b.take_or(2, || Value::int(9));
+    let encoding = b.take_or_none(3);
+    let errors = b.take_or_none(4);
+    let newline = b.take_or_none(5);
+
+    let text_mode = mode_contains(interp, &mode, "t")?;
+    if text_mode {
+        if mode_contains(interp, &mode, "b")? {
+            let shown = repr_of(interp, &mode)?;
+            return Err(value_error(format!("Invalid mode: {shown}")));
+        }
+    } else {
+        for (value, name) in [
+            (&encoding, "encoding"),
+            (&errors, "errors"),
+            (&newline, "newline"),
+        ] {
+            if !value.is_none() {
+                return Err(value_error(format!(
+                    "Argument '{name}' not supported in binary mode"
+                )));
+            }
+        }
+    }
+
+    let bz_mode = match str_text(&mode) {
+        Some(text) => Value::string(text.replace('t', "")),
+        None => method(
+            interp,
+            &mode,
+            "replace",
+            &[Value::string("t"), Value::string("")],
+        )?,
+    };
+    let class = global("BZ2File")?;
+    let binary_file = call_kw(
+        interp,
+        class,
+        &[filename, bz_mode],
+        &[("compresslevel", compresslevel)],
+    )?;
+
+    if text_mode {
+        let encoding = text_encoding(interp, encoding)?;
+        let wrapper = Value::py_class(text_wrapper_class()?);
+        return call(interp, wrapper, &[binary_file, encoding, errors, newline]);
+    }
+    Ok(binary_file)
+}
+
+/// `bz2.compress(data, compresslevel=9)`.
+fn compress_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut b = bind(&SIG_COMPRESS, args)?;
+    let data = b.take_or_none(0);
+    let compresslevel = b.take_or(1, || Value::int(9));
+    let level = c_int_arg(interp, &compresslevel)?;
+    let mut comp = CompressorState::new(level)?;
+    let data = buffer_arg(interp, &data)?;
+    let mut out = comp.compress(&data)?;
+    out.extend(comp.flush()?);
+    Ok(Value::bytes(out))
+}
+
+/// `bz2.decompress(data)`: every concatenated stream, trailing garbage after
+/// a complete stream ignored.
+fn decompress_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut b = bind(&SIG_DECOMPRESS, args)?;
+    let data = b.take_or_none(0);
+    if !truthy(interp, &data)? {
+        return Ok(Value::bytes(Vec::new()));
+    }
+    let mut input = buffer_arg(interp, &data)?.into_owned();
+    let mut results: Vec<u8> = Vec::new();
+    let mut streams = 0usize;
+    while !input.is_empty() {
+        let mut decomp = DecompressorState::new();
+        match decomp.try_decompress(&input, -1) {
+            Ok(res) => results.extend(res),
+            // Leftover data is not a valid bzip2 stream; ignore it.
+            Err(DecompressError::Invalid) if streams > 0 => break,
+            // Error on the first iteration; bail out.
+            Err(err) => return Err(err.into()),
+        }
+        streams += 1;
+        if !decomp.eof() {
+            return Err(value_error(
+                "Compressed data ended before the end-of-stream marker was reached",
+            ));
+        }
+        input = decomp.unused_data().to_vec();
+    }
+    Ok(Value::bytes(results))
+}
+
+/// `vars(bz2)` in the source's definition order (after the import-system
+/// dunders).
+const NAMESPACE_ORDER: &[&str] = &[
+    "__doc__",
+    "__all__",
+    "__author__",
+    "_builtin_open",
+    "io",
+    "os",
+    "_compression",
     "BZ2Compressor",
     "BZ2Decompressor",
+    "_MODE_CLOSED",
+    "_MODE_READ",
+    "_MODE_WRITE",
     "BZ2File",
+    "open",
     "compress",
     "decompress",
-    "open",
 ];
 
-/// Execute `BZ2_PY_SOURCE` once, hide internal helpers, and export the
-/// public CPython 3.12 `bz2` surface onto `module`.
-pub(crate) fn inject_python_members(
+fn class_of(value: Option<Value>, what: &str) -> Result<ClassRc> {
+    match value.as_ref().map(Value::kind) {
+        Some(ValueKind::PyClass(class)) => Ok(Rc::clone(class)),
+        _ => Err(PyError::runtime(format!("bz2: missing {what}"))),
+    }
+}
+
+/// Wire the module the way `Lib/bz2.py`'s imports do: re-export the `_bz2`
+/// classes, bind `_builtin_open` / `io` / `os` / `_compression`, base
+/// `BZ2File` on `_compression.BaseStream`, and hide the text wrapper class.
+pub(crate) fn post_load_init(
     interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let builtins = interp.load_module("builtins")?;
+    let builtin_open = interp.get_attr(&builtins, "open")?;
+    let io = interp.load_module("io")?;
+    let os = interp.load_module("os")?;
+    let compression = interp.load_module("_compression")?;
+    let c_module = interp.load_module("_bz2")?;
+    let compressor = interp.get_attr(&c_module, "BZ2Compressor")?;
+    let decompressor = interp.get_attr(&c_module, "BZ2Decompressor")?;
+    let base_stream = class_of(
+        Some(interp.get_attr(&compression, "BaseStream")?),
+        "_compression.BaseStream",
+    )?;
+    let text_io_base = class_of(Some(interp.get_attr(&io, "TextIOBase")?), "io.TextIOBase")?;
+
+    let bz2file = class_of(module.borrow().get_attr_value("BZ2File"), "BZ2File")?;
+    link_class_bases(&bz2file, vec![base_stream]);
+    bz2file.borrow_mut().bump_mutation_version();
+
+    let text_wrapper = {
+        let mut m = module.borrow_mut();
+        let value = m.attrs.shift_remove("TextIOWrapper");
+        class_of(value, "TextIOWrapper")?
+    };
+    link_class_bases(&text_wrapper, vec![text_io_base]);
     {
-        let mut module_ref = module.borrow_mut();
-        for helper in BZ2_NATIVE_HELPERS {
-            if let Some(func) = module_ref.attrs.shift_remove(helper) {
-                ns.dict_insert(PyKey::str_from(helper), func)?;
+        let mut class = text_wrapper.borrow_mut();
+        class
+            .attrs
+            .insert("__module__".to_string(), Value::string("_io"));
+        class.error_name = Some("_io.TextIOWrapper");
+        class.bump_mutation_version();
+    }
+
+    {
+        let all = Value::list(
+            [
+                "BZ2File",
+                "BZ2Compressor",
+                "BZ2Decompressor",
+                "open",
+                "compress",
+                "decompress",
+            ]
+            .into_iter()
+            .map(Value::string)
+            .collect(),
+        );
+        let mut m = module.borrow_mut();
+        m.insert_attr("__all__".to_string(), all);
+        m.insert_attr(
+            "__author__".to_string(),
+            Value::string("Nadeem Vawda <nadeem.vawda@gmail.com>"),
+        );
+        m.insert_attr("_builtin_open".to_string(), builtin_open);
+        m.insert_attr("io".to_string(), io);
+        m.insert_attr("os".to_string(), os);
+        m.insert_attr("_compression".to_string(), compression);
+        m.insert_attr("BZ2Compressor".to_string(), compressor);
+        m.insert_attr("BZ2Decompressor".to_string(), decompressor);
+        m.insert_attr("_MODE_CLOSED".to_string(), Value::int(file::MODE_CLOSED));
+        m.insert_attr("_MODE_READ".to_string(), Value::int(file::MODE_READ));
+        m.insert_attr("_MODE_WRITE".to_string(), Value::int(file::MODE_WRITE));
+        for name in NAMESPACE_ORDER {
+            if let Some(value) = m.attrs.shift_remove(*name) {
+                m.attrs.insert((*name).to_string(), value);
             }
         }
     }
-    interp.exec_source(BZ2_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("bz2: exec namespace not a dict".into()))?;
-    for name in BZ2_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                let mut class = cls_rc.borrow_mut();
-                class
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("bz2"));
-            }
-            module
-                .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
-        }
-    }
-    Ok(Some(ns.clone()))
-}
 
-// ── Opaque native compressor / decompressor state ────────────────────────────
-
-struct Bz2CompressorState {
-    inner: BzCompress,
-    flushed: bool,
-}
-
-impl Bz2CompressorState {
-    fn new(level: i32) -> Result<Self> {
-        let Some(comp) = u32::try_from(level).ok().and_then(Compression::try_new) else {
-            return Err(PyError::named(
-                "ValueError",
-                "compresslevel must be between 1 and 9".to_string(),
-            ));
-        };
-        Ok(Self {
-            inner: BzCompress::new(comp, 0),
-            flushed: false,
-        })
-    }
-
-    fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if self.flushed {
-            return Err(PyError::named(
-                "ValueError",
-                "Compressor has been flushed".to_string(),
-            ));
-        }
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        while pos < data.len() {
-            out.reserve(8192);
-            let before_in = self.inner.total_in();
-            let before_out = self.inner.total_out();
-            let status = self
-                .inner
-                .compress_vec(&data[pos..], &mut out, BzAction::Run)
-                .map_err(|e| PyError::named("OSError", format!("bzip2 compression error: {e}")))?;
-            let consumed = (self.inner.total_in() - before_in) as usize;
-            let produced = (self.inner.total_out() - before_out) as usize;
-            pos += consumed;
-            if status == BzStatus::StreamEnd {
-                break;
-            }
-            if consumed == 0 && produced == 0 {
-                out.reserve(out.capacity().max(8192));
-            }
-        }
-        Ok(out)
-    }
-
-    fn flush(&mut self) -> Result<Vec<u8>> {
-        if self.flushed {
-            return Err(PyError::named(
-                "ValueError",
-                "Compressor has been flushed".to_string(),
-            ));
-        }
-        self.flushed = true;
-        let mut out = Vec::new();
-        loop {
-            out.reserve(8192);
-            let status = self
-                .inner
-                .compress_vec(&[], &mut out, BzAction::Finish)
-                .map_err(|e| PyError::named("OSError", format!("bzip2 flush error: {e}")))?;
-            if status == BzStatus::StreamEnd {
-                break;
-            }
-        }
-        Ok(out)
-    }
-}
-
-struct Bz2DecompressorState {
-    inner: BzDecompress,
-    pending_in: Vec<u8>,
-    pending_pos: usize,
-    eof: bool,
-    needs_input: bool,
-    unused_data: Vec<u8>,
-}
-
-impl Bz2DecompressorState {
-    fn new() -> Self {
-        Self {
-            inner: BzDecompress::new(false),
-            pending_in: Vec::new(),
-            pending_pos: 0,
-            eof: false,
-            needs_input: true,
-            unused_data: Vec::new(),
-        }
-    }
-
-    fn compact_pending(&mut self) {
-        if self.pending_pos == 0 {
-            return;
-        }
-        if self.pending_pos >= self.pending_in.len() {
-            self.pending_in.clear();
-            self.pending_pos = 0;
-        } else if self.pending_pos >= 4096 {
-            self.pending_in.drain(..self.pending_pos);
-            self.pending_pos = 0;
-        }
-    }
-
-    fn decompress(&mut self, data: &[u8], max_length: i64) -> Result<Vec<u8>> {
-        if self.eof {
-            return Err(PyError::named(
-                "EOFError",
-                "End of stream already reached".to_string(),
-            ));
-        }
-
-        if !data.is_empty() {
-            self.compact_pending();
-            self.pending_in.extend_from_slice(data);
-        }
-
-        if max_length == 0 {
-            if self.pending_pos < self.pending_in.len() {
-                self.needs_input = false;
-            }
-            return Ok(Vec::new());
-        }
-
-        let limit: Option<usize> = if max_length < 0 {
-            None
-        } else {
-            Some(max_length as usize)
-        };
-
-        let mut out = Vec::new();
-        let mut scratch = [0u8; 16384];
-
-        loop {
-            let step = match limit {
-                Some(lim) => {
-                    let rem = lim.saturating_sub(out.len());
-                    if rem == 0 {
-                        // Output limit reached before StreamEnd; libbz2 or pending_in may
-                        // still hold buffered data.
-                        self.needs_input = false;
-                        self.compact_pending();
-                        return Ok(out);
-                    }
-                    rem.min(scratch.len())
-                }
-                None => scratch.len(),
-            };
-
-            let input_slice = &self.pending_in[self.pending_pos..];
-            let before_in = self.inner.total_in();
-            let before_out = self.inner.total_out();
-            let status = match self.inner.decompress(input_slice, &mut scratch[..step]) {
-                Ok(s) => s,
-                Err(BzError::Data | BzError::DataMagic) => {
-                    return Err(PyError::named("OSError", "Invalid data stream".to_string()));
-                }
-                Err(e) => {
-                    return Err(PyError::named(
-                        "OSError",
-                        format!("Invalid data stream: {e}"),
-                    ));
-                }
-            };
-            let consumed = (self.inner.total_in() - before_in) as usize;
-            let produced = (self.inner.total_out() - before_out) as usize;
-            self.pending_pos += consumed;
-            if produced > 0 {
-                out.extend_from_slice(&scratch[..produced]);
-            }
-
-            if status == BzStatus::StreamEnd {
-                self.eof = true;
-                self.needs_input = false;
-                self.unused_data = self.pending_in[self.pending_pos..].to_vec();
-                self.pending_in.clear();
-                self.pending_pos = 0;
-                return Ok(out);
-            }
-
-            if consumed == 0 && produced == 0 {
-                // Need more input bytes to make further progress.
-                self.needs_input = true;
-                self.pending_in.clear();
-                self.pending_pos = 0;
-                return Ok(out);
-            }
-        }
-    }
-}
-
-struct Bz2CompressorOps;
-const BZ2_COMPRESSOR_OPS: &Bz2CompressorOps = &Bz2CompressorOps;
-
-impl BuiltinTypeOps for Bz2CompressorOps {
-    fn type_name(&self) -> &'static str {
-        "_bz2_compressor"
-    }
-}
-
-struct Bz2DecompressorOps;
-const BZ2_DECOMPRESSOR_OPS: &Bz2DecompressorOps = &Bz2DecompressorOps;
-
-impl BuiltinTypeOps for Bz2DecompressorOps {
-    fn type_name(&self) -> &'static str {
-        "_bz2_decompressor"
-    }
-}
-
-fn wrap_compressor(state: Bz2CompressorState) -> Value {
-    let boxed: Box<dyn Any> = Box::new(state);
-    Value::builtin_object(BZ2_COMPRESSOR_OPS, boxed)
-}
-
-fn wrap_decompressor(state: Bz2DecompressorState) -> Value {
-    let boxed: Box<dyn Any> = Box::new(state);
-    Value::builtin_object(BZ2_DECOMPRESSOR_OPS, boxed)
-}
-
-fn with_compressor_mut<R>(
-    val: &Value,
-    action: impl FnOnce(&mut Bz2CompressorState) -> R,
-) -> Result<R> {
-    let ValueKind::BuiltinObject { ops, state } = val.kind() else {
-        return Err(PyError::runtime("invalid bz2 compressor state".into()));
-    };
-    if !pyrust_core::builtin_ops_is::<Bz2CompressorOps>(ops) {
-        return Err(PyError::runtime("invalid bz2 compressor state".into()));
-    }
-    let mut borrow = state.borrow_mut();
-    let c = borrow
-        .downcast_mut::<Bz2CompressorState>()
-        .ok_or_else(|| PyError::runtime("invalid bz2 compressor state".into()))?;
-    Ok(action(c))
-}
-
-fn with_decompressor_mut<R>(
-    val: &Value,
-    action: impl FnOnce(&mut Bz2DecompressorState) -> R,
-) -> Result<R> {
-    let ValueKind::BuiltinObject { ops, state } = val.kind() else {
-        return Err(PyError::runtime("invalid bz2 decompressor state".into()));
-    };
-    if !pyrust_core::builtin_ops_is::<Bz2DecompressorOps>(ops) {
-        return Err(PyError::runtime("invalid bz2 decompressor state".into()));
-    }
-    let mut borrow = state.borrow_mut();
-    let d = borrow
-        .downcast_mut::<Bz2DecompressorState>()
-        .ok_or_else(|| PyError::runtime("invalid bz2 decompressor state".into()))?;
-    Ok(action(d))
-}
-
-// ── Buffer & integer extraction helpers ──────────────────────────────────────
-
-fn try_extract_bytes_like(val: &Value) -> Option<Vec<u8>> {
-    if let ValueKind::Bytes(rc) = val.kind() {
-        return Some(rc.as_ref().clone());
-    }
-    if let Some(snap) = pyrust_builtins::bytearray::as_bytearray_snapshot(val) {
-        return Some(snap);
-    }
-    if pyrust_builtins::memoryview::is_memoryview(val) {
-        return pyrust_builtins::memoryview::to_bytes_checked(val).ok();
-    }
-    if let Some(backing) = builtin_data_backing(val) {
-        if let ValueKind::Bytes(rc) = backing.kind() {
-            return Some(rc.as_ref().clone());
-        }
-        if let Some(snap) = pyrust_builtins::bytearray::as_bytearray_snapshot(&backing) {
-            return Some(snap);
-        }
-    }
-    if let Some(snap) = super::array::buffer_snapshot(val) {
-        return Some(snap);
-    }
-    None
-}
-
-fn extract_bytes_like(val: &Value) -> Result<Vec<u8>> {
-    try_extract_bytes_like(val).ok_or_else(|| {
-        PyError::named(
-            "TypeError",
-            format!(
-                "a bytes-like object is required, not '{}'",
-                value_type_name_str(val)
-            ),
-        )
-    })
-}
-
-fn resolve_index_value(interp: &mut Interpreter, val: &Value) -> Result<Value> {
-    match val.kind() {
-        ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_) => Ok(val.clone()),
-        ValueKind::PyInstance(_) | ValueKind::PyClass(_) => {
-            if let Some(indexed) = interp.try_value_to_index(val)? {
-                Ok(indexed)
-            } else {
-                Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "'{}' object cannot be interpreted as an integer",
-                        value_type_name_str(val)
-                    ),
-                ))
-            }
-        }
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "'{}' object cannot be interpreted as an integer",
-                value_type_name_str(val)
-            ),
-        )),
-    }
-}
-
-fn extract_c_int(interp: &mut Interpreter, val: &Value) -> Result<i32> {
-    let idx = resolve_index_value(interp, val)?;
-    match idx.kind() {
-        ValueKind::Bool(b) => Ok(i32::from(b)),
-        ValueKind::Int(n) => i32::try_from(n).map_err(|_| {
-            PyError::named(
-                "OverflowError",
-                "Python int too large to convert to C int".to_string(),
-            )
-        }),
-        ValueKind::BigInt(bi) => bi.to_i32().ok_or_else(|| {
-            PyError::named(
-                "OverflowError",
-                "Python int too large to convert to C int".to_string(),
-            )
-        }),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "'{}' object cannot be interpreted as an integer",
-                value_type_name_str(val)
-            ),
-        )),
-    }
-}
-
-fn extract_ssize_t(interp: &mut Interpreter, val: &Value) -> Result<i64> {
-    let idx = resolve_index_value(interp, val)?;
-    match idx.kind() {
-        ValueKind::Bool(b) => Ok(i64::from(b)),
-        ValueKind::Int(n) => Ok(n),
-        ValueKind::BigInt(bi) => bi.to_i64().ok_or_else(|| {
-            PyError::named(
-                "OverflowError",
-                "Python int too large to convert to C ssize_t".to_string(),
-            )
-        }),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "'{}' object cannot be interpreted as an integer",
-                value_type_name_str(val)
-            ),
-        )),
-    }
+    install_state(State {
+        module: Rc::clone(module),
+        text_wrapper,
+    });
+    Ok(())
 }
 
 pyrust_module! {
-    fn _compressor_new(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if args.len() != 1 {
-            return Err(PyError::runtime("_compressor_new expects 1 arg".into()));
-        }
-        let level = extract_c_int(_interp, &args[0].value)?;
-        let state = Bz2CompressorState::new(level)?;
-        Ok(wrap_compressor(state))
+    constants {
+        "__doc__" => Value::string(docs::MODULE_DOC),
     }
 
-    fn _compressor_compress(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if args.len() != 2 {
-            return Err(PyError::runtime("_compressor_compress expects 2 args".into()));
-        }
-        let data = extract_bytes_like(&args[1].value)?;
-        let out = with_compressor_mut(&args[0].value, |c| c.compress(&data))??;
-        Ok(Value::bytes(out))
+    fn open(args) -> Result<Value> {
+        open_impl(_interp, args)
     }
 
-    fn _compressor_flush(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if args.len() != 1 {
-            return Err(PyError::runtime("_compressor_flush expects 1 arg".into()));
-        }
-        let out = with_compressor_mut(&args[0].value, Bz2CompressorState::flush)??;
-        Ok(Value::bytes(out))
+    fn compress(args) -> Result<Value> {
+        compress_impl(_interp, args)
     }
 
-    fn _decompressor_new(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if !args.is_empty() {
-            return Err(PyError::runtime("_decompressor_new expects 0 args".into()));
-        }
-        Ok(wrap_decompressor(Bz2DecompressorState::new()))
+    fn decompress(args) -> Result<Value> {
+        decompress_impl(_interp, args)
     }
 
-    fn _decompressor_decompress(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if args.len() != 3 {
-            return Err(PyError::runtime("_decompressor_decompress expects 3 args".into()));
+    class BZ2File {
+        constants {
+            "__doc__" => Value::string(docs::BZ2FILE_DOC),
         }
-        let data = extract_bytes_like(&args[1].value)?;
-        let max_length = extract_ssize_t(_interp, &args[2].value)?;
-        let result = with_decompressor_mut(&args[0].value, |d| {
-            let out = d.decompress(&data, max_length)?;
-            Ok::<Value, PyError>(Value::tuple(vec![
-                Value::bytes(out),
-                Value::bool_(d.eof),
-                Value::bool_(d.needs_input),
-                Value::bytes(d.unused_data.clone()),
-            ]))
-        })??;
-        Ok(result)
+
+        fn __init__(args) -> Result<Value> {
+            file::init(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            file::close(_interp, args)
+        }
+
+        #[getter]
+        fn closed(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            file::closed(self_val.0)
+        }
+
+        fn fileno(args) -> Result<Value> {
+            file::fileno(_interp, args)
+        }
+
+        fn seekable(args) -> Result<Value> {
+            file::seekable(_interp, args)
+        }
+
+        fn readable(args) -> Result<Value> {
+            file::readable(args)
+        }
+
+        fn writable(args) -> Result<Value> {
+            file::writable(args)
+        }
+
+        fn peek(args) -> Result<Value> {
+            file::peek(_interp, args)
+        }
+
+        fn read(args) -> Result<Value> {
+            file::read(_interp, args)
+        }
+
+        fn read1(args) -> Result<Value> {
+            file::read1(_interp, args)
+        }
+
+        fn readinto(args) -> Result<Value> {
+            file::readinto(_interp, args)
+        }
+
+        fn readline(args) -> Result<Value> {
+            file::readline(_interp, args)
+        }
+
+        fn readlines(args) -> Result<Value> {
+            file::readlines(_interp, args)
+        }
+
+        fn write(args) -> Result<Value> {
+            file::write(_interp, args)
+        }
+
+        fn writelines(args) -> Result<Value> {
+            file::writelines(_interp, args)
+        }
+
+        fn seek(args) -> Result<Value> {
+            file::seek(_interp, args)
+        }
+
+        fn tell(args) -> Result<Value> {
+            file::tell(args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            file::enter(args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            file::exit(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            file::iter(args)
+        }
+
+        fn __next__(args) -> Result<Value> {
+            file::next(_interp, args)
+        }
+
+        fn flush(args) -> Result<Value> {
+            file::flush(args)
+        }
+
+        fn isatty(args) -> Result<Value> {
+            file::isatty(args)
+        }
+
+        fn truncate(args) -> Result<Value> {
+            file::truncate(_interp, args)
+        }
+
+        fn detach(args) -> Result<Value> {
+            file::detach(_interp, args)
+        }
+
+        fn readinto1(args) -> Result<Value> {
+            file::readinto1(_interp, args)
+        }
+
+        fn __del__(args) -> Result<Value> {
+            file::del(_interp, args)
+        }
+    }
+
+    class TextIOWrapper {
+        fn __init__(args) -> Result<Value> {
+            text::init(_interp, args)
+        }
+
+        fn read(args) -> Result<Value> {
+            text::read(_interp, args)
+        }
+
+        fn readline(args) -> Result<Value> {
+            text::readline(_interp, args)
+        }
+
+        fn readlines(args) -> Result<Value> {
+            text::readlines(_interp, args)
+        }
+
+        fn write(args) -> Result<Value> {
+            text::write(_interp, args)
+        }
+
+        fn writelines(args) -> Result<Value> {
+            text::writelines(_interp, args)
+        }
+
+        fn flush(args) -> Result<Value> {
+            text::flush(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            text::close(_interp, args)
+        }
+
+        fn tell(args) -> Result<Value> {
+            text::tell(_interp, args)
+        }
+
+        fn seek(args) -> Result<Value> {
+            text::seek(_interp, args)
+        }
+
+        fn truncate(args) -> Result<Value> {
+            text::truncate(_interp, args)
+        }
+
+        fn detach(args) -> Result<Value> {
+            text::detach(_interp, args)
+        }
+
+        fn fileno(args) -> Result<Value> {
+            text::forward(_interp, args, "fileno")
+        }
+
+        fn isatty(args) -> Result<Value> {
+            text::forward(_interp, args, "isatty")
+        }
+
+        fn readable(args) -> Result<Value> {
+            text::forward(_interp, args, "readable")
+        }
+
+        fn writable(args) -> Result<Value> {
+            text::forward(_interp, args, "writable")
+        }
+
+        fn seekable(args) -> Result<Value> {
+            text::forward(_interp, args, "seekable")
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            text::iter_self(_interp, args)
+        }
+
+        fn __next__(args) -> Result<Value> {
+            text::next(_interp, args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            text::iter_self(_interp, args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            text::exit(_interp, args)
+        }
+
+        fn __del__(args) -> Result<Value> {
+            text::del(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            text::repr(_interp, args)
+        }
+
+        #[getter]
+        fn closed(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::closed(_interp, self_val.0)
+        }
+
+        #[getter]
+        fn name(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::name(_interp, self_val.0)
+        }
+
+        #[getter]
+        fn encoding(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::encoding(self_val.0)
+        }
+
+        #[getter]
+        fn errors(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::errors(self_val.0)
+        }
+
+        #[getter]
+        fn newlines(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::newlines(self_val.0)
+        }
+
+        #[getter]
+        fn buffer(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::buffer(self_val.0)
+        }
+
+        #[getter]
+        fn line_buffering(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::line_buffering(self_val.0)
+        }
+
+        #[getter]
+        fn write_through(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            text::write_through(self_val.0)
+        }
     }
 }

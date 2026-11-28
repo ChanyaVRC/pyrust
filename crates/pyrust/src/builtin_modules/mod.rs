@@ -317,6 +317,8 @@ macro_rules! pyrust_builtin_modules {
                 "_random" => return _random::post_load_init(interp, module),
                 "random" => return random::post_load_init(interp, module),
                 "secrets" => return secrets::post_load_init(interp, module),
+                "_bz2" => return _bz2::post_load_init(interp, module),
+                "bz2" => return bz2::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
@@ -525,6 +527,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| shutil::native_doc(registry_key))
         .or_else(|| base64::native_doc(registry_key))
         .or_else(|| textwrap::native_doc(registry_key))
+        .or_else(|| bz2::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -802,9 +805,16 @@ pyrust_builtin_modules! {
     // `gzip` (issue #3186): CPython 3.12 archive surface injected from
     // `gzip_py.py` on top of `zlib`.
     gzip @inject,
-    // `bz2` and `lzma` (issue #3224): pure-Rust BZip2 (`bzip2` / `libbz2-rs-sys`)
-    // and XZ/LZMA (`lzma-rust2`) compression modules with CPython 3.12 wire parity.
-    bz2 @inject,
+    // `bz2` (issues #3224, #3499): 100% native Rust in `bz2.rs` (+ `bz2/`) —
+    // `BZ2File`, `open` (binary and text modes), `compress` and multi-stream
+    // `decompress`; `post_load_init` re-exports the `_bz2` classes and bases
+    // `BZ2File` on `_compression.BaseStream`.  No Python-source injection.
+    bz2,
+    // `_bz2` (issue #3499): `BZ2Compressor` / `BZ2Decompressor`
+    // (`Modules/_bz2module.c`) over the pure-Rust `bzip2` / `libbz2-rs-sys`.
+    _bz2,
+    // `lzma` (issue #3224): pure-Rust XZ/LZMA (`lzma-rust2`) compression
+    // module with CPython 3.12 wire parity.
     lzma @inject,
     zipfile @inject,
     tarfile @inject,
