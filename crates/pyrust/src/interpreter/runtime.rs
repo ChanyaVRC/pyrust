@@ -10,7 +10,10 @@ mod program_execution {
     };
     include!("runtime/program_execution.rs");
 }
-pub(crate) use program_execution::{lex_parse_to_exc, resolve_frame_source_line};
+pub(crate) use program_execution::{
+    incomplete_input_error, is_incomplete_input, lex_parse_to_exc, needs_implied_dedent,
+    resolve_frame_source_line, unclosed_block_error,
+};
 
 mod value_protocols {
     use super::{

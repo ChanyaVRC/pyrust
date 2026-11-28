@@ -538,6 +538,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| collections::native_doc(registry_key))
         .or_else(|| mimetypes::native_doc(registry_key))
         .or_else(|| timeit::native_doc(registry_key))
+        .or_else(|| codeop::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1007,8 +1008,9 @@ pyrust_builtin_modules! {
     dis @inject,
     // `codeop`, `code`, and `rlcompleter` (issue #3228): Python 3.12
     // interactive interpreter and readline-completion stdlib modules.  `cmd`
-    // (issues #3228, #3477) is 100% native Rust in `cmd.rs`.
-    codeop @inject,
+    // (issues #3228, #3477) and `codeop` (issue #3515) are 100% native Rust in
+    // `cmd.rs` and `codeop.rs` (no `@inject`).
+    codeop,
     code @inject,
     cmd,
     rlcompleter @inject,

@@ -465,6 +465,22 @@ impl Lexer {
         Ok(())
     }
 
+    /// The tokenizer error for a backslash continuation at `col` (0-based) of
+    /// physical line `line` that is not followed by a newline
+    /// (`end_offset == 0`) or leaves the input unfinished (`end_offset == -1`);
+    /// CPython reports it one column past the backslash.
+    fn continuation_error(msg: &str, line: u32, col: usize, end_offset: i64) -> PyError {
+        PyError::syntax(crate::error::SyntaxErrorInfo::at_lines(
+            msg,
+            (line, col as i64 + 2),
+            (line, end_offset),
+            crate::error::SyntaxTextRule::ParserLine {
+                tokenizer_lineno: line,
+            },
+            false,
+        ))
+    }
+
     /// Lex tokens starting at `pos` in the full source `chars`, up to (and
     /// including) the logical end of the current line.  Returns `(next_pos,
     /// new_paren_depth)` where `next_pos` points to the character just after
@@ -481,6 +497,10 @@ impl Lexer {
     ) -> Result<(usize, usize)> {
         let mut pos = start;
         let mut line_continued = false;
+        // Token count and position `(line, column)` of the last backslash
+        // continuation: the count is still equal at end of source when no
+        // token followed the continuation.
+        let mut continuation_mark: Option<(usize, u32, usize)> = None;
 
         loop {
             // Position at the start of the token about to be lexed.  After the
@@ -501,7 +521,19 @@ impl Lexer {
             let line_before = self.line;
             match chars.get(pos).copied() {
                 None => {
-                    // End of source.
+                    // End of source.  A backslash continuation with nothing
+                    // after it (not even a token on the next line) leaves
+                    // the logical line unfinished.
+                    if let Some((mark, line, col)) = continuation_mark
+                        && mark == self.tokens.len()
+                    {
+                        return Err(Self::continuation_error(
+                            "unexpected EOF while parsing",
+                            line,
+                            col,
+                            -1,
+                        ));
+                    }
                     if !suppress_newlines && paren_depth == 0 && !line_continued {
                         self.emit(Token::Newline);
                     }
@@ -895,8 +927,31 @@ impl Lexer {
                 }
                 Some('\\') => {
                     // Backslash continuation: consume the '\' and set flag.
-                    // The '\n' will be consumed on the next iteration.
+                    // The '\n' will be consumed on the next iteration.  Like
+                    // CPython's tokenizer, only a newline may follow it.
+                    match chars.get(pos + 1) {
+                        Some('\n') => {}
+                        Some('\r') if chars.get(pos + 2) == Some(&'\n') => {}
+                        None => {
+                            return Err(Self::continuation_error(
+                                "unexpected EOF while parsing",
+                                self.line,
+                                pos - self.line_start_pos,
+                                -1,
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(Self::continuation_error(
+                                "unexpected character after line continuation character",
+                                self.line,
+                                pos - self.line_start_pos,
+                                0,
+                            ));
+                        }
+                    }
                     line_continued = true;
+                    continuation_mark =
+                        Some((self.tokens.len(), self.line, pos - self.line_start_pos));
                     pos += 1;
                 }
                 Some(c) if c.is_alphabetic() => {

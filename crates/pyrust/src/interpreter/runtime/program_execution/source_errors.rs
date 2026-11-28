@@ -82,6 +82,18 @@ pub(crate) fn resolve_syntax_error(e: PyError, src: SyntaxErrorSource<'_>) -> Py
     if info.class_name == "SyntaxError" {
         info.class_name = syntax_error_class(&info.msg);
     }
+    // Only `exec` input gets a newline appended, so in `eval` / `single` input
+    // a backslash at the very end is followed by something that is not a
+    // newline rather than by the end of a continued line.
+    if info.msg == "unexpected EOF while parsing"
+        && src.mode != SourceMode::Exec
+        && !src.source.ends_with(['\n', '\r'])
+    {
+        info.msg = "unexpected character after line continuation character".to_string();
+        info.end_offset = Some(0);
+        // Reported on the backslash itself rather than one column past it.
+        info.offset = info.offset.map(|offset| offset - 1);
+    }
     let lines: Vec<&str> = src.source.split_inclusive('\n').collect();
     let (rule, newline_token) = match info.pending.take() {
         Some(pyrust_core::SyntaxErrorPending::Text {
