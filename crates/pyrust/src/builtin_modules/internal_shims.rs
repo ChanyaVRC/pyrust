@@ -847,12 +847,6 @@ define_reexport_shims! {
         }
     },
 
-    _signal {
-        init(interp, module) {
-            copy_all_from(interp, "signal", module)
-        }
-    },
-
     _stat {
         init(interp, module) {
             copy_all_from(interp, "stat", module)
@@ -1200,7 +1194,6 @@ register_shim_dispatch!(
     _operator,
     _functools,
     _socket,
-    _signal,
     _stat,
     _csv,
     _json,

@@ -1,388 +1,302 @@
-// `signal` module — body for the `signal @inject` entry in
-// `pyrust_builtin_modules!` (issue #3209).
+// `signal` module — 100% native Rust port of CPython 3.12.3's `Lib/signal.py`
+// (issues #3209, #3506).
 //
-// Native platform signal tables and `strsignal` bindings back the CPython 3.12
-// `signal` surface (`Signals`, `Handlers`, `SIG_DFL`, `SIG_IGN`, `NSIG`,
-// `default_int_handler`, `getsignal`, `signal`, `valid_signals`, `strsignal`)
-// injected from `signal_py.py`.
+// `Lib/signal.py` is `from _signal import *` plus the `Signals` / `Handlers`
+// (and POSIX `Sigmasks`) `IntEnum`s and wrappers that turn the plain ints of
+// `_signal` (`bodies/_signal.rs`) into enum members.  `post_load_init` does
+// the same here: it re-exports the `_signal` names, then builds the enums
+// with the native `IntEnum._convert_` over the module's own constants, which
+// rebinds `SIGINT`, `SIG_DFL`, ... to the enum members exactly as CPython
+// does.  `signal()`, `getsignal()` and `valid_signals()` are the wrappers
+// (`_enum_to_int` on the way in, `_int_to_enum` on the way out).  No Python
+// source is injected.
 //
-// Reference: <https://docs.python.org/3.12/library/signal.html>
+// Reference: CPython 3.12 `Lib/signal.py`
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter, reject_keyword_args_expanded};
-use crate::value::{PyDict, PyKey, Value, ValueKind};
 use pyrust_derive::pyrust_module;
 
-/// Python-source definitions for the `signal` module.
-const SIGNAL_PY_SOURCE: &str = include_str!("signal_py.py");
+use crate::builtin_modules::_signal::{getsignal_impl, signal_impl, valid_signal_values};
+#[cfg(unix)]
+use crate::builtin_modules::_signal::{pthread_sigmask_impl, sigpending_impl};
+use crate::builtin_modules::json::args::{Sig, bind};
+use crate::error::{PyError, Result};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
 
-/// Private native helpers moved into the exec namespace and hidden from
-/// `dir(signal)`.
-const SIGNAL_PRIVATE_HELPERS: &[&str] = &[
-    "_platform_signals",
-    "_platform_nsig",
-    "_platform_valid_signals",
-    "_platform_strsignal",
-    "_platform_is_posix",
-    "_platform_uncatchable_signals",
+const SIG_SIGNAL: Sig = Sig {
+    qualname: "signal",
+    params: &["signalnum", "handler"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_GETSIGNAL: Sig = Sig {
+    qualname: "getsignal",
+    params: &["signalnum"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_VALID_SIGNALS: Sig = Sig {
+    qualname: "valid_signals",
+    params: &[],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+#[cfg(unix)]
+const SIG_PTHREAD_SIGMASK: Sig = Sig {
+    qualname: "pthread_sigmask",
+    params: &["how", "mask"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+#[cfg(unix)]
+const SIG_SIGPENDING: Sig = Sig {
+    qualname: "sigpending",
+    params: &[],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_INT_TO_ENUM: Sig = Sig {
+    qualname: "_int_to_enum",
+    params: &["value", "enum_klass"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+const SIG_ENUM_TO_INT: Sig = Sig {
+    qualname: "_enum_to_int",
+    params: &["value"],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
+
+/// Module dunders `from _signal import *` never copies.
+const SKIP_DUNDERS: &[&str] = &[
+    "__name__",
+    "__doc__",
+    "__package__",
+    "__loader__",
+    "__spec__",
+    "__file__",
+    "__cached__",
+    "__builtins__",
 ];
 
-/// Fixed public attributes exported onto the `signal` module (in addition to
-/// the dynamically populated platform signal names from `_platform_signals`).
-const SIGNAL_FIXED_EXPORTS: &[&str] = &[
-    "Signals",
-    "Handlers",
-    "SIG_DFL",
-    "SIG_IGN",
-    "NSIG",
-    "default_int_handler",
-    "getsignal",
-    "signal",
-    "valid_signals",
-    "strsignal",
-];
+fn call(interp: &mut Interpreter, func: Value, args: Vec<Value>) -> Result<Value> {
+    let expanded: Vec<ExpandedCallArg> = args
+        .into_iter()
+        .map(|value| ExpandedCallArg { name: None, value })
+        .collect();
+    interp.call_function_expanded(func, &expanded)
+}
 
-/// Execute `SIGNAL_PY_SOURCE` once and publish `Signals`, `Handlers`, all
-/// platform signal constants, and the signal API onto `module`.
-pub(crate) fn inject_python_members(
+fn call_builtin(interp: &mut Interpreter, name: &str, args: Vec<Value>) -> Result<Value> {
+    let builtins = interp.load_module("builtins")?;
+    let func = interp.get_attr(&builtins, name)?;
+    call(interp, func, args)
+}
+
+/// `_int_to_enum(value, enum_klass)`: an `int` becomes the enum member, or
+/// stays as is when it is not a known member.
+fn int_to_enum(interp: &mut Interpreter, value: Value, enum_klass: Value) -> Result<Value> {
+    let builtins = interp.load_module("builtins")?;
+    let int_type = interp.get_attr(&builtins, "int")?;
+    let is_int = call_builtin(interp, "isinstance", vec![value.clone(), int_type])?;
+    if !matches!(is_int.kind(), ValueKind::Bool(true)) {
+        return Ok(value);
+    }
+    match call(interp, enum_klass, vec![value.clone()]) {
+        Ok(member) => Ok(member),
+        Err(err) if err.class_name_is("ValueError") => Ok(value),
+        Err(err) => Err(err),
+    }
+}
+
+/// `_enum_to_int(value)`: `int(value)`, or the value itself when that fails.
+fn enum_to_int(interp: &mut Interpreter, value: Value) -> Result<Value> {
+    match call_builtin(interp, "int", vec![value.clone()]) {
+        Ok(number) => Ok(number),
+        Err(err) if err.class_name_is("ValueError") || err.class_name_is("TypeError") => Ok(value),
+        Err(err) => Err(err),
+    }
+}
+
+/// `set(_int_to_enum(x, Signals) for x in sigs_set)`.
+#[cfg(unix)]
+fn sigset_to_enums(interp: &mut Interpreter, sigs: Value) -> Result<Value> {
+    let signals = module_global(interp, "Signals")?;
+    let mut members = Vec::new();
+    for number in interp.collect_iterable(&sigs)? {
+        members.push(int_to_enum(interp, number, signals.clone())?);
+    }
+    call_builtin(interp, "set", vec![Value::list(members)])
+}
+
+/// A global of the `signal` module, looked up at call time like the Python
+/// wrappers do.
+fn module_global(interp: &mut Interpreter, name: &str) -> Result<Value> {
+    let module = interp.load_module("signal")?;
+    interp.get_attr(&module, name)
+}
+
+pub(crate) fn post_load_init(
     interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    // `import _signal` / `from _signal import *`.
+    let c_module = interp.load_module("_signal")?;
+    let ValueKind::PyModule(c_rc) = c_module.kind() else {
+        return Err(PyError::runtime("signal: _signal is not a module".into()));
+    };
+    let snapshot = c_rc.borrow().attrs_snapshot();
     {
-        let mut module_ref = module.borrow_mut();
-        for &helper in SIGNAL_PRIVATE_HELPERS {
-            if let Some(func) = module_ref.attrs.shift_remove(helper) {
-                ns.dict_insert(PyKey::str_from(helper), func)?;
+        let mut m = module.borrow_mut();
+        m.insert_attr("_signal".to_string(), c_module.clone());
+        for (name, value) in snapshot {
+            if name.starts_with('_')
+                || SKIP_DUNDERS.contains(&name.as_str())
+                || m.get_attr_value(&name).is_some()
+            {
+                continue;
             }
+            m.insert_attr(name, value);
         }
     }
-    interp.exec_source_with_filename(
-        SIGNAL_PY_SOURCE,
-        "<frozen signal>",
-        Some(ns.clone()),
-        None,
-    )?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("signal: exec namespace not a dict".into()))?;
-    for &name in SIGNAL_FIXED_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                cls_rc
-                    .borrow_mut()
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("signal"));
-            }
-            module
-                .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
+
+    // `from enum import IntEnum as _IntEnum`, then the three `_convert_`s.
+    let enum_mod = interp.load_module("enum")?;
+    let int_enum = interp.get_attr(&enum_mod, "IntEnum")?;
+    module
+        .borrow_mut()
+        .insert_attr("_IntEnum".to_string(), int_enum.clone());
+    let mut converts = Vec::new();
+    for (name, filter_name) in [
+        ("Signals", "_signals_filter"),
+        ("Handlers", "_handlers_filter"),
+        ("Sigmasks", "_sigmasks_filter"),
+    ] {
+        // The private filter helpers never stay visible on the module.
+        let filter = module.borrow_mut().attrs.shift_remove(filter_name);
+        // `if 'pthread_sigmask' in _globals:`
+        if name == "Sigmasks" && module.borrow().get_attr_value("pthread_sigmask").is_none() {
+            continue;
         }
+        let filter = filter.ok_or_else(|| PyError::runtime("signal: missing filter".into()))?;
+        converts.push((name, filter));
     }
-    // Also export every platform signal constant (SIGINT, SIGTERM, ...).
-    for &(sig_name, _) in platform_signal_table() {
-        if let Some(val) = dict.get(&PyKey::str_from(sig_name)) {
-            module
-                .borrow_mut()
-                .attrs
-                .insert(sig_name.to_string(), val.clone());
-        }
+    let convert = interp.get_attr(&int_enum, "_convert_")?;
+    for (name, filter) in converts {
+        call(
+            interp,
+            convert.clone(),
+            vec![Value::string(name), Value::string("signal"), filter],
+        )?;
     }
-    drop(dict);
-    Ok(Some(ns))
+    Ok(())
 }
 
-#[cfg(windows)]
-fn platform_signal_table() -> &'static [(&'static str, i64)] {
-    &[
-        ("CTRL_C_EVENT", 0),
-        ("CTRL_BREAK_EVENT", 1),
-        ("SIGINT", 2),
-        ("SIGILL", 4),
-        ("SIGFPE", 8),
-        ("SIGSEGV", 11),
-        ("SIGTERM", 15),
-        ("SIGBREAK", 21),
-        ("SIGABRT", 22),
-    ]
+/// `lambda name: name.isupper() and (name.startswith('SIG') and not
+/// name.startswith('SIG_')) or name.startswith('CTRL_')`.
+fn is_signals_name(name: &str) -> bool {
+    let cased = name.chars().any(char::is_alphabetic);
+    let upper = cased && !name.chars().any(char::is_lowercase);
+    (upper && name.starts_with("SIG") && !name.starts_with("SIG_")) || name.starts_with("CTRL_")
 }
 
-#[cfg(target_os = "linux")]
-fn platform_signal_table() -> &'static [(&'static str, i64)] {
-    &[
-        ("SIGHUP", libc::SIGHUP as i64),
-        ("SIGINT", libc::SIGINT as i64),
-        ("SIGQUIT", libc::SIGQUIT as i64),
-        ("SIGILL", libc::SIGILL as i64),
-        ("SIGTRAP", libc::SIGTRAP as i64),
-        ("SIGABRT", libc::SIGABRT as i64),
-        ("SIGIOT", libc::SIGABRT as i64),
-        ("SIGBUS", libc::SIGBUS as i64),
-        ("SIGFPE", libc::SIGFPE as i64),
-        ("SIGKILL", libc::SIGKILL as i64),
-        ("SIGUSR1", libc::SIGUSR1 as i64),
-        ("SIGSEGV", libc::SIGSEGV as i64),
-        ("SIGUSR2", libc::SIGUSR2 as i64),
-        ("SIGPIPE", libc::SIGPIPE as i64),
-        ("SIGALRM", libc::SIGALRM as i64),
-        ("SIGTERM", libc::SIGTERM as i64),
-        ("SIGSTKFLT", libc::SIGSTKFLT as i64),
-        ("SIGCHLD", libc::SIGCHLD as i64),
-        ("SIGCLD", libc::SIGCHLD as i64),
-        ("SIGCONT", libc::SIGCONT as i64),
-        ("SIGSTOP", libc::SIGSTOP as i64),
-        ("SIGTSTP", libc::SIGTSTP as i64),
-        ("SIGTTIN", libc::SIGTTIN as i64),
-        ("SIGTTOU", libc::SIGTTOU as i64),
-        ("SIGURG", libc::SIGURG as i64),
-        ("SIGXCPU", libc::SIGXCPU as i64),
-        ("SIGXFSZ", libc::SIGXFSZ as i64),
-        ("SIGVTALRM", libc::SIGVTALRM as i64),
-        ("SIGPROF", libc::SIGPROF as i64),
-        ("SIGWINCH", libc::SIGWINCH as i64),
-        ("SIGIO", libc::SIGIO as i64),
-        ("SIGPOLL", libc::SIGIO as i64),
-        ("SIGPWR", libc::SIGPWR as i64),
-        ("SIGSYS", libc::SIGSYS as i64),
-        ("SIGRTMIN", 34),
-        ("SIGRTMAX", 64),
-    ]
-}
-
-#[cfg(target_os = "macos")]
-fn platform_signal_table() -> &'static [(&'static str, i64)] {
-    &[
-        ("SIGHUP", libc::SIGHUP as i64),
-        ("SIGINT", libc::SIGINT as i64),
-        ("SIGQUIT", libc::SIGQUIT as i64),
-        ("SIGILL", libc::SIGILL as i64),
-        ("SIGTRAP", libc::SIGTRAP as i64),
-        ("SIGABRT", libc::SIGABRT as i64),
-        ("SIGIOT", libc::SIGABRT as i64),
-        ("SIGEMT", libc::SIGEMT as i64),
-        ("SIGFPE", libc::SIGFPE as i64),
-        ("SIGKILL", libc::SIGKILL as i64),
-        ("SIGBUS", libc::SIGBUS as i64),
-        ("SIGSEGV", libc::SIGSEGV as i64),
-        ("SIGSYS", libc::SIGSYS as i64),
-        ("SIGPIPE", libc::SIGPIPE as i64),
-        ("SIGALRM", libc::SIGALRM as i64),
-        ("SIGTERM", libc::SIGTERM as i64),
-        ("SIGURG", libc::SIGURG as i64),
-        ("SIGSTOP", libc::SIGSTOP as i64),
-        ("SIGTSTP", libc::SIGTSTP as i64),
-        ("SIGCONT", libc::SIGCONT as i64),
-        ("SIGCHLD", libc::SIGCHLD as i64),
-        ("SIGTTIN", libc::SIGTTIN as i64),
-        ("SIGTTOU", libc::SIGTTOU as i64),
-        ("SIGIO", libc::SIGIO as i64),
-        ("SIGXCPU", libc::SIGXCPU as i64),
-        ("SIGXFSZ", libc::SIGXFSZ as i64),
-        ("SIGVTALRM", libc::SIGVTALRM as i64),
-        ("SIGPROF", libc::SIGPROF as i64),
-        ("SIGWINCH", libc::SIGWINCH as i64),
-        ("SIGINFO", libc::SIGINFO as i64),
-        ("SIGUSR1", libc::SIGUSR1 as i64),
-        ("SIGUSR2", libc::SIGUSR2 as i64),
-    ]
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn platform_signal_table() -> &'static [(&'static str, i64)] {
-    &[
-        ("SIGHUP", libc::SIGHUP as i64),
-        ("SIGINT", libc::SIGINT as i64),
-        ("SIGQUIT", libc::SIGQUIT as i64),
-        ("SIGILL", libc::SIGILL as i64),
-        ("SIGABRT", libc::SIGABRT as i64),
-        ("SIGFPE", libc::SIGFPE as i64),
-        ("SIGKILL", libc::SIGKILL as i64),
-        ("SIGSEGV", libc::SIGSEGV as i64),
-        ("SIGPIPE", libc::SIGPIPE as i64),
-        ("SIGALRM", libc::SIGALRM as i64),
-        ("SIGTERM", libc::SIGTERM as i64),
-        ("SIGUSR1", libc::SIGUSR1 as i64),
-        ("SIGUSR2", libc::SIGUSR2 as i64),
-        ("SIGCHLD", libc::SIGCHLD as i64),
-        ("SIGCONT", libc::SIGCONT as i64),
-        ("SIGSTOP", libc::SIGSTOP as i64),
-    ]
-}
-
-#[cfg(not(any(unix, windows)))]
-fn platform_signal_table() -> &'static [(&'static str, i64)] {
-    &[
-        ("SIGINT", 2),
-        ("SIGILL", 4),
-        ("SIGABRT", 6),
-        ("SIGFPE", 8),
-        ("SIGSEGV", 11),
-        ("SIGTERM", 15),
-    ]
-}
-
-fn platform_nsig() -> i64 {
-    #[cfg(windows)]
-    {
-        23
-    }
-    #[cfg(target_os = "linux")]
-    {
-        65
-    }
-    #[cfg(target_os = "macos")]
-    {
-        32
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        32
-    }
-}
-
-fn platform_valid_signal_ints() -> Vec<i64> {
-    #[cfg(windows)]
-    {
-        vec![2, 4, 8, 11, 15, 21, 22]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // Linux glibc reserves signals 32 and 33 for NPTL; valid signals are
-        // 1..=31 and SIGRTMIN(34)..=SIGRTMAX(64), matching CPython 3.12's
-        // `sigfillset()` enumeration on Linux.
-        let mut out: Vec<i64> = (1..=31).collect();
-        out.extend(34..=64);
-        out
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        (1..platform_nsig()).collect()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        vec![2, 4, 6, 8, 11, 15]
-    }
-}
-
-fn platform_uncatchable_ints() -> Vec<i64> {
-    #[cfg(unix)]
-    {
-        vec![libc::SIGKILL as i64, libc::SIGSTOP as i64]
-    }
-    #[cfg(not(unix))]
-    {
-        Vec::new()
-    }
-}
-
-fn platform_strsignal_opt(sig: i64) -> Option<String> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CStr;
-        // SAFETY: `sig` has already been range-checked (`1 <= sig < NSIG`);
-        // `libc::strsignal` returns a valid NUL-terminated C string or NULL.
-        let ptr = unsafe { libc::strsignal(sig as libc::c_int) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        }
-    }
-    #[cfg(windows)]
-    {
-        // Exact CPython 3.12.3 Windows mapping (`Modules/signalmodule.c`).
-        match sig {
-            2 => Some("Interrupt".to_string()),
-            4 => Some("Illegal instruction".to_string()),
-            8 => Some("Floating point exception".to_string()),
-            11 => Some("Segmentation fault".to_string()),
-            15 => Some("Terminated".to_string()),
-            22 => Some("Aborted".to_string()),
-            _ => None,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        match sig {
-            2 => Some("Interrupt".to_string()),
-            4 => Some("Illegal instruction".to_string()),
-            6 => Some("Aborted".to_string()),
-            8 => Some("Floating-point exception".to_string()),
-            11 => Some("Segmentation fault".to_string()),
-            15 => Some("Terminated".to_string()),
-            _ => None,
-        }
+fn filter_name(args: &[ExpandedCallArg]) -> Option<String> {
+    match args.first().map(|a| a.value.kind()) {
+        Some(ValueKind::Str(s)) => Some(s.to_string()),
+        _ => None,
     }
 }
 
 pyrust_module! {
-    fn _platform_signals(args) -> Result<Value> {
-        let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let mut dict = PyDict::default();
-        for &(name, num) in platform_signal_table() {
-            dict.insert(PyKey::str_from(name), Value::int(num));
+    constants {
+        "__doc__" => Value::none(),
+    }
+
+    fn signal(args) -> Result<Value> {
+        let mut bound = bind(&SIG_SIGNAL, args)?;
+        let signalnum = bound.take_or_none(0);
+        let handler = bound.take_or_none(1);
+        let signalnum = enum_to_int(_interp, signalnum)?;
+        let handler = enum_to_int(_interp, handler)?;
+        let old = signal_impl(_interp, &signalnum, handler)?;
+        let handlers = module_global(_interp, "Handlers")?;
+        int_to_enum(_interp, old, handlers)
+    }
+
+    fn getsignal(args) -> Result<Value> {
+        let mut bound = bind(&SIG_GETSIGNAL, args)?;
+        let signalnum = bound.take_or_none(0);
+        let handler = getsignal_impl(_interp, &signalnum)?;
+        let handlers = module_global(_interp, "Handlers")?;
+        int_to_enum(_interp, handler, handlers)
+    }
+
+    #[cfg(unix)]
+    fn pthread_sigmask(args) -> Result<Value> {
+        let mut bound = bind(&SIG_PTHREAD_SIGMASK, args)?;
+        let how = bound.take_or_none(0);
+        let mask = bound.take_or_none(1);
+        let previous = pthread_sigmask_impl(_interp, &how, &mask)?;
+        sigset_to_enums(_interp, previous)
+    }
+
+    #[cfg(unix)]
+    fn sigpending(args) -> Result<Value> {
+        bind(&SIG_SIGPENDING, args)?;
+        let pending = sigpending_impl(_interp)?;
+        sigset_to_enums(_interp, pending)
+    }
+
+    fn valid_signals(args) -> Result<Value> {
+        bind(&SIG_VALID_SIGNALS, args)?;
+        let signals = module_global(_interp, "Signals")?;
+        let mut members = Vec::new();
+        for number in valid_signal_values() {
+            members.push(int_to_enum(_interp, number, signals.clone())?);
         }
-        Ok(Value::dict(dict))
+        call_builtin(_interp, "set", vec![Value::list(members)])
     }
 
-    fn _platform_nsig(args) -> Result<Value> {
-        let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        Ok(Value::int(platform_nsig()))
+    fn _int_to_enum(args) -> Result<Value> {
+        let mut bound = bind(&SIG_INT_TO_ENUM, args)?;
+        let value = bound.take_or_none(0);
+        let enum_klass = bound.take_or_none(1);
+        int_to_enum(_interp, value, enum_klass)
     }
 
-    fn _platform_valid_signals(args) -> Result<Value> {
+    fn _enum_to_int(args) -> Result<Value> {
+        let mut bound = bind(&SIG_ENUM_TO_INT, args)?;
+        let value = bound.take_or_none(0);
+        enum_to_int(_interp, value)
+    }
+
+    fn _signals_filter(args) -> Result<Value> {
         let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        Ok(Value::list(
-            platform_valid_signal_ints()
-                .into_iter()
-                .map(Value::int)
-                .collect(),
+        Ok(Value::bool_(filter_name(args).is_some_and(|n| is_signals_name(&n))))
+    }
+
+    fn _handlers_filter(args) -> Result<Value> {
+        let _ = _interp;
+        Ok(Value::bool_(
+            filter_name(args).is_some_and(|n| n == "SIG_DFL" || n == "SIG_IGN"),
         ))
     }
 
-    fn _platform_uncatchable_signals(args) -> Result<Value> {
+    fn _sigmasks_filter(args) -> Result<Value> {
         let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        Ok(Value::list(
-            platform_uncatchable_ints()
-                .into_iter()
-                .map(Value::int)
-                .collect(),
-        ))
-    }
-
-    fn _platform_is_posix(args) -> Result<Value> {
-        let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        Ok(Value::bool_(cfg!(unix)))
-    }
-
-    fn _platform_strsignal(args) -> Result<Value> {
-        let _ = _interp;
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let sig = match args.first().map(|a| a.value.kind()) {
-            Some(ValueKind::Int(n)) => n,
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    "strsignal() argument must be an integer".to_string(),
-                ));
-            }
-        };
-        Ok(match platform_strsignal_opt(sig) {
-            Some(s) => Value::string(s),
-            None => Value::none(),
-        })
+        Ok(Value::bool_(filter_name(args).is_some_and(|n| {
+            matches!(n.as_str(), "SIG_BLOCK" | "SIG_UNBLOCK" | "SIG_SETMASK")
+        })))
     }
 }

@@ -321,6 +321,8 @@ macro_rules! pyrust_builtin_modules {
                 "secrets" => return secrets::post_load_init(interp, module),
                 "_bz2" => return _bz2::post_load_init(interp, module),
                 "bz2" => return bz2::post_load_init(interp, module),
+                "_signal" => return _signal::post_load_init(interp, module),
+                "signal" => return signal::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
@@ -530,6 +532,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| base64::native_doc(registry_key))
         .or_else(|| textwrap::native_doc(registry_key))
         .or_else(|| bz2::native_doc(registry_key))
+        .or_else(|| _signal::native_doc(registry_key))
         .or_else(|| collections::native_doc(registry_key))
 }
 
@@ -896,12 +899,15 @@ pyrust_builtin_modules! {
     queue @inject,
     // `stat` (issues #3209, #3355) and `platform` (issues #3209, #3469) are 100%
     // native Rust in `stat.rs` / `platform.rs`, no Python injection;
-    // `atexit` and `signal` (issue #3209): Python 3.12
-    // OS/system utility stdlib modules.
+    // `atexit` and `signal` (issues #3209, #3506): Python 3.12
+    // OS/system utility stdlib modules; `signal` is 100% native Rust in
+    // `signal.rs` (`Lib/signal.py`) over the native `_signal` (`_signal.rs`,
+    // `Modules/signalmodule.c`), no Python injection.
     stat,
     platform,
     atexit,
-    signal @inject,
+    signal,
+    _signal,
     // `http`, `http.client`, `http.server`, and `http.cookies` (issue #3207;
     // `http.cookies` is 100% native Rust in `http_cookies.rs`, issue #3478):
     // Python 3.12 HTTP enums (`HTTPStatus`, `HTTPMethod`), HTTP/1.1 client,
