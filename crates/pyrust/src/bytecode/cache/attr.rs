@@ -82,6 +82,16 @@ pub struct PropertyGetCacheEntry {
     pub fget: pyrust_core::WeakValueCache,
 }
 
+/// Boxed payload for [`AttrCacheEntry::TupleItem`].
+#[derive(Clone)]
+pub struct TupleItemCacheEntry {
+    pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    pub class_version: u64,
+    pub epoch: u64,
+    /// The immutable index of the tuple item descriptor.
+    pub index: usize,
+}
+
 #[derive(Clone)]
 pub enum AttrCacheEntry {
     /// No observation yet — slot is uninitialised.
@@ -179,6 +189,14 @@ pub enum AttrCacheEntry {
     /// Replacing / deleting the property, or adding `__getattribute__` /
     /// `__getattr__`, bumps the class version / epoch and invalidates the entry.
     PropertyGet(Box<PropertyGetCacheEntry>),
+    /// Monomorphic tuple item descriptor read cache (the field accessors of a
+    /// `namedtuple` class).  Filled when a `GetAttr` site on a `PyInstance`
+    /// resolves to a registered tuple item descriptor
+    /// (`pyrust_builtins::tuple_getter`), which is a data descriptor reading
+    /// `instance[index]` from the tuple storage.  A hit (same class pointer +
+    /// version + epoch) reads that storage directly; a non-tuple receiver or
+    /// an out-of-range index falls through to the slow path, which raises.
+    TupleItem(Box<TupleItemCacheEntry>),
     /// More than one class seen at this site — disable caching.
     Megamorphic,
 }
@@ -272,6 +290,16 @@ impl std::fmt::Debug for AttrCacheEntry {
                     entry.class_ptr.as_ptr(),
                     entry.class_version,
                     entry.epoch
+                )
+            }
+            AttrCacheEntry::TupleItem(entry) => {
+                write!(
+                    f,
+                    "TupleItem({:?}, v{}, e{}, [{}])",
+                    entry.class_ptr.as_ptr(),
+                    entry.class_version,
+                    entry.epoch,
+                    entry.index
                 )
             }
             AttrCacheEntry::Megamorphic => write!(f, "Megamorphic"),

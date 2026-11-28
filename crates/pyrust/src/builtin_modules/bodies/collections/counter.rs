@@ -56,6 +56,9 @@ fn counter_init(
     apply_delta::<false>(interp, args, fn_name)
 }
 
+/// Registry name of the native `Counter.__missing__`.
+const COUNTER_MISSING_FN: &str = "collections.Counter.__missing__";
+
 fn counter_getitem(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
@@ -63,10 +66,60 @@ fn counter_getitem(
 ) -> Result<Value> {
     let backing = counter_backing(args, fn_name)?;
     let key = require_key_arg(args, 1, fn_name)?;
-    Ok(interp
-        .dict_lookup_value(&backing, key)?
-        .map(|(_, value)| value)
-        .unwrap_or_else(|| Value::int(0)))
+    if let Some((_, value)) = interp.dict_lookup_value(&backing, key)? {
+        return Ok(value);
+    }
+    // `dict.__getitem__` falls back to `type(self).__missing__(self, key)`;
+    // the native `Counter.__missing__` is `0`.
+    let class = Rc::clone(&expect_self(args, fn_name)?.borrow().class);
+    match lookup_class_attr(&class, "__missing__") {
+        Some(missing) if !matches!(missing.kind(), ValueKind::BuiltinFunction(name) if name == COUNTER_MISSING_FN) => {
+            invoke_class_method(
+                interp,
+                missing,
+                args[0].value.clone(),
+                &[ExpandedCallArg {
+                    name: None,
+                    value: key.clone(),
+                }],
+            )
+        }
+        _ => Ok(Value::int(0)),
+    }
+}
+
+/// `Counter.__missing__(self, key)`: the count of a missing element is zero.
+fn counter_missing(args: &[ExpandedCallArg]) -> Result<Value> {
+    let given = args.len().saturating_sub(1);
+    if given != 1 || args.iter().any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            if given == 0 {
+                "Counter.__missing__() missing 1 required positional argument: 'key'".to_string()
+            } else {
+                format!(
+                    "Counter.__missing__() takes 2 positional arguments but {} were given",
+                    given + 1
+                )
+            },
+        ));
+    }
+    Ok(Value::int(0))
+}
+
+/// `Counter.__reduce__(self)`: `(self.__class__, (dict(self),))`.
+fn counter_reduce(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_args(args, "__reduce__")?;
+    let counts = snapshot_counts(args, fn_name)?;
+    let class = interp.get_attr(&args[0].value, "__class__")?;
+    Ok(Value::tuple(vec![
+        class,
+        Value::tuple(vec![Value::dict(counts)]),
+    ]))
 }
 
 fn counter_delitem(

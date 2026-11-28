@@ -1,7 +1,41 @@
 // `object` protocol method execution (`__sizeof__`, `__dir__`, `__getstate__`,
 // `__reduce__`, `__reduce_ex__`) shared by bound, unbound, and container paths.
 
+/// The `__getnewargs__` a class between `class` and its built-in base defines
+/// (e.g. a `collections.namedtuple` class), searched along the base chain.
+fn own_getnewargs_below_builtin(class: &Rc<RefCell<PyClass>>) -> Option<Value> {
+    let mut stack = vec![Rc::clone(class)];
+    while let Some(current) = stack.pop() {
+        if is_primitive_class(&current) || Rc::ptr_eq(&current, &object_class_singleton()) {
+            continue;
+        }
+        let borrowed = current.borrow();
+        if let Some(getnewargs) = borrowed.attrs.get("__getnewargs__") {
+            return Some(getnewargs.clone());
+        }
+        for extra in borrowed.extra_bases.iter().rev() {
+            stack.push(Rc::clone(extra));
+        }
+        if let Some(base) = &borrowed.base {
+            stack.push(Rc::clone(base));
+        }
+    }
+    None
+}
+
 impl Interpreter {
+    /// `type(obj).__getnewargs__(obj)`, which must return a tuple.
+    fn call_getnewargs(&mut self, getnewargs: Value, receiver: &Value) -> Result<Vec<Value>> {
+        let args = invoke_class_method(self, getnewargs, receiver.clone(), &[])?;
+        match args.kind() {
+            ValueKind::Tuple(items) => Ok(items.to_vec()),
+            _ => Err(pyrust_core::type_err!(
+                "__getnewargs__ should return a tuple, not '{}'",
+                pyrust_core::builtin_type_name(&args)
+            )),
+        }
+    }
+
     /// Compute the result of an object-protocol method call (#2151 / #2946) on
     /// a built-in data value whose receiver is already bound.  Single source of
     /// truth shared by the bound-method dispatch, the container method-call
@@ -371,13 +405,25 @@ impl Interpreter {
                                 Value::none(),
                                 Value::none(),
                             ])),
-                            _ => Ok(Value::tuple(vec![
-                                newobj_fn(),
-                                Value::tuple(vec![cls_val, backing.clone()]),
-                                state,
-                                Value::none(),
-                                Value::none(),
-                            ])),
+                            _ => {
+                                // `reduce_newobj`: `(cls, *type(obj).__getnewargs__(obj))`;
+                                // the built-in types' own `__getnewargs__` is `(base(obj),)`.
+                                let newargs = match own_getnewargs_below_builtin(&class) {
+                                    Some(getnewargs) => {
+                                        let mut newargs = vec![cls_val];
+                                        newargs.extend(self.call_getnewargs(getnewargs, receiver)?);
+                                        newargs
+                                    }
+                                    None => vec![cls_val, backing.clone()],
+                                };
+                                Ok(Value::tuple(vec![
+                                    newobj_fn(),
+                                    Value::tuple(newargs),
+                                    state,
+                                    Value::none(),
+                                    Value::none(),
+                                ]))
+                            }
                         };
                     }
 
@@ -399,9 +445,13 @@ impl Interpreter {
 
                 // Plain user instance or `object()`.
                 if proto_v2_plus {
+                    let mut newargs = vec![cls_val];
+                    if let Some(getnewargs) = own_getnewargs_below_builtin(&class) {
+                        newargs.extend(self.call_getnewargs(getnewargs, receiver)?);
+                    }
                     return Ok(Value::tuple(vec![
                         newobj_fn(),
-                        Value::tuple(vec![cls_val]),
+                        Value::tuple(newargs),
                         state,
                         Value::none(),
                         Value::none(),

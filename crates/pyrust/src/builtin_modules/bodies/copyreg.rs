@@ -185,6 +185,28 @@ fn instance_of(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -> Value {
     Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
 }
 
+/// The `__new__` a class between `class` and its built-in base defines, if
+/// any (searched along the base chain in declaration order).
+fn own_new_below_builtin(class: &Rc<RefCell<PyClass>>) -> Option<Value> {
+    let mut stack = vec![Rc::clone(class)];
+    while let Some(current) = stack.pop() {
+        if is_primitive_class(&current) || Rc::ptr_eq(&current, &object_class_singleton()) {
+            continue;
+        }
+        let borrowed = current.borrow();
+        if let Some(new_fn) = borrowed.attrs.get("__new__") {
+            return Some(new_fn.clone());
+        }
+        for extra in borrowed.extra_bases.iter().rev() {
+            stack.push(Rc::clone(extra));
+        }
+        if let Some(base) = &borrowed.base {
+            stack.push(Rc::clone(base));
+        }
+    }
+    None
+}
+
 /// `cls.__new__(cls, *args)`, with the interpreter's native fast paths for
 /// primitive-backed classes.
 fn newobj_impl(interp: &mut Interpreter, cls: &Value, rest: &[Value]) -> Result<Value> {
@@ -207,6 +229,22 @@ fn newobj_impl(interp: &mut Interpreter, cls: &Value, rest: &[Value]) -> Result<
         return interp.call_class_expanded(class_rc, &rest_expanded);
     }
     let mutable_base = find_mutable_primitive_base(&class_rc);
+    // An immutable built-in subclass that defines its own `__new__` (a
+    // `collections.namedtuple` class) is built by it, as `cls.__new__(cls,
+    // *args)` is in CPython.
+    if mutable_base.is_none()
+        && (find_immutable_primitive_base(&class_rc).is_some()
+            || find_scalar_primitive_base(&class_rc).is_some())
+        && let Some(new_fn) = own_new_below_builtin(&class_rc)
+    {
+        let mut new_args = Vec::with_capacity(rest_expanded.len() + 1);
+        new_args.push(ExpandedCallArg {
+            name: None,
+            value: Value::py_class(class_rc),
+        });
+        new_args.extend(rest_expanded);
+        return interp.call_function_expanded(new_fn, &new_args);
+    }
     if let Some(base_kind) = mutable_base
         .or_else(|| find_immutable_primitive_base(&class_rc))
         .or_else(|| find_scalar_primitive_base(&class_rc))

@@ -9,7 +9,9 @@ mod storage;
 mod super_method;
 
 pub use attr::AttrCacheEntry;
-pub use attr::{NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry};
+pub use attr::{
+    NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
+};
 pub(crate) use binop::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag};
 pub(crate) use builtin_method::{
     BuiltinMethodCacheEntry, NativeMethodCacheEntry, is_builtin_method_cache_site,

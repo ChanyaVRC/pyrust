@@ -330,6 +330,26 @@ impl Interpreter {
         let is_slot_wrapper = slot_parts.is_some();
         let is_method_desc = method_parts.is_some();
         let is_legacy_type_token = matches!(func_name, "generator" | "str" | "property");
+        // A distinct builtin object (`Value::fresh_builtin_function`) may carry
+        // its own presentation, e.g. the per-class methods
+        // `collections.namedtuple()` generates.
+        if let Some(function) = target.as_function_rc() {
+            match name {
+                "__name__" if function.name_overrides.borrow().is_some() => {
+                    return Ok(Value::string(function.effective_name()));
+                }
+                "__qualname__" if function.name_overrides.borrow().is_some() => {
+                    return Ok(Value::string(function.effective_qualname()));
+                }
+                "__doc__" if !function.doc.borrow().is_none() => {
+                    return Ok(function.doc.borrow().clone());
+                }
+                "__defaults__" if function.defaults_override.borrow().is_some() => {
+                    return Ok(function.defaults_value());
+                }
+                _ => {}
+            }
+        }
         if name == "__name__" {
             return Ok(Value::string(metadata.python_name()));
         }

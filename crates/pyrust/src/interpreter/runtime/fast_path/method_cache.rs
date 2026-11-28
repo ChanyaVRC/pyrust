@@ -111,7 +111,8 @@ impl Interpreter {
                 | AttrCacheEntry::SlotAttr(_)
                 | AttrCacheEntry::SetInstanceAttr { .. }
                 | AttrCacheEntry::SetSlotAttr(_)
-                | AttrCacheEntry::PropertyGet(_),
+                | AttrCacheEntry::PropertyGet(_)
+                | AttrCacheEntry::TupleItem(_),
             ) => AttrCacheEntry::Empty,
         };
         cache.set_or_init(

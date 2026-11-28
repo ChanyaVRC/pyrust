@@ -306,6 +306,7 @@ macro_rules! pyrust_builtin_modules {
             match name {
                 "os" => return os::post_load_init(interp, module),
                 "numbers" => return numbers::post_load_init(interp, module),
+                "collections" => return collections::post_load_init(interp, module),
                 "collections.abc" => return collections_abc::post_load_init(interp, module),
                 "selectors" => return selectors::post_load_init(interp, module),
                 "array" => return array::post_load_init(interp, module),
@@ -528,6 +529,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| base64::native_doc(registry_key))
         .or_else(|| textwrap::native_doc(registry_key))
         .or_else(|| bz2::native_doc(registry_key))
+        .or_else(|| collections::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -559,10 +561,10 @@ pyrust_builtin_modules! {
     // `prepare_module` hook, with no Python-source injection.
     operator,
     itertools,
-    // `collections` Python-source members (issue #1884) are injected by the
-    // `@inject` hook; `inject_python_members` also tags the public classes
-    // with `__module__` / `__class_getitem__` (issues #2228 / #2603).
-    collections @inject,
+    // `collections` (issue #3500): 100% native Rust in `bodies/collections.rs`;
+    // the `_collections_abc` bases, class aliases and namespace are wired by
+    // its `post_load_init` hook, with no Python-source injection.
+    collections,
     // `collections.abc` (issue #3480): 100% native Rust in
     // `bodies/collections_abc.rs`; the canonical ABCs are wired by its
     // `post_load_init` hook, with no Python-source injection.
