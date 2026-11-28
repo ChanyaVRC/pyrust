@@ -288,7 +288,10 @@ def _namedtuple_functional(typename, fields=None, /, **kwargs):
             "Either list of fields or keywords can be provided to NamedTuple, not both"
         )
     names = [n for (n, _t) in fields]
-    return _collections.namedtuple(typename, names)
+    # CPython's `_caller()`: the class belongs to the module calling
+    # `NamedTuple(...)`, not to `typing`.
+    module = _sys._getframemodulename(1) or '__main__'
+    return _collections.namedtuple(typename, names, module=module)
 
 
 def _build_namedtuple_class(typename, fields, defaults, namespace):

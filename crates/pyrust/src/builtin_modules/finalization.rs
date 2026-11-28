@@ -144,7 +144,7 @@ fn prepare_collections_module(module: &Value) {
     let Some(dictionary_class) = crate::interpreter::primitive_class_by_name("dict") else {
         return;
     };
-    for class_name in ["Counter", "defaultdict"] {
+    for class_name in ["Counter", "defaultdict", "OrderedDict"] {
         let class = module.borrow().attrs.get(class_name).cloned();
         let Some(ValueKind::PyClass(class)) = class.as_ref().map(Value::kind) else {
             continue;

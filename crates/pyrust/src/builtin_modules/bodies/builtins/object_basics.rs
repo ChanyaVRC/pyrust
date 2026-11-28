@@ -578,10 +578,13 @@ pyrust_module! {
                             .to_string(),
                     ));
                 }
+                // Any `__init__` other than `object.__init__` consumes the
+                // arguments: a Python function or a native class's method
+                // (`collections.UserString.__init__`).
                 let init_val = lookup_class_attr(&class_rc, "__init__");
-                let has_custom_init = matches!(
+                let has_custom_init = !matches!(
                     init_val.as_ref().map(|v| v.kind()),
-                    Some(ValueKind::UserFunction(_))
+                    None | Some(ValueKind::BuiltinFunction("object.__init__"))
                 );
                 if !has_custom_init {
                     let cls_name = class_rc.borrow().name.clone();

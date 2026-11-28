@@ -14,7 +14,7 @@ mod instruction;
 
 pub use cache::{
     AttrCacheEntry, KwCallCacheEntry, KwCallExArgsCache, KwCallExSimpleCache, KwCallSimpleCache,
-    NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry,
+    NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
 };
 pub(crate) use cache::{
     BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag, BuiltinMethodCacheEntry, GlobalCacheEntry,

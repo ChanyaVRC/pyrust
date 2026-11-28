@@ -8,7 +8,7 @@
 fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, obj_val: &Value) {
     use crate::bytecode::{
         AttrCacheEntry, NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry,
-        is_attr_cache_site,
+        TupleItemCacheEntry, is_attr_cache_site,
     };
     let site_pc = pc - 1;
     // Once a site deopts, generic lookup is authoritative forever. Avoid
@@ -69,6 +69,20 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
             }
         }
         Some(AttrCacheEntry::PropertyGet(entry)) => {
+            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
+                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
+                if new_ptr != entry.class_ptr.as_ptr() {
+                    AttrCacheEntry::Megamorphic
+                } else {
+                    AttrCacheEntry::Empty
+                }
+            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
+                AttrCacheEntry::Megamorphic
+            } else {
+                return;
+            }
+        }
+        Some(AttrCacheEntry::TupleItem(entry)) => {
             if let Some(inst_rc) = obj_val.as_py_instance_rc() {
                 let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
                 if new_ptr != entry.class_ptr.as_ptr() {
@@ -165,6 +179,14 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                             }
                             None => return,
                         }
+                    }
+                    ReadAttributeCachePlan::TupleItem(index) => {
+                        AttrCacheEntry::TupleItem(Box::new(TupleItemCacheEntry {
+                            class_ptr,
+                            class_version,
+                            epoch,
+                            index,
+                        }))
                     }
                     ReadAttributeCachePlan::NativeClassMethod(_) => {
                         unreachable!("native classmethod plans handled before instance cache fill")

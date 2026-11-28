@@ -1,15 +1,22 @@
-// `collections` registration facade — included into `pub mod collections { … }`
-// declared by `pyrust_builtin_modules!` in `builtin_modules/mod.rs`.
+// `collections` — 100% native-Rust implementation of CPython 3.12's
+// `Lib/collections/__init__.py` (issue #3500) plus the `_collections`
+// accelerators it imports; there is no Python-source injection. Included into
+// `pub mod collections { … }` declared by `pyrust_builtin_modules!` in
+// `builtin_modules/mod.rs`.
 //
 // Python-visible classes and callables stay declared here while focused files
 // under `bodies/collections/` implement each domain:
 //
 // - `backing`: shared dict-subclass backing, views, and mapping protocol;
 // - `canonical_identity`: generation-aware weak identities for native classes;
-// - `module_setup`: Python-source injection (`OrderedDict`, `namedtuple`, …) & tagging;
+// - `module_setup`: post-import wiring (ABC bases, aliases, namespace, tagging);
 // - `counter` / `counter_algebra` / `most_common`: `Counter` methods and multiset ops;
 // - `defaultdict`: `defaultdict` methods;
 // - `deque` / `deque_methods` / `native_iterators`: `deque` storage, iterators, methods;
+// - `namedtuple`: the `namedtuple()` factory and the `_tuplegetter` descriptor;
+// - `ordered_dict`: `OrderedDict` (a port of `Objects/odictobject.c`);
+// - `chain_map` / `user_dict` / `user_list` / `user_string`: the pure-Python classes;
+// - `args` / `protocol`: CPython `def` argument binding and Python-protocol helpers;
 // - `support`: shared `expect_self` receiver helper.
 //
 // Reference: <https://docs.python.org/3/library/collections.html>
@@ -20,6 +27,7 @@ use std::rc::{Rc, Weak};
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::ExpandedCallArg;
+use crate::interpreter::builtin_args::{PyValue, PyValueRef};
 use crate::interpreter::{
     Interpreter, IterSrcBuf, MapIter, NativeIterFrame, NativeIteratorClass, class_is_subclass_of,
     coerce_subclass_backing, invoke_class_method, lookup_class_attr, value_from_bigint,
@@ -30,10 +38,28 @@ use crate::value::{
 };
 use pyrust_derive::pyrust_module;
 
+#[path = "collections/args.rs"]
+mod args;
+#[path = "collections/chain_map.rs"]
+mod chain_map;
+#[path = "collections/docs.rs"]
+mod docs;
 #[path = "collections/most_common.rs"]
 mod most_common;
+#[path = "collections/namedtuple.rs"]
+mod namedtuple;
 #[path = "collections/native_iterators.rs"]
 mod native_iterators;
+#[path = "collections/ordered_dict.rs"]
+mod ordered_dict;
+#[path = "collections/protocol.rs"]
+mod protocol;
+#[path = "collections/user_dict.rs"]
+mod user_dict;
+#[path = "collections/user_list.rs"]
+mod user_list;
+#[path = "collections/user_string.rs"]
+mod user_string;
 
 include!("collections/backing.rs");
 include!("collections/canonical_identity.rs");
@@ -142,8 +168,138 @@ pyrust_module! {
         counter_fromkeys(args)
     }
 
-    fn _ordered_dict_move_to_end(args) -> Result<Value> {
-        ordered_dict_move_to_end(_interp, args)
+    /// `namedtuple(typename, field_names, *, rename=False, defaults=None, module=None)`.
+    fn namedtuple(args) -> Result<Value> {
+        namedtuple::namedtuple(_interp, args)
+    }
+
+    #[py_name = "_namedtuple.__new__"]
+    fn namedtuple_new(args) -> Result<Value> {
+        namedtuple::tuple_new_method(_interp, args)
+    }
+
+    #[py_name = "_namedtuple._make"]
+    fn namedtuple_make(args) -> Result<Value> {
+        namedtuple::make_method(_interp, args)
+    }
+
+    #[py_name = "_namedtuple._replace"]
+    fn namedtuple_replace(args) -> Result<Value> {
+        namedtuple::replace_method(_interp, args)
+    }
+
+    #[py_name = "_namedtuple.__repr__"]
+    fn namedtuple_repr(args) -> Result<Value> {
+        namedtuple::repr_method(_interp, args)
+    }
+
+    #[py_name = "_namedtuple._asdict"]
+    fn namedtuple_asdict(args) -> Result<Value> {
+        namedtuple::asdict_method(_interp, args)
+    }
+
+    #[py_name = "_namedtuple.__getnewargs__"]
+    fn namedtuple_getnewargs(args) -> Result<Value> {
+        namedtuple::getnewargs_method(_interp, args)
+    }
+
+    class _tuplegetter {
+        fn __new__(args) -> Result<Value> {
+            namedtuple::tuplegetter_new(_interp, args)
+        }
+
+        fn __get__(args) -> Result<Value> {
+            let _ = _interp;
+            namedtuple::tuplegetter_get(args)
+        }
+
+        fn __set__(_args) -> Result<Value> {
+            let _ = _interp;
+            namedtuple::tuplegetter_set(false)
+        }
+
+        fn __delete__(_args) -> Result<Value> {
+            let _ = _interp;
+            namedtuple::tuplegetter_set(true)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            namedtuple::tuplegetter_reduce(_interp, args)
+        }
+
+        #[getter("__doc__")]
+        fn tuplegetter_doc(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            namedtuple::tuplegetter_doc(self_val.0)
+        }
+
+        #[setter("__doc__")]
+        fn tuplegetter_set_doc(
+            #[positional_only] self_val: PyValueRef<'_>,
+            value: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            namedtuple::tuplegetter_set_doc(self_val.0, value.0)
+        }
+    }
+
+    class OrderedDict {
+        fn __init__(args) -> Result<Value> {
+            ordered_dict::init(_interp, args)
+        }
+
+        fn update(args) -> Result<Value> {
+            ordered_dict::update(_interp, args)
+        }
+
+        fn popitem(args) -> Result<Value> {
+            ordered_dict::popitem(_interp, args)
+        }
+
+        fn move_to_end(args) -> Result<Value> {
+            ordered_dict::move_to_end(_interp, args)
+        }
+
+        fn __reversed__(args) -> Result<Value> {
+            ordered_dict::reversed(_interp, args)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            ordered_dict::richcompare(_interp, args, BinaryOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            ordered_dict::richcompare(_interp, args, BinaryOp::Ne)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            ordered_dict::od_repr(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            ordered_dict::reduce(_interp, args)
+        }
+
+        fn copy(args) -> Result<Value> {
+            ordered_dict::copy(_interp, args)
+        }
+
+        fn __or__(args) -> Result<Value> {
+            ordered_dict::or(_interp, args)
+        }
+
+        fn __ror__(args) -> Result<Value> {
+            ordered_dict::ror(_interp, args)
+        }
+
+        fn __ior__(args) -> Result<Value> {
+            ordered_dict::ior(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromkeys(args) -> Result<Value> {
+            ordered_dict::fromkeys(_interp, args)
+        }
     }
 
     class Counter {
@@ -153,6 +309,15 @@ pyrust_module! {
 
         fn __getitem__(args) -> Result<Value> {
             counter_getitem(_interp, args, FN_NAME)
+        }
+
+        fn __missing__(args) -> Result<Value> {
+            let _ = _interp;
+            counter_missing(args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            counter_reduce(_interp, args, FN_NAME)
         }
 
         fn __setitem__(args) -> Result<Value> {
@@ -512,4 +677,573 @@ pyrust_module! {
             deque_imul(_interp, args, FN_NAME)
         }
     }
+
+    class ChainMap {
+        fn __init__(args) -> Result<Value> {
+            chain_map::init(_interp, args)
+        }
+
+        fn __missing__(args) -> Result<Value> {
+            chain_map::missing(_interp, args)
+        }
+
+        fn __getitem__(args) -> Result<Value> {
+            chain_map::get_item(_interp, args)
+        }
+
+        fn get(args) -> Result<Value> {
+            chain_map::get(_interp, args)
+        }
+
+        fn __len__(args) -> Result<Value> {
+            chain_map::length(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            chain_map::iterate(_interp, args)
+        }
+
+        fn __contains__(args) -> Result<Value> {
+            chain_map::has(_interp, args)
+        }
+
+        fn __bool__(args) -> Result<Value> {
+            chain_map::truth(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            chain_map::chain_repr(_interp, args)
+        }
+
+        fn copy(args) -> Result<Value> {
+            chain_map::copy(_interp, args, "ChainMap.copy")
+        }
+
+        fn new_child(args) -> Result<Value> {
+            chain_map::new_child(_interp, args)
+        }
+
+        #[getter]
+        fn parents(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            chain_map::parents(_interp, self_val.0)
+        }
+
+        fn __setitem__(args) -> Result<Value> {
+            chain_map::set_item(_interp, args)
+        }
+
+        fn __delitem__(args) -> Result<Value> {
+            chain_map::del_item(_interp, args)
+        }
+
+        fn popitem(args) -> Result<Value> {
+            chain_map::popitem(_interp, args)
+        }
+
+        fn pop(args) -> Result<Value> {
+            chain_map::pop(_interp, args)
+        }
+
+        fn clear(args) -> Result<Value> {
+            chain_map::clear(_interp, args)
+        }
+
+        fn __ior__(args) -> Result<Value> {
+            chain_map::ior(_interp, args)
+        }
+
+        fn __or__(args) -> Result<Value> {
+            let mapping = abc_class(_interp, "Mapping")?;
+            chain_map::or(_interp, args, mapping)
+        }
+
+        fn __ror__(args) -> Result<Value> {
+            let mapping = abc_class(_interp, "Mapping")?;
+            chain_map::ror(_interp, args, mapping)
+        }
+
+        #[classmethod]
+        fn fromkeys(args) -> Result<Value> {
+            chain_map::fromkeys(_interp, args)
+        }
+    }
+
+    class UserDict {
+        fn __init__(args) -> Result<Value> {
+            user_dict::init(_interp, args)
+        }
+
+        fn __len__(args) -> Result<Value> {
+            user_dict::length(_interp, args)
+        }
+
+        fn __getitem__(args) -> Result<Value> {
+            user_dict::get_item(_interp, args)
+        }
+
+        fn __setitem__(args) -> Result<Value> {
+            user_dict::set_item(_interp, args)
+        }
+
+        fn __delitem__(args) -> Result<Value> {
+            user_dict::del_item(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            user_dict::iterate(_interp, args)
+        }
+
+        fn __contains__(args) -> Result<Value> {
+            user_dict::has(_interp, args)
+        }
+
+        fn get(args) -> Result<Value> {
+            user_dict::get(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            user_dict::user_repr(_interp, args)
+        }
+
+        fn __or__(args) -> Result<Value> {
+            user_dict::or(_interp, args)
+        }
+
+        fn __ror__(args) -> Result<Value> {
+            user_dict::ror(_interp, args)
+        }
+
+        fn __ior__(args) -> Result<Value> {
+            user_dict::ior(_interp, args)
+        }
+
+        fn __copy__(args) -> Result<Value> {
+            user_dict::dunder_copy(
+                _interp,
+                args,
+                "UserDict.__copy__",
+                user_dict::copy_dict_data,
+            )
+        }
+
+        fn copy(args) -> Result<Value> {
+            user_dict::copy(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromkeys(args) -> Result<Value> {
+            user_dict::fromkeys(_interp, args)
+        }
+    }
+
+    class UserList {
+        fn __init__(args) -> Result<Value> {
+            user_list::init(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            user_list::user_repr(_interp, args)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            user_list::compare(_interp, args, "UserList.__lt__", BinaryOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            user_list::compare(_interp, args, "UserList.__le__", BinaryOp::Le)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            user_list::compare(_interp, args, "UserList.__eq__", BinaryOp::Eq)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            user_list::compare(_interp, args, "UserList.__gt__", BinaryOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            user_list::compare(_interp, args, "UserList.__ge__", BinaryOp::Ge)
+        }
+
+        fn __contains__(args) -> Result<Value> {
+            user_list::has(_interp, args)
+        }
+
+        fn __len__(args) -> Result<Value> {
+            user_list::length(_interp, args)
+        }
+
+        fn __getitem__(args) -> Result<Value> {
+            user_list::get_item(_interp, args)
+        }
+
+        fn __setitem__(args) -> Result<Value> {
+            user_list::set_item(_interp, args)
+        }
+
+        fn __delitem__(args) -> Result<Value> {
+            user_list::del_item(_interp, args)
+        }
+
+        fn __add__(args) -> Result<Value> {
+            user_list::add(_interp, args)
+        }
+
+        fn __radd__(args) -> Result<Value> {
+            user_list::radd(_interp, args)
+        }
+
+        fn __iadd__(args) -> Result<Value> {
+            user_list::iadd(_interp, args)
+        }
+
+        fn __mul__(args) -> Result<Value> {
+            user_list::mul(_interp, args)
+        }
+
+        fn __imul__(args) -> Result<Value> {
+            user_list::imul(_interp, args)
+        }
+
+        fn __copy__(args) -> Result<Value> {
+            user_dict::dunder_copy(
+                _interp,
+                args,
+                "UserList.__copy__",
+                user_list::copy_list_data,
+            )
+        }
+
+        fn append(args) -> Result<Value> {
+            user_list::delegate_none(_interp, args, &USER_LIST_APPEND, "append")
+        }
+
+        fn insert(args) -> Result<Value> {
+            user_list::delegate_none(_interp, args, &USER_LIST_INSERT, "insert")
+        }
+
+        fn pop(args) -> Result<Value> {
+            user_list::pop(_interp, args)
+        }
+
+        fn remove(args) -> Result<Value> {
+            user_list::delegate_none(_interp, args, &USER_LIST_REMOVE, "remove")
+        }
+
+        fn clear(args) -> Result<Value> {
+            user_list::delegate_none(_interp, args, &USER_LIST_CLEAR, "clear")
+        }
+
+        fn copy(args) -> Result<Value> {
+            user_list::copy(_interp, args)
+        }
+
+        fn count(args) -> Result<Value> {
+            user_list::delegate(_interp, args, &USER_LIST_COUNT, "count")
+        }
+
+        fn index(args) -> Result<Value> {
+            user_list::delegate(_interp, args, &USER_LIST_INDEX, "index")
+        }
+
+        fn reverse(args) -> Result<Value> {
+            user_list::delegate_none(_interp, args, &USER_LIST_REVERSE, "reverse")
+        }
+
+        fn sort(args) -> Result<Value> {
+            user_list::sort(_interp, args)
+        }
+
+        fn extend(args) -> Result<Value> {
+            user_list::extend(_interp, args)
+        }
+    }
+
+    class UserString {
+        fn __init__(args) -> Result<Value> {
+            user_string::init(_interp, args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__str__", "str")
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__repr__", "repr")
+        }
+
+        fn __int__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__int__", "int")
+        }
+
+        fn __float__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__float__", "float")
+        }
+
+        fn __complex__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__complex__", "complex")
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__hash__", "hash")
+        }
+
+        fn __getnewargs__(args) -> Result<Value> {
+            user_string::getnewargs(_interp, args)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            user_string::compare(_interp, args, "UserString.__eq__", BinaryOp::Eq)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            user_string::compare(_interp, args, "UserString.__lt__", BinaryOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            user_string::compare(_interp, args, "UserString.__le__", BinaryOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            user_string::compare(_interp, args, "UserString.__gt__", BinaryOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            user_string::compare(_interp, args, "UserString.__ge__", BinaryOp::Ge)
+        }
+
+        fn __contains__(args) -> Result<Value> {
+            user_string::has(_interp, args)
+        }
+
+        fn __len__(args) -> Result<Value> {
+            user_string::convert(_interp, args, "UserString.__len__", "len")
+        }
+
+        fn __getitem__(args) -> Result<Value> {
+            user_string::get_item(_interp, args)
+        }
+
+        fn __add__(args) -> Result<Value> {
+            user_string::add(_interp, args)
+        }
+
+        fn __radd__(args) -> Result<Value> {
+            user_string::radd(_interp, args)
+        }
+
+        fn __mul__(args) -> Result<Value> {
+            user_string::mul(_interp, args)
+        }
+
+        fn __mod__(args) -> Result<Value> {
+            user_string::modulo(_interp, args)
+        }
+
+        fn __rmod__(args) -> Result<Value> {
+            user_string::rmodulo(_interp, args)
+        }
+
+        fn capitalize(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn casefold(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn center(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn count(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn removeprefix(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn removesuffix(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn encode(args) -> Result<Value> {
+            user_string::encode(_interp, args)
+        }
+
+        fn endswith(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn expandtabs(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn find(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn format(args) -> Result<Value> {
+            user_string::format(_interp, args)
+        }
+
+        fn format_map(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn index(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isalpha(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isalnum(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isascii(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isdecimal(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isdigit(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isidentifier(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn islower(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isnumeric(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isprintable(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isspace(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn istitle(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn isupper(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn join(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn ljust(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn lower(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn lstrip(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn partition(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn replace(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rfind(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rindex(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rjust(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rpartition(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rstrip(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn split(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn rsplit(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn splitlines(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn startswith(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn strip(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn swapcase(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn title(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn translate(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn upper(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+
+        fn zfill(args) -> Result<Value> {
+            user_string::str_method(_interp, args, FN_NAME)
+        }
+    }
 }
+
+use args::Sig;
+
+/// The docstrings of the native `collections` callables (by registry name).
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    match registry_key.strip_prefix("collections.")? {
+        "namedtuple" => Some(Some(docs::NAMEDTUPLE)),
+        _ => None,
+    }
+}
+
+const USER_LIST_APPEND: Sig<'static> = Sig::plain("UserList.append", &["self", "item"]);
+const USER_LIST_INSERT: Sig<'static> = Sig::plain("UserList.insert", &["self", "i", "item"]);
+const USER_LIST_REMOVE: Sig<'static> = Sig::plain("UserList.remove", &["self", "item"]);
+const USER_LIST_CLEAR: Sig<'static> = Sig::plain("UserList.clear", &["self"]);
+const USER_LIST_COUNT: Sig<'static> = Sig::plain("UserList.count", &["self", "item"]);
+const USER_LIST_INDEX: Sig<'static> = Sig::var_args("UserList.index", &["self", "item"]);
+const USER_LIST_REVERSE: Sig<'static> = Sig::plain("UserList.reverse", &["self"]);

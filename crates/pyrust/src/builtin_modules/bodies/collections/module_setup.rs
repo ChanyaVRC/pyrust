@@ -1,29 +1,62 @@
-// Python-source injection (`namedtuple`, `OrderedDict`, `ChainMap`, `UserDict`,
-// `UserList`, `UserString`), public class tagging, OrderedDict relinking bridge,
-// and native deque iterator constructor dispatch.
-
-const COLLECTIONS_PY_SOURCE: &str = include_str!("../collections_py.py");
-
-const COLLECTIONS_PY_EXPORTS: [&str; 6] = [
-    "namedtuple",
-    "OrderedDict",
-    "ChainMap",
-    "UserDict",
-    "UserList",
-    "UserString",
-];
+// Post-import wiring of the native `collections` module: the
+// `_collections_abc` bases of `ChainMap` / `UserDict` / `UserList` /
+// `UserString`, public class tagging, the CPython class-body aliases
+// (`__rmul__ = __mul__`, `maketrans = str.maketrans`, ...), and the module
+// namespace (`__all__`, `__doc__`, the private import aliases). There is no
+// Python-source injection.
 
 /// Public container classes tagged after module construction and the immutable
-/// registry sentinel used for each class's PEP 585 adapter.
-const COLLECTION_CLASS_GETITEM_DISPATCH: [(&str, &str); 8] = [
+/// registry sentinel used for each class's PEP 585 adapter. The
+/// `_collections_abc`-based classes inherit `Iterable.__class_getitem__`.
+const COLLECTION_CLASS_GETITEM_DISPATCH: [(&str, &str); 4] = [
     ("Counter", "Counter.__class_getitem__"),
     ("defaultdict", "defaultdict.__class_getitem__"),
     ("deque", "deque.__class_getitem__"),
     ("OrderedDict", "OrderedDict.__class_getitem__"),
-    ("ChainMap", "ChainMap.__class_getitem__"),
-    ("UserDict", "UserDict.__class_getitem__"),
-    ("UserList", "UserList.__class_getitem__"),
-    ("UserString", "UserString.__class_getitem__"),
+];
+
+/// The `_collections_abc` base of each pure-Python `collections` class.
+const ABC_BASES: [(&str, &str); 4] = [
+    ("ChainMap", "MutableMapping"),
+    ("UserDict", "MutableMapping"),
+    ("UserList", "MutableSequence"),
+    ("UserString", "Sequence"),
+];
+
+/// `collections.__all__`.
+const DUNDER_ALL: [&str; 9] = [
+    "ChainMap",
+    "Counter",
+    "OrderedDict",
+    "UserDict",
+    "UserList",
+    "UserString",
+    "defaultdict",
+    "deque",
+    "namedtuple",
+];
+
+/// Module attributes in CPython's namespace order (the private aliases of
+/// `Lib/collections/__init__.py` that this port provides included).
+const MODULE_ORDER: [&str; 18] = [
+    "__all__",
+    "_collections_abc",
+    "_sys",
+    "_chain",
+    "_repeat",
+    "_starmap",
+    "deque",
+    "_deque_iterator",
+    "defaultdict",
+    "OrderedDict",
+    "_tuplegetter",
+    "namedtuple",
+    "_count_elements",
+    "Counter",
+    "ChainMap",
+    "UserDict",
+    "UserList",
+    "UserString",
 ];
 
 #[cfg(test)]
@@ -48,10 +81,6 @@ mod ownership_tests {
                 ("defaultdict", "defaultdict.__class_getitem__"),
                 ("deque", "deque.__class_getitem__"),
                 ("OrderedDict", "OrderedDict.__class_getitem__"),
-                ("ChainMap", "ChainMap.__class_getitem__"),
-                ("UserDict", "UserDict.__class_getitem__"),
-                ("UserList", "UserList.__class_getitem__"),
-                ("UserString", "UserString.__class_getitem__"),
             ]
         );
 
@@ -62,6 +91,16 @@ mod ownership_tests {
             !owner.contains(forbidden) && !setup.contains(forbidden),
             "re-importable collections generations must not leak dispatch names"
         );
+    }
+
+    #[test]
+    fn collections_has_no_python_source() {
+        let owner = include_str!("../collections.rs");
+        let setup = include_str!("module_setup.rs");
+        for source in [owner, setup] {
+            assert!(!source.contains(concat!("include_", "str!(\"../collections_py")));
+            assert!(!source.contains(concat!("exec_", "source(")));
+        }
     }
 
     #[test]
@@ -104,68 +143,192 @@ mod ownership_tests {
     }
 }
 
-/// Execute `COLLECTIONS_PY_SOURCE` once and copy its public names onto the
-/// `collections` module's attribute map.
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
+/// `_collections_abc.<name>` (the canonical ABC).
+fn abc_class(interp: &mut Interpreter, name: &str) -> Result<Value> {
+    let module = interp.load_module("_collections_abc")?;
+    interp.get_attr(&module, name)
+}
+
+fn class_attr(
     module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let itertools = interp.load_module("itertools")?;
-    let chain = match itertools.kind() {
-        ValueKind::PyModule(module) => module.borrow().get_attr_value("chain"),
-        _ => None,
-    };
-    let chain_class = match chain.as_ref().map(Value::kind) {
+    name: &str,
+) -> Option<Rc<RefCell<PyClass>>> {
+    match module
+        .borrow()
+        .get_attr_value(name)
+        .as_ref()
+        .map(Value::kind)
+    {
         Some(ValueKind::PyClass(class)) => Some(Rc::clone(class)),
         _ => None,
+    }
+}
+
+/// Finish a freshly imported `collections` module.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<crate::value::PyModule>>,
+) -> Result<()> {
+    let itertools = interp.load_module("itertools")?;
+    let chain = interp.get_attr(&itertools, "chain")?;
+    let repeat = interp.get_attr(&itertools, "repeat")?;
+    let starmap = interp.get_attr(&itertools, "starmap")?;
+    let chain_class = match chain.kind() {
+        ValueKind::PyClass(class) => Some(Rc::clone(class)),
+        _ => None,
     };
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    // Match CPython 3.12: `collections` imports `_collections_abc`, not
-    // `collections.abc`, so plain `import collections` does not bind
-    // `collections.abc` or populate `sys.modules["collections.abc"]`.
     let abc_module = interp.load_module("_collections_abc")?;
-    if let ValueKind::PyModule(abc_mod) = abc_module.kind() {
-        let abc_attrs = abc_mod.borrow();
-        for (src_name, dst_name) in [
-            ("Mapping", "_Mapping"),
-            ("MutableMapping", "_MutableMapping"),
-            ("MutableSequence", "_MutableSequence"),
-            ("Sequence", "_Sequence"),
-        ] {
-            if let Some(val) = abc_attrs.attrs.get(src_name).cloned() {
-                ns.dict_insert(PyKey::str_from(dst_name), val)?;
+    let sys_module = interp.load_module("sys")?;
+    let abc = interp.load_module("abc")?;
+    let abc_meta = interp.get_attr(&abc, "ABCMeta")?;
+    let ValueKind::PyClass(abc_meta) = abc_meta.kind() else {
+        return Err(PyError::runtime(
+            "collections: abc.ABCMeta is not a class".to_string(),
+        ));
+    };
+    let abc_meta = Rc::clone(abc_meta);
+
+    for (name, base) in ABC_BASES {
+        let base = abc_class(interp, base)?;
+        let (Some(class), ValueKind::PyClass(base)) = (class_attr(module, name), base.kind())
+        else {
+            return Err(PyError::runtime(format!(
+                "collections: cannot wire {name} to its collections.abc base"
+            )));
+        };
+        crate::builtin_modules::macros::link_class_bases(&class, vec![Rc::clone(base)]);
+        let mut class = class.borrow_mut();
+        class.metatype = Some(Rc::clone(&abc_meta));
+        class.attrs.insert(
+            "__abstractmethods__".to_string(),
+            pyrust_builtins::frozenset::frozenset(crate::value::PySet::default()),
+        );
+        class.attrs.insert(
+            "_abc_impl".to_string(),
+            crate::builtin_modules::abc::new_abc_impl(),
+        );
+        class.bump_mutation_version();
+    }
+
+    let str_class = Value::py_class(
+        crate::interpreter::primitive_class_by_name("str").ok_or_else(|| {
+            PyError::runtime("collections: str class is not initialized".to_string())
+        })?,
+    );
+    let maketrans = interp.get_attr(&str_class, "maketrans")?;
+    for (name, doc) in [
+        ("OrderedDict", Some(docs::ORDERED_DICT)),
+        ("ChainMap", Some(docs::CHAIN_MAP)),
+        ("UserDict", None),
+        ("UserList", Some(docs::USER_LIST)),
+        ("UserString", None),
+        ("Counter", Some(docs::COUNTER)),
+        ("deque", Some(docs::DEQUE)),
+        ("defaultdict", Some(docs::DEFAULTDICT)),
+    ] {
+        let Some(class) = class_attr(module, name) else {
+            continue;
+        };
+        let mut class = class.borrow_mut();
+        class.attrs.insert(
+            "__doc__".to_string(),
+            doc.map_or_else(Value::none, Value::string),
+        );
+        // The CPython class bodies' aliases: `__rmul__ = __mul__`,
+        // `__copy__ = copy`, `maketrans = str.maketrans`, and the implicit
+        // `__hash__ = None` of a class defining `__eq__` only.
+        let aliases: &[(&str, &str)] = match name {
+            "ChainMap" => &[("__copy__", "copy")],
+            "UserList" | "UserString" => &[("__rmul__", "__mul__")],
+            _ => &[],
+        };
+        for (alias, target) in aliases {
+            if let Some(value) = class.attrs.get(*target).cloned() {
+                class.attrs.insert((*alias).to_string(), value);
             }
         }
+        match name {
+            "UserList" | "OrderedDict" | "Counter" => {
+                class.attrs.insert("__hash__".to_string(), Value::none());
+            }
+            "UserString" => {
+                class
+                    .attrs
+                    .insert("maketrans".to_string(), maketrans.clone());
+            }
+            _ => {}
+        }
+        class.bump_mutation_version();
     }
-    if let Some(helper) = module
-        .borrow()
-        .attrs
-        .get("_ordered_dict_move_to_end")
-        .cloned()
-    {
-        ns.dict_insert(PyKey::str_from("_ordered_dict_move_to_end"), helper)?;
-    }
-    interp.exec_source(COLLECTIONS_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("collections: exec namespace not a dict".into()))?;
-    for name in COLLECTIONS_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            module
-                .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
+
+    tag_public_classes(module, chain_class.as_ref());
+    for (name, kind) in [
+        ("UserDict", CanonicalCollectionKind::UserDict),
+        ("UserList", CanonicalCollectionKind::UserList),
+        ("UserString", CanonicalCollectionKind::UserString),
+    ] {
+        if let Some(class) = class_attr(module, name) {
+            register_canonical_collection_class(kind, &class);
         }
     }
-    tag_public_classes(module, chain_class.as_ref());
-    // `_collections_abc.MutableSequence.register(deque)`.
-    let deque = module.borrow().attrs.get("deque").cloned();
-    if let Some(deque) = deque
-        && let ValueKind::PyClass(deque) = deque.kind()
-    {
-        super::collections_abc::register_virtual_mutable_sequence(interp, deque)?;
+    if let Some(getter) = class_attr(module, "_tuplegetter") {
+        {
+            let mut getter = getter.borrow_mut();
+            getter.slots = Some(indexmap::IndexSet::new());
+            // CPython's type lacks `Py_TPFLAGS_BASETYPE`.
+            getter.non_subclassable_name = Some("collections._tuplegetter");
+            getter.error_name = Some("collections._tuplegetter");
+        }
+        namedtuple::register_tuplegetter_class(&getter);
     }
-    Ok(Some(ns.clone()))
+    // `_collections_abc.MutableSequence.register(deque)`.
+    if let Some(deque) = class_attr(module, "deque") {
+        super::collections_abc::register_virtual_mutable_sequence(interp, &deque)?;
+    }
+
+    let mut module = module.borrow_mut();
+    // Drop the native helpers (`_deque_iterator.__new__`, `_namedtuple.*`,
+    // ...) the registration macro publishes; they stay reachable through the
+    // builtin registry.
+    let helpers: Vec<String> = module
+        .attrs
+        .keys()
+        .filter(|name| {
+            name.contains('.')
+                || matches!(
+                    name.as_str(),
+                    "_counter_fromkeys" | "_counter_repeat_entry" | "_deque_readonly_maxlen"
+                )
+        })
+        .cloned()
+        .collect();
+    for name in helpers {
+        module.attrs.shift_remove(&name);
+    }
+    module
+        .attrs
+        .insert("__doc__".to_string(), Value::string(docs::MODULE));
+    module.attrs.insert(
+        "__all__".to_string(),
+        Value::list(DUNDER_ALL.iter().map(|name| Value::string(*name)).collect()),
+    );
+    module
+        .attrs
+        .insert("_collections_abc".to_string(), abc_module);
+    module.attrs.insert("_sys".to_string(), sys_module);
+    module.attrs.insert("_chain".to_string(), chain);
+    module.attrs.insert("_repeat".to_string(), repeat);
+    module.attrs.insert("_starmap".to_string(), starmap);
+    module.attrs.insert(
+        "_count_elements".to_string(),
+        Value::builtin_function("_collections._count_elements"),
+    );
+    for name in MODULE_ORDER {
+        if let Some(value) = module.attrs.shift_remove(name) {
+            module.attrs.insert(name.to_string(), value);
+        }
+    }
+    Ok(())
 }
 
 /// Tag each public `collections` class with `__module__ = "collections"`,
@@ -175,9 +338,9 @@ fn tag_public_classes(
     chain_class: Option<&Rc<RefCell<PyClass>>>,
 ) {
     for (cls_name, class_getitem_dispatch) in COLLECTION_CLASS_GETITEM_DISPATCH {
-        let cls = module.borrow().attrs.get(cls_name).cloned();
-        if let Some(cls_val) = cls
-            && let ValueKind::PyClass(cls_rc) = cls_val.kind()
+        let Some(cls_rc) = class_attr(module, cls_name) else {
+            continue;
+        };
         {
             let mut class = cls_rc.borrow_mut();
             class
@@ -193,68 +356,57 @@ fn tag_public_classes(
                 "deque" => Some("collections.deque"),
                 _ => None,
             };
-            drop(class);
-            if cls_name == "OrderedDict" {
-                pyrust_builtins::ordered_mapping::register_class(cls_rc);
-            }
-            match cls_name {
-                "Counter" => {
-                    let fromkeys = pyrust_builtins::classmethod::native_class_method_descriptor(
-                        Value::builtin_function("collections._counter_fromkeys"),
-                        cls_rc,
-                        "fromkeys",
-                    );
-                    cls_rc
-                        .borrow_mut()
-                        .attrs
-                        .insert("fromkeys".to_string(), fromkeys);
-                    register_canonical_collection_class(CanonicalCollectionKind::Counter, cls_rc);
-                    if let Some(chain) = chain_class {
-                        register_counter_chain_class(cls_rc, chain);
-                    }
-                }
-                "deque" => {
-                    {
-                        let mut class = cls_rc.borrow_mut();
-                        class.slots = Some(indexmap::IndexSet::new());
-                        class.attrs.insert(
-                            "maxlen".to_string(),
-                            pyrust_builtins::property::property(
-                                Value::builtin_function("collections.deque._get_maxlen"),
-                                Value::builtin_function("collections._deque_readonly_maxlen"),
-                                Value::builtin_function("collections._deque_readonly_maxlen"),
-                            ),
-                        );
-                    }
-                    register_canonical_collection_class(CanonicalCollectionKind::Deque, cls_rc);
-                }
-                "defaultdict" => {
-                    {
-                        let mut class = cls_rc.borrow_mut();
-                        class.slots = Some(indexmap::IndexSet::new());
-                        class.attrs.insert(
-                            "default_factory".to_string(),
-                            pyrust_builtins::property::property(
-                                Value::builtin_function(
-                                    "collections.defaultdict._get_default_factory",
-                                ),
-                                Value::builtin_function(
-                                    "collections.defaultdict._set_default_factory",
-                                ),
-                                Value::builtin_function(
-                                    "collections.defaultdict._del_default_factory",
-                                ),
-                            ),
-                        );
-                    }
-                    register_canonical_collection_class(
-                        CanonicalCollectionKind::DefaultDict,
-                        cls_rc,
-                    );
-                }
-                _ => {}
-            }
         }
+        match cls_name {
+            "OrderedDict" => pyrust_builtins::ordered_mapping::register_class(&cls_rc),
+            "Counter" => {
+                let fromkeys = pyrust_builtins::classmethod::native_class_method_descriptor(
+                    Value::builtin_function("collections._counter_fromkeys"),
+                    &cls_rc,
+                    "fromkeys",
+                );
+                cls_rc
+                    .borrow_mut()
+                    .attrs
+                    .insert("fromkeys".to_string(), fromkeys);
+                register_canonical_collection_class(CanonicalCollectionKind::Counter, &cls_rc);
+                if let Some(chain) = chain_class {
+                    register_counter_chain_class(&cls_rc, chain);
+                }
+            }
+            "deque" => {
+                {
+                    let mut class = cls_rc.borrow_mut();
+                    class.slots = Some(indexmap::IndexSet::new());
+                    class.attrs.insert(
+                        "maxlen".to_string(),
+                        pyrust_builtins::property::property(
+                            Value::builtin_function("collections.deque._get_maxlen"),
+                            Value::builtin_function("collections._deque_readonly_maxlen"),
+                            Value::builtin_function("collections._deque_readonly_maxlen"),
+                        ),
+                    );
+                }
+                register_canonical_collection_class(CanonicalCollectionKind::Deque, &cls_rc);
+            }
+            "defaultdict" => {
+                {
+                    let mut class = cls_rc.borrow_mut();
+                    class.slots = Some(indexmap::IndexSet::new());
+                    class.attrs.insert(
+                        "default_factory".to_string(),
+                        pyrust_builtins::property::property(
+                            Value::builtin_function("collections.defaultdict._get_default_factory"),
+                            Value::builtin_function("collections.defaultdict._set_default_factory"),
+                            Value::builtin_function("collections.defaultdict._del_default_factory"),
+                        ),
+                    );
+                }
+                register_canonical_collection_class(CanonicalCollectionKind::DefaultDict, &cls_rc);
+            }
+            _ => {}
+        }
+        cls_rc.borrow().bump_mutation_version();
     }
 }
 
@@ -278,31 +430,4 @@ fn native_deque_iterator_new(
         args.get(1..).unwrap_or_default(),
         kind == NativeIteratorClass::DequeReverse,
     )
-}
-
-fn ordered_dict_move_to_end(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
-        return Err(PyError::runtime(
-            "internal: OrderedDict.move_to_end bridge expected 3 positional arguments".to_string(),
-        ));
-    }
-
-    let last = interp.truthy_value(&args[2].value)?;
-    let key_value = args[1].value.clone();
-    let backing = coerce_subclass_backing(&args[0].value, &[])
-        .filter(Value::is_dict)
-        .ok_or_else(|| {
-            PyError::runtime(
-                "internal: OrderedDict.move_to_end receiver has no dict backing".to_string(),
-            )
-        })?;
-    let Some((from, _)) = interp.dict_lookup_value(&backing, &key_value)? else {
-        return Err(PyError::key_error(key_value));
-    };
-    let len = backing.dict_len().ok_or_else(|| {
-        PyError::runtime("internal: OrderedDict.move_to_end backing is not a dict".to_string())
-    })?;
-    let to = if last { len - 1 } else { 0 };
-    backing.dict_move_index(from, to)?;
-    Ok(Value::none())
 }

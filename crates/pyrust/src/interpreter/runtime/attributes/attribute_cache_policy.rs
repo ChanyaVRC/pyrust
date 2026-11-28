@@ -54,6 +54,8 @@ pub(crate) enum ReadAttributeCachePlan {
     /// Exact built-in `property` with a plain Python-function getter (`fget`),
     /// issue #3382.
     Property(Value),
+    /// Registered tuple item descriptor reading `instance[index]`.
+    TupleItem(usize),
 }
 
 /// Resolution shape that a `CallMethod` inline cache may safely retain.
@@ -123,6 +125,14 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         && instance.attrs.get_member_slot(slot_id).is_some()
     {
         return ReadAttributeCachePlan::Slot(slot_id);
+    }
+
+    // A tuple item descriptor is a data descriptor (it wins over the instance
+    // `__dict__`) whose read never runs Python code.
+    if let Some(class_attr) = lookup_class_attr(&instance.class, name)
+        && let Some(index) = pyrust_builtins::tuple_getter::index_of(&class_attr)
+    {
+        return ReadAttributeCachePlan::TupleItem(index);
     }
 
     // `property` is a data descriptor, so it wins over the instance `__dict__`

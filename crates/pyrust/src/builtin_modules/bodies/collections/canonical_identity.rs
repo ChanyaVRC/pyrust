@@ -13,6 +13,9 @@ struct CanonicalCollectionClasses {
     counters: Vec<Weak<RefCell<PyClass>>>,
     defaultdicts: Vec<Weak<RefCell<PyClass>>>,
     deques: Vec<Weak<RefCell<PyClass>>>,
+    user_dicts: Vec<Weak<RefCell<PyClass>>>,
+    user_lists: Vec<Weak<RefCell<PyClass>>>,
+    user_strings: Vec<Weak<RefCell<PyClass>>>,
     /// `collections` imports `itertools.chain` once per module generation.
     /// Preserve that association so reloading only `itertools` does not
     /// retroactively change the class returned by this generation's
@@ -33,6 +36,9 @@ enum CanonicalCollectionKind {
     Counter,
     DefaultDict,
     Deque,
+    UserDict,
+    UserList,
+    UserString,
 }
 
 // Thread-local justification:
@@ -48,6 +54,9 @@ pyrust_core::gil_local! {
             counters: Vec::new(),
             defaultdicts: Vec::new(),
             deques: Vec::new(),
+            user_dicts: Vec::new(),
+            user_lists: Vec::new(),
+            user_strings: Vec::new(),
             counter_chain_classes: Vec::new(),
         }) };
 }
@@ -58,8 +67,27 @@ impl CanonicalCollectionClasses {
             CanonicalCollectionKind::Counter => &mut self.counters,
             CanonicalCollectionKind::DefaultDict => &mut self.defaultdicts,
             CanonicalCollectionKind::Deque => &mut self.deques,
+            CanonicalCollectionKind::UserDict => &mut self.user_dicts,
+            CanonicalCollectionKind::UserList => &mut self.user_lists,
+            CanonicalCollectionKind::UserString => &mut self.user_strings,
         }
     }
+}
+
+/// Whether `class` is exactly one generation's canonical class of `kind`
+/// (`self.__class__ is UserDict`).
+fn is_canonical_collection_class(
+    class: &Rc<RefCell<PyClass>>,
+    kind: CanonicalCollectionKind,
+) -> bool {
+    CANONICAL_COLLECTION_CLASSES.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let classes = registry.classes_mut(kind);
+        classes.retain(|registered| registered.strong_count() > 0);
+        classes
+            .iter()
+            .any(|canonical| canonical.as_ptr() == Rc::as_ptr(class))
+    })
 }
 
 fn register_canonical_collection_class(

@@ -396,7 +396,13 @@ pub mod _collections {
         copy_selected_from(
             interp,
             "collections",
-            &["deque", "defaultdict", "OrderedDict", "_deque_iterator"],
+            &[
+                "deque",
+                "defaultdict",
+                "OrderedDict",
+                "_deque_iterator",
+                "_tuplegetter",
+            ],
             module,
         )
     }

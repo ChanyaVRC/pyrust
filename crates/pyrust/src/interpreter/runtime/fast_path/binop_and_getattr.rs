@@ -375,6 +375,30 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Tuple item descriptor read (`namedtuple` fields): a data
+                // descriptor whose `__get__` is `instance[index]` on the tuple
+                // storage.  A non-tuple receiver or an out-of-range index
+                // misses, and the slow path raises.
+                Some(AttrCacheEntry::TupleItem(entry)) => {
+                    if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
+                        let inst = inst_rc.borrow();
+                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
+                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
+                            inst.class.borrow().mutation_version.get(),
+                            entry.class_version,
+                            entry.epoch,
+                        );
+                        let item = match inst.attrs.builtin_data().map(Value::kind) {
+                            Some(ValueKind::Tuple(items)) if same_class && stamp_ok => {
+                                items.get(entry.index).cloned()
+                            }
+                            _ => None,
+                        };
+                        item.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 Some(AttrCacheEntry::NativeClassMethod(entry)) => {
                     if let ValueKind::PyClass(class) = regs[obj as usize].kind() {
                         let same_class = Rc::as_ptr(class) == entry.class_ptr.as_ptr();

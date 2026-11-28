@@ -199,6 +199,13 @@ pub(crate) fn call_descriptor_get(
     if pyrust_builtins::cached_property::is_cached_property(descriptor) {
         return eval_cached_property(interp, descriptor, instance);
     }
+    // Tuple item descriptor on a tuple receiver: `instance[index]` straight
+    // from the storage (anything else takes the descriptor's own `__get__`).
+    if let Some(index) = pyrust_builtins::tuple_getter::index_of(descriptor)
+        && let Some(item) = pyrust_builtins::tuple_getter::tuple_item(&instance, index)
+    {
+        return Ok(item);
+    }
     // General user-defined descriptor: look up __get__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = descriptor.kind() {
         let desc_class = Rc::clone(&inst.borrow().class);

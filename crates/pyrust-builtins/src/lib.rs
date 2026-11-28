@@ -36,6 +36,7 @@ pub mod string;
 pub mod super_bound_builtin;
 pub mod traceback;
 pub mod tuple;
+pub mod tuple_getter;
 pub mod type_call_wrapper;
 pub mod typing_marker;
 pub mod unbound_method_descriptor;
