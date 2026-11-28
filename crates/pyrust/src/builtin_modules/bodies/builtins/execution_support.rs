@@ -340,6 +340,36 @@ fn extract_ast_linenos(interp: &mut Interpreter, node: &Value, mode: &str) -> Ve
     out
 }
 
+/// The `CO_FUTURE_*` bits that the `from __future__ import ...` statements
+/// opening `program` (after an optional docstring) switch on, as CPython's
+/// `_PyFuture_FromAST` collects them into the code object's `co_flags`.
+fn source_future_flags(program: &[crate::ast::Stmt]) -> i64 {
+    // Every other feature is already in force (`future_check_features` skips
+    // them), so only these two leave a trace in `co_flags`.
+    const FEATURES: &[(&str, i64)] = &[("barry_as_FLUFL", 0x40_0000), ("annotations", 0x100_0000)];
+    let future = pyrust_core::Symbol::intern("__future__");
+    let mut flags = 0;
+    let mut rest = program;
+    if let [crate::ast::Stmt::Expr(crate::ast::Expr::Str(_)), tail @ ..] = rest {
+        rest = tail;
+    }
+    for stmt in rest {
+        let crate::ast::Stmt::ImportFrom { module, names } = stmt else {
+            break;
+        };
+        if *module != future {
+            break;
+        }
+        for (name, _) in names {
+            let name = name.as_str();
+            if let Some((_, flag)) = FEATURES.iter().find(|(feature, _)| *feature == name) {
+                flags |= flag;
+            }
+        }
+    }
+    flags
+}
+
 /// Detect whether the active caller scope has `from __future__ import annotations`
 /// active (for `compile(..., dont_inherit=False)`).
 fn calling_frame_has_future_annotations(interp: &mut Interpreter) -> bool {

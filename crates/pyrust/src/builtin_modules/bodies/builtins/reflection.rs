@@ -596,10 +596,21 @@ pyrust_module! {
         #[default(OptionalArg::Omitted)] dont_inherit: OptValueRef,
         #[default(OptionalArg::Omitted)] optimize: OptValueRef,
     ) -> Result<Value> {
+        const PYCF_DONT_IMPLY_DEDENT: i64 = 0x0200;
         const PYCF_ONLY_AST: i64 = 0x0400;
         const PYCF_TYPE_COMMENTS: i64 = 0x1000;
         const PYCF_ALLOW_TOP_LEVEL_AWAIT: i64 = 0x2000;
+        const PYCF_ALLOW_INCOMPLETE_INPUT: i64 = 0x4000;
         const CO_FUTURE_ANNOTATIONS: i64 = 0x100_0000;
+        // The `__future__` feature bits (`CO_FUTURE_*`) a code object carries.
+        const FUTURE_FLAGS_MASK: i64 = 0x2_0000 // CO_FUTURE_DIVISION
+            | 0x4_0000 // CO_FUTURE_ABSOLUTE_IMPORT
+            | 0x8_0000 // CO_FUTURE_WITH_STATEMENT
+            | 0x10_0000 // CO_FUTURE_PRINT_FUNCTION
+            | 0x20_0000 // CO_FUTURE_UNICODE_LITERALS
+            | 0x40_0000 // CO_FUTURE_BARRY_AS_BDFL
+            | 0x80_0000 // CO_FUTURE_GENERATOR_STOP
+            | CO_FUTURE_ANNOTATIONS;
         // All recognised CPython 3.12 compiler & __future__ flags.
         const KNOWN_FLAGS_MASK: i64 = 0x0010 // CO_NESTED
             | 0x0100 // PyCF_SOURCE_IS_UTF8
@@ -816,6 +827,34 @@ pyrust_module! {
             (text, Vec::new())
         };
 
+        // `PyCF_ALLOW_INCOMPLETE_INPUT`: input that ends where more text could
+        // still complete it raises `SyntaxError("incomplete input")` rather
+        // than the ordinary diagnostic (`codeop`, `code` and the REPL rely on
+        // it); `PyCF_DONT_IMPLY_DEDENT` keeps `single` input without a final
+        // newline from closing its open blocks by itself.
+        if (flags_int & PYCF_ALLOW_INCOMPLETE_INPUT) != 0
+            && !source_is_ast
+            && crate::interpreter::is_incomplete_input(
+                &source_text,
+                mode_str,
+                (flags_int & PYCF_DONT_IMPLY_DEDENT) != 0,
+            )
+        {
+            return Err(crate::interpreter::incomplete_input_error(
+                &source_text,
+                &compile_filename,
+            ));
+        }
+        if (flags_int & PYCF_DONT_IMPLY_DEDENT) != 0
+            && !source_is_ast
+            && crate::interpreter::needs_implied_dedent(&source_text, mode_str)
+        {
+            return Err(crate::interpreter::unclosed_block_error(
+                &source_text,
+                &compile_filename,
+            ));
+        }
+
         let inject_future_annotations = |program: &mut Vec<crate::ast::Stmt>,
                                          linenos: &mut Vec<u32>| {
             if !future_annotations {
@@ -856,11 +895,10 @@ pyrust_module! {
             optimize: effective_optimize,
             allow_top_level_await,
         };
-        let extra_co_flags = if future_annotations {
-            CO_FUTURE_ANNOTATIONS
-        } else {
-            0
-        };
+        // `__future__` feature bits already in force (flags passed in, or inherited
+        // from the calling frame) end up in `co_flags`; statements in the source
+        // add theirs below.
+        let base_co_flags = flags_int & FUTURE_FLAGS_MASK;
 
         match mode_str {
             "exec" => {
@@ -873,6 +911,7 @@ pyrust_module! {
                         }
                     }
                 }
+                let extra_co_flags = base_co_flags | source_future_flags(&program);
                 inject_future_annotations(&mut program, &mut linenos);
                 let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let global_names = crate::interpreter::collect_global_names(&program);
@@ -930,7 +969,7 @@ pyrust_module! {
                     code,
                     crate::interpreter::CodeMode::Eval,
                     local_index,
-                    extra_co_flags,
+                    base_co_flags,
                 ))
             }
             "single" => {
@@ -943,6 +982,7 @@ pyrust_module! {
                         }
                     }
                 }
+                let extra_co_flags = base_co_flags | source_future_flags(&program);
                 inject_future_annotations(&mut program, &mut linenos);
                 let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let global_names = crate::interpreter::collect_global_names(&program);
