@@ -30,6 +30,10 @@ struct ClassBodyExecution {
     attrs: IndexMap<String, Value>,
     class_env: EnvRef,
     annotation_scopes: Vec<Weak<RefCell<Environment>>>,
+    /// `(name, Some(value))` for every store and `(name, None)` for every
+    /// deletion the body executed, in order, when the caller asked for it (a
+    /// custom `__prepare__` mapping); `None` otherwise.
+    store_log: Option<Vec<(String, Option<Value>)>>,
 }
 
 include!("classes/primitive_layout.rs");

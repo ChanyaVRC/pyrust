@@ -23,10 +23,11 @@ mod value_protocols {
 }
 pub(crate) use value_protocols::{
     BUF_FULL_RO, acquire_buffer_view, acquire_writable_buffer, coerce_numeric,
-    coerce_subclass_backing, extract_buffer_bytes, lookup_value_special_method,
-    normalize_complex_slot_result, normalize_float_slot_result, normalize_int_slot_result,
-    release_memoryview_with_interp, slot_is_callable, slot_is_descriptor, slot_is_dispatchable,
-    slot_supports_descriptor_get, try_extract_buffer_bytes,
+    coerce_subclass_backing, extract_buffer_bytes, is_primitive_builtin_slot,
+    lookup_value_special_method, normalize_complex_slot_result, normalize_float_slot_result,
+    normalize_int_slot_result, release_memoryview_with_interp, slot_is_callable,
+    slot_is_descriptor, slot_is_dispatchable, slot_supports_descriptor_get,
+    try_extract_buffer_bytes,
 };
 use value_protocols::{coerce_operand_backing, is_not_implemented};
 
@@ -314,7 +315,8 @@ mod standard_streams {
 mod truthiness {
     use super::{
         Interpreter, Rc, Result, Value, ValueKind, builtin_data_backing, coerce_numeric,
-        invoke_class_method, lookup_class_attr, metaclass_dunder_for_call,
+        invoke_class_method, is_primitive_builtin_slot, lookup_class_attr,
+        metaclass_dunder_for_call,
     };
     include!("runtime/truthiness.rs");
 }

@@ -19,6 +19,7 @@ impl Interpreter {
         proto_global_names: Rc<HashSet<String>>,
         proto_nonlocal_names: Rc<HashSet<String>>,
         orig_bases: Option<Vec<Value>>,
+        class_docstring: Option<String>,
     ) -> Result<Value> {
         // 1. ns = metaclass.__prepare__(name, bases, **kwds).  __prepare__ is a
         //    classmethod resolved via the metaclass; `type.__prepare__` returns
@@ -45,11 +46,14 @@ impl Interpreter {
             Err(e) => return Err(e),
         };
 
-        // 2. Run the class body and collect its ordered assignments.
+        // 2. Run the class body and collect its ordered assignments.  A custom
+        //    mapping (anything but an exact dict) also gets the full store
+        //    log, so a name bound twice reaches its `__setitem__` twice.
         let ClassBodyExecution {
             attrs,
             class_env: class_env_rc,
             annotation_scopes,
+            store_log,
         } = self.run_class_body(
             &class_code,
             &local_index,
@@ -57,6 +61,7 @@ impl Interpreter {
             &proto_qualname,
             proto_global_names,
             proto_nonlocal_names,
+            !namespace.is_dict(),
         )?;
 
         // 3. Populate the namespace in CPython's order: `__module__` first,
@@ -68,11 +73,43 @@ impl Interpreter {
             self.namespace_set_item(&namespace, "__module__", module_val.clone())?;
         }
         self.namespace_set_item(&namespace, "__qualname__", Value::string(proto_qualname))?;
-        for (k, v) in &attrs {
-            if k == "__module__" {
-                continue;
+        // The docstring is the body's first assignment in CPython
+        // (`__doc__ = '...'`), so the namespace sees it before the members.
+        if let Some(doc) = class_docstring {
+            self.namespace_set_item(&namespace, "__doc__", Value::string(doc))?;
+        }
+        match store_log.filter(|log| log_rebinds_a_name(log)) {
+            // Replay every store and deletion in execution order (CPython
+            // calls the mapping once per statement), then any attribute the
+            // log did not see (pre-seeded slots, `locals()` writes) in
+            // namespace order.
+            Some(log) => {
+                let mut replayed: HashSet<&str> = HashSet::new();
+                for (k, v) in &log {
+                    if matches!(k.as_str(), "__module__" | "__qualname__") {
+                        continue;
+                    }
+                    replayed.insert(k.as_str());
+                    match v {
+                        Some(v) => self.namespace_set_item(&namespace, k, v.clone())?,
+                        None => self.namespace_del_item(&namespace, k)?,
+                    }
+                }
+                for (k, v) in &attrs {
+                    if k == "__module__" || replayed.contains(k.as_str()) {
+                        continue;
+                    }
+                    self.namespace_set_item(&namespace, k, v.clone())?;
+                }
             }
-            self.namespace_set_item(&namespace, k, v.clone())?;
+            None => {
+                for (k, v) in &attrs {
+                    if k == "__module__" {
+                        continue;
+                    }
+                    self.namespace_set_item(&namespace, k, v.clone())?;
+                }
+            }
         }
 
         // PEP 560: when any base went through `__mro_entries__`, record the
@@ -114,6 +151,17 @@ impl Interpreter {
             .namespace_values_mut()
             .insert("__class__", result.clone());
         Ok(result)
+    }
+
+    /// `del ns[key]` on a class-body namespace mapping returned by
+    /// `__prepare__`, through the full subscript-deletion protocol so a
+    /// custom mapping's `__delitem__` observes it.
+    fn namespace_del_item(&mut self, ns: &Value, key: &str) -> Result<()> {
+        let mut scratch = [ns.clone(), Value::string(key)];
+        // SAFETY: `scratch` outlives the call and nothing else aliases it;
+        // `exec_delete_item` only reads registers 0 (object) and 1 (key).
+        let mut regs = unsafe { RegSlice::from_raw(scratch.as_mut_ptr(), scratch.len()) };
+        self.exec_delete_item(&mut regs, 0, 0, 1)
     }
 
     /// Set `ns[key] = value` on a class-body namespace mapping returned by
@@ -161,6 +209,9 @@ impl Interpreter {
 
     /// Run a class body and return its assembled attrs dict plus the class env
     /// (so the caller can seed `__class__` after the class object exists).
+    /// `log_stores` also records every store in execution order
+    /// ([`ClassBodyExecution::store_log`]).
+    #[allow(clippy::too_many_arguments)]
     fn run_class_body(
         &mut self,
         class_code: &Rc<crate::bytecode::FnCode>,
@@ -169,6 +220,7 @@ impl Interpreter {
         proto_qualname: &str,
         proto_global_names: Rc<HashSet<String>>,
         proto_nonlocal_names: Rc<HashSet<String>>,
+        log_stores: bool,
     ) -> Result<ClassBodyExecution> {
         let num_class_regs = class_code.num_regs as usize;
         let mut class_regs: RegsBuf = smallvec![Value::unset(); num_class_regs];
@@ -212,6 +264,7 @@ impl Interpreter {
             qualname_slot,
             class_display_name.clone(),
             class_code.filename.clone(),
+            log_stores,
         );
 
         // Push a class env so methods capture __class__ (zero-arg super), and a
@@ -269,7 +322,7 @@ impl Interpreter {
             .class_store_order
             .pop()
             .expect("class_store_order stack popped to empty");
-        let (annotation_scopes, live_namespace) = self.pop_class_annotation_scopes();
+        let (annotation_scopes, live_namespace, store_log) = self.pop_class_annotation_scopes();
         if let Err(err) = body_result {
             drop(class_regs);
             self.finish_pop_vm_frame_view();
@@ -282,12 +335,38 @@ impl Interpreter {
         );
         drop(class_regs);
         self.finish_pop_vm_frame_view();
+        let store_log = store_log.map(|log| {
+            let mut slot_to_name: Vec<Option<&String>> = vec![None; num_class_regs];
+            for (name, &slot) in local_index.iter() {
+                if let Some(target) = slot_to_name.get_mut(slot as usize) {
+                    *target = Some(name);
+                }
+            }
+            log.into_iter()
+                .filter_map(|(slot, value)| {
+                    slot_to_name
+                        .get(slot as usize)
+                        .copied()
+                        .flatten()
+                        .map(|name| (name.clone(), value))
+                })
+                .collect()
+        });
         Ok(ClassBodyExecution {
             attrs,
             class_env: class_env_rc,
             annotation_scopes,
+            store_log,
         })
     }
+}
+
+/// Whether a class-body store log binds some name more than once or deletes
+/// one — the only cases where replaying it differs from the final namespace.
+fn log_rebinds_a_name(log: &[(String, Option<Value>)]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(log.len());
+    log.iter()
+        .any(|(name, value)| value.is_none() || !seen.insert(name.as_str()))
 }
 
 /// Convert a materialized class-frame namespace into the runtime's string-keyed

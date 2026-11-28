@@ -250,6 +250,7 @@ impl Interpreter {
                 proto_global_names,
                 proto_nonlocal_names,
                 orig_bases,
+                class_docstring,
             );
         }
 
@@ -258,6 +259,7 @@ impl Interpreter {
             mut attrs,
             class_env: class_env_rc,
             annotation_scopes,
+            store_log: _,
         } = self.run_class_body(
             &class_code,
             &local_index,
@@ -265,6 +267,7 @@ impl Interpreter {
             &proto_qualname,
             proto_global_names,
             proto_nonlocal_names,
+            false,
         )?;
 
         // Adjust the attrs dict per CPython's type_new rules, returning the
@@ -399,6 +402,7 @@ impl Interpreter {
         let proto_qualname = proto.qualname.to_string();
         let proto_global_names = Rc::clone(&proto.global_names);
         let proto_nonlocal_names = Rc::clone(&proto.nonlocal_names);
+        let class_docstring = proto.docstring.clone();
         let class_kwarg_names = proto.class_kwarg_names.clone();
         let mut class_cells = CellsBuf::with_capacity(proto.closure_capture_map.len());
         if !proto.closure_capture_map.is_empty() {
@@ -452,6 +456,7 @@ impl Interpreter {
             proto_global_names,
             proto_nonlocal_names,
             orig_bases,
+            class_docstring,
         )
     }
 }

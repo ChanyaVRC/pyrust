@@ -315,7 +315,7 @@ impl Interpreter {
         // primitive value.  Pass the coerced value so `eval_binary` inside the
         // dunder doesn't re-dispatch to the same method on the still-wrapped
         // PyInstance (infinite loop).
-        let self_val = if matches!(m.kind(), ValueKind::BuiltinFunction(_)) {
+        let self_val = if is_primitive_builtin_slot(&m) {
             coerce_numeric(owner)
         } else {
             Value::py_instance(Rc::clone(inst))
@@ -354,7 +354,7 @@ impl Interpreter {
                 }
                 // BuiltinFunction dunders operate on the backing primitive value;
                 // pass the coerced value so they don't reject the PyInstance wrapper.
-                let self_val = if matches!(m.kind(), ValueKind::BuiltinFunction(_)) {
+                let self_val = if is_primitive_builtin_slot(&m) {
                     coerce_numeric(val)
                 } else {
                     Value::py_instance(Rc::clone(inst))

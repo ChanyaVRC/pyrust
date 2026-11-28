@@ -23,7 +23,7 @@ impl Interpreter {
                 let class = Rc::clone(&inst_rc.borrow().class);
                 // Try __bool__ first.
                 if let Some(method_val) = lookup_class_attr(&class, "__bool__") {
-                    let self_val = if matches!(method_val.kind(), ValueKind::BuiltinFunction(_)) {
+                    let self_val = if is_primitive_builtin_slot(&method_val) {
                         coerce_numeric(value)
                     } else {
                         Value::py_instance(Rc::clone(&inst_rc))
@@ -33,7 +33,7 @@ impl Interpreter {
                 }
                 // Fall back to __len__.
                 if let Some(method_val) = lookup_class_attr(&class, "__len__") {
-                    let self_val = if matches!(method_val.kind(), ValueKind::BuiltinFunction(_)) {
+                    let self_val = if is_primitive_builtin_slot(&method_val) {
                         coerce_numeric(value)
                     } else {
                         Value::py_instance(Rc::clone(&inst_rc))

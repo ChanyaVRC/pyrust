@@ -189,6 +189,16 @@ pub(crate) fn normalize_complex_slot_result(result: &Value) -> Option<Value> {
     }
 }
 
+/// Whether an implicit dunder slot resolved on a builtin-subclass instance is
+/// a primitive type's own slot registration (`int.__radd__`, `str.__len__`),
+/// which operates on the instance's backing primitive.  A module-defined
+/// native method (`enum.Flag.__or__`, registered as `module.Class.method`)
+/// is ordinary Python-level behaviour and receives the instance itself.
+#[inline]
+pub(crate) fn is_primitive_builtin_slot(method: &Value) -> bool {
+    matches!(method.kind(), ValueKind::BuiltinFunction(name) if name.matches('.').count() < 2)
+}
+
 pub(crate) fn coerce_numeric(v: &Value) -> Value {
     // Extract via kind() in a scope so the borrow is dropped before we
     // clone `v` in the fallthrough — #450 made `kind()`'s borrow

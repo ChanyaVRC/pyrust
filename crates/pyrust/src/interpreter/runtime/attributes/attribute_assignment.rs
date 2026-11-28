@@ -432,7 +432,38 @@ impl Interpreter {
     }
 
     /// `Cls.name = value` for a `PyClass` target. Split out of `assign_attr`.
+    ///
+    /// A metaclass that overrides `__setattr__` (CPython's `type(cls)
+    /// .__setattr__(cls, name, value)` slot, e.g. `enum.EnumType`) intercepts
+    /// the assignment first; the override reaches the default behaviour
+    /// through `type.__setattr__` ([`Self::assign_attr_class_raw`]).
     fn assign_attr_class(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        name: &str,
+        value: Value,
+    ) -> Result<()> {
+        if let Some(hook) = metaclass_dunder(class, "__setattr__") {
+            return invoke_class_method(
+                self,
+                hook,
+                Value::py_class(Rc::clone(class)),
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::string(name),
+                    },
+                    ExpandedCallArg { name: None, value },
+                ],
+            )
+            .map(|_| ());
+        }
+        self.assign_attr_class_raw(class, name, value)
+    }
+
+    /// `type.__setattr__(cls, name, value)`: the default class attribute
+    /// assignment, without consulting a metaclass `__setattr__` override.
+    pub(crate) fn assign_attr_class_raw(
         &mut self,
         class: &Rc<RefCell<PyClass>>,
         name: &str,

@@ -332,6 +332,17 @@ pyrust_core::gil_local! {
             "__prepare__".to_string(),
             Value::builtin_function("type.__prepare__"),
         );
+        // `type.__setattr__` / `type.__delattr__` are the default class
+        // attribute slots; a metaclass override (`enum.EnumType`) chains to
+        // them through `super()` without re-dispatching to itself.
+        attrs.insert(
+            "__setattr__".to_string(),
+            Value::builtin_function("type.__setattr__"),
+        );
+        attrs.insert(
+            "__delattr__".to_string(),
+            Value::builtin_function("type.__delattr__"),
+        );
         // PEP 585: `type` is subscriptable (`type[int]` → `types.GenericAlias`)
         // in CPython 3.9+.  Unlike `list`/`dict`/…, CPython does NOT expose a
         // `__class_getitem__` attribute on `type` (`hasattr(type,

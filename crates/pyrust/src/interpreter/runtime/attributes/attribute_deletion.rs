@@ -434,7 +434,33 @@ impl Interpreter {
     }
 
     /// `del Cls.name` for a `PyClass` target. Split out of `delete_attr`.
+    /// `del Cls.name`: a metaclass `__delattr__` override (CPython's
+    /// `type(cls).__delattr__(cls, name)` slot, e.g. `enum.EnumType`) runs
+    /// first; it reaches the default through `type.__delattr__`
+    /// ([`Self::delete_attr_class_raw`]).
     fn delete_attr_kind_class(&mut self, class: &Rc<RefCell<PyClass>>, name: &str) -> Result<()> {
+        if let Some(hook) = metaclass_dunder(class, "__delattr__") {
+            return invoke_class_method(
+                self,
+                hook,
+                Value::py_class(Rc::clone(class)),
+                &[ExpandedCallArg {
+                    name: None,
+                    value: Value::string(name),
+                }],
+            )
+            .map(|_| ());
+        }
+        self.delete_attr_class_raw(class, name)
+    }
+
+    /// `type.__delattr__(cls, name)`: the default class attribute deletion,
+    /// without consulting a metaclass `__delattr__` override.
+    pub(crate) fn delete_attr_class_raw(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        name: &str,
+    ) -> Result<()> {
         // Provider-tagged immutable native types use the same diagnostic for
         // deletion as assignment.
         if let Some(error) =
