@@ -537,6 +537,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _signal::native_doc(registry_key))
         .or_else(|| collections::native_doc(registry_key))
         .or_else(|| mimetypes::native_doc(registry_key))
+        .or_else(|| timeit::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -995,12 +996,13 @@ pyrust_builtin_modules! {
     "unittest.mock" as unittest_mock @inject,
     doctest @inject,
     // `timeit`, `opcode`, and `dis` (issue #3227): Python 3.12 benchmarking
-    // (`Timer`, `timeit`, `repeat`, `main`), Python 3.12 bytecode opcode
+    // (`Timer`, `timeit`, `repeat`, `main`; `timeit` is 100% native Rust in
+    // `timeit.rs`, issue #3514, no Python injection), Python 3.12 bytecode opcode
     // metadata and `stack_effect`, and bytecode disassembly (`Instruction`,
     // `Positions`, `Bytecode`, `dis`, `distb`, `disassemble`,
     // `get_instructions`, `show_code`, `code_info`, `pretty_flags`,
     // `findlabels`, `findlinestarts`).
-    timeit @inject,
+    timeit,
     opcode,
     dis @inject,
     // `codeop`, `code`, and `rlcompleter` (issue #3228): Python 3.12
