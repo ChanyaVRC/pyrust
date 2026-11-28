@@ -323,6 +323,7 @@ macro_rules! pyrust_builtin_modules {
                 "bz2" => return bz2::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
+                "http" => return http::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
@@ -909,7 +910,8 @@ pyrust_builtin_modules! {
     signal,
     _signal,
     // `http`, `http.client`, `http.server`, and `http.cookies` (issue #3207;
-    // `http.cookies` is 100% native Rust in `http_cookies.rs`, issue #3478):
+    // `http.cookies` is 100% native Rust in `http_cookies.rs`, issue #3478;
+    // `http` itself is 100% native Rust in `http.rs`, issue #3507):
     // Python 3.12 HTTP enums (`HTTPStatus`, `HTTPMethod`), HTTP/1.1 client,
     // socket-backed HTTP server and static file handler, and RFC cookie
     // serialization/parsing.
@@ -917,7 +919,7 @@ pyrust_builtin_modules! {
     "http.server" as http_server @inject,
     "http.cookies" as http_cookies,
     "http.cookiejar" as http_cookiejar,
-    http @inject,
+    http,
     // `email` (`email.utils`, `email.header`, `email.policy`, `email.message`,
     // `email.parser`) and `mimetypes` (issue #3211), plus all remaining 19
     // native-Rust `email.*` submodules and `mailbox` (issue #3257).
