@@ -536,6 +536,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| bz2::native_doc(registry_key))
         .or_else(|| _signal::native_doc(registry_key))
         .or_else(|| collections::native_doc(registry_key))
+        .or_else(|| mimetypes::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -923,7 +924,8 @@ pyrust_builtin_modules! {
     "http.cookiejar" as http_cookiejar,
     http,
     // `email` (`email.utils`, `email.header`, `email.policy`, `email.message`,
-    // `email.parser`) and `mimetypes` (issue #3211), plus all remaining 19
+    // `email.parser`) and `mimetypes` (issues #3211, #3513; `mimetypes` is 100%
+    // native Rust in `mimetypes.rs`, no Python injection), plus all remaining 19
     // native-Rust `email.*` submodules and `mailbox` (issue #3257).
     "email.errors" as email_errors,
     "email.base64mime" as email_base64mime,
@@ -951,7 +953,7 @@ pyrust_builtin_modules! {
     "email.parser" as email_parser @inject,
     email @inject,
     mailbox,
-    mimetypes @inject,
+    mimetypes,
     // `pyexpat`, `xml.parsers.expat`, `xml.sax.*`, `xml.dom.*`, and
     // `xml.etree.*` (issues #3210, #3260): 100% pure-Rust streaming XML/Expat
     // parser, SAX2 drivers/utilities, W3C DOM (minidom/pulldom/expatbuilder),
