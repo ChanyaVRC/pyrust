@@ -835,7 +835,7 @@ pyrust_builtin_modules! {
     // `importlib`, `importlib.machinery`, `importlib.util`, `importlib.abc`,
     // `importlib.resources` (`.abc`, `.readers`, `.simple`), `importlib.readers`,
     // `importlib.simple`, `importlib.metadata`, and `_frozen_importlib*`
-    // (issues #3189, #3244, #3493). All but `importlib` itself are 100% native
+    // (issues #3189, #3244, #3493, #3505). All of them are 100% native
     // Rust (no `@inject`).
     "importlib.machinery" as importlib_machinery,
     "importlib.util" as importlib_util,
@@ -847,7 +847,7 @@ pyrust_builtin_modules! {
     "importlib.simple" as importlib_simple,
     "importlib.abc" as importlib_abc,
     "importlib.metadata" as importlib_metadata,
-    importlib @inject,
+    importlib,
     _frozen_importlib,
     _frozen_importlib_external,
     // `weakref` (issue #3190): weak references (`ref`/`ReferenceType`),
