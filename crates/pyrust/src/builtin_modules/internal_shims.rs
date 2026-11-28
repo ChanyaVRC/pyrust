@@ -1059,12 +1059,6 @@ define_reexport_shims! {
         }
     },
 
-    _bz2 {
-        init(interp, module) {
-            copy_selected_from(interp, "bz2", &["BZ2Compressor", "BZ2Decompressor"], module)
-        }
-    },
-
     _lzma {
         init(interp, module) {
             copy_all_from(interp, "lzma", module)
@@ -1221,7 +1215,6 @@ register_shim_dispatch!(
     _sha2,
     _sha3,
     _blake2,
-    _bz2,
     _lzma,
     _sqlite3,
     _elementtree,
