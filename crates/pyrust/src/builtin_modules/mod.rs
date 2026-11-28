@@ -323,6 +323,7 @@ macro_rules! pyrust_builtin_modules {
                 "bz2" => return bz2::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
+                "uuid" => return uuid::post_load_init(interp, module),
                 "http" => return http::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
@@ -786,9 +787,10 @@ pyrust_builtin_modules! {
     // `cmath` (issue #3185): native complex mathematical functions, constants,
     // and C99 Annex G branch-cut / special-value handling in `cmath.rs`.
     cmath,
-    // `uuid` (issue #3185): pure-Python RFC 4122 UUID objects and v1/v3/v4/v5
-    // generators injected from `uuid_py.py`.
-    uuid @inject,
+    // `uuid` (issues #3185, #3508): 100% native Rust in `bodies/uuid.rs` —
+    // RFC 4122 `UUID` objects, `SafeUUID`, and the v1/v3/v4/v5 generators,
+    // no Python injection.
+    uuid,
     // `calendar` (issue #3185): pure-Python calendar utilities, `Day`/`Month`
     // IntEnums, `Calendar`, `TextCalendar`, and `HTMLCalendar` injected from
     // `calendar_py.py`.

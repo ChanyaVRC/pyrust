@@ -270,6 +270,20 @@ pub(crate) fn md5_hexdigest(data: &[u8]) -> String {
     hex_encode(&state.digest())
 }
 
+/// Compute a one-shot MD5 digest in native Rust (`uuid.uuid3`).
+pub(crate) fn md5_digest(data: &[u8]) -> Vec<u8> {
+    let mut state = HashState::from_name("md5").expect("md5 hash algorithm must exist");
+    state.update(data);
+    state.digest()
+}
+
+/// Compute a one-shot SHA-1 digest in native Rust (`uuid.uuid5`).
+pub(crate) fn sha1_digest(data: &[u8]) -> Vec<u8> {
+    let mut state = HashState::from_name("sha1").expect("sha1 hash algorithm must exist");
+    state.update(data);
+    state.digest()
+}
+
 // ── Buffer & integer extraction helpers ──────────────────────────────────────
 
 fn type_error(msg: impl Into<String>) -> PyError {
