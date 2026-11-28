@@ -267,7 +267,7 @@ fn try_set_attr(
 }
 
 /// `raise <error> from None`.
-fn from_none(interp: &mut Interpreter, error: PyError) -> PyError {
+pub(crate) fn from_none(interp: &mut Interpreter, error: PyError) -> PyError {
     let Ok(exception) = interp.materialize_pyerror(error) else {
         return PyError::runtime("importlib.util: could not build exception".to_string());
     };
@@ -332,14 +332,14 @@ fn util_class(interp: &mut Interpreter, name: &str) -> Result<Rc<RefCell<PyClass
 }
 
 /// `name in sys.modules`.
-fn in_sys_modules(interp: &mut Interpreter, name: &Value) -> Result<bool> {
+pub(crate) fn in_sys_modules(interp: &mut Interpreter, name: &Value) -> Result<bool> {
     let modules = sys_attr(interp, "modules")?;
     let found = call_method(interp, &modules, "__contains__", std::slice::from_ref(name))?;
     interp.truthy_value(&found)
 }
 
 /// `sys.modules[name]`.
-fn sys_modules_get(interp: &mut Interpreter, name: &Value) -> Result<Value> {
+pub(crate) fn sys_modules_get(interp: &mut Interpreter, name: &Value) -> Result<Value> {
     let modules = sys_attr(interp, "modules")?;
     call_method(interp, &modules, "__getitem__", std::slice::from_ref(name))
 }
@@ -671,7 +671,7 @@ pub(crate) fn decode_source_impl(interp: &mut Interpreter, source_bytes: &Value)
 // ── `resolve_name` ───────────────────────────────────────────────────────────
 
 /// `_resolve_name(name, package, level)`.
-fn resolve_name_level(
+pub(crate) fn resolve_name_level(
     interp: &mut Interpreter,
     name: &Value,
     package: &Value,
@@ -1161,7 +1161,7 @@ fn loaded_module_spec(
     Err(value_error(format!("{name}.__spec__ is None")))
 }
 
-fn find_spec_private_impl(
+pub(crate) fn find_spec_private_impl(
     interp: &mut Interpreter,
     name: &Value,
     path: &Value,
