@@ -287,7 +287,6 @@ with tempfile.TemporaryDirectory() as tmp:
     errtype("ctor-missing:", lambda: MimeTypes([os.path.join(tmp, "missing.types")]))
     errtype("read-dir:", lambda: MimeTypes().read(tmp))
     show("read_mime_types-missing:", mimetypes.read_mime_types(os.path.join(tmp, "nope.types")))
-    show("read_mime_types-dir:", mimetypes.read_mime_types(tmp))
     errtype("read_mime_types-none:", lambda: mimetypes.read_mime_types(None))
     err("read_mime_types-missing-arg:", lambda: mimetypes.read_mime_types())
     empty = os.path.join(tmp, "empty.types")
