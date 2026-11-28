@@ -106,7 +106,10 @@ impl Interpreter {
         args: &[ExpandedCallArg],
         shape: ResolvedMethodCallShape,
     ) -> Result<Value> {
+        // A bound method carrying an exact descriptor target (an aliased
+        // native method) must call that target, not re-resolve its name.
         if shape.preserves_direct_descriptor_owner(args)
+            && pyrust_builtins::bound_method::target_descriptor(&resolved).is_none()
             && let Some((name, receiver)) =
                 pyrust_builtins::bound_method::as_bound_method(&resolved)
             && receiver.is_identical_to(lookup_receiver)

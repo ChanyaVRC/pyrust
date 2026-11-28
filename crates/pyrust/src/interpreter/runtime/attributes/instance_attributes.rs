@@ -294,6 +294,21 @@ impl Interpreter {
                                 ));
                             }
                         }
+                        // A module-defined native method stored under another
+                        // name (`__reduce_ex__ = enum.pickle_by_enum_name`)
+                        // binds to its exact registration, like CPython's
+                        // `method_descriptor.__get__`; re-resolving the
+                        // declared name on the receiver would miss it.
+                        if metadata.descriptor_owner_tag().is_none()
+                            && metadata.python_name() != name
+                            && let ValueKind::BuiltinFunction(target) = value.kind()
+                        {
+                            return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                                metadata.python_name(),
+                                Value::py_instance(Rc::clone(&instance)),
+                                target,
+                            ));
+                        }
                         Ok(pyrust_builtins::bound_method::bound_method(
                             metadata.python_name().to_string(),
                             Value::py_instance(Rc::clone(&instance)),

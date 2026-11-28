@@ -1,5 +1,57 @@
 use pyrust_derive::pyrust_module;
 
+/// Validate the positional arguments of `type.__setattr__` / `type.__delattr__`
+/// (`arity` counts the class receiver) with CPython's slot-wrapper wording.
+fn type_attr_dunder_args(
+    args: &[ExpandedCallArg],
+    slot: &str,
+    arity: usize,
+) -> Result<(Rc<RefCell<PyClass>>, String)> {
+    if args.iter().any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!("type.{slot}() takes no keyword arguments"),
+        ));
+    }
+    let Some(receiver) = args.first() else {
+        return Err(PyError::named(
+            "TypeError",
+            format!("descriptor '{slot}' of 'type' object needs an argument"),
+        ));
+    };
+    let class = match receiver.value.kind() {
+        ValueKind::PyClass(class) => Rc::clone(class),
+        _ => {
+            let received = pyrust_core::builtin_type_name(&receiver.value).into_owned();
+            return Err(PyError::named(
+                "TypeError",
+                format!("descriptor '{slot}' requires a 'type' object but received a '{received}'"),
+            ));
+        }
+    };
+    if args.len() != arity {
+        return Err(PyError::named(
+            "TypeError",
+            // `PyArg_UnpackTuple(args, "", ...)`: the empty function name
+            // leaves CPython's message with a leading space.
+            format!(
+                " expected {} argument{}, got {}",
+                arity - 1,
+                if arity == 2 { "" } else { "s" },
+                args.len() - 1
+            ),
+        ));
+    }
+    let Some(name) = args[1].value.as_str().map(str::to_string) else {
+        let received = pyrust_core::builtin_type_name(&args[1].value).into_owned();
+        return Err(PyError::named(
+            "TypeError",
+            format!("attribute name must be string, not '{received}'"),
+        ));
+    };
+    Ok((class, name))
+}
+
 pyrust_module! {
     /// Issue #1385: `type.__new__(mcs, name, bases, namespace)` — the metaclass
     /// allocator. Creates a new `PyClass` from the given arguments. Called when
@@ -103,8 +155,17 @@ pyrust_module! {
                 ));
             }
         }
-        // Build attrs from the namespace dict.
+        // Build attrs from the namespace dict (a `dict` subclass returned by a
+        // metaclass `__prepare__` contributes its backing dict).
         let mut attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
+        let namespace_val = if namespace_val.as_dict().is_none()
+            && let Some(backing) = crate::interpreter::builtin_data_backing(&namespace_val)
+            && backing.as_dict().is_some()
+        {
+            backing
+        } else {
+            namespace_val
+        };
         if let Some(map) = namespace_val.as_dict() {
             for (k, v) in map.iter() {
                 if let PyKey::Str(s) = k
@@ -155,6 +216,27 @@ pyrust_module! {
     #[py_name = "type.__prepare__"]
     fn type_prepare_dunder(_args) -> Result<Value> {
         Ok(Value::dict(PyDict::default()))
+    }
+
+    /// `type.__setattr__(cls, name, value, /)` — the default class attribute
+    /// assignment.  A metaclass `__setattr__` override (`enum.EnumType`)
+    /// reaches it through `super().__setattr__(name, value)`; it never
+    /// re-dispatches to the override.
+    #[py_name = "type.__setattr__"]
+    fn type_setattr_dunder(args) -> Result<Value> {
+        let (class, name) = type_attr_dunder_args(args, "__setattr__", 3)?;
+        _interp.assign_attr_class_raw(&class, &name, args[2].value.clone())?;
+        Ok(Value::none())
+    }
+
+    /// `type.__delattr__(cls, name, /)` — the default class attribute
+    /// deletion, reached by a metaclass `__delattr__` override through
+    /// `super().__delattr__(name)`.
+    #[py_name = "type.__delattr__"]
+    fn type_delattr_dunder(args) -> Result<Value> {
+        let (class, name) = type_attr_dunder_args(args, "__delattr__", 2)?;
+        _interp.delete_attr_class_raw(&class, &name)?;
+        Ok(Value::none())
     }
 
     /// Issue #1956: `type.__call__(cls, *args, **kwargs)` — the default

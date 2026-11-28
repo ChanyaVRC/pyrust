@@ -3,6 +3,7 @@ impl Interpreter {
     /// one class body. The reverse slot map keeps class-store synchronization
     /// independent from compiler name ordering and avoids a hash-map scan on
     /// every assignment.
+    #[allow(clippy::too_many_arguments)]
     fn push_class_annotation_scopes(
         &mut self,
         local_index: &HashMap<String, crate::bytecode::Reg>,
@@ -11,7 +12,9 @@ impl Interpreter {
         qualname_slot: Option<crate::bytecode::Reg>,
         class_name: std::sync::Arc<str>,
         filename: std::sync::Arc<str>,
+        log_stores: bool,
     ) {
+        let store_log = log_stores.then(Vec::new);
         if !has_type_alias {
             self.cold
                 .class_annotation_scopes
@@ -23,6 +26,7 @@ impl Interpreter {
                     class_name,
                     filename,
                     live_namespace: RefCell::new(None),
+                    store_log,
                 });
             return;
         }
@@ -42,6 +46,7 @@ impl Interpreter {
                 class_name,
                 filename,
                 live_namespace: RefCell::new(None),
+                store_log,
             });
     }
 
@@ -104,6 +109,11 @@ impl Interpreter {
         let Some(active) = self.cold.class_annotation_scopes.last_mut() else {
             return;
         };
+        if let Some(log) = active.store_log.as_mut()
+            && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
+        {
+            log.push((slot, Some(value.clone())));
+        }
         if let Some(namespace) = active.live_namespace.get_mut().as_ref()
             && let Some(name) = namespace
                 .slot_names
@@ -149,6 +159,9 @@ impl Interpreter {
         if active.qualname_slot == Some(slot) {
             active.qualname_was_deleted = true;
         }
+        if let Some(log) = active.store_log.as_mut() {
+            log.push((slot, None));
+        }
         let Some(name) = active
             .slot_names
             .get(slot as usize)
@@ -165,7 +178,17 @@ impl Interpreter {
         });
     }
 
-    fn pop_class_annotation_scopes(&mut self) -> (Vec<Weak<RefCell<Environment>>>, Option<Value>) {
+    /// Pop the active class-body state: its annotation scopes, the live
+    /// namespace when one was materialized, and the store log when one was
+    /// kept (see [`ActiveClassAnnotationScopes::store_log`]).
+    #[allow(clippy::type_complexity)]
+    fn pop_class_annotation_scopes(
+        &mut self,
+    ) -> (
+        Vec<Weak<RefCell<Environment>>>,
+        Option<Value>,
+        Option<Vec<(crate::bytecode::Reg, Option<Value>)>>,
+    ) {
         let active = self
             .cold
             .class_annotation_scopes
@@ -175,7 +198,7 @@ impl Interpreter {
             .live_namespace
             .into_inner()
             .map(|namespace| namespace.value);
-        (active.scopes, live_namespace)
+        (active.scopes, live_namespace, active.store_log)
     }
 
     /// During a plain-dict metaclass call, annotation scopes retain the actual

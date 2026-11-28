@@ -307,6 +307,7 @@ macro_rules! pyrust_builtin_modules {
                 "os" => return os::post_load_init(interp, module),
                 "numbers" => return numbers::post_load_init(interp, module),
                 "collections" => return collections::post_load_init(interp, module),
+                "enum" => return enum_mod::post_load_init(interp, module),
                 "collections.abc" => return collections_abc::post_load_init(interp, module),
                 "selectors" => return selectors::post_load_init(interp, module),
                 "array" => return array::post_load_init(interp, module),
@@ -604,11 +605,12 @@ pyrust_builtin_modules! {
     // `astuple`, … are defined in `dataclasses_py.py` and injected by the
     // `@inject` post-load hook; the native body is empty.
     dataclasses @inject,
-    // `enum` (issue #2611): a pure-Python module (`enum_py.py`) — `Enum`,
-    // `IntEnum`, `EnumMeta`/`EnumType`, `auto` — injected by the `@inject`
-    // post-load hook.  The Rust ident is `enum_mod` because `enum` is a
-    // keyword; its Python-level name is `enum`.
-    "enum" as enum_mod @inject,
+    // `enum` (issues #2611, #3501): 100% native Rust in `bodies/enum_mod.rs`
+    // (+ `bodies/enum/`) — `EnumType`, `Enum`, `IntEnum`, `StrEnum`, `Flag`,
+    // `IntFlag`, `auto`, `verify`, … built by its `post_load_init` hook, with
+    // no Python-source injection.  The Rust ident is `enum_mod` because `enum`
+    // is a keyword; its Python-level name is `enum`.
+    "enum" as enum_mod,
     // `re` (issue #2625): a pure-Python regex engine (`re_py.py`) — `compile`,
     // `match` / `search` / `findall` / `sub` / `split`, the `Pattern` / `Match`
     // objects, and the `error` exception — injected by the `@inject` post-load

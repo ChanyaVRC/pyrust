@@ -86,6 +86,12 @@ pub(crate) struct ActiveClassAnnotationScopes {
     /// mapping without allocating anything for classes that are never
     /// introspected.
     live_namespace: RefCell<Option<LiveClassNamespace>>,
+    /// Every class-body store (`Some(value)`) and deletion (`None`) in
+    /// execution order, kept only when the body runs for a custom
+    /// `__prepare__` mapping (`enum._EnumDict`): CPython calls that mapping's
+    /// `__setitem__` / `__delitem__` once per statement, so a rebinding must
+    /// reach it too (`A = 1; A = 2` raises in an `Enum` body).
+    store_log: Option<Vec<(crate::bytecode::Reg, Option<Value>)>>,
 }
 
 pub(crate) struct LiveClassNamespace {

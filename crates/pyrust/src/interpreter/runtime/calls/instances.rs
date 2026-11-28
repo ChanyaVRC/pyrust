@@ -58,11 +58,18 @@ impl Interpreter {
         // original direct call for every other slot. `slot_is_descriptor` is
         // false for the `BuiltinFunction` `type.__call__` sentinel, so the
         // ordinary construction fast path still falls straight through.
+        //
+        // A native metaclass `__call__` (`enum.EnumType.__call__`) is a
+        // `BuiltinFunction` too; only the `type.__call__` sentinel itself
+        // means "the default construct".
         if let Some(call_fn) =
             crate::interpreter::metaclass_dunder_for_call(&class, "__call__").transpose()?
             && (matches!(
                 call_fn.kind(),
                 ValueKind::UserFunction(_) | ValueKind::ClassBoundMethod { .. }
+            ) || matches!(
+                call_fn.kind(),
+                ValueKind::BuiltinFunction(name) if name != "type.__call__"
             ) || crate::interpreter::is_class_bound_any_callable(&call_fn)
                 || crate::interpreter::slot_is_descriptor(&call_fn))
         {
