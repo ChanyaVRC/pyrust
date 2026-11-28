@@ -135,10 +135,31 @@ fn builtin(interp: &mut Interpreter, name: &str) -> Result<Value> {
     interp.get_attr(&builtins, name)
 }
 
+/// `except OSError`: the class itself, its builtin subclasses (a `Named`
+/// error carries only the subclass name), and `io.UnsupportedOperation`.
 fn is_os_error(err: &PyError) -> bool {
-    err.class_name_is("OSError")
-        || err.class_name_is("io.UnsupportedOperation")
-        || err.class_name_is("UnsupportedOperation")
+    [
+        "OSError",
+        "FileNotFoundError",
+        "PermissionError",
+        "FileExistsError",
+        "IsADirectoryError",
+        "NotADirectoryError",
+        "InterruptedError",
+        "BlockingIOError",
+        "ChildProcessError",
+        "ProcessLookupError",
+        "TimeoutError",
+        "ConnectionError",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "io.UnsupportedOperation",
+        "UnsupportedOperation",
+    ]
+    .iter()
+    .any(|name| err.class_name_is(name))
 }
 
 /// Run `f`.  An error accepted by `swallow` is handed back as `Ok(Err(err))`
