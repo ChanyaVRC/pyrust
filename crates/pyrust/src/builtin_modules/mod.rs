@@ -540,6 +540,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| timeit::native_doc(registry_key))
         .or_else(|| codeop::native_doc(registry_key))
         .or_else(|| code::native_doc(registry_key))
+        .or_else(|| sysconfig::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1027,10 +1028,11 @@ pyrust_builtin_modules! {
     linecache,
     // `pkgutil`, `runpy`, and `sysconfig` (issue #3229): Python 3.12 package
     // discovery/resolution utilities, module/script runner, and
-    // build/install-scheme configuration interface.
+    // build/install-scheme configuration interface.  `sysconfig` (issue #3521)
+    // is 100% native Rust in `sysconfig.rs`, with no `@inject`.
     pkgutil @inject,
     runpy @inject,
-    sysconfig @inject,
+    sysconfig,
     // `colorsys` (issues #3230, #3329) and `getopt` (issues #3230, #3330): 100%
     // native Rust in `colorsys.rs` / `getopt.rs`; no Python-source injection.
     // `fileinput` (issues #3230, #3485), `filecmp` (issues #3230, #3471),
