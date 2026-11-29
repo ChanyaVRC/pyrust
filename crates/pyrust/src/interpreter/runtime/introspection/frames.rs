@@ -309,6 +309,15 @@ impl Interpreter {
             if fallback_lineno != 0 {
                 return fallback_lineno;
             }
+            // Native code running on behalf of the innermost frame (a class
+            // call whose native `__init__` warns, ...): that frame is parked
+            // on the call, whose site line the call path recorded.
+            if let Some(&(ptr, line)) = self.cold.call_site_lines.last()
+                && ptr == regs_ptr
+                && line != 0
+            {
+                return line as i64;
+            }
             let line = pyrust_core::get_current_vm_line();
             if line != 0 {
                 return line as i64;

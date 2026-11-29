@@ -18,7 +18,7 @@ import io
 from itertools import islice
 from struct import pack, unpack
 import sys
-from types import BuiltinFunctionType, FunctionType
+from types import BuiltinFunctionType, FunctionType, ModuleType
 
 __all__ = [
     "PickleError",
@@ -1566,8 +1566,17 @@ class _Pickler:
             return self.save_reduce(type, (...,), obj=obj)
         return self.save_global(obj)
 
+    def save_builtin(self, obj):
+        # CPython's meth_reduce: a builtin method bound to an object (anything
+        # but a module) pickles as getattr(obj, name); the others by name.
+        owner = getattr(obj, "__self__", None)
+        if owner is not None and not isinstance(owner, ModuleType):
+            self.save_reduce(getattr, (owner, obj.__name__), obj=obj)
+            return
+        self.save_global(obj)
+
     dispatch[FunctionType] = save_global
-    dispatch[BuiltinFunctionType] = save_global
+    dispatch[BuiltinFunctionType] = save_builtin
     dispatch[type] = save_type
 
 

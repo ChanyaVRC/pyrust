@@ -330,6 +330,7 @@ macro_rules! pyrust_builtin_modules {
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
                 "locale" => return locale::post_load_init(interp, module),
+                "configparser" => return configparser::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -564,6 +565,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| gettext::native_doc(registry_key))
         .or_else(|| locale::native_doc(registry_key))
         .or_else(|| _locale::native_doc(registry_key))
+        .or_else(|| configparser::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -827,10 +829,13 @@ pyrust_builtin_modules! {
     // `Lib/calendar.py` (`Day`/`Month` IntEnums, `Calendar`, `TextCalendar`,
     // `HTMLCalendar`, locale calendars), no Python injection.
     calendar,
-    // `configparser` (issue #3185): pure-Python INI parser (`ConfigParser`,
-    // `RawConfigParser`, interpolations, `SectionProxy`, `ConverterMapping`)
-    // injected from `configparser_py.py`.
-    configparser @inject,
+    // `configparser` (issues #3185, #3540): 100% native Rust in
+    // `configparser.rs` (+ `configparser/`) — CPython 3.12.3's INI parser
+    // (`RawConfigParser`, `ConfigParser`, the interpolations, `SectionProxy`,
+    // `ConverterMapping` and the `Error` hierarchy); `post_load_init` binds
+    // the source's imports and bases the mapping classes on
+    // `collections.abc.MutableMapping`.  No Python-source injection.
+    configparser,
     // `contextvars` (issues #3184, #3461, PEP 567): 100% native Rust in
     // `bodies/contextvars.rs` — `ContextVar`, `Token`, `Context` and
     // `copy_context` with CPython's `_contextvars` semantics and a per-thread
