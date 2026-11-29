@@ -27,15 +27,23 @@ pub(super) fn init(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let initial = match user.first() {
         Some(a) => match a.value.kind() {
             ValueKind::Str(s) => s.to_string(),
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "{fn_name}() initial_value must be str, not {}",
-                        pyrust_core::builtin_type_name(&a.value)
-                    ),
-                ));
-            }
+            // `StringIO(None)` is an empty buffer, as in CPython.
+            ValueKind::None => String::new(),
+            // A `str` subclass contributes its text.
+            _ => match crate::interpreter::builtin_data_backing(&a.value) {
+                Some(backing) if backing.as_str().is_some() => {
+                    backing.as_str().unwrap_or_default().to_owned()
+                }
+                _ => {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "initial_value must be str or None, not {}",
+                            pyrust_core::builtin_type_name(&a.value)
+                        ),
+                    ));
+                }
+            },
         },
         None => String::new(),
     };
