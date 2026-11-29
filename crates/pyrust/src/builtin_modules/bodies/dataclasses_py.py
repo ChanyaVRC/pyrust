@@ -13,7 +13,9 @@ This source is exec'd once into a throwaway namespace at first
 Reference: <https://docs.python.org/3/library/dataclasses.html>
 """
 
+import _thread
 import copy as _copy
+import functools as _functools
 import sys as _sys
 import types as _types
 
@@ -137,6 +139,71 @@ def field(*, default=MISSING, default_factory=MISSING, init=True, repr=True,
 # Name under which the per-class dict of Field objects is stashed.
 _FIELDS = "__dataclass_fields__"
 
+# Name under which the decorator parameters are stashed (CPython 3.12's
+# ``_PARAMS``; ``pprint`` reads ``__dataclass_params__.repr``).
+_PARAMS = "__dataclass_params__"
+
+
+class _DataclassParams:
+    __slots__ = ('init',
+                 'repr',
+                 'eq',
+                 'order',
+                 'unsafe_hash',
+                 'frozen',
+                 'match_args',
+                 'kw_only',
+                 'slots',
+                 'weakref_slot',
+                 )
+
+    def __init__(self,
+                 init, repr, eq, order, unsafe_hash, frozen,
+                 match_args, kw_only, slots, weakref_slot):
+        self.init = init
+        self.repr = repr
+        self.eq = eq
+        self.order = order
+        self.unsafe_hash = unsafe_hash
+        self.frozen = frozen
+        self.match_args = match_args
+        self.kw_only = kw_only
+        self.slots = slots
+        self.weakref_slot = weakref_slot
+
+    def __repr__(self):
+        return ('_DataclassParams('
+                f'init={self.init!r},'
+                f'repr={self.repr!r},'
+                f'eq={self.eq!r},'
+                f'order={self.order!r},'
+                f'unsafe_hash={self.unsafe_hash!r},'
+                f'frozen={self.frozen!r},'
+                f'match_args={self.match_args!r},'
+                f'kw_only={self.kw_only!r},'
+                f'slots={self.slots!r},'
+                f'weakref_slot={self.weakref_slot!r}'
+                ')')
+
+
+def _recursive_repr(user_function):
+    # Decorator to make a repr function return "..." for a recursive
+    # call.
+    repr_running = set()
+
+    @_functools.wraps(user_function)
+    def wrapper(self):
+        key = id(self), _thread.get_ident()
+        if key in repr_running:
+            return '...'
+        repr_running.add(key)
+        try:
+            result = user_function(self)
+        finally:
+            repr_running.discard(key)
+        return result
+    return wrapper
+
 
 def _is_string_marker(a_type, mod_name, marker_name):
     """Best-effort check for stringified annotations like ``ClassVar[int]`` or
@@ -258,10 +325,19 @@ def _collect_fields(cls, cls_kw_only):
     return all_fields
 
 
+def _set_qualname(cls, value):
+    # Ensure that the functions returned from _create_fn uses the proper
+    # __qualname__ (the class they belong to).
+    if isinstance(value, _types.FunctionType):
+        value.__qualname__ = f"{cls.__qualname__}.{value.__name__}"
+    return value
+
+
 def _set_new_attribute(cls, name, value):
     # Only set if not already defined directly on the class body.
     if name in cls.__dict__:
         return True
+    _set_qualname(cls, value)
     setattr(cls, name, value)
     return False
 
@@ -272,6 +348,11 @@ def _process_class(cls, init, repr, eq, order, unsafe_hash, frozen, match_args,
         raise ValueError("eq must be true if order is true")
     if weakref_slot and not slots:
         raise TypeError("weakref_slot is True but slots is False")
+
+    setattr(cls, _PARAMS, _DataclassParams(init, repr, eq, order,
+                                           unsafe_hash, frozen,
+                                           match_args, kw_only,
+                                           slots, weakref_slot))
 
     all_fields = _collect_fields(cls, kw_only)
     setattr(cls, _FIELDS, all_fields)
@@ -351,7 +432,7 @@ def _set_hash(cls, flds, eq, frozen, unsafe_hash):
     action = _HASH_ACTION[(bool(unsafe_hash), bool(eq), bool(frozen),
                            has_explicit_hash)]
     if action == "add":
-        setattr(cls, "__hash__", _make_hash(flds))
+        setattr(cls, "__hash__", _set_qualname(cls, _make_hash(flds)))
     elif action == "none":
         setattr(cls, "__hash__", None)
     elif action == "raise":
@@ -443,7 +524,7 @@ def _make_repr(cls, flds):
     parts = ", ".join("%s={self.%s!r}" % (f.name, f.name)
                       for f in flds if f.repr)
     body = ['return f"{self.__class__.__qualname__}(%s)"' % parts]
-    return _create_fn("__repr__", ["self"], body, {})
+    return _recursive_repr(_create_fn("__repr__", ["self"], body, {}))
 
 
 def _cmp_tuple(receiver, names):
@@ -508,7 +589,11 @@ def _create_fn(name, params, body, locals_ns):
     txt = "def %s(%s):\n%s" % (name, args, body_text)
     ns = dict(locals_ns)
     exec(txt, ns)
-    return ns[name]
+    fn = ns[name]
+    # CPython defines the function inside a `__create_fn__` factory; `pprint`
+    # recognises a generated `__repr__` by that qualname.
+    fn.__qualname__ = "__create_fn__.<locals>.%s" % name
+    return fn
 
 
 def dataclass(cls=None, /, *, init=True, repr=True, eq=True, order=False,

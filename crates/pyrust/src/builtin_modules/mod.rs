@@ -329,6 +329,7 @@ macro_rules! pyrust_builtin_modules {
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
                 "calendar" => return calendar::post_load_init(interp, module),
+                "pprint" => return pprint::post_load_init(interp, module),
                 "platform" => return platform::post_load_init(interp, module),
                 "csv" => return csv::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
@@ -542,6 +543,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| codeop::native_doc(registry_key))
         .or_else(|| code::native_doc(registry_key))
         .or_else(|| sysconfig::native_doc(registry_key))
+        .or_else(|| pprint::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -658,11 +660,12 @@ pyrust_builtin_modules! {
     // (`heappush` / `heappop` / `heapify` / `merge` / `nlargest` / ...) in
     // `heapq.rs`; no Python-source injection.
     heapq,
-    // `pprint` (issue #2812): a pure-Python pretty-printer (`pprint_py.py`,
-    // transcribed from CPython 3.12's `Lib/pprint.py`) — `pprint`, `pformat`,
-    // `PrettyPrinter`, `isreadable`, `isrecursive`, `saferepr`, `pp` — injected
-    // by the `@inject` post-load hook.  The native body is empty.
-    pprint @inject,
+    // `pprint` (issues #2812, #3523): 100% native Rust port of CPython 3.12.3's
+    // `Lib/pprint.py` (`PrettyPrinter` with its `_dispatch` table, `pprint`,
+    // `pformat`, `pp`, `saferepr`, `isreadable`, `isrecursive`) in `pprint.rs`;
+    // its module globals and `_dispatch` are wired by `post_load_init`, with
+    // no Python-source injection.
+    pprint,
     // `statistics` (issues #2811, #3472): the whole CPython 3.12.3 `statistics`
     // module — exact `_sum` / `_ss` arithmetic, the averages, medians, modes,
     // `quantiles`, measures of spread, `covariance` / `correlation` /
