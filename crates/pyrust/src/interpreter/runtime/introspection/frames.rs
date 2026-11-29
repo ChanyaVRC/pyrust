@@ -223,6 +223,17 @@ fn install_materialized_frame_cache(
     });
 }
 
+/// Native functions that call `warnings.warn` (with `stacklevel=1`) on behalf
+/// of their caller, as the CPython functions they implement do: the warning
+/// must carry the calling line.
+#[inline]
+fn warns_natively(name: &str) -> bool {
+    matches!(
+        name,
+        "locale.getdefaultlocale" | "locale.resetlocale" | "locale.getpreferredencoding"
+    )
+}
+
 impl Interpreter {
     /// Publish the running source line only for frame-introspection built-ins.
     /// Exact API recognition belongs to this domain rather than the opcode loop
@@ -235,7 +246,8 @@ impl Interpreter {
     ) {
         if matches!(
             callable.kind(),
-            ValueKind::BuiltinFunction(name) if name.ends_with("_getframe") || name == "warnings.warn"
+            ValueKind::BuiltinFunction(name)
+                if name.ends_with("_getframe") || name == "warnings.warn" || warns_natively(name)
         ) {
             pyrust_core::set_current_vm_line(code.line_at(call_site_pc));
             pyrust_core::set_current_vm_pc(call_site_pc as u32);

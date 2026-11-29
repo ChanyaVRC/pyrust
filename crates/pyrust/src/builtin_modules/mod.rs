@@ -329,6 +329,8 @@ macro_rules! pyrust_builtin_modules {
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
+                "locale" => return locale::post_load_init(interp, module),
+                "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
@@ -560,6 +562,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| tomllib::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
         .or_else(|| gettext::native_doc(registry_key))
+        .or_else(|| locale::native_doc(registry_key))
+        .or_else(|| _locale::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1051,11 +1055,21 @@ pyrust_builtin_modules! {
     code,
     cmd,
     rlcompleter @inject,
-    // `zoneinfo` (PEP 615) and `locale` (issue #3226): Python 3.12 IANA time
-    // zone support (TZif v1/v2/v3 parser + POSIX TZ rules) and locale
-    // conventions/formatting/normalization.
+    // `zoneinfo` (PEP 615, issue #3226): Python 3.12 IANA time zone support
+    // (TZif v1/v2/v3 parser + POSIX TZ rules).
     zoneinfo @inject,
-    locale @inject,
+    // `locale` (issues #3226, #3539): 100% native Rust in `locale.rs`
+    // (+ `locale/`) — CPython 3.12.3's number formatting APIs, the
+    // `normalize` aliasing engine over `locale_alias` / `locale_encoding_alias`
+    // / `windows_locale`, `getlocale`, `setlocale`, `getdefaultlocale` and
+    // `getpreferredencoding`; `post_load_init` binds `from _locale import *`
+    // and the module globals.  No Python-source injection.
+    locale,
+    // `_locale` (issue #3539): `setlocale`, `localeconv`, `strcoll`,
+    // `strxfrm`, `getencoding`, `Error` and the `LC_*` constants
+    // (`Modules/_localemodule.c`) over an emulated, per-interpreter C library
+    // locale.
+    _locale,
     // `gettext` (issues #3226, #3538): 100% native Rust in `gettext.rs`
     // (+ `gettext/`) — CPython 3.12.3's `NullTranslations`, `GNUTranslations`
     // (`.mo` reader), `c2py`, `find`, `translation`, `install` and the domain

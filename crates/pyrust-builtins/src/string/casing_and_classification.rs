@@ -36,7 +36,7 @@ fn unicode_upper(s: &str) -> String {
 /// case-ignorable, so for the Final_Sigma rule it ends the context scan
 /// exactly as a string boundary does: lowercasing each surrogate-free run on
 /// its own matches CPython's `handle_capital_sigma` (#3315).
-fn unicode_lower(s: &str) -> String {
+pub fn unicode_lower(s: &str) -> String {
     if str_has_surrogates(s) {
         map_str_segments(s, |text, out| out.push_str(&text.to_lowercase()))
     } else {
