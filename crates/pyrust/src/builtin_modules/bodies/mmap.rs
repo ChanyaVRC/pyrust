@@ -3,7 +3,7 @@
 //
 // Supports:
 // - Anonymous mappings (`fileno == -1`) and file-backed mappings (backed by
-//   `std::fs::File` handles cloned from `os`, `tempfile`, `open()`, or Unix raw
+//   `std::fs::File` handles cloned from `os` (incl. `tempfile`), `open()`, or Unix raw
 //   fds, synced via positional `pread`/`pwrite` / `seek_read`/`seek_write` so
 //   the caller's file seek cursor is never disturbed).
 // - `ACCESS_DEFAULT`, `ACCESS_READ`, `ACCESS_WRITE`, `ACCESS_COPY`,
@@ -83,9 +83,6 @@ fn clone_file_from_fd(fd: i64) -> std::io::Result<std::fs::File> {
     }
     if let Ok(file) = super::os::clone_fd(fd) {
         return Ok(file);
-    }
-    if let Some(res) = super::tempfile::try_clone_temp_fd(fd) {
-        return res;
     }
     if let Some(res) = pyrust_builtins::file::try_clone_file_by_fd(fd) {
         return res;

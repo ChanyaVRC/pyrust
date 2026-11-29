@@ -548,6 +548,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| pprint::native_doc(registry_key))
         .or_else(|| html_parser::native_doc(registry_key))
         .or_else(|| _markupbase::native_doc(registry_key))
+        .or_else(|| tempfile::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -757,11 +758,11 @@ pyrust_builtin_modules! {
     // move, rmtree, archiving, `which`, `disk_usage` and `get_terminal_size`
     // implemented 100% natively in Rust (`shutil.rs`); no Python injection.
     shutil,
-    // `tempfile` (issue #3148): `gettempdir*`, `mkstemp`, `mkdtemp`,
-    // `TemporaryFile`, `NamedTemporaryFile`, `SpooledTemporaryFile`, and
-    // `TemporaryDirectory` injected from `tempfile_py.py` backed by atomic
-    // exclusive creation and seekable file streams in `tempfile.rs`.
-    tempfile @inject,
+    // `tempfile` (issues #3148, #3529): `gettempdir*`, `mkstemp`, `mkdtemp`,
+    // `mktemp`, `TemporaryFile`, `NamedTemporaryFile`, `SpooledTemporaryFile`
+    // and `TemporaryDirectory` implemented 100% natively in Rust
+    // (`tempfile.rs`); no Python injection.
+    tempfile,
     // `argparse` (issue #3150): pure-Python command-line option and argument
     // parser (`ArgumentParser`, `Namespace`, `Action`, `BooleanOptionalAction`,
     // `FileType`, help formatters, groups, subparsers, …) injected from

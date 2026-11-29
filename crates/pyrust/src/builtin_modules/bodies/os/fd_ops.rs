@@ -268,9 +268,6 @@ fn lookup_borrowed_win_handle(fd: i64) -> Option<isize> {
     if let Some(h) = pyrust_builtins::file::lookup_open_file_raw_handle(fd) {
         return Some(h);
     }
-    if let Some(h) = crate::builtin_modules::tempfile::lookup_temp_fd_raw_handle(fd) {
-        return Some(h);
-    }
     let std_id = match fd {
         0 => STD_INPUT_HANDLE,
         1 => STD_OUTPUT_HANDLE,
