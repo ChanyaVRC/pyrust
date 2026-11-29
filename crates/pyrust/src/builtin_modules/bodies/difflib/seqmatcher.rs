@@ -62,9 +62,16 @@ pub(super) struct SmState {
     a_cache: Option<ACache>,
 }
 
+/// Run `f` on the native state of `this`, creating it for instances of a
+/// stock `SequenceMatcher` (or a subclass).  Anything else (a method applied
+/// to a foreign object) gets no native state and takes the generic paths.
 fn with_state<R>(this: &Value, f: impl FnOnce(&mut SmState) -> R) -> Option<R> {
-    this.as_py_instance_rc()?;
+    let instance = this.as_py_instance_rc()?;
     if !native_state::has_native_state::<SmState>(this) {
+        let class = Rc::clone(&instance.borrow().class);
+        if !super::support::is_stock_subclass(&class, |state| &state.sequence_matcher) {
+            return None;
+        }
         native_state::set_native_state(this, SmState::default()).ok()?;
     }
     native_state::with_native_state_mut::<SmState, R>(this, STATE_NAME, |state| Ok(f(state))).ok()

@@ -69,6 +69,20 @@ pub(super) fn is_stock(value: &Value, pick: fn(&State) -> &Value) -> bool {
     })
 }
 
+/// `class` is (a subclass of) one generation's stock `SequenceMatcher` /
+/// `Differ` class.
+pub(super) fn is_stock_subclass(class: &Rc<RefCell<PyClass>>, pick: fn(&State) -> &Value) -> bool {
+    STATES.with(|states| {
+        states
+            .borrow()
+            .iter()
+            .any(|state| match pick(state).kind() {
+                ValueKind::PyClass(stock) => crate::interpreter::class_is_subclass_of(class, stock),
+                _ => false,
+            })
+    })
+}
+
 /// A global of the `difflib` module, read when the source reads it so that
 /// patching the module behaves as in CPython.
 pub(super) fn global(interp: &mut Interpreter, name: &str) -> Result<Value> {
