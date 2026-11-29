@@ -23,7 +23,7 @@ const OPCODE_DOC: &str = "\nopcode module - potentially shared between dis and o
 operate on bytecodes (e.g. peephole optimizers).\n";
 
 /// `opcode.cmp_op`.
-const CMP_OP: [&str; 6] = ["<", "<=", "==", "!=", ">", ">="];
+pub(crate) const CMP_OP: [&str; 6] = ["<", "<=", "==", "!=", ">", ">="];
 
 /// `opcode.__all__`.
 const ALL: [&str; 15] = [
@@ -46,11 +46,11 @@ const ALL: [&str; 15] = [
 
 /// First opcode that carries an argument.
 const HAVE_ARGUMENT: i64 = 90;
-const EXTENDED_ARG: i64 = 144;
+pub(crate) const EXTENDED_ARG: i64 = 144;
 const MIN_INSTRUMENTED_OPCODE: i64 = 237;
 const MIN_PSEUDO_OPCODE: i64 = 256;
 /// `MIN_PSEUDO_OPCODE + len(_pseudo_ops) - 1`.
-const MAX_PSEUDO_OPCODE: i64 = MIN_PSEUDO_OPCODE + PSEUDO_OPS.len() as i64 - 1;
+pub(crate) const MAX_PSEUDO_OPCODE: i64 = MIN_PSEUDO_OPCODE + PSEUDO_OPS.len() as i64 - 1;
 
 /// Block-push pseudo opcodes (`SETUP_FINALLY` .. `POP_BLOCK`): their `oparg`
 /// is only an internal label, so CPython's `HAS_ARG()` is false for them and
@@ -58,7 +58,7 @@ const MAX_PSEUDO_OPCODE: i64 = MIN_PSEUDO_OPCODE + PSEUDO_OPS.len() as i64 - 1;
 const NO_ARG_PSEUDO_OPCODES: std::ops::RangeInclusive<i64> = 256..=259;
 
 /// `opcode.opmap` in CPython's definition order (real opcodes, then pseudo).
-const OPMAP: [(&str, u16); 140] = [
+pub(crate) const OPMAP: [(&str, u16); 140] = [
     ("CACHE", 0),
     ("POP_TOP", 1),
     ("PUSH_NULL", 2),
@@ -202,27 +202,27 @@ const OPMAP: [(&str, u16); 140] = [
 ];
 
 /// `opcode.hasconst`.
-const HASCONST: [u16; 3] = [100, 121, 172];
+pub(crate) const HASCONST: [u16; 3] = [100, 121, 172];
 
 /// `opcode.hasname`.
-const HASNAME: [u16; 17] = [
+pub(crate) const HASNAME: [u16; 17] = [
     90, 91, 95, 96, 97, 98, 101, 106, 108, 109, 116, 141, 175, 262, 263, 264, 265,
 ];
 
 /// `opcode.hasjrel`.
-const HASJREL: [u16; 11] = [93, 110, 114, 115, 123, 128, 129, 134, 140, 260, 261];
+pub(crate) const HASJREL: [u16; 11] = [93, 110, 114, 115, 123, 128, 129, 134, 140, 260, 261];
 
 /// `opcode.hasjabs` (empty in 3.12).
-const HASJABS: [u16; 0] = [];
+pub(crate) const HASJABS: [u16; 0] = [];
 
 /// `opcode.haslocal`.
-const HASLOCAL: [u16; 6] = [124, 125, 126, 127, 143, 266];
+pub(crate) const HASLOCAL: [u16; 6] = [124, 125, 126, 127, 143, 266];
 
 /// `opcode.hascompare`.
-const HASCOMPARE: [u16; 1] = [107];
+pub(crate) const HASCOMPARE: [u16; 1] = [107];
 
 /// `opcode.hasfree` (includes CPython's historical stray `148`).
-const HASFREE: [u16; 7] = [135, 136, 137, 138, 139, 148, 176];
+pub(crate) const HASFREE: [u16; 7] = [135, 136, 137, 138, 139, 148, 176];
 
 /// `opcode.hasexc` (pseudo opcodes only).
 const HASEXC: [u16; 3] = [256, 257, 258];
@@ -246,7 +246,7 @@ const PSEUDO_OPS: [(&str, &[&str]); 11] = [
 ];
 
 /// `opcode._nb_ops` (`BINARY_OP` argument descriptions).
-const NB_OPS: [(&str, &str); 26] = [
+pub(crate) const NB_OPS: [(&str, &str); 26] = [
     ("NB_ADD", "+"),
     ("NB_AND", "&"),
     ("NB_FLOOR_DIVIDE", "//"),
@@ -276,7 +276,7 @@ const NB_OPS: [(&str, &str); 26] = [
 ];
 
 /// `opcode._intrinsic_1_descs`.
-const INTRINSIC_1_DESCS: [&str; 12] = [
+pub(crate) const INTRINSIC_1_DESCS: [&str; 12] = [
     "INTRINSIC_1_INVALID",
     "INTRINSIC_PRINT",
     "INTRINSIC_IMPORT_STAR",
@@ -292,7 +292,7 @@ const INTRINSIC_1_DESCS: [&str; 12] = [
 ];
 
 /// `opcode._intrinsic_2_descs`.
-const INTRINSIC_2_DESCS: [&str; 5] = [
+pub(crate) const INTRINSIC_2_DESCS: [&str; 5] = [
     "INTRINSIC_2_INVALID",
     "INTRINSIC_PREP_RERAISE_STAR",
     "INTRINSIC_TYPEVAR_WITH_BOUND",
@@ -301,7 +301,7 @@ const INTRINSIC_2_DESCS: [&str; 5] = [
 ];
 
 /// `opcode._specializations` (family -> specialized instructions).
-const SPECIALIZATIONS: [(&str, &[&str]); 15] = [
+pub(crate) const SPECIALIZATIONS: [(&str, &[&str]); 15] = [
     (
         "BINARY_OP",
         &[
@@ -415,7 +415,7 @@ const SPECIALIZATIONS: [(&str, &[&str]); 15] = [
 ];
 
 /// `opcode._cache_format` (instruction -> inline-cache entry layout).
-const CACHE_FORMAT: [(&str, &[(&str, i64)]); 12] = [
+pub(crate) const CACHE_FORMAT: [(&str, &[(&str, i64)]); 12] = [
     (
         "LOAD_GLOBAL",
         &[
@@ -580,7 +580,7 @@ fn dict_of(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::dict(dict)
 }
 
-fn opname_of(code: i64) -> Option<&'static str> {
+pub(crate) fn opname_of(code: i64) -> Option<&'static str> {
     OPMAP
         .iter()
         .find(|&&(_, c)| i64::from(c) == code)
@@ -728,7 +728,7 @@ fn in_pseudo_range(op: &Value) -> Result<bool> {
 /// `HAS_ARG()` from CPython 3.12's `pycore_opcode_utils.h` as seen through
 /// `opcode.hasarg`/`stack_effect()`: real opcodes `>= HAVE_ARGUMENT` plus the
 /// pseudo opcodes after `POP_BLOCK`.
-fn has_arg(op: i64) -> bool {
+pub(crate) fn has_arg(op: i64) -> bool {
     op >= HAVE_ARGUMENT && !NO_ARG_PSEUDO_OPCODES.contains(&op)
 }
 

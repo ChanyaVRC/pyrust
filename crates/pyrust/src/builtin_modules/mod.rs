@@ -332,6 +332,7 @@ macro_rules! pyrust_builtin_modules {
                 "locale" => return locale::post_load_init(interp, module),
                 "configparser" => return configparser::post_load_init(interp, module),
                 "urllib.parse" => return urllib_parse::post_load_init(interp, module),
+                "dis" => return dis::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -568,6 +569,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _locale::native_doc(registry_key))
         .or_else(|| configparser::native_doc(registry_key))
         .or_else(|| urllib_parse::native_doc(registry_key))
+        .or_else(|| dis::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1052,10 +1054,12 @@ pyrust_builtin_modules! {
     // metadata and `stack_effect`, and bytecode disassembly (`Instruction`,
     // `Positions`, `Bytecode`, `dis`, `distb`, `disassemble`,
     // `get_instructions`, `show_code`, `code_info`, `pretty_flags`,
-    // `findlabels`, `findlinestarts`).
+    // `findlabels`, `findlinestarts`).  `dis` (issue #3546) is 100% native
+    // Rust in `dis.rs` (+ `dis/`), wired by its `post_load_init` hook with no
+    // Python-source injection; it disassembles PyRust's own register bytecode.
     timeit,
     opcode,
-    dis @inject,
+    dis,
     // `codeop`, `code`, and `rlcompleter` (issue #3228): Python 3.12
     // interactive interpreter and readline-completion stdlib modules.  `cmd`
     // (issues #3228, #3477), `codeop` (issue #3515) and `code` (issue #3516)
