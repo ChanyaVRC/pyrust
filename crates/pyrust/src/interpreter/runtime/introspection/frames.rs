@@ -254,6 +254,17 @@ fn warns_natively(name: &str) -> bool {
     )
 }
 
+/// Native functions that read their caller's frame (`sys._getframe()` in the
+/// CPython source) when called with `f=None`: the frame must carry the
+/// calling line.
+#[inline]
+fn reads_caller_frame(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("traceback."),
+        Some("extract_stack" | "format_stack" | "print_stack")
+    )
+}
+
 impl Interpreter {
     /// Publish the running source line only for frame-introspection built-ins.
     /// Exact API recognition belongs to this domain rather than the opcode loop
@@ -267,7 +278,10 @@ impl Interpreter {
         if matches!(
             callable.kind(),
             ValueKind::BuiltinFunction(name)
-                if name.ends_with("_getframe") || name == "warnings.warn" || warns_natively(name)
+                if name.ends_with("_getframe")
+                    || name == "warnings.warn"
+                    || warns_natively(name)
+                    || reads_caller_frame(name)
         ) {
             pyrust_core::set_current_vm_line(code.line_at(call_site_pc));
             pyrust_core::set_current_vm_pc(call_site_pc as u32);
@@ -1189,7 +1203,7 @@ impl Interpreter {
         if self.vm_frame_views[view_index].gen_frame().is_some() {
             return Some(
                 self.enclosing_visible_view_index(view_index)
-                    .map(|parent_idx| self.build_frame_object_at_view(parent_idx, 0))
+                    .map(|parent_idx| self.build_parent_frame_object(parent_idx))
                     .unwrap_or_else(Value::none),
             );
         }
@@ -1200,7 +1214,7 @@ impl Interpreter {
         }
         let back = self
             .enclosing_visible_view_index(view_index)
-            .map(|parent_idx| self.build_frame_object_at_view(parent_idx, 0))
+            .map(|parent_idx| self.build_parent_frame_object(parent_idx))
             .unwrap_or_else(Value::none);
         frame_obj::set_back(frame, back.clone());
         Some(back)
@@ -1221,6 +1235,14 @@ impl Interpreter {
             self.resolve_view_lineno(view_index, false, lineno)
         };
         self.build_frame_object_at_view(view_index, effective_lineno)
+    }
+
+    /// Build or reuse the `f_back` frame object of a live frame: the parent is
+    /// suspended at its call, so `f_lineno` is that call's line (as
+    /// `sys._getframe(n)` reports it), not `0`.
+    fn build_parent_frame_object(&mut self, parent_idx: usize) -> Value {
+        let lineno = self.resolve_view_lineno(parent_idx, false, 0);
+        self.build_frame_object_at_view(parent_idx, lineno)
     }
 
     /// Build or reuse the Python frame object for the concrete `VmFrameView`

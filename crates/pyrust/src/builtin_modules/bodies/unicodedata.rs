@@ -314,6 +314,12 @@ fn combining_impl(qual: &str, args: &[ExpandedCallArg]) -> Result<Value> {
     Ok(Value::int(i64::from(lookup_record(cp).comb)))
 }
 
+/// `unicodedata.east_asian_width(chr(cp))` (shared with the native
+/// `traceback` port's `_display_width`).
+pub(crate) fn east_asian_width_of(cp: u32) -> &'static str {
+    EAW_NAMES[lookup_record(cp).eaw as usize]
+}
+
 fn east_asian_width_impl(qual: &str, args: &[ExpandedCallArg]) -> Result<Value> {
     let cp = one_codepoint(qual, "east_asian_width", args)?;
     Ok(Value::string(EAW_NAMES[lookup_record(cp).eaw as usize]))
