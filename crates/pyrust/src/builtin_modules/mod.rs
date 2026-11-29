@@ -324,6 +324,7 @@ macro_rules! pyrust_builtin_modules {
                 "_bz2" => return _bz2::post_load_init(interp, module),
                 "bz2" => return bz2::post_load_init(interp, module),
                 "gzip" => return gzip::post_load_init(interp, module),
+                "tomllib" => return tomllib::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
@@ -551,6 +552,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _markupbase::native_doc(registry_key))
         .or_else(|| tempfile::native_doc(registry_key))
         .or_else(|| gzip::native_doc(registry_key))
+        .or_else(|| tomllib::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -822,9 +824,11 @@ pyrust_builtin_modules! {
     // `copy_context` with CPython's `_contextvars` semantics and a per-thread
     // current context; no Python-source injection.
     contextvars,
-    // `tomllib` (issue #3184, PEP 680): pure-Python TOML 1.0.0 parser
-    // (`loads`, `load`, `TOMLDecodeError`) injected from `tomllib_py.py`.
-    tomllib @inject,
+    // `tomllib` (issues #3184, #3531, PEP 680): 100% native Rust in
+    // `tomllib.rs` (+ `tomllib/`) — the TOML 1.0.0 parser of CPython 3.12.3's
+    // `Lib/tomllib/` (`loads`, `load`, `TOMLDecodeError`); `post_load_init`
+    // binds the `datetime` classes.  No Python-source injection.
+    tomllib,
     // `zlib` (issues #3186, #3324): 100% native pure-Rust RFC 1950/1951/1952
     // compression engine in `zlib/` plus the CPython 3.12 `error`,
     // `Compress`, and `Decompress` surfaces in `zlib.rs`; no Python-source
