@@ -81,7 +81,37 @@ impl Interpreter {
         }
     }
 
+    /// `module.name` with PEP 562 support: when the lookup fails with an
+    /// `AttributeError` and the module's namespace holds a module-level
+    /// `__getattr__`, that hook is called with the attribute name.
     pub(super) fn get_module_attribute(
+        &mut self,
+        target: &Value,
+        module: &Rc<RefCell<PyModule>>,
+        name: &str,
+    ) -> Result<Value> {
+        match self.get_module_attribute_raw(target, module, name) {
+            Err(error) if name != "__getattr__" && error.class_name_is("AttributeError") => {
+                let hook = module
+                    .borrow()
+                    .get_attr_value("__getattr__")
+                    .filter(|hook| !hook.is_unset());
+                match hook {
+                    Some(hook) => self.call_function_expanded(
+                        hook,
+                        &[crate::interpreter::ExpandedCallArg {
+                            name: None,
+                            value: Value::string(name),
+                        }],
+                    ),
+                    None => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn get_module_attribute_raw(
         &mut self,
         target: &Value,
         module: &Rc<RefCell<PyModule>>,
