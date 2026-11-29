@@ -25,7 +25,7 @@ const LOCALE_PY_EXPORTS: &[&str] = &[
     "__all__",
     "Error",
     "locale_alias",
-    "encoding_alias",
+    "locale_encoding_alias",
     "windows_locale",
     "_override_localeconv",
     "normalize",
