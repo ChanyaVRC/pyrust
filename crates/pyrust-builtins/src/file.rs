@@ -43,6 +43,9 @@ pub struct FileOpenOptions<'a> {
 #[derive(Debug, Clone)]
 pub enum FileName {
     Path(String),
+    /// A `bytes` file name, as `tempfile` assigns to the files it opens for a
+    /// `bytes` `dir` / `prefix` / `suffix` (CPython's `raw.name = name`).
+    Bytes(Vec<u8>),
     Fd(i64),
 }
 
@@ -50,13 +53,14 @@ impl FileName {
     fn display_for_error(&self) -> Option<&str> {
         match self {
             FileName::Path(p) => Some(p.as_str()),
-            FileName::Fd(_) => None,
+            FileName::Bytes(_) | FileName::Fd(_) => None,
         }
     }
 
+    /// `repr(name)`, as CPython's file `repr` embeds it.
     fn repr_fragment(&self) -> String {
         match self {
-            FileName::Path(p) => format!("'{p}'"),
+            FileName::Path(_) | FileName::Bytes(_) => self.as_value().repr_raw(),
             FileName::Fd(fd) => fd.to_string(),
         }
     }
@@ -64,6 +68,7 @@ impl FileName {
     fn as_value(&self) -> Value {
         match self {
             FileName::Path(p) => Value::string(p.clone()),
+            FileName::Bytes(b) => Value::bytes(b.clone()),
             FileName::Fd(fd) => Value::int(*fd),
         }
     }
@@ -532,6 +537,14 @@ pub fn open_with_options(path: &str, opts: FileOpenOptions<'_>) -> Result<Value>
     Ok(into_file_value(state))
 }
 
+/// Check `opts` the way `open()` does before it touches the filesystem
+/// (`mode`, the text-only arguments, `newline`, the encoding name), so a
+/// caller creating the file itself (`tempfile`'s opener) raises the same
+/// error without creating it.
+pub fn validate_open(opts: &FileOpenOptions<'_>) -> Result<()> {
+    validate_open_options(opts).map(|_| ())
+}
+
 /// Implements `open(fd, mode='r', buffering=-1, encoding=None, errors=None,
 /// newline=None, closefd=True)` for an integer file descriptor.
 pub fn open_fd(
@@ -540,11 +553,24 @@ pub fn open_fd(
     close_fd_fn: fn(i64) -> std::io::Result<()>,
     opts: FileOpenOptions<'_>,
 ) -> Result<Value> {
+    open_fd_named(fd, file, close_fd_fn, opts, FileName::Fd(fd))
+}
+
+/// [`open_fd`] for a file object whose `name` is `name` rather than the fd:
+/// CPython's `tempfile` opens through an opener and then sets
+/// `raw.name = name` (the path for `NamedTemporaryFile`).
+pub fn open_fd_named(
+    fd: i64,
+    file: std::fs::File,
+    close_fd_fn: fn(i64) -> std::io::Result<()>,
+    opts: FileOpenOptions<'_>,
+    name: FileName,
+) -> Result<Value> {
     let validated = validate_open_options(&opts)?;
     let pm = &validated.parsed_mode;
 
     let state = FileState {
-        name: FileName::Fd(fd),
+        name,
         mode: opts.mode.to_string(),
         closed: false,
         os_file: Some(file),

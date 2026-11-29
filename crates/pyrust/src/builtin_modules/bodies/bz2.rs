@@ -229,6 +229,46 @@ fn class_of(value: Option<Value>, what: &str) -> Result<ClassRc> {
     }
 }
 
+/// Remove the hidden text wrapper class from `module`'s namespace and make it
+/// the `_io.TextIOWrapper` it stands in for: an `io.TextIOBase` subclass that
+/// reports `_io` as its module.
+fn take_text_wrapper(interp: &mut Interpreter, module: &Rc<RefCell<PyModule>>) -> Result<ClassRc> {
+    let io = interp.load_module("io")?;
+    let text_io_base = class_of(Some(interp.get_attr(&io, "TextIOBase")?), "io.TextIOBase")?;
+    let text_wrapper = {
+        let mut m = module.borrow_mut();
+        let value = m.attrs.shift_remove("TextIOWrapper");
+        class_of(value, "TextIOWrapper")?
+    };
+    link_class_bases(&text_wrapper, vec![text_io_base]);
+    {
+        let mut class = text_wrapper.borrow_mut();
+        class
+            .attrs
+            .insert("__module__".to_string(), Value::string("_io"));
+        class.error_name = Some("_io.TextIOWrapper");
+        class.bump_mutation_version();
+    }
+    Ok(text_wrapper)
+}
+
+/// The `_io.TextIOWrapper` port of `bz2/text.rs` for other native modules:
+/// `tempfile.SpooledTemporaryFile` keeps its text in
+/// `TextIOWrapper(BytesIO())` exactly as CPython does, and this runtime's `io`
+/// has no `TextIOWrapper` of its own.  The class comes from a detached `bz2`
+/// namespace (`module()` builds one without importing it), so `bz2` is
+/// neither imported nor rewired; each call builds a fresh class, which the
+/// caller caches.
+pub(crate) fn detached_text_io_wrapper_class(
+    interp: &mut Interpreter,
+) -> Result<Rc<RefCell<crate::value::PyClass>>> {
+    let namespace = module();
+    let ValueKind::PyModule(namespace) = namespace.kind() else {
+        return Err(PyError::runtime("bz2: module() is not a module".into()));
+    };
+    take_text_wrapper(interp, namespace)
+}
+
 /// Wire the module the way `Lib/bz2.py`'s imports do: re-export the `_bz2`
 /// classes, bind `_builtin_open` / `io` / `os` / `_compression`, base
 /// `BZ2File` on `_compression.BaseStream`, and hide the text wrapper class.
@@ -248,26 +288,11 @@ pub(crate) fn post_load_init(
         Some(interp.get_attr(&compression, "BaseStream")?),
         "_compression.BaseStream",
     )?;
-    let text_io_base = class_of(Some(interp.get_attr(&io, "TextIOBase")?), "io.TextIOBase")?;
-
     let bz2file = class_of(module.borrow().get_attr_value("BZ2File"), "BZ2File")?;
     link_class_bases(&bz2file, vec![base_stream]);
     bz2file.borrow_mut().bump_mutation_version();
 
-    let text_wrapper = {
-        let mut m = module.borrow_mut();
-        let value = m.attrs.shift_remove("TextIOWrapper");
-        class_of(value, "TextIOWrapper")?
-    };
-    link_class_bases(&text_wrapper, vec![text_io_base]);
-    {
-        let mut class = text_wrapper.borrow_mut();
-        class
-            .attrs
-            .insert("__module__".to_string(), Value::string("_io"));
-        class.error_name = Some("_io.TextIOWrapper");
-        class.bump_mutation_version();
-    }
+    let text_wrapper = take_text_wrapper(interp, module)?;
 
     {
         let all = Value::list(

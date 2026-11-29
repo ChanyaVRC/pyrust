@@ -1,1252 +1,805 @@
-// `tempfile` module — body for the `tempfile @inject` entry in
-// `pyrust_builtin_modules!` (issue #3148).
+// `tempfile` module — 100% native Rust implementation of CPython 3.12.3's
+// `Lib/tempfile.py` (issues #3148, #3529).
 //
-// Native Rust helpers provide atomic exclusive file creation (`create_new`,
-// 0o600 + O_NOFOLLOW on Unix) and a real `std::fs::File`-backed seekable
-// read/write stream (`TempFileOps`) so `TemporaryFile`, `NamedTemporaryFile`,
-// and rolled-over `SpooledTemporaryFile` support full `w+b`/`w+` I/O and
-// deterministic handle-close-before-unlink cleanup on both Windows and Linux.
+// The module mirrors the CPython source: `_infer_return_type`,
+// `_sanitize_params`, `_RandomNameSequence`, the temporary-directory search
+// (`_candidate_tempdir_list`, `_get_default_tempdir`, the `tempdir` cache),
+// `_get_candidate_names` / `_name_sequence`, `_mkstemp_inner`, `mkstemp`,
+// `mkdtemp`, `mktemp`, `_TemporaryFileCloser`, `_TemporaryFileWrapper`,
+// `NamedTemporaryFile`, `TemporaryFile`, `SpooledTemporaryFile` and
+// `TemporaryDirectory`.
 //
-// Reference: <https://docs.python.org/3/library/tempfile.html>
+// Like the Python source, the functions read the module globals (`tempdir`,
+// `template`, `TMP_MAX`, `_name_sequence`, `_os`, `_shutil`, the classes) at
+// call time, so they can be patched as in CPython, and methods go back
+// through `self`.  Files are created natively the way `_os.open(file, flags,
+// 0o600)` creates them (exclusively, `O_NOFOLLOW` on POSIX, `O_TEMPORARY` /
+// delete-on-close on Windows), registered in the `os` descriptor table, and
+// opened with the runtime's `open()` file objects (`io.open(fd, ...)` with
+// `raw.name = name`).  `SpooledTemporaryFile` keeps text in
+// `TextIOWrapper(BytesIO())` as CPython does, through the `_io.TextIOWrapper`
+// port of `bz2/text.rs` (this runtime's `io` has no `TextIOWrapper`).
+//
+// Not reproduced: `_thread` / `_allocate_lock` / `_once_lock` (native code
+// runs under the interpreter lock, so `_get_candidate_names` and
+// `_gettempdir` need no extra lock) and the `_weakref` global (`weakref` is
+// imported by `TemporaryDirectory()` itself, as importing it is costly here).
+//
+// Reference: <https://docs.python.org/3.12/library/tempfile.html>
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[path = "tempfile/create.rs"]
+mod create;
+#[path = "tempfile/directory.rs"]
+mod directory;
+#[path = "tempfile/docs.rs"]
+mod docs;
+#[path = "tempfile/names.rs"]
+mod names;
+#[path = "tempfile/spooled.rs"]
+mod spooled;
+#[path = "tempfile/support.rs"]
+mod support;
+#[path = "tempfile/wrapper.rs"]
+mod wrapper;
+
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex};
 
-use indexmap::IndexMap;
-use pyrust_core::{BuiltinState, BuiltinTypeOps};
 use pyrust_derive::pyrust_module;
 
-use crate::error::{PyError, Result};
-use crate::interpreter::{
-    ExpandedCallArg, Interpreter, reject_keyword_args_expanded, value_type_name_str,
-};
-use crate::value::{PyKey, Value, ValueKind};
+use crate::error::Result;
+use crate::interpreter::builtin_args::PyValueRef;
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{Value, ValueKind};
 
-/// Python-source definitions for the `tempfile` module.
-const TEMPFILE_PY_SOURCE: &str = include_str!("tempfile_py.py");
+use self::support::{ClassRc, State};
 
-/// Private native helpers moved into the exec namespace and hidden from
-/// `dir(tempfile)` so the module surface matches CPython 3.12.
-const TEMPFILE_NATIVE_HELPERS: [&str; 2] = ["_mkstemp_open", "_open_native_temp"];
+/// The docstring of a native `tempfile` callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
+}
 
-/// Public attributes exported onto the `tempfile` module.
-const TEMPFILE_PY_EXPORTS: [&str; 16] = [
+fn all_list() -> Value {
+    Value::list(
+        [
+            "NamedTemporaryFile",
+            "TemporaryFile",
+            "SpooledTemporaryFile",
+            "TemporaryDirectory",
+            "mkstemp",
+            "mkdtemp",
+            "mktemp",
+            "TMP_MAX",
+            "gettempprefix",
+            "tempdir",
+            "gettempdir",
+            "gettempprefixb",
+            "gettempdirb",
+        ]
+        .into_iter()
+        .map(Value::string)
+        .collect(),
+    )
+}
+
+/// The module namespace in the source's definition order.
+const NAMESPACE_ORDER: &[&str] = &[
+    "__doc__",
+    "__all__",
+    "_functools",
+    "_warnings",
+    "_io",
+    "_os",
+    "_shutil",
+    "_errno",
+    "_Random",
+    "_sys",
+    "_types",
+    "_text_openflags",
+    "_bin_openflags",
     "TMP_MAX",
     "template",
-    "tempdir",
+    "_exists",
+    "_infer_return_type",
+    "_sanitize_params",
+    "_RandomNameSequence",
+    "_candidate_tempdir_list",
+    "_get_default_tempdir",
+    "_name_sequence",
+    "_get_candidate_names",
+    "_mkstemp_inner",
+    "_dont_follow_symlinks",
+    "_resetperms",
     "gettempprefix",
     "gettempprefixb",
+    "tempdir",
+    "_gettempdir",
     "gettempdir",
     "gettempdirb",
     "mkstemp",
     "mkdtemp",
     "mktemp",
+    "_TemporaryFileCloser",
+    "_TemporaryFileWrapper",
     "NamedTemporaryFile",
+    "_O_TMPFILE_WORKS",
     "TemporaryFile",
     "SpooledTemporaryFile",
     "TemporaryDirectory",
-    "_TemporaryFileCloser",
-    "_TemporaryFileWrapper",
 ];
 
-static NEXT_TEMP_FILENO: AtomicI64 = AtomicI64::new(1000);
-static TEMP_FD_HANDLES: LazyLock<Mutex<HashMap<i64, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The class namespaces in the source's definition order (the macro emits
+/// classmethods and properties after the plain methods).
+const CLASS_ORDER: &[(&str, &[&str])] = &[
+    (
+        "SpooledTemporaryFile",
+        &[
+            "__module__",
+            "__doc__",
+            "_rolled",
+            "__init__",
+            "__class_getitem__",
+            "_check",
+            "rollover",
+            "__enter__",
+            "__exit__",
+            "__iter__",
+            "__del__",
+            "close",
+            "closed",
+            "encoding",
+            "errors",
+            "fileno",
+            "flush",
+            "isatty",
+            "mode",
+            "name",
+            "newlines",
+            "readable",
+            "read",
+            "read1",
+            "readinto",
+            "readinto1",
+            "readline",
+            "readlines",
+            "seekable",
+            "seek",
+            "tell",
+            "truncate",
+            "writable",
+            "write",
+            "writelines",
+            "detach",
+            // `IOBase.__next__`, inherited in CPython (this runtime's
+            // `io.IOBase` has no methods).
+            "__next__",
+        ],
+    ),
+    (
+        "TemporaryDirectory",
+        &[
+            "__module__",
+            "__doc__",
+            "__init__",
+            "_rmtree",
+            "_cleanup",
+            "__repr__",
+            "__enter__",
+            "__exit__",
+            "cleanup",
+            "__class_getitem__",
+        ],
+    ),
+];
 
-fn register_temp_fd_handle(fd: i64, file: &std::fs::File) {
-    #[cfg(unix)]
-    let raw = {
-        use std::os::unix::io::AsRawFd;
-        file.as_raw_fd() as usize
-    };
-    #[cfg(windows)]
-    let raw = {
-        use std::os::windows::io::AsRawHandle;
-        file.as_raw_handle() as usize
-    };
-    TEMP_FD_HANDLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(fd, raw);
-}
-
-fn unregister_temp_fd_handle(fd: i64) {
-    TEMP_FD_HANDLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&fd);
-}
-
-/// Look up the borrowed raw Windows `HANDLE` for a `tempfile` native stream fd.
-#[cfg(windows)]
-pub(crate) fn lookup_temp_fd_raw_handle(fd: i64) -> Option<isize> {
-    let table = TEMP_FD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-    table.get(&fd).map(|&raw| raw as isize)
-}
-
-/// Duplicate an open `std::fs::File` belonging to a `tempfile` native stream.
-pub(crate) fn try_clone_temp_fd(fd: i64) -> Option<std::io::Result<std::fs::File>> {
-    let table = TEMP_FD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-    let &raw = table.get(&fd)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::{BorrowedFd, RawFd};
-        // SAFETY: `TEMP_FD_HANDLES` only retains raw fds while their owning
-        // `TempFileState` keeps `file` open and unregisters before drop/close.
-        let borrowed = unsafe { BorrowedFd::borrow_raw(raw as RawFd) };
-        Some(borrowed.try_clone_to_owned().map(std::fs::File::from))
+fn class_of(value: Option<Value>) -> Option<ClassRc> {
+    match value.as_ref().map(Value::kind) {
+        Some(ValueKind::PyClass(class)) => Some(Rc::clone(class)),
+        _ => None,
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::{BorrowedHandle, RawHandle};
-        // SAFETY: `TEMP_FD_HANDLES` only retains raw handles while their owning
-        // `TempFileState` keeps `file` open and unregisters before drop/close.
-        let borrowed = unsafe { BorrowedHandle::borrow_raw(raw as RawHandle) };
-        Some(borrowed.try_clone_to_owned().map(std::fs::File::from))
-    }
 }
 
-/// Execute `TEMPFILE_PY_SOURCE` once, wire its wrappers to the native helpers,
-/// hide private helper names from `dir(tempfile)`, and export the public
-/// CPython 3.12 `tempfile` surface onto `module`.
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    {
-        let mut module_ref = module.borrow_mut();
-        for helper in TEMPFILE_NATIVE_HELPERS {
-            if let Some(func) = module_ref.attrs.shift_remove(helper) {
-                ns.dict_insert(PyKey::str_from(helper), func)?;
-            }
+/// `_os.O_<name>`, or `0` when the platform's `os` has no such flag.
+fn os_flag(interp: &mut Interpreter, os: &Value, name: &str) -> Option<i64> {
+    interp.get_attr(os, name).ok().and_then(|v| v.as_int())
+}
+
+/// Wire what the source gets from its imports and module-level statements:
+/// the private module aliases, the open-flag sets, `TMP_MAX`, the platform's
+/// `TemporaryFile`, `SpooledTemporaryFile`'s `io.IOBase` base and the hidden
+/// classes standing in for the source's closures; then record the module
+/// state for the native functions.
+pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
+    let ValueKind::PyModule(module_rc) = module.kind() else {
+        return;
+    };
+    let module_rc = Rc::clone(module_rc);
+    for (alias, name) in [
+        ("_functools", "functools"),
+        ("_warnings", "warnings"),
+        ("_io", "io"),
+        ("_os", "os"),
+        ("_shutil", "shutil"),
+        ("_errno", "errno"),
+        ("_sys", "sys"),
+        ("_types", "types"),
+    ] {
+        if let Ok(dep) = interp.load_module(name) {
+            module_rc.borrow_mut().insert_attr(alias.to_string(), dep);
         }
     }
-    interp.exec_source(TEMPFILE_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("tempfile: exec namespace not a dict".into()))?;
-    for name in TEMPFILE_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                cls_rc
-                    .borrow_mut()
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("tempfile"));
-            }
-            module
+    if let Ok(random) = interp.load_module("random")
+        && let Ok(class) = interp.get_attr(&random, "Random")
+    {
+        module_rc
+            .borrow_mut()
+            .insert_attr("_Random".to_string(), class);
+    }
+
+    let os = module_rc.borrow().get_attr_value("_os");
+    let mut unlink = Value::none();
+    if let Some(os) = &os {
+        let mut text_openflags = os_flag(interp, os, "O_RDWR").unwrap_or(0)
+            | os_flag(interp, os, "O_CREAT").unwrap_or(0)
+            | os_flag(interp, os, "O_EXCL").unwrap_or(0);
+        if let Some(flag) = os_flag(interp, os, "O_NOFOLLOW") {
+            text_openflags |= flag;
+        }
+        let mut bin_openflags = text_openflags;
+        if let Some(flag) = os_flag(interp, os, "O_BINARY") {
+            bin_openflags |= flag;
+        }
+        let tmp_max = os_flag(interp, os, "TMP_MAX").unwrap_or(10000);
+        let o_tmpfile_works = interp.get_attr(os, "O_TMPFILE").is_ok();
+        let mut m = module_rc.borrow_mut();
+        m.insert_attr("_text_openflags".to_string(), Value::int(text_openflags));
+        m.insert_attr("_bin_openflags".to_string(), Value::int(bin_openflags));
+        m.insert_attr("TMP_MAX".to_string(), Value::int(tmp_max));
+        if !support::windows() {
+            m.insert_attr(
+                "_O_TMPFILE_WORKS".to_string(),
+                Value::bool_(o_tmpfile_works),
+            );
+        }
+        drop(m);
+        unlink = interp
+            .get_attr(os, "unlink")
+            .unwrap_or_else(|_| Value::none());
+    }
+
+    // On non-POSIX and Cygwin systems, assume that we cannot unlink a file
+    // while it is open.
+    if support::windows() {
+        let named = module_rc.borrow().get_attr_value("NamedTemporaryFile");
+        if let Some(named) = named {
+            module_rc
                 .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
+                .insert_attr("TemporaryFile".to_string(), named);
         }
     }
-    Ok(Some(ns.clone()))
-}
 
-// ── Exclusive OS file creation ──────────────────────────────────────────────
-
-fn create_exclusive_file(path: &str) -> Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
+    if let Some(spooled) = class_of(module_rc.borrow().get_attr_value("SpooledTemporaryFile"))
+        && let Ok(io) = interp.load_module("io")
+        && let Some(io_base) = class_of(interp.get_attr(&io, "IOBase").ok())
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        crate::builtin_modules::macros::link_class_bases(&spooled, vec![io_base]);
+        spooled.borrow_mut().bump_mutation_version();
     }
-    opts.open(path)
-        .map_err(|e| PyError::from_io_error(&e, Some(path)))
-}
 
-fn require_str(fn_name: &str, value: &Value, what: &str) -> Result<String> {
-    match value.kind() {
-        ValueKind::Str(s) => Ok(s.to_string()),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "{fn_name}() {what} must be str, not {}",
-                value_type_name_str(value),
-            ),
-        )),
+    let hidden_class = |name: &str| {
+        let removed = module_rc.borrow_mut().attrs.shift_remove(name);
+        class_of(removed)
+    };
+    let (Some(function_class), Some(onexc_class)) =
+        (hidden_class("function"), hidden_class("_rmtree_onexc"))
+    else {
+        return;
+    };
+    {
+        // `func_wrapper` is a plain function in CPython.
+        let mut class = function_class.borrow_mut();
+        class
+            .attrs
+            .insert("__module__".to_string(), Value::string("builtins"));
+        class.bump_mutation_version();
     }
-}
 
-fn mkstemp_open_impl(fn_name: &str, args: &[ExpandedCallArg]) -> Result<Value> {
-    reject_keyword_args_expanded(fn_name, args)?;
-    if args.len() != 1 {
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "{fn_name}() takes exactly 1 argument ({} given)",
-                args.len()
-            ),
-        ));
-    }
-    let path = require_str(fn_name, &args[0].value, "path")?;
-    let file = create_exclusive_file(&path)?;
-    let fd = super::os::register_fd(file);
-    Ok(Value::int(fd))
-}
-
-// ── Real `std::fs::File`-backed temporary stream ────────────────────────────
-
-struct TempFileState {
-    file: Option<std::fs::File>,
-    fd: i64,
-    path: String,
-    display_name: Value,
-    mode: String,
-    is_binary: bool,
-    is_readable: bool,
-    is_writable: bool,
-    is_append: bool,
-    encoding: Option<String>,
-    encoding_display: Option<String>,
-    errors: Option<String>,
-    newline: Option<String>,
-    closed: bool,
-}
-
-struct TempFileOps;
-
-const TEMP_FILE_OPS: &TempFileOps = &TempFileOps;
-const TEMP_FILE_TYPE_NAME: &str = "_io.BufferedRandom";
-
-fn closed_file_error() -> PyError {
-    PyError::named("ValueError", "I/O operation on closed file.".to_string())
-}
-
-fn normalise_encoding(enc: &str) -> String {
-    enc.to_ascii_lowercase().replace('_', "-")
-}
-
-fn validate_encoding(enc: &str) -> Result<String> {
-    let norm = normalise_encoding(enc);
-    match norm.as_str() {
-        "utf-8" | "utf8" | "u8" | "utf" | "ascii" | "us-ascii" | "646" | "latin-1"
-        | "iso-8859-1" | "8859" | "cp819" | "latin1" | "l1" => Ok(norm),
-        _ => Err(PyError::named(
-            "LookupError",
-            format!("unknown encoding: {enc}"),
-        )),
-    }
-}
-
-fn encode_text(text: &str, enc: &str, errors: &str) -> Result<Vec<u8>> {
-    match enc {
-        "utf-8" | "utf8" | "u8" | "utf" => Ok(text.as_bytes().to_vec()),
-        "ascii" | "us-ascii" | "646" => {
-            let mut out = Vec::with_capacity(text.len());
-            for ch in text.chars() {
-                if (ch as u32) < 128 {
-                    out.push(ch as u8);
-                } else if errors == "ignore" {
-                    continue;
-                } else if errors == "replace" {
-                    out.push(b'?');
-                } else {
-                    return Err(PyError::named(
-                        "UnicodeEncodeError",
-                        "'ascii' codec can't encode character: ordinal not in range(128)"
-                            .to_string(),
-                    ));
+    for (class_name, order) in CLASS_ORDER {
+        if let Some(class) = class_of(module_rc.borrow().get_attr_value(class_name)) {
+            let mut class = class.borrow_mut();
+            for name in *order {
+                if let Some(value) = class.attrs.shift_remove(*name) {
+                    class.attrs.insert((*name).to_string(), value);
                 }
             }
-            Ok(out)
+            class.bump_mutation_version();
         }
-        "latin-1" | "iso-8859-1" | "8859" | "cp819" | "latin1" | "l1" => {
-            let mut out = Vec::with_capacity(text.len());
-            for ch in text.chars() {
-                if (ch as u32) <= 255 {
-                    out.push(ch as u8);
-                } else if errors == "ignore" {
-                    continue;
-                } else if errors == "replace" {
-                    out.push(b'?');
-                } else {
-                    return Err(PyError::named(
-                        "UnicodeEncodeError",
-                        "'latin-1' codec can't encode character: ordinal not in range(256)"
-                            .to_string(),
-                    ));
-                }
-            }
-            Ok(out)
+    }
+
+    support::install_state(State {
+        module: Rc::clone(&module_rc),
+        unlink,
+        function_class,
+        onexc_class,
+        text_wrapper: None,
+    });
+
+    let mut module = module_rc.borrow_mut();
+    for name in NAMESPACE_ORDER {
+        if let Some(value) = module.attrs.shift_remove(*name) {
+            module.attrs.insert((*name).to_string(), value);
         }
-        _ => Ok(text.as_bytes().to_vec()),
     }
 }
 
-fn decode_text(raw: &[u8], enc: &str, errors: &str) -> Result<String> {
-    match enc {
-        "utf-8" | "utf8" | "u8" | "utf" => match std::str::from_utf8(raw) {
-            Ok(s) => Ok(s.to_string()),
-            Err(_) if errors == "replace" => Ok(String::from_utf8_lossy(raw).into_owned()),
-            Err(_) if errors == "ignore" => {
-                let mut out = String::new();
-                let mut slice = raw;
-                while !slice.is_empty() {
-                    match std::str::from_utf8(slice) {
-                        Ok(valid) => {
-                            out.push_str(valid);
-                            break;
-                        }
-                        Err(err) => {
-                            let (valid, after) = slice.split_at(err.valid_up_to());
-                            out.push_str(
-                                std::str::from_utf8(valid).expect("prefix is valid utf-8"),
-                            );
-                            let skip = err.error_len().unwrap_or(after.len());
-                            slice = &after[skip..];
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            Err(_) => Err(PyError::named(
-                "UnicodeDecodeError",
-                "'utf-8' codec can't decode bytes: invalid byte sequence".to_string(),
-            )),
-        },
-        "ascii" | "us-ascii" | "646" => {
-            let mut out = String::with_capacity(raw.len());
-            for &b in raw {
-                if b < 128 {
-                    out.push(b as char);
-                } else if errors == "ignore" {
-                    continue;
-                } else if errors == "replace" {
-                    out.push('\u{FFFD}');
-                } else {
-                    return Err(PyError::named(
-                        "UnicodeDecodeError",
-                        "'ascii' codec can't decode byte: ordinal not in range(128)".to_string(),
-                    ));
-                }
-            }
-            Ok(out)
-        }
-        "latin-1" | "iso-8859-1" | "8859" | "cp819" | "latin1" | "l1" => {
-            Ok(raw.iter().map(|&b| b as char).collect())
-        }
-        _ => Ok(String::from_utf8_lossy(raw).into_owned()),
-    }
-}
-
-fn open_native_temp_impl(fn_name: &str, args: &[ExpandedCallArg]) -> Result<Value> {
-    reject_keyword_args_expanded(fn_name, args)?;
-    if args.len() != 7 {
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "{fn_name}() takes exactly 7 arguments ({} given)",
-                args.len()
-            ),
-        ));
-    }
-    let path = require_str(fn_name, &args[0].value, "path")?;
-    let mode = require_str(fn_name, &args[1].value, "mode")?;
-    let encoding_opt = match args[2].value.kind() {
-        ValueKind::None => None,
-        ValueKind::Str(s) => Some(s.to_string()),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "open() argument 'encoding' must be str or None, not {}",
-                    value_type_name_str(&args[2].value),
-                ),
-            ));
-        }
-    };
-    let errors_opt = match args[3].value.kind() {
-        ValueKind::None => None,
-        ValueKind::Str(s) => Some(s.to_string()),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "open() argument 'errors' must be str or None, not {}",
-                    value_type_name_str(&args[3].value),
-                ),
-            ));
-        }
-    };
-    let newline_opt = match args[4].value.kind() {
-        ValueKind::None => None,
-        ValueKind::Str(s) => Some(s.to_string()),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "open() argument 'newline' must be str or None, not {}",
-                    value_type_name_str(&args[4].value),
-                ),
-            ));
-        }
-    };
-    let unlink_immediately = match args[5].value.kind() {
-        ValueKind::Bool(b) => b,
-        ValueKind::Int(n) => n != 0,
-        ValueKind::None => false,
-        _ => true,
-    };
-    let display_name = args[6].value.clone();
-
-    // Validate mode characters.
-    let mut seen_rwax = 0usize;
-    let mut is_binary = false;
-    let mut is_text = false;
-    let mut has_plus = false;
-    for ch in mode.chars() {
-        match ch {
-            'r' | 'w' | 'a' | 'x' => seen_rwax += 1,
-            'b' => is_binary = true,
-            't' => is_text = true,
-            '+' => has_plus = true,
-            _ => {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("invalid mode: '{mode}'"),
-                ));
-            }
-        }
-    }
-    if seen_rwax != 1 || (is_binary && is_text) {
-        return Err(PyError::named(
-            "ValueError",
-            format!("invalid mode: '{mode}'"),
-        ));
-    }
-
-    let (encoding_norm, encoding_display, errors_str) = if is_binary {
-        if encoding_opt.is_some() {
-            return Err(PyError::named(
-                "ValueError",
-                "binary mode doesn't take an encoding argument".to_string(),
-            ));
-        }
-        if errors_opt.is_some() {
-            return Err(PyError::named(
-                "ValueError",
-                "binary mode doesn't take an errors argument".to_string(),
-            ));
-        }
-        if newline_opt.is_some() {
-            return Err(PyError::named(
-                "ValueError",
-                "binary mode doesn't take a newline argument".to_string(),
-            ));
-        }
-        (None, None, None)
-    } else {
-        let (norm, disp) = match encoding_opt {
-            Some(enc) => {
-                let norm = validate_encoding(&enc)?;
-                (Some(norm), Some(enc))
-            }
-            None => (Some("utf-8".to_string()), Some("utf-8".to_string())),
-        };
-        let errs = Some(errors_opt.unwrap_or_else(|| "strict".to_string()));
-        (norm, disp, errs)
-    };
-
-    let file = create_exclusive_file(&path)?;
-    if unlink_immediately && let Err(err) = std::fs::remove_file(&path) {
-        drop(file);
-        return Err(PyError::from_io_error(&err, Some(&path)));
-    }
-
-    let fd = NEXT_TEMP_FILENO.fetch_add(1, Ordering::Relaxed);
-    register_temp_fd_handle(fd, &file);
-    let final_display_name = if unlink_immediately {
-        Value::int(fd)
-    } else {
-        display_name
-    };
-
-    let is_readable = mode.contains('r') || has_plus;
-    let is_writable = mode.contains('w') || mode.contains('a') || mode.contains('x') || has_plus;
-    let is_append = mode.contains('a');
-
-    let state = TempFileState {
-        file: Some(file),
-        fd,
-        path,
-        display_name: final_display_name,
-        mode,
-        is_binary,
-        is_readable,
-        is_writable,
-        is_append,
-        encoding: encoding_norm,
-        encoding_display,
-        errors: errors_str,
-        newline: newline_opt,
-        closed: false,
-    };
-    Ok(Value::builtin_object(TEMP_FILE_OPS, Box::new(state)))
-}
-
-fn temp_file_has_method(name: &str) -> bool {
-    matches!(
-        name,
-        "__enter__"
-            | "__exit__"
-            | "__iter__"
-            | "__next__"
-            | "close"
-            | "flush"
-            | "fileno"
-            | "isatty"
-            | "readable"
-            | "writable"
-            | "seekable"
-            | "read"
-            | "read1"
-            | "readinto"
-            | "readline"
-            | "readlines"
-            | "seek"
-            | "tell"
-            | "truncate"
-            | "write"
-            | "writelines"
-    )
-}
-
-impl BuiltinTypeOps for TempFileOps {
-    fn type_name(&self) -> &'static str {
-        TEMP_FILE_TYPE_NAME
-    }
-
-    fn repr(&self, state: &BuiltinState) -> String {
-        let borrow = state.borrow();
-        if let Some(s) = borrow.downcast_ref::<TempFileState>() {
-            if s.is_binary {
-                format!("<_io.BufferedRandom name={}>", s.display_name.repr_raw())
-            } else {
-                let enc = s.encoding_display.as_deref().unwrap_or("utf-8");
-                format!(
-                    "<_io.TextIOWrapper name={} mode='{}' encoding='{}'>",
-                    s.display_name.repr_raw(),
-                    s.mode,
-                    enc
-                )
-            }
-        } else {
-            "<temp file object>".to_string()
-        }
-    }
-
-    fn truthy(&self, _state: &BuiltinState) -> bool {
-        true
-    }
-
-    fn is_iterable(&self) -> bool {
-        true
-    }
-
-    fn is_iterator(&self) -> bool {
-        true
-    }
-
-    fn iter_next(&self, state: &BuiltinState) -> Result<Option<Value>> {
-        temp_readline_opt(state, None)
-    }
-
-    fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
-        let borrow = state.borrow();
-        let s = borrow.downcast_ref::<TempFileState>()?;
-        match name {
-            "name" => Some(s.display_name.clone()),
-            "mode" => Some(Value::string(s.mode.clone())),
-            "closed" => Some(Value::bool_(s.closed)),
-            "encoding" => s
-                .encoding_display
-                .as_ref()
-                .map(|enc| Value::string(enc.clone())),
-            "errors" => s.errors.as_ref().map(|e| Value::string(e.clone())),
-            "newlines" => {
-                if s.is_binary {
-                    None
-                } else {
-                    Some(Value::none())
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn has_method(&self, name: &str) -> bool {
-        temp_file_has_method(name)
-    }
-
-    fn call_method(
-        &self,
-        state: &BuiltinState,
-        name: &str,
-        args: Vec<Value>,
-        _kwargs: &IndexMap<String, Value>,
-    ) -> Result<Value> {
-        temp_call_method(state, name, &args)
-    }
-}
-
-fn temp_call_method(state: &BuiltinState, method: &str, args: &[Value]) -> Result<Value> {
-    match method {
-        "__enter__" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::builtin_object_shared(
-                TEMP_FILE_OPS,
-                Rc::clone(state),
-            ))
-        }
-        "__exit__" => {
-            temp_close(state)?;
-            Ok(Value::none())
-        }
-        "__iter__" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::builtin_object_shared(
-                TEMP_FILE_OPS,
-                Rc::clone(state),
-            ))
-        }
-        "__next__" => match temp_readline_opt(state, None)? {
-            Some(line) => Ok(line),
-            None => Err(PyError::named("StopIteration", String::new())),
-        },
-        "close" => {
-            temp_close(state)?;
-            Ok(Value::none())
-        }
-        "flush" => {
-            let mut borrow = state.borrow_mut();
-            let s = borrow
-                .downcast_mut::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            let path = s.path.clone();
-            let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-            file.flush()
-                .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-            Ok(Value::none())
-        }
-        "fileno" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::int(s.fd))
-        }
-        "isatty" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::bool_(false))
-        }
-        "readable" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::bool_(s.is_readable))
-        }
-        "writable" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::bool_(s.is_writable))
-        }
-        "seekable" => {
-            let borrow = state.borrow();
-            let s = borrow
-                .downcast_ref::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            if s.closed {
-                return Err(closed_file_error());
-            }
-            Ok(Value::bool_(true))
-        }
-        "tell" => {
-            let mut borrow = state.borrow_mut();
-            let s = borrow
-                .downcast_mut::<TempFileState>()
-                .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-            let path = s.path.clone();
-            let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-            let pos = file
-                .stream_position()
-                .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-            Ok(Value::int(pos as i64))
-        }
-        "seek" => temp_seek(state, args),
-        "truncate" => temp_truncate(state, args),
-        "read" | "read1" => temp_read(state, args),
-        "readinto" => temp_readinto(state, args),
-        "readline" => temp_readline(state, args),
-        "readlines" => temp_readlines(state, args),
-        "write" => temp_write(state, args),
-        "writelines" => temp_writelines(state, args),
-        _ => Err(PyError::named(
-            "AttributeError",
-            format!("'{TEMP_FILE_TYPE_NAME}' object has no attribute '{method}'"),
-        )),
-    }
-}
-
-impl Drop for TempFileState {
-    fn drop(&mut self) {
-        unregister_temp_fd_handle(self.fd);
-    }
-}
-
-fn temp_close(state: &BuiltinState) -> Result<()> {
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if !s.closed {
-        unregister_temp_fd_handle(s.fd);
-        if let Some(mut file) = s.file.take() {
-            let _ = file.flush();
-            drop(file);
-        }
-        s.closed = true;
-    }
-    Ok(())
-}
-
-fn temp_seek(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let offset = match args.first().map(|v| v.kind()) {
-        Some(ValueKind::Int(n)) => n,
-        Some(ValueKind::Bool(b)) => b as i64,
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "seek() argument must be int".to_string(),
-            ));
-        }
-    };
-    let whence = match args.get(1).map(|v| v.kind()) {
-        None => 0,
-        Some(ValueKind::Int(n)) => n,
-        Some(ValueKind::Bool(b)) => b as i64,
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "seek() whence must be int".to_string(),
-            ));
-        }
-    };
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    let path = s.path.clone();
-    let is_binary = s.is_binary;
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-
-    let seek_from = match whence {
-        0 => {
-            if offset < 0 {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("negative seek position {offset}"),
-                ));
-            }
-            SeekFrom::Start(offset as u64)
-        }
-        1 => {
-            if !is_binary && offset != 0 {
-                return Err(PyError::named(
-                    "io.UnsupportedOperation",
-                    "can't do nonzero cur-relative seeks".to_string(),
-                ));
-            }
-            SeekFrom::Current(offset)
-        }
-        2 => {
-            if !is_binary && offset != 0 {
-                return Err(PyError::named(
-                    "io.UnsupportedOperation",
-                    "can't do nonzero end-relative seeks".to_string(),
-                ));
-            }
-            SeekFrom::End(offset)
-        }
-        _ => {
-            return Err(PyError::named(
-                "ValueError",
-                format!("invalid whence ({whence}, should be 0, 1 or 2)"),
-            ));
-        }
-    };
-    let new_pos = file
-        .seek(seek_from)
-        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    Ok(Value::int(new_pos as i64))
-}
-
-fn temp_truncate(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let size_opt = match args.first().map(|v| v.kind()) {
-        None | Some(ValueKind::None) => None,
-        Some(ValueKind::Int(n)) => {
-            if n < 0 {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("negative size value {n}"),
-                ));
-            }
-            Some(n as u64)
-        }
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "truncate() argument must be int or None".to_string(),
-            ));
-        }
-    };
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if !s.is_writable {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "File not open for writing".to_string(),
-        ));
-    }
-    let path = s.path.clone();
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-    let target = match size_opt {
-        Some(sz) => sz,
-        None => file
-            .stream_position()
-            .map_err(|e| PyError::from_io_error(&e, Some(&path)))?,
-    };
-    file.set_len(target)
-        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    Ok(Value::int(target as i64))
-}
-
-fn temp_read(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let limit = match args.first().map(|v| v.kind()) {
-        None | Some(ValueKind::None) => None,
-        Some(ValueKind::Int(n)) if n < 0 => None,
-        Some(ValueKind::Int(n)) => Some(n as usize),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "read() argument must be int or None".to_string(),
-            ));
-        }
-    };
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if s.closed {
-        return Err(closed_file_error());
-    }
-    if !s.is_readable {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not readable".to_string(),
-        ));
-    }
-    let path = s.path.clone();
-    let is_binary = s.is_binary;
-    let enc = s.encoding.clone().unwrap_or_else(|| "utf-8".to_string());
-    let errs = s.errors.clone().unwrap_or_else(|| "strict".to_string());
-    let newline = s.newline.clone();
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-
-    if is_binary {
-        let mut buf = Vec::new();
-        match limit {
-            Some(n) => {
-                buf.resize(n, 0);
-                let mut total = 0;
-                while total < n {
-                    let read = file
-                        .read(&mut buf[total..])
-                        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-                    if read == 0 {
-                        break;
-                    }
-                    total += read;
-                }
-                buf.truncate(total);
-            }
-            None => {
-                file.read_to_end(&mut buf)
-                    .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-            }
-        }
-        return Ok(Value::bytes(buf));
-    }
-
-    // Text mode read: decode from current file position; if a character limit
-    // is given, advance the file cursor by the exact byte length consumed.
-    let start_pos = file
-        .stream_position()
-        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    let decoded = decode_text(&raw, &enc, &errs)?;
-    let translate_newlines = newline.is_none();
-    let normalized = if translate_newlines {
-        decoded.replace("\r\n", "\n")
-    } else {
-        decoded
-    };
-    if let Some(want_chars) = limit {
-        let taken: String = normalized.chars().take(want_chars).collect();
-        if taken.len() < normalized.len() {
-            // Rewind to the exact byte offset after the consumed portion.
-            let raw_prefix = if translate_newlines {
-                // Count raw bytes corresponding to `want_chars` logical chars.
-                let mut chars_seen = 0usize;
-                let mut byte_idx = 0usize;
-                let raw_decoded = decode_text(&raw, &enc, &errs)?;
-                let mut iter = raw_decoded.char_indices().peekable();
-                while let Some((idx, ch)) = iter.next() {
-                    if chars_seen >= want_chars {
-                        byte_idx = idx;
-                        break;
-                    }
-                    if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
-                        iter.next();
-                    }
-                    chars_seen += 1;
-                    byte_idx = iter.peek().map_or(raw_decoded.len(), |&(ni, _)| ni);
-                }
-                encode_text(&raw_decoded[..byte_idx], &enc, &errs)?.len()
-            } else {
-                encode_text(&taken, &enc, &errs)?.len()
-            };
-            file.seek(SeekFrom::Start(start_pos + raw_prefix as u64))
-                .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-        }
-        return Ok(Value::string(taken));
-    }
-    Ok(Value::string(normalized))
-}
-
-fn temp_readinto(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let target = args.first().ok_or_else(|| {
-        PyError::named(
-            "TypeError",
-            "readinto() takes exactly one argument (0 given)".to_string(),
-        )
+/// `__class_getitem__ = classmethod(_types.GenericAlias)`.
+fn class_getitem(qualname: &str, args: &[ExpandedCallArg]) -> Result<Value> {
+    let (cls, rest) = args.split_first().ok_or_else(|| {
+        support::type_error(format!(
+            "{qualname}.__class_getitem__() takes exactly one argument (0 given)"
+        ))
     })?;
-    let Some(buf_rc) = pyrust_builtins::bytearray::as_bytearray_rc(target) else {
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "readinto() argument must be read-write bytes-like object, not {}",
-                value_type_name_str(target)
-            ),
-        ));
-    };
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if s.closed {
-        return Err(closed_file_error());
+    if rest.iter().any(|arg| arg.name.is_some()) || rest.len() != 1 {
+        return Err(support::type_error(format!(
+            "{qualname}.__class_getitem__() takes exactly one argument ({} given)",
+            rest.len()
+        )));
     }
-    if !s.is_readable {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not readable".to_string(),
-        ));
-    }
-    if !s.is_binary {
-        return Err(PyError::named(
-            "AttributeError",
-            "'_io.TextIOWrapper' object has no attribute 'readinto'".to_string(),
-        ));
-    }
-    let path = s.path.clone();
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-    let mut buf = buf_rc.borrow_mut();
-    let n = file
-        .read(&mut buf[..])
-        .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    Ok(Value::int(n as i64))
-}
-
-fn temp_readline_opt(state: &BuiltinState, limit: Option<usize>) -> Result<Option<Value>> {
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if s.closed {
-        return Err(closed_file_error());
-    }
-    if !s.is_readable {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not readable".to_string(),
-        ));
-    }
-    let path = s.path.clone();
-    let is_binary = s.is_binary;
-    let enc = s.encoding.clone().unwrap_or_else(|| "utf-8".to_string());
-    let errs = s.errors.clone().unwrap_or_else(|| "strict".to_string());
-    let newline = s.newline.clone();
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-
-    if limit == Some(0) {
-        return Ok(Some(if is_binary {
-            Value::bytes(Vec::new())
-        } else {
-            Value::string(String::new())
-        }));
-    }
-
-    let mut line_bytes = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if is_binary && limit.is_some_and(|n| line_bytes.len() >= n) {
-            break;
-        }
-        let read = file
-            .read(&mut byte)
-            .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-        if read == 0 {
-            break;
-        }
-        line_bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-    }
-    if line_bytes.is_empty() {
-        return Ok(None);
-    }
-    if is_binary {
-        Ok(Some(Value::bytes(line_bytes)))
+    let item = &rest[0].value;
+    let type_arguments = if matches!(item.kind(), ValueKind::Tuple(_)) {
+        item.clone()
     } else {
-        let mut decoded = decode_text(&line_bytes, &enc, &errs)?;
-        if newline.is_none() {
-            decoded = decoded.replace("\r\n", "\n");
-        }
-        if let Some(lim) = limit {
-            let trimmed: String = decoded.chars().take(lim).collect();
-            if trimmed.len() < decoded.len() {
-                let consumed_raw = encode_text(&trimmed, &enc, &errs)?.len();
-                let rewind = line_bytes.len() as i64 - consumed_raw as i64;
-                if rewind > 0 {
-                    let _ = file.seek(SeekFrom::Current(-rewind));
-                }
-                decoded = trimmed;
-            }
-        }
-        Ok(Some(Value::string(decoded)))
-    }
-}
-
-fn temp_readline(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let limit = match args.first().map(|v| v.kind()) {
-        None | Some(ValueKind::None) => None,
-        Some(ValueKind::Int(n)) if n < 0 => None,
-        Some(ValueKind::Int(n)) => Some(n as usize),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "readline() argument must be int or None".to_string(),
-            ));
-        }
+        Value::tuple(vec![item.clone()])
     };
-    match temp_readline_opt(state, limit)? {
-        Some(line) => Ok(line),
-        None => {
-            let borrow = state.borrow();
-            let is_binary = borrow
-                .downcast_ref::<TempFileState>()
-                .is_some_and(|s| s.is_binary);
-            Ok(if is_binary {
-                Value::bytes(Vec::new())
-            } else {
-                Value::string(String::new())
-            })
-        }
-    }
-}
-
-fn temp_readlines(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let hint = match args.first().map(|v| v.kind()) {
-        None | Some(ValueKind::None) => None,
-        Some(ValueKind::Int(n)) if n <= 0 => None,
-        Some(ValueKind::Int(n)) => Some(n as usize),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "readlines() argument must be int or None".to_string(),
-            ));
-        }
-    };
-    let mut lines = Vec::new();
-    let mut total_size = 0usize;
-    while let Some(line) = temp_readline_opt(state, None)? {
-        total_size += match line.kind() {
-            ValueKind::Bytes(b) => b.len(),
-            ValueKind::Str(s) => s.len(),
-            _ => 0,
-        };
-        lines.push(line);
-        if hint.is_some_and(|h| total_size >= h) {
-            break;
-        }
-    }
-    Ok(Value::list(lines))
-}
-
-fn temp_write(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let arg = args.first().ok_or_else(|| {
-        PyError::named(
-            "TypeError",
-            "write() takes exactly one argument (0 given)".to_string(),
-        )
-    })?;
-    let mut borrow = state.borrow_mut();
-    let s = borrow
-        .downcast_mut::<TempFileState>()
-        .ok_or_else(|| PyError::runtime("internal: bad temp file state".to_string()))?;
-    if s.closed {
-        return Err(closed_file_error());
-    }
-    if !s.is_writable {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not writable".to_string(),
-        ));
-    }
-    let path = s.path.clone();
-    let is_binary = s.is_binary;
-    let is_append = s.is_append;
-    let enc = s.encoding.clone().unwrap_or_else(|| "utf-8".to_string());
-    let errs = s.errors.clone().unwrap_or_else(|| "strict".to_string());
-    let newline = s.newline.clone();
-    let file = s.file.as_mut().ok_or_else(closed_file_error)?;
-
-    if is_append {
-        file.seek(SeekFrom::End(0))
-            .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-    }
-
-    if is_binary {
-        let data = match arg.kind() {
-            ValueKind::Bytes(b) => b.as_ref().clone(),
-            _ => {
-                if let Some(snap) = pyrust_builtins::bytearray::as_bytearray_snapshot(arg) {
-                    snap
-                } else {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "a bytes-like object is required, not '{}'",
-                            value_type_name_str(arg)
-                        ),
-                    ));
-                }
-            }
-        };
-        let len = data.len() as i64;
-        file.write_all(&data)
-            .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-        Ok(Value::int(len))
-    } else {
-        let text = match arg.kind() {
-            ValueKind::Str(st) => st.to_string(),
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "write() argument must be str, not {}",
-                        value_type_name_str(arg)
-                    ),
-                ));
-            }
-        };
-        let char_len = text.chars().count() as i64;
-        let to_encode = match newline.as_deref() {
-            None => {
-                #[cfg(windows)]
-                {
-                    text.replace('\n', "\r\n")
-                }
-                #[cfg(not(windows))]
-                {
-                    text
-                }
-            }
-            Some("") | Some("\n") => text,
-            Some(nl) => text.replace('\n', nl),
-        };
-        let encoded = encode_text(&to_encode, &enc, &errs)?;
-        file.write_all(&encoded)
-            .map_err(|e| PyError::from_io_error(&e, Some(&path)))?;
-        Ok(Value::int(char_len))
-    }
-}
-
-fn temp_writelines(state: &BuiltinState, args: &[Value]) -> Result<Value> {
-    let items = match args.first().map(|v| v.kind()) {
-        Some(ValueKind::List(list)) => list.clone(),
-        Some(ValueKind::Tuple(tup)) => tup.to_vec(),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "writelines() argument must be a sequence".to_string(),
-            ));
-        }
-    };
-    for item in items {
-        temp_write(state, &[item])?;
-    }
-    Ok(Value::none())
+    Ok(pyrust_builtins::generic_alias::generic_alias(
+        cls.value.clone(),
+        type_arguments,
+    ))
 }
 
 pyrust_module! {
-    fn _mkstemp_open(args) -> Result<Value> {
-        mkstemp_open_impl(FN_NAME, args)
+    constants {
+        "__doc__" => Value::string(docs::MODULE_DOC),
+        "__all__" => all_list(),
+        "TMP_MAX" => Value::int(10000),
+        "template" => Value::string("tmp"),
+        "tempdir" => Value::none(),
+        "_name_sequence" => Value::none(),
     }
 
-    fn _open_native_temp(args) -> Result<Value> {
-        open_native_temp_impl(FN_NAME, args)
+    fn _exists(args) -> Result<Value> {
+        create::exists_entry(_interp, args)
+    }
+
+    fn _infer_return_type(args) -> Result<Value> {
+        names::infer_return_type_entry(_interp, args)
+    }
+
+    fn _sanitize_params(args) -> Result<Value> {
+        names::sanitize_params_entry(_interp, args)
+    }
+
+    fn _candidate_tempdir_list(args) -> Result<Value> {
+        names::no_args(names::F_CANDIDATE_TEMPDIR_LIST, args)?;
+        names::candidate_tempdir_list(_interp)
+    }
+
+    fn _get_default_tempdir(args) -> Result<Value> {
+        names::no_args(names::F_GET_DEFAULT_TEMPDIR, args)?;
+        names::get_default_tempdir(_interp)
+    }
+
+    fn _get_candidate_names(args) -> Result<Value> {
+        names::no_args(names::F_GET_CANDIDATE_NAMES, args)?;
+        names::get_candidate_names(_interp)
+    }
+
+    fn _mkstemp_inner(args) -> Result<Value> {
+        create::mkstemp_inner_entry(_interp, args)
+    }
+
+    fn _dont_follow_symlinks(args) -> Result<Value> {
+        directory::dont_follow_symlinks_entry(_interp, args)
+    }
+
+    fn _resetperms(args) -> Result<Value> {
+        directory::resetperms_entry(_interp, args)
+    }
+
+    fn gettempprefix(args) -> Result<Value> {
+        names::no_args(names::F_GETTEMPPREFIX, args)?;
+        names::gettempprefix(_interp)
+    }
+
+    fn gettempprefixb(args) -> Result<Value> {
+        names::no_args(names::F_GETTEMPPREFIXB, args)?;
+        names::gettempprefixb(_interp)
+    }
+
+    fn _gettempdir(args) -> Result<Value> {
+        names::no_args(names::F_GETTEMPDIR_PRIVATE, args)?;
+        names::gettempdir_private(_interp)
+    }
+
+    fn gettempdir(args) -> Result<Value> {
+        names::no_args(names::F_GETTEMPDIR, args)?;
+        names::gettempdir(_interp)
+    }
+
+    fn gettempdirb(args) -> Result<Value> {
+        names::no_args_gettempdirb(args)?;
+        names::gettempdirb(_interp)
+    }
+
+    fn mkstemp(args) -> Result<Value> {
+        create::mkstemp(_interp, args)
+    }
+
+    fn mkdtemp(args) -> Result<Value> {
+        create::mkdtemp(_interp, args)
+    }
+
+    fn mktemp(args) -> Result<Value> {
+        create::mktemp(_interp, args)
+    }
+
+    fn NamedTemporaryFile(args) -> Result<Value> {
+        wrapper::named_temporary_file(_interp, args)
+    }
+
+    #[cfg(unix)]
+    fn TemporaryFile(args) -> Result<Value> {
+        wrapper::temporary_file(_interp, args)
+    }
+
+    class _RandomNameSequence {
+        constants {
+            "__doc__" => Value::string(docs::CLASS_DOC_RANDOMNAMESEQUENCE),
+            "characters" => Value::string(names::CHARACTERS),
+        }
+
+        #[getter]
+        fn rng(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            names::rng(_interp, self_val.0)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            names::rns_iter(args)
+        }
+
+        fn __next__(args) -> Result<Value> {
+            names::rns_next(_interp, args)
+        }
+    }
+
+    class _TemporaryFileCloser {
+        constants {
+            "__doc__" => Value::string(docs::CLASS_DOC_TEMPORARYFILECLOSER),
+            "cleanup_called" => Value::bool_(false),
+            "close_called" => Value::bool_(false),
+        }
+
+        fn __init__(args) -> Result<Value> {
+            wrapper::closer_init(_interp, args)
+        }
+
+        fn cleanup(args) -> Result<Value> {
+            wrapper::closer_cleanup(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            wrapper::closer_close(_interp, args)
+        }
+
+        fn __del__(args) -> Result<Value> {
+            wrapper::closer_del(_interp, args)
+        }
+    }
+
+    class _TemporaryFileWrapper {
+        constants {
+            "__doc__" => Value::string(docs::CLASS_DOC_TEMPORARYFILEWRAPPER),
+        }
+
+        fn __init__(args) -> Result<Value> {
+            wrapper::wrapper_init(_interp, args)
+        }
+
+        fn __getattr__(args) -> Result<Value> {
+            wrapper::wrapper_getattr(_interp, args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            wrapper::wrapper_enter(_interp, args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            wrapper::wrapper_exit(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            wrapper::wrapper_close(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            let _ = _interp;
+            wrapper::wrapper_iter(args)
+        }
+    }
+
+    class SpooledTemporaryFile {
+        constants {
+            "__doc__" => Value::string(docs::CLASS_DOC_SPOOLEDTEMPORARYFILE),
+            "_rolled" => Value::bool_(false),
+        }
+
+        fn __init__(args) -> Result<Value> {
+            spooled::init(_interp, args)
+        }
+
+        fn _check(args) -> Result<Value> {
+            spooled::check(_interp, args)
+        }
+
+        fn rollover(args) -> Result<Value> {
+            spooled::rollover_entry(_interp, args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            spooled::enter(_interp, args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            spooled::exit(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            spooled::iter(_interp, args)
+        }
+
+        fn __next__(args) -> Result<Value> {
+            spooled::next(_interp, args)
+        }
+
+        fn __del__(args) -> Result<Value> {
+            spooled::del(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_CLOSE, "close", args)
+        }
+
+        #[getter]
+        fn closed(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::delegate_attr(_interp, self_val.0, "closed")
+        }
+
+        #[getter]
+        fn encoding(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::delegate_attr(_interp, self_val.0, "encoding")
+        }
+
+        #[getter]
+        fn errors(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::delegate_attr(_interp, self_val.0, "errors")
+        }
+
+        fn fileno(args) -> Result<Value> {
+            spooled::fileno(_interp, args)
+        }
+
+        fn flush(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_FLUSH, "flush", args)
+        }
+
+        fn isatty(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_ISATTY, "isatty", args)
+        }
+
+        #[getter]
+        fn mode(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::mode(_interp, self_val.0)
+        }
+
+        #[getter]
+        fn name(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::name(_interp, self_val.0)
+        }
+
+        #[getter]
+        fn newlines(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            spooled::delegate_attr(_interp, self_val.0, "newlines")
+        }
+
+        fn readable(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_READABLE, "readable", args)
+        }
+
+        fn read(args) -> Result<Value> {
+            spooled::delegate_varargs(_interp, "SpooledTemporaryFile.read", "read", args)
+        }
+
+        fn read1(args) -> Result<Value> {
+            spooled::delegate_varargs(_interp, "SpooledTemporaryFile.read1", "read1", args)
+        }
+
+        fn readinto(args) -> Result<Value> {
+            spooled::readinto(_interp, false, args)
+        }
+
+        fn readinto1(args) -> Result<Value> {
+            spooled::readinto(_interp, true, args)
+        }
+
+        fn readline(args) -> Result<Value> {
+            spooled::delegate_varargs(_interp, "SpooledTemporaryFile.readline", "readline", args)
+        }
+
+        fn readlines(args) -> Result<Value> {
+            spooled::delegate_varargs(_interp, "SpooledTemporaryFile.readlines", "readlines", args)
+        }
+
+        fn seekable(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_SEEKABLE, "seekable", args)
+        }
+
+        fn seek(args) -> Result<Value> {
+            spooled::delegate_varargs(_interp, "SpooledTemporaryFile.seek", "seek", args)
+        }
+
+        fn tell(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_TELL, "tell", args)
+        }
+
+        fn truncate(args) -> Result<Value> {
+            spooled::truncate(_interp, args)
+        }
+
+        fn writable(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_WRITABLE, "writable", args)
+        }
+
+        fn write(args) -> Result<Value> {
+            spooled::write(_interp, false, args)
+        }
+
+        fn writelines(args) -> Result<Value> {
+            spooled::write(_interp, true, args)
+        }
+
+        fn detach(args) -> Result<Value> {
+            spooled::delegate0(_interp, spooled::M_DETACH, "detach", args)
+        }
+
+        #[classmethod]
+        fn __class_getitem__(args) -> Result<Value> {
+            class_getitem("SpooledTemporaryFile", args)
+        }
+    }
+
+    class TemporaryDirectory {
+        constants {
+            "__doc__" => Value::string(docs::CLASS_DOC_TEMPORARYDIRECTORY),
+        }
+
+        fn __init__(args) -> Result<Value> {
+            directory::init(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            directory::repr(_interp, args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            directory::enter(_interp, args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            directory::exit(_interp, args)
+        }
+
+        fn cleanup(args) -> Result<Value> {
+            directory::cleanup(_interp, args)
+        }
+
+        #[classmethod]
+        fn _rmtree(args) -> Result<Value> {
+            directory::rmtree(_interp, args)
+        }
+
+        #[classmethod]
+        fn _cleanup(args) -> Result<Value> {
+            directory::cleanup_cls(_interp, args)
+        }
+
+        #[classmethod]
+        fn __class_getitem__(args) -> Result<Value> {
+            class_getitem("TemporaryDirectory", args)
+        }
+    }
+
+    // `func_wrapper` of `_TemporaryFileWrapper.__getattr__` (hidden).
+    class function {
+        fn __call__(args) -> Result<Value> {
+            wrapper::func_wrapper_call(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            wrapper::func_wrapper_repr(_interp, args)
+        }
+    }
+
+    // `onexc` of `TemporaryDirectory._rmtree` (hidden).
+    class _rmtree_onexc {
+        fn __call__(args) -> Result<Value> {
+            directory::onexc_call(_interp, args)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::interpreter::Interpreter;
+
+    fn run(src: &str, what: &str) {
+        let mut interp = Interpreter::default();
+        interp.exec_source(src, None, None).expect(what);
+    }
+
+    #[test]
+    fn named_temporary_file_round_trips_and_deletes() {
+        run(
+            r#"
+import os, tempfile
+with tempfile.TemporaryDirectory() as base:
+    with tempfile.NamedTemporaryFile(dir=base, prefix="t_", suffix=".x") as f:
+        f.write(b"payload")
+        f.seek(0)
+        assert f.read() == b"payload"
+        assert os.path.basename(f.name).startswith("t_")
+        name = f.name
+    assert not os.path.exists(name)
+    with tempfile.NamedTemporaryFile(dir=base, delete_on_close=False) as g:
+        g.write(b"kept")
+        g.close()
+        with open(g.name, "rb") as reopened:
+            assert reopened.read() == b"kept"
+    assert not os.path.exists(g.name)
+assert not os.path.exists(base)
+"#,
+            "NamedTemporaryFile should create, reopen and delete its file",
+        );
+    }
+
+    #[test]
+    fn spooled_file_rolls_over_past_max_size() {
+        run(
+            r#"
+import tempfile
+with tempfile.SpooledTemporaryFile(max_size=4, mode="w+", encoding="utf-8") as f:
+    f.write("abc")
+    assert not f._rolled
+    f.write("defg")
+    assert f._rolled and f.tell() == 7, f.tell()
+    f.seek(0)
+    assert f.read() == "abcdefg"
+"#,
+            "SpooledTemporaryFile should roll over past max_size",
+        );
+    }
+
+    #[test]
+    fn mixed_path_types_are_rejected() {
+        run(
+            r#"
+import tempfile
+try:
+    tempfile.mkdtemp(prefix=b"a", suffix="b")
+except TypeError as e:
+    assert str(e) == "Can't mix bytes and non-bytes in path components.", e
+else:
+    raise AssertionError("mixed str/bytes must raise TypeError")
+"#,
+            "mkdtemp should refuse mixed str/bytes components",
+        );
     }
 }
