@@ -237,7 +237,8 @@ show_error("cp-missing", lambda: subprocess.CompletedProcess())
 # --- run() ---------------------------------------------------------------------------
 
 r = child("import sys; sys.stdout.write('hello'); sys.stderr.write('oops')", capture_output=True)
-print("run-bytes", r.returncode, r.stdout, r.stderr, repr(r)[:30])
+print("run-bytes", r.returncode, r.stdout, r.stderr, r.args[1:])
+print("run-repr", repr(subprocess.CompletedProcess(r.args[1:], r.returncode, r.stdout, r.stderr)))
 r = child("print('line1'); print('line2')", capture_output=True, text=True)
 print("run-text", r.returncode, repr(r.stdout), repr(r.stderr))
 # The shell's `echo` ends its line with os.linesep, so these see `\r\n` on
