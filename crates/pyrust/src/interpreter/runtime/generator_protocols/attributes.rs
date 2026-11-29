@@ -184,6 +184,13 @@ impl Interpreter {
             let is_asend = cell
                 .try_borrow()
                 .is_ok_and(|state| state.is::<AsyncGenASend>());
+            // Providers standing in for a Python generator function expose
+            // the generator methods too.
+            let is_provider_generator = cell.try_borrow().is_ok_and(|state| {
+                state
+                    .downcast_ref::<crate::interpreter::ProviderIterator>()
+                    .is_some_and(|provider| provider.generator_fn().is_some())
+            });
             match name {
                 "__iter__" | "__next__" => {
                     return Ok(pyrust_builtins::bound_method::bound_method(
@@ -191,7 +198,7 @@ impl Interpreter {
                         target.clone(),
                     ));
                 }
-                "send" | "close" | "throw" if is_asend => {
+                "send" | "close" | "throw" if is_asend || is_provider_generator => {
                     return Ok(pyrust_builtins::bound_method::bound_method(
                         name.to_string(),
                         target.clone(),

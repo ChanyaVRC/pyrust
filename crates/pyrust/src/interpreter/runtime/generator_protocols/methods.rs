@@ -490,6 +490,10 @@ impl Interpreter {
     /// GeneratorExit")` if the generator yields again; propagates any other
     /// exception unchanged.
     fn generator_close(&mut self, receiver: Value) -> Result<Value> {
+        if let Some((gen_fn, state)) = provider_generator(&receiver) {
+            gen_fn(self, &state, crate::interpreter::ProviderGenOp::Close)?;
+            return Ok(Value::none());
+        }
         let state_rc = match receiver.kind() {
             ValueKind::Generator(rc) => Rc::clone(rc),
             _ => {
@@ -679,6 +683,12 @@ impl Interpreter {
         // non-exception values, matching CPython's generator.throw() behaviour.
         let exc_val = self.coerce_to_exception(exc)?;
 
+        if let Some((gen_fn, state)) = provider_generator(&receiver) {
+            let op = crate::interpreter::ProviderGenOp::Throw(PyError::raised(exc_val));
+            return gen_fn(self, &state, op)?
+                .ok_or_else(|| pyrust_core::py_err!("StopIteration", String::new()));
+        }
+
         // Re-entrancy guard: see generator_close for rationale.
         {
             let mut borrow = match state_rc.try_borrow_mut() {
@@ -759,6 +769,11 @@ impl Interpreter {
     /// generator` when called on a generator that has never been advanced to
     /// its first `yield`.
     fn generator_send(&mut self, receiver: Value, sent_value: Value) -> Result<Value> {
+        if let Some((gen_fn, state)) = provider_generator(&receiver) {
+            let op = crate::interpreter::ProviderGenOp::Send(sent_value);
+            return gen_fn(self, &state, op)?
+                .ok_or_else(|| pyrust_core::py_err!("StopIteration", String::new()));
+        }
         let state_rc = match receiver.kind() {
             ValueKind::Generator(rc) => Rc::clone(rc),
             _ => {
@@ -874,4 +889,22 @@ impl Interpreter {
         };
         Ok(Value::generator(Box::new(asend)))
     }
+}
+
+/// The generator-protocol hook of a provider iterator and the state it acts on.
+type ProviderGenerator = (
+    crate::interpreter::ProviderIteratorGenFn,
+    Rc<std::cell::RefCell<Box<dyn std::any::Any>>>,
+);
+
+/// The generator-protocol hook and state of a provider iterator that stands
+/// in for a Python generator (see `ProviderIterator::with_generator_protocol`).
+fn provider_generator(receiver: &Value) -> Option<ProviderGenerator> {
+    let ValueKind::Generator(cell) = receiver.kind() else {
+        return None;
+    };
+    let state = cell.try_borrow().ok()?;
+    let provider = state.downcast_ref::<crate::interpreter::ProviderIterator>()?;
+    let gen_fn = provider.generator_fn()?;
+    Some((gen_fn, Rc::clone(provider.state_rc())))
 }
