@@ -1059,12 +1059,6 @@ define_reexport_shims! {
         }
     },
 
-    _lzma {
-        init(interp, module) {
-            copy_all_from(interp, "lzma", module)
-        }
-    },
-
     _sqlite3 {
         init(interp, module) {
             copy_all_from(interp, "sqlite3", module)
@@ -1199,7 +1193,6 @@ register_shim_dispatch!(
     _sha2,
     _sha3,
     _blake2,
-    _lzma,
     _sqlite3,
     _elementtree,
     _asyncio,

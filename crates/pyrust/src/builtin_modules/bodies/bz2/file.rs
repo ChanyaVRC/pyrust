@@ -8,7 +8,7 @@
 //! `BufferedReader(DecompressReader(...))` pair is [`Reader`].
 
 use crate::ast::BinaryOp;
-use crate::builtin_modules::_bz2::{CompressorState, buffer_arg, c_int_arg};
+use crate::builtin_modules::_bz2::{CompressorState, DecompressorState, buffer_arg, c_int_arg};
 use crate::builtin_modules::json::args::{Sig, bind};
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state_mut};
 use crate::error::{PyError, Result};
@@ -30,7 +30,7 @@ pub(super) const MODE_WRITE: i64 = 3;
 
 enum Mode {
     Closed,
-    Read(Box<Reader>),
+    Read(Box<Reader<DecompressorState>>),
     Write {
         compressor: Option<CompressorState>,
         pos: i64,
@@ -141,7 +141,7 @@ fn check_can_write(interp: &mut Interpreter, this: &Value) -> Result<()> {
 fn with_reader<R>(
     interp: &mut Interpreter,
     this: &Value,
-    f: impl FnOnce(&mut Interpreter, &mut Reader, &Value) -> Result<R>,
+    f: impl FnOnce(&mut Interpreter, &mut Reader<DecompressorState>, &Value) -> Result<R>,
 ) -> Result<R> {
     with_file(this, |st| {
         let fp = st.fp.clone();
@@ -206,7 +206,7 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     };
 
     let mode = if read {
-        Mode::Read(Box::new(Reader::new()))
+        Mode::Read(Box::new(Reader::new(DecompressorState::new())))
     } else {
         Mode::Write { compressor, pos: 0 }
     };
