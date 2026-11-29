@@ -20,7 +20,7 @@ use crate::value::{PyDict, PyKey, PyModule, Value, ValueKind};
 
 const UNKNOWN_SENTINEL: &str = "--unknown--";
 
-fn normalize_encoding_str(s: &str) -> String {
+pub(crate) fn normalize_encoding_str(s: &str) -> String {
     let mut chars = String::with_capacity(s.len());
     let mut punct = false;
     for c in s.chars() {

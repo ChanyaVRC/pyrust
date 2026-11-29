@@ -945,15 +945,6 @@ define_reexport_shims! {
         }
     },
 
-    _locale {
-        constants {
-            "CHAR_MAX" => Value::int(127),
-        }
-        init(interp, module) {
-            copy_all_from(interp, "locale", module)
-        }
-    },
-
     _contextvars {
         init(interp, module) {
             copy_selected_from(
@@ -1184,7 +1175,6 @@ register_shim_dispatch!(
     _sre,
     _warnings,
     _codecs,
-    _locale,
     _contextvars,
     _queue,
     _hashlib,
