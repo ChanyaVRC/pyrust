@@ -334,6 +334,7 @@ macro_rules! pyrust_builtin_modules {
                 "urllib.parse" => return urllib_parse::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
+                "subprocess" => return subprocess::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -572,6 +573,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| urllib_parse::native_doc(registry_key))
         .or_else(|| dis::native_doc(registry_key))
         .or_else(|| traceback::native_doc(registry_key))
+        .or_else(|| subprocess::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -885,12 +887,13 @@ pyrust_builtin_modules! {
     _lzma,
     zipfile @inject,
     tarfile @inject,
-    // `subprocess` (issue #3187): Python 3.12 subprocess management (`Popen`,
-    // `CompletedProcess`, `run`, `call`, `check_call`, `check_output`,
-    // `list2cmdline`, `getstatusoutput`, `getoutput`, `PIPE`/`STDOUT`/`DEVNULL`,
-    // `SubprocessError`/`CalledProcessError`/`TimeoutExpired`) injected from
-    // `subprocess_py.py` backed by `std::process::Command` in `subprocess.rs`.
-    subprocess @inject,
+    // `subprocess` (issues #3187, #3548): Python 3.12 subprocess management
+    // (`Popen`, `CompletedProcess`, `run`, `call`, `check_call`,
+    // `check_output`, `list2cmdline`, `getstatusoutput`, `getoutput`,
+    // `PIPE`/`STDOUT`/`DEVNULL`, `SubprocessError`/`CalledProcessError`/
+    // `TimeoutExpired`) implemented 100% natively in Rust over
+    // `std::process::Command`; no Python-source injection.
+    subprocess,
     // `pickle` (issue #3188): pure-Python binary object serialization
     // (`Pickler`, `Unpickler`, `dump`/`dumps`, `load`/`loads`, `PickleBuffer`,
     // protocols 0-5) injected from `pickle_py.py`.
