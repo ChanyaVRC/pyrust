@@ -325,6 +325,7 @@ macro_rules! pyrust_builtin_modules {
                 "bz2" => return bz2::post_load_init(interp, module),
                 "gzip" => return gzip::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
+                "difflib" => return difflib::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
@@ -553,6 +554,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| tempfile::native_doc(registry_key))
         .or_else(|| gzip::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
+        .or_else(|| difflib::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -742,11 +744,12 @@ pyrust_builtin_modules! {
     // `Complex`, `Real`, `Rational`, `Integral`) implemented 100% natively in
     // Rust; no Python-source injection.
     numbers,
-    // `difflib` (issue #3147): pure-Python sequence matching and delta helpers
-    // (`SequenceMatcher`, `Differ`, `unified_diff`, `context_diff`, `ndiff`,
-    // `restore`, `diff_bytes`, `get_close_matches`, `HtmlDiff`, `Match`)
-    // injected from `difflib_py.py`.
-    difflib @inject,
+    // `difflib` (issues #3147, #3532): 100% native Rust in `difflib.rs`
+    // (+ `difflib/`) — CPython 3.12.3's `SequenceMatcher`, `Differ`,
+    // `HtmlDiff`, `unified_diff`, `context_diff`, `ndiff`, `restore`,
+    // `diff_bytes`, `get_close_matches` and `Match`; `post_load_init` builds
+    // `Match` and the imported aliases.  No Python-source injection.
+    difflib,
     // `shlex` (issues #3147, #3356): shell-like lexical analyzer (`shlex`,
     // `split`, `join`, `quote`) implemented 100% natively in Rust.
     shlex,
