@@ -40,7 +40,7 @@ mod matcher;
 #[path = "difflib/seqmatcher.rs"]
 mod seqmatcher;
 #[path = "difflib/support.rs"]
-mod support;
+pub(crate) mod support;
 #[path = "difflib/unified.rs"]
 mod unified;
 

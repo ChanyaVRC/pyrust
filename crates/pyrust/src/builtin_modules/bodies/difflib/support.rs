@@ -588,7 +588,7 @@ pub(super) fn chain_exception(
 // --- lazy generators ------------------------------------------------------------------
 
 /// A native generator body: `step` produces the next value, `None` at the end.
-pub(super) trait GenBody: 'static {
+pub(crate) trait GenBody: 'static {
     fn step(&mut self, interp: &mut Interpreter) -> Result<Option<Value>>;
 }
 
@@ -678,7 +678,7 @@ fn generator_op(
 }
 
 /// A lazy Python `generator` object running `body`.
-pub(super) fn generator(body: impl GenBody) -> Value {
+pub(crate) fn generator(body: impl GenBody) -> Value {
     let slot = GenSlot {
         body: Some(Box::new(body)),
         started: false,

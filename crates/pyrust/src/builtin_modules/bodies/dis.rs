@@ -1,45 +1,122 @@
-// `dis` module — body for the `dis @inject` entry in
-// `pyrust_builtin_modules!` (issue #3227).
+// `dis` module — 100% native Rust port of CPython 3.12.3's `Lib/dis.py`
+// (issues #3227, #3546); no Python source is injected.
 //
-// CPython 3.12's `dis` module provides bytecode disassembly, `Instruction`,
-// `Positions`, `Bytecode`, `code_info`, `show_code`, `pretty_flags`,
-// `findlabels`, `findlinestarts`, and re-exports `opcode.__all__`.
+// The public surface is the source's: the `opcode` re-exports
+// (`from opcode import *` plus the private tables the source imports, as the
+// same objects), `COMPILER_FLAG_NAMES`, `FORMAT_VALUE_CONVERTERS`,
+// `MAKE_FUNCTION_FLAGS`, the opcode constants, `_all_opname` / `_all_opmap`
+// / `deoptmap`, `UNKNOWN`, the `Positions` / `_Instruction` /
+// `_ExceptionTableEntry` named tuples (built with `collections.namedtuple`),
+// `Instruction` (with `_disassemble`), `Bytecode`, and every module function
+// (`dis`, `distb`, `disassemble` / `disco`, `get_instructions`,
+// `findlinestarts`, `findlabels`, `code_info`, `show_code`, `pretty_flags`,
+// `main` and the private helpers), in the source's namespace and
+// class-dictionary order with its docstrings.
 //
-// Because PyRust compiles Python to its own register bytecode (`FnCode`)
-// rather than CPython's stack bytecode, this file exposes a single private
-// read-only introspection helper `_dis_fncode_info` (removed from the public
-// module after injection) that reads `FnCode` instructions, line tables,
-// PEP 657 column spans, exception tables, and nested `FnProto` code objects
-// without touching the hot VM dispatch path.
+// PyRust compiles Python to its own register bytecode, so its code objects
+// have an empty `co_code` and keep the compiled `FnCode`.  Wherever the
+// source would decode `co_code` (`disassemble`, `get_instructions`,
+// `Bytecode`), such code objects are disassembled from their real PyRust
+// instructions instead (`dis/fncode.rs`): PyRust opcode names, byte offsets
+// of two bytes per instruction (the unit of PyRust's `co_lines()`,
+// `co_positions()` and `f_lasti`), line starts from `findlinestarts()`, the
+// `FnCode` exception table, and the nested functions and classes (which
+// PyRust keeps out of `co_consts`) for `dis()`'s recursion.  Raw CPython
+// bytecode strings (`dis(b'...')`, `findlabels(...)`, `_unpack_opargs(...)`,
+// code objects whose `co_code` was replaced) go through the source's
+// decoder (`dis/bytecode.rs`) on the CPython 3.12.3 opcode tables.
 //
-// Reference: <https://docs.python.org/3/library/dis.html>
+// Other deliberate differences: PyRust code objects have no
+// `_varname_from_oparg` / `_co_code_adaptive`, so the source's lookups fall
+// back to `co_varnames + co_cellvars + co_freevars` and `co_code`; a
+// traceback frame whose rebuilt code object has no `FnCode` is resolved to
+// the live function's `__code__` (`distb`, `Bytecode.from_traceback`); the
+// opcode tables are read from the native `opcode` constants rather than the
+// (mutable) module lists.
+//
+// Layout of `bodies/dis/`: `api` (the functions and methods), `listing`
+// (instruction streams, `Instruction._disassemble`, the disassembly
+// listings, `code_info`, `pretty_flags`), `bytecode` (CPython bytecode
+// strings), `fncode` (PyRust instructions), `tables` (the opcode tables),
+// `support` (interpreter plumbing and per-interpreter state), `docs`
+// (CPython's docstrings), `tests` (Rust unit tests).
+//
+// Reference: <https://docs.python.org/3.12/library/dis.html>
 
-use std::any::Any;
+#[path = "dis/api.rs"]
+mod api;
+#[path = "dis/bytecode.rs"]
+mod bytecode;
+#[path = "dis/docs.rs"]
+mod docs;
+#[path = "dis/fncode.rs"]
+mod fncode;
+#[path = "dis/listing.rs"]
+mod listing;
+#[path = "dis/support.rs"]
+mod support;
+#[path = "dis/tables.rs"]
+mod tables;
+#[cfg(test)]
+#[path = "dis/tests.rs"]
+mod tests;
+
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, UnaryOp};
-use crate::bytecode::{
-    EXC_NO_HANDLER, FnCode, FnProto, Insn, NO_ARGS_SPLAT, NO_ASSERT_MSG, NO_CLASS_LOCAL, NO_KWARGS,
-    NO_METACLASS,
-};
-use crate::error::{PyError, Result};
-use crate::interpreter::ExpandedCallArg;
-use crate::interpreter::Interpreter;
-use crate::interpreter::builtin_args::PyValue;
-use crate::value::{PyKey, Value, ValueKind};
-use pyrust_builtins::code as code_obj;
 use pyrust_derive::pyrust_module;
 
-/// Python-source definitions for the `dis` module.
-const DIS_PY_SOURCE: &str = include_str!("dis_py.py");
+use crate::error::{PyError, Result};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyDict, PyKey, PyModule, Value};
 
-/// Public names exported from `DIS_PY_SOURCE` onto the `dis` module.
-const DIS_PY_EXPORTS: &[&str] = &[
-    "__doc__",
-    "__all__",
-    // Re-exported from opcode.__all__
+/// `__all__` before `+ _opcodes_all`.
+const ALL_HEAD: [&str; 11] = [
+    "code_info",
+    "dis",
+    "disassemble",
+    "distb",
+    "disco",
+    "findlinestarts",
+    "findlabels",
+    "show_code",
+    "get_instructions",
+    "Instruction",
+    "Bytecode",
+];
+
+/// The private `opcode` names the source imports.
+const OPCODE_PRIVATES: [&str; 7] = [
+    "_cache_format",
+    "_inline_cache_entries",
+    "_nb_ops",
+    "_intrinsic_1_descs",
+    "_intrinsic_2_descs",
+    "_specializations",
+    "_specialized_instructions",
+];
+
+/// `COMPILER_FLAG_NAMES`.
+const COMPILER_FLAG_NAMES: [(i64, &str); 10] = [
+    (1, "OPTIMIZED"),
+    (2, "NEWLOCALS"),
+    (4, "VARARGS"),
+    (8, "VARKEYWORDS"),
+    (16, "NESTED"),
+    (32, "GENERATOR"),
+    (64, "NOFREE"),
+    (128, "COROUTINE"),
+    (256, "ITERABLE_COROUTINE"),
+    (512, "ASYNC_GENERATOR"),
+];
+
+/// The module namespace after the import-system dunders, in CPython's
+/// order (the `opcode` re-exports are spliced in after `io`).
+const NAMESPACE_ORDER: &[&str] = &[
+    "sys",
+    "types",
+    "collections",
+    "io",
     "cmp_op",
     "hasarg",
     "hasconst",
@@ -55,1481 +132,550 @@ const DIS_PY_EXPORTS: &[&str] = &[
     "HAVE_ARGUMENT",
     "EXTENDED_ARG",
     "stack_effect",
-    // dis public surface
-    "COMPILER_FLAG_NAMES",
-    "UNKNOWN",
-    "Positions",
-    "Instruction",
-    "Bytecode",
-    "code_info",
-    "show_code",
-    "pretty_flags",
+    "_cache_format",
+    "_inline_cache_entries",
+    "_nb_ops",
+    "_intrinsic_1_descs",
+    "_intrinsic_2_descs",
+    "_specializations",
+    "_specialized_instructions",
+    "__all__",
+    "_have_code",
+    "FORMAT_VALUE",
+    "FORMAT_VALUE_CONVERTERS",
+    "MAKE_FUNCTION",
+    "MAKE_FUNCTION_FLAGS",
+    "LOAD_CONST",
+    "RETURN_CONST",
+    "LOAD_GLOBAL",
+    "BINARY_OP",
+    "JUMP_BACKWARD",
+    "FOR_ITER",
+    "SEND",
+    "LOAD_ATTR",
+    "LOAD_SUPER_ATTR",
+    "CALL_INTRINSIC_1",
+    "CALL_INTRINSIC_2",
+    "CACHE",
+    "_all_opname",
+    "_all_opmap",
+    "_empty_slot",
+    "spec_op",
+    "specialized",
+    "deoptmap",
+    "_try_compile",
     "dis",
     "distb",
-    "disassemble",
-    "disco",
+    "COMPILER_FLAG_NAMES",
+    "pretty_flags",
+    "_Unknown",
+    "UNKNOWN",
+    "_get_code_object",
+    "_deoptop",
+    "_get_code_array",
+    "code_info",
+    "_format_code_info",
+    "show_code",
+    "Positions",
+    "_Instruction",
+    "_ExceptionTableEntry",
+    "_OPNAME_WIDTH",
+    "_OPARG_WIDTH",
+    "Instruction",
     "get_instructions",
+    "_get_const_value",
+    "_get_const_info",
+    "_get_name_info",
+    "_parse_varint",
+    "_parse_exception_table",
+    "_is_backward_jump",
+    "_get_instructions_bytes",
+    "disassemble",
+    "_disassemble_recursive",
+    "_disassemble_bytes",
+    "_disassemble_str",
+    "disco",
+    "_INT_BITS",
+    "_INT_OVERFLOW",
+    "_unpack_opargs",
     "findlabels",
     "findlinestarts",
+    "_find_imports",
+    "_find_store_names",
+    "Bytecode",
     "main",
 ];
 
-fn binop_str(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::MatMul => "@",
-        BinaryOp::Div => "/",
-        BinaryOp::FloorDiv => "//",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "**",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::BitOr => "|",
-        BinaryOp::BitXor => "^",
-        BinaryOp::LShift => "<<",
-        BinaryOp::RShift => ">>",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::Lt => "<",
-        BinaryOp::Le => "<=",
-        BinaryOp::Gt => ">",
-        BinaryOp::Ge => ">=",
-        BinaryOp::And => "and",
-        BinaryOp::Or => "or",
-        BinaryOp::In => "in",
-        BinaryOp::NotIn => "not in",
-        BinaryOp::Is => "is",
-        BinaryOp::IsNot => "is not",
-    }
+/// The class-dictionary order of each class.
+const CLASS_ORDERS: &[(&str, &[&str])] = &[
+    ("_Unknown", &["__module__", "__repr__", "__doc__"]),
+    ("Instruction", &["__module__", "__doc__", "_disassemble"]),
+    (
+        "Bytecode",
+        &[
+            "__module__",
+            "__doc__",
+            "__init__",
+            "__iter__",
+            "__repr__",
+            "from_traceback",
+            "info",
+            "dis",
+        ],
+    ),
+];
+
+/// The docstring of a native `dis` callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
 }
 
-fn unaryop_str(op: UnaryOp) -> &'static str {
-    match op {
-        UnaryOp::Neg => "-",
-        UnaryOp::Not => "not",
-        UnaryOp::BitNot => "~",
-        UnaryOp::Pos => "+",
-    }
+fn str_list(items: &[&str]) -> Value {
+    Value::list(items.iter().map(Value::string).collect())
 }
 
-fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
-    let off: i64 = match insn {
-        Insn::Jump(k)
-        | Insn::JumpIfFalse(_, k)
-        | Insn::JumpIfTrue(_, k)
-        | Insn::CmpJumpIfFalse(_, _, _, k)
-        | Insn::CmpJumpIfTrue(_, _, _, k)
-        | Insn::CmpJumpIfFalseConst(_, _, _, k)
-        | Insn::CmpJumpIfTrueConst(_, _, _, k)
-        | Insn::JumpIfNotInt(_, k)
-        | Insn::CountCmpJumpTrue(_, _, _, _, k)
-        | Insn::CountCmpJumpFalse(_, _, _, _, k)
-        | Insn::JumpIfIterNotIntRange(_, k)
-        | Insn::JumpIfIterNotIndexedSeq(_, k)
-        | Insn::JumpIfIterNotIntRangeExact(_, k)
-        | Insn::JumpIfNotBuiltinLen(_, k)
-        | Insn::LenSeqOrExit(_, _, k)
-        | Insn::CallInlineBinOp(_, k)
-        | Insn::ForIter(_, _, k)
-        | Insn::SetupExcept(k)
-        | Insn::MatchExcept(_, k)
-        | Insn::MatchExceptStar(_, k) => i64::from(*k),
-        Insn::GetItemSeqIntOrExit(_, _, _, k) => i64::from(*k),
-        _ => return None,
-    };
-    usize::try_from(pc as i64 + 1 + off).ok()
+fn dict_of(entries: impl IntoIterator<Item = (PyKey, Value)>) -> Value {
+    let mut dict = PyDict::default();
+    for (key, value) in entries {
+        dict.insert(key, value);
+    }
+    Value::dict(dict)
 }
 
-fn format_const_repr(v: &Value) -> String {
-    match v.kind() {
-        ValueKind::None => "None".to_string(),
-        ValueKind::Bool(b) => if b { "True" } else { "False" }.to_string(),
-        ValueKind::Int(i) => i.to_string(),
-        ValueKind::Float(f) => format!("{f:?}"),
-        ValueKind::Str(s) => format!("{s:?}"),
-        _ => v.to_string(),
-    }
+/// `COMPILER_FLAG_NAMES`.
+fn compiler_flag_names() -> Value {
+    dict_of(
+        COMPILER_FLAG_NAMES
+            .iter()
+            .map(|&(flag, name)| (PyKey::Int(flag), Value::string(name))),
+    )
 }
 
-fn lookup_name(fncode: &FnCode, idx: u16) -> String {
-    fncode
-        .names
-        .get(idx as usize)
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_else(|| format!("<name#{idx}>"))
+/// `_all_opname`.
+fn all_opname() -> Value {
+    str_list(
+        &tables::TABLES
+            .all_opname
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    )
 }
 
-fn lookup_cell(fncode: &FnCode, idx: u16) -> String {
-    fncode
-        .cell_slots
-        .get(idx as usize)
-        .map(|s| s.name.as_str().to_string())
-        .unwrap_or_else(|| format!("<cell#{idx}>"))
-}
-
-struct DecodedInsn {
-    opname: &'static str,
-    opcode: i64,
-    arg: Option<i64>,
-    argval: Value,
-    argrepr: String,
-}
-
-fn decode_insn(fncode: &FnCode, pc: usize, insn: &Insn) -> DecodedInsn {
-    let target = |off: i64| -> (i64, String) {
-        let t = (pc as i64 + 1 + off).max(0);
-        (t, format!("to {t}"))
-    };
-    match insn {
-        Insn::LoadConst(dst, idx) => {
-            let val = fncode
-                .consts
-                .get(*idx as usize)
-                .cloned()
-                .unwrap_or_else(Value::none);
-            let repr = format!("{} -> r{dst}", format_const_repr(&val));
-            DecodedInsn {
-                opname: "LOAD_CONST",
-                opcode: 1,
-                arg: Some(i64::from(*idx)),
-                argval: val,
-                argrepr: repr,
-            }
-        }
-        Insn::LoadGlobal(dst, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "LOAD_GLOBAL",
-                opcode: 2,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} -> r{dst}"),
-            }
-        }
-        Insn::LoadClassName(dst, local, idx) => {
-            let name = lookup_name(fncode, *idx);
-            let repr = if *local == NO_CLASS_LOCAL {
-                format!("{name} -> r{dst}")
-            } else {
-                format!("{name} (r{local}) -> r{dst}")
-            };
-            DecodedInsn {
-                opname: "LOAD_CLASS_NAME",
-                opcode: 3,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: repr,
-            }
-        }
-        Insn::StoreGlobal(idx, src) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "STORE_GLOBAL",
-                opcode: 4,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{src} -> {name}"),
-            }
-        }
-        Insn::LoadCell(dst, idx) => {
-            let name = lookup_cell(fncode, *idx);
-            DecodedInsn {
-                opname: "LOAD_CELL",
-                opcode: 5,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} -> r{dst}"),
-            }
-        }
-        Insn::StoreCell(idx, src) => {
-            let name = lookup_cell(fncode, *idx);
-            DecodedInsn {
-                opname: "STORE_CELL",
-                opcode: 6,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{src} -> {name}"),
-            }
-        }
-        Insn::DeleteCell(idx, _) => {
-            let name = lookup_cell(fncode, *idx);
-            DecodedInsn {
-                opname: "DELETE_CELL",
-                opcode: 7,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: name,
-            }
-        }
-        Insn::LoadClassDeref(dst, idx) => {
-            let name = lookup_cell(fncode, *idx);
-            DecodedInsn {
-                opname: "LOAD_CLASS_DEREF",
-                opcode: 8,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} -> r{dst}"),
-            }
-        }
-        Insn::LoadNone(dst) => DecodedInsn {
-            opname: "LOAD_NONE",
-            opcode: 9,
-            arg: Some(i64::from(*dst)),
-            argval: Value::none(),
-            argrepr: format!("None -> r{dst}"),
-        },
-        Insn::Move(dst, src) => DecodedInsn {
-            opname: "MOVE",
-            opcode: 10,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src} -> r{dst}"),
-        },
-        Insn::BinOp(dst, lhs, op, rhs) => {
-            let s = binop_str(*op);
-            DecodedInsn {
-                opname: "BINARY_OP",
-                opcode: 11,
-                arg: Some(i64::from(*dst)),
-                argval: Value::string(s),
-                argrepr: format!("{s} (r{lhs}, r{rhs} -> r{dst})"),
-            }
-        }
-        Insn::BinOpInPlace(dst, lhs, op, rhs) => {
-            let s = binop_str(*op);
-            DecodedInsn {
-                opname: "BINARY_OP_INPLACE",
-                opcode: 12,
-                arg: Some(i64::from(*dst)),
-                argval: Value::string(s),
-                argrepr: format!("{s}= (r{lhs}, r{rhs} -> r{dst})"),
-            }
-        }
-        Insn::BinOpConst(dst, lhs, op, cidx, is_aug) => {
-            let s = binop_str(*op);
-            let cv = fncode
-                .consts
-                .get(*cidx as usize)
-                .map(format_const_repr)
-                .unwrap_or_else(|| format!("const#{cidx}"));
-            let aug = if *is_aug { "=" } else { "" };
-            DecodedInsn {
-                opname: "BINARY_OP_CONST",
-                opcode: 13,
-                arg: Some(i64::from(*cidx)),
-                argval: Value::string(s),
-                argrepr: format!("{s}{aug} (r{lhs}, {cv} -> r{dst})"),
-            }
-        }
-        Insn::BinOpImm(dst, lhs, op, imm, is_aug) => {
-            let s = binop_str(*op);
-            let aug = if *is_aug { "=" } else { "" };
-            DecodedInsn {
-                opname: "BINARY_OP_IMM",
-                opcode: 14,
-                arg: Some(i64::from(*imm)),
-                argval: Value::int(i64::from(*imm)),
-                argrepr: format!("{s}{aug} (r{lhs}, {imm} -> r{dst})"),
-            }
-        }
-        Insn::UnaryOp(dst, op, src) => {
-            let s = unaryop_str(*op);
-            DecodedInsn {
-                opname: "UNARY_OP",
-                opcode: 15,
-                arg: Some(i64::from(*dst)),
-                argval: Value::string(s),
-                argrepr: format!("{s} r{src} -> r{dst}"),
-            }
-        }
-        Insn::MatchSeqExcluded(dst, subj) => DecodedInsn {
-            opname: "MATCH_SEQ_EXCLUDED",
-            opcode: 16,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*subj)),
-            argrepr: format!("r{subj} -> r{dst}"),
-        },
-        Insn::MatchMapping(dst, subj) => DecodedInsn {
-            opname: "MATCH_MAPPING",
-            opcode: 17,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*subj)),
-            argrepr: format!("r{subj} -> r{dst}"),
-        },
-        Insn::GetAttr(dst, obj, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "LOAD_ATTR",
-                opcode: 18,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name} -> r{dst}"),
-            }
-        }
-        Insn::GetAttrForWith(dst, obj, idx, _) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "LOAD_ATTR_WITH",
-                opcode: 19,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name} -> r{dst}"),
-            }
-        }
-        Insn::SetAttr(obj, idx, val) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "STORE_ATTR",
-                opcode: 20,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name} = r{val}"),
-            }
-        }
-        Insn::DeleteAttr(obj, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "DELETE_ATTR",
-                opcode: 21,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name}"),
-            }
-        }
-        Insn::GetItem(dst, obj, idx) => DecodedInsn {
-            opname: "BINARY_SUBSCR",
-            opcode: 22,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*dst)),
-            argrepr: format!("r{obj}[r{idx}] -> r{dst}"),
-        },
-        Insn::GetItemSeqIntOrExit(dst, obj, idx, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "GET_ITEM_SEQ_INT_OR_EXIT",
-                opcode: 23,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{obj}[r{idx}] -> r{dst} else to {t}"),
-            }
-        }
-        Insn::GetSlice(dst, obj, base) => DecodedInsn {
-            opname: "BINARY_SLICE",
-            opcode: 24,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*dst)),
-            argrepr: format!("r{obj}[r{base}:..] -> r{dst}"),
-        },
-        Insn::SetItem(obj, idx, val) => DecodedInsn {
-            opname: "STORE_SUBSCR",
-            opcode: 25,
-            arg: Some(i64::from(*obj)),
-            argval: Value::int(i64::from(*obj)),
-            argrepr: format!("r{obj}[r{idx}] = r{val}"),
-        },
-        Insn::DeleteItem(obj, idx) => DecodedInsn {
-            opname: "DELETE_SUBSCR",
-            opcode: 26,
-            arg: Some(i64::from(*obj)),
-            argval: Value::int(i64::from(*obj)),
-            argrepr: format!("del r{obj}[r{idx}]"),
-        },
-        Insn::DeleteName(idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "DELETE_NAME",
-                opcode: 27,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: name,
-            }
-        }
-        Insn::PushTypeParamEnv => DecodedInsn {
-            opname: "PUSH_TYPE_PARAM_ENV",
-            opcode: 28,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::PopTypeParamEnv => DecodedInsn {
-            opname: "POP_TYPE_PARAM_ENV",
-            opcode: 29,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::DeleteLocal(reg, idx, _) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "DELETE_FAST",
-                opcode: 30,
-                arg: Some(i64::from(*reg)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} (r{reg})"),
-            }
-        }
-        Insn::Jump(off) => {
-            let (t, repr) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP",
-                opcode: 31,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: repr,
-            }
-        }
-        Insn::JumpIfFalse(reg, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_FALSE",
-                opcode: 32,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{reg} -> to {t}"),
-            }
-        }
-        Insn::JumpIfTrue(reg, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_TRUE",
-                opcode: 33,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{reg} -> to {t}"),
-            }
-        }
-        Insn::CmpJumpIfFalse(lhs, op, rhs, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "CMP_JUMP_IF_FALSE",
-                opcode: 34,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{lhs} {} r{rhs} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::CmpJumpIfTrue(lhs, op, rhs, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "CMP_JUMP_IF_TRUE",
-                opcode: 35,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{lhs} {} r{rhs} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::CmpJumpIfFalseConst(lhs, op, cidx, off) => {
-            let (t, _) = target(i64::from(*off));
-            let cv = fncode
-                .consts
-                .get(*cidx as usize)
-                .map(format_const_repr)
-                .unwrap_or_else(|| format!("const#{cidx}"));
-            DecodedInsn {
-                opname: "CMP_JUMP_IF_FALSE_CONST",
-                opcode: 36,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{lhs} {} {cv} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::CmpJumpIfTrueConst(lhs, op, cidx, off) => {
-            let (t, _) = target(i64::from(*off));
-            let cv = fncode
-                .consts
-                .get(*cidx as usize)
-                .map(format_const_repr)
-                .unwrap_or_else(|| format!("const#{cidx}"));
-            DecodedInsn {
-                opname: "CMP_JUMP_IF_TRUE_CONST",
-                opcode: 37,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{lhs} {} {cv} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::JumpIfNotInt(reg, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_NOT_INT",
-                opcode: 38,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{reg} -> to {t}"),
-            }
-        }
-        Insn::CountCmpJumpTrue(var, op, stop, imm, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "COUNT_CMP_JUMP_TRUE",
-                opcode: 39,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{var}+={imm} {} r{stop} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::CountCmpJumpFalse(var, op, stop, imm, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "COUNT_CMP_JUMP_FALSE",
-                opcode: 40,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{var}+={imm} {} r{stop} -> to {t}", binop_str(*op)),
-            }
-        }
-        Insn::JumpIfIterNotIntRange(slot, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_ITER_NOT_INT_RANGE",
-                opcode: 41,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("iter#{slot} -> to {t}"),
-            }
-        }
-        Insn::JumpIfIterNotIndexedSeq(slot, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_ITER_NOT_INDEXED_SEQ",
-                opcode: 42,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("iter#{slot} -> to {t}"),
-            }
-        }
-        Insn::JumpIfIterNotIntRangeExact(_, off) => {
-            let (t, repr) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_ITER_NOT_INT_RANGE_EXACT",
-                opcode: 43,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: repr,
-            }
-        }
-        Insn::JumpIfNotBuiltinLen(reg, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "JUMP_IF_NOT_BUILTIN_LEN",
-                opcode: 44,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{reg} -> to {t}"),
-            }
-        }
-        Insn::LenSeqOrExit(dst, seq, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "LEN_SEQ_OR_EXIT",
-                opcode: 45,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("len(r{seq}) -> r{dst} else to {t}"),
-            }
-        }
-        Insn::CallInlineBinOp(desc_idx, off) => {
-            let (t, _) = target(i64::from(*off));
-            let d = fncode.descs[*desc_idx as usize].as_call_inline_binop();
-            DecodedInsn {
-                opname: "CALL_INLINE_BINOP",
-                opcode: 46,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!(
-                    "r{}(r{}, r{}) {} -> r{} skip to {t}",
-                    d.callee,
-                    d.a,
-                    d.b,
-                    binop_str(d.op),
-                    d.dst
-                ),
-            }
-        }
-        Insn::Call(func, argc) => DecodedInsn {
-            opname: "CALL",
-            opcode: 47,
-            arg: Some(i64::from(*argc)),
-            argval: Value::int(i64::from(*argc)),
-            argrepr: format!("r{func}({argc} args)"),
-        },
-        Insn::CallMemo(func, argc) => DecodedInsn {
-            opname: "CALL_MEMO",
-            opcode: 48,
-            arg: Some(i64::from(*argc)),
-            argval: Value::int(i64::from(*argc)),
-            argrepr: format!("r{func}({argc} args)"),
-        },
-        Insn::CallMethod {
-            dst,
-            obj,
-            name_idx,
-            args_base: _,
-            nargs,
-        } => {
-            let name = lookup_name(fncode, *name_idx);
-            DecodedInsn {
-                opname: "CALL_METHOD",
-                opcode: 49,
-                arg: Some(i64::from(*nargs)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name}({nargs} args) -> r{dst}"),
-            }
-        }
-        Insn::CallMethodExpanded(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_call_method_expanded();
-            let name = lookup_name(fncode, d.name_idx);
-            DecodedInsn {
-                opname: "CALL_METHOD_EX",
-                opcode: 50,
-                arg: Some(i64::from(d.name_idx)),
-                argval: Value::string(&name),
-                argrepr: format!(
-                    "r{}.{name}(*r{}, **r{}) -> r{}",
-                    d.obj, d.pos_list, d.kw_dict, d.dst
-                ),
-            }
-        }
-        Insn::CallKw {
-            func,
-            total,
-            nkw,
-            kwnames_idx: _,
-        } => DecodedInsn {
-            opname: "CALL_KW",
-            opcode: 51,
-            arg: Some(i64::from(*total)),
-            argval: Value::int(i64::from(*total)),
-            argrepr: format!("r{func}({total} args, {nkw} kw)"),
-        },
-        Insn::CallExArgs(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_call_ex_args();
-            let splat = if d.args_splat != NO_ARGS_SPLAT {
-                ", *args"
-            } else {
-                ""
-            };
-            let kw = if d.kwargs != NO_KWARGS { ", **kw" } else { "" };
-            DecodedInsn {
-                opname: "CALL_FUNCTION_EX",
-                opcode: 52,
-                arg: Some(i64::from(d.npos)),
-                argval: Value::int(i64::from(d.npos)),
-                argrepr: format!("r{}({} pos, {} kw{splat}{kw})", d.func, d.npos, d.nkw),
-            }
-        }
-        Insn::CallMethodKw(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_call_method_kw();
-            let name = lookup_name(fncode, d.name_idx);
-            DecodedInsn {
-                opname: "CALL_METHOD_KW",
-                opcode: 53,
-                arg: Some(i64::from(d.total)),
-                argval: Value::string(&name),
-                argrepr: format!(
-                    "r{}.{name}({} args, {} kw) -> r{}",
-                    d.obj, d.total, d.nkw, d.dst
-                ),
-            }
-        }
-        Insn::LoadSuperMethod {
-            func,
-            recv,
-            callee,
-            name_idx,
-        } => {
-            let name = lookup_name(fncode, *name_idx);
-            DecodedInsn {
-                opname: "LOAD_SUPER_METHOD",
-                opcode: 109,
-                arg: Some(i64::from(*name_idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{callee}().{name} -> r{func}, r{recv}"),
-            }
-        }
-        Insn::CallSuperMethod(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_call_super_method();
-            let name = lookup_name(fncode, d.name_idx);
-            DecodedInsn {
-                opname: "CALL_SUPER_METHOD",
-                opcode: 110,
-                arg: Some(i64::from(d.nargs)),
-                argval: Value::string(&name),
-                argrepr: format!(
-                    "r{}.{name}(r{}, {} args) -> r{}",
-                    d.func, d.recv, d.nargs, d.dst
-                ),
-            }
-        }
-        Insn::Return(src) => DecodedInsn {
-            opname: "RETURN_VALUE",
-            opcode: 54,
-            arg: Some(i64::from(*src)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src}"),
-        },
-        Insn::ReturnNone => DecodedInsn {
-            opname: "RETURN_NONE",
-            opcode: 55,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::BuildList(dst, base, n) => DecodedInsn {
-            opname: "BUILD_LIST",
-            opcode: 56,
-            arg: Some(i64::from(*n)),
-            argval: Value::int(i64::from(*n)),
-            argrepr: format!("{n} from r{base} -> r{dst}"),
-        },
-        Insn::BuildListReserve(dst, src) => DecodedInsn {
-            opname: "BUILD_LIST_RESERVE",
-            opcode: 57,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("hint r{src} -> r{dst}"),
-        },
-        Insn::BuildTuple(dst, base, n) => DecodedInsn {
-            opname: "BUILD_TUPLE",
-            opcode: 58,
-            arg: Some(i64::from(*n)),
-            argval: Value::int(i64::from(*n)),
-            argrepr: format!("{n} from r{base} -> r{dst}"),
-        },
-        Insn::BuildString(dst, base, n) => DecodedInsn {
-            opname: "BUILD_STRING",
-            opcode: 59,
-            arg: Some(i64::from(*n)),
-            argval: Value::int(i64::from(*n)),
-            argrepr: format!("{n} from r{base} -> r{dst}"),
-        },
-        Insn::FormatValue(dst, src) => DecodedInsn {
-            opname: "FORMAT_VALUE",
-            opcode: 60,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src} -> r{dst}"),
-        },
-        Insn::FormatValueSpec(dst, src, spec) => DecodedInsn {
-            opname: "FORMAT_VALUE_SPEC",
-            opcode: 61,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src}:r{spec} -> r{dst}"),
-        },
-        Insn::BuildSlice(dst, base) => DecodedInsn {
-            opname: "BUILD_SLICE",
-            opcode: 62,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*base)),
-            argrepr: format!("r{base}..+3 -> r{dst}"),
-        },
-        Insn::BuildDict(dst, base, n, _) => DecodedInsn {
-            opname: "BUILD_MAP",
-            opcode: 63,
-            arg: Some(i64::from(*n)),
-            argval: Value::int(i64::from(*n)),
-            argrepr: format!("{n} pairs from r{base} -> r{dst}"),
-        },
-        Insn::Unpack(src, base, n) => DecodedInsn {
-            opname: "UNPACK_SEQUENCE",
-            opcode: 64,
-            arg: Some(i64::from(*n)),
-            argval: Value::int(i64::from(*n)),
-            argrepr: format!("r{src} -> r{base}..+{n}"),
-        },
-        Insn::UnpackEx {
-            src,
-            before,
-            after,
-            dst_base,
-        } => DecodedInsn {
-            opname: "UNPACK_EX",
-            opcode: 65,
-            arg: Some(i64::from(*before) | (i64::from(*after) << 8)),
-            argval: Value::int(i64::from(*before)),
-            argrepr: format!("r{src} ({before}, {after}) -> r{dst_base}"),
-        },
-        Insn::GetIter(slot, src) => DecodedInsn {
-            opname: "GET_ITER",
-            opcode: 66,
-            arg: Some(i64::from(*slot)),
-            argval: Value::int(i64::from(*slot)),
-            argrepr: format!("r{src} -> iter#{slot}"),
-        },
-        Insn::ForIter(dst, slot, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "FOR_ITER",
-                opcode: 67,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("iter#{slot} -> r{dst}, end to {t}"),
-            }
-        }
-        Insn::CheckLocal(reg, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "CHECK_LOCAL",
-                opcode: 68,
-                arg: Some(i64::from(*reg)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} (r{reg})"),
-            }
-        }
-        Insn::RaiseAssert(msg) => {
-            let repr = if *msg == NO_ASSERT_MSG {
-                String::new()
-            } else {
-                format!("r{msg}")
-            };
-            DecodedInsn {
-                opname: "RAISE_ASSERT",
-                opcode: 69,
-                arg: if *msg == NO_ASSERT_MSG {
-                    None
-                } else {
-                    Some(i64::from(*msg))
-                },
-                argval: Value::none(),
-                argrepr: repr,
-            }
-        }
-        Insn::RaiseValue(exc) => DecodedInsn {
-            opname: "RAISE_VALUE",
-            opcode: 70,
-            arg: Some(i64::from(*exc)),
-            argval: Value::int(i64::from(*exc)),
-            argrepr: format!("r{exc}"),
-        },
-        Insn::RaiseFrom(exc, cause) => DecodedInsn {
-            opname: "RAISE_FROM",
-            opcode: 71,
-            arg: Some(i64::from(*exc)),
-            argval: Value::int(i64::from(*cause)),
-            argrepr: format!("r{exc} from r{cause}"),
-        },
-        Insn::RaiseReRaise => DecodedInsn {
-            opname: "RERAISE",
-            opcode: 72,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::RaiseExceptStarResidual(exc) => DecodedInsn {
-            opname: "RAISE_EXCEPT_STAR_RESIDUAL",
-            opcode: 73,
-            arg: Some(i64::from(*exc)),
-            argval: Value::int(i64::from(*exc)),
-            argrepr: format!("r{exc}"),
-        },
-        Insn::MatchClassPositional(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_match_class_positional();
-            DecodedInsn {
-                opname: "MATCH_CLASS",
-                opcode: 74,
-                arg: Some(i64::from(d.n)),
-                argval: Value::int(i64::from(d.n)),
-                argrepr: format!(
-                    "r{} as r{} ({} pos, {} kw) -> r{}",
-                    d.subj, d.cls, d.n, d.nkw, d.dst_base
-                ),
-            }
-        }
-        Insn::MakeFunction(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_make_function();
-            let pname = fncode
-                .fn_protos
-                .get(d.proto_idx as usize)
-                .map(|p| p.qualname.as_ref().to_string())
-                .unwrap_or_else(|| format!("proto#{}", d.proto_idx));
-            DecodedInsn {
-                opname: "MAKE_FUNCTION",
-                opcode: 75,
-                arg: Some(i64::from(d.proto_idx)),
-                argval: Value::string(&pname),
-                argrepr: format!("{pname} -> r{}", d.dst),
-            }
-        }
-        Insn::ImportModule(dst, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "IMPORT_NAME",
-                opcode: 76,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("{name} -> r{dst}"),
-            }
-        }
-        Insn::ImportFromAttr(dst, mod_reg, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "IMPORT_FROM",
-                opcode: 77,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{mod_reg}.{name} -> r{dst}"),
-            }
-        }
-        Insn::ImportStar(mod_reg) => DecodedInsn {
-            opname: "IMPORT_STAR",
-            opcode: 78,
-            arg: Some(i64::from(*mod_reg)),
-            argval: Value::int(i64::from(*mod_reg)),
-            argrepr: format!("r{mod_reg}"),
-        },
-        Insn::SetupExcept(off) => {
-            let (t, repr) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "SETUP_EXCEPT",
-                opcode: 79,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: repr,
-            }
-        }
-        Insn::PopExcept => DecodedInsn {
-            opname: "POP_EXCEPT",
-            opcode: 80,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::LoadExc(dst) => DecodedInsn {
-            opname: "LOAD_EXC",
-            opcode: 81,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*dst)),
-            argrepr: format!("-> r{dst}"),
-        },
-        Insn::LoadExcTraceback(dst, exc) => DecodedInsn {
-            opname: "LOAD_EXC_TRACEBACK",
-            opcode: 82,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*exc)),
-            argrepr: format!("r{exc}.__traceback__ -> r{dst}"),
-        },
-        Insn::MatchExcept(type_reg, off) => {
-            let (t, _) = target(i64::from(*off));
-            DecodedInsn {
-                opname: "MATCH_EXCEPT",
-                opcode: 83,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{type_reg} else to {t}"),
-            }
-        }
-        Insn::MatchExceptStar(desc_idx, off) => {
-            let (t, _) = target(i64::from(*off));
-            let d = fncode.descs[*desc_idx as usize].as_match_except_star();
-            DecodedInsn {
-                opname: "MATCH_EXCEPT_STAR",
-                opcode: 84,
-                arg: Some(t),
-                argval: Value::int(t),
-                argrepr: format!("r{} -> r{} else to {t}", d.type_reg, d.matched_dst),
-            }
-        }
-        Insn::EndExcept => DecodedInsn {
-            opname: "END_EXCEPT",
-            opcode: 85,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::PushExcContext(src) => DecodedInsn {
-            opname: "PUSH_EXC_CONTEXT",
-            opcode: 86,
-            arg: Some(i64::from(*src)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src}"),
-        },
-        Insn::PopExcContext => DecodedInsn {
-            opname: "POP_EXC_CONTEXT",
-            opcode: 87,
-            arg: None,
-            argval: Value::none(),
-            argrepr: String::new(),
-        },
-        Insn::MakeClass(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_make_class();
-            let name = lookup_name(fncode, d.name_idx);
-            let meta = if d.meta_reg == NO_METACLASS {
-                String::new()
-            } else {
-                format!(", meta=r{}", d.meta_reg)
-            };
-            DecodedInsn {
-                opname: "MAKE_CLASS",
-                opcode: 88,
-                arg: Some(i64::from(d.proto_idx)),
-                argval: Value::string(&name),
-                argrepr: format!("{name}({} bases{meta}) -> r{}", d.bases_n, d.dst),
-            }
-        }
-        Insn::MakeTypeVar(dst, cidx, _) => {
-            let cv = fncode
-                .consts
-                .get(*cidx as usize)
-                .map(format_const_repr)
-                .unwrap_or_else(|| format!("const#{cidx}"));
-            DecodedInsn {
-                opname: "MAKE_TYPEVAR",
-                opcode: 89,
-                arg: Some(i64::from(*cidx)),
-                argval: fncode
-                    .consts
-                    .get(*cidx as usize)
-                    .cloned()
-                    .unwrap_or_else(Value::none),
-                argrepr: format!("{cv} -> r{dst}"),
-            }
-        }
-        Insn::SetTypeVarAttr(obj, idx, val) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "SET_TYPEVAR_ATTR",
-                opcode: 90,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{obj}.{name} = r{val}"),
-            }
-        }
-        Insn::MakeTypeAlias(dst, cidx, val_reg, params_reg) => {
-            let cv = fncode
-                .consts
-                .get(*cidx as usize)
-                .map(format_const_repr)
-                .unwrap_or_else(|| format!("const#{cidx}"));
-            DecodedInsn {
-                opname: "MAKE_TYPE_ALIAS",
-                opcode: 91,
-                arg: Some(i64::from(*cidx)),
-                argval: fncode
-                    .consts
-                    .get(*cidx as usize)
-                    .cloned()
-                    .unwrap_or_else(Value::none),
-                argrepr: format!("{cv} (r{val_reg}, r{params_reg}) -> r{dst}"),
-            }
-        }
-        Insn::PrintExpr(src) => DecodedInsn {
-            opname: "PRINT_EXPR",
-            opcode: 92,
-            arg: Some(i64::from(*src)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src}"),
-        },
-        Insn::SetAdd(set_reg, val) => DecodedInsn {
-            opname: "SET_ADD",
-            opcode: 93,
-            arg: Some(i64::from(*set_reg)),
-            argval: Value::int(i64::from(*val)),
-            argrepr: format!("r{set_reg}.add(r{val})"),
-        },
-        Insn::SumStep(cell_reg, val) => DecodedInsn {
-            opname: "SUM_STEP",
-            opcode: 108,
-            arg: Some(i64::from(*cell_reg)),
-            argval: Value::int(i64::from(*val)),
-            argrepr: format!("r{cell_reg}.sum_step(r{val})"),
-        },
-        Insn::ListAppend(list_reg, val) => DecodedInsn {
-            opname: "LIST_APPEND",
-            opcode: 94,
-            arg: Some(i64::from(*list_reg)),
-            argval: Value::int(i64::from(*val)),
-            argrepr: format!("r{list_reg}.append(r{val})"),
-        },
-        Insn::ListExtend(list_reg, src) => DecodedInsn {
-            opname: "LIST_EXTEND",
-            opcode: 95,
-            arg: Some(i64::from(*list_reg)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{list_reg}.extend(r{src})"),
-        },
-        Insn::ListExtendCall(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_list_extend_call();
-            DecodedInsn {
-                opname: "LIST_EXTEND_CALL",
-                opcode: 96,
-                arg: Some(i64::from(d.list)),
-                argval: Value::int(i64::from(d.src)),
-                argrepr: format!("r{}.extend(r{})", d.list, d.src),
-            }
-        }
-        Insn::DictUpdate(dict_reg, src) => DecodedInsn {
-            opname: "DICT_UPDATE",
-            opcode: 97,
-            arg: Some(i64::from(*dict_reg)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{dict_reg}.update(r{src})"),
-        },
-        Insn::DictMergeKwCall(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_dict_merge_kw_call();
-            DecodedInsn {
-                opname: "DICT_MERGE",
-                opcode: 98,
-                arg: Some(i64::from(d.dict)),
-                argval: Value::int(i64::from(d.src)),
-                argrepr: format!("r{}.merge(r{})", d.dict, d.src),
-            }
-        }
-        Insn::SetItemKwCall(desc_idx) => {
-            let d = fncode.descs[*desc_idx as usize].as_set_item_kw_call();
-            DecodedInsn {
-                opname: "SET_ITEM_KW_CALL",
-                opcode: 99,
-                arg: Some(i64::from(d.dict)),
-                argval: Value::int(i64::from(d.key)),
-                argrepr: format!("r{}[r{}] = r{}", d.dict, d.key, d.val),
-            }
-        }
-        Insn::Yield { src, dst } => DecodedInsn {
-            opname: "YIELD_VALUE",
-            opcode: 100,
-            arg: Some(i64::from(*src)),
-            argval: Value::int(i64::from(*dst)),
-            argrepr: format!("r{src} -> r{dst}"),
-        },
-        Insn::YieldFrom {
-            iter_reg,
-            sent_reg,
-            result_reg,
-        } => DecodedInsn {
-            opname: "YIELD_FROM",
-            opcode: 101,
-            arg: Some(i64::from(*iter_reg)),
-            argval: Value::int(i64::from(*result_reg)),
-            argrepr: format!("r{iter_reg} (sent r{sent_reg}) -> r{result_reg}"),
-        },
-        Insn::GetAwaitable(dst, src) => DecodedInsn {
-            opname: "GET_AWAITABLE",
-            opcode: 102,
-            arg: Some(i64::from(*dst)),
-            argval: Value::int(i64::from(*src)),
-            argrepr: format!("r{src} -> r{dst}"),
-        },
-        Insn::RecordClassStore(reg) => DecodedInsn {
-            opname: "RECORD_CLASS_STORE",
-            opcode: 103,
-            arg: Some(i64::from(*reg)),
-            argval: Value::int(i64::from(*reg)),
-            argrepr: format!("r{reg}"),
-        },
-        Insn::RecordClassDel(reg) => DecodedInsn {
-            opname: "RECORD_CLASS_DEL",
-            opcode: 104,
-            arg: Some(i64::from(*reg)),
-            argval: Value::int(i64::from(*reg)),
-            argrepr: format!("r{reg}"),
-        },
-        Insn::Concat { dst, base, count } => DecodedInsn {
-            opname: "CONCAT",
-            opcode: 105,
-            arg: Some(i64::from(*count)),
-            argval: Value::int(i64::from(*count)),
-            argrepr: format!("{count} from r{base} -> r{dst}"),
-        },
-        Insn::SyncModuleGlobal(reg, idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "SYNC_MODULE_GLOBAL",
-                opcode: 106,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: format!("r{reg} -> {name}"),
-            }
-        }
-        Insn::DeleteModuleGlobal(idx) => {
-            let name = lookup_name(fncode, *idx);
-            DecodedInsn {
-                opname: "DELETE_MODULE_GLOBAL",
-                opcode: 107,
-                arg: Some(i64::from(*idx)),
-                argval: Value::string(&name),
-                argrepr: name,
-            }
-        }
-    }
-}
-
-fn build_code_from_proto(proto: &FnProto) -> Value {
-    let fncode = &proto.code;
-    let spec = &proto.param_spec;
-    let mut argcount = 0i64;
-    let mut posonlyargcount = 0i64;
-    let mut kwonlyargcount = 0i64;
-    let mut flags = code_obj::CO_OPTIMIZED | code_obj::CO_NEWLOCALS;
-    let mut varnames: Vec<Value> = Vec::new();
-    let mut param_set: HashSet<&str> = HashSet::new();
-
-    for i in 0..spec.names.len() {
-        let is_args = spec.is_args.get(i).copied().unwrap_or(false);
-        let is_kwargs = spec.is_kwargs.get(i).copied().unwrap_or(false);
-        let is_kwonly = spec.is_keyword_only.get(i).copied().unwrap_or(false);
-        let is_posonly = spec.is_positional_only.get(i).copied().unwrap_or(false);
-        if is_args {
-            flags |= code_obj::CO_VARARGS;
-        }
-        if is_kwargs {
-            flags |= code_obj::CO_VARKEYWORDS;
-        }
-        if is_kwonly {
-            kwonlyargcount += 1;
-        } else if !is_args && !is_kwargs {
-            argcount += 1;
-            if is_posonly {
-                posonlyargcount += 1;
-            }
-        }
-    }
-    for i in 0..spec.names.len() {
-        let is_args = spec.is_args.get(i).copied().unwrap_or(false);
-        let is_kwargs = spec.is_kwargs.get(i).copied().unwrap_or(false);
-        let is_kwonly = spec.is_keyword_only.get(i).copied().unwrap_or(false);
-        if !is_args && !is_kwargs && !is_kwonly {
-            param_set.insert(spec.names[i].as_str());
-            varnames.push(Value::string(spec.names[i].as_str()));
-        }
-    }
-    for i in 0..spec.names.len() {
-        if spec.is_keyword_only.get(i).copied().unwrap_or(false) {
-            param_set.insert(spec.names[i].as_str());
-            varnames.push(Value::string(spec.names[i].as_str()));
-        }
-    }
-    for i in 0..spec.names.len() {
-        if spec.is_args.get(i).copied().unwrap_or(false) {
-            param_set.insert(spec.names[i].as_str());
-            varnames.push(Value::string(spec.names[i].as_str()));
-        }
-    }
-    for i in 0..spec.names.len() {
-        if spec.is_kwargs.get(i).copied().unwrap_or(false) {
-            param_set.insert(spec.names[i].as_str());
-            varnames.push(Value::string(spec.names[i].as_str()));
-        }
-    }
-
-    let cellvar_set: HashSet<&str> = fncode
-        .own_cell_slots()
+/// `_all_opmap`: `dict(opmap)` plus the filled-in specialized instructions.
+fn all_opmap() -> Value {
+    let base = crate::builtin_modules::opcode::OPMAP
         .iter()
-        .map(|s| s.name.as_str())
-        .collect();
-    let mut body_locals: Vec<(u32, &str)> = proto
-        .local_index
+        .map(|&(name, code)| (PyKey::str_from(name), Value::int(i64::from(code))));
+    let filled = tables::TABLES
+        .filled
         .iter()
-        .filter(|(n, _)| !param_set.contains(n.as_str()) && !cellvar_set.contains(n.as_str()))
-        .map(|(n, &slot)| (slot, n.as_str()))
-        .collect();
-    body_locals.sort_by_key(|(slot, _)| *slot);
-    for (_, name) in body_locals {
-        varnames.push(Value::string(name));
+        .map(|&(slot, name)| (PyKey::str_from(name), Value::int(slot as i64)));
+    dict_of(base.chain(filled))
+}
+
+/// `deoptmap`.
+fn deoptmap() -> Value {
+    dict_of(
+        crate::builtin_modules::opcode::SPECIALIZATIONS
+            .iter()
+            .flat_map(|&(base, family)| {
+                family
+                    .iter()
+                    .map(move |&name| (PyKey::str_from(name), Value::string(base)))
+            }),
+    )
+}
+
+/// The loop variables the fill loop leaves behind (`spec_op`, `specialized`).
+fn last_filled() -> (Value, Value) {
+    tables::TABLES.filled.last().map_or_else(
+        || (Value::none(), Value::none()),
+        |&(slot, name)| (Value::int(slot as i64), Value::string(name)),
+    )
+}
+
+/// Move `order`'s names, in that order, behind every other entry.
+fn reorder<S: std::hash::BuildHasher>(
+    attrs: &mut indexmap::IndexMap<String, Value, S>,
+    order: &[&str],
+) {
+    for name in order {
+        if let Some(value) = attrs.shift_remove(*name) {
+            attrs.insert((*name).to_string(), value);
+        }
+    }
+}
+
+fn module_value(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<Value> {
+    module
+        .borrow()
+        .get_attr_value(name)
+        .ok_or_else(|| PyError::runtime(format!("dis: {name} is missing")))
+}
+
+/// `collections.namedtuple(typename, field_names, defaults=..., module='dis')`.
+fn namedtuple(
+    interp: &mut Interpreter,
+    factory: &Value,
+    typename: &str,
+    fields: Value,
+    defaults: Option<Value>,
+) -> Result<Value> {
+    let mut kw = Vec::new();
+    if let Some(defaults) = defaults {
+        kw.push(("defaults", defaults));
+    }
+    kw.push(("module", Value::string("dis")));
+    support::call_kw(
+        interp,
+        factory.clone(),
+        &[Value::string(typename), fields],
+        &kw,
+    )
+}
+
+/// Bind what `Lib/dis.py` gets from its imports and module-level
+/// statements: `sys` / `types` / `collections` / `io`, the `opcode`
+/// re-exports, `_have_code`, `FORMAT_VALUE_CONVERTERS`, the named tuples and
+/// their field docs, `Instruction`'s base, `UNKNOWN`, `disco`, and CPython's
+/// namespace and class-dictionary order.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    // import sys, types, collections, io
+    let sys = interp.load_module("sys")?;
+    let types = interp.load_module("types")?;
+    let collections = interp.load_module("collections")?;
+    let io = interp.load_module("io")?;
+
+    // from opcode import *; from opcode import (__all__ as _opcodes_all, ...)
+    let opcode = interp.load_module("opcode")?;
+    let opcodes_all = interp.get_attr(&opcode, "__all__")?;
+    let opcodes_all = interp.collect_iterable(&opcodes_all)?;
+    let mut reexports: Vec<(String, Value)> = Vec::new();
+    for name in &opcodes_all {
+        let Some(name) = support::text_of(name) else {
+            continue;
+        };
+        let value = interp.get_attr(&opcode, &name)?;
+        reexports.push((name, value));
+    }
+    for name in OPCODE_PRIVATES {
+        let value = interp.get_attr(&opcode, name)?;
+        reexports.push((name.to_string(), value));
+    }
+    let mut all: Vec<Value> = ALL_HEAD.iter().map(Value::string).collect();
+    all.extend(opcodes_all);
+
+    // _have_code = (types.MethodType, types.FunctionType, types.CodeType,
+    //               classmethod, staticmethod, type)
+    let mut have_code = Vec::new();
+    for name in ["MethodType", "FunctionType", "CodeType"] {
+        have_code.push(interp.get_attr(&types, name)?);
+    }
+    for name in ["classmethod", "staticmethod", "type"] {
+        have_code.push(support::builtin(interp, name)?);
     }
 
-    match (fncode.is_coroutine, fncode.is_generator) {
-        (true, true) => flags |= code_obj::CO_ASYNC_GENERATOR,
-        (true, false) => flags |= code_obj::CO_COROUTINE,
-        (false, true) => flags |= code_obj::CO_GENERATOR,
-        (false, false) => {}
+    // FORMAT_VALUE_CONVERTERS = ((None, ''), (str, 'str'), (repr, 'repr'), (ascii, 'ascii'))
+    let mut converters = vec![Value::tuple(vec![Value::none(), Value::string("")])];
+    for name in &tables::FORMAT_VALUE_CONVERTER_NAMES[1..] {
+        let func = support::builtin(interp, name)?;
+        converters.push(Value::tuple(vec![func, Value::string(*name)]));
     }
 
-    let mut consts = vec![Value::none()];
-    consts.extend(
-        crate::bytecode::python_visible_consts(&fncode.consts)
-            .filter(|c| !c.is_none())
-            .cloned(),
+    // Positions / _Instruction / _ExceptionTableEntry
+    let factory = interp.get_attr(&collections, "namedtuple")?;
+    let positions = namedtuple(
+        interp,
+        &factory,
+        "Positions",
+        str_list(&["lineno", "end_lineno", "col_offset", "end_col_offset"]),
+        Some(Value::list(vec![Value::none(); 4])),
+    )?;
+    let instruction_base = namedtuple(
+        interp,
+        &factory,
+        "_Instruction",
+        str_list(&[
+            "opname",
+            "opcode",
+            "arg",
+            "argval",
+            "argrepr",
+            "offset",
+            "starts_line",
+            "is_jump_target",
+            "positions",
+        ]),
+        Some(Value::list(vec![Value::none()])),
+    )?;
+    for (field, doc) in docs::INSTRUCTION_FIELD_DOCS {
+        let descriptor = interp.get_attr(&instruction_base, field)?;
+        interp.assign_attr(descriptor, "__doc__", Value::string(doc))?;
+    }
+    let exception_entry = namedtuple(
+        interp,
+        &factory,
+        "_ExceptionTableEntry",
+        Value::string("start end target depth lasti"),
+        None,
+    )?;
+
+    // class Instruction(_Instruction)
+    let instruction = support::class_value(&module_value(module, "Instruction")?, "Instruction")?;
+    crate::builtin_modules::macros::link_class_bases(
+        &instruction,
+        vec![support::class_value(&instruction_base, "_Instruction")?],
     );
-    let names = fncode
-        .names
-        .iter()
-        .map(|s| Value::string(s.as_str()))
-        .collect();
-    let cellvars = fncode
-        .own_cell_slots()
-        .iter()
-        .map(|s| Value::string(s.name.as_str()))
-        .collect();
-    let freevars = fncode
-        .free_var_slots()
-        .iter()
-        .map(|s| Value::string(s.name.as_str()))
-        .collect();
 
-    let firstlineno = fncode.first_lineno as i64;
-    let (lines, positions) =
-        crate::interpreter::build_code_lines_and_positions(fncode, firstlineno);
-    let linetable = code_obj::encode_linetable(&lines, firstlineno);
-    code_obj::CodeBuild {
-        name: proto.name.to_string(),
-        qualname: proto.qualname.to_string(),
-        argcount,
-        posonlyargcount,
-        kwonlyargcount,
-        nlocals: varnames.len() as i64,
-        stacksize: fncode.num_regs as i64,
-        varnames,
-        flags,
-        filename: fncode.filename.to_string(),
-        firstlineno,
-        consts,
-        names,
-        freevars,
-        cellvars,
-        code_bytes: Vec::new(),
-        linetable,
-        exceptiontable: Vec::new(),
-        lines,
-        positions,
-        raw_code: Some(Rc::clone(fncode) as Rc<dyn Any>),
-        exec_meta: None,
-    }
-    .build()
-}
+    // UNKNOWN = _Unknown()
+    let unknown_class = module_value(module, "_Unknown")?;
+    let unknown = support::call(interp, unknown_class, &[])?;
 
-fn extract_fncode(val: &Value) -> Option<Rc<FnCode>> {
-    if let ValueKind::UserFunction(func) = val.kind() {
-        return func
-            .precompiled_code
-            .as_ref()
-            .and_then(|rc| Rc::clone(rc).downcast::<FnCode>().ok());
+    for (name, order) in CLASS_ORDERS {
+        let class = support::class_value(&module_value(module, name)?, name)?;
+        let mut class = class.borrow_mut();
+        reorder(&mut class.attrs, order);
+        class.bump_mutation_version();
     }
-    if let Some(fc) =
-        code_obj::with_raw_code(val, |raw| Rc::clone(raw).downcast::<FnCode>().ok()).flatten()
+
+    let disassemble = module_value(module, "disassemble")?;
     {
-        return Some(fc);
+        let mut m = module.borrow_mut();
+        for (name, value) in [
+            ("sys", sys),
+            ("types", types),
+            ("collections", collections),
+            ("io", io),
+        ] {
+            m.insert_attr(name.to_string(), value);
+        }
+        for (name, value) in reexports {
+            m.insert_attr(name, value);
+        }
+        for (name, value) in [
+            ("__all__", Value::list(all)),
+            ("_have_code", Value::tuple(have_code)),
+            ("FORMAT_VALUE_CONVERTERS", Value::tuple(converters)),
+            ("UNKNOWN", unknown.clone()),
+            ("Positions", positions.clone()),
+            ("_Instruction", instruction_base),
+            ("_ExceptionTableEntry", exception_entry.clone()),
+            ("disco", disassemble),
+        ] {
+            m.insert_attr(name.to_string(), value);
+        }
+        reorder(&mut m.attrs, NAMESPACE_ORDER);
     }
-    crate::interpreter::with_code_state(val, |cs| Rc::clone(&cs.code))
+
+    support::install_state(support::Generation {
+        module: Rc::clone(module),
+        instruction,
+        positions: support::class_value(&positions, "Positions")?,
+        exception_entry: support::class_value(&exception_entry, "_ExceptionTableEntry")?,
+        unknown,
+    });
+    Ok(())
 }
 
 pyrust_module! {
-    /// Extract PyRust's real compiled `FnCode` instructions, line starts,
-    /// nested `FnProto` code objects, and exception-table entries for `dis`.
-    #[arity_style(takes_exactly_one)]
-    fn _dis_fncode_info(#[positional_only] obj: PyValue) -> Result<Value> {
-        let Some(fncode) = extract_fncode(&obj.0) else {
-            return Ok(Value::none());
-        };
-
-        // Collect all jump targets (branch instructions + exception handlers).
-        let mut jump_targets: HashSet<usize> = HashSet::new();
-        for (pc, insn) in fncode.insns.iter().enumerate() {
-            if let Some(target) = jump_target_pc(pc, insn) {
-                jump_targets.insert(target);
-            }
-        }
-        let mut exc_entries: Vec<Value> = Vec::new();
-        let mut i = 0usize;
-        while i < fncode.exc_table.len() {
-            let target = fncode.exc_table[i];
-            if target == EXC_NO_HANDLER {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < fncode.exc_table.len() && fncode.exc_table[i] == target {
-                i += 1;
-            }
-            let end = i;
-            jump_targets.insert(target as usize);
-            exc_entries.push(Value::tuple(vec![
-                Value::int(start as i64),
-                Value::int(end as i64),
-                Value::int(i64::from(target)),
-            ]));
-        }
-
-        // Decode instructions and line starts.
-        let mut insn_rows: Vec<Value> = Vec::with_capacity(fncode.insns.len());
-        let mut linestarts: Vec<Value> = Vec::new();
-        let mut prev_line: u32 = 0;
-
-        for (pc, insn) in fncode.insns.iter().enumerate() {
-            let line = fncode.line_at(pc);
-            let starts_line = if line != 0 && line != prev_line {
-                prev_line = line;
-                linestarts.push(Value::tuple(vec![
-                    Value::int(pc as i64),
-                    Value::int(i64::from(line)),
-                ]));
-                Value::int(i64::from(line))
-            } else {
-                Value::none()
-            };
-            let line_val = if line != 0 {
-                Value::int(i64::from(line))
-            } else {
-                Value::none()
-            };
-            let positions = match fncode.col_at(pc) {
-                Some((full_start, _, _, full_end)) => Value::tuple(vec![
-                    line_val.clone(),
-                    line_val,
-                    Value::int(i64::from(full_start)),
-                    Value::int(i64::from(full_end)),
-                ]),
-                None => Value::tuple(vec![
-                    line_val.clone(),
-                    line_val,
-                    Value::none(),
-                    Value::none(),
-                ]),
-            };
-            let dec = decode_insn(&fncode, pc, insn);
-            let arg_val = match dec.arg {
-                Some(a) => Value::int(a),
-                None => Value::none(),
-            };
-            insn_rows.push(Value::tuple(vec![
-                Value::string(dec.opname),
-                Value::int(dec.opcode),
-                arg_val,
-                dec.argval,
-                Value::string(&dec.argrepr),
-                Value::int(pc as i64),
-                starts_line,
-                Value::bool_(jump_targets.contains(&pc)),
-                positions,
-            ]));
-        }
-
-        let nested_codes: Vec<Value> = fncode
-            .fn_protos
-            .iter()
-            .map(build_code_from_proto)
-            .collect();
-
-        Ok(Value::tuple(vec![
-            Value::list(insn_rows),
-            Value::list(linestarts),
-            Value::list(nested_codes),
-            Value::list(exc_entries),
-        ]))
+    constants {
+        "__doc__" => Value::string(docs::MODULE_DOC),
+        "FORMAT_VALUE" => Value::int(tables::FORMAT_VALUE),
+        "MAKE_FUNCTION" => Value::int(tables::MAKE_FUNCTION),
+        "MAKE_FUNCTION_FLAGS" => Value::tuple(
+            tables::MAKE_FUNCTION_FLAGS.iter().map(Value::string).collect()
+        ),
+        "LOAD_CONST" => Value::int(tables::LOAD_CONST),
+        "RETURN_CONST" => Value::int(tables::RETURN_CONST),
+        "LOAD_GLOBAL" => Value::int(tables::LOAD_GLOBAL),
+        "BINARY_OP" => Value::int(tables::BINARY_OP),
+        "JUMP_BACKWARD" => Value::int(tables::JUMP_BACKWARD),
+        "FOR_ITER" => Value::int(tables::FOR_ITER),
+        "SEND" => Value::int(tables::SEND),
+        "LOAD_ATTR" => Value::int(tables::LOAD_ATTR),
+        "LOAD_SUPER_ATTR" => Value::int(tables::LOAD_SUPER_ATTR),
+        "CALL_INTRINSIC_1" => Value::int(tables::CALL_INTRINSIC_1),
+        "CALL_INTRINSIC_2" => Value::int(tables::CALL_INTRINSIC_2),
+        "CACHE" => Value::int(tables::CACHE),
+        "_all_opname" => all_opname(),
+        "_all_opmap" => all_opmap(),
+        "_empty_slot" => Value::list(
+            tables::TABLES.empty_slot.iter().map(|&slot| Value::int(slot as i64)).collect()
+        ),
+        "spec_op" => last_filled().0,
+        "specialized" => last_filled().1,
+        "deoptmap" => deoptmap(),
+        "COMPILER_FLAG_NAMES" => compiler_flag_names(),
+        "_OPNAME_WIDTH" => Value::int(listing::OPNAME_WIDTH),
+        "_OPARG_WIDTH" => Value::int(listing::OPARG_WIDTH),
+        "_INT_BITS" => Value::int(bytecode::INT_BITS),
+        "_INT_OVERFLOW" => Value::int(bytecode::INT_OVERFLOW),
     }
-}
 
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    if let Some(helper) = module.borrow().attrs.get("_dis_fncode_info").cloned() {
-        ns.dict_insert(PyKey::str_from("_dis_fncode_info"), helper)?;
+    fn _try_compile(args) -> Result<Value> {
+        api::try_compile_entry(_interp, args)
     }
-    interp.exec_source(DIS_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("dis: exec namespace not a dict".into()))?;
-    for name in DIS_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            module
-                .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
+
+    fn dis(args) -> Result<Value> {
+        api::dis_entry(_interp, args)
+    }
+
+    fn distb(args) -> Result<Value> {
+        api::distb_entry(_interp, args)
+    }
+
+    fn pretty_flags(args) -> Result<Value> {
+        api::pretty_flags_entry(_interp, args)
+    }
+
+    fn _get_code_object(args) -> Result<Value> {
+        api::get_code_object_entry(_interp, args)
+    }
+
+    fn _deoptop(args) -> Result<Value> {
+        api::deoptop_entry(_interp, args)
+    }
+
+    fn _get_code_array(args) -> Result<Value> {
+        api::get_code_array_entry(_interp, args)
+    }
+
+    fn code_info(args) -> Result<Value> {
+        api::code_info_entry(_interp, args)
+    }
+
+    fn _format_code_info(args) -> Result<Value> {
+        api::format_code_info_entry(_interp, args)
+    }
+
+    fn show_code(args) -> Result<Value> {
+        api::show_code_entry(_interp, args)
+    }
+
+    fn get_instructions(args) -> Result<Value> {
+        api::get_instructions_entry(_interp, args)
+    }
+
+    fn _get_const_value(args) -> Result<Value> {
+        api::get_const_value_entry(_interp, args)
+    }
+
+    fn _get_const_info(args) -> Result<Value> {
+        api::get_const_info_entry(_interp, args)
+    }
+
+    fn _get_name_info(args) -> Result<Value> {
+        api::get_name_info_entry(_interp, args)
+    }
+
+    fn _parse_varint(args) -> Result<Value> {
+        api::parse_varint_entry(_interp, args)
+    }
+
+    fn _parse_exception_table(args) -> Result<Value> {
+        api::parse_exception_table_entry(_interp, args)
+    }
+
+    fn _is_backward_jump(args) -> Result<Value> {
+        api::is_backward_jump_entry(_interp, args)
+    }
+
+    fn _get_instructions_bytes(args) -> Result<Value> {
+        api::get_instructions_bytes_entry(_interp, args)
+    }
+
+    fn disassemble(args) -> Result<Value> {
+        api::disassemble_entry(_interp, args)
+    }
+
+    fn _disassemble_recursive(args) -> Result<Value> {
+        api::disassemble_recursive_entry(_interp, args)
+    }
+
+    fn _disassemble_bytes(args) -> Result<Value> {
+        api::disassemble_bytes_entry(_interp, args)
+    }
+
+    fn _disassemble_str(args) -> Result<Value> {
+        api::disassemble_str_entry(_interp, args)
+    }
+
+    fn _unpack_opargs(args) -> Result<Value> {
+        api::unpack_opargs_entry(_interp, args)
+    }
+
+    fn findlabels(args) -> Result<Value> {
+        api::findlabels_entry(_interp, args)
+    }
+
+    fn findlinestarts(args) -> Result<Value> {
+        api::findlinestarts_entry(_interp, args)
+    }
+
+    fn _find_imports(args) -> Result<Value> {
+        api::find_imports_entry(_interp, args)
+    }
+
+    fn _find_store_names(args) -> Result<Value> {
+        api::find_store_names_entry(_interp, args)
+    }
+
+    fn main(args) -> Result<Value> {
+        api::main_entry(_interp, args)
+    }
+
+    class _Unknown {
+        constants {
+            "__doc__" => Value::none(),
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            api::unknown_repr(_interp, args)
         }
     }
-    module.borrow_mut().attrs.shift_remove("_dis_fncode_info");
-    Ok(Some(ns.clone()))
+
+    class Instruction {
+        constants {
+            "__doc__" => Value::string(docs::INSTRUCTION_DOC),
+        }
+
+        fn _disassemble(args) -> Result<Value> {
+            api::instruction_disassemble(_interp, args)
+        }
+    }
+
+    class Bytecode {
+        constants {
+            "__doc__" => Value::string(docs::BYTECODE_DOC),
+        }
+
+        fn __init__(args) -> Result<Value> {
+            api::bytecode_init(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            api::bytecode_iter(_interp, args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            api::bytecode_repr(_interp, args)
+        }
+
+        #[classmethod]
+        fn from_traceback(args) -> Result<Value> {
+            api::bytecode_from_traceback(_interp, args)
+        }
+
+        fn info(args) -> Result<Value> {
+            api::bytecode_info(_interp, args)
+        }
+
+        fn dis(args) -> Result<Value> {
+            api::bytecode_dis(_interp, args)
+        }
+    }
 }
