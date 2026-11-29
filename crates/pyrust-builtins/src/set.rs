@@ -353,6 +353,15 @@ fn collect_set_operand(arg: &Value) -> Result<SetOperand> {
             .chars()
             .map(|ch| PyKey::str_from(ch.encode_utf8(&mut [0u8; 4])))
             .collect(),
+        // Iterating `bytes` yields its byte values.
+        ValueKind::Bytes(data) => data.iter().map(|&b| PyKey::Int(i64::from(b))).collect(),
+        _ if crate::bytearray::as_bytearray_snapshot(arg).is_some() => {
+            crate::bytearray::as_bytearray_snapshot(arg)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| PyKey::Int(i64::from(b)))
+                .collect()
+        }
         ValueKind::Range { start, stop, step } => {
             let mut keys = Vec::new();
             if step != 0 {
@@ -567,6 +576,17 @@ fn collect_iterable(v: &Value) -> Result<PySet> {
         ValueKind::Str(s) => {
             for ch in s.chars() {
                 out.insert(PyKey::str_from(ch.encode_utf8(&mut [0u8; 4])));
+            }
+        }
+        // Iterating `bytes` / `bytearray` yields its byte values.
+        ValueKind::Bytes(data) => {
+            for &b in data.iter() {
+                out.insert(PyKey::Int(i64::from(b)));
+            }
+        }
+        _ if crate::bytearray::as_bytearray_snapshot(v).is_some() => {
+            for b in crate::bytearray::as_bytearray_snapshot(v).unwrap_or_default() {
+                out.insert(PyKey::Int(i64::from(b)));
             }
         }
         ValueKind::Range { start, stop, step } => {

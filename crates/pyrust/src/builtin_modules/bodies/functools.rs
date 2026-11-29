@@ -287,13 +287,14 @@ pyrust_module! {
             && is_callable(&positional[0].value)
         {
             let (wrapper_class, cache_info_class) = lru_wrapper_classes(_interp, generation)?;
-            return Ok(make_lru_wrapper(
+            return make_updated_lru_wrapper(
+                _interp,
                 wrapper_class,
                 cache_info_class,
                 positional[0].value.clone(),
                 Some(128),
                 false,
-            ));
+            );
         }
         if positional.len() > 1 {
             return Err(PyError::named(
@@ -522,13 +523,14 @@ pyrust_module! {
             };
             let (wrapper_class, cache_info_class) =
                 lru_wrapper_classes(_interp, &generation)?;
-            Ok(make_lru_wrapper(
+            make_updated_lru_wrapper(
+                _interp,
                 wrapper_class,
                 cache_info_class,
                 user[0].value.clone(),
                 maxsize,
                 typed,
-            ))
+            )
         }
     }
 
@@ -635,13 +637,7 @@ pyrust_module! {
         let func = args[0].value.clone();
         // Unbounded memo == lru_cache with maxsize=None, typed=False.
         let (wrapper_class, cache_info_class) = lru_wrapper_classes(_interp, generation)?;
-        Ok(make_lru_wrapper(
-            wrapper_class,
-            cache_info_class,
-            func,
-            None,
-            false,
-        ))
+        make_updated_lru_wrapper(_interp, wrapper_class, cache_info_class, func, None, false)
     }
 
     /// CPython: functools.cmp_to_key(mycmp).

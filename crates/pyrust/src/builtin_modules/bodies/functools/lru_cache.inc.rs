@@ -105,6 +105,28 @@ fn make_lru_wrapper(
     make_instance_with_class(wrapper_class, attrs)
 }
 
+/// `update_wrapper(_lru_cache_wrapper(user_function, ...), user_function)`:
+/// CPython's `lru_cache` / `cache` copy `__module__`, `__name__`,
+/// `__qualname__`, `__doc__` and `__dict__` onto the wrapper.
+fn make_updated_lru_wrapper(
+    interp: &mut Interpreter,
+    wrapper_class: Rc<RefCell<PyClass>>,
+    cache_info_class: Value,
+    func: Value,
+    maxsize: Option<i64>,
+    typed: bool,
+) -> Result<Value> {
+    let wrapper = make_lru_wrapper(
+        wrapper_class,
+        cache_info_class,
+        func.clone(),
+        maxsize,
+        typed,
+    );
+    do_update_wrapper_with(interp, &wrapper, &func, None, None)?;
+    Ok(wrapper)
+}
+
 /// Construct the decorator returned by `lru_cache(maxsize=N)`.
 fn make_lru_factory(
     generation: &Value,

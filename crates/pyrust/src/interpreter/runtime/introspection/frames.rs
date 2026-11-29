@@ -228,6 +228,26 @@ fn install_materialized_frame_cache(
 /// must carry the calling line.
 #[inline]
 fn warns_natively(name: &str) -> bool {
+    // Every builtin call reaches this check: one prefix test keeps the
+    // `urllib.parse` deprecations (`split*`, `to_bytes`) off the common path.
+    if let Some(rest) = name.strip_prefix("urllib.parse.") {
+        return rest == "to_bytes"
+            || matches!(
+                rest.strip_prefix("split"),
+                Some(
+                    "type"
+                        | "host"
+                        | "user"
+                        | "passwd"
+                        | "port"
+                        | "nport"
+                        | "query"
+                        | "tag"
+                        | "attr"
+                        | "value"
+                )
+            );
+    }
     matches!(
         name,
         "locale.getdefaultlocale" | "locale.resetlocale" | "locale.getpreferredencoding"
