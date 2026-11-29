@@ -17,9 +17,9 @@ use crate::value::{Value, ValueKind};
 
 use super::reader::{BUFFER_SIZE, Reader};
 use super::support::{
-    call, closed_error, compare, getattr_opt, global, hasattr, index_of, int_i64, io_closed_error,
-    is_int, method, optional_ssize, repr_of, ssize_of, str_text, swallow, truthy, type_error,
-    unsupported, value_error,
+    call, closed_error, compare, fill_view, global, hasattr, index_of, int_i64, io_closed_error,
+    is_int, is_path_like, method, optional_ssize, repr_of, ssize_of, str_text, swallow, truthy,
+    type_error, unsupported, value_error, whence_supported, writable_view,
 };
 
 const TP_NAME: &str = "BZ2File";
@@ -150,31 +150,6 @@ fn with_reader<R>(
             _ => Err(PyError::runtime("BZ2File: not in read mode".into())),
         }
     })
-}
-
-/// `isinstance(filename, (str, bytes, os.PathLike))`.
-fn is_path_like(interp: &mut Interpreter, value: &Value) -> Result<bool> {
-    match value.kind() {
-        ValueKind::Str(_) | ValueKind::Bytes(_) => Ok(true),
-        ValueKind::None | ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::Float(_) => Ok(false),
-        ValueKind::PyInstance(instance) => {
-            if crate::interpreter::builtin_data_backing(value)
-                .is_some_and(|b| matches!(b.kind(), ValueKind::Str(_) | ValueKind::Bytes(_)))
-            {
-                return Ok(true);
-            }
-            let class = std::rc::Rc::clone(&instance.borrow().class);
-            Ok(crate::interpreter::lookup_class_attr(&class, "__fspath__").is_some())
-        }
-        _ => {
-            let ty = call(
-                interp,
-                Value::builtin_function("type"),
-                std::slice::from_ref(value),
-            )?;
-            hasattr(interp, &ty, "__fspath__")
-        }
-    }
 }
 
 /// `BZ2File.__init__(self, filename, mode="r", *, compresslevel=9)`.
@@ -364,71 +339,6 @@ pub(super) fn read1(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resul
     Ok(Value::bytes(read1_impl(interp, &this, &size)?))
 }
 
-/// A writable byte view of `target` (`Py_buffer` with `"w*"`), as a flat
-/// `memoryview` of format `'B'`, plus its length.
-fn writable_view(interp: &mut Interpreter, target: &Value, fname: &str) -> Result<(Value, usize)> {
-    let not_writable = || {
-        type_error(format!(
-            "{fname}() argument must be read-write bytes-like object, not {}",
-            value_type_name_str(target)
-        ))
-    };
-    if matches!(
-        target.kind(),
-        ValueKind::Bytes(_)
-            | ValueKind::Str(_)
-            | ValueKind::None
-            | ValueKind::Int(_)
-            | ValueKind::Bool(_)
-            | ValueKind::Float(_)
-    ) {
-        return Err(not_writable());
-    }
-    let Some(view) = swallow(|| {
-        call(
-            interp,
-            Value::builtin_function("memoryview"),
-            std::slice::from_ref(target),
-        )
-    }) else {
-        return Err(not_writable());
-    };
-    let readonly = interp.get_attr(&view, "readonly")?;
-    if truthy(interp, &readonly)? {
-        return Err(not_writable());
-    }
-    let flat = method(interp, &view, "cast", &[Value::string("B")])?;
-    let len = call(
-        interp,
-        Value::builtin_function("len"),
-        std::slice::from_ref(&flat),
-    )?;
-    let len = int_i64(&len)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    Ok((flat, len))
-}
-
-/// `view[:len(data)] = data`.
-fn fill_view(interp: &mut Interpreter, view: &Value, data: Vec<u8>) -> Result<()> {
-    let n = data.len() as i64;
-    let slice = call(
-        interp,
-        Value::builtin_function("slice"),
-        &[Value::int(0), Value::int(n)],
-    )?;
-    crate::builtin_modules::operator::setitem_value(
-        interp,
-        view.clone(),
-        slice,
-        Value::bytes(data),
-    )?;
-    if let Some(release) = getattr_opt(interp, view, "release")? {
-        call(interp, release, &[])?;
-    }
-    Ok(())
-}
-
 pub(super) fn readinto(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let mut b = bind(&SIG_READINTO, args)?;
     let this = b.take_or_none(0);
@@ -548,12 +458,6 @@ pub(super) fn writelines(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
         call(interp, write.clone(), &[line])?;
     }
     Ok(Value::none())
-}
-
-/// Whether `whence` is one `BufferedReader.seek` accepts (`SEEK_DATA` /
-/// `SEEK_HOLE` exist on POSIX systems).
-fn whence_supported(whence: i64) -> bool {
-    (0..=2).contains(&whence) || (cfg!(unix) && (whence == 3 || whence == 4))
 }
 
 pub(super) fn seek(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {

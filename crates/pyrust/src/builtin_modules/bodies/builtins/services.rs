@@ -401,7 +401,7 @@ pyrust_module! {
                             "TypeError",
                             format!(
                                 "expected str, bytes or os.PathLike object, not {}",
-                                pyrust_core::py_value_display_name(&file.0),
+                                pyrust_core::builtin_type_name(&file.0),
                             ),
                         ));
                     }
@@ -515,7 +515,7 @@ pyrust_module! {
                         "TypeError",
                         format!(
                             "expected str, bytes or os.PathLike object, not {}",
-                            pyrust_core::py_value_display_name(&file.0),
+                            pyrust_core::builtin_type_name(&file.0),
                         ),
                     ));
                 };

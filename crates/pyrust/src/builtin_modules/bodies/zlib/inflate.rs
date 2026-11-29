@@ -323,10 +323,28 @@ impl Inflater {
         input: &[u8],
         max_length: usize,
     ) -> Result<Vec<u8>, String> {
+        let (out, consumed) = self.decompress_consumed(input, max_length)?;
+        if !self.eof && max_length > 0 && out.len() >= max_length {
+            self.unconsumed_tail = input[consumed..].to_vec();
+        } else {
+            self.unconsumed_tail.clear();
+        }
+        Ok(out)
+    }
+
+    /// [`Self::decompress`] without the `unconsumed_tail` bookkeeping: also
+    /// returns how many bytes of `input` were consumed, so a caller that
+    /// keeps its own input buffer (`_ZlibDecompressor`) need not copy the
+    /// tail.  At the end of the stream the rest of `input` goes to
+    /// `unused_data` as usual.
+    pub(super) fn decompress_consumed(
+        &mut self,
+        input: &[u8],
+        max_length: usize,
+    ) -> Result<(Vec<u8>, usize), String> {
         if self.eof {
             self.unused_data.extend_from_slice(input);
-            self.unconsumed_tail.clear();
-            return Ok(Vec::new());
+            return Ok((Vec::new(), input.len()));
         }
 
         let mut out = Vec::new();
@@ -1027,16 +1045,11 @@ impl Inflater {
         res?;
 
         if self.eof {
-            self.unconsumed_tail.clear();
             let rem = self.collect_remaining_bytes(input, pos);
             self.unused_data.extend_from_slice(&rem);
-        } else if max_length > 0 && out.len() >= max_length {
-            self.unconsumed_tail = input[pos..].to_vec();
-        } else {
-            self.unconsumed_tail.clear();
         }
 
-        Ok(out)
+        Ok((out, pos))
     }
 
     /// Flush remaining buffered output (for `decompressobj.flush()`).
