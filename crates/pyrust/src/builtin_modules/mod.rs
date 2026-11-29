@@ -328,6 +328,7 @@ macro_rules! pyrust_builtin_modules {
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
+                "calendar" => return calendar::post_load_init(interp, module),
                 "platform" => return platform::post_load_init(interp, module),
                 "csv" => return csv::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
@@ -796,10 +797,10 @@ pyrust_builtin_modules! {
     // RFC 4122 `UUID` objects, `SafeUUID`, and the v1/v3/v4/v5 generators,
     // no Python injection.
     uuid,
-    // `calendar` (issue #3185): pure-Python calendar utilities, `Day`/`Month`
-    // IntEnums, `Calendar`, `TextCalendar`, and `HTMLCalendar` injected from
-    // `calendar_py.py`.
-    calendar @inject,
+    // `calendar` (issues #3185, #3522): 100% native Rust port of
+    // `Lib/calendar.py` (`Day`/`Month` IntEnums, `Calendar`, `TextCalendar`,
+    // `HTMLCalendar`, locale calendars), no Python injection.
+    calendar,
     // `configparser` (issue #3185): pure-Python INI parser (`ConfigParser`,
     // `RawConfigParser`, interpolations, `SectionProxy`, `ConverterMapping`)
     // injected from `configparser_py.py`.
