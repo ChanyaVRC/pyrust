@@ -1109,21 +1109,6 @@ define_reexport_shims! {
         }
     },
 
-    _markupbase {
-        init(interp, module) {
-            let hp_mod = interp.load_module("html.parser")?;
-            if let Ok(hp_cls) = interp.get_attr(&hp_mod, "HTMLParser")
-                && let ValueKind::PyClass(cls_rc) = hp_cls.kind()
-                && let Some(base_rc) = cls_rc.borrow().base.as_ref().map(Rc::clone)
-            {
-                module
-                    .borrow_mut()
-                    .insert_attr("ParserBase".to_string(), Value::py_class(base_rc));
-            }
-            Ok(())
-        }
-    },
-
     _threading_local {
         init(interp, module) {
             copy_selected_from(
@@ -1224,6 +1209,5 @@ register_shim_dispatch!(
     _zoneinfo,
     _uuid,
     _statistics,
-    _markupbase,
     _threading_local,
 );
