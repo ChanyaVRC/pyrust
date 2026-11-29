@@ -333,6 +333,7 @@ macro_rules! pyrust_builtin_modules {
                 "configparser" => return configparser::post_load_init(interp, module),
                 "urllib.parse" => return urllib_parse::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
+                "traceback" => return traceback::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -570,6 +571,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| configparser::native_doc(registry_key))
         .or_else(|| urllib_parse::native_doc(registry_key))
         .or_else(|| dis::native_doc(registry_key))
+        .or_else(|| traceback::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -745,11 +747,11 @@ pyrust_builtin_modules! {
     // random helpers built on `base64`, `hmac.compare_digest`, and
     // `random.SystemRandom`, implemented 100% natively in Rust.
     secrets,
-    // `traceback` (issue #3152): pure-Python stack/exception extraction and
+    // `traceback` (issues #3152, #3547): stack/exception extraction and
     // formatting (`FrameSummary`, `StackSummary`, `TracebackException`,
     // `format_exception`, `format_exc`, `extract_tb`, `extract_stack`, …)
-    // injected from `traceback_py.py`.
-    traceback @inject,
+    // implemented 100% natively in Rust; no Python-source injection.
+    traceback,
     // `inspect` (issue #3152): live-object introspection predicates, PEP 362
     // `Signature`/`Parameter`/`BoundArguments`, frame/stack/closure/generator
     // inspection, and source/docstring helpers injected from `inspect_py.py`
