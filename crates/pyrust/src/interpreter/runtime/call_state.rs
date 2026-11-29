@@ -132,6 +132,28 @@ impl Drop for CallDepthGuard {
     }
 }
 
+/// One active frame of a natively implemented Python `def`.
+///
+/// Native stdlib ports whose CPython source recurses through Python calls
+/// (`pprint`'s `_format` / `format` / `_safe_repr`, ...) enter one per call,
+/// so deeply nested input raises `RecursionError` at the depth CPython does
+/// instead of exhausting the native stack, and Python code they call back
+/// into sees the same depth.
+pub(crate) struct NativeFrameGuard {
+    _depth: CallDepthGuard,
+}
+
+impl Interpreter {
+    /// Count one native `def` frame against the recursion limit.
+    pub(crate) fn enter_native_frame(&self) -> crate::error::Result<NativeFrameGuard> {
+        let depth = CallDepthGuard::enter();
+        if call_depth() > max_call_depth(self) {
+            return Err(self.recursion_limit_error()?);
+        }
+        Ok(NativeFrameGuard { _depth: depth })
+    }
+}
+
 #[cfg(test)]
 mod int_max_str_digits_execution_tests {
     use super::{IntMaxStrDigitsExecutionGuard, Interpreter, set_int_max_str_digits};
