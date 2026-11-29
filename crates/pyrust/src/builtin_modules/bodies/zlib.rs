@@ -51,6 +51,77 @@ pub(crate) fn raw_deflate(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `zlib._ZlibDecompressor` (`Modules/zlibmodule.c`), the decompressor
+/// `gzip`'s `_GzipReader` drives: unlike `decompressobj()` it keeps the
+/// input a `max_length`-limited call could not consume and reports
+/// `needs_input`.
+pub(crate) struct ZlibDecompressor {
+    inflater: Inflater,
+    needs_input: bool,
+    /// `input[input_pos..]`: input an earlier call left unconsumed.
+    input: Vec<u8>,
+    input_pos: usize,
+}
+
+impl ZlibDecompressor {
+    /// `_ZlibDecompressor(wbits)`.
+    pub(crate) fn new(wbits: i32) -> std::result::Result<Self, &'static str> {
+        Ok(Self {
+            inflater: Inflater::new(wbits, Vec::new())?,
+            needs_input: true,
+            input: Vec::new(),
+            input_pos: 0,
+        })
+    }
+
+    pub(crate) fn eof(&self) -> bool {
+        self.inflater.eof
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.needs_input
+    }
+
+    pub(crate) fn unused_data(&self) -> &[u8] {
+        &self.inflater.unused_data
+    }
+
+    /// `decompress(data, max_length)`; a `max_length` of 0 means no limit.
+    /// Errors carry `zlib.error`'s message.
+    pub(crate) fn decompress(
+        &mut self,
+        data: &[u8],
+        max_length: usize,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let out = if self.input_pos >= self.input.len() {
+            let (out, consumed) = self.inflater.decompress_consumed(data, max_length)?;
+            self.input.clear();
+            self.input_pos = 0;
+            if !self.inflater.eof && consumed < data.len() {
+                self.input.extend_from_slice(&data[consumed..]);
+            }
+            out
+        } else {
+            if !data.is_empty() {
+                self.input.drain(..self.input_pos);
+                self.input_pos = 0;
+                self.input.extend_from_slice(data);
+            }
+            let (out, consumed) = self
+                .inflater
+                .decompress_consumed(&self.input[self.input_pos..], max_length)?;
+            self.input_pos += consumed;
+            if self.inflater.eof || self.input_pos >= self.input.len() {
+                self.input.clear();
+                self.input_pos = 0;
+            }
+            out
+        };
+        self.needs_input = !self.inflater.eof && self.input.is_empty();
+        Ok(out)
+    }
+}
+
 /// Decompress raw DEFLATE (RFC 1951, `wbits = -15`) data from ZIP entries.
 pub(crate) fn raw_inflate(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let mut inf = Inflater::new(-15, Vec::new())?;
@@ -193,7 +264,7 @@ pub(crate) fn prepare_module(_interp: &mut Interpreter, module: &Value) {
 // ── Error, buffer & integer helpers ──────────────────────────────────────────
 
 /// Instantiate `zlib.error(msg)` from the shared exception class.
-fn raise_zlib_error(interp: &mut Interpreter, msg: impl Into<String>) -> PyError {
+pub(crate) fn raise_zlib_error(interp: &mut Interpreter, msg: impl Into<String>) -> PyError {
     let msg = msg.into();
     match registry_class(interp, "error", |r| r.error.clone()) {
         Ok(cls) => PyError::raised(crate::interpreter::instantiate_exception(

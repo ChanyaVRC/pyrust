@@ -19,7 +19,7 @@ mod file;
 #[path = "bz2/reader.rs"]
 mod reader;
 #[path = "bz2/support.rs"]
-mod support;
+pub(crate) mod support;
 #[path = "bz2/text.rs"]
 mod text;
 

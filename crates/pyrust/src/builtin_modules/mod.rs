@@ -323,6 +323,7 @@ macro_rules! pyrust_builtin_modules {
                 "secrets" => return secrets::post_load_init(interp, module),
                 "_bz2" => return _bz2::post_load_init(interp, module),
                 "bz2" => return bz2::post_load_init(interp, module),
+                "gzip" => return gzip::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
@@ -549,6 +550,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| html_parser::native_doc(registry_key))
         .or_else(|| _markupbase::native_doc(registry_key))
         .or_else(|| tempfile::native_doc(registry_key))
+        .or_else(|| gzip::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -828,9 +830,12 @@ pyrust_builtin_modules! {
     // `Compress`, and `Decompress` surfaces in `zlib.rs`; no Python-source
     // injection.
     zlib,
-    // `gzip` (issue #3186): CPython 3.12 archive surface injected from
-    // `gzip_py.py` on top of `zlib`.
-    gzip @inject,
+    // `gzip` (issues #3186, #3530): 100% native Rust in `gzip.rs` (+ `gzip/`)
+    // — `GzipFile` (multi-member reads over the native `zlib` inflater),
+    // `open` (binary and text modes), `compress`, `decompress` and `main`;
+    // `post_load_init` binds the source's imports and bases `GzipFile` on
+    // `_compression.BaseStream`.  No Python-source injection.
+    gzip,
     // `bz2` (issues #3224, #3499): 100% native Rust in `bz2.rs` (+ `bz2/`) —
     // `BZ2File`, `open` (binary and text modes), `compress` and multi-stream
     // `decompress`; `post_load_init` re-exports the `_bz2` classes and bases

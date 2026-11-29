@@ -22,6 +22,17 @@ const HASH_BITS: usize = 15;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_MASK: usize = HASH_SIZE - 1;
 
+/// zlib's `OS_CODE` (`zutil.h`), the OS byte of the gzip headers it writes:
+/// 10 (TOPS-20 / "Win32") on Windows, 19 on Apple platforms, 3 (Unix)
+/// elsewhere.
+const GZIP_OS_CODE: u8 = if cfg!(windows) {
+    10
+} else if cfg!(target_vendor = "apple") {
+    19
+} else {
+    3
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WrapperKind {
     Raw,
@@ -205,16 +216,23 @@ impl Deflater {
                 }
             }
             WrapperKind::Gzip => {
-                let xfl: u8 = if self.level >= 9 {
+                // zlib's `deflate()`: XFL 2 for level 9, 4 for the fastest
+                // levels and the Huffman-only / RLE / fixed strategies.
+                let xfl: u8 = if self.level == 9 {
                     2
-                } else if self.level <= 1 {
+                } else if self.level < 2
+                    || matches!(
+                        self.strategy,
+                        Strategy::HuffmanOnly | Strategy::Rle | Strategy::Fixed
+                    )
+                {
                     4
                 } else {
                     0
                 };
-                // RFC 1952 minimal 10-byte gzip header (mtime=0, OS=255 unknown).
+                // RFC 1952 minimal 10-byte gzip header (mtime=0).
                 self.bw
-                    .write_bytes_aligned(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]);
+                    .write_bytes_aligned(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, GZIP_OS_CODE]);
             }
         }
     }
