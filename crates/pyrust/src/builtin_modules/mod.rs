@@ -331,6 +331,7 @@ macro_rules! pyrust_builtin_modules {
                 "gettext" => return gettext::post_load_init(interp, module),
                 "locale" => return locale::post_load_init(interp, module),
                 "configparser" => return configparser::post_load_init(interp, module),
+                "urllib.parse" => return urllib_parse::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -566,6 +567,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| locale::native_doc(registry_key))
         .or_else(|| _locale::native_doc(registry_key))
         .or_else(|| configparser::native_doc(registry_key))
+        .or_else(|| urllib_parse::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -789,8 +791,11 @@ pyrust_builtin_modules! {
     // `urllib` (`urllib.parse`, `urllib.response`, `urllib.error`,
     // `urllib.request`) (issues #3149, #3223): RFC 3986 URL parsing/quoting,
     // response wrappers, exception hierarchy, and extensible URL opener
-    // exposed as submodules on the `urllib` parent package.
-    "urllib.parse" as urllib_parse @inject,
+    // exposed as submodules on the `urllib` parent package.  `urllib.parse`
+    // (issue #3545) is 100% native Rust in `urllib_parse.rs` (+
+    // `urllib_parse/`), wired by its `post_load_init` hook with no
+    // Python-source injection.
+    "urllib.parse" as urllib_parse,
     "urllib.response" as urllib_response,
     "urllib.error" as urllib_error,
     "urllib.request" as urllib_request @inject,

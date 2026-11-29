@@ -230,7 +230,20 @@ fn install_materialized_frame_cache(
 fn warns_natively(name: &str) -> bool {
     matches!(
         name,
-        "locale.getdefaultlocale" | "locale.resetlocale" | "locale.getpreferredencoding"
+        "locale.getdefaultlocale"
+            | "locale.resetlocale"
+            | "locale.getpreferredencoding"
+            | "urllib.parse.to_bytes"
+            | "urllib.parse.splittype"
+            | "urllib.parse.splithost"
+            | "urllib.parse.splituser"
+            | "urllib.parse.splitpasswd"
+            | "urllib.parse.splitport"
+            | "urllib.parse.splitnport"
+            | "urllib.parse.splitquery"
+            | "urllib.parse.splittag"
+            | "urllib.parse.splitattr"
+            | "urllib.parse.splitvalue"
     )
 }
 
