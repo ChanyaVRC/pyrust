@@ -363,6 +363,11 @@ fn unescape_impl(interp: &mut Interpreter, s: &Value) -> Result<Value> {
     Ok(Value::string(resolved.unwrap_or(text)))
 }
 
+/// `html.unescape(s)` for native callers (`html.parser`).
+pub(crate) fn unescape_value(interp: &mut Interpreter, s: &Value) -> Result<Value> {
+    unescape_impl(interp, s)
+}
+
 /// `_replace_charref(s)`: `_replace_charref_str(s.group(1))`.
 fn replace_charref_impl(interp: &mut Interpreter, m: &Value) -> Result<Value> {
     let group = interp.get_attr(m, "group")?;

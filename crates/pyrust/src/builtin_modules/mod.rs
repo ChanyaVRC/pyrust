@@ -313,6 +313,8 @@ macro_rules! pyrust_builtin_modules {
                 "array" => return array::post_load_init(interp, module),
                 "string" => return string::post_load_init(interp, module),
                 "html" => return html::post_load_init(interp, module),
+                "_markupbase" => return _markupbase::post_load_init(interp, module),
+                "html.parser" => return html_parser::post_load_init(interp, module),
                 "quopri" => return quopri::post_load_init(interp, module),
                 "base64" => return base64::post_load_init(interp, module),
                 "textwrap" => return textwrap::post_load_init(interp, module),
@@ -544,6 +546,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| code::native_doc(registry_key))
         .or_else(|| sysconfig::native_doc(registry_key))
         .or_else(|| pprint::native_doc(registry_key))
+        .or_else(|| html_parser::native_doc(registry_key))
+        .or_else(|| _markupbase::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -773,12 +777,14 @@ pyrust_builtin_modules! {
     "urllib.request" as urllib_request @inject,
     "urllib.robotparser" as urllib_robotparser,
     urllib,
-    // `html.entities`, `html.parser`, and `html` (issues #3149, #3446): static
-    // HTML4 / HTML5 character reference tables in `html_entities.rs`, `html`
-    // itself (`escape` / `unescape`) 100% native in `html.rs`, and streaming
-    // `HTMLParser` injected from `html_parser_py.py`.
+    // `html.entities`, `html.parser`, and `html` (issues #3149, #3446, #3524):
+    // static HTML4 / HTML5 character reference tables in `html_entities.rs`,
+    // `html` itself (`escape` / `unescape`) 100% native in `html.rs`, and the
+    // streaming `HTMLParser` 100% native in `html_parser.rs` on top of the
+    // native `_markupbase.ParserBase` (`_markupbase.rs`).
     "html.entities" as html_entities,
-    "html.parser" as html_parser @inject,
+    _markupbase,
+    "html.parser" as html_parser,
     html,
     // `logging` (issue #3151): Python 3.12 standard logging facility —
     // levels, `Logger`/`Manager`/`PlaceHolder`/`LoggerAdapter`, `LogRecord`,
