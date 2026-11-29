@@ -474,6 +474,35 @@ print("convert flags:", h._convert_flags(["f1", "f2", "f3"], ["t1", "t2", "t3"],
 print("convert empty:", h._convert_flags([], [], [], True, 5))
 print("tab replace:", h._tab_newline_replace(["\ta b\n", "x\ty\r\n"], ["  \t\n"]))
 
+# --- Generator protocol ----------------------------------------------------------------------
+g = ndiff(["a\n"], ["b\n"])
+print("gen:", iter(g) is g, type(g).__name__)
+show("send fresh non-None", lambda: g.send(1))
+show("send None", lambda: g.send(None))
+show("send value", lambda: g.send(5))
+show("close", g.close)
+show("after close", lambda: next(g))
+show("close again", g.close)
+g = unified_diff(["a\n"], ["b\n"])
+show("throw fresh", lambda: g.throw(ValueError("x")))
+show("after throw", lambda: list(g))
+g = context_diff(["a\n"], ["b\n"])
+next(g)
+show("throw started", lambda: g.throw(KeyError))
+show("after", lambda: list(g))
+g = SequenceMatcher(None, "abc", "abd").get_grouped_opcodes()
+show("grouped close", lambda: (g.close(), list(g)))
+g = Differ()._dump("+", ["x", "y"], 0, 2)
+show("dump close", lambda: (next(g), g.close(), list(g)))
+
+
+def close_while_running():
+    gen = ndiff(["a\n"], ["b\n"], linejunk=lambda x: gen.close())
+    return next(gen)
+
+
+show("close while running", close_while_running)
+
 # --- Argument errors ---------------------------------------------------------------------
 for label, f in [
     ("sm noargs", lambda: SequenceMatcher().ratio()),

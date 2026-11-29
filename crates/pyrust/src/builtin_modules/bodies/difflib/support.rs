@@ -578,21 +578,29 @@ pub(super) trait GenBody: 'static {
     fn step(&mut self, interp: &mut Interpreter) -> Result<Option<Value>>;
 }
 
-struct GenSlot(Option<Box<dyn GenBody>>, bool);
+/// The state of a native generator: the body while suspended (`None` while
+/// it runs), and whether it has started and finished.
+struct GenSlot {
+    body: Option<Box<dyn GenBody>>,
+    started: bool,
+    done: bool,
+}
 
-fn advance(
-    interp: &mut Interpreter,
-    state_rc: &Rc<RefCell<Box<dyn std::any::Any>>>,
-) -> Result<Option<Value>> {
+type StateRc = Rc<RefCell<Box<dyn std::any::Any>>>;
+
+fn slot_error() -> PyError {
+    PyError::runtime("internal: difflib generator state".to_string())
+}
+
+fn advance(interp: &mut Interpreter, state_rc: &StateRc) -> Result<Option<Value>> {
     let body = {
         let mut state = state_rc.borrow_mut();
-        let slot = state
-            .downcast_mut::<GenSlot>()
-            .ok_or_else(|| PyError::runtime("internal: difflib generator state".to_string()))?;
-        if slot.1 {
+        let slot = state.downcast_mut::<GenSlot>().ok_or_else(slot_error)?;
+        if slot.done {
             return Ok(None);
         }
-        slot.0.take()
+        slot.started = true;
+        slot.body.take()
     };
     let Some(mut body) = body else {
         return Err(value_error("generator already executing"));
@@ -601,22 +609,75 @@ fn advance(
     let mut state = state_rc.borrow_mut();
     if let Some(slot) = state.downcast_mut::<GenSlot>() {
         if matches!(result, Ok(Some(_))) {
-            slot.0 = Some(body);
+            slot.body = Some(body);
         } else {
             // An exhausted generator and one that raised are both finished.
-            slot.1 = true;
+            slot.done = true;
         }
     }
     result
 }
 
+/// Finish the generator for `throw()` / `close()`: none of the source's
+/// generators catch an exception at a `yield`, so the injected exception
+/// (or `GeneratorExit`) simply ends them.
+fn finish(state_rc: &StateRc) -> Result<()> {
+    let mut state = state_rc.borrow_mut();
+    let slot = state.downcast_mut::<GenSlot>().ok_or_else(slot_error)?;
+    if slot.body.is_none() && !slot.done {
+        return Err(value_error("generator already executing"));
+    }
+    slot.body = None;
+    slot.done = true;
+    Ok(())
+}
+
+/// `send()` / `throw()` / `close()` of a native generator.
+fn generator_op(
+    interp: &mut Interpreter,
+    state_rc: &StateRc,
+    op: crate::interpreter::ProviderGenOp,
+) -> Result<Option<Value>> {
+    use crate::interpreter::ProviderGenOp;
+    match op {
+        ProviderGenOp::Send(value) => {
+            let fresh = state_rc
+                .borrow()
+                .downcast_ref::<GenSlot>()
+                .is_some_and(|slot| !slot.started && !slot.done);
+            if fresh && !value.is_none() {
+                return Err(type_error(
+                    "can't send non-None value to a just-started generator",
+                ));
+            }
+            advance(interp, state_rc)
+        }
+        ProviderGenOp::Throw(err) => {
+            finish(state_rc)?;
+            Err(err)
+        }
+        ProviderGenOp::Close => {
+            finish(state_rc)?;
+            Ok(None)
+        }
+    }
+}
+
 /// A lazy Python `generator` object running `body`.
 pub(super) fn generator(body: impl GenBody) -> Value {
-    Value::generator(Box::new(crate::interpreter::ProviderIterator::new(
-        Box::new(GenSlot(Some(Box::new(body)), false)),
-        advance,
-        "generator",
-        "generator",
-        None,
-    )))
+    let slot = GenSlot {
+        body: Some(Box::new(body)),
+        started: false,
+        done: false,
+    };
+    Value::generator(Box::new(
+        crate::interpreter::ProviderIterator::new(
+            Box::new(slot),
+            advance,
+            "generator",
+            "generator",
+            None,
+        )
+        .with_generator_protocol(generator_op),
+    ))
 }

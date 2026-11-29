@@ -512,11 +512,29 @@ pub(crate) type ProviderIteratorCopyFn = fn(
     Option<i64>,
 ) -> Result<Value>;
 
+/// A `send()` / `throw()` / `close()` call forwarded to a provider iterator
+/// that presents itself as a Python generator.
+pub(crate) enum ProviderGenOp {
+    Send(Value),
+    Throw(crate::error::PyError),
+    Close,
+}
+
+/// Generator-protocol hook of a provider iterator: performs the operation and
+/// returns the next value, or `None` once the generator is exhausted (the
+/// caller raises `StopIteration`).
+pub(crate) type ProviderIteratorGenFn = fn(
+    &mut Interpreter,
+    &Rc<RefCell<Box<dyn std::any::Any>>>,
+    ProviderGenOp,
+) -> Result<Option<Value>>;
+
 /// Type-erased standard-library iterator adapter.
 pub(crate) struct ProviderIterator {
     state: Rc<RefCell<Box<dyn std::any::Any>>>,
     advance: ProviderIteratorAdvance,
     copy_fn: Option<ProviderIteratorCopyFn>,
+    gen_fn: Option<ProviderIteratorGenFn>,
     exposes_copy_method: bool,
     full_type_name: &'static str,
     fallback_class_name: &'static str,
@@ -535,6 +553,7 @@ impl ProviderIterator {
             state: Rc::new(RefCell::new(state)),
             advance,
             copy_fn: None,
+            gen_fn: None,
             exposes_copy_method: false,
             full_type_name,
             fallback_class_name,
@@ -550,6 +569,19 @@ impl ProviderIterator {
         self.copy_fn = Some(copy_fn);
         self.exposes_copy_method = exposes_copy_method;
         self
+    }
+
+    /// Expose the generator methods `send()` / `throw()` / `close()`, carried
+    /// out by `gen_fn` (for providers that stand in for a Python generator
+    /// function of a pure-Python stdlib module).
+    pub(crate) fn with_generator_protocol(mut self, gen_fn: ProviderIteratorGenFn) -> Self {
+        self.gen_fn = Some(gen_fn);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn generator_fn(&self) -> Option<ProviderIteratorGenFn> {
+        self.gen_fn
     }
 
     #[inline]
