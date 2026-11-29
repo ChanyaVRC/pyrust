@@ -328,6 +328,7 @@ macro_rules! pyrust_builtin_modules {
                 "lzma" => return lzma::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
+                "gettext" => return gettext::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
@@ -558,6 +559,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| lzma::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
+        .or_else(|| gettext::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1049,12 +1051,17 @@ pyrust_builtin_modules! {
     code,
     cmd,
     rlcompleter @inject,
-    // `zoneinfo` (PEP 615), `locale`, and `gettext` (issue #3226): Python 3.12
-    // IANA time zone support (TZif v1/v2/v3 parser + POSIX TZ rules), locale
-    // conventions/formatting/normalization, and GNU gettext `.mo` catalogs.
+    // `zoneinfo` (PEP 615) and `locale` (issue #3226): Python 3.12 IANA time
+    // zone support (TZif v1/v2/v3 parser + POSIX TZ rules) and locale
+    // conventions/formatting/normalization.
     zoneinfo @inject,
     locale @inject,
-    gettext @inject,
+    // `gettext` (issues #3226, #3538): 100% native Rust in `gettext.rs`
+    // (+ `gettext/`) — CPython 3.12.3's `NullTranslations`, `GNUTranslations`
+    // (`.mo` reader), `c2py`, `find`, `translation`, `install` and the domain
+    // API; `post_load_init` binds the module globals.  No Python-source
+    // injection.
+    gettext,
     // `linecache` (issues #3229, #3445): the whole CPython 3.12 source-line
     // cache implemented 100% natively in Rust (`linecache.rs`).
     linecache,
