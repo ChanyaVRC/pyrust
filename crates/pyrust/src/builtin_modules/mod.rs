@@ -324,6 +324,8 @@ macro_rules! pyrust_builtin_modules {
                 "_bz2" => return _bz2::post_load_init(interp, module),
                 "bz2" => return bz2::post_load_init(interp, module),
                 "gzip" => return gzip::post_load_init(interp, module),
+                "_lzma" => return _lzma::post_load_init(interp, module),
+                "lzma" => return lzma::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
@@ -553,6 +555,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _markupbase::native_doc(registry_key))
         .or_else(|| tempfile::native_doc(registry_key))
         .or_else(|| gzip::native_doc(registry_key))
+        .or_else(|| lzma::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
 }
@@ -851,9 +854,15 @@ pyrust_builtin_modules! {
     // `_bz2` (issue #3499): `BZ2Compressor` / `BZ2Decompressor`
     // (`Modules/_bz2module.c`) over the pure-Rust `bzip2` / `libbz2-rs-sys`.
     _bz2,
-    // `lzma` (issue #3224): pure-Rust XZ/LZMA (`lzma-rust2`) compression
-    // module with CPython 3.12 wire parity.
-    lzma @inject,
+    // `lzma` (issues #3224, #3537): 100% native Rust in `lzma.rs` (+ `lzma/`)
+    // — `LZMAFile`, `open` (binary and text modes), `compress` and
+    // multi-stream `decompress`; `post_load_init` re-exports `_lzma` and bases
+    // `LZMAFile` on `_compression.BaseStream`.  No Python-source injection.
+    lzma,
+    // `_lzma` (issue #3537): `LZMACompressor` / `LZMADecompressor`,
+    // `LZMAError`, the constants and the filter-property helpers
+    // (`Modules/_lzmamodule.c`) over the pure-Rust `lzma-rust2`.
+    _lzma,
     zipfile @inject,
     tarfile @inject,
     // `subprocess` (issue #3187): Python 3.12 subprocess management (`Popen`,

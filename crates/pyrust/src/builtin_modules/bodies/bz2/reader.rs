@@ -6,6 +6,9 @@
 //! `Modules/_io/bufferedio.c` (8 KiB buffer, the same raw read sizes), so
 //! `read`, `read1`, `peek`, `readline` and `seek` return what CPython does
 //! and pull the compressed file in the same `fp.read(8192)` steps.
+//!
+//! The reader is generic over the decompressor ([`StreamDecompressor`]):
+//! the native `lzma` port reads its files through it too.
 
 use crate::builtin_modules::_bz2::{DecompressError, DecompressorState};
 use crate::error::{PyError, Result};
@@ -16,11 +19,63 @@ use super::support::{method, read_result, value_error};
 
 /// `io.DEFAULT_BUFFER_SIZE`, also `_compression.BUFFER_SIZE` and the
 /// `BufferedReader` buffer size.
-pub(super) const BUFFER_SIZE: usize = 8192;
+pub(crate) const BUFFER_SIZE: usize = 8192;
 
-pub(super) struct Reader {
+/// The decompressor API `_compression.DecompressReader` drives.
+pub(crate) trait StreamDecompressor: Sized {
+    type Error: Into<PyError>;
+
+    /// `decomp_factory(**decomp_args)`: a fresh decompressor for the next
+    /// stream or a rewind.
+    fn restart(&self) -> Result<Self>;
+    fn at_eof(&self) -> bool;
+    fn wants_input(&self) -> bool;
+    fn unused(&self) -> &[u8];
+    fn decompress_chunk(
+        &mut self,
+        data: &[u8],
+        max_length: i64,
+    ) -> std::result::Result<Vec<u8>, Self::Error>;
+    /// Whether `error` is the reader's `trailing_error`: invalid data after
+    /// a complete stream, which ends the file instead of failing the read.
+    fn is_trailing_error(error: &Self::Error) -> bool;
+}
+
+impl StreamDecompressor for DecompressorState {
+    type Error = DecompressError;
+
+    fn restart(&self) -> Result<Self> {
+        Ok(Self::new())
+    }
+
+    fn at_eof(&self) -> bool {
+        self.eof()
+    }
+
+    fn wants_input(&self) -> bool {
+        self.needs_input()
+    }
+
+    fn unused(&self) -> &[u8] {
+        self.unused_data()
+    }
+
+    fn decompress_chunk(
+        &mut self,
+        data: &[u8],
+        max_length: i64,
+    ) -> std::result::Result<Vec<u8>, DecompressError> {
+        self.try_decompress(data, max_length)
+    }
+
+    fn is_trailing_error(error: &DecompressError) -> bool {
+        matches!(error, DecompressError::Invalid)
+    }
+}
+
+pub(crate) struct Reader<D> {
     // `DecompressReader`
-    decomp: DecompressorState,
+    decomp: D,
     eof: bool,
     pos: i64,
     size: i64,
@@ -29,10 +84,10 @@ pub(super) struct Reader {
     buf_pos: usize,
 }
 
-impl Reader {
-    pub(super) fn new() -> Self {
+impl<D: StreamDecompressor> Reader<D> {
+    pub(crate) fn new(decomp: D) -> Self {
         Self {
-            decomp: DecompressorState::new(),
+            decomp,
             eof: false,
             pos: 0,
             size: -1,
@@ -59,25 +114,25 @@ impl Reader {
         // Depending on the input data, our call to the decompressor may not
         // return any data. In this case, try again after reading another block.
         loop {
-            if self.decomp.eof() {
-                let rawblock = if self.decomp.unused_data().is_empty() {
+            if self.decomp.at_eof() {
+                let rawblock = if self.decomp.unused().is_empty() {
                     Self::read_block(interp, fp)?
                 } else {
-                    self.decomp.unused_data().to_vec()
+                    self.decomp.unused().to_vec()
                 };
                 if rawblock.is_empty() {
                     break;
                 }
                 // Continue to next stream.
-                self.decomp = DecompressorState::new();
-                match self.decomp.try_decompress(&rawblock, max_length) {
+                self.decomp = self.decomp.restart()?;
+                match self.decomp.decompress_chunk(&rawblock, max_length) {
                     Ok(out) => data = out,
                     // Trailing data isn't a valid compressed stream; ignore it.
-                    Err(DecompressError::Invalid) => break,
+                    Err(err) if D::is_trailing_error(&err) => break,
                     Err(err) => return Err(err.into()),
                 }
             } else {
-                let rawblock = if self.decomp.needs_input() {
+                let rawblock = if self.decomp.wants_input() {
                     let block = Self::read_block(interp, fp)?;
                     if block.is_empty() {
                         return Err(PyError::named(
@@ -89,7 +144,10 @@ impl Reader {
                 } else {
                     Vec::new()
                 };
-                data = self.decomp.decompress(&rawblock, max_length)?;
+                data = self
+                    .decomp
+                    .decompress_chunk(&rawblock, max_length)
+                    .map_err(Into::into)?;
             }
             if !data.is_empty() {
                 break;
@@ -109,7 +167,7 @@ impl Reader {
         method(interp, fp, "seek", &[Value::int(0)])?;
         self.eof = false;
         self.pos = 0;
-        self.decomp = DecompressorState::new();
+        self.decomp = self.decomp.restart()?;
         Ok(())
     }
 
@@ -182,7 +240,7 @@ impl Reader {
     }
 
     /// `BufferedReader.read(n)`; `n < 0` reads to EOF.
-    pub(super) fn read(&mut self, interp: &mut Interpreter, fp: &Value, n: i64) -> Result<Vec<u8>> {
+    pub(crate) fn read(&mut self, interp: &mut Interpreter, fp: &Value, n: i64) -> Result<Vec<u8>> {
         let Ok(n) = usize::try_from(n) else {
             return self.read_all(interp, fp);
         };
@@ -221,12 +279,13 @@ impl Reader {
         Ok(out)
     }
 
-    /// `_bufferedreader_read_all` over `RawIOBase.readall`.
+    /// `_bufferedreader_read_all` over `DecompressReader.readall`, which
+    /// reads `sys.maxsize` bytes at a time.
     fn read_all(&mut self, interp: &mut Interpreter, fp: &Value) -> Result<Vec<u8>> {
         let mut out = self.buf[self.buf_pos..].to_vec();
         self.reset_buf();
         loop {
-            let chunk = self.raw_read(interp, fp, BUFFER_SIZE)?;
+            let chunk = self.raw_read(interp, fp, usize::MAX)?;
             if chunk.is_empty() {
                 return Ok(out);
             }
@@ -235,7 +294,7 @@ impl Reader {
     }
 
     /// `BufferedReader.read1(n)` (`n >= 0`).
-    pub(super) fn read1(
+    pub(crate) fn read1(
         &mut self,
         interp: &mut Interpreter,
         fp: &Value,
@@ -255,7 +314,7 @@ impl Reader {
     }
 
     /// `BufferedReader.peek()`.
-    pub(super) fn peek(&mut self, interp: &mut Interpreter, fp: &Value) -> Result<Vec<u8>> {
+    pub(crate) fn peek(&mut self, interp: &mut Interpreter, fp: &Value) -> Result<Vec<u8>> {
         if self.readahead() > 0 {
             return Ok(self.buf[self.buf_pos..].to_vec());
         }
@@ -265,7 +324,7 @@ impl Reader {
     }
 
     /// `_buffered_readline(limit)`; `limit < 0` means no limit.
-    pub(super) fn readline(
+    pub(crate) fn readline(
         &mut self,
         interp: &mut Interpreter,
         fp: &Value,
@@ -314,12 +373,12 @@ impl Reader {
     }
 
     /// `BufferedReader.tell()`.
-    pub(super) fn tell(&self) -> i64 {
+    pub(crate) fn tell(&self) -> i64 {
         (self.pos - self.readahead() as i64).max(0)
     }
 
     /// `BufferedReader.seek(target, whence)` for a valid `whence`.
-    pub(super) fn seek(
+    pub(crate) fn seek(
         &mut self,
         interp: &mut Interpreter,
         fp: &Value,
