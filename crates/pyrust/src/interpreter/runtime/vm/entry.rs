@@ -524,7 +524,10 @@ impl Interpreter {
     /// trampoline (#2234) and the generator trampoline (#2253).
     ///
     /// Pops call frames (recording each in the traceback, popping its frame view,
-    /// restoring the caller's env) down to the current generator's `tramp_floor`;
+    /// restoring the caller's frame state) down to the current generator's
+    /// `tramp_floor`, stopping early when a restored caller's exception table
+    /// covers its call instruction: that handler catches the error
+    /// (`Resume(pc)`), as it would a failed native call (#3571);
     /// if a gen-drive frame is then at the boundary, the error belongs to *its*
     /// consumer, so the generator is finalized (marked done, its traceback
     /// recorded, an escaping `StopIteration` PEP 479-wrapped), the consumer is
@@ -604,6 +607,16 @@ impl Interpreter {
                 if let Some(saved_env) = saved.saved_env {
                     self.env = saved_env;
                 }
+                // The rest of the caller's dispatch state, so that a handler
+                // covering its call instruction can resume right here (#3571).
+                *st.regs = saved.saved_regs;
+                *st.code_ptr = saved.saved_code_ptr;
+                *st.num_locals = saved.saved_num_locals;
+                *st.pc = saved.saved_pc;
+                let call_pc = saved.saved_pc.wrapping_sub(1);
+                // Release the callee's recursion-depth slot before that handler
+                // materializes the exception, as a native return would have.
+                drop(saved._depth_guard);
                 self.finish_pop_vm_frame_view();
                 let mut callee_is_inlined_comp = false;
                 if let Some(view) = view
@@ -647,6 +660,27 @@ impl Interpreter {
                 } else {
                     innermost_col = caller_call_col;
                     line = caller_call_line;
+                }
+                // A call made from inside a `try:` (#3571): the restored
+                // caller's handler catches the error at its call instruction,
+                // with that instruction's caret published first (a catching
+                // handler snapshots it, as on the gen-drive path below).
+                // SAFETY: `code_ptr` was just restored to the caller's live
+                // `FnCode`.
+                let caller_code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
+                if vm_exc_table_covers(caller_code, call_pc) {
+                    pyrust_core::set_current_vm_col_span(innermost_col);
+                    match self.handle_vm_error(
+                        err,
+                        st.exc_handlers,
+                        st.exc_ctx_frame_base,
+                        &caller_code.exc_table,
+                        call_pc,
+                        line,
+                    ) {
+                        Ok(h) => return UnwindOutcome::Resume(h),
+                        Err(e2) => err = e2,
+                    }
                 }
             }
             if self.gen_drive_stack.len() <= st.gen_base {

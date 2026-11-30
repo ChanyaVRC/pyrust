@@ -233,7 +233,11 @@ impl Interpreter {
                 Ok(Some(ColdInsnOutcome::Continue))
             }
             Insn::RaiseReRaise => {
-                self.exec_raise_reraise(exc_ctx_frame_base, exc_saved_active_frame_base)?;
+                self.exec_raise_reraise(
+                    code.has_exc_handlers,
+                    exc_ctx_frame_base,
+                    exc_saved_active_frame_base,
+                )?;
                 Ok(Some(ColdInsnOutcome::Continue))
             }
             Insn::GetAwaitable(dst, src) => {
@@ -427,21 +431,32 @@ impl Interpreter {
 
     /// Bare `raise`, unmatched-except fall-through, and implicit `finally`
     /// re-raise (#2405).
+    ///
+    /// A handler-free frame (`frame_has_handlers == false`) owns no entry of
+    /// the handled-exception stacks: a bare `raise` there re-raises the
+    /// exception its caller is handling and leaves that state untouched, as a
+    /// native frame's exit would restore it. A trampolined callee shares its VM
+    /// entry's stack bases with its caller, whose handler may catch the error
+    /// and still owns those entries (#3571).
     fn exec_raise_reraise(
         &mut self,
+        frame_has_handlers: bool,
         exc_ctx_frame_base: usize,
         exc_saved_active_frame_base: usize,
     ) -> Result<()> {
-        let exc = self
-            .active_exception
-            .take()
-            .ok_or_else(|| PyError::runtime("No active exception to reraise".to_string()))?;
-        if self.handled_exc_stack.len() > exc_ctx_frame_base {
-            self.handled_exc_stack.pop();
-        }
-        if self.exc_saved_active.len() > exc_saved_active_frame_base {
-            self.active_exception = self.exc_saved_active.pop().unwrap();
-        }
+        let no_active = || PyError::runtime("No active exception to reraise".to_string());
+        let exc = if frame_has_handlers {
+            let exc = self.active_exception.take().ok_or_else(no_active)?;
+            if self.handled_exc_stack.len() > exc_ctx_frame_base {
+                self.handled_exc_stack.pop();
+            }
+            if self.exc_saved_active.len() > exc_saved_active_frame_base {
+                self.active_exception = self.exc_saved_active.pop().unwrap();
+            }
+            exc
+        } else {
+            self.active_exception.clone().ok_or_else(no_active)?
+        };
         self.reraise_is_bare = true;
         self.reset_captured_frames_if_reraise(&exc);
         Err(PyError::raised(exc))
@@ -494,13 +509,33 @@ impl Interpreter {
             raise_line,
         ) {
             Ok(h) => {
-                if !Rc::ptr_eq(&self.env, frame_base_env) {
-                    self.env = Rc::clone(frame_base_env);
-                    bump_global_struct_version(self);
-                }
+                self.vm_resume_frame_base_env(frame_base_env);
                 UnwindOutcome::Resume(h)
             }
-            Err(escaped) => self.vm_unwind_error(escaped, st),
+            Err(escaped) => match self.vm_unwind_error(escaped, st) {
+                UnwindOutcome::Resume(h) => {
+                    self.vm_resume_frame_base_env(frame_base_env);
+                    UnwindOutcome::Resume(h)
+                }
+                escape => escape,
+            },
+        }
+    }
+
+    /// Re-install the VM entry's base env before a handler runs, as an in-frame
+    /// catch always has: a PEP 695 type-param scope does not outlive the
+    /// statement it was raised in.
+    ///
+    /// Also applied when [`Self::vm_unwind_error`] resumes at a handler after
+    /// unwinding trampolined frames (#3571). Only this entry's natively-entered
+    /// bottom frame can hold a handler (trampolined callees and driven
+    /// generators are handler-free), so the base env is always the catching
+    /// frame's.
+    #[inline]
+    fn vm_resume_frame_base_env(&mut self, frame_base_env: &EnvRef) {
+        if !Rc::ptr_eq(&self.env, frame_base_env) {
+            self.env = Rc::clone(frame_base_env);
+            bump_global_struct_version(self);
         }
     }
 

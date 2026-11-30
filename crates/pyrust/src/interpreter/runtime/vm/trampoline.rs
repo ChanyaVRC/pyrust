@@ -101,16 +101,21 @@ fn vm_tramp_fill_omitted_defaults(
 /// module even when the caller lives in another one. A call omitting trailing
 /// defaulted parameters (`nsupplied < trampoline_arity`) additionally
 /// consults the cold [`vm_tramp_omitted_defaults_ok`] (#3381); too many
-/// arguments always decline. Then verifies the caller is outside any `try` and
-/// that the fixed-capacity `tramp_arena` has room for the callee's registers
-/// plus `extra_slots` hidden slots above them (the constructor trampoline's
-/// instance slot, #3567) without reallocating (which would dangle live
-/// `RegSlice`s).
+/// arguments always decline. Then verifies that the fixed-capacity
+/// `tramp_arena` has room for the callee's registers plus `extra_slots` hidden
+/// slots above them (the constructor trampoline's instance slot, #3567)
+/// without reallocating (which would dangle live `RegSlice`s).
+///
+/// A caller inside a zero-cost-table `try:` is eligible (#3571): an error
+/// escaping the callee is dispatched to the caller's handler by
+/// [`Interpreter::vm_unwind_error`] once it has restored the caller. Only a
+/// live *dynamic* handler stack declines. It exists solely for the
+/// conservative `SetupExcept` fallback stream (`exc_table` empty), and every
+/// trampolined callee has an empty table, so its in-frame error dispatch would
+/// pop the caller's dynamic handlers.
 #[inline(always)]
 fn vm_tramp_check_gate<'a>(
     f: &'a pyrust_core::UserFunction,
-    code: &crate::bytecode::FnCode,
-    pc: usize,
     exc_handlers: &ExcHandlersBuf,
     nsupplied: usize,
     extra_slots: usize,
@@ -120,14 +125,7 @@ fn vm_tramp_check_gate<'a>(
     if nsupplied != arity && (nsupplied > arity || !vm_tramp_omitted_defaults_ok(f, nsupplied)) {
         return None;
     }
-    if !exc_handlers.is_empty()
-        || (code.has_exc_handlers
-            && code
-                .exc_table
-                .get(pc - 1)
-                .copied()
-                .is_none_or(|t| t != crate::bytecode::EXC_NO_HANDLER))
-    {
+    if !exc_handlers.is_empty() {
         return None;
     }
     // Borrow `FnCode` directly out of `f.precompiled_code` without cloning its
@@ -165,6 +163,23 @@ fn vm_tramp_check_gate<'a>(
         return None;
     }
     Some((callee_code, base))
+}
+
+/// Whether `code`'s zero-cost exception table covers the instruction at
+/// `insn_pc` with a handler (#3571).
+///
+/// Used on cold error paths to decide whether an error raised at a call
+/// instruction belongs to the calling frame's own handler: a trampolined call
+/// from inside a `try:` (an error unwinding out of its callee, or the
+/// recursion limit hit while entering it) is caught right there, exactly as
+/// the native call path would catch it.
+#[inline]
+fn vm_exc_table_covers(code: &crate::bytecode::FnCode, insn_pc: usize) -> bool {
+    code.has_exc_handlers
+        && code
+            .exc_table
+            .get(insn_pc)
+            .is_some_and(|&t| t != crate::bytecode::EXC_NO_HANDLER)
 }
 
 impl Interpreter {
@@ -305,7 +320,6 @@ impl Interpreter {
     #[inline(always)]
     fn vm_tramp_try_user_fn(
         &mut self,
-        code: &crate::bytecode::FnCode,
         func_reg: u32,
         argc: u8,
         func: Rc<pyrust_core::UserFunction>,
@@ -316,8 +330,6 @@ impl Interpreter {
         }
         let Some((callee_code, base)) = vm_tramp_check_gate(
             &func,
-            code,
-            *st.pc,
             st.exc_handlers,
             argc as usize,
             0,
@@ -373,7 +385,6 @@ impl Interpreter {
     #[inline(always)]
     fn vm_tramp_try_plain(
         &mut self,
-        code: &crate::bytecode::FnCode,
         func_reg: u32,
         argc: u8,
         func_val: &Value,
@@ -386,15 +397,9 @@ impl Interpreter {
         let ValueKind::UserFunction(f) = func_val.kind() else {
             return Ok(TrampEnter::Fallback(()));
         };
-        let Some((callee_code, base)) = vm_tramp_check_gate(
-            f,
-            code,
-            *st.pc,
-            st.exc_handlers,
-            argc as usize,
-            0,
-            &mut self.tramp_arena,
-        ) else {
+        let Some((callee_code, base)) =
+            vm_tramp_check_gate(f, st.exc_handlers, argc as usize, 0, &mut self.tramp_arena)
+        else {
             return Ok(TrampEnter::Fallback(()));
         };
         let num_regs = callee_code.num_regs as usize;
@@ -447,7 +452,6 @@ impl Interpreter {
     #[inline(always)]
     fn vm_tramp_try_method(
         &mut self,
-        code: &crate::bytecode::FnCode,
         dst: u32,
         f: &Rc<pyrust_core::UserFunction>,
         recv: Value,
@@ -460,8 +464,6 @@ impl Interpreter {
         }
         let Some((callee_code, base)) = vm_tramp_check_gate(
             f,
-            code,
-            *st.pc,
             st.exc_handlers,
             (argc as usize) + 1,
             0,
@@ -533,7 +535,6 @@ impl Interpreter {
     #[inline(never)]
     fn vm_tramp_try_plain_class_init(
         &mut self,
-        code: &crate::bytecode::FnCode,
         func_reg: u32,
         argc: u8,
         class: &Rc<RefCell<PyClass>>,
@@ -552,15 +553,9 @@ impl Interpreter {
             return Ok(TrampEnter::Fallback(()));
         }
         let nsupplied = (argc as usize) + 1;
-        let Some((callee_code, base)) = vm_tramp_check_gate(
-            &f,
-            code,
-            *st.pc,
-            st.exc_handlers,
-            nsupplied,
-            1,
-            &mut self.tramp_arena,
-        ) else {
+        let Some((callee_code, base)) =
+            vm_tramp_check_gate(&f, st.exc_handlers, nsupplied, 1, &mut self.tramp_arena)
+        else {
             return Ok(TrampEnter::Fallback(()));
         };
         let num_regs = callee_code.num_regs as usize;
@@ -646,14 +641,7 @@ impl Interpreter {
                 Ok(TrampEnter::Fallback(()))
             }
             MemoCallProbe::Miss(key) => {
-                match self.vm_tramp_try_plain(
-                    code,
-                    func_reg,
-                    argc,
-                    &func_val,
-                    Some(key.clone()),
-                    st,
-                )? {
+                match self.vm_tramp_try_plain(func_reg, argc, &func_val, Some(key.clone()), st)? {
                     TrampEnter::Fallback(()) => {}
                     other => return Ok(other),
                 }
@@ -668,7 +656,7 @@ impl Interpreter {
                 }
             }
             MemoCallProbe::Bypass => {
-                match self.vm_tramp_try_plain(code, func_reg, argc, &func_val, None, st)? {
+                match self.vm_tramp_try_plain(func_reg, argc, &func_val, None, st)? {
                     TrampEnter::Fallback(()) => {}
                     other => return Ok(other),
                 }
