@@ -245,21 +245,38 @@ fn check_generic(alias_repr: &str, actual: usize, expected: i64) -> Result<()> {
 }
 
 /// CPython `_type_convert`: `None` → `NoneType`, `str` → `ForwardRef(str)`.
-fn type_convert(interp: &mut Interpreter, arg: Value) -> Result<Value> {
+pub(super) fn type_convert(interp: &mut Interpreter, arg: Value) -> Result<Value> {
+    type_convert_with(interp, arg, &Value::none(), false)
+}
+
+/// `_type_convert(arg, module=None, *, allow_special_forms=False)`.
+pub(super) fn type_convert_with(
+    interp: &mut Interpreter,
+    arg: Value,
+    module: &Value,
+    allow_special_forms: bool,
+) -> Result<Value> {
     if arg.is_none() {
         return Ok(crate::interpreter::primitive_class_by_name("NoneType")
             .map(Value::py_class)
             .unwrap_or(arg));
     }
     if matches!(arg.kind(), ValueKind::Str(_)) {
-        let typing = interp.load_module("typing")?;
-        let forward_ref = interp.get_attr(&typing, "ForwardRef")?;
-        return interp.call_function_expanded(
+        let forward_ref = match super::support::global_opt("ForwardRef") {
+            Some(forward_ref) => forward_ref,
+            None => {
+                let typing = interp.load_module("typing")?;
+                interp.get_attr(&typing, "ForwardRef")?
+            }
+        };
+        return super::support::call_kw(
+            interp,
             forward_ref,
-            &[ExpandedCallArg {
-                name: None,
-                value: arg,
-            }],
+            &[arg],
+            &[
+                ("module", module.clone()),
+                ("is_class", Value::bool_(allow_special_forms)),
+            ],
         );
     }
     Ok(arg)
@@ -294,23 +311,57 @@ fn subscripted_origin(value: &Value) -> Option<Value> {
 }
 
 /// CPython 3.12 `typing._type_check` for a generic-alias parameter.
-fn type_check(interp: &mut Interpreter, arg: Value, msg: &str) -> Result<Value> {
-    let arg = type_convert(interp, arg)?;
-    if let Some(origin) = subscripted_origin(&arg)
-        && (is_generic_or_protocol_class(&origin)
-            || matches!(
-                special_form_name(&origin).as_deref(),
-                Some("ClassVar" | "Final")
-            ))
-    {
+pub(super) fn type_check(interp: &mut Interpreter, arg: Value, msg: &str) -> Result<Value> {
+    type_check_with(interp, arg, msg, true, &Value::none(), false)
+}
+
+/// `_type_check(arg, msg, is_argument=True, module=None, *,
+/// allow_special_forms=False)`.
+pub(super) fn type_check_with(
+    interp: &mut Interpreter,
+    arg: Value,
+    msg: &str,
+    is_argument: bool,
+    module: &Value,
+    allow_special_forms: bool,
+) -> Result<Value> {
+    let arg = type_convert_with(interp, arg, module, allow_special_forms)?;
+    if let Some(origin) = subscripted_origin(&arg) {
+        let invalid = is_generic_or_protocol_class(&origin)
+            || match special_form_name(&origin).as_deref() {
+                Some("ClassVar") => !allow_special_forms,
+                Some("Final") => !allow_special_forms && is_argument,
+                _ => false,
+            };
+        if invalid {
+            let rendered = render_str(interp, &arg)?;
+            return Err(pyrust_core::type_err!(
+                "{rendered} is not valid as type argument"
+            ));
+        }
+    }
+    // `arg in (Any, LiteralString, NoReturn, Never, Self, TypeAlias)`.
+    if generation::is_any_value(&arg) {
+        return Ok(arg);
+    }
+    if let Some(name) = super::forms::special_form_instance_name(&arg) {
+        if matches!(
+            name.as_str(),
+            "LiteralString" | "NoReturn" | "Never" | "Self" | "TypeAlias"
+        ) {
+            return Ok(arg);
+        }
         let rendered = render_str(interp, &arg)?;
         return Err(pyrust_core::type_err!(
-            "{rendered} is not valid as type argument"
+            "Plain {rendered} is not valid as type argument"
         ));
     }
     // `Callable` is a generic alias in CPython, not a `_SpecialForm`.
-    let plain_special_form = special_form_name(&arg).is_some_and(|name| name != "Callable");
-    if plain_special_form || is_generic_or_protocol_class(&arg) {
+    let form = special_form_name(&arg).filter(|name| name != "Callable");
+    if allow_special_forms && matches!(form.as_deref(), Some("ClassVar" | "Final")) {
+        return Ok(arg);
+    }
+    if form.is_some() || is_generic_or_protocol_class(&arg) {
         let rendered = render_str(interp, &arg)?;
         return Err(pyrust_core::type_err!(
             "Plain {rendered} is not valid as type argument"
@@ -493,9 +544,49 @@ pub(super) fn base_call(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
     Ok(result)
 }
 
+/// Whether `value` is a `types.GenericAlias` that stands for a `typing`
+/// alias (`List[int]`, `Optional[int]`, `ClassVar[int]`, `Literal[1]`,
+/// `Callable[[int], str]`) rather than a PEP 585 `list[int]`.
+fn is_typing_generic_alias(value: &Value) -> bool {
+    // Bare `typing.List` / `typing.ClassVar` / `typing.Union` classes.
+    if let ValueKind::PyClass(class) = value.kind() {
+        return generation::is_legacy_alias_class(class)
+            || generation::is_special_form_class(class);
+    }
+    if pyrust_builtins::generic_alias::as_typing_union_args(value).is_some()
+        || pyrust_builtins::generic_alias::is_typing_literal_alias(value)
+    {
+        return true;
+    }
+    match pyrust_builtins::generic_alias::as_generic_alias_origin(value) {
+        Some(origin) => match origin.kind() {
+            ValueKind::PyClass(class) => {
+                generation::is_legacy_alias_class(class) || generation::is_special_form_class(class)
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The runtime's `|` hook for `types.GenericAlias` operands: a typing alias
+/// on either side builds `Union[left, right]` (`_GenericAlias.__or__` /
+/// `__ror__`).
+pub(super) fn typing_union_hook(
+    interp: &mut Interpreter,
+    left: &Value,
+    right: &Value,
+) -> Option<Result<Value>> {
+    if !(is_typing_generic_alias(left) || is_typing_generic_alias(right)) {
+        return None;
+    }
+    Some(union_with(interp, left.clone(), right.clone(), false))
+}
+
 /// `Union[members]` for the active `typing` generation.
-fn union_of(members: Value) -> Result<Value> {
+pub(super) fn union_of(interp: &mut Interpreter, members: Value) -> Result<Value> {
     aliases::special_form_class_getitem(
+        interp,
         "Union",
         &[ExpandedCallArg {
             name: None,
@@ -505,13 +596,18 @@ fn union_of(members: Value) -> Result<Value> {
 }
 
 /// `Union[self, other]` (or `Union[other, self]` when `reflected`).
-fn union_with(self_value: Value, other: Value, reflected: bool) -> Result<Value> {
+pub(super) fn union_with(
+    interp: &mut Interpreter,
+    self_value: Value,
+    other: Value,
+    reflected: bool,
+) -> Result<Value> {
     let members = if reflected {
         vec![other, self_value]
     } else {
         vec![self_value, other]
     };
-    union_of(Value::tuple(members))
+    union_of(interp, Value::tuple(members))
 }
 
 /// Data-only `_GenericAlias.__eq__` used where no interpreter is available
@@ -531,6 +627,10 @@ pub(super) fn alias_values_equal(left: &Value, right: &Value) -> bool {
     if !alias_values_equal(&left_origin, &right_origin) {
         return false;
     }
+    // `Annotated[int, 1]` and `Annotated[int, 2]` share `__args__`.
+    if attr(left, "__metadata__") != attr(right, "__metadata__") {
+        return false;
+    }
     match (left_args.kind(), right_args.kind()) {
         (ValueKind::Tuple(left), ValueKind::Tuple(right)) => {
             left.len() == right.len()
@@ -543,14 +643,24 @@ pub(super) fn alias_values_equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-pub(super) fn base_or(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+pub(super) fn base_or(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     receiver(args, "__or__")?;
-    union_with(args[0].value.clone(), positional_arg(&args[1..], 0), false)
+    union_with(
+        interp,
+        args[0].value.clone(),
+        positional_arg(&args[1..], 0),
+        false,
+    )
 }
 
-pub(super) fn base_ror(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+pub(super) fn base_ror(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     receiver(args, "__ror__")?;
-    union_with(args[0].value.clone(), positional_arg(&args[1..], 0), true)
+    union_with(
+        interp,
+        args[0].value.clone(),
+        positional_arg(&args[1..], 0),
+        true,
+    )
 }
 
 /// `_BaseGenericAlias.__getattr__`: serve `__name__` / `__qualname__` and
@@ -579,6 +689,28 @@ pub(super) fn base_getattr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
 }
 
 // ── _GenericAlias ────────────────────────────────────────────────────────────
+
+/// `_GenericAlias.__repr__`: `typing.<name>[...]` for a named alias, else
+/// the origin's `_type_repr` (`Stack[int]`, `typing.Required[int]`).
+pub(super) fn generic_repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let instance = receiver(args, "__repr__")?;
+    let origin = attr(&instance, "_origin").or_else(|| attr(&instance, "__origin__"));
+    let origin_repr = match named_origin_repr(&instance) {
+        Some(named) => named,
+        None => match &origin {
+            Some(origin) if matches!(origin.kind(), ValueKind::PyClass(_)) => {
+                aliases::generic_origin_repr(origin)
+            }
+            Some(origin) => super::support::type_repr(interp, origin)?,
+            None => "typing.Generic".to_string(),
+        },
+    };
+    let sub = attr(&instance, "_args")
+        .or_else(|| attr(&instance, "__args__"))
+        .unwrap_or_else(Value::none);
+    let args_repr = aliases::generic_alias_args_repr(interp, &sub)?;
+    Ok(Value::string(format!("{origin_repr}[{args_repr}]")))
+}
 
 /// Repr prefix of a `_GenericAlias`: `typing.<name>` for a named alias.
 pub(super) fn named_origin_repr(instance: &Rc<RefCell<PyInstance>>) -> Option<String> {
@@ -699,6 +831,14 @@ pub(super) fn generic_getitem(interp: &mut Interpreter, args: &[ExpandedCallArg]
     for old in old_args {
         new_args.push(substitute(interp, &old, &parameters, &replacements)?);
     }
+    // `r = self.copy_with(new_args)`: the special-form family (`Annotated`,
+    // `Unpack`, `Concatenate`, `Required[T]`, ...) rebuilds its own shape.
+    let class = Rc::clone(&instance.borrow().class);
+    if !generation::is_generic_alias_class_exact(&class)
+        || !matches!(origin.kind(), ValueKind::PyClass(_))
+    {
+        return copy_with(interp, &instance, new_args);
+    }
     match alias_name(&instance) {
         Some(_) => {
             let name = attr(&instance, "_name").unwrap_or_else(Value::none);
@@ -707,6 +847,68 @@ pub(super) fn generic_getitem(interp: &mut Interpreter, args: &[ExpandedCallArg]
         }
         None => aliases::make_generic_alias(interp, origin, Value::tuple(new_args)),
     }
+}
+
+/// `_GenericAlias.copy_with(self, args)`: the same alias family, origin,
+/// `_name` and `_inst`, with new arguments.
+pub(super) fn copy_with(
+    interp: &mut Interpreter,
+    instance: &Rc<RefCell<PyInstance>>,
+    args: Vec<Value>,
+) -> Result<Value> {
+    let class = Rc::clone(&instance.borrow().class);
+    if generation::is_native_class(generation::NativeClass::AnnotatedAlias, &class) {
+        let new_type = args.into_iter().next().unwrap_or_else(Value::none);
+        let metadata = attr(instance, "__metadata__").unwrap_or_else(|| Value::tuple(vec![]));
+        let anchor = Value::py_class(Rc::clone(&class));
+        return super::forms::make_annotated_alias(interp, &anchor, new_type, metadata);
+    }
+    let mut args = args;
+    if generation::is_native_class(generation::NativeClass::ConcatenateGenericAlias, &class)
+        && let Some(last) = args.last().cloned()
+    {
+        // `Concatenate[int, P][[str, bytes]]` splices the replacement list.
+        let spliced = match last.kind() {
+            ValueKind::Tuple(items) => Some(items.to_vec()),
+            ValueKind::List(items) => Some(items.to_vec()),
+            _ => None,
+        };
+        if let Some(spliced) = spliced {
+            args.pop();
+            args.extend(spliced);
+            return Ok(Value::tuple(args));
+        }
+        if generation::is_native_instance(generation::NativeClass::ConcatenateGenericAlias, &last) {
+            args.pop();
+            let nested = attr(
+                &last.as_py_instance_rc().map(Rc::clone).expect("instance"),
+                "__args__",
+            )
+            .unwrap_or_else(|| Value::tuple(vec![]));
+            args.extend(super::support::tuple_items(&nested));
+        }
+    }
+    let origin = origin_of(instance)?;
+    let name = attr(instance, "_name").unwrap_or_else(Value::none);
+    let inst = attr(instance, "_inst").is_none_or(|value| value.truthy_raw());
+    let copied = aliases::new_alias_instance(interp, class, origin, args, name, inst)?;
+    Ok(Value::py_instance(copied))
+}
+
+/// `_GenericAlias.copy_with(self, params)` as a Python-visible method.
+pub(super) fn copy_with_method(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let mut bound = super::args::bind(&super::args::COPY_WITH, args)?;
+    let this = bound.or_none(0);
+    let params = bound.or_none(1);
+    let instance = this
+        .as_py_instance_rc()
+        .map(Rc::clone)
+        .ok_or_else(|| pyrust_core::type_err!("copy_with() requires a typing alias object"))?;
+    let params = interp.collect_iterable(&params)?;
+    copy_with(interp, &instance, params)
 }
 
 /// Replace each type parameter in `value` with its new argument, re-subscripting
@@ -760,7 +962,7 @@ fn substitute(
             new_args.push(substitute(interp, &item, parameters, replacements)?);
         }
         if pyrust_builtins::generic_alias::as_typing_union_args(value).is_some() {
-            return union_of(Value::tuple(new_args));
+            return union_of(interp, Value::tuple(new_args));
         }
         return Ok(pyrust_builtins::generic_alias::generic_alias(
             origin,

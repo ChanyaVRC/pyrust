@@ -141,7 +141,9 @@ mod classes {
     };
     include!("runtime/classes.rs");
 }
-pub(crate) use classes::install_generic_subclass_hook;
+pub(crate) use classes::{
+    install_generic_subclass_hook, install_typing_union_hook, typing_union_hook,
+};
 
 mod builtin_methods {
     use super::collection_ops::{
@@ -391,8 +393,8 @@ pub(crate) use type_objects::{
     full_type_name_str, initialize_typevar_attr, is_paramspec_args_class, is_paramspec_class,
     is_paramspec_kwargs_class, is_type_alias_class, is_typevar_class, is_typevartuple_class,
     make_paramspec_args_instance, make_paramspec_kwargs_instance, make_slot_member_descriptor,
-    make_type_alias_from_syntax, make_type_param_from_syntax, paramspec_args_class_singleton,
-    paramspec_class_singleton, paramspec_kwargs_class_singleton,
+    make_type_alias_from_syntax, make_type_param_from_syntax, make_typevar_instance,
+    paramspec_args_class_singleton, paramspec_class_singleton, paramspec_kwargs_class_singleton,
     paramspec_proxy_readonly_attr_error, paramspec_readonly_attr_error, type_alias_class_singleton,
     type_alias_readonly_attr_error, typevar_class_singleton, typevar_readonly_attr_error,
     typevartuple_class_singleton, typevartuple_readonly_attr_error, value_class,

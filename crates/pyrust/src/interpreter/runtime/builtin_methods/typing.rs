@@ -20,7 +20,16 @@ impl Interpreter {
         };
 
         if has_marker(pyrust_builtins::typing_marker::TypingMarkerKind::NamedTuple) {
-            return self.build_typing_namedtuple(class_name, attrs).map(Some);
+            return self
+                .build_typing_class(
+                    "typing._build_namedtuple_class",
+                    class_name,
+                    attrs,
+                    base,
+                    extra_bases,
+                    None,
+                )
+                .map(Some);
         }
         if has_marker(pyrust_builtins::typing_marker::TypingMarkerKind::TypedDict) {
             let total = class_kwargs
@@ -28,7 +37,14 @@ impl Interpreter {
                 .find(|arg| arg.name.as_deref() == Some("total"))
                 .map(|arg| arg.value.clone());
             return self
-                .build_typing_typeddict(class_name, attrs, total)
+                .build_typing_class(
+                    "typing._build_typeddict_class",
+                    class_name,
+                    attrs,
+                    base,
+                    extra_bases,
+                    total,
+                )
                 .map(Some);
         }
         Ok(None)
@@ -42,94 +58,40 @@ impl Interpreter {
     ) -> Result<Option<Value>> {
         let helper_name = match pyrust_builtins::typing_marker::classify(class) {
             Some(pyrust_builtins::typing_marker::TypingMarkerKind::NamedTuple) => {
-                "_namedtuple_functional"
+                "typing._namedtuple_functional"
             }
             Some(pyrust_builtins::typing_marker::TypingMarkerKind::TypedDict) => {
-                "_typeddict_functional"
+                "typing._typeddict_functional"
             }
             None => return Ok(None),
         };
-
-        let helper = self
-            .load_module("typing")
-            .ok()
-            .and_then(|module| match module.kind() {
-                ValueKind::PyModule(module) => module.borrow().get_attr_value(helper_name),
-                _ => None,
-            })
-            .ok_or_else(|| PyError::runtime(format!("typing.{helper_name} unavailable")))?;
-
+        let helper = self.typing_helper(helper_name)?;
         self.call_function_expanded(helper, args).map(Some)
     }
 
-    fn build_typing_namedtuple(
+    /// `typing.<builder>(name, bases, namespace[, total=...])`: the class
+    /// statement of a `NamedTuple` / `TypedDict` subclass, with its whole
+    /// class namespace.
+    fn build_typing_class(
         &mut self,
+        builder_name: &'static str,
         class_name: &str,
         attrs: &IndexMap<String, Value>,
-    ) -> Result<Value> {
-        let field_names: Vec<String> = attrs
-            .get("__annotations__")
-            .and_then(|annotations| {
-                annotations.as_dict().map(|dict| {
-                    dict.keys()
-                        .filter_map(|key| match key {
-                            PyKey::Str(name) => name.as_str().map(str::to_string),
-                            _ => None,
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-        let field_set: std::collections::HashSet<&str> =
-            field_names.iter().map(String::as_str).collect();
-
-        let fields = Value::list(field_names.iter().cloned().map(Value::string).collect());
-        let defaults = Value::dict(PyDict::default());
-        let namespace = Value::dict(PyDict::default());
-        for (key, value) in attrs {
-            if key == "__annotations__" || key == "__qualname__" {
-                continue;
-            }
-            if field_set.contains(key.as_str()) {
-                defaults.dict_insert(PyKey::str_from(key), value.clone())?;
-            } else {
-                namespace.dict_insert(PyKey::str_from(key), value.clone())?;
-            }
-        }
-
-        let builder = self.typing_helper("_build_namedtuple_class")?;
-        let args = [
-            ExpandedCallArg {
-                name: None,
-                value: Value::string(class_name),
-            },
-            ExpandedCallArg {
-                name: None,
-                value: fields,
-            },
-            ExpandedCallArg {
-                name: None,
-                value: defaults,
-            },
-            ExpandedCallArg {
-                name: None,
-                value: namespace,
-            },
-        ];
-        self.call_function_expanded(builder, &args)
-    }
-
-    fn build_typing_typeddict(
-        &mut self,
-        class_name: &str,
-        attrs: &IndexMap<String, Value>,
+        base: Option<&Rc<RefCell<PyClass>>>,
+        extra_bases: &[Rc<RefCell<PyClass>>],
         total: Option<Value>,
     ) -> Result<Value> {
-        let annotations = attrs
-            .get("__annotations__")
-            .cloned()
-            .unwrap_or_else(|| Value::dict(PyDict::default()));
-        let builder = self.typing_helper("_build_typeddict_class")?;
+        let namespace = Value::dict(PyDict::default());
+        for (key, value) in attrs {
+            namespace.dict_insert(PyKey::str_from(key), value.clone())?;
+        }
+        let bases = Value::tuple(
+            base.into_iter()
+                .chain(extra_bases)
+                .map(|class| Value::py_class(Rc::clone(class)))
+                .collect(),
+        );
+        let builder = self.typing_helper(builder_name)?;
         let mut args = vec![
             ExpandedCallArg {
                 name: None,
@@ -137,7 +99,11 @@ impl Interpreter {
             },
             ExpandedCallArg {
                 name: None,
-                value: annotations,
+                value: bases,
+            },
+            ExpandedCallArg {
+                name: None,
+                value: namespace,
             },
         ];
         if let Some(total) = total {
@@ -149,13 +115,15 @@ impl Interpreter {
         self.call_function_expanded(builder, &args)
     }
 
-    fn typing_helper(&mut self, name: &str) -> Result<Value> {
-        self.load_module("typing")
-            .ok()
-            .and_then(|module| match module.kind() {
-                ValueKind::PyModule(module) => module.borrow().get_attr_value(name),
-                _ => None,
-            })
-            .ok_or_else(|| PyError::runtime(format!("typing.{name} unavailable")))
+    /// The native `typing` entry point `name` (a registry name such as
+    /// `typing._build_namedtuple_class`; CPython has no such public names, so
+    /// the module namespace does not carry them).  `typing` is imported first
+    /// so its per-interpreter state is initialised.
+    fn typing_helper(&mut self, name: &'static str) -> Result<Value> {
+        let module = self.load_module("typing")?;
+        if !matches!(module.kind(), ValueKind::PyModule(_)) {
+            return Err(PyError::runtime(format!("{name} unavailable")));
+        }
+        Ok(Value::builtin_function(name))
     }
 }

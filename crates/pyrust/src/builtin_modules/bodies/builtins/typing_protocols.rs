@@ -352,6 +352,34 @@ pyrust_module! {
         _interp.eval_index(&union, Value::tuple(vec![other, self_val]))
     }
 
+    /// `TypeVar.__or__`: `Union[self, right]` (CPython's `typevar_or`).
+    #[py_name = "builtins.TypeVar.__or__"]
+    fn typevar_or(args) -> Result<Value> {
+        let self_val = args.first().map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::descriptor_needs_arg!("__or__", "TypeVar")
+        })?;
+        let other = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::type_err!("__or__ expected 1 argument, got 0")
+        })?;
+        let typing_mod = _interp.load_module("typing")?;
+        let union = _interp.get_attr(&typing_mod, "Union")?;
+        _interp.eval_index(&union, Value::tuple(vec![self_val, other]))
+    }
+
+    /// `TypeVar.__ror__`: `Union[left, self]`.
+    #[py_name = "builtins.TypeVar.__ror__"]
+    fn typevar_ror(args) -> Result<Value> {
+        let self_val = args.first().map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::descriptor_needs_arg!("__ror__", "TypeVar")
+        })?;
+        let other = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::type_err!("__ror__ expected 1 argument, got 0")
+        })?;
+        let typing_mod = _interp.load_module("typing")?;
+        let union = _interp.get_attr(&typing_mod, "Union")?;
+        _interp.eval_index(&union, Value::tuple(vec![other, self_val]))
+    }
+
     #[py_name = "builtins.ParamSpecArgs.__init__"]
     fn paramspec_args_init(args) -> Result<Value> {
         let _ = _interp;

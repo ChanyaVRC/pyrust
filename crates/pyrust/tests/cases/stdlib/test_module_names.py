@@ -2,7 +2,7 @@ from typing import ParamSpec, TypeVarTuple
 import dataclasses
 import enum
 
-# typing classes defined in typing_py.py
+# typing classes (native Rust)
 P = ParamSpec('P')
 print(type(P).__module__)                         # typing
 print(TypeVarTuple.__module__)                    # typing

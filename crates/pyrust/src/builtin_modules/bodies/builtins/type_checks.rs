@@ -264,6 +264,7 @@ fn isinstance_check(
         if !crate::interpreter::is_primitive_class(cls_rc)
             && crate::builtin_modules::typing::is_protocol_subclass(cls_rc)
             && !crate::builtin_modules::typing::is_protocol_marker_class(cls_rc)
+            && class_is_protocol(cls_rc)
         {
             return protocol_structural_isinstance(obj, cls_rc);
         }
@@ -291,9 +292,17 @@ fn isinstance_check(
     Ok(false)
 }
 
+/// `cls._is_protocol` as recorded by `Protocol.__init_subclass__`: a
+/// concrete subclass of a protocol (`class C(SupportsInt)`) is checked
+/// nominally, like any other class (CPython 3.12's `_ProtocolMeta`).
+fn class_is_protocol(cls_rc: &Rc<RefCell<PyClass>>) -> bool {
+    crate::interpreter::lookup_class_attr(cls_rc, "_is_protocol")
+        .is_none_or(|flag| flag.truthy_raw())
+}
+
 /// Structural `isinstance(obj, P)` for a `typing.Protocol` subclass `cls_rc`
-/// (issue #2526).  Requires `@runtime_checkable` (a `__protocol_attrs__` /
-/// `__protocol_runtime_checkable__` pair recorded by the decorator); otherwise
+/// (issue #2526).  Requires `@runtime_checkable` (the `_is_runtime_protocol`
+/// flag recorded by the decorator); otherwise
 /// raises the CPython 3.12 `TypeError`.  Returns `True` iff `obj` statically has
 /// every name in `__protocol_attrs__`.  `isinstance` permits data-member
 /// protocols (unlike `issubclass`), so no data-member guard here.
@@ -332,13 +341,12 @@ fn protocol_structural_issubclass(
 }
 
 /// Shared guard for both Protocol checks: a Protocol subclass must be
-/// `@runtime_checkable` (carry `__protocol_runtime_checkable__ == True`) before it
-/// can be used with `isinstance`/`issubclass`, matching CPython 3.12's
+/// `@runtime_checkable` (carry `_is_runtime_protocol == True`) before it can be
+/// used with `isinstance`/`issubclass`, matching CPython 3.12's
 /// `_ProtocolMeta`.
 fn require_runtime_checkable(cls_rc: &Rc<RefCell<PyClass>>) -> Result<()> {
-    let runtime_checkable =
-        crate::interpreter::lookup_class_attr(cls_rc, "__protocol_runtime_checkable__")
-            .is_some_and(|v| matches!(v.kind(), ValueKind::Bool(true)));
+    let runtime_checkable = crate::interpreter::lookup_class_attr(cls_rc, "_is_runtime_protocol")
+        .is_some_and(|v| v.truthy_raw());
     if !runtime_checkable {
         return Err(PyError::named(
             "TypeError",
@@ -608,6 +616,7 @@ fn issubclass_check(
         && !crate::interpreter::is_primitive_class(classinfo_rc)
         && crate::builtin_modules::typing::is_protocol_subclass(classinfo_rc)
         && !crate::builtin_modules::typing::is_protocol_marker_class(classinfo_rc)
+        && class_is_protocol(classinfo_rc)
     {
         return protocol_structural_issubclass(cls, classinfo_rc);
     }

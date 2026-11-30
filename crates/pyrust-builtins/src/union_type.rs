@@ -118,7 +118,14 @@ pub fn repr_type_component(v: &Value) -> String {
             if class.canonical_tag == Some(CanonicalClassTag::NoneType) {
                 "None".to_string()
             } else {
-                class.qualname.clone()
+                // CPython's `union_repr_item`: `module.qualname` unless the
+                // class lives in `builtins`.
+                match class.attrs.get("__module__").and_then(|m| m.as_str()) {
+                    Some(module) if module != "builtins" => {
+                        format!("{module}.{}", class.qualname)
+                    }
+                    _ => class.qualname.clone(),
+                }
             }
         }
         ValueKind::BuiltinObject { ops, state } if builtin_ops_is::<UnionTypeOps>(ops) => {

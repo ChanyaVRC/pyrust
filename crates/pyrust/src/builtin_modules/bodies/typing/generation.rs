@@ -8,14 +8,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use crate::value::{PyClass, PyInstance, Value};
+use crate::value::{PyClass, Value};
 use indexmap::IndexMap;
 
-/// (method-short, registry-name) pairs for `_Any`.
-const ANY_METHODS: &[(&str, &str)] = &[
-    ("__repr__", "typing._Any.__repr__"),
-    ("__init__", "typing._Any.__init__"),
+/// (method-short, registry-name) pairs for `_AnyMeta`, the metaclass of
+/// `typing.Any` (a class since CPython 3.11, so it can be subclassed).
+const ANY_META_METHODS: &[(&str, &str)] = &[
+    ("__instancecheck__", "typing._AnyMeta.__instancecheck__"),
+    ("__repr__", "typing._AnyMeta.__repr__"),
 ];
+
+/// (method-short, registry-name) pairs for `typing.Any` itself.
+const ANY_METHODS: &[(&str, &str)] = &[("__new__", "typing.Any.__new__")];
 
 /// (method-short, registry-name) pairs for `_GenericAlias`.
 ///
@@ -40,6 +44,7 @@ const GENERIC_ALIAS_METHODS: &[(&str, &str)] = &[
     ("__or__", "typing._BaseGenericAlias.__or__"),
     ("__ror__", "typing._BaseGenericAlias.__ror__"),
     ("__getattr__", "typing._BaseGenericAlias.__getattr__"),
+    ("copy_with", "typing._GenericAlias.copy_with"),
 ];
 
 /// (method-short, registry-name) pairs for `_SpecialGenericAlias`, the type
@@ -109,6 +114,7 @@ pyrust_core::gil_local! {
 
 #[derive(Default)]
 struct TypingGeneration {
+    any_meta_class: Weak<RefCell<PyClass>>,
     any_class: Weak<RefCell<PyClass>>,
     typing_alias_class: Weak<RefCell<PyClass>>,
     generic_alias_class: Weak<RefCell<PyClass>>,
@@ -118,14 +124,34 @@ struct TypingGeneration {
     protocol_class: Weak<RefCell<PyClass>>,
     namedtuple_marker_class: Weak<RefCell<PyClass>>,
     typeddict_marker_class: Weak<RefCell<PyClass>>,
-    annotated_marker: Weak<RefCell<PyInstance>>,
+    /// The macro-declared classes of this import, registered by
+    /// `post_load_init` once `module()` has built them.
+    native_classes: HashMap<NativeClass, Weak<RefCell<PyClass>>>,
     special_forms: HashMap<&'static str, Weak<RefCell<PyClass>>>,
     legacy_aliases: HashMap<&'static str, Weak<RefCell<PyClass>>>,
+}
+
+/// The natively declared `typing` classes the port recognises by identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum NativeClass {
+    SpecialForm,
+    ForwardRef,
+    NewType,
+    Annotated,
+    AnnotatedAlias,
+    UnpackGenericAlias,
+    ConcatenateGenericAlias,
+    TypedDictMeta,
 }
 
 impl TypingGeneration {
     fn has_live_owned_value(&self) -> bool {
         self.any_class.strong_count() > 0
+            || self.any_meta_class.strong_count() > 0
+            || self
+                .native_classes
+                .values()
+                .any(|class| class.strong_count() > 0)
             || self.typing_alias_class.strong_count() > 0
             || self.generic_alias_class.strong_count() > 0
             || self.special_generic_alias_class.strong_count() > 0
@@ -133,7 +159,6 @@ impl TypingGeneration {
             || self.protocol_class.strong_count() > 0
             || self.namedtuple_marker_class.strong_count() > 0
             || self.typeddict_marker_class.strong_count() > 0
-            || self.annotated_marker.strong_count() > 0
             || self
                 .special_forms
                 .values()
@@ -202,12 +227,152 @@ fn build_method_class(
     Rc::new(RefCell::new(PyClass::new(name, name, None, attrs)))
 }
 
+fn build_any_meta_class() -> Rc<RefCell<PyClass>> {
+    let type_class = crate::interpreter::type_class_singleton();
+    let mut attrs: IndexMap<String, Value> = IndexMap::new();
+    for (method, reg_name) in ANY_META_METHODS {
+        attrs.insert((*method).to_string(), Value::builtin_function(reg_name));
+    }
+    attrs.insert("__module__".to_string(), Value::string("typing"));
+    let class = Rc::new(RefCell::new(PyClass::new(
+        "_AnyMeta",
+        "_AnyMeta",
+        Some(Rc::clone(&type_class)),
+        attrs,
+    )));
+    type_class
+        .borrow()
+        .subclasses
+        .borrow_mut()
+        .push(Rc::downgrade(&class));
+    class
+}
+
+fn current_any_meta_class() -> Rc<RefCell<PyClass>> {
+    current_generation_class(
+        |generation| generation.any_meta_class.upgrade(),
+        |generation, class| generation.any_meta_class = class,
+        build_any_meta_class,
+    )
+}
+
+/// `class Any(metaclass=_AnyMeta)` of the current import.
 pub(super) fn current_any_class() -> Rc<RefCell<PyClass>> {
     current_generation_class(
         |generation| generation.any_class.upgrade(),
         |generation, class| generation.any_class = class,
-        || build_method_class("_Any", ANY_METHODS),
+        || {
+            let meta = current_any_meta_class();
+            let class = build_method_class("Any", ANY_METHODS);
+            class.borrow_mut().metatype = Some(meta);
+            class
+        },
     )
+}
+
+/// True when `class` is bare `typing.Any` from any live import.
+pub(super) fn is_any_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    TYPING_GENERATIONS.with(|generations| {
+        generations.borrow().iter().any(|generation| {
+            generation
+                .any_class
+                .upgrade()
+                .is_some_and(|any| Rc::ptr_eq(&any, class))
+        })
+    })
+}
+
+/// True when `value` is bare `typing.Any` from any live import.
+pub(super) fn is_any_value(value: &Value) -> bool {
+    match value.kind() {
+        crate::value::ValueKind::PyClass(class) => is_any_class(class),
+        _ => false,
+    }
+}
+
+/// Record the macro-declared class `class` as this import's `kind`.
+pub(super) fn register_native_class(kind: NativeClass, class: &Rc<RefCell<PyClass>>) {
+    ensure_typing_generation();
+    TYPING_GENERATIONS.with(|generations| {
+        let mut generations = generations.borrow_mut();
+        let generation = generations
+            .last_mut()
+            .expect("typing generation was ensured before class registration");
+        generation.native_classes.insert(kind, Rc::downgrade(class));
+    });
+}
+
+/// The `kind` class of the most recent import that registered one.
+pub(super) fn current_native_class(kind: NativeClass) -> Option<Rc<RefCell<PyClass>>> {
+    TYPING_GENERATIONS.with(|generations| {
+        generations
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|generation| generation.native_classes.get(&kind).and_then(Weak::upgrade))
+    })
+}
+
+/// The `kind` class of the import that owns `anchor` (one of its
+/// macro-declared classes), else of the most recent import: an old
+/// module's `Annotated[...]` / `Unpack[...]` build that module's aliases.
+pub(super) fn paired_native_class(
+    anchor: &Rc<RefCell<PyClass>>,
+    kind: NativeClass,
+) -> Option<Rc<RefCell<PyClass>>> {
+    TYPING_GENERATIONS
+        .with(|generations| {
+            generations.borrow().iter().find_map(|generation| {
+                let owns_anchor = generation
+                    .native_classes
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .any(|class| Rc::ptr_eq(&class, anchor));
+                if owns_anchor {
+                    generation.native_classes.get(&kind).and_then(Weak::upgrade)
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| current_native_class(kind))
+}
+
+/// True when `class` is (a subclass of) the `kind` class of any live import.
+pub(super) fn is_native_class(kind: NativeClass, class: &Rc<RefCell<PyClass>>) -> bool {
+    TYPING_GENERATIONS.with(|generations| {
+        generations.borrow().iter().any(|generation| {
+            generation
+                .native_classes
+                .get(&kind)
+                .and_then(Weak::upgrade)
+                .is_some_and(|native| crate::interpreter::class_is_subclass_of(class, &native))
+        })
+    })
+}
+
+/// True when `class` IS the `kind` class of any live import.
+pub(super) fn is_exact_native_class(kind: NativeClass, class: &Rc<RefCell<PyClass>>) -> bool {
+    TYPING_GENERATIONS.with(|generations| {
+        generations.borrow().iter().any(|generation| {
+            generation
+                .native_classes
+                .get(&kind)
+                .and_then(Weak::upgrade)
+                .is_some_and(|native| Rc::ptr_eq(class, &native))
+        })
+    })
+}
+
+/// `isinstance(value, <kind class>)` for any live import.
+pub(super) fn is_native_instance(kind: NativeClass, value: &Value) -> bool {
+    match value.kind() {
+        crate::value::ValueKind::PyInstance(instance) => {
+            let class = Rc::clone(&instance.borrow().class);
+            is_native_class(kind, &class)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn current_typing_alias_class() -> Rc<RefCell<PyClass>> {
@@ -303,6 +468,18 @@ pub(super) fn is_generic_alias_class(class: &Rc<RefCell<PyClass>>) -> bool {
     })
 }
 
+/// True when `class` IS `_GenericAlias` (not a subclass) of any live import.
+pub(super) fn is_generic_alias_class_exact(class: &Rc<RefCell<PyClass>>) -> bool {
+    TYPING_GENERATIONS.with(|generations| {
+        generations.borrow().iter().any(|generation| {
+            generation
+                .generic_alias_class
+                .upgrade()
+                .is_some_and(|alias| Rc::ptr_eq(class, &alias))
+        })
+    })
+}
+
 pub(super) fn current_generic_class() -> Rc<RefCell<PyClass>> {
     current_generation_class(
         |generation| generation.generic_class.upgrade(),
@@ -319,6 +496,8 @@ fn build_protocol_class() -> Rc<RefCell<PyClass>> {
         Value::builtin_function("typing._protocol_cgi"),
     );
     attrs.insert("__module__".to_string(), Value::string("typing"));
+    attrs.insert("_is_protocol".to_string(), Value::bool_(true));
+    attrs.insert("_is_runtime_protocol".to_string(), Value::bool_(false));
     let protocol = Rc::new(RefCell::new(PyClass::new(
         "Protocol",
         "Protocol",
@@ -424,36 +603,6 @@ pub(super) fn is_special_form_class(class: &Rc<RefCell<PyClass>>) -> bool {
                 .values()
                 .filter_map(Weak::upgrade)
                 .any(|registered| Rc::ptr_eq(&registered, class))
-        })
-    })
-}
-
-/// Record the Python-owned bare `typing.Annotated` marker for this import.
-pub(super) fn register_annotated_marker(value: &Value) {
-    let Some(instance) = value.as_py_instance_rc() else {
-        return;
-    };
-    ensure_typing_generation();
-    TYPING_GENERATIONS.with(|generations| {
-        let mut generations = generations.borrow_mut();
-        let generation = generations
-            .last_mut()
-            .expect("typing generation was ensured before Annotated injection");
-        generation.annotated_marker = Rc::downgrade(instance);
-    });
-}
-
-/// True when `value` is bare `typing.Annotated` from any live import.
-pub(super) fn is_annotated_marker(value: &Value) -> bool {
-    let Some(instance) = value.as_py_instance_rc() else {
-        return false;
-    };
-    TYPING_GENERATIONS.with(|generations| {
-        generations.borrow().iter().any(|generation| {
-            generation
-                .annotated_marker
-                .upgrade()
-                .is_some_and(|registered| Rc::ptr_eq(&registered, instance))
         })
     })
 }

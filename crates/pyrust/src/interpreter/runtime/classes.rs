@@ -23,6 +23,35 @@ pub(crate) fn install_generic_subclass_hook(hook: GenericSubclassHook) {
     let _ = GENERIC_SUBCLASS_HOOK.set(hook);
 }
 
+/// Runtime service for `left | right` when an operand is a
+/// `types.GenericAlias` value: `typing` aliases stored as `GenericAlias`
+/// values (`List[int]`, `Optional[int]`, `Literal[1]`, ...) build
+/// `typing.Union[left, right]` (CPython's `_GenericAlias.__or__` /
+/// `__ror__`).  `None` means "not a typing alias": the PEP 604 path applies.
+///
+/// The runtime owns only the typed signature; `typing` installs its
+/// implementation on import, before any of its aliases can exist.
+pub(crate) type TypingUnionHook = fn(&mut Interpreter, &Value, &Value) -> Option<Result<Value>>;
+
+/// Process-wide because the hook is a plain function pointer with no state.
+static TYPING_UNION_HOOK: std::sync::OnceLock<TypingUnionHook> = std::sync::OnceLock::new();
+
+/// Install the typing-alias `|` hook (idempotent: the first install wins).
+pub(crate) fn install_typing_union_hook(hook: TypingUnionHook) {
+    let _ = TYPING_UNION_HOOK.set(hook);
+}
+
+/// Run the installed typing-alias `|` hook, if any.
+pub(crate) fn typing_union_hook(
+    interp: &mut Interpreter,
+    left: &Value,
+    right: &Value,
+) -> Option<Result<Value>> {
+    TYPING_UNION_HOOK
+        .get()
+        .and_then(|hook| hook(interp, left, right))
+}
+
 /// Products of executing one class body. Keeping the annotation-scope handles
 /// beside the namespace and `__class__` environment prevents either caller
 /// from forgetting the PEP 695 finalization step.

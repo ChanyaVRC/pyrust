@@ -1387,18 +1387,22 @@ fn typing_alias_factories_are_owned_by_the_active_root() {
     let mut first = Interpreter::default();
     first
         .exec_source(
-            "import typing\nfirst_alias_class = typing._GenericAlias\n",
+            "import typing\n\
+             first_alias_class = typing._GenericAlias\n\
+             T = typing.TypeVar('T')\n",
             None,
             None,
         )
         .unwrap();
 
+    // `Generic[...]` only accepts type variables (CPython 3.12).
     let mut second = Interpreter::default();
     second
         .exec_source(
             "import typing\n\
              second_alias_class = typing._GenericAlias\n\
-             second_alias_owned = type(typing.Generic[int]) is second_alias_class\n",
+             T = typing.TypeVar('T')\n\
+             second_alias_owned = type(typing.Generic[T]) is second_alias_class\n",
             None,
             None,
         )
@@ -1409,7 +1413,7 @@ fn typing_alias_factories_are_owned_by_the_active_root() {
     // not a thread-global "latest typing generation".
     first
         .exec_source(
-            "first_alias_owned = type(typing.Generic[int]) is first_alias_class\n",
+            "first_alias_owned = type(typing.Generic[T]) is first_alias_class\n",
             None,
             None,
         )
