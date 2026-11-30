@@ -336,6 +336,11 @@ impl Interpreter {
                         &mut regs, *dst, *lhs, *op, *imm, *is_aug, num_locals,
                     ));
                 }
+                Insn::Unpack(base, src, n) => {
+                    if !try_unpack_exact_inline(&mut regs, *base, *src, *n) {
+                        vm_try!(self.exec_unpack(&mut regs, *base, *src, *n, num_locals));
+                    }
+                }
                 Insn::UnaryOp(dst, op, src) => {
                     let value = vm_try!(vm_read(&regs, *src, num_locals));
                     if let Some(result) = try_tagged_int_unary!(value, *op) {
