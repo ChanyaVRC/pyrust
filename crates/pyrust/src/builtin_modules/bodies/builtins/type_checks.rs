@@ -136,8 +136,19 @@ fn isinstance_check(
     interp: &mut crate::Interpreter,
 ) -> Result<bool> {
     if let ValueKind::Tuple(items) = cls.kind() {
-        let items: Vec<Value> = items.to_vec();
-        for item in &items {
+        for item in items.iter() {
+            if isinstance_check(fn_name, obj, item, interp)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    // `class T(tuple)` instances are tuples too (CPython's `PyTuple_Check`
+    // precedes any `__instancecheck__` lookup): walk the backing tuple.
+    if let Some(backing) = tuple_subclass_backing(cls)
+        && let ValueKind::Tuple(items) = backing.kind()
+    {
+        for item in items.iter() {
             if isinstance_check(fn_name, obj, item, interp)? {
                 return Ok(true);
             }
@@ -147,8 +158,7 @@ fn isinstance_check(
     // PEP 604: `isinstance(x, int | str)` — unwrap UnionType to its __args__.
     if let Some(args) = pyrust_builtins::union_type::union_type_args(cls) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if isinstance_check(fn_name, obj, item, interp)? {
                     return Ok(true);
                 }
@@ -162,8 +172,7 @@ fn isinstance_check(
     // special form and recurse over its members.
     if let Some(args) = pyrust_builtins::generic_alias::as_typing_union_args(cls) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if isinstance_check(fn_name, obj, item, interp)? {
                     return Ok(true);
                 }
@@ -290,6 +299,17 @@ fn isinstance_check(
         }
     }
     Ok(false)
+}
+
+/// Backing tuple of a `class T(tuple)` instance used as `classinfo`.  Only
+/// `PyInstance` operands reach the lookup, so the plain-class hot path pays one
+/// kind check.
+#[inline]
+fn tuple_subclass_backing(v: &Value) -> Option<Value> {
+    if !matches!(v.kind(), ValueKind::PyInstance(_)) {
+        return None;
+    }
+    effective_builtin_receiver(v, &[]).filter(|b| matches!(b.kind(), ValueKind::Tuple(_)))
 }
 
 /// `cls._is_protocol` as recorded by `Protocol.__init_subclass__`: a
@@ -475,8 +495,17 @@ fn issubclass_check(
     interp: &mut crate::Interpreter,
 ) -> Result<bool> {
     if let ValueKind::Tuple(items) = classinfo.kind() {
-        let items: Vec<Value> = items.to_vec();
-        for item in &items {
+        for item in items.iter() {
+            if issubclass_check(fn_name, cls, item, interp)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some(backing) = tuple_subclass_backing(classinfo)
+        && let ValueKind::Tuple(items) = backing.kind()
+    {
+        for item in items.iter() {
             if issubclass_check(fn_name, cls, item, interp)? {
                 return Ok(true);
             }
@@ -494,8 +523,7 @@ fn issubclass_check(
     // PEP 604: `issubclass(X, int | str)` — unwrap UnionType to its __args__.
     if let Some(args) = pyrust_builtins::union_type::union_type_args(classinfo) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if issubclass_check(fn_name, cls, item, interp)? {
                     return Ok(true);
                 }
@@ -508,8 +536,7 @@ fn issubclass_check(
     // (CPython 3.12).
     if let Some(args) = pyrust_builtins::generic_alias::as_typing_union_args(classinfo) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if issubclass_check(fn_name, cls, item, interp)? {
                     return Ok(true);
                 }
