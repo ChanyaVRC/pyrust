@@ -602,7 +602,7 @@ impl Compiler {
             is_set_comp: false,
             is_list_comp: false,
             is_sum_reduction: kind == GenexprReduction::Sum,
-            list_comp_presize: false,
+            comp_presize: false,
             first_lineno,
             call_span: None,
             comp_outer_for_span: None,

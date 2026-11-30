@@ -36,6 +36,7 @@ fn writable_dst(insn: &Insn, descs: &[InsnDesc]) -> Option<u32> {
         | CallKw { func: r, .. }
         | BuildList(r, _, _)
         | BuildListReserve(r, _)
+        | BuildDictReserve(r, _)
         | BuildTuple(r, _, _)
         | BuildString(r, _, _)
         | BuildSlice(r, _)
@@ -83,6 +84,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | MakeTypeVar(r, _, _)
         | BuildList(r, _, _)
         | BuildListReserve(r, _)
+        | BuildDictReserve(r, _)
         | BuildTuple(r, _, _)
         | BuildString(r, _, _)
         | BuildSlice(r, _)

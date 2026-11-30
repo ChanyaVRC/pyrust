@@ -19,7 +19,7 @@ struct CompFnConfig<'a> {
     is_set_comp: bool,
     is_list_comp: bool,
     is_sum_reduction: bool,
-    list_comp_presize: bool,
+    comp_presize: bool,
     first_lineno: u32,
     call_span: Option<crate::ast::CaretSpan>,
     comp_outer_for_span: Option<crate::ast::CaretSpan>,
@@ -288,7 +288,7 @@ impl Compiler {
         sub.is_set_comp = cfg.is_set_comp;
         sub.is_list_comp = cfg.is_list_comp;
         sub.is_sum_reduction = cfg.is_sum_reduction;
-        sub.list_comp_presize = cfg.list_comp_presize;
+        sub.comp_presize = cfg.comp_presize;
         sub.is_inlined_comp = cfg.is_inlined_comp;
         sub.first_lineno = cfg.first_lineno;
         sub.set_lineno(cfg.first_lineno);

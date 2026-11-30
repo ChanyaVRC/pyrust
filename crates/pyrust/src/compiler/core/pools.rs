@@ -72,7 +72,7 @@ impl Compiler {
             is_set_comp: false,
             is_list_comp: false,
             is_sum_reduction: false,
-            list_comp_presize: false,
+            comp_presize: false,
             is_inlined_comp: false,
             comp_enclosing_locals: None,
             comp_outer_for_span: None,

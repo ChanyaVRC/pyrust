@@ -29,6 +29,24 @@ pub(super) fn list_reserve_hint(src: &Value) -> usize {
     }
 }
 
+/// Upper bound on the entries a `BuildDictReserve` pre-allocates (~4M entries).
+///
+/// A dict comprehension over a huge lazy source (`range(10**12)`) may raise
+/// long before producing that many entries, so the reservation must stay a
+/// bounded hint. Larger results fall back to normal geometric growth.
+const DICT_RESERVE_CAP: usize = 1 << 22;
+
+/// Capped length hint for pre-sizing a dict-comprehension accumulator
+/// (`BuildDictReserve`). `view_len` is the already-decoded length of a dict
+/// view source (`d.items()` / `.keys()` / `.values()`), supplied by the
+/// semantic owner of dict views.
+#[inline]
+pub(super) fn dict_reserve_hint(src: &Value, view_len: Option<usize>) -> usize {
+    view_len
+        .unwrap_or_else(|| list_reserve_hint(src))
+        .min(DICT_RESERVE_CAP)
+}
+
 /// Build the already-formatted fragments of an f-string with one allocation.
 ///
 /// The compiler guarantees that every fragment is a string. Keeping the
