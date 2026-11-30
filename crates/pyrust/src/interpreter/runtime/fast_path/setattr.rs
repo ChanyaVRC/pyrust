@@ -37,11 +37,15 @@ impl Interpreter {
                     class_ptr,
                     class_version,
                     epoch,
+                    index_hint,
                 }) => {
                     if let Some(inst_rc) = obj_val.as_py_instance_rc()
                         && set_cache_guards_hold(inst_rc, class_ptr, *class_version, *epoch)
                     {
-                        inst_rc.borrow_mut().attrs.insert(name, val_val.clone());
+                        inst_rc
+                            .borrow_mut()
+                            .attrs
+                            .insert_hinted(name, val_val.clone(), index_hint);
                         handled = true;
                     }
                 }
@@ -124,6 +128,7 @@ impl Interpreter {
                                 class_ptr,
                                 class_version,
                                 epoch,
+                                index_hint: std::cell::Cell::new(0),
                             },
                         })
                     } else {

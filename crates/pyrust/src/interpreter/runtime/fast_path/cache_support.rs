@@ -155,6 +155,7 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                         class_ptr,
                         class_version,
                         epoch,
+                        index_hint: std::cell::Cell::new(0),
                     },
                     ReadAttributeCachePlan::Slot(slot_id) => {
                         AttrCacheEntry::SlotAttr(Box::new(SlotAttrCacheEntry {
