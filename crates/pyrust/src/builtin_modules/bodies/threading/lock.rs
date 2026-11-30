@@ -128,10 +128,19 @@ fn tp_name(value: &Value, exact: &str) -> String {
 // `acquire()` argument rules
 // ---------------------------------------------------------------------------
 
+/// `pytime_overflow()`: an integer timeout out of the `_PyTime_t` range.
 fn time_overflow() -> PyError {
     PyError::named(
         "OverflowError",
         "timestamp too large to convert to C _PyTime_t",
+    )
+}
+
+/// `pytime_time_t_overflow()`: a float timeout out of the `_PyTime_t` range.
+fn time_t_overflow() -> PyError {
+    PyError::named(
+        "OverflowError",
+        "timestamp out of range for platform time_t",
     )
 }
 
@@ -145,7 +154,7 @@ pub(super) fn timeout_ns(interp: &mut Interpreter, value: &Value) -> Result<i64>
         let ns = seconds * 1e9;
         let ns = if ns >= 0.0 { ns.ceil() } else { ns.floor() };
         if !(ns >= i64::MIN as f64 && ns < -(i64::MIN as f64)) {
-            return Err(time_overflow());
+            return Err(time_t_overflow());
         }
         return Ok(ns as i64);
     }
