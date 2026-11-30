@@ -151,7 +151,8 @@ fn resolve_construction_plan_cached(class: &Rc<RefCell<PyClass>>) -> Option<Cons
 /// - not a `type` subclass, no primitive storage base,
 /// - for an ordinary class: `__new__` resolves to `object.__new__` and its
 ///   slot was never wrapped (#1143 / #2335), and `__init__` resolves to
-///   `object.__init__` or to an ordinary Python function,
+///   `object.__init__`, to an ordinary Python function, or to a native
+///   function with a [`NativeInitPlan`] (#3566),
 /// - for an exception class (issue #3426): it carries only `BaseException`'s
 ///   own state, and neither it nor an ancestor defines `__new__`, `__init__`
 ///   or `__del__` (see [`PlainClassShape::BaseLayoutException`]).
@@ -197,7 +198,9 @@ enum PlainClassShape {
     BaseLayoutException,
 }
 
-/// The resolved ordinary-function `__init__` of a [`PlainClassPlan`].
+/// The resolved `__init__` of a [`PlainClassPlan`]: an ordinary Python
+/// function, or a native function whose owner supplied a
+/// [`NativeInitPlan`] for it.
 #[derive(Debug)]
 struct PlainClassInit {
     function: std::rc::Weak<UserFunction>,
@@ -207,6 +210,64 @@ struct PlainClassInit {
     /// `usize::MAX` when the signature has `*args`, `**kwargs`, or
     /// keyword-only parameters and always needs the general binder.
     positional_parameter_count: usize,
+    /// The native `__init__` body (issue #3566); `None` for a Python
+    /// function.
+    native: Option<Rc<dyn NativeInitPlan>>,
+}
+
+/// A native `__init__` that a [`PlainClassPlan`] runs directly on the
+/// instance it just allocated (issue #3566).
+///
+/// The runtime owns only this typed contract.  The module that creates the
+/// native function installs a [`NativeInitPlanner`] for its registry name;
+/// `run` must do exactly what calling that function with `instance`
+/// prepended to `args` does, including every argument diagnostic, and
+/// return `None` as the function's result.  A plan holds no strong reference
+/// to the class or the function.
+pub(crate) trait NativeInitPlan: std::fmt::Debug {
+    fn run(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<()>;
+}
+
+/// Plans the native `__init__` `function` (a function registered under the
+/// planner's registry name), or `None` to keep it on the generic call path.
+pub(crate) type NativeInitPlanner = fn(&Rc<UserFunction>) -> Option<Rc<dyn NativeInitPlan>>;
+
+/// Process-wide because each planner is a plain function pointer with no
+/// state.  Read only while a construction plan is (re)resolved.
+static NATIVE_INIT_PLANNERS: std::sync::RwLock<Vec<(&'static str, NativeInitPlanner)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Install the planner for native `__init__` functions registered as
+/// `registry_name` (idempotent: the first install wins).
+pub(crate) fn install_native_init_planner(registry_name: &'static str, planner: NativeInitPlanner) {
+    let Ok(mut planners) = NATIVE_INIT_PLANNERS.write() else {
+        return;
+    };
+    if !planners.iter().any(|(name, _)| *name == registry_name) {
+        planners.push((registry_name, planner));
+    }
+}
+
+/// The [`NativeInitPlan`] of the native `__init__` `value`, if its owner
+/// installed a planner for it.
+fn native_init_plan(value: &Value) -> Option<Rc<dyn NativeInitPlan>> {
+    let ValueKind::BuiltinFunction(name) = value.kind() else {
+        return None;
+    };
+    let function = value.as_function_rc()?;
+    let planner = NATIVE_INIT_PLANNERS
+        .read()
+        .ok()?
+        .iter()
+        .find(|(registered, _)| *registered == name)
+        .map(|(_, planner)| *planner)?;
+    planner(function)
 }
 
 impl PlainClassPlan {
@@ -420,10 +481,23 @@ impl Interpreter {
                         } else {
                             usize::MAX
                         },
+                        native: None,
                     })
                 }
-                // Descriptors, classmethod / staticmethod slots, builtins, and
-                // non-callables keep the shared `invoke_class_method` dispatch.
+                // A native `__init__` whose owner plans it (a generated
+                // `@dataclass` `__init__`, issue #3566).
+                ValueKind::BuiltinFunction(_) => {
+                    let native = native_init_plan(&value)?;
+                    let function = value.as_function_rc()?;
+                    Some(PlainClassInit {
+                        function: Rc::downgrade(function),
+                        positional_parameter_count: usize::MAX,
+                        native: Some(native),
+                    })
+                }
+                // Descriptors, classmethod / staticmethod slots, other
+                // builtins, and non-callables keep the shared
+                // `invoke_class_method` dispatch.
                 _ => return None,
             },
         };

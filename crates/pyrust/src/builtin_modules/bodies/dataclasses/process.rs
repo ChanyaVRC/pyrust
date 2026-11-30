@@ -777,6 +777,7 @@ pub(super) fn process_class(
         hash_fields,
         frozen_fields: field_list.iter().map(|f| f.name.clone()).collect(),
         plain_reads: std::cell::RefCell::new(None),
+        init_writes: std::cell::RefCell::new(None),
     });
 
     let cls_qualname = class_qualname(interp, &cls)?;

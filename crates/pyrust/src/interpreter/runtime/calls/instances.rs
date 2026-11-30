@@ -88,7 +88,9 @@ impl Interpreter {
     /// `__new__` is `object.__new__`, so this goes straight to allocation and
     /// (when present) the ordinary-function `__init__`; for a built-in
     /// exception that carries only `BaseException`'s own state (issue #3426)
-    /// the positional arguments become `args`.  Either way these are the same
+    /// the positional arguments become `args`.  A native `__init__` runs
+    /// through its owner's [`NativeInitPlan`] (issue #3566).  Either way these
+    /// are the same
     /// observable steps as `call_class_expanded`, minus the per-call
     /// re-derivation.
     ///
@@ -124,6 +126,16 @@ impl Interpreter {
             // this is unreachable; resolving afresh is always correct.
             return self.call_class_expanded(Rc::clone(class), args);
         };
+        if let Some(native) = &init.native {
+            // A profiler observes the native call itself; the generic path
+            // owns that event.
+            if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
+                return self.call_class_expanded(Rc::clone(class), args);
+            }
+            let instance = self.allocate_plain_instance(class, plan);
+            native.run(self, &function, &instance, args)?;
+            return Ok(instance);
+        }
 
         let instance = self.allocate_plain_instance(class, plan);
         let result = match self.call_plain_init_positional(

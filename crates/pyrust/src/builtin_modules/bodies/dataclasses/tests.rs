@@ -159,3 +159,65 @@ fn reimported_module_builds_working_dataclasses() {
     );
     assert!(truthy(&mut interp, "ok"));
 }
+
+#[test]
+fn generated_init_constructs_through_a_plain_class_plan() {
+    use super::methods::{FieldStore, generated_init_spec, init_writes, plan_init};
+    use crate::value::ValueKind;
+
+    let mut interp = Interpreter::default();
+    run(
+        &mut interp,
+        "from dataclasses import dataclass, InitVar\n\
+         @dataclass\n\
+         class Plain:\n    x: int\n    y: int = 0\n    z: InitVar[int] = 1\n    def __post_init__(self, z):\n        pass\n\
+         @dataclass(slots=True)\n\
+         class Slotted:\n    x: int\n\
+         @dataclass(frozen=True)\n\
+         class Frozen:\n    x: int\n\
+         @dataclass\n\
+         class Hooked:\n    x: int\n    def __setattr__(self, name, value):\n        object.__setattr__(self, name, value)\n",
+    );
+    for name in ["Plain", "Slotted", "Frozen", "Hooked"] {
+        let value = interp.lookup_name(name).unwrap().expect("class is defined");
+        let ValueKind::PyClass(class) = value.kind() else {
+            panic!("{name} is not a class");
+        };
+        let class = std::rc::Rc::clone(class);
+        let init = class.borrow().attrs.get("__init__").cloned().unwrap();
+        let function = init
+            .as_function_rc()
+            .expect("generated __init__ is a function");
+        assert!(
+            plan_init(function).is_some(),
+            "{name}.__init__ is not planned"
+        );
+        let plan = interp
+            .resolve_plain_class_plan(&class)
+            .unwrap_or_else(|| panic!("{name} has no construction plan"));
+        assert!(!plan.is_allocation_only(), "{name} lost its __init__");
+
+        let spec = generated_init_spec(&init).expect("generated __init__ has a spec");
+        let instance = crate::value::Value::py_instance(std::rc::Rc::new(std::cell::RefCell::new(
+            crate::value::PyInstance {
+                class: std::rc::Rc::clone(&class),
+                attrs: crate::value::InstanceAttrs::new(),
+            },
+        )));
+        let writes = init_writes(&instance, &class, &spec, spec.init.as_ref().unwrap())
+            .expect("an unsaturated class has a write plan");
+        // Only `Plain` defines `__post_init__`; it is a plain class method.
+        assert_eq!(writes.post_init.is_some(), name == "Plain", "{name}");
+        match name {
+            "Plain" => assert_eq!(
+                writes.stores,
+                [FieldStore::Dict, FieldStore::Dict, FieldStore::Generic]
+            ),
+            "Slotted" => assert!(matches!(writes.stores[..], [FieldStore::Slot(_)])),
+            // `object.__setattr__` bypasses the frozen `__setattr__`.
+            "Frozen" => assert_eq!(writes.stores, [FieldStore::Dict]),
+            // `self.x = ...` must reach the user `__setattr__`.
+            _ => assert_eq!(writes.stores, [FieldStore::Generic]),
+        }
+    }
+}

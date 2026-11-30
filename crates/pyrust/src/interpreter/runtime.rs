@@ -120,6 +120,7 @@ use calls::{
     KwCallMappingMerge, callable_error_name, duplicate_keyword_error,
     keyword_mapping_operand_error, star_operand_error,
 };
+pub(crate) use calls::{NativeInitPlan, install_native_init_planner};
 
 mod call_dispatch {
     use super::{
@@ -289,8 +290,8 @@ mod attributes {
 pub(crate) use attributes::{
     ReadAttributeCachePlan, ReadMethodCachePlan, WriteAttributeCachePlan, call_descriptor_get,
     class_descriptor_display_name, class_supports_weakref, dispatch_property_method,
-    read_attribute_cache_plan, read_method_cache_plan, super_plain_method,
-    write_attribute_cache_plan,
+    instance_write_attribute_plan, read_attribute_cache_plan, read_method_cache_plan,
+    super_plain_method, write_attribute_cache_plan,
 };
 use attributes::{class_direct_subclasses, class_mro_items};
 
