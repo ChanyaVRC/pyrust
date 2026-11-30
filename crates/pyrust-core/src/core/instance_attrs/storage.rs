@@ -580,6 +580,13 @@ impl InstanceAttrs {
         if let Some(pos) = self.position(name) {
             return Some(std::mem::replace(&mut self.entries[pos].1, value));
         }
+        self.append_new_inline(name, value);
+        None
+    }
+
+    /// Append a key known to be absent from `entries` (interning its name and
+    /// keeping the wide-instance index in sync).
+    fn append_new_inline(&mut self, name: &str, value: Value) {
         let key = intern_attr_key(name);
         let slot = self.entries.len();
         if let Some(index) = self.aux.as_mut().and_then(|aux| aux.index.as_mut()) {
@@ -593,6 +600,75 @@ impl InstanceAttrs {
         {
             self.build_index();
         }
+    }
+
+    /// Hinted variant of [`Self::get`] for inline-cache hits (#3565).
+    ///
+    /// `hint` is the entry index where the owning cache site last found
+    /// `name`. Instances of one class usually share their attribute layout, so
+    /// the probe `entries[hint]` normally hits with one key compare instead of
+    /// a scan. The hint is only a guess: it is verified against the key at that
+    /// index (stale after `del`, a different insertion order, another instance
+    /// of a subclass, ...), and a miss falls back to the regular lookup and
+    /// re-records the position. Semantics are identical to [`Self::get`],
+    /// except that a dict-backed instance (`obj.__dict__ = d`) always reports
+    /// `None`: the preserved entries are stale there and the caller's slow path
+    /// reads the live dict.
+    #[inline]
+    pub fn get_hinted(&self, name: &str, hint: &std::cell::Cell<u16>) -> Option<&Value> {
+        if self.dict_ref.is_some() {
+            return None;
+        }
+        if let Some((k, v)) = self.entries.get(usize::from(hint.get()))
+            && k.as_ref() == name
+        {
+            return Some(v);
+        }
+        self.get_hinted_slow(name, hint)
+    }
+
+    #[inline(never)]
+    fn get_hinted_slow(&self, name: &str, hint: &std::cell::Cell<u16>) -> Option<&Value> {
+        let pos = self.position(name)?;
+        hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
+        Some(&self.entries[pos].1)
+    }
+
+    /// Hinted variant of [`Self::insert`] for `SetInstanceAttr` cache hits
+    /// (#3565); same contract and return value as `insert`, including routing
+    /// through a replacement `__dict__` when one is installed.
+    #[inline]
+    pub fn insert_hinted(
+        &mut self,
+        name: &str,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<Value> {
+        if self.dict_ref.is_none()
+            && let Some((k, slot)) = self.entries.get_mut(usize::from(hint.get()))
+            && k.as_ref() == name
+        {
+            return Some(std::mem::replace(slot, value));
+        }
+        self.insert_hinted_slow(name, value, hint)
+    }
+
+    #[inline(never)]
+    fn insert_hinted_slow(
+        &mut self,
+        name: &str,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<Value> {
+        if self.dict_ref.is_some() {
+            return self.insert(name, value);
+        }
+        if let Some(pos) = self.position(name) {
+            hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
+            return Some(std::mem::replace(&mut self.entries[pos].1, value));
+        }
+        hint.set(u16::try_from(self.entries.len()).unwrap_or(u16::MAX));
+        self.append_new_inline(name, value);
         None
     }
 

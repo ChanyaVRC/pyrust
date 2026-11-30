@@ -818,3 +818,91 @@ fn recycled_slot_storage_never_carries_instance_state_over() {
     .join()
     .expect("slot storage recycling must not panic");
 }
+
+#[test]
+fn instance_attrs_hinted_access_matches_plain_access_for_any_hint() {
+    // A hint is only a guess: whatever it holds, hinted reads and writes must
+    // agree with `get` / `insert` (#3565).
+    let hint = std::cell::Cell::new(0u16);
+    for stale in [0u16, 1, 2, 7, u16::MAX] {
+        let mut attrs = InstanceAttrs::new();
+        attrs.insert("a", Value::int(1));
+        attrs.insert("x", Value::int(2));
+        attrs.insert("b", Value::int(3));
+
+        hint.set(stale);
+        assert_eq!(
+            attrs.get_hinted("x", &hint).and_then(Value::as_int),
+            Some(2)
+        );
+        assert_eq!(hint.get(), 1, "a miss re-records the real position");
+        assert!(attrs.get_hinted("nope", &hint).is_none());
+        assert_eq!(hint.get(), 1, "an absent name leaves the hint alone");
+
+        hint.set(stale);
+        let old = attrs.insert_hinted("x", Value::int(20), &hint);
+        assert_eq!(old.and_then(|v| v.as_int()), Some(2));
+        assert_eq!(attrs.len(), 3);
+        assert_eq!(attrs.get("x").and_then(Value::as_int), Some(20));
+
+        // Appending a new key records the slot it landed in.
+        hint.set(stale);
+        assert!(attrs.insert_hinted("y", Value::int(4), &hint).is_none());
+        assert_eq!(hint.get(), 3);
+        assert_eq!(
+            attrs.get_hinted("y", &hint).and_then(Value::as_int),
+            Some(4)
+        );
+
+        // Removing an earlier key shifts indices; the stale hint must not
+        // return the wrong entry.
+        attrs.shift_remove("a");
+        assert_eq!(
+            attrs.get_hinted("y", &hint).and_then(Value::as_int),
+            Some(4)
+        );
+        assert_eq!(hint.get(), 2);
+        assert!(attrs.get_hinted("a", &hint).is_none());
+    }
+}
+
+#[test]
+fn instance_attrs_hinted_access_survives_index_build_and_dict_replacement() {
+    let hint = std::cell::Cell::new(0u16);
+    let mut attrs = InstanceAttrs::new();
+    for i in 0..40 {
+        attrs.insert(format!("f{i}"), Value::int(i));
+    }
+    hint.set(3);
+    assert_eq!(
+        attrs.get_hinted("f30", &hint).and_then(Value::as_int),
+        Some(30)
+    );
+    assert_eq!(hint.get(), 30);
+    assert_eq!(
+        attrs
+            .insert_hinted("f30", Value::int(-1), &hint)
+            .and_then(|v| v.as_int()),
+        Some(30)
+    );
+    assert_eq!(attrs.get("f30").and_then(Value::as_int), Some(-1));
+    assert_eq!(attrs.len(), 40);
+
+    // New keys beyond the index threshold still land in the index.
+    assert!(attrs.insert_hinted("late", Value::int(5), &hint).is_none());
+    assert_eq!(attrs.get("late").and_then(Value::as_int), Some(5));
+    assert_eq!(attrs.len(), 41);
+
+    // With a replacement `__dict__`, hinted writes go to that dict and never
+    // into the preserved inline storage.
+    let mut small = InstanceAttrs::new();
+    small.insert("x", Value::int(1));
+    let live = Value::dict(PyDict::default());
+    small.set_dict_ref(live.clone());
+    hint.set(0);
+    small.insert_hinted("x", Value::int(9), &hint);
+    assert_eq!(small.inline_get("x").and_then(Value::as_int), Some(1));
+    assert_eq!(small.get_cloned("x").and_then(|v| v.as_int()), Some(9));
+    // The stale inline entry must not be served from a hinted read.
+    assert!(small.get_hinted("x", &hint).is_none());
+}

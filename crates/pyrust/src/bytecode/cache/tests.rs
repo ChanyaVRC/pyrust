@@ -359,6 +359,7 @@ fn cache_weak_identities_keep_dropped_allocations_reserved_against_aba() {
         class_ptr: Rc::downgrade(&class),
         class_version: 0,
         epoch: 0,
+        index_hint: std::cell::Cell::new(0),
     };
     let old_class_ptr = Rc::as_ptr(&class);
     drop(class);

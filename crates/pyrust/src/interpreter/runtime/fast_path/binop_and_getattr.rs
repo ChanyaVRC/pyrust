@@ -294,6 +294,7 @@ impl Interpreter {
                     class_ptr,
                     class_version,
                     epoch,
+                    index_hint,
                 }) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
@@ -305,7 +306,7 @@ impl Interpreter {
                         );
                         if same_class && stamp_ok {
                             let name = code.names.get(name_idx as usize).map(|s| s.as_str());
-                            match name.and_then(|n| inst.attrs.get(n)) {
+                            match name.and_then(|n| inst.attrs.get_hinted(n, index_hint)) {
                                 Some(v) => AttrFastResult::Hit(v.clone()),
                                 // Not in the instance dict — fall to the slow
                                 // path (method / non-data descriptor /

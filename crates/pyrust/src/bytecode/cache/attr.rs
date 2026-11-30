@@ -136,6 +136,9 @@ pub enum AttrCacheEntry {
         class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
         class_version: u64,
         epoch: u64,
+        /// Entry index where this site last found the name in
+        /// `InstanceAttrs` (#3565); a verified guess, never trusted.
+        index_hint: std::cell::Cell<u16>,
     },
     /// Monomorphic `__slots__` slot read cache (issue #2207).  Filled when a
     /// `GetAttr` site resolves to a `member_descriptor` data descriptor (the
@@ -169,6 +172,9 @@ pub enum AttrCacheEntry {
         class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
         class_version: u64,
         epoch: u64,
+        /// Entry index where this site last found the name in
+        /// `InstanceAttrs` (#3565); a verified guess, never trusted.
+        index_hint: std::cell::Cell<u16>,
     },
     /// Monomorphic `__slots__` slot write cache (issue #3378).  Filled when a
     /// `SetAttr` site resolves to the class's own `member_descriptor` with the
@@ -238,6 +244,7 @@ impl std::fmt::Debug for AttrCacheEntry {
                 class_ptr,
                 class_version,
                 epoch,
+                ..
             } => {
                 write!(
                     f,
@@ -267,6 +274,7 @@ impl std::fmt::Debug for AttrCacheEntry {
                 class_ptr,
                 class_version,
                 epoch,
+                ..
             } => {
                 write!(
                     f,
