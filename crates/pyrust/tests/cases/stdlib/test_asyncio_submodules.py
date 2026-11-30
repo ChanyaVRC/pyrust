@@ -211,18 +211,25 @@ assert lp.is_closed()
 
 
 async def test_staggered():
+    # No wall-clock race: `slow` blocks on an event that is never set, so the
+    # winner never depends on timer resolution (Windows ticks at ~15.6 ms).
+    gate = asyncio.Event()
+    started = []
+
     async def slow():
-        await asyncio.sleep(0.05)
+        started.append("slow")
+        await gate.wait()
         return "slow"
 
     async def fast():
-        await asyncio.sleep(0.005)
+        started.append("fast")
         return "fast"
 
     winner, idx, excs = await asyncio.staggered.staggered_race(
         [slow, fast], delay=0.01
     )
     assert winner == "fast" and idx == 1 and len(excs) == 2
+    assert started == ["slow", "fast"]
     print("staggered: ok")
 
 
