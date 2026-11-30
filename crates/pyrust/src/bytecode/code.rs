@@ -35,15 +35,20 @@ pub(crate) fn intern_const_pool(consts: &mut [Value]) {
 /// The entries of a `FnCode::consts` pool that belong in the code object's
 /// Python-visible `co_consts`.
 ///
-/// Besides source literals the compiler pools canonical builtin callables for
-/// its own use — the identity guard of an inlined `sum(<genexpr>)` reduction
-/// (#3384), the PEP 695 implicit generic-base helper.  CPython's `co_consts`
-/// never holds such objects and `marshal` cannot serialise them, so every
-/// consumer that presents the pool to Python goes through this filter.
+/// Besides source literals the compiler pools canonical builtin callables and
+/// classes for its own use — the identity guard of an inlined
+/// `sum(<genexpr>)` / `list(<genexpr>)` reduction (#3384, #3570), the
+/// `type(sep) is str` guard of an inlined `sep.join(<genexpr>)`, the PEP 695
+/// implicit generic-base helper.  CPython's `co_consts` never holds such
+/// objects and `marshal` cannot serialise them, so every consumer that
+/// presents the pool to Python goes through this filter.
 pub(crate) fn python_visible_consts(consts: &[Value]) -> impl Iterator<Item = &Value> {
-    consts
-        .iter()
-        .filter(|value| !matches!(value.kind(), pyrust_core::ValueKind::BuiltinFunction(_)))
+    consts.iter().filter(|value| {
+        !matches!(
+            value.kind(),
+            pyrust_core::ValueKind::BuiltinFunction(_) | pyrust_core::ValueKind::PyClass(_)
+        )
+    })
 }
 
 /// Run-length-encoded source line table for a [`FnCode`].

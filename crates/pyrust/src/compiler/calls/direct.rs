@@ -77,9 +77,14 @@ impl Compiler {
         span: Option<crate::ast::CaretSpan>,
         lineno: u32,
     ) -> Reg {
-        // `sum` / `any` / `all` / `min` / `max` over a generator expression:
-        // guarded in-generator reduction (#3384).
+        // `sum` / `any` / `all` / `min` / `max` (#3384) and `list` / `tuple` /
+        // `set` (#3570) over a generator expression: guarded in-generator
+        // reduction.
         if let Some(result) = self.try_compile_genexpr_reduction(func, args, span, lineno) {
+            return result;
+        }
+        // `<exact str>.join(<genexpr>)`: guarded in-generator collection (#3570).
+        if let Some(result) = self.try_compile_genexpr_join(func, args, span, lineno) {
             return result;
         }
 
