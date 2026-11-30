@@ -109,6 +109,20 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                 return;
             }
         }
+        Some(AttrCacheEntry::ClassObjAttr(entry)) => {
+            if let ValueKind::PyClass(class) = obj_val.kind() {
+                if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
+                    AttrCacheEntry::Megamorphic
+                } else {
+                    // Same class, stale stamp / metaclass / dead value: refill.
+                    AttrCacheEntry::Empty
+                }
+            } else if obj_val.as_py_instance_rc().is_some() {
+                AttrCacheEntry::Megamorphic
+            } else {
+                return;
+            }
+        }
         Some(AttrCacheEntry::SetInstanceAttr { .. } | AttrCacheEntry::SetSlotAttr(_)) => {
             // A SetAttr-only entry should never appear at a GetAttr site; if it
             // somehow does, drop it.
@@ -123,6 +137,16 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                 // classification so this policy does not add a second MRO
                 // lookup to every subsequent generic attribute read.
                 AttrCacheEntry::Megamorphic
+            } else if let ReadAttributeCachePlan::ClassObj(value) = plan {
+                let ValueKind::PyClass(class) = obj_val.kind() else {
+                    return;
+                };
+                let Some((class_version, epoch)) =
+                    pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())
+                else {
+                    return;
+                };
+                AttrCacheEntry::class_obj_attr(class, class_version, epoch, &value)
             } else if let ReadAttributeCachePlan::NativeClassMethod(plan) = plan {
                 let ValueKind::PyClass(class) = obj_val.kind() else {
                     return;
@@ -189,8 +213,9 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                             index,
                         }))
                     }
-                    ReadAttributeCachePlan::NativeClassMethod(_) => {
-                        unreachable!("native classmethod plans handled before instance cache fill")
+                    ReadAttributeCachePlan::NativeClassMethod(_)
+                    | ReadAttributeCachePlan::ClassObj(_) => {
+                        unreachable!("class-object plans handled before instance cache fill")
                     }
                 }
             }

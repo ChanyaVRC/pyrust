@@ -418,6 +418,33 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Class-object attribute read (#3568): `Cls.name` where the name
+                // resolves to a plain value / `Regular` function through the
+                // class MRO and the metaclass is plain `type`.
+                Some(AttrCacheEntry::ClassObjAttr(entry)) => {
+                    if let ValueKind::PyClass(class) = regs[obj as usize].kind() {
+                        let borrowed = class.borrow();
+                        let hit = Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+                            && pyrust_core::class_cache_stamp_matches(
+                                borrowed.mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            )
+                            && crate::bytecode::class_metaclass_ptr(&borrowed)
+                                == entry.metaclass_ptr;
+                        drop(borrowed);
+                        if hit {
+                            entry
+                                .value
+                                .upgrade()
+                                .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                        } else {
+                            AttrFastResult::Miss
+                        }
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 Some(AttrCacheEntry::ClassAttr(entry)) => {
                     // Check: object is a PyInstance, same class, no instance
                     // shadow, class not mutated, and the global class-mutation

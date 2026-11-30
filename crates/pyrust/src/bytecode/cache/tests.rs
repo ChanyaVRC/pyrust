@@ -477,6 +477,34 @@ fn property_get_entry_holds_getter_weakly_and_stays_compact() {
 }
 
 #[test]
+fn class_obj_attr_entry_records_metaclass_and_stays_compact() {
+    let class = Rc::new(RefCell::new(PyClass::new("C", "C", None, IndexMap::new())));
+    let entry = AttrCacheEntry::class_obj_attr(&class, 3, 7, &Value::int(41));
+    assert!(format!("{entry:?}").starts_with("ClassObjAttr("));
+    let AttrCacheEntry::ClassObjAttr(payload) = &entry else {
+        panic!("a scalar class attribute is cacheable");
+    };
+    assert_eq!(payload.class_version, 3);
+    assert_eq!(payload.epoch, 7);
+    // No explicit metatype records the null sentinel; assigning one changes
+    // the guard value without touching `mutation_version`.
+    assert_eq!(payload.metaclass_ptr, 0);
+    assert_eq!(super::class_metaclass_ptr(&class.borrow()), 0);
+    let meta = Rc::new(RefCell::new(PyClass::new("M", "M", None, IndexMap::new())));
+    class.borrow_mut().metatype = Some(Rc::clone(&meta));
+    assert_ne!(
+        super::class_metaclass_ptr(&class.borrow()),
+        payload.metaclass_ptr
+    );
+    assert_eq!(payload.value.upgrade().and_then(|v| v.as_int()), Some(41));
+    let old_ptr = Rc::as_ptr(&class);
+    drop(class);
+    assert!(payload.class_ptr.upgrade().is_none());
+    assert_eq!(payload.class_ptr.as_ptr(), old_ptr);
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+}
+
+#[test]
 fn inline_cache_entry_sizes_stay_compact() {
     use std::mem::size_of;
 

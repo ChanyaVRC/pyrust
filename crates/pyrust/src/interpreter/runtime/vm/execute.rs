@@ -661,6 +661,24 @@ impl Interpreter {
                             *nargs,
                             &mut unwind_state!(),
                         ));
+                    } else if *nargs != 0
+                        && let Some(f) =
+                            self.resolve_class_function_cached(&regs, *obj, code, pc - 1)
+                        && vm_tramp_arity_may_fit(f.trampoline_arity, *nargs as usize)
+                        && let Ok(first) = vm_read(&regs, *args_base, num_locals)
+                    {
+                        // `Base.f(o, x)` (#3568): a plain function call whose
+                        // first argument plays `self`; bind it like a bound
+                        // method with the explicit first argument.
+                        tramp_finish!(self.vm_tramp_try_method(
+                            code,
+                            *dst,
+                            &f,
+                            first,
+                            *args_base + 1,
+                            *nargs - 1,
+                            &mut unwind_state!(),
+                        ));
                     }
                     let r = self.exec_call_method(
                         &mut regs,

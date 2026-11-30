@@ -92,6 +92,24 @@ pub struct TupleItemCacheEntry {
     pub index: usize,
 }
 
+/// Boxed payload for [`AttrCacheEntry::ClassObjAttr`] (#3568).
+///
+/// `metaclass_ptr` is the address of the receiver's `metatype` at fill time
+/// (`0` for `None`).  It is only ever recorded for the built-in `type`
+/// metaclass, whose singleton lives for the whole thread, so the address cannot
+/// be recycled; the guard exists because `PyClass::metatype` can be reassigned
+/// without bumping `mutation_version`.
+#[derive(Clone)]
+pub struct ClassObjAttrCacheEntry {
+    pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    pub class_version: u64,
+    pub epoch: u64,
+    pub metaclass_ptr: usize,
+    /// The value `Cls.name` resolves to (a plain value or a `Regular`
+    /// `UserFunction`), cache-safe weak handle.
+    pub value: pyrust_core::WeakValueCache,
+}
+
 #[derive(Clone)]
 pub enum AttrCacheEntry {
     /// No observation yet — slot is uninitialised.
@@ -203,6 +221,14 @@ pub enum AttrCacheEntry {
     /// version + epoch) reads that storage directly; a non-tuple receiver or
     /// an out-of-range index falls through to the slow path, which raises.
     TupleItem(Box<TupleItemCacheEntry>),
+    /// Monomorphic class-object attribute read (`Cls.name`, `Base.f(o, x)`,
+    /// #3568).  Filled when the receiver is a `PyClass` whose metaclass is the
+    /// built-in `type` and `name` resolves through the class MRO to a plain
+    /// value or a `Regular` Python function (no `classmethod` / `staticmethod` /
+    /// `property` / other descriptor, no virtual `type` attribute).  A hit (same
+    /// class pointer + version + epoch + metaclass) returns the cached value,
+    /// which is exactly what `get_attr_class` returns for such a name.
+    ClassObjAttr(Box<ClassObjAttrCacheEntry>),
     /// More than one class seen at this site — disable caching.
     Megamorphic,
 }
@@ -224,6 +250,34 @@ impl AttrCacheEntry {
             value,
         }))
     }
+
+    pub(crate) fn class_obj_attr(
+        class: &std::rc::Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        class_version: u64,
+        epoch: u64,
+        value: &Value,
+    ) -> Self {
+        let Some(value) = pyrust_core::WeakValueCache::new(value) else {
+            return Self::Uncacheable;
+        };
+        Self::ClassObjAttr(Box::new(ClassObjAttrCacheEntry {
+            class_ptr: std::rc::Rc::downgrade(class),
+            class_version,
+            epoch,
+            metaclass_ptr: class_metaclass_ptr(&class.borrow()),
+            value,
+        }))
+    }
+}
+
+/// Address identifying `class`'s metatype for [`ClassObjAttrCacheEntry`]
+/// (`0` when it has none).
+#[inline]
+pub(crate) fn class_metaclass_ptr(class: &pyrust_core::PyClass) -> usize {
+    class
+        .metatype
+        .as_ref()
+        .map_or(0, |meta| std::rc::Rc::as_ptr(meta) as *const () as usize)
 }
 
 impl std::fmt::Debug for AttrCacheEntry {
@@ -308,6 +362,15 @@ impl std::fmt::Debug for AttrCacheEntry {
                     entry.class_version,
                     entry.epoch,
                     entry.index
+                )
+            }
+            AttrCacheEntry::ClassObjAttr(entry) => {
+                write!(
+                    f,
+                    "ClassObjAttr({:?}, v{}, e{})",
+                    entry.class_ptr.as_ptr(),
+                    entry.class_version,
+                    entry.epoch
                 )
             }
             AttrCacheEntry::Megamorphic => write!(f, "Megamorphic"),
