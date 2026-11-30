@@ -132,6 +132,89 @@ fn zip_longer_message(long_idx: usize) -> String {
     }
 }
 
+/// Row buffer for one `zip` step: the common 1- to 4-source row stays on the
+/// stack, so building a row never touches the allocator.
+type ZipRowBuf = smallvec::SmallVec<[Value; 4]>;
+
+/// Outcome of stepping a source iterator cell without the generic protocol.
+enum PlainStep {
+    /// The next element.
+    Item(Value),
+    /// The cursor is exhausted.
+    Stop,
+    /// Not an unguarded built-in element cursor (or its cell is checked out):
+    /// the caller must use `call_next`.
+    NotPlain,
+}
+
+/// Advance `source` in place when it is an unguarded `NativeIterFrame` element
+/// cursor (a list/tuple index walk, `str`, `bytes`, `bytearray` or snapshot).
+///
+/// This is exactly the transition `call_next` performs for such a frame —
+/// `advance_element` reads the live list length at the current position, so a
+/// list mutated mid-iteration is observed, and exhaustion latches — minus the
+/// cell `Rc` clone, the type-id dispatch and the `StopIteration` error value.
+/// Guarded cursors (dict/set/deque), generators, user iterators and a cell
+/// that is currently borrowed all report `NotPlain` untouched.
+#[inline]
+fn advance_plain_source(source: &Value) -> PlainStep {
+    if let ValueKind::Generator(cell) = source.kind()
+        && let Ok(mut borrow) = cell.try_borrow_mut()
+        && let Some(frame) = borrow.downcast_mut::<NativeIterFrame>()
+        && frame.is_unguarded_element_source()
+    {
+        return match frame.advance_element() {
+            Some(item) => PlainStep::Item(item),
+            None => PlainStep::Stop,
+        };
+    }
+    PlainStep::NotPlain
+}
+
+/// Advance a non-strict 2-source `zip(...)` whose sources are unguarded
+/// element cursors, yielding the row unwrapped.
+///
+/// The same state transition as [`Interpreter::step_zip_iter`] for such a
+/// zip: each source is stepped in order, the first exhausted source stops the
+/// zip (later sources are not touched), and `done`/`count` are kept on the
+/// zip object. Returning the pair unwrapped lets the loop store it straight
+/// into the two unpack registers without materialising a tuple.
+#[inline]
+pub(crate) fn advance_zip_pair_elements(cursor: &ZipPairCursor) -> Option<(Value, Value)> {
+    let mut borrow = cursor.zip.borrow_mut();
+    let state = borrow
+        .downcast_mut::<ZipIter>()
+        .expect("classified zip cursor keeps its state type");
+    if state.done {
+        return None;
+    }
+    let first = cursor
+        .first
+        .borrow_mut()
+        .downcast_mut::<NativeIterFrame>()
+        .expect("classified zip source keeps its frame type")
+        .advance_element();
+    let second = match first {
+        Some(_) => cursor
+            .second
+            .borrow_mut()
+            .downcast_mut::<NativeIterFrame>()
+            .expect("classified zip source keeps its frame type")
+            .advance_element(),
+        None => None,
+    };
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            state.count += 1;
+            Some((a, b))
+        }
+        _ => {
+            state.done = true;
+            None
+        }
+    }
+}
+
 impl Interpreter {
     /// One step of the lazy `__getitem__` iterator.
     /// `Ok(Some(v))` → next element; `Ok(None)` → exhausted (caller
@@ -273,6 +356,33 @@ impl Interpreter {
             })?;
             if s.done {
                 return Ok(None);
+            }
+            // Single-source `map` over an unguarded list/tuple/str/bytes
+            // cursor: step it in place (see `advance_plain_source`) and call
+            // `func` with the lone element, skipping the source-list clone and
+            // the generic `call_next` dispatch.
+            if let [source] = s.sources.as_slice() {
+                match advance_plain_source(source) {
+                    PlainStep::Item(item) => {
+                        let func = s.func.clone();
+                        drop(borrow);
+                        let arg = [ExpandedCallArg {
+                            name: None,
+                            value: item,
+                        }];
+                        return Ok(Some(self.call_function_expanded(func, &arg)?));
+                    }
+                    PlainStep::Stop => {
+                        drop(borrow);
+                        state_rc
+                            .borrow_mut()
+                            .downcast_mut::<MapIter>()
+                            .unwrap()
+                            .done = true;
+                        return Ok(None);
+                    }
+                    PlainStep::NotPlain => {}
+                }
             }
             (s.func.clone(), s.sources.clone())
         };
@@ -471,7 +581,14 @@ impl Interpreter {
     /// `Err(e)` → error from a source or strict-mode mismatch.
     #[inline]
     pub(crate) fn step_zip_iter(&mut self, state_rc: &Rc<GeneratorCell>) -> Result<Option<Value>> {
-        // Read only scalar metadata — do NOT clone the sources Vec.
+        // One borrow of the zip state serves the done/strict/length reads and
+        // the plain-cursor fast phase: sources that are unguarded list/tuple/
+        // str/bytes cursors advance in place with no `Rc` bump, no generic
+        // `call_next` dispatch and no `StopIteration` materialisation.  The
+        // first source that needs the generic protocol ends the phase; the
+        // remaining sources (including that one) take the slow loop below.
+        let mut row: ZipRowBuf = ZipRowBuf::new();
+        let mut stopped_at: Option<usize> = None;
         let (n_sources, strict) = {
             let borrow = state_rc.borrow();
             let s = borrow.downcast_ref::<ZipIter>().ok_or_else(|| {
@@ -479,6 +596,16 @@ impl Interpreter {
             })?;
             if s.done {
                 return Ok(None);
+            }
+            for (i, src) in s.sources.iter().enumerate() {
+                match advance_plain_source(src) {
+                    PlainStep::Item(v) => row.push(v),
+                    PlainStep::Stop => {
+                        stopped_at = Some(i);
+                        break;
+                    }
+                    PlainStep::NotPlain => break,
+                }
             }
             (s.sources.len(), s.strict)
         };
@@ -490,22 +617,15 @@ impl Interpreter {
                 .done = true;
             return Ok(None);
         }
-        // Advance each iterator one step.  Clone one Value at a time (cheap Rc
-        // bump) so we never allocate a temporary Vec<Value> for the whole row.
-        let mut row: Vec<Value> = Vec::with_capacity(n_sources);
-        let mut stopped_at: Option<usize> = None;
-        for i in 0..n_sources {
-            let iter_val = {
-                let borrow = state_rc.borrow();
-                borrow.downcast_ref::<ZipIter>().unwrap().sources[i].clone()
-            };
-            match self.call_next(&iter_val, None) {
-                Ok(v) => row.push(v),
-                Err(e) if is_stop_iteration_error(&e) => {
-                    stopped_at = Some(i);
-                    break;
+        if stopped_at.is_none() {
+            for i in row.len()..n_sources {
+                match self.zip_advance_source(state_rc, i)? {
+                    Some(v) => row.push(v),
+                    None => {
+                        stopped_at = Some(i);
+                        break;
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
         if let Some(short_idx) = stopped_at {
@@ -520,22 +640,12 @@ impl Interpreter {
                     if j == short_idx {
                         continue;
                     }
-                    let iter_val = {
-                        let borrow = state_rc.borrow();
-                        borrow.downcast_ref::<ZipIter>().unwrap().sources[j].clone()
-                    };
-                    match self.call_next(&iter_val, None) {
-                        Ok(_) => {
-                            if short_idx == 0 {
-                                return Err(pyrust_core::value_err!(zip_longer_message(j)));
-                            } else {
-                                return Err(pyrust_core::value_err!(zip_shorter_message(
-                                    short_idx
-                                )));
-                            }
+                    if self.zip_advance_source(state_rc, j)?.is_some() {
+                        if short_idx == 0 {
+                            return Err(pyrust_core::value_err!(zip_longer_message(j)));
+                        } else {
+                            return Err(pyrust_core::value_err!(zip_shorter_message(short_idx)));
                         }
-                        Err(e) if is_stop_iteration_error(&e) => {}
-                        Err(e) => return Err(e),
                     }
                 }
                 if short_idx > 0 {
@@ -549,6 +659,44 @@ impl Interpreter {
             .downcast_mut::<ZipIter>()
             .unwrap()
             .count += 1;
-        Ok(Some(Value::tuple(row)))
+        Ok(Some(match row.len() {
+            2 => {
+                let b = row.pop().unwrap();
+                let a = row.pop().unwrap();
+                Value::tuple_pair(a, b)
+            }
+            3 => {
+                let c = row.pop().unwrap();
+                let b = row.pop().unwrap();
+                let a = row.pop().unwrap();
+                Value::tuple_triple(a, b, c)
+            }
+            _ => Value::tuple(row.into_vec()),
+        }))
+    }
+
+    /// Advance zip source `i` by one element: in place when it is a plain
+    /// unguarded cursor, otherwise through the generic `call_next` protocol
+    /// with no zip borrow held.  `Ok(None)` is exhaustion.
+    #[inline]
+    fn zip_advance_source(
+        &mut self,
+        state_rc: &Rc<GeneratorCell>,
+        i: usize,
+    ) -> Result<Option<Value>> {
+        let iter_val = {
+            let borrow = state_rc.borrow();
+            let src = &borrow.downcast_ref::<ZipIter>().unwrap().sources[i];
+            match advance_plain_source(src) {
+                PlainStep::Item(v) => return Ok(Some(v)),
+                PlainStep::Stop => return Ok(None),
+                PlainStep::NotPlain => src.clone(),
+            }
+        };
+        match self.call_next(&iter_val, None) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if is_stop_iteration_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
