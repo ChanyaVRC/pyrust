@@ -301,6 +301,21 @@ impl PlainClassPlan {
         self.shape == PlainClassShape::BaseLayoutException
     }
 
+    /// The ordinary-function `__init__` an all-positional construction may
+    /// run on the VM call trampoline (issue #3567), or `None` when
+    /// construction is allocation only, the `__init__` is native, or its
+    /// signature always needs the general binder.  The trampoline gate still
+    /// decides whether the function itself is eligible.
+    #[inline]
+    pub(crate) fn trampoline_init(&self) -> Option<Rc<UserFunction>> {
+        let init = self.init.as_ref()?;
+        if init.native.is_some() || init.positional_parameter_count == usize::MAX {
+            return None;
+        }
+        debug_assert_eq!(self.shape, PlainClassShape::Instance);
+        init.function.upgrade()
+    }
+
     /// Whether constructions are offered to the finalizer bookkeeping.
     #[cfg(test)]
     pub(crate) fn has_finalizer(&self) -> bool {

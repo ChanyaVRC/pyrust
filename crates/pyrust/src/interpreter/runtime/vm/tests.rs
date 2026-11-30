@@ -1493,6 +1493,8 @@ assert out > 0
         {
             assert_eq!(size_of::<VmFrameView>(), 48);
             assert_eq!(size_of::<FrameOutcome>(), 16);
+            // The constructor flag (#3567) lives in a spare `dst` bit.
+            assert_eq!(size_of::<TrampFrame>(), 88);
         }
         assert!(
             size_of::<TrampFrame>() <= 88,
@@ -1903,6 +1905,149 @@ finally:
         assert!(interp.tramp_arena.is_empty());
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.gen_drive_stack.is_empty());
+    }
+
+    /// #3567: `Cls(*args)` on a cached plain-class plan runs its Python
+    /// `__init__` on the call trampoline, delivers the allocated instance even
+    /// when `__init__` rebinds `self`, raises in the caller for a non-`None`
+    /// result, and leaves the arena and frame stack balanced on every exit.
+    #[test]
+    fn plain_class_init_runs_on_the_call_trampoline() {
+        use super::TRAMP_ARENA_CAPACITY;
+
+        let mut interp = Interpreter::default();
+        assert_eq!(interp.tramp_arena.capacity(), 0);
+
+        // 1. The only calls here are constructions at one site: the first
+        //    installs the plan natively, the later ones must reserve the
+        //    arena by entering the trampoline.
+        interp
+            .exec_source(
+                r#"
+class Rebind:
+    def __init__(self, v):
+        self.v = v
+        self = 42
+
+made = []
+for v in (1, 2, 3):
+    made.append(Rebind(v))
+"#,
+                None,
+                None,
+            )
+            .expect("a planned __init__ must run");
+        assert_eq!(
+            interp.tramp_arena.capacity(),
+            TRAMP_ARENA_CAPACITY,
+            "a planned Python __init__ must enter the call trampoline"
+        );
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+
+        // 2. Rebinding `self`, a non-`None` result, an error inside
+        //    `__init__` (which must drop the half-built instance), and
+        //    recursive construction all leave the stacks balanced.
+        interp
+            .exec_source(
+                r#"
+assert [type(o).__name__ for o in made] == ["Rebind"] * 3, made
+assert [o.v for o in made] == [1, 2, 3]
+
+class Bad:
+    def __init__(self):
+        return 7
+
+def make_bad():
+    return Bad()
+
+for _ in range(3):
+    try:
+        make_bad()
+    except TypeError as e:
+        assert str(e) == "__init__() should return None, not 'int'", e
+    else:
+        raise AssertionError("non-None __init__ result must raise")
+
+dropped = []
+
+class Half:
+    def __init__(self, tag):
+        self.tag = tag
+        raise ValueError(tag)
+
+    def __del__(self):
+        dropped.append(self.tag)
+
+def make_half(tag):
+    return Half(tag)
+
+for tag in range(3):
+    try:
+        make_half(tag)
+    except ValueError:
+        pass
+
+class Node:
+    def __init__(self, depth):
+        self.next = Node(depth - 1) if depth else None
+
+def length(node):
+    n = 0
+    while node is not None:
+        n += 1
+        node = node.next
+    return n
+
+assert length(Node(100)) == 101
+
+class Summed:
+    def __init__(self, rows):
+        self.total = 0
+        for row in rows:
+            for v in row:
+                if v < 0:
+                    raise ValueError(v)
+                self.total += v
+
+def make_sums():
+    out = []
+    for rows in ([[1, 2], [3]], [], [[4]]):
+        out.append(Summed(rows).total)
+    return out
+
+assert make_sums() == [6, 0, 4], make_sums()
+
+def make_bad_sum():
+    for rows in ([[1]], [[2, -1]]):
+        Summed(rows)
+
+try:
+    make_bad_sum()
+except ValueError as e:
+    assert e.args == (-1,), e
+dropped_count = len(dropped)
+"#,
+                None,
+                None,
+            )
+            .expect("constructor trampoline edge cases must hold");
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+        assert_eq!(
+            super::PARKED_ITER_SLOTS.with_borrow(|stack| stack.len()),
+            0,
+            "a loop-bearing __init__ must hand its caller's iterator slots back"
+        );
+        let dropped_count = interp
+            .lookup_name("dropped_count")
+            .expect("lookup succeeds")
+            .expect("dropped_count defined");
+        assert_eq!(
+            dropped_count.as_int(),
+            Some(3),
+            "an __init__ that raised must release its half-built instance"
+        );
     }
 
     /// #3377: a callee containing `for` loops runs on the trampoline with its

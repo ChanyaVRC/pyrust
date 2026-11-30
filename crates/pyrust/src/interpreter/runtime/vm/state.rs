@@ -393,7 +393,10 @@ pub(crate) struct TrampFrame {
     saved_cells: CellSlice,
     /// Caller's resume pc (already advanced past the call instruction).
     saved_pc: usize,
-    /// Caller register that receives the call's result.
+    /// Caller register that receives the call's result, with
+    /// [`TRAMP_DST_CONSTRUCTOR`] set for a plain-class constructor frame
+    /// (#3567). A flag bit rather than a field keeps `TrampFrame` at its
+    /// size, which every trampolined call pushes and pops.
     dst: u32,
     /// Caller's base offset in `tramp_arena` (`usize::MAX` for the bottom,
     /// natively-called frame, which uses the param `regs`).
@@ -423,6 +426,26 @@ pub(crate) struct TrampFrame {
 
 /// [`TrampFrame::parked_iter_slots`] value for a callee without `for` loops.
 const NO_PARKED_ITER_SLOTS: u32 = u32::MAX;
+
+/// [`TrampFrame::parked_iter_slots`] value for a loop-free constructor frame
+/// (#3567). It parks nothing, but differs from [`NO_PARKED_ITER_SLOTS`], so
+/// the return's existing single test routes every constructor frame to the
+/// out-of-line path and plain returns pay nothing for constructors.  Real
+/// handles stay below it.
+const CONSTRUCTOR_NO_PARKED_ITER_SLOTS: u32 = u32::MAX - 1;
+
+/// Out-of-range `pc` a returning constructor frame (#3567) leaves when its
+/// `__init__` returned a value: the dispatch loop's out-of-range branch then
+/// raises `Interpreter::cold.pending_caller_raise` at the caller's call site.
+/// Never a real instruction index, nor any code's `insns.len()`.
+const VM_PC_PENDING_RAISE: usize = usize::MAX;
+
+/// [`TrampFrame::dst`] flag of a frame running a planned `__init__` for
+/// `Cls(*args)` (#3567). Its return delivers the instance parked in the
+/// hidden arena slot above the callee's registers instead of the returned
+/// value. Register indices never reach this bit. Such a frame's
+/// `parked_iter_slots` is never [`NO_PARKED_ITER_SLOTS`].
+const TRAMP_DST_CONSTRUCTOR: u32 = 1 << 31;
 
 /// The dispatch loop's frame-local `iters` / `iter_next_cache` pair, moved out
 /// wholesale (the buffers are never copied element-wise) while a trampolined

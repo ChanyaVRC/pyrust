@@ -630,6 +630,11 @@ pub(crate) struct InterpreterColdState {
     /// stashes its inner PEP 657 caret anchor here so the enclosing frame's
     /// `vm_try!` adopts that anchor instead of clobbering it (#2993).
     pub(crate) inlined_comp_escaped_span: Option<Option<(u32, u32, u32, u32)>>,
+    /// The error a returning constructor frame (#3567) must raise in its
+    /// restored caller, with the caller's resume pc. The dispatch loop picks
+    /// it up in its cold out-of-range-`pc` branch (`VM_PC_PENDING_RAISE`), so
+    /// the hot return path keeps its error-free signature.
+    pub(crate) pending_caller_raise: Option<(PyError, usize)>,
     /// Side-stack of `(caller_regs_ptr, line)` for non-trampolined calls so
     /// cold frame inspection (`warnings.warn(stacklevel=...)`) can recover the
     /// exact caller line without changing `VmFrameView` or `Interpreter` size.
@@ -782,6 +787,7 @@ impl InterpreterColdState {
             safepoint_epoch: 0,
             safepoint_visits: 0,
             inlined_comp_escaped_span: None,
+            pending_caller_raise: None,
             call_site_lines: Vec::new(),
             feature_states,
             runtime_config: Rc::new(RuntimeConfig::default()),

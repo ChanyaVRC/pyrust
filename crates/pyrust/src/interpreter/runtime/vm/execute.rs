@@ -256,6 +256,16 @@ impl Interpreter {
                 if pc == code.insns.len() {
                     tramp_return!(Value::none());
                 }
+                // A constructor frame's `__init__` returned a value (#3567):
+                // its caller is restored, so raise at the caller's call
+                // instruction exactly as a failed call would.
+                if pc == VM_PC_PENDING_RAISE
+                    && let Some((err, resume_pc)) = self.cold.pending_caller_raise.take()
+                {
+                    pc = resume_pc;
+                    vm_try!(Err::<(), _>(err));
+                    unreachable!();
+                }
                 let err = vm_oob_pc_err(pc, code);
                 if self.tramp_stack.len() > tramp_base || self.gen_drive_stack.len() > gen_base {
                     tramp_unwind_err!(err);
@@ -569,6 +579,22 @@ impl Interpreter {
                             recv,
                             *func_reg + 1,
                             *argc,
+                            &mut unwind_state!(),
+                        ));
+                    }
+                    // `Cls(*args)` with a planned Python `__init__` (#3567).
+                    // An allocation-only `C()` keeps its native fast path
+                    // without an out-of-line call.
+                    if let BuiltinCallProbe::PlainClass(plan) = &cache_probe
+                        && !plan.is_allocation_only()
+                        && let ValueKind::PyClass(class) = func_val.kind()
+                    {
+                        tramp_finish!(self.vm_tramp_try_plain_class_init(
+                            code,
+                            *func_reg,
+                            *argc,
+                            class,
+                            plan,
                             &mut unwind_state!(),
                         ));
                     }
