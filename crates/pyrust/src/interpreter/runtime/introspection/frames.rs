@@ -1,18 +1,24 @@
-/// Resolve the Python `dict` backing `frame.f_builtins` from a frame's
-/// `f_globals` dict (CPython parity: `f_builtins` is the builtins namespace
-/// dict, never `f_globals` itself).
+/// Resolve the provider backing `frame.f_builtins` from a frame's `f_globals`
+/// dict (CPython parity: `f_builtins` is the builtins namespace dict, never
+/// `f_globals` itself).
+///
+/// A module provider is stored as the module itself: the frame object only
+/// upgrades it to its live `__dict__` when Python code actually reads
+/// `f_builtins`.  Materializing it eagerly here would hand out a live alias
+/// of `builtins.__dict__` — permanently disabling the builtin `LoadGlobal`
+/// cache — every time `sys._getframe()`, `inspect`, `traceback`, `logging`,
+/// or `typing.TypeVar()` builds a frame object (#3561).
 pub(super) fn frame_builtins_for_globals(globals: &Value) -> Value {
     let provider = globals
         .as_dict()
         .and_then(|d| d.get(&PyKey::str_from("__builtins__")).cloned())
         .unwrap_or_else(cached_builtins_module);
     match provider.kind() {
-        ValueKind::Dict(_) => provider.clone(),
-        ValueKind::PyModule(module) => module.borrow_mut().attach_live_namespace_with_dunders(),
+        ValueKind::Dict(_) | ValueKind::PyModule(_) => provider.clone(),
         _ => {
             let builtins_mod = cached_builtins_module();
-            if let ValueKind::PyModule(module) = builtins_mod.kind() {
-                module.borrow_mut().attach_live_namespace_with_dunders()
+            if matches!(builtins_mod.kind(), ValueKind::PyModule(_)) {
+                builtins_mod
             } else {
                 Value::dict(PyDict::default())
             }

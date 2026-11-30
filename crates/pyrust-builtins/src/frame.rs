@@ -27,7 +27,10 @@ pub struct FrameState {
     pub globals: Value,
     /// `f_locals` — the frame's local namespace snapshot.
     pub locals: Value,
-    /// `f_builtins` — the builtins namespace dict (distinct from `f_globals`).
+    /// `f_builtins` provider — the builtins namespace dict (distinct from
+    /// `f_globals`), or the builtins module whose live `__dict__` is only
+    /// materialized when `f_builtins` is read.  Exposing that dict eagerly
+    /// would permanently disable the module's lookup caches (#3561).
     pub builtins: Value,
     /// `f_lasti` — last executed bytecode offset (`-1` if not yet started).
     pub lasti: i64,
@@ -98,7 +101,14 @@ impl BuiltinTypeOps for FrameOps {
             "f_back" => Some(s.back.clone()),
             "f_globals" => Some(s.globals.clone()),
             "f_locals" => Some(s.locals.clone()),
-            "f_builtins" => Some(s.builtins.clone()),
+            "f_builtins" => Some(match s.builtins.kind() {
+                // Upgrade a builtins module to its live namespace only on
+                // this read; see `FrameState::builtins` (#3561).
+                pyrust_core::ValueKind::PyModule(module) => {
+                    module.borrow_mut().attach_live_namespace_with_dunders()
+                }
+                _ => s.builtins.clone(),
+            }),
             "f_lasti" => Some(Value::int(s.lasti)),
             // `f_trace` is the per-frame trace function (writable, defaults to None).
             "f_trace" => Some(s.trace.clone()),

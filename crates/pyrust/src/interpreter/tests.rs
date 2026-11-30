@@ -28,6 +28,7 @@ mod tests {
     include!("tests/library_modules.rs");
     include!("tests/declaration_syntax.rs");
     include!("tests/lazy_builtins.rs");
+    include!("tests/builtins_cache_exposure.rs");
     include!("tests/lazy_feature_states.rs");
     include!("tests/startup_diet.rs");
 }
