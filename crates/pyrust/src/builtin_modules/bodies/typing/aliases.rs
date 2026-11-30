@@ -191,6 +191,7 @@ pub(super) fn init_generic_subclass(
     // `_ProtocolMeta` is an `ABCMeta` in CPython: protocol classes (and their
     // concrete subclasses) track `__abstractmethods__`.
     if generation::is_protocol_subclass(class) {
+        super::protocols::init_protocol_subclass(class);
         crate::builtin_modules::abc::compute_protocol_abstract_methods(interp, class)?;
     }
     Ok(())
@@ -292,6 +293,56 @@ fn normalize_generic_subscript(
     }
 }
 
+/// CPython's `_is_typevar_like`: a `TypeVar`, a `ParamSpec`, or an unpacked
+/// `TypeVarTuple` (`*Ts` / `Unpack[Ts]`).
+fn is_typevar_like(value: &Value) -> bool {
+    if let ValueKind::PyInstance(instance) = value.kind() {
+        let class = Rc::clone(&instance.borrow().class);
+        if crate::interpreter::is_typevar_class(&class)
+            || crate::interpreter::is_paramspec_class(&class)
+        {
+            return true;
+        }
+    }
+    super::forms::is_unpacked_typevartuple(value).truthy_raw()
+        && generation::is_native_instance(generation::NativeClass::UnpackGenericAlias, value)
+}
+
+/// `_generic_class_getitem`'s rules for `Generic[...]` / `Protocol[...]`:
+/// a non-empty list of unique type variables.
+fn check_generic_or_protocol_params(origin: &Value, args: &Value) -> Result<()> {
+    let ValueKind::PyClass(class) = origin.kind() else {
+        return Ok(());
+    };
+    if !(Rc::ptr_eq(class, &generation::stable_generic_class())
+        || generation::is_protocol_marker_class(class))
+    {
+        return Ok(());
+    }
+    let name = class.borrow().name.clone();
+    let ValueKind::Tuple(params) = args.kind() else {
+        return Ok(());
+    };
+    if params.is_empty() {
+        return Err(pyrust_core::type_err!(
+            "Parameter list to {name}[...] cannot be empty"
+        ));
+    }
+    if !params.iter().all(is_typevar_like) {
+        return Err(pyrust_core::type_err!(
+            "Parameters to {name}[...] must all be type variables or parameter specification variables."
+        ));
+    }
+    for (index, param) in params.iter().enumerate() {
+        if params[..index].iter().any(|seen| seen == param) {
+            return Err(pyrust_core::type_err!(
+                "Parameters to {name}[...] must all be unique"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Construct a `_GenericAlias` instance wrapping `origin` and `subscript`.
 ///
 /// `Generic` is intentionally process-stable (matching CPython), so its
@@ -306,6 +357,7 @@ pub(super) fn make_generic_alias(
 ) -> Result<Value> {
     let class = active_generic_alias_class(interp)?;
     let args_tuple = normalize_generic_subscript(interp, &origin, subscript)?;
+    check_generic_or_protocol_params(&origin, &args_tuple)?;
     check_generic_class_arity(interp, &origin, &args_tuple)?;
     let parameters = collect_type_parameters(interp, &args_tuple)?;
     let mut attrs = InstanceAttrs::with_capacity(5);
@@ -630,16 +682,224 @@ pub(super) fn generic_arg_repr(interp: &mut Interpreter, value: &Value) -> Resul
     crate::interpreter::render_value_repr(interp, value)
 }
 
-/// Construct the generation-local `Any` singleton value.
-pub(super) fn make_any_instance() -> Value {
-    let mut attrs = InstanceAttrs::new();
-    attrs.insert("__module__", Value::string("typing"));
-    attrs.insert("__name__", Value::string("Any"));
-    attrs.insert("__qualname__", Value::string("Any"));
-    Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: generation::current_any_class(),
-        attrs,
-    })))
+/// `typing.Any` of the current import: a class since CPython 3.11.
+pub(super) fn any_class_value() -> Value {
+    Value::py_class(generation::current_any_class())
+}
+
+/// `<class 'module.qualname'>` (`type.__repr__`).
+fn type_repr_of(class: &Rc<RefCell<PyClass>>) -> String {
+    let borrow = class.borrow();
+    let module = borrow
+        .attrs
+        .get("__module__")
+        .and_then(|value| value.as_str().map(str::to_owned));
+    match module.as_deref() {
+        Some("builtins") | None => format!("<class '{}'>", borrow.qualname),
+        Some(module) => format!("<class '{module}.{}'>", borrow.qualname),
+    }
+}
+
+/// `_AnyMeta.__instancecheck__(self, obj)`.
+pub(super) fn any_meta_instancecheck(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let this = args
+        .first()
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    let obj = args
+        .get(1)
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    if generation::is_any_value(&this) {
+        return Err(pyrust_core::type_err!(
+            "typing.Any cannot be used with isinstance()"
+        ));
+    }
+    // `super().__instancecheck__(obj)`: the ordinary class check.
+    let ValueKind::PyClass(class) = this.kind() else {
+        return Ok(Value::bool_(false));
+    };
+    let class = Rc::clone(class);
+    let obj_class = crate::interpreter::value_class(&obj);
+    let _ = interp;
+    Ok(Value::bool_(
+        matches!(obj_class.kind(), ValueKind::PyClass(oc)
+        if crate::interpreter::class_is_subclass_of(oc, &class)),
+    ))
+}
+
+/// `_AnyMeta.__repr__(self)`.
+pub(super) fn any_meta_repr(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = args
+        .first()
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    if generation::is_any_value(&this) {
+        return Ok(Value::string("typing.Any"));
+    }
+    match this.kind() {
+        ValueKind::PyClass(class) => Ok(Value::string(type_repr_of(class))),
+        _ => Ok(Value::string("typing.Any")),
+    }
+}
+
+/// `Any.__new__(cls, *args, **kwargs)`.
+pub(super) fn any_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let cls = args
+        .first()
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    if generation::is_any_value(&cls) {
+        return Err(pyrust_core::type_err!("Any cannot be instantiated"));
+    }
+    interp.call_function_expanded(
+        Value::builtin_function("object.__new__"),
+        &[ExpandedCallArg {
+            name: None,
+            value: cls,
+        }],
+    )
+}
+
+/// `TypeVar.__init__(self, name, *constraints, bound=None, covariant=False,
+/// contravariant=False, infer_variance=False)`.
+pub(super) fn typevar_init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let inst = match args.first().map(|a| a.value.kind()) {
+        Some(ValueKind::PyInstance(rc)) => Rc::clone(rc),
+        _ => {
+            return Err(PyError::runtime(
+                "internal: TypeVar.__init__() self must be a PyInstance".to_string(),
+            ));
+        }
+    };
+    let name_val = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
+        PyError::named(
+            "TypeError",
+            "TypeVar() requires at least 1 argument (the name)".to_string(),
+        )
+    })?;
+    let Some(name_str) = name_val.as_str().map(str::to_string) else {
+        return Err(PyError::named(
+            "TypeError",
+            "TypeVar() name must be a string".to_string(),
+        ));
+    };
+    // Positional constraints (`TypeVar('T', int, str)`).
+    let constraints: Vec<Value> = args[2..]
+        .iter()
+        .filter(|a| a.name.is_none())
+        .map(|a| a.value.clone())
+        .collect();
+    let bound = args
+        .iter()
+        .find(|a| a.name.as_deref() == Some("bound"))
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    let mut kw_flag = |name: &str| -> Result<bool> {
+        match args.iter().find(|a| a.name.as_deref() == Some(name)) {
+            Some(arg) => interp.truthy_value(&arg.value),
+            None => Ok(false),
+        }
+    };
+    let covariant = kw_flag("covariant")?;
+    let contravariant = kw_flag("contravariant")?;
+    let infer_variance = kw_flag("infer_variance")?;
+    if covariant && contravariant {
+        return Err(PyError::named(
+            "ValueError",
+            "Bivariant types are not supported.".to_string(),
+        ));
+    }
+    if infer_variance && (covariant || contravariant) {
+        return Err(PyError::named(
+            "ValueError",
+            "Variance cannot be specified with infer_variance.".to_string(),
+        ));
+    }
+    // CPython records the *caller's* module on the TypeVar instance.
+    let module = super::support::caller_module_or_main(interp)?;
+    let mut borrow = inst.borrow_mut();
+    borrow.attrs.insert("__name__", Value::string(name_str));
+    borrow
+        .attrs
+        .insert("__constraints__", Value::tuple(constraints));
+    borrow.attrs.insert("__bound__", bound);
+    borrow.attrs.insert("__module__", module);
+    borrow
+        .attrs
+        .insert("__covariant__", Value::bool_(covariant));
+    borrow
+        .attrs
+        .insert("__contravariant__", Value::bool_(contravariant));
+    borrow
+        .attrs
+        .insert("__infer_variance__", Value::bool_(infer_variance));
+    Ok(Value::none())
+}
+
+/// `TypeVar.__repr__`: `+T` covariant, `-T` contravariant, `~T` invariant,
+/// plain `T` for inferred variance.
+pub(super) fn typevar_repr(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let Some(ValueKind::PyInstance(inst)) = args.first().map(|a| a.value.kind()) else {
+        return Err(PyError::runtime(
+            "internal: TypeVar.__repr__() self must be a PyInstance".to_string(),
+        ));
+    };
+    let borrow = inst.borrow();
+    let name = borrow
+        .attrs
+        .get("__name__")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "T".to_string());
+    let flag = |attr: &str| borrow.attrs.get(attr).is_some_and(|v| v.truthy_raw());
+    let rendered = if flag("__infer_variance__") {
+        name
+    } else if flag("__covariant__") {
+        format!("+{name}")
+    } else if flag("__contravariant__") {
+        format!("-{name}")
+    } else {
+        format!("~{name}")
+    };
+    Ok(Value::string(rendered))
+}
+
+/// Construct an instance of the `_GenericAlias` family class `class`
+/// (CPython's `_GenericAlias.__init__(origin, args, *, inst=True,
+/// name=None)`): `__origin__`, `__args__`, `__parameters__`, `_inst`, `_name`.
+pub(super) fn new_alias_instance(
+    interp: &mut Interpreter,
+    class: Rc<RefCell<PyClass>>,
+    origin: Value,
+    args: Vec<Value>,
+    name: Value,
+    inst: bool,
+) -> Result<Rc<RefCell<PyInstance>>> {
+    let args_tuple = Value::tuple(args);
+    let parameters = collect_type_parameters(interp, &args_tuple)?;
+    let mut attrs = InstanceAttrs::with_capacity(8);
+    attrs.insert("_origin", origin.clone());
+    attrs.insert("_args", args_tuple.clone());
+    attrs.insert("_inst", Value::bool_(inst));
+    attrs.insert("_name", name);
+    attrs.insert("__origin__", origin);
+    attrs.insert("__args__", args_tuple);
+    attrs.insert("__parameters__", parameters);
+    Ok(Rc::new(RefCell::new(PyInstance { class, attrs })))
+}
+
+/// `_GenericAlias(origin, args)` of the active `typing` import, unnamed.
+pub(super) fn make_unnamed_alias(
+    interp: &mut Interpreter,
+    origin: Value,
+    args: Vec<Value>,
+) -> Result<Value> {
+    let class = active_generic_alias_class(interp)?;
+    let instance = new_alias_instance(interp, class, origin, args, Value::none(), true)?;
+    Ok(Value::py_instance(instance))
 }
 
 fn special_form_spec(name: &str) -> Option<(&'static str, &'static str)> {
@@ -681,7 +941,11 @@ pub(super) fn class_value_for(name: &str) -> Value {
         .unwrap_or_else(Value::none)
 }
 
-pub(super) fn special_form_class_getitem(form: &str, args: &[ExpandedCallArg]) -> Result<Value> {
+pub(super) fn special_form_class_getitem(
+    interp: &mut Interpreter,
+    form: &str,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
     if args.iter().any(|argument| argument.name.is_some()) {
         return Err(pyrust_core::type_err!(
             "typing.{form}.__class_getitem__() takes no keyword arguments"
@@ -710,55 +974,113 @@ pub(super) fn special_form_class_getitem(form: &str, args: &[ExpandedCallArg]) -
                 .map(Value::py_class)
                 .unwrap_or_else(|| class_value_for("Union"))
         };
-        return union_or_optional_getitem(form, index, union_origin);
+        return union_or_optional_getitem(interp, form, index, union_origin);
     }
-
-    let type_arguments = if matches!(index.kind(), ValueKind::Tuple(_)) {
-        index
-    } else {
-        Value::tuple(vec![index])
-    };
-    Ok(pyrust_builtins::generic_alias::generic_alias(
-        origin,
-        type_arguments,
-    ))
+    match form {
+        // `ClassVar[X]` / `Final[X]`: `_type_check(parameters, f'{self}
+        // accepts only single type.')` then `_GenericAlias(self, (item,))`.
+        "ClassVar" | "Final" => {
+            let msg = format!("typing.{form} accepts only single type.");
+            let item = super::special_aliases::type_check(interp, index, &msg)?;
+            Ok(pyrust_builtins::generic_alias::generic_alias(
+                origin,
+                Value::tuple(vec![item]),
+            ))
+        }
+        // `Literal[*parameters]`: flatten nested literals, then drop strict
+        // `(value, type)` duplicates (CPython's `_LiteralGenericAlias`).
+        "Literal" => {
+            let raw = match index.kind() {
+                ValueKind::Tuple(items) => items.to_vec(),
+                _ => vec![index.clone()],
+            };
+            let mut members: Vec<Value> = Vec::with_capacity(raw.len());
+            let mut flat: Vec<Value> = Vec::with_capacity(raw.len());
+            for parameter in raw {
+                if pyrust_builtins::generic_alias::is_typing_literal_alias(&parameter)
+                    && let Some((_, nested)) =
+                        pyrust_builtins::generic_alias::as_generic_alias_origin_args(&parameter)
+                {
+                    flat.extend(nested.as_tuple().map(<[Value]>::to_vec).unwrap_or_default());
+                } else {
+                    flat.push(parameter);
+                }
+            }
+            let hashable = flat.iter().all(|member| member.to_key().is_some());
+            for member in flat {
+                if hashable
+                    && members.iter().any(|existing| {
+                        pyrust_builtins::generic_alias::literal_members_equal(existing, &member)
+                    })
+                {
+                    continue;
+                }
+                members.push(member);
+            }
+            Ok(pyrust_builtins::generic_alias::typing_literal_alias(
+                origin,
+                Value::tuple(members),
+            ))
+        }
+        _ => {
+            let type_arguments = if matches!(index.kind(), ValueKind::Tuple(_)) {
+                index
+            } else {
+                Value::tuple(vec![index])
+            };
+            Ok(pyrust_builtins::generic_alias::generic_alias(
+                origin,
+                type_arguments,
+            ))
+        }
+    }
 }
 
 /// Normalize and construct a `Union`/`Optional` alias.
-fn union_or_optional_getitem(form: &str, index: Value, union_origin: Value) -> Result<Value> {
+fn union_or_optional_getitem(
+    interp: &mut Interpreter,
+    form: &str,
+    index: Value,
+    union_origin: Value,
+) -> Result<Value> {
     let none_type = || primitive_class_value("NoneType");
+    if form == "Optional" {
+        // `arg = _type_check(parameters, f"{self} requires a single type.")`.
+        let arg = super::special_aliases::type_check(
+            interp,
+            index,
+            "typing.Optional requires a single type.",
+        )?;
+        return build_union(interp, vec![arg, none_type()], none_type(), union_origin);
+    }
     let raw = match index.kind() {
-        ValueKind::Tuple(items) => {
-            if form == "Optional" {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "typing.Optional requires a single type. Got {}.",
-                        index.repr_raw()
-                    ),
-                ));
-            }
-            items.to_vec()
-        }
+        ValueKind::Tuple(items) => items.to_vec(),
         _ => vec![index.clone()],
     };
-
-    if form == "Optional" {
-        let mut args = raw;
-        args.push(Value::none());
-        return build_union(args, none_type(), union_origin);
-    }
     if raw.is_empty() {
         return Err(PyError::named(
             "TypeError",
             "Cannot take a Union of no types.".to_string(),
         ));
     }
-    build_union(raw, none_type(), union_origin)
+    let mut checked = Vec::with_capacity(raw.len());
+    for parameter in raw {
+        checked.push(super::special_aliases::type_check(
+            interp,
+            parameter,
+            "Union[arg, ...]: each arg must be a type.",
+        )?);
+    }
+    build_union(interp, checked, none_type(), union_origin)
 }
 
 /// Flatten, lower `None`, de-duplicate, and collapse Union arguments.
-fn build_union(raw: Vec<Value>, none_type: Value, union_origin: Value) -> Result<Value> {
+fn build_union(
+    _interp: &mut Interpreter,
+    raw: Vec<Value>,
+    none_type: Value,
+    union_origin: Value,
+) -> Result<Value> {
     let mut flat = Vec::with_capacity(raw.len());
     for arg in raw {
         let arg = if arg.is_none() {
@@ -769,6 +1091,15 @@ fn build_union(raw: Vec<Value>, none_type: Value, union_origin: Value) -> Result
         if let Some((origin, nested_args)) =
             pyrust_builtins::generic_alias::as_generic_alias_origin_args(&arg)
             && generation::is_union_class(&origin)
+            && let ValueKind::Tuple(items) = nested_args.kind()
+        {
+            for inner in items.iter() {
+                push_unique(&mut flat, inner.clone());
+            }
+            continue;
+        }
+        // `int | str` members are flattened too (`_remove_dups_flatten`).
+        if let Some(nested_args) = pyrust_builtins::union_type::union_type_args(&arg)
             && let ValueKind::Tuple(items) = nested_args.kind()
         {
             for inner in items.iter() {
@@ -799,16 +1130,89 @@ fn push_unique(values: &mut Vec<Value>, value: Value) {
     }
 }
 
-fn legacy_alias_cgi_name(name: &str) -> &'static str {
+/// `nparams` of a legacy alias (`_alias(list, 1, inst=False, name='List')`).
+fn legacy_alias_nparams(name: &str) -> i64 {
     match name {
-        "List" => "typing.List.__class_getitem__",
-        "Dict" => "typing.Dict.__class_getitem__",
-        "Set" => "typing.Set.__class_getitem__",
-        "FrozenSet" => "typing.FrozenSet.__class_getitem__",
-        "Tuple" => "typing.Tuple.__class_getitem__",
-        "Type" => "typing.Type.__class_getitem__",
-        _ => "typing._legacy.__class_getitem__",
+        "Dict" => 2,
+        "Tuple" => -1,
+        _ => 1,
     }
+}
+
+/// `typing.List[...]` & co: CPython's `_SpecialGenericAlias.__getitem__`
+/// (`_TupleType.__getitem__` for `Tuple`), keeping PyRust's
+/// `types.GenericAlias` representation with the alias class as origin.
+pub(super) fn legacy_alias_class_getitem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let positionals: Vec<&ExpandedCallArg> = args.iter().filter(|a| a.name.is_none()).collect();
+    let (origin, params) = match positionals.as_slice() {
+        [receiver, .., last] => (receiver.value.clone(), last.value.clone()),
+        [only] => (legacy_alias_value("List"), only.value.clone()),
+        [] => {
+            return Err(pyrust_core::type_err!(
+                "__class_getitem__() needs an argument"
+            ));
+        }
+    };
+    let name = match origin.kind() {
+        ValueKind::PyClass(class) => class.borrow().name.clone(),
+        _ => "List".to_string(),
+    };
+    let params = match params.kind() {
+        ValueKind::Tuple(items) => items.to_vec(),
+        _ => vec![params.clone()],
+    };
+    if name == "Tuple" {
+        if params.len() >= 2 && matches!(params[params.len() - 1].kind(), ValueKind::Ellipsis) {
+            let mut checked = Vec::with_capacity(params.len());
+            for param in &params[..params.len() - 1] {
+                checked.push(super::special_aliases::type_check(
+                    interp,
+                    param.clone(),
+                    "Tuple[t, ...]: t must be a type.",
+                )?);
+            }
+            checked.push(Value::ellipsis());
+            return Ok(pyrust_builtins::generic_alias::generic_alias(
+                origin,
+                Value::tuple(checked),
+            ));
+        }
+        let mut checked = Vec::with_capacity(params.len());
+        for param in params {
+            checked.push(super::special_aliases::type_check(
+                interp,
+                param,
+                "Tuple[t0, t1, ...]: each t must be a type.",
+            )?);
+        }
+        return Ok(pyrust_builtins::generic_alias::generic_alias(
+            origin,
+            Value::tuple(checked),
+        ));
+    }
+    let mut checked = Vec::with_capacity(params.len());
+    for param in params {
+        checked.push(super::special_aliases::type_check(
+            interp,
+            param,
+            "Parameters to generic types must be types.",
+        )?);
+    }
+    let expected = legacy_alias_nparams(&name);
+    let actual = checked.len() as i64;
+    if actual != expected {
+        let quantity = if actual > expected { "many" } else { "few" };
+        return Err(pyrust_core::type_err!(
+            "Too {quantity} arguments for typing.{name}; actual {actual}, expected {expected}"
+        ));
+    }
+    Ok(pyrust_builtins::generic_alias::generic_alias(
+        origin,
+        Value::tuple(checked),
+    ))
 }
 
 fn legacy_alias_spec(name: &str) -> Option<(&'static str, &'static str)> {
@@ -827,7 +1231,7 @@ fn build_legacy_alias_class(name: &'static str, builtin: &'static str) -> Rc<Ref
     let mut attrs: IndexMap<String, Value> = IndexMap::new();
     attrs.insert(
         "__class_getitem__".to_string(),
-        Value::builtin_function(legacy_alias_cgi_name(name)),
+        Value::builtin_function("typing._legacy_alias_cgi"),
     );
     attrs.insert("__module__".to_string(), Value::string("typing"));
     attrs.insert(

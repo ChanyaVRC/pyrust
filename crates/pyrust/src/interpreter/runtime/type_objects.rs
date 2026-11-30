@@ -91,6 +91,14 @@ fn build_typevar_class() -> Rc<RefCell<PyClass>> {
         "__repr__".to_string(),
         Value::builtin_function("builtins.TypeVar.__repr__"),
     );
+    attrs.insert(
+        "__or__".to_string(),
+        Value::builtin_function("builtins.TypeVar.__or__"),
+    );
+    attrs.insert(
+        "__ror__".to_string(),
+        Value::builtin_function("builtins.TypeVar.__ror__"),
+    );
     attrs.insert("__module__".to_string(), Value::string("typing"));
     let mut class = PyClass::new("TypeVar", "TypeVar", None, attrs);
     class.canonical_tag = Some(pyrust_core::CanonicalClassTag::TypeVar);

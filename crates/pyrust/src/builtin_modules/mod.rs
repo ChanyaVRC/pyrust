@@ -33,11 +33,11 @@ use crate::value::Value;
 /// Build a fresh exec namespace dict for a built-in module's Python body file,
 /// pre-seeded with `__name__` set to the module's name.
 ///
-/// `inject_python_members` exec's a Python source (e.g. `typing_py.py`) into a
+/// `inject_python_members` exec's a Python source (e.g. `dataclasses_py.py`) into a
 /// throwaway dict.  CPython's class machinery reads the global `__name__` to set
 /// `__module__` on classes defined in that source; without it every such class
 /// would report `__module__ == "__main__"` (issue #2801).  Seeding `__name__`
-/// here makes `typing.ParamSpec.__module__ == "typing"`, etc.
+/// here makes the classes report their module's name, etc.
 pub(crate) fn make_module_exec_ns(
     module: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,
 ) -> crate::error::Result<Value> {
@@ -335,6 +335,7 @@ macro_rules! pyrust_builtin_modules {
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
+                "typing" => return typing::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -574,6 +575,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| dis::native_doc(registry_key))
         .or_else(|| traceback::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
+        .or_else(|| typing::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -615,8 +617,10 @@ pyrust_builtin_modules! {
     "collections.abc" as collections_abc,
     // native `IOBase` family plus `StringIO` / `BytesIO` (issue #3342).
     io,
-    // `typing` Python-source members (issue #2516) injected via `@inject`.
-    typing @inject,
+    // `typing` (issues #2516, #3553): 100% native Rust in `bodies/typing.rs`;
+    // the module namespace is assembled by its `post_load_init` hook, with no
+    // Python-source injection.
+    typing,
     // `copy` (issues #2958, #3346): 100% native Rust in `bodies/copy.rs`; the
     // reduction reconstruction (`copy._reconstruct`) lives in
     // `bodies/copy/reconstruct.rs`, with no Python-source injection.

@@ -373,6 +373,32 @@ impl Interpreter {
                 if let Some(r) = set_binary_op(self, &left, &right, SetOp::Or, "|") {
                     return r;
                 }
+                // `types.GenericAlias` operands: the aliases `typing` stores as
+                // `GenericAlias` values (`List[int]`, `Optional[int]`,
+                // `Literal[1]`) build `typing.Union[...]`; PEP 585 aliases
+                // (`list[int] | None`) build a `types.UnionType`.
+                let alias_operand = pyrust_builtins::generic_alias::is_generic_alias(&left)
+                    || pyrust_builtins::generic_alias::is_generic_alias(&right);
+                // Bare `typing.List` / `typing.Union` are classes in PyRust;
+                // CPython builds (or rejects) `Union[...]` for them too.
+                if (alias_operand
+                    || matches!(left.kind(), ValueKind::PyClass(_))
+                    || matches!(right.kind(), ValueKind::PyClass(_)))
+                    && let Some(result) = crate::interpreter::typing_union_hook(self, &left, &right)
+                {
+                    return result;
+                }
+                if alias_operand {
+                    let unionable = |value: &Value| {
+                        is_union_operand(value)
+                            || pyrust_builtins::generic_alias::is_generic_alias(value)
+                    };
+                    if unionable(&left) && unionable(&right) {
+                        let lhs = coerce_none_to_nonetype(left);
+                        let rhs = coerce_none_to_nonetype(right);
+                        return Ok(pyrust_builtins::union_type::make_union_type(lhs, rhs));
+                    }
+                }
                 // PEP 604: `type | type` (and `None | type`, `type | None`,
                 // `UnionType | type`, etc.) creates a `types.UnionType`.
                 // `None` is coerced to `NoneType` as the union component.

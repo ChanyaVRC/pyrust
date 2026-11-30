@@ -45,10 +45,15 @@ const PLAIN: u8 = 0;
 const TYPING_UNION: u8 = 1;
 /// `collections.abc._CallableGenericAlias`.
 const CALLABLE: u8 = 2;
+/// The `typing.Literal[...]` representation (CPython's
+/// `_LiteralGenericAlias`): members compare as an unordered set of
+/// `(value, type(value))` pairs.
+const TYPING_LITERAL: u8 = 3;
 
 pub const GENERIC_ALIAS_OPS: &GenericAliasOps<PLAIN> = &GenericAliasOps;
 const TYPING_UNION_ALIAS_OPS: &GenericAliasOps<TYPING_UNION> = &GenericAliasOps;
 const CALLABLE_ALIAS_OPS: &GenericAliasOps<CALLABLE> = &GenericAliasOps;
+const TYPING_LITERAL_ALIAS_OPS: &GenericAliasOps<TYPING_LITERAL> = &GenericAliasOps;
 pub const TYPE_NAME: &str = "types.GenericAlias";
 
 #[inline(always)]
@@ -59,6 +64,8 @@ fn generic_alias_ops_kind(ops: &dyn BuiltinTypeOps) -> Option<u8> {
         Some(TYPING_UNION)
     } else if builtin_ops_is::<GenericAliasOps<CALLABLE>>(ops) {
         Some(CALLABLE)
+    } else if builtin_ops_is::<GenericAliasOps<TYPING_LITERAL>>(ops) {
+        Some(TYPING_LITERAL)
     } else {
         None
     }
@@ -74,8 +81,8 @@ fn is_generic_alias_ops(ops: &dyn BuiltinTypeOps) -> bool {
 /// alias only compares with another union.
 #[inline(always)]
 const fn equality_family(kind: u8) -> u8 {
-    if kind == TYPING_UNION {
-        TYPING_UNION
+    if kind == TYPING_UNION || kind == TYPING_LITERAL {
+        kind
     } else {
         PLAIN
     }
@@ -197,6 +204,9 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
             if KIND == TYPING_UNION {
                 return union_args_set_eq(&s.args, &other_s.args);
             }
+            if KIND == TYPING_LITERAL {
+                return literal_args_set_eq(&s.args, &other_s.args);
+            }
             s.args == other_s.args
         } else {
             false
@@ -219,7 +229,7 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
         // consistent with the order-insensitive `eq` above.  XOR of the
         // per-element hashes is commutative, matching frozenset's semantics
         // (args are already de-duplicated by the flatten helper).
-        let args_hash = if KIND == TYPING_UNION {
+        let args_hash = if KIND == TYPING_UNION || KIND == TYPING_LITERAL {
             union_args_set_hash(&s.args)?
         } else {
             value_hash_u64(&s.args)?
@@ -238,6 +248,7 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
         let ops: &'static dyn BuiltinTypeOps = match KIND {
             TYPING_UNION => TYPING_UNION_ALIAS_OPS,
             CALLABLE => CALLABLE_ALIAS_OPS,
+            TYPING_LITERAL => TYPING_LITERAL_ALIAS_OPS,
             _ => GENERIC_ALIAS_OPS,
         };
         let value = Value::builtin_object_shared(ops, state.clone());
@@ -781,6 +792,47 @@ fn union_args_set_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether two `Literal` members have the same type, the `type(value)` half
+/// of CPython's `_value_and_type_iter` pairs (`Literal[1] != Literal[True]`).
+fn same_literal_type(a: &Value, b: &Value) -> bool {
+    match (a.kind(), b.kind()) {
+        (ValueKind::Bool(_), ValueKind::Bool(_))
+        | (ValueKind::Int(_) | ValueKind::BigInt(_), ValueKind::Int(_) | ValueKind::BigInt(_))
+        | (ValueKind::Float(_), ValueKind::Float(_))
+        | (ValueKind::Str(_), ValueKind::Str(_))
+        | (ValueKind::None, ValueKind::None) => true,
+        (ValueKind::PyInstance(x), ValueKind::PyInstance(y)) => {
+            Rc::ptr_eq(&x.borrow().class, &y.borrow().class)
+        }
+        (ValueKind::Bool(_), _) | (_, ValueKind::Bool(_)) => false,
+        (ValueKind::Int(_) | ValueKind::BigInt(_), _)
+        | (_, ValueKind::Int(_) | ValueKind::BigInt(_)) => false,
+        _ => std::mem::discriminant(&a.kind()) == std::mem::discriminant(&b.kind()),
+    }
+}
+
+/// Order-insensitive equality of two `Literal` arg tuples, mirroring CPython's
+/// `set(_value_and_type_iter(a)) == set(_value_and_type_iter(b))`.  The
+/// constructor de-duplicates members, so equal length plus every member of
+/// `a` present (with the same type) in `b` is a faithful set comparison.
+fn literal_args_set_eq(a: &Value, b: &Value) -> bool {
+    match (a.kind(), b.kind()) {
+        (ValueKind::Tuple(xs), ValueKind::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .all(|x| ys.iter().any(|y| x == y && same_literal_type(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether `a` and `b` are the same `Literal` member (`a == b` and the same
+/// type), used to de-duplicate `Literal[...]` arguments.
+pub fn literal_members_equal(a: &Value, b: &Value) -> bool {
+    a == b && same_literal_type(a, b)
+}
+
 /// Order-independent hash of a `Union` arg tuple, consistent with
 /// `union_args_set_eq`.  XOR of the per-element hashes is commutative, matching
 /// the `frozenset(args)` hash CPython uses.  Returns `None` if any arg is
@@ -818,6 +870,21 @@ pub fn generic_alias(origin: Value, args: Value) -> Value {
 pub fn typing_union_alias(origin: Value, args: Value) -> Value {
     let state: Box<dyn Any> = Box::new(GenericAliasState { origin, args });
     Value::builtin_object(TYPING_UNION_ALIAS_OPS, state)
+}
+
+/// Construct the internal alias representation owned by `typing.Literal`
+/// (CPython's `_LiteralGenericAlias`): order-insensitive equality and hash.
+pub fn typing_literal_alias(origin: Value, args: Value) -> Value {
+    let state: Box<dyn Any> = Box::new(GenericAliasState { origin, args });
+    Value::builtin_object(TYPING_LITERAL_ALIAS_OPS, state)
+}
+
+/// Whether `v` is a `typing.Literal[...]` alias.
+pub fn is_typing_literal_alias(v: &Value) -> bool {
+    matches!(
+        v.kind(),
+        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<GenericAliasOps<TYPING_LITERAL>>(ops)
+    )
 }
 
 /// Construct a `collections.abc._CallableGenericAlias` value.
