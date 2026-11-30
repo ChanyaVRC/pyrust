@@ -419,7 +419,11 @@ impl Interpreter {
                     },
                     None => 0,
                 };
+                // As in CPython's `Py_FinalizeEx`: `threading._shutdown()`
+                // waits for the non-daemon threads before atexit callbacks.
+                self.join_non_daemon_threads();
                 self.run_atexit_callbacks();
+                self.join_non_daemon_threads();
                 self.run_exit_finalizers();
                 pyrust_builtins::file::flush_open_files_at_exit();
                 let _ = std::io::Write::flush(&mut std::io::stdout());

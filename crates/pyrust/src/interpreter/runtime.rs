@@ -96,7 +96,7 @@ fn enter_int_max_str_digits_guard(
 #[path = "runtime/threading_rt.rs"]
 pub(crate) mod threading_rt;
 pub(crate) use threading_rt::{
-    GilState, NativeLock, ThreadJoinState, current_os_native_id, current_os_thread_ident,
+    GilState, NativeLock, current_os_native_id, current_os_thread_ident,
     current_thread_is_daemon_worker,
 };
 

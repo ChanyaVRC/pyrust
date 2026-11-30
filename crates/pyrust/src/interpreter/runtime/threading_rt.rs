@@ -88,6 +88,14 @@ thread_local! {
     static CACHED_THREAD_IDENT: Cell<i64> = const { Cell::new(0) };
 }
 
+/// The strictly positive 63-bit identifier of the OS thread `id`.
+fn ident_of_thread_id(id: ThreadId) -> i64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    let raw = (hasher.finish() & 0x7fff_ffff_ffff_ffff) as i64;
+    if raw == 0 { 1 } else { raw }
+}
+
 /// Return a stable, strictly positive 63-bit identifier for the current OS thread.
 #[inline]
 pub(crate) fn current_os_thread_ident() -> i64 {
@@ -96,10 +104,7 @@ pub(crate) fn current_os_thread_ident() -> i64 {
         if cached != 0 {
             return cached;
         }
-        let mut hasher = DefaultHasher::new();
-        thread::current().id().hash(&mut hasher);
-        let raw = (hasher.finish() & 0x7fff_ffff_ffff_ffff) as i64;
-        let ident = if raw == 0 { 1 } else { raw };
+        let ident = ident_of_thread_id(thread::current().id());
         cell.set(ident);
         ident
     })
@@ -423,90 +428,10 @@ struct WorkerInitBundle {
     int_max_str_digits: usize,
 }
 
-/// Completion synchronization handle for a spawned OS thread (`Thread.join`).
-pub(crate) struct ThreadJoinState {
-    done: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl ThreadJoinState {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            done: Mutex::new(false),
-            cvar: Condvar::new(),
-        })
-    }
-
-    fn mark_done(&self) {
-        let mut g = self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = true;
-        self.cvar.notify_all();
-    }
-
-    pub(crate) fn is_done(&self) -> bool {
-        *self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Block the calling Python thread (releasing the GIL) until this thread
-    /// finishes or `timeout` seconds elapse. Returns `true` if finished.
-    pub(crate) fn join(&self, interp: &mut Interpreter, timeout: Option<f64>) -> Result<bool> {
-        if self.is_done() {
-            return Ok(true);
-        }
-        let deadline = timeout.and_then(|secs| {
-            if secs.is_infinite() && secs.is_sign_positive() {
-                None
-            } else if secs <= 0.0 || secs.is_nan() {
-                Some(Instant::now())
-            } else {
-                Some(Instant::now() + Duration::from_secs_f64(secs))
-            }
-        });
-        let gil = Arc::clone(&interp.cold.gil_state);
-        let interrupted = interp.release_gil_during(|| {
-            let mut g = self
-                .done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if *g {
-                    return Ok(true);
-                }
-                if gil.is_shutting_down() && current_thread_is_daemon_worker() {
-                    return Err(());
-                }
-                let wait_dur = match deadline {
-                    Some(dl) => {
-                        let now = Instant::now();
-                        if now >= dl {
-                            return Ok(false);
-                        }
-                        (dl - now).min(SHUTDOWN_POLL_SLICE)
-                    }
-                    None => SHUTDOWN_POLL_SLICE,
-                };
-                let (next_g, _) = self
-                    .cvar
-                    .wait_timeout(g, wait_dur)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                g = next_g;
-            }
-        });
-        match interrupted {
-            Ok(done) => Ok(done),
-            Err(()) => Err(PyError::named("SystemExit", "")),
-        }
-    }
-}
-
 /// Real OS-thread-safe, GIL-releasing non-reentrant lock backing
-/// `threading.Lock`, `Condition`, `Event`, `Semaphore`, `Barrier`, and `queue`.
+/// `threading.Lock` (`_thread.lock`), `_thread.RLock`, the `Thread`
+/// state sentinels behind `Thread.join()`, and through them `Condition`,
+/// `Event`, `Semaphore`, `Barrier`, and `queue`.
 pub(crate) struct NativeLock {
     locked: Mutex<bool>,
     cvar: Condvar,
@@ -528,6 +453,9 @@ impl NativeLock {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// `_at_fork_reinit()`: force the lock to the unlocked state (only the
+    /// fork platforms expose it, as in CPython).
+    #[cfg(unix)]
     pub(crate) fn reset_unlocked(&self) {
         let mut g = self
             .locked
@@ -729,12 +657,16 @@ impl Interpreter {
 
     /// Spawn a real OS thread sharing this interpreter's runtime state under
     /// the cooperative GIL and executing `bootstrap_fn()`.
+    ///
+    /// Returns the new thread's `_thread.get_ident()` value.  Completion is
+    /// observable from Python through the thread's state sentinels
+    /// (`_thread._set_sentinel()` locks released by the bootstrap callable).
     pub(crate) fn spawn_python_thread(
         &mut self,
         bootstrap_fn: Value,
         is_daemon: bool,
         requested_stack_size: usize,
-    ) -> Result<Arc<ThreadJoinState>> {
+    ) -> Result<i64> {
         let gil = Arc::clone(&self.cold.gil_state);
         gil.register_worker_spawn();
         self.sync_vm_hooks_flags();
@@ -763,8 +695,6 @@ impl Interpreter {
             int_max_str_digits: get_int_max_str_digits(self),
         });
 
-        let join_state = ThreadJoinState::new();
-        let worker_join_state = Arc::clone(&join_state);
         let worker_gil = Arc::clone(&gil);
 
         let stack_size = if requested_stack_size > 0 {
@@ -811,9 +741,6 @@ impl Interpreter {
                     drop(init.bootstrap_fn);
                 }
 
-                // Mark thread completion before dropping the interpreter so joiners wake promptly.
-                worker_join_state.mark_done();
-
                 // Drop all Python objects and `worker_interp` WHILE STILL HOLDING THE GIL!
                 drop(_digit_guard);
                 drop(worker_interp);
@@ -824,13 +751,14 @@ impl Interpreter {
 
         match spawn_res {
             Ok(handle) => {
+                let ident = ident_of_thread_id(handle.thread().id());
                 if !is_daemon {
                     gil.non_daemon_joins
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(handle);
                 }
-                Ok(join_state)
+                Ok(ident)
             }
             Err(e) => {
                 gil.finish_worker(false);
@@ -843,9 +771,34 @@ impl Interpreter {
         }
     }
 
+    /// CPython's `wait_for_thread_shutdown()`: when `threading` was imported,
+    /// call `threading._shutdown()` (the `_register_atexit` callbacks, the
+    /// main thread's state lock release and the non-daemon `Thread` joins),
+    /// reporting a failure as an unraisable exception.  Only Python-level
+    /// objects are touched, so this runtime stays decoupled from the module
+    /// body; `_shutdown()` returns at once when it already ran.
+    fn run_threading_shutdown(&mut self) {
+        let threading = self.cold.module_cache.borrow().get("threading").cloned();
+        let Some(threading) = threading else {
+            return;
+        };
+        if !matches!(threading.kind(), crate::value::ValueKind::PyModule(_)) {
+            return;
+        }
+        let Ok(shutdown) = self.get_attr(&threading, "_shutdown") else {
+            let _ = pyrust_core::take_captured_error_frames();
+            return;
+        };
+        if let Err(err) = self.call_function_expanded(shutdown, &[]) {
+            let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+            self.report_unraisable(err, &frames, None, threading);
+        }
+    }
+
     /// Join all non-daemon Python threads belonging to this interpreter
-    /// (releasing the GIL while waiting).
+    /// (releasing the GIL while waiting), after `threading._shutdown()`.
     pub fn join_non_daemon_threads(&mut self) {
+        self.run_threading_shutdown();
         if !self.cold.gil_state.is_multi_threaded() {
             return;
         }
