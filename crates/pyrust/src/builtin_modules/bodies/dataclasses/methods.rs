@@ -162,6 +162,107 @@ pub(super) struct ClassSpec {
     /// The last class whose instances read every field plainly (see
     /// [`reads_plainly`]).
     pub(super) plain_reads: RefCell<Option<PlainStamp>>,
+    /// How `__init__` stores each field on instances of the last class it
+    /// initialised (see [`InitWrites`]).
+    pub(super) init_writes: RefCell<Option<Rc<InitWrites>>>,
+}
+
+/// How a generated `__init__` stores each of its regular fields on an
+/// instance whose class is exactly `class`, valid while the class version and
+/// the global class epoch match the stamp (issue #3566).
+///
+/// It stands in for the `SetAttr` write caches the bytecode of CPython's
+/// generated `__init__` gets: each entry is the `attributes` domain's typed
+/// classification of `self.<name> = value` (or, for a frozen class,
+/// `object.__setattr__(self, '<name>', value)`), and the method-call cache of
+/// `self.__post_init__(...)`.
+pub(super) struct InitWrites {
+    class: Weak<RefCell<crate::value::PyClass>>,
+    version: u64,
+    epoch: u64,
+    /// One entry per [`InitSpec::fields`] element (`InitVar`s: `Generic`).
+    pub(super) stores: Vec<FieldStore>,
+    /// The plain Python function `self.__post_init__` binds while no
+    /// instance attribute shadows it; `None`: the generic lookup.  Weak: the
+    /// stamp proves it is still stored on the class.
+    pub(super) post_init: Option<Weak<UserFunction>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FieldStore {
+    /// An instance `__dict__` insert.
+    Dict,
+    /// `member_descriptor.__set__` of a `__slots__` member.
+    Slot(pyrust_core::MemberSlotId),
+    /// The full attribute-assignment protocol.
+    Generic,
+}
+
+impl InitWrites {
+    fn holds_for(&self, class: &ClassRc) -> bool {
+        self.class.as_ptr() == Rc::as_ptr(class)
+            && pyrust_core::class_cache_stamp_matches(
+                class.borrow().mutation_version.get(),
+                self.version,
+                self.epoch,
+            )
+    }
+}
+
+/// The current [`InitWrites`] of `spec` for `this`, an instance of `class`,
+/// resolving (and caching) it afresh when the cached one is stale.
+pub(super) fn init_writes(
+    this: &Value,
+    class: &ClassRc,
+    spec: &ClassSpec,
+    init: &InitSpec,
+) -> Option<Rc<InitWrites>> {
+    if let Some(writes) = spec.init_writes.borrow().as_ref()
+        && writes.holds_for(class)
+    {
+        return Some(Rc::clone(writes));
+    }
+    let (version, epoch) = pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+    let post_init = if init.has_post_init {
+        match crate::interpreter::read_method_cache_plan(this, "__post_init__") {
+            crate::interpreter::ReadMethodCachePlan::Class(value) => match value.kind() {
+                ValueKind::UserFunction(function) => Some(Rc::downgrade(function)),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let stores = init
+        .fields
+        .iter()
+        .map(|field| {
+            if field.initvar {
+                return FieldStore::Generic;
+            }
+            match crate::interpreter::instance_write_attribute_plan(
+                Rc::clone(class),
+                &field.name,
+                init.frozen,
+            ) {
+                crate::interpreter::WriteAttributeCachePlan::Instance(_) => FieldStore::Dict,
+                crate::interpreter::WriteAttributeCachePlan::Slot(_, slot) => {
+                    FieldStore::Slot(slot)
+                }
+                crate::interpreter::WriteAttributeCachePlan::Uncacheable => FieldStore::Generic,
+            }
+        })
+        .collect();
+    let writes = Rc::new(InitWrites {
+        class: Rc::downgrade(class),
+        version,
+        epoch,
+        stores,
+        post_init,
+    });
+    *spec.init_writes.borrow_mut() = Some(Rc::clone(&writes));
+    Some(writes)
 }
 
 /// `(class, class version, class epoch)`: as of that stamp, every regular
@@ -539,15 +640,14 @@ fn same_class(
 // __init__
 // ---------------------------------------------------------------------------
 
-pub(super) fn init_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let this = receiver(args);
-    let (function, spec) = resolve(interp, &this, Method::Init)?;
-    let Some(init) = spec.init.as_ref() else {
-        return Err(PyError::runtime(
-            "dataclasses: generated __init__ without a spec".to_string(),
-        ));
-    };
-    let sig = Sig {
+fn init_spec_of(spec: &ClassSpec) -> Result<&InitSpec> {
+    spec.init.as_ref().ok_or_else(|| {
+        PyError::runtime("dataclasses: generated __init__ without a spec".to_string())
+    })
+}
+
+fn init_sig(init: &InitSpec) -> Sig<'_, String> {
+    Sig {
         qualname: "",
         params: &init.params,
         posonly: 0,
@@ -556,18 +656,121 @@ pub(super) fn init_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
         kwonly: &init.kwonly,
         kwonly_required: &init.kwonly_required,
         var_kw: false,
-    };
-    let mut bound = bind_method(&function, sig, args)?;
+    }
+}
+
+pub(super) fn init_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::Init)?;
+    let init = init_spec_of(&spec)?;
+    let mut bound = bind_method(&function, init_sig(init), args)?;
     let this = bound.or_none(0);
-    let generation = generation()?;
+    init_body(interp, &spec, init, &this, |slot| bound.take(slot))?;
+    Ok(Value::none())
+}
+
+/// The [`crate::interpreter::NativeInitPlan`] of a generated `__init__`: a
+/// construction through the class's call-site plan runs the body directly on
+/// the new instance, without the dispatcher's MRO search (issue #3566).
+///
+/// The spec is held weakly: a call-site plan must not keep the class's field
+/// defaults alive.  While the plan is current its function, and therefore
+/// its registry entry and spec, are alive.
+#[derive(Debug)]
+struct InitPlan {
+    spec: Weak<ClassSpec>,
+}
+
+impl crate::interpreter::NativeInitPlan for InitPlan {
+    fn run(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<()> {
+        let Some(spec) = self.spec.upgrade() else {
+            // Unreachable while the plan is current; the dispatcher is
+            // always correct.
+            let mut full = Vec::with_capacity(args.len() + 1);
+            full.push(ExpandedCallArg {
+                name: None,
+                value: instance.clone(),
+            });
+            full.extend_from_slice(args);
+            return init_method(interp, &full).map(drop);
+        };
+        let init = init_spec_of(&spec)?;
+        // An all-positional call that supplies every required parameter
+        // binds each argument to its own slot; everything else (keywords,
+        // arity errors, required keyword-only parameters) takes the binder,
+        // which owns the diagnostics.
+        let supplied = args.len() + 1;
+        if supplied <= init.params.len()
+            && supplied + init.defaults >= init.params.len()
+            && !init.kwonly_required.contains(&true)
+            && args.iter().all(|arg| arg.name.is_none())
+        {
+            return init_body(interp, &spec, init, instance, |slot| {
+                (slot >= 1 && slot < supplied).then(|| args[slot - 1].value.clone())
+            });
+        }
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(ExpandedCallArg {
+            name: None,
+            value: instance.clone(),
+        });
+        full.extend_from_slice(args);
+        let function = Value::user_function(Rc::clone(function));
+        let mut bound = bind_method(&function, init_sig(init), &full)?;
+        let this = bound.or_none(0);
+        init_body(interp, &spec, init, &this, |slot| bound.take(slot))
+    }
+}
+
+/// Plans a generated `__init__` for class construction.
+pub(super) fn plan_init(
+    function: &Rc<UserFunction>,
+) -> Option<Rc<dyn crate::interpreter::NativeInitPlan>> {
+    let spec = generated_spec(&Value::user_function(Rc::clone(function)), Method::Init)?;
+    spec.init.as_ref()?;
+    Some(Rc::new(InitPlan {
+        spec: Rc::downgrade(&spec),
+    }))
+}
+
+/// Let class construction run generated `__init__`s through [`plan_init`].
+pub(super) fn install_init_planner() {
+    crate::interpreter::install_native_init_planner(INIT_FN, plan_init);
+}
+
+/// The body of a generated `__init__` on `this`, with `param(slot)` the
+/// argument bound to parameter slot `slot` (`None`: not passed).
+fn init_body(
+    interp: &mut Interpreter,
+    spec: &ClassSpec,
+    init: &InitSpec,
+    this: &Value,
+    mut param: impl FnMut(usize) -> Option<Value>,
+) -> Result<()> {
+    let mut generation: Option<Rc<super::support::Generation>> = None;
+    let writes = match this.kind() {
+        ValueKind::PyInstance(instance) => {
+            let class = Rc::clone(&instance.borrow().class);
+            init_writes(this, &class, spec, init).map(|writes| (Rc::clone(instance), writes))
+        }
+        _ => None,
+    };
     let mut initvar_args = Vec::new();
-    for field in &init.fields {
-        let param = field.slot.and_then(|slot| bound.take(slot));
+    for (index, field) in init.fields.iter().enumerate() {
+        let param = field.slot.and_then(&mut param);
         let value = if let Some(factory) = &field.factory {
+            let sentinel = match &generation {
+                Some(generation) => generation,
+                None => generation.insert(super::support::generation()?),
+            };
             match param {
-                Some(value) if !value.is_identical_to(&generation.has_default_factory) => {
-                    Some(value)
-                }
+                Some(value) if !value.is_identical_to(&sentinel.has_default_factory) => Some(value),
                 _ => Some(call(interp, factory.clone(), &[])?),
             }
         } else if field.init {
@@ -593,16 +796,54 @@ pub(super) fn init_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
         let Some(value) = value else {
             continue;
         };
-        if init.frozen {
-            object_setattr(interp, &this, &field.name, value)?;
-        } else {
-            set_attr(interp, &this, &field.name, value)?;
+        // A default factory may have run arbitrary code, so the plan is
+        // re-validated against the instance's current class at every store.
+        let store = writes
+            .as_ref()
+            .map_or(FieldStore::Generic, |(instance, writes)| {
+                if writes.holds_for(&instance.borrow().class) {
+                    writes.stores[index]
+                } else {
+                    FieldStore::Generic
+                }
+            });
+        match (store, &writes) {
+            (FieldStore::Dict, Some((instance, _))) => {
+                // The displaced value is dropped after the borrow ends.
+                let old = instance.borrow_mut().attrs.insert(&field.name, value);
+                drop(old);
+            }
+            (FieldStore::Slot(slot), Some((instance, _))) => {
+                let old = instance.borrow_mut().attrs.insert_member_slot(slot, value);
+                drop(old);
+            }
+            _ if init.frozen => object_setattr(interp, this, &field.name, value)?,
+            _ => set_attr(interp, this, &field.name, value)?,
         }
     }
     if init.has_post_init {
-        call_method(interp, &this, "__post_init__", &initvar_args)?;
+        // The method-call cache of `self.__post_init__(...)`: a plain Python
+        // function on the class, no instance attribute shadowing it.
+        let cached = writes.as_ref().and_then(|(instance, writes)| {
+            let instance = instance.borrow();
+            (writes.holds_for(&instance.class) && !instance.attrs.contains_key("__post_init__"))
+                .then(|| writes.post_init.as_ref()?.upgrade())
+                .flatten()
+        });
+        match cached {
+            Some(function) => {
+                let args: Vec<ExpandedCallArg> = initvar_args
+                    .into_iter()
+                    .map(|value| ExpandedCallArg { name: None, value })
+                    .collect();
+                interp.call_user_function_expanded(function, &args, std::slice::from_ref(this))?;
+            }
+            None => {
+                call_method(interp, this, "__post_init__", &initvar_args)?;
+            }
+        }
     }
-    Ok(Value::none())
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

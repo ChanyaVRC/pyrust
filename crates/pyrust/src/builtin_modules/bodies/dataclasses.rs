@@ -362,6 +362,8 @@ pub(crate) fn post_load_init(
         decorator_class: module_class(module, "_DataclassDecorator")?,
         signature_class: module_class(module, "_DataclassSignature")?,
     });
+    // Class construction runs generated `__init__`s directly (issue #3566).
+    methods::install_init_planner();
 
     let mut imports: Vec<(&str, Value)> = Vec::new();
     for name in [

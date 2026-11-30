@@ -241,12 +241,34 @@ pub(crate) fn write_attribute_cache_plan(target: &Value, name: &str) -> WriteAtt
         return WriteAttributeCachePlan::Uncacheable;
     };
     let class = Rc::clone(&instance.borrow().class);
-    let uses_default_setattr = lookup_class_attr(&class, "__setattr__").is_none_or(|value| {
-        crate::interpreter::value_is_canonical_slot(
-            &value,
-            crate::interpreter::CanonicalSlot::ObjectSetAttr,
-        )
-    });
+    instance_write_attribute_plan(class, name, false)
+}
+
+/// Classify a write of `name` on an instance whose class is exactly `class`,
+/// as [`write_attribute_cache_plan`] does for a completed `SetAttr`.
+///
+/// `via_object_setattr` classifies `object.__setattr__(instance, name, v)`
+/// instead of `instance.name = v`: the class's own `__setattr__` is then not
+/// consulted (a frozen `@dataclass` `__init__`, issue #3566).  The answer is
+/// valid while the class `mutation_version` and the global class epoch
+/// stamped by the caller are unchanged.  An `Instance` plan is exactly an
+/// instance-`__dict__` insert and a `Slot` plan exactly
+/// `member_descriptor.__set__`.
+pub(crate) fn instance_write_attribute_plan(
+    class: Rc<RefCell<PyClass>>,
+    name: &str,
+    via_object_setattr: bool,
+) -> WriteAttributeCachePlan {
+    if matches!(name, "__class__" | "__dict__" | "__weakref__") {
+        return WriteAttributeCachePlan::Uncacheable;
+    }
+    let uses_default_setattr = via_object_setattr
+        || lookup_class_attr(&class, "__setattr__").is_none_or(|value| {
+            crate::interpreter::value_is_canonical_slot(
+                &value,
+                crate::interpreter::CanonicalSlot::ObjectSetAttr,
+            )
+        });
     if !uses_default_setattr {
         return WriteAttributeCachePlan::Uncacheable;
     }
