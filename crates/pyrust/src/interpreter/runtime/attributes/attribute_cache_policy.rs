@@ -56,6 +56,10 @@ pub(crate) enum ReadAttributeCachePlan {
     Property(Value),
     /// Registered tuple item descriptor reading `instance[index]`.
     TupleItem(usize),
+    /// `Cls.name` on a plain-`type` class resolving to a plain value or a
+    /// `Regular` Python function, returned by `get_attr_class` unchanged
+    /// (#3568).
+    ClassObj(Value),
 }
 
 /// Resolution shape that a `CallMethod` inline cache may safely retain.
@@ -63,6 +67,98 @@ pub(crate) enum ReadMethodCachePlan {
     Uncacheable,
     Class(Value),
     NativeClassMethod(pyrust_builtins::classmethod::NativeClassMethodCachePlan),
+    /// `Base.f(o, x)`: a `Regular` Python function reached through a class
+    /// object (#3568).
+    ClassObjFunction(Value),
+}
+
+/// Names `get_attr_class` resolves through virtual `type` attributes, numeric
+/// tower descriptors, primitive-owned slot sentinels or fallbacks instead of
+/// returning the raw MRO entry.  A class-object cache never serves them.
+fn is_virtual_class_attr_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__class__"
+            | "__name__"
+            | "__qualname__"
+            | "__dict__"
+            | "__bases__"
+            | "__base__"
+            | "__mro__"
+            | "mro"
+            | "__subclasses__"
+            | "__annotations__"
+            | "__module__"
+            | "__doc__"
+            | "__hash__"
+            | "__repr__"
+            | "__str__"
+            | "__format__"
+            | "__eq__"
+            | "__ne__"
+            | "__lt__"
+            | "__le__"
+            | "__gt__"
+            | "__ge__"
+            | "__call__"
+            | "__getattr__"
+            | "__getattribute__"
+            | "real"
+            | "imag"
+            | "numerator"
+            | "denominator"
+            | "conjugate"
+    )
+}
+
+/// Classify `Cls.name` for the class-object inline cache (#3568).
+///
+/// Admitted only when `get_attr_class` is the identity on the MRO entry
+/// `value`: the metaclass is the built-in `type` (no metaclass `__getattr__`
+/// / `__getattribute__` / shadowing data descriptor), the class is an ordinary
+/// Python-level class (not a primitive, exception or `OrderedDict` descendant,
+/// whose attributes have builtin adapters), and `value` is a `Regular` Python
+/// function or a plain value.  Everything that goes through the descriptor
+/// protocol on class access (`classmethod`, `staticmethod`, `property`,
+/// `cached_property`, `__slots__` members, user `__get__` objects, namedtuple
+/// fields) stays on the generic path.
+fn class_obj_cache_value(class: &Rc<RefCell<PyClass>>, name: &str, value: Value) -> Option<Value> {
+    if is_virtual_class_attr_name(name) {
+        return None;
+    }
+    {
+        let borrowed = class.borrow();
+        let plain_metaclass = borrowed
+            .metatype
+            .as_ref()
+            .is_none_or(|meta| Rc::ptr_eq(meta, &type_class_singleton()));
+        if !plain_metaclass
+            || borrowed.canonical_tag.is_some()
+            || borrowed.builtin_exception_name.is_some()
+        {
+            return None;
+        }
+    }
+    if crate::interpreter::is_primitive_class(class)
+        || pyrust_builtins::ordered_mapping::owner(class).is_some()
+    {
+        return None;
+    }
+    match value.kind() {
+        ValueKind::UserFunction(function) if matches!(function.kind, UserFunctionKind::Regular) => {
+        }
+        ValueKind::UserFunction(_) | ValueKind::BuiltinFunction(_) => return None,
+        _ => {}
+    }
+    if !matches!(descriptor_cache_kind(&value), DescriptorCacheKind::Plain)
+        || is_data_descriptor(&value)
+        || is_non_data_descriptor(&value)
+        || pyrust_builtins::tuple_getter::index_of(&value).is_some()
+        || pyrust_builtins::member_descriptor::export_member_descriptor(&value).is_some()
+    {
+        return None;
+    }
+    Some(value)
 }
 
 /// Classify the result of a completed generic attribute lookup for cache fill.
@@ -87,9 +183,15 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         let Some(descriptor) = lookup_class_attr(class, name) else {
             return ReadAttributeCachePlan::Uncacheable;
         };
-        return pyrust_builtins::classmethod::native_class_method_cache_plan(&descriptor, class)
-            .map(ReadAttributeCachePlan::NativeClassMethod)
-            .unwrap_or(ReadAttributeCachePlan::Uncacheable);
+        if let Some(plan) =
+            pyrust_builtins::classmethod::native_class_method_cache_plan(&descriptor, class)
+        {
+            return ReadAttributeCachePlan::NativeClassMethod(plan);
+        }
+        return class_obj_cache_value(class, name, descriptor).map_or(
+            ReadAttributeCachePlan::Uncacheable,
+            ReadAttributeCachePlan::ClassObj,
+        );
     }
 
     let Some(instance) = target.as_py_instance_rc() else {
@@ -209,6 +311,15 @@ pub(crate) fn read_method_cache_plan(target: &Value, name: &str) -> ReadMethodCa
             ) || matches!(value.kind(), ValueKind::BuiltinFunction(_)) =>
         {
             ReadMethodCachePlan::Class(value)
+        }
+        ReadAttributeCachePlan::ClassObj(value)
+            if matches!(
+                value.kind(),
+                ValueKind::UserFunction(function)
+                    if matches!(function.kind, UserFunctionKind::Regular)
+            ) =>
+        {
+            ReadMethodCachePlan::ClassObjFunction(value)
         }
         _ => ReadMethodCachePlan::Uncacheable,
     }

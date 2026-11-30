@@ -58,7 +58,45 @@ impl Interpreter {
                     return;
                 }
             }
+            Some(AttrCacheEntry::ClassObjAttr(entry)) => {
+                if let ValueKind::PyClass(class) = obj_val.kind() {
+                    if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
+                        AttrCacheEntry::Megamorphic
+                    } else {
+                        let borrowed = class.borrow();
+                        let current = pyrust_core::class_cache_stamp_matches(
+                            borrowed.mutation_version.get(),
+                            entry.class_version,
+                            entry.epoch,
+                        ) && crate::bytecode::class_metaclass_ptr(&borrowed)
+                            == entry.metaclass_ptr
+                            && entry.value.upgrade_user_function().is_some();
+                        if current {
+                            // A valid entry the trampoline declined (arity,
+                            // hooks, `try` block): keep it rather than
+                            // refilling on every slow-path call.
+                            return;
+                        }
+                        AttrCacheEntry::Empty
+                    }
+                } else if obj_val.as_py_instance_rc().is_some() {
+                    AttrCacheEntry::Megamorphic
+                } else {
+                    return;
+                }
+            }
             None | Some(AttrCacheEntry::Empty) => match plan {
+                ReadMethodCachePlan::ClassObjFunction(function) => {
+                    let ValueKind::PyClass(class) = obj_val.kind() else {
+                        return;
+                    };
+                    let Some((class_version, epoch)) =
+                        pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())
+                    else {
+                        return;
+                    };
+                    AttrCacheEntry::class_obj_attr(class, class_version, epoch, &function)
+                }
                 ReadMethodCachePlan::Class(unbound_value) => {
                     let Some(inst_rc) = obj_val.as_py_instance_rc() else {
                         return;
@@ -255,6 +293,45 @@ impl Interpreter {
         buf.clear();
         self.call_arg_buf = buf;
         Ok(Some(r?))
+    }
+
+    /// Trampoline-resolution fast path for `Base.f(o, x)` (#3568): a
+    /// class-object receiver whose call site holds a valid `ClassObjAttr`
+    /// entry resolving to a `Regular` Python function.  The call is a plain
+    /// function call (no receiver is prepended), so the caller binds the call's
+    /// own arguments.  Pure resolution, like [`Self::resolve_method_cached`].
+    #[inline]
+    pub(super) fn resolve_class_function_cached(
+        &self,
+        regs: &RegSlice,
+        obj: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Option<Rc<UserFunction>> {
+        use crate::bytecode::AttrCacheEntry;
+        let ValueKind::PyClass(class) = regs[obj as usize].kind() else {
+            return None;
+        };
+        let cache = code.attr_cache.borrow();
+        let Some(AttrCacheEntry::ClassObjAttr(entry)) = cache.get(call_site_pc) else {
+            return None;
+        };
+        let borrowed = class.borrow();
+        let hit = Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+            && pyrust_core::class_cache_stamp_matches(
+                borrowed.mutation_version.get(),
+                entry.class_version,
+                entry.epoch,
+            )
+            && crate::bytecode::class_metaclass_ptr(&borrowed) == entry.metaclass_ptr;
+        if !hit {
+            return None;
+        }
+        let f = entry.value.upgrade_user_function()?;
+        // Names the function itself in a register (`self_bind`) need the
+        // plain-call binder; the tramp method entry does not model it.
+        (matches!(f.kind, pyrust_core::UserFunctionKind::Regular) && f.self_bind.is_none())
+            .then_some(f)
     }
 
     /// Trampoline-resolution fast path for `o.m(...)` (#2345).  On an inline-cache

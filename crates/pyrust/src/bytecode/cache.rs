@@ -9,6 +9,7 @@ mod storage;
 mod super_method;
 
 pub use attr::AttrCacheEntry;
+pub(crate) use attr::class_metaclass_ptr;
 pub use attr::{
     NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
 };
