@@ -349,6 +349,17 @@ impl Interpreter {
                 }
                 _ => {}
             }
+            // Attributes a native module stored on its own distinct function
+            // object (the `__wrapped__` of a `dataclasses`-generated
+            // `__repr__`).
+            if let Some(attrs) = function.attrs.borrow().as_ref().map(Rc::clone)
+                && let Some(value) = attrs
+                    .borrow()
+                    .as_dict()
+                    .and_then(|dict| dict.get(&crate::value::PyKey::str_from(name)).cloned())
+            {
+                return Ok(value);
+            }
         }
         if name == "__name__" {
             return Ok(Value::string(metadata.python_name()));
@@ -580,7 +591,24 @@ impl Interpreter {
                         "builtin_function_or_method",
                     ));
                 }
-                _ => {}
+                _ => {
+                    // A method object forwards other attributes to its
+                    // function: expose the attributes a native module stored
+                    // on its own function object (`obj.__repr__.__wrapped__`
+                    // of a `dataclasses`-generated `__repr__`).
+                    if let ValueKind::PyInstance(instance) = receiver.kind() {
+                        let class = Rc::clone(&instance.borrow().class);
+                        if let Some(function) = lookup_class_attr(&class, &method_name)
+                            && let Some(rc) = function.as_function_rc()
+                            && let Some(attrs) = rc.attrs.borrow().as_ref().map(Rc::clone)
+                            && let Some(value) = attrs.borrow().as_dict().and_then(|dict| {
+                                dict.get(&crate::value::PyKey::str_from(name)).cloned()
+                            })
+                        {
+                            return Ok(value);
+                        }
+                    }
+                }
             }
         }
         if name == "__call__"

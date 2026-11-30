@@ -1858,10 +1858,17 @@ def _is_non_user_defined_callable(obj):
     )
 
 
+def _has_native_signature(obj):
+    """A native callable that carries its own ``__signature__`` (the methods
+    the native ``dataclasses`` module generates) stands in for a Python
+    function."""
+    return _is_non_user_defined_callable(obj) and hasattr(obj, '__signature__')
+
+
 def _descriptor_get(descriptor, obj):
     if isclass(descriptor):
         return descriptor
-    if isfunction(descriptor):
+    if isfunction(descriptor) or _has_native_signature(descriptor):
         return _BoundFunction(descriptor, obj)
     get = getattr(type(descriptor), '__get__', _sentinel)
     if get is not _sentinel:
@@ -1879,7 +1886,9 @@ def _signature_get_user_defined_method(cls, method_name):
         meth = getattr(cls, method_name, None)
     else:
         meth = getattr_static(cls, method_name, None)
-    if meth is None or _is_non_user_defined_callable(meth):
+    if meth is None or (
+        _is_non_user_defined_callable(meth) and not _has_native_signature(meth)
+    ):
         return None
     if method_name != '__new__':
         meth = _descriptor_get(meth, cls)
@@ -2147,6 +2156,18 @@ def _signature_from_callable(obj, *,
         if skip_bound_arg:
             return _signature_bound_method(sig)
         else:
+            return sig
+
+    if _has_native_signature(obj):
+        # A native method bound to an instance forwards `__signature__` to its
+        # function, like a `types.MethodType`.
+        self_obj = getattr(obj, '__self__', None)
+        if self_obj is not None and not ismodule(self_obj):
+            sig = obj.__signature__
+            if not isinstance(sig, Signature) and callable(sig):
+                sig = sig()
+            if skip_bound_arg:
+                return _signature_bound_method(sig)
             return sig
 
     if follow_wrapper_chains:

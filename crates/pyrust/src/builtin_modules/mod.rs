@@ -33,7 +33,7 @@ use crate::value::Value;
 /// Build a fresh exec namespace dict for a built-in module's Python body file,
 /// pre-seeded with `__name__` set to the module's name.
 ///
-/// `inject_python_members` exec's a Python source (e.g. `dataclasses_py.py`) into a
+/// `inject_python_members` exec's a Python source (e.g. `decimal_py.py`) into a
 /// throwaway dict.  CPython's class machinery reads the global `__name__` to set
 /// `__module__` on classes defined in that source; without it every such class
 /// would report `__module__ == "__main__"` (issue #2801).  Seeding `__name__`
@@ -336,6 +336,7 @@ macro_rules! pyrust_builtin_modules {
                 "traceback" => return traceback::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
+                "dataclasses" => return dataclasses::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
@@ -576,6 +577,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| traceback::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
+        .or_else(|| dataclasses::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -648,10 +650,13 @@ pyrust_builtin_modules! {
     // `abc` (issues #2612, #3293): native Rust `ABCMeta`, `ABC`,
     // `abstractmethod`, … — no Python source is compiled at import.
     abc,
-    // `dataclasses` (issue #2610): `@dataclass`, `field`, `fields`, `asdict`,
-    // `astuple`, … are defined in `dataclasses_py.py` and injected by the
-    // `@inject` post-load hook; the native body is empty.
-    dataclasses @inject,
+    // `dataclasses` (issues #2610, #3554): 100% native Rust in
+    // `bodies/dataclasses.rs` (+ `bodies/dataclasses/`) — `@dataclass` and its
+    // generated methods, `field`, `Field`, `InitVar`, `KW_ONLY`, `MISSING`,
+    // `fields`, `asdict`, `astuple`, `make_dataclass`, `replace`; the module
+    // namespace is wired by its `post_load_init` hook, with no Python-source
+    // injection.
+    dataclasses,
     // `enum` (issues #2611, #3501): 100% native Rust in `bodies/enum_mod.rs`
     // (+ `bodies/enum/`) — `EnumType`, `Enum`, `IntEnum`, `StrEnum`, `Flag`,
     // `IntFlag`, `auto`, `verify`, … built by its `post_load_init` hook, with

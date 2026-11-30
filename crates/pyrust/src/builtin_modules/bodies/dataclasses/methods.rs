@@ -1,0 +1,828 @@
+//! The methods `@dataclass` adds to a class: `__init__`, `__repr__`,
+//! `__eq__`, the ordering methods, `__hash__`, the frozen `__setattr__` /
+//! `__delattr__`, and the `__getstate__` / `__setstate__` pair of frozen
+//! slotted classes.
+//!
+//! CPython generates each method with `exec` as a closure over the class's
+//! fields.  Here every generated method is its own function object (a fresh
+//! copy of one `_dataclass_fn.*` dispatcher) registered against a
+//! [`ClassSpec`] snapshot of what CPython's closure captured.  A dispatcher
+//! finds its spec through the receiver: the first class on `type(self)`'s
+//! MRO whose own `__dict__` entry for the method's name is a generated
+//! function of that kind.  This is the function attribute lookup would
+//! resolve, and `super()` calls from user overrides skip over the overriding
+//! class to the generated one, as they do in CPython.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use crate::ast::BinaryOp;
+use crate::error::{PyError, Result};
+use crate::interpreter::{
+    ExpandedCallArg, Interpreter, class_is_builtin_exception_subclass, is_custom_getattribute,
+    lookup_class_attr,
+};
+use crate::value::{PyInstance, UserFunction, Value, ValueKind};
+
+use super::args::{Sig, bind, type_error};
+use super::field::recursive_repr;
+use super::support::{
+    ClassRc, binary, call, call_builtin, call_method, class_of, generation, mro_classes,
+    object_setattr, own_class_attr, repr_of, set_attr, text_of, type_of,
+};
+
+/// Registry names of the generated-method dispatchers.
+pub(super) const INIT_FN: &str = "dataclasses._dataclass_fn.__init__";
+pub(super) const REPR_FN: &str = "dataclasses._dataclass_fn.__repr__";
+pub(super) const REPR_INNER_FN: &str = "dataclasses._dataclass_fn._repr_inner";
+pub(super) const EQ_FN: &str = "dataclasses._dataclass_fn.__eq__";
+pub(super) const LT_FN: &str = "dataclasses._dataclass_fn.__lt__";
+pub(super) const LE_FN: &str = "dataclasses._dataclass_fn.__le__";
+pub(super) const GT_FN: &str = "dataclasses._dataclass_fn.__gt__";
+pub(super) const GE_FN: &str = "dataclasses._dataclass_fn.__ge__";
+pub(super) const HASH_FN: &str = "dataclasses._dataclass_fn.__hash__";
+pub(super) const SETATTR_FN: &str = "dataclasses._dataclass_fn.__setattr__";
+pub(super) const DELATTR_FN: &str = "dataclasses._dataclass_fn.__delattr__";
+pub(super) const GETSTATE_FN: &str = "dataclasses._dataclass_fn._dataclass_getstate";
+pub(super) const SETSTATE_FN: &str = "dataclasses._dataclass_fn._dataclass_setstate";
+
+/// The kind of a generated method.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Method {
+    Init,
+    Repr,
+    /// The function `__repr__.__wrapped__` refers to.
+    ReprInner,
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Hash,
+    SetAttr,
+    DelAttr,
+}
+
+impl Method {
+    /// The class attribute the method is installed under.
+    pub(super) fn attr_name(self) -> &'static str {
+        match self {
+            Method::Init => "__init__",
+            Method::Repr | Method::ReprInner => "__repr__",
+            Method::Eq => "__eq__",
+            Method::Lt => "__lt__",
+            Method::Le => "__le__",
+            Method::Gt => "__gt__",
+            Method::Ge => "__ge__",
+            Method::Hash => "__hash__",
+            Method::SetAttr => "__setattr__",
+            Method::DelAttr => "__delattr__",
+        }
+    }
+
+    fn registry_name(self) -> &'static str {
+        match self {
+            Method::Init => INIT_FN,
+            Method::Repr => REPR_FN,
+            Method::ReprInner => REPR_INNER_FN,
+            Method::Eq => EQ_FN,
+            Method::Lt => LT_FN,
+            Method::Le => LE_FN,
+            Method::Gt => GT_FN,
+            Method::Ge => GE_FN,
+            Method::Hash => HASH_FN,
+            Method::SetAttr => SETATTR_FN,
+            Method::DelAttr => DELATTR_FN,
+        }
+    }
+
+    /// The comparison operator of `__eq__` and the ordering methods.
+    fn operator(self) -> Option<BinaryOp> {
+        match self {
+            Method::Eq => Some(BinaryOp::Eq),
+            Method::Lt => Some(BinaryOp::Lt),
+            Method::Le => Some(BinaryOp::Le),
+            Method::Gt => Some(BinaryOp::Gt),
+            Method::Ge => Some(BinaryOp::Ge),
+            _ => None,
+        }
+    }
+
+    /// The ordering methods in CPython's installation order.
+    pub(super) const ORDER: [Method; 4] = [Method::Lt, Method::Le, Method::Gt, Method::Ge];
+}
+
+/// One field `__init__` initialises (a regular field or an `InitVar`
+/// pseudo-field), as `_init_fn` captured it.
+pub(super) struct InitField {
+    pub(super) name: String,
+    /// The annotation (`__init__.__annotations__[name]`).
+    pub(super) ty: Value,
+    pub(super) initvar: bool,
+    pub(super) init: bool,
+    /// The default value (`None`: `MISSING`).
+    pub(super) default: Option<Value>,
+    /// The default factory (`None`: `MISSING`).
+    pub(super) factory: Option<Value>,
+    /// The argument slot of an `init` field in the bound arguments.
+    pub(super) slot: Option<usize>,
+}
+
+/// What a generated `__init__` closes over.
+pub(super) struct InitSpec {
+    /// `self` (or `__dataclass_self__` when a field is called `self`)
+    /// followed by the positional parameters.
+    pub(super) params: Vec<String>,
+    /// How many trailing positional parameters have defaults.
+    pub(super) defaults: usize,
+    pub(super) kwonly: Vec<String>,
+    pub(super) kwonly_required: Vec<bool>,
+    /// Every regular and `InitVar` field, in field order.
+    pub(super) fields: Vec<InitField>,
+    pub(super) frozen: bool,
+    pub(super) has_post_init: bool,
+    pub(super) slots: bool,
+}
+
+/// The snapshot of one `_process_class` call that its generated methods
+/// share.
+pub(super) struct ClassSpec {
+    /// The class `_process_class` received (the frozen methods' `cls`).
+    pub(super) class: Weak<RefCell<crate::value::PyClass>>,
+    /// The generated functions' `__module__`: the `__name__` of the class's
+    /// module (`None` when `cls.__module__` is not in `sys.modules`).
+    pub(super) module: Value,
+    pub(super) init: Option<InitSpec>,
+    pub(super) repr_fields: Vec<String>,
+    pub(super) compare_fields: Vec<String>,
+    pub(super) hash_fields: Vec<String>,
+    /// The regular fields (`fields` of the frozen `__setattr__` check).
+    pub(super) frozen_fields: Vec<String>,
+    /// The last class whose instances read every field plainly (see
+    /// [`reads_plainly`]).
+    pub(super) plain_reads: RefCell<Option<PlainStamp>>,
+}
+
+/// `(class, class version, class epoch)`: as of that stamp, every regular
+/// field of a [`ClassSpec`] reads straight from the instance `__dict__` on
+/// instances of `class`.
+pub(super) type PlainStamp = (Weak<RefCell<crate::value::PyClass>>, u64, u64);
+
+struct Entry {
+    function: Weak<UserFunction>,
+    method: Method,
+    spec: Rc<ClassSpec>,
+}
+
+// Per-interpreter state (`gil_local!`):
+// (a) Why: a generated method is a native function object shared by no
+//     other class; its dispatcher needs the fields the CPython closure
+//     captured.  The registry maps each generated function object to that
+//     snapshot without exposing it in the class `__dict__`.
+// (b) Each interpreter (GIL context) has its own registry.  Entries are keyed
+//     by the function allocation and hold it weakly; dead entries are pruned
+//     as the registry grows, so classes of one interpreter never see another
+//     interpreter's entries.
+pyrust_core::gil_local! {
+    static GENERATED: RefCell<HashMap<usize, Entry>> = RefCell::new(HashMap::new());
+    static PRUNE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(64) };
+}
+
+fn register(function: &Rc<UserFunction>, method: Method, spec: &Rc<ClassSpec>) {
+    GENERATED.with(|generated| {
+        let mut generated = generated.borrow_mut();
+        let limit = PRUNE_AT.with(std::cell::Cell::get);
+        if generated.len() >= limit {
+            generated.retain(|_, entry| entry.function.strong_count() > 0);
+            PRUNE_AT.with(|cell| cell.set((generated.len() * 2).max(64)));
+        }
+        generated.insert(
+            Rc::as_ptr(function) as usize,
+            Entry {
+                function: Rc::downgrade(function),
+                method,
+                spec: Rc::clone(spec),
+            },
+        );
+    });
+}
+
+/// The spec of `value` when it is a generated function of kind `method`.
+fn generated_spec(value: &Value, method: Method) -> Option<Rc<ClassSpec>> {
+    let function = value.as_function_rc()?;
+    GENERATED.with(|generated| {
+        let generated = generated.borrow();
+        let entry = generated.get(&(Rc::as_ptr(function) as usize))?;
+        let alive = entry
+            .function
+            .upgrade()
+            .is_some_and(|live| Rc::ptr_eq(&live, function));
+        (alive && entry.method == method).then(|| Rc::clone(&entry.spec))
+    })
+}
+
+/// Whether `value` is a generated `__init__` (used by the `__doc__`
+/// signature) and its spec.
+pub(super) fn generated_init_spec(value: &Value) -> Option<Rc<ClassSpec>> {
+    generated_spec(value, Method::Init)
+}
+
+/// A fresh generated function of kind `method`, presented as `name` /
+/// `qualname`.
+///
+/// Like CPython's generated function it reports the class's module as
+/// `__module__`; its `__signature__` is a factory `inspect` calls to build
+/// the `inspect.Signature` CPython derives from the function's code.
+pub(super) fn make_method(
+    method: Method,
+    name: &str,
+    qualname: &str,
+    spec: &Rc<ClassSpec>,
+) -> Result<Value> {
+    let function = Value::fresh_builtin_function(method.registry_name());
+    if let Some(rc) = function.as_function_rc() {
+        rc.set_user_name(name.to_string());
+        rc.set_user_qualname(qualname.to_string());
+        register(rc, method, spec);
+    }
+    let class = generation()?.signature_class.clone();
+    let factory = Value::py_instance(Rc::new(RefCell::new(crate::value::PyInstance {
+        class,
+        attrs: crate::value::InstanceAttrs::new(),
+    })));
+    crate::builtin_modules::macros::native_state::set_native_state(
+        &factory,
+        SignatureState {
+            spec: Rc::clone(spec),
+            method,
+        },
+    )?;
+    add_function_attrs(
+        &function,
+        vec![
+            ("__module__", spec.module.clone()),
+            ("__signature__", factory),
+        ],
+    )?;
+    Ok(function)
+}
+
+/// What a generated function's `__signature__` factory describes.
+pub(super) struct SignatureState {
+    spec: Rc<ClassSpec>,
+    method: Method,
+}
+
+const SIGNATURE_TYPE: &str = "dataclasses._DataclassSignature";
+
+/// `function.__signature__()`: the `inspect.Signature` of a generated
+/// method, as `inspect.signature` reports it for CPython's function.
+pub(super) fn signature_call(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = args
+        .first()
+        .map(|arg| arg.value.clone())
+        .unwrap_or_else(Value::none);
+    if args.len() != 1 || args.iter().any(|arg| arg.name.is_some()) {
+        return Err(type_error("__signature__() takes no arguments".to_string()));
+    }
+    let (spec, method) = crate::builtin_modules::macros::native_state::with_native_state(
+        &this,
+        SIGNATURE_TYPE,
+        |state: &SignatureState| Ok((Rc::clone(&state.spec), state.method)),
+    )?;
+    let inspect = interp.load_module("inspect")?;
+    let parameter = interp.get_attr(&inspect, "Parameter")?;
+    let signature = interp.get_attr(&inspect, "Signature")?;
+    let positional = interp.get_attr(&parameter, "POSITIONAL_OR_KEYWORD")?;
+    let keyword_only = interp.get_attr(&parameter, "KEYWORD_ONLY")?;
+    let plain = |names: &[&str]| -> Vec<(String, Value, Option<Value>, Option<Value>)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), positional.clone(), None, None))
+            .collect()
+    };
+    let generation = generation()?;
+    let (params, returns_none) = match method {
+        Method::Init => {
+            let Some(init) = spec.init.as_ref() else {
+                return Err(PyError::runtime(
+                    "dataclasses: generated __init__ without a spec".to_string(),
+                ));
+            };
+            let mut params = vec![(init.params[0].clone(), positional.clone(), None, None)];
+            let describe = |name: &String, kind: &Value| {
+                let field = init.fields.iter().find(|f| f.name == *name);
+                let default = field.and_then(|f| match (&f.default, &f.factory) {
+                    (Some(default), _) => Some(default.clone()),
+                    (None, Some(_)) => Some(generation.has_default_factory.clone()),
+                    (None, None) => None,
+                });
+                let annotation = field.map(|f| f.ty.clone());
+                (name.clone(), kind.clone(), default, annotation)
+            };
+            params.extend(
+                init.params[1..]
+                    .iter()
+                    .map(|name| describe(name, &positional)),
+            );
+            params.extend(init.kwonly.iter().map(|name| describe(name, &keyword_only)));
+            (params, true)
+        }
+        Method::Repr | Method::ReprInner | Method::Hash => (plain(&["self"]), false),
+        Method::Eq | Method::Lt | Method::Le | Method::Gt | Method::Ge => {
+            (plain(&["self", "other"]), false)
+        }
+        Method::SetAttr => (plain(&["self", "name", "value"]), false),
+        Method::DelAttr => (plain(&["self", "name"]), false),
+    };
+    let mut parameters = Vec::with_capacity(params.len());
+    for (name, kind, default, annotation) in params {
+        let mut keywords = Vec::new();
+        if let Some(default) = default {
+            keywords.push(("default", default));
+        }
+        if let Some(annotation) = annotation {
+            keywords.push(("annotation", annotation));
+        }
+        parameters.push(super::support::call_kw(
+            interp,
+            parameter.clone(),
+            &[Value::string(name), kind],
+            &keywords,
+        )?);
+    }
+    let keywords: Vec<(&str, Value)> = if returns_none {
+        vec![("return_annotation", Value::none())]
+    } else {
+        Vec::new()
+    };
+    super::support::call_kw(interp, signature, &[Value::list(parameters)], &keywords)
+}
+
+/// The generated function that handles a call of kind `method` on `this`,
+/// and its spec.
+fn resolve(
+    interp: &mut Interpreter,
+    this: &Value,
+    method: Method,
+) -> Result<(Value, Rc<ClassSpec>)> {
+    let wanted = if method == Method::ReprInner {
+        Method::Repr
+    } else {
+        method
+    };
+    let name = method.attr_name();
+    if let Some(class) = class_of(this) {
+        if let Some(value) = own_class_attr(&class, name)
+            && let Some(spec) = generated_spec(&value, wanted)
+        {
+            return Ok((value, spec));
+        }
+        for base in mro_classes(interp, &class)?.iter().skip(1) {
+            if let Some(value) = own_class_attr(base, name)
+                && let Some(spec) = generated_spec(&value, wanted)
+            {
+                return Ok((value, spec));
+            }
+        }
+    }
+    Err(type_error(format!(
+        "{name}() requires an instance of the dataclass that defines it, not '{}'",
+        crate::interpreter::value_type_name_str(this)
+    )))
+}
+
+fn qualname_of(function: &Value) -> String {
+    function
+        .as_function_rc()
+        .map(|rc| rc.effective_qualname())
+        .unwrap_or_default()
+}
+
+fn receiver(args: &[ExpandedCallArg]) -> Value {
+    args.iter()
+        .find(|arg| arg.name.is_none())
+        .map(|arg| arg.value.clone())
+        .unwrap_or_else(Value::none)
+}
+
+/// Bind `args` to a generated method's signature.  Its `TypeError`s name the
+/// function's current `__qualname__`, which is only built when binding fails
+/// (rebinding then reproduces the same error with that name).
+fn bind_method<S: AsRef<str>>(
+    function: &Value,
+    sig: Sig<'_, S>,
+    args: &[ExpandedCallArg],
+) -> Result<super::args::Bound> {
+    if let Ok(bound) = bind(&sig, args) {
+        return Ok(bound);
+    }
+    let qualname = qualname_of(function);
+    bind(
+        &Sig {
+            qualname: &qualname,
+            ..sig
+        },
+        args,
+    )
+}
+
+fn bind_plain(
+    function: &Value,
+    params: &[&str],
+    args: &[ExpandedCallArg],
+) -> Result<super::args::Bound> {
+    let sig = Sig {
+        qualname: "",
+        params,
+        posonly: 0,
+        defaults: 0,
+        var_pos: false,
+        kwonly: &[],
+        kwonly_required: &[],
+        var_kw: false,
+    };
+    bind_method(function, sig, args)
+}
+
+/// Whether `this.<field>` on an instance of `class` is a plain read of the
+/// instance `__dict__` for every regular field of `spec`: no custom
+/// `__getattribute__`, no built-in exception slots, and no class attribute of
+/// a field's name other than an immutable scalar default (which cannot be a
+/// data descriptor).  The answer is cached on the spec against the class
+/// version and the global class epoch; it stands in for the attribute caches
+/// the bytecode of CPython's generated methods gets.
+fn reads_plainly(class: &ClassRc, spec: &ClassSpec) -> bool {
+    let version = class.borrow().mutation_version.get();
+    if let Some((cached, v, e)) = spec.plain_reads.borrow().as_ref()
+        && cached.as_ptr() == Rc::as_ptr(class)
+        && pyrust_core::class_cache_stamp_matches(version, *v, *e)
+    {
+        return true;
+    }
+    let scalar = |value: &Value| {
+        matches!(
+            value.kind(),
+            ValueKind::None
+                | ValueKind::Bool(_)
+                | ValueKind::Int(_)
+                | ValueKind::BigInt(_)
+                | ValueKind::Float(_)
+                | ValueKind::Str(_)
+        )
+    };
+    let plain = lookup_class_attr(class, "__getattribute__")
+        .is_none_or(|value| !is_custom_getattribute(&value))
+        && !class_is_builtin_exception_subclass(class, "BaseException")
+        && spec.frozen_fields.iter().all(|name| {
+            !(name.starts_with("__") && name.ends_with("__"))
+                && lookup_class_attr(class, name).is_none_or(|value| scalar(&value))
+        });
+    if plain && let Some((v, e)) = pyrust_core::class_cache_stamp(version) {
+        *spec.plain_reads.borrow_mut() = Some((Rc::downgrade(class), v, e));
+    }
+    plain
+}
+
+/// The instance behind `value` when its fields read plainly.
+fn plain_instance(value: &Value, spec: &ClassSpec) -> Option<Rc<RefCell<PyInstance>>> {
+    let ValueKind::PyInstance(instance) = value.kind() else {
+        return None;
+    };
+    let class = Rc::clone(&instance.borrow().class);
+    reads_plainly(&class, spec).then(|| Rc::clone(instance))
+}
+
+/// `(this.a, this.b, ...)`.
+fn field_tuple(
+    interp: &mut Interpreter,
+    this: &Value,
+    names: &[String],
+    spec: &ClassSpec,
+) -> Result<Value> {
+    let mut items = Vec::with_capacity(names.len());
+    let plain = plain_instance(this, spec);
+    for name in names {
+        let value = plain
+            .as_ref()
+            .and_then(|instance| instance.borrow().attrs.get_cloned(name));
+        items.push(match value {
+            Some(value) => value,
+            None => interp.get_attr(this, name)?,
+        });
+    }
+    Ok(Value::tuple(items))
+}
+
+/// `other.__class__ is self.__class__`, evaluated in the source's order.
+fn same_class(
+    interp: &mut Interpreter,
+    this: &Value,
+    other: &Value,
+    spec: &ClassSpec,
+) -> Result<bool> {
+    // Two instances of one class whose `__getattribute__` is `object`'s:
+    // both `__class__` reads are that class and have no side effects.
+    if let (Some(instance), ValueKind::PyInstance(other_instance)) =
+        (plain_instance(this, spec), other.kind())
+        && Rc::ptr_eq(&instance.borrow().class, &other_instance.borrow().class)
+    {
+        return Ok(true);
+    }
+    let other_class = interp.get_attr(other, "__class__")?;
+    let self_class = interp.get_attr(this, "__class__")?;
+    Ok(other_class.is_identical_to(&self_class))
+}
+
+// ---------------------------------------------------------------------------
+// __init__
+// ---------------------------------------------------------------------------
+
+pub(super) fn init_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::Init)?;
+    let Some(init) = spec.init.as_ref() else {
+        return Err(PyError::runtime(
+            "dataclasses: generated __init__ without a spec".to_string(),
+        ));
+    };
+    let sig = Sig {
+        qualname: "",
+        params: &init.params,
+        posonly: 0,
+        defaults: init.defaults,
+        var_pos: false,
+        kwonly: &init.kwonly,
+        kwonly_required: &init.kwonly_required,
+        var_kw: false,
+    };
+    let mut bound = bind_method(&function, sig, args)?;
+    let this = bound.or_none(0);
+    let generation = generation()?;
+    let mut initvar_args = Vec::new();
+    for field in &init.fields {
+        let param = field.slot.and_then(|slot| bound.take(slot));
+        let value = if let Some(factory) = &field.factory {
+            match param {
+                Some(value) if !value.is_identical_to(&generation.has_default_factory) => {
+                    Some(value)
+                }
+                _ => Some(call(interp, factory.clone(), &[])?),
+            }
+        } else if field.init {
+            param.or_else(|| field.default.clone())
+        } else if init.slots {
+            field.default.clone()
+        } else {
+            None
+        };
+        if field.initvar {
+            if init.has_post_init {
+                if field.init {
+                    initvar_args.push(value.unwrap_or_else(Value::none));
+                } else {
+                    return Err(PyError::named(
+                        "NameError",
+                        format!("name '{}' is not defined", field.name),
+                    ));
+                }
+            }
+            continue;
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        if init.frozen {
+            object_setattr(interp, &this, &field.name, value)?;
+        } else {
+            set_attr(interp, &this, &field.name, value)?;
+        }
+    }
+    if init.has_post_init {
+        call_method(interp, &this, "__post_init__", &initvar_args)?;
+    }
+    Ok(Value::none())
+}
+
+// ---------------------------------------------------------------------------
+// __repr__
+// ---------------------------------------------------------------------------
+
+fn repr_body(interp: &mut Interpreter, this: &Value, spec: &ClassSpec) -> Result<Value> {
+    let class = interp.get_attr(this, "__class__")?;
+    let qualname = interp.get_attr(&class, "__qualname__")?;
+    let mut text = String::from("(");
+    for (i, name) in spec.repr_fields.iter().enumerate() {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        let value = interp.get_attr(this, name)?;
+        text.push_str(name);
+        text.push('=');
+        text.push_str(&repr_of(interp, &value)?);
+    }
+    text.push(')');
+    match qualname.as_str() {
+        Some(prefix) => Ok(Value::string(format!("{prefix}{text}"))),
+        None => binary(interp, &qualname, BinaryOp::Add, &Value::string(text)),
+    }
+}
+
+/// The `_recursive_repr` wrapper installed as `__repr__`.
+pub(super) fn repr_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::Repr)?;
+    let mut bound = bind_plain(&function, &["self"], args)?;
+    let this = bound.or_none(0);
+    let key = Rc::as_ptr(&spec) as usize;
+    recursive_repr(interp, key, &this.clone(), |interp| {
+        repr_body(interp, &this, &spec)
+    })
+}
+
+/// The function the `__repr__` wrapper wraps (`__repr__.__wrapped__`).
+pub(super) fn repr_inner_method(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let this = receiver(args);
+    let (_, spec) = resolve(interp, &this, Method::ReprInner)?;
+    let sig = Sig {
+        qualname: "__create_fn__.<locals>.__repr__",
+        params: &["self"],
+        posonly: 0,
+        defaults: 0,
+        var_pos: false,
+        kwonly: &[],
+        kwonly_required: &[],
+        var_kw: false,
+    };
+    let mut bound = bind(&sig, args)?;
+    let this = bound.or_none(0);
+    repr_body(interp, &this, &spec)
+}
+
+// ---------------------------------------------------------------------------
+// __eq__ and the ordering methods
+// ---------------------------------------------------------------------------
+
+/// `if other.__class__ is self.__class__: return self_tuple <op> other_tuple`
+/// / `return NotImplemented`.
+pub(super) fn compare_method(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    method: Method,
+) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, method)?;
+    let mut bound = bind_plain(&function, &["self", "other"], args)?;
+    let this = bound.or_none(0);
+    let other = bound.or_none(1);
+    if !same_class(interp, &this, &other, &spec)? {
+        return Ok(Value::not_implemented());
+    }
+    let mine = field_tuple(interp, &this, &spec.compare_fields, &spec)?;
+    let theirs = field_tuple(interp, &other, &spec.compare_fields, &spec)?;
+    let op = method.operator().unwrap_or(BinaryOp::Eq);
+    binary(interp, &mine, op, &theirs)
+}
+
+// ---------------------------------------------------------------------------
+// __hash__
+// ---------------------------------------------------------------------------
+
+pub(super) fn hash_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::Hash)?;
+    let mut bound = bind_plain(&function, &["self"], args)?;
+    let this = bound.or_none(0);
+    let items = field_tuple(interp, &this, &spec.hash_fields, &spec)?;
+    call_builtin(interp, "hash", &[items])
+}
+
+// ---------------------------------------------------------------------------
+// Frozen __setattr__ / __delattr__
+// ---------------------------------------------------------------------------
+
+/// `type(self) is cls or name in {<field names>}`.
+fn frozen_guard(spec: &ClassSpec, this: &Value, name: &Value) -> bool {
+    let is_cls = match (spec.class.upgrade(), type_of(this).kind()) {
+        (Some(cls), ValueKind::PyClass(own)) => Rc::ptr_eq(&cls, own),
+        _ => false,
+    };
+    is_cls || text_of(name).is_some_and(|name| spec.frozen_fields.contains(&name))
+}
+
+/// `super(cls, self)`.
+fn super_of(spec: &ClassSpec, this: &Value) -> Result<Value> {
+    let not_subtype = || type_error("super(type, obj): obj must be an instance or subtype of type");
+    let cls: ClassRc = spec.class.upgrade().ok_or_else(not_subtype)?;
+    let ValueKind::PyInstance(instance) = this.kind() else {
+        return Err(not_subtype());
+    };
+    let instance = Rc::clone(instance);
+    let own = Rc::clone(&instance.borrow().class);
+    if !crate::interpreter::class_is_subclass_of(&own, &cls) {
+        return Err(not_subtype());
+    }
+    Ok(Value::super_proxy(cls, instance))
+}
+
+fn frozen_error(interp: &mut Interpreter, verb: &str, name: &Value) -> Result<PyError> {
+    let text = repr_of(interp, name)?;
+    let class = generation()?.frozen_error.clone();
+    Ok(PyError::class(class, format!("cannot {verb} field {text}")))
+}
+
+pub(super) fn setattr_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::SetAttr)?;
+    let mut bound = bind_plain(&function, &["self", "name", "value"], args)?;
+    let this = bound.or_none(0);
+    let name = bound.or_none(1);
+    let value = bound.or_none(2);
+    if frozen_guard(&spec, &this, &name) {
+        return Err(frozen_error(interp, "assign to", &name)?);
+    }
+    let proxy = super_of(&spec, &this)?;
+    call_method(interp, &proxy, "__setattr__", &[name, value])?;
+    Ok(Value::none())
+}
+
+pub(super) fn delattr_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::DelAttr)?;
+    let mut bound = bind_plain(&function, &["self", "name"], args)?;
+    let this = bound.or_none(0);
+    let name = bound.or_none(1);
+    if frozen_guard(&spec, &this, &name) {
+        return Err(frozen_error(interp, "delete", &name)?);
+    }
+    let proxy = super_of(&spec, &this)?;
+    call_method(interp, &proxy, "__delattr__", &[name])?;
+    Ok(Value::none())
+}
+
+// ---------------------------------------------------------------------------
+// __getstate__ / __setstate__ of frozen slotted classes
+// ---------------------------------------------------------------------------
+
+/// `_dataclass_getstate(self)`: `[getattr(self, f.name) for f in fields(self)]`.
+pub(super) fn getstate(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&super::args::GETSTATE, args)?;
+    let this = bound.or_none(0);
+    let mut state = Vec::new();
+    for field in super::convert::fields_of(interp, &this)? {
+        let name = interp.get_attr(&field, "name")?;
+        let name = super::support::str_of(interp, &name)?;
+        state.push(interp.get_attr(&this, &name)?);
+    }
+    Ok(Value::list(state))
+}
+
+/// `_dataclass_setstate(self, state)`: `object.__setattr__` each field.
+pub(super) fn setstate(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&super::args::SETSTATE, args)?;
+    let this = bound.or_none(0);
+    let state = bound.or_none(1);
+    let fields = super::convert::fields_of(interp, &this)?;
+    let values = interp.collect_iterable(&state)?;
+    for (field, value) in fields.iter().zip(values) {
+        let name = interp.get_attr(field, "name")?;
+        let name = super::support::str_of(interp, &name)?;
+        object_setattr(interp, &this, &name, value)?;
+    }
+    Ok(Value::none())
+}
+
+/// A per-class `_dataclass_getstate` / `_dataclass_setstate` function
+/// object that binds as a method.
+pub(super) fn state_function(registry_name: &'static str, name: &str) -> Value {
+    let function = Value::fresh_builtin_function(registry_name);
+    if let Some(rc) = function.as_function_rc() {
+        rc.set_user_name(name.to_string());
+        rc.set_user_qualname(name.to_string());
+    }
+    function
+}
+
+/// Store function attributes CPython's generated function carries (the
+/// `__wrapped__` that `functools.wraps` sets on the `__repr__` wrapper, the
+/// `__defaults__` / `__kwdefaults__` / `__annotations__` of `__init__`) on
+/// the native function object.
+pub(super) fn add_function_attrs(function: &Value, attrs: Vec<(&str, Value)>) -> Result<()> {
+    let Some(function) = function.as_function_rc() else {
+        return Ok(());
+    };
+    let dict = function
+        .attrs
+        .borrow_mut()
+        .get_or_insert_with(|| Rc::new(RefCell::new(super::support::new_dict())))
+        .borrow()
+        .clone();
+    for (name, value) in attrs {
+        dict.dict_insert(crate::value::PyKey::str_from(name), value)?;
+    }
+    Ok(())
+}
