@@ -642,6 +642,22 @@ pub(crate) struct EnumerateElementCursor {
     pub(crate) inner: EnumerateInnerCursor,
 }
 
+/// Loop cursor for a non-strict two-source `zip(...)` over unguarded built-in
+/// element cursors.
+///
+/// Holds the cells the zip object and its two sources already own, so the
+/// sources' positions and the zip's `done`/`count` stay shared with any alias
+/// exactly as on the generic adapter path.
+#[derive(Clone)]
+pub(crate) struct ZipPairCursor {
+    /// The `zip` object's own state cell.
+    pub(crate) zip: Rc<GeneratorCell>,
+    /// The first source's `NativeIterFrame` cell.
+    pub(crate) first: Rc<GeneratorCell>,
+    /// The second source's `NativeIterFrame` cell.
+    pub(crate) second: Rc<GeneratorCell>,
+}
+
 /// The inner iterator cell an [`EnumerateElementCursor`] steps.
 ///
 /// Each variant names the concrete state the cell was proven to hold when the

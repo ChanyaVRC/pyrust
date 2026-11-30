@@ -79,6 +79,26 @@ impl Value {
         }
     }
 
+    /// Build a 2-tuple from owned items without an intermediate `Vec`
+    /// (same inline `SmallTuple2` representation as [`Value::tuple`]).
+    #[inline]
+    pub fn tuple_pair(a: Value, b: Value) -> Self {
+        Value::opaque(Opaque::SmallTuple2 {
+            items: [a, b],
+            obj_id: next_obj_id(),
+        })
+    }
+
+    /// Build a 3-tuple from owned items without an intermediate `Vec`
+    /// (same inline `SmallTuple3` representation as [`Value::tuple`]).
+    #[inline]
+    pub fn tuple_triple(a: Value, b: Value, c: Value) -> Self {
+        Value::opaque(Opaque::SmallTuple3 {
+            items: [a, b, c],
+            obj_id: next_obj_id(),
+        })
+    }
+
     /// Build a tuple by cloning `items`, without the intermediate `Vec` that
     /// [`Value::tuple`] needs for the empty and 1- to 3-element shapes
     /// (#3422): those go straight to the shared empty singleton or the inline

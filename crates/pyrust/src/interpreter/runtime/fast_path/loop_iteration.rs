@@ -276,6 +276,12 @@ fn advance_loop_fast_state_slow(
                 None => LoopFastOutcome::Exhausted,
             }
         }
+        IterState::ZipPair(cursor) => {
+            match crate::interpreter::iteration::advance_zip_pair_elements(cursor) {
+                Some((first, second)) => advanced_pair!(first, second),
+                None => LoopFastOutcome::Exhausted,
+            }
+        }
         IterState::Range { .. } | IterState::ValueIndexed { .. } | IterState::UserDefined(_) => {
             unreachable!("hot IterState variants are handled inline in advance_loop_fast_state")
         }
@@ -320,6 +326,6 @@ pub(super) fn store_loop_pair(
         regs[base + 1] = second;
         *pc += 1;
     } else {
-        regs[dst as usize] = Value::tuple(vec![first, second]);
+        regs[dst as usize] = Value::tuple_pair(first, second);
     }
 }

@@ -160,6 +160,10 @@ pub(crate) enum IterState {
     /// object and its inner iterator own, so this is a cost specialization
     /// only.
     EnumerateElements(EnumerateElementCursor),
+    /// Non-strict `zip(a, b)` over two unguarded built-in element iterators.
+    /// Both source positions and the zip's `done`/`count` stay in the cells
+    /// the Python objects own, so this is a cost specialization only.
+    ZipPair(ZipPairCursor),
     /// Snapshot plus a live collection-size guard.
     MaterializedGuarded(Box<MaterializedGuardedState>),
     /// Live key walk for plain dict/set containers and plain dict views.
@@ -258,7 +262,10 @@ impl Interpreter {
             }
             IterKind::Generator => Ok(match enumerate_element_cursor(&source) {
                 Some(cursor) => IterState::EnumerateElements(cursor),
-                None => IterState::UserDefined(source),
+                None => match zip_pair_cursor(&source) {
+                    Some(cursor) => IterState::ZipPair(cursor),
+                    None => IterState::UserDefined(source),
+                },
             }),
             IterKind::IndexedValue => Ok(IterState::ValueIndexed {
                 value: source,
@@ -523,6 +530,43 @@ fn enumerate_element_cursor(source: &Value) -> Option<EnumerateElementCursor> {
     Some(EnumerateElementCursor {
         enumerate: Rc::clone(enumerate),
         inner,
+    })
+}
+
+/// Classify a non-strict `zip(a, b)` for the loop's inline pair step.
+///
+/// Succeeds when both sources are unguarded element walks (list, tuple,
+/// snapshot, `bytes`, `bytearray`, `str`), including partly consumed ones.
+/// `strict=True`, other arities, and every source that needs the generic
+/// protocol (generators, `map`, ranges, guarded dict/set cursors, user
+/// iterators) keep the `step_zip_iter` adapter path.
+fn zip_pair_cursor(source: &Value) -> Option<ZipPairCursor> {
+    let ValueKind::Generator(zip) = source.kind() else {
+        return None;
+    };
+    let (first, second) = {
+        let borrow = zip.try_borrow().ok()?;
+        let state = borrow.downcast_ref::<ZipIter>()?;
+        if state.strict {
+            return None;
+        }
+        let [first, second] = state.sources.as_slice() else {
+            return None;
+        };
+        (first.clone(), second.clone())
+    };
+    let frame_cell = |source: &Value| -> Option<Rc<GeneratorCell>> {
+        let ValueKind::Generator(cell) = source.kind() else {
+            return None;
+        };
+        let borrow = cell.try_borrow().ok()?;
+        let frame = borrow.downcast_ref::<NativeIterFrame>()?;
+        frame.is_unguarded_element_source().then(|| Rc::clone(cell))
+    };
+    Some(ZipPairCursor {
+        zip: Rc::clone(zip),
+        first: frame_cell(&first)?,
+        second: frame_cell(&second)?,
     })
 }
 
