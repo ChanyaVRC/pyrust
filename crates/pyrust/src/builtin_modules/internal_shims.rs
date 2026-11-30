@@ -13,7 +13,7 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_registry::ModuleRegs;
 use crate::error::{PyError, Result};
-use crate::interpreter::builtin_args::{PyIndex, PyNumber, PyValue, PyValueRef};
+use crate::interpreter::builtin_args::{PyIndex, PyNumber, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
 use crate::value::{PyDict, PyModule, Value, ValueKind};
 
@@ -239,79 +239,25 @@ pub mod _thread {
             Err(PyError::named("KeyboardInterrupt", ""))
         }
 
-        fn start_new_thread(
-            function: PyValueRef<'_>,
-            args: PyValueRef<'_>,
-            #[default(PyValue(Value::none()))] kwargs: PyValue,
-        ) -> Result<Value> {
-            if !matches!(args.0.kind(), ValueKind::Tuple(_)) {
-                return Err(PyError::named(
-                    "TypeError",
-                    "2nd arg must be a tuple",
-                ));
-            }
-            if !kwargs.0.is_none() && kwargs.0.as_dict().is_none() {
-                return Err(PyError::named(
-                    "TypeError",
-                    "optional 3rd arg must be a dictionary",
-                ));
-            }
-            let th_mod = _interp.load_module("threading")?;
-            let thread_cls = _interp.get_attr(&th_mod, "Thread")?;
-            let mut kw_args = vec![
-                ExpandedCallArg {
-                    name: Some("target".to_string()),
-                    value: function.0.clone(),
-                },
-                ExpandedCallArg {
-                    name: Some("args".to_string()),
-                    value: args.0.clone(),
-                },
-                ExpandedCallArg {
-                    name: Some("daemon".to_string()),
-                    value: Value::bool_(true),
-                },
-            ];
-            if !kwargs.0.is_none() {
-                kw_args.push(ExpandedCallArg {
-                    name: Some("kwargs".to_string()),
-                    value: kwargs.0.clone(),
-                });
-            }
-            let thread_obj = _interp.call_function_expanded(thread_cls, &kw_args)?;
-            let start_fn = _interp.get_attr(&thread_obj, "start")?;
-            let _ = _interp.call_function_expanded(start_fn, &[])?;
-            _interp.get_attr(&thread_obj, "ident")
-        }
-
-        fn start_new(
-            function: PyValueRef<'_>,
-            args: PyValueRef<'_>,
-            #[default(PyValue(Value::none()))] kwargs: PyValue,
-        ) -> Result<Value> {
-            let m = _interp.load_module("_thread")?;
-            let f = _interp.get_attr(&m, "start_new_thread")?;
-            call_positional(
-                _interp,
-                f,
-                &[function.0.clone(), args.0.clone(), kwargs.0.clone()],
-            )
-        }
     }
 
     pub(crate) fn init_shim(
         interp: &mut Interpreter,
         module: &Rc<RefCell<PyModule>>,
     ) -> Result<()> {
+        // The native `threading` module carries the C-level `_thread`
+        // objects (`lock`, `RLock`, `_local`, `_excepthook`,
+        // `_ExceptHookArgs`, `_set_sentinel`, ...); expose them here under
+        // their `_thread` names.
         copy_selected_from(
             interp,
             "threading",
             &[
                 "TIMEOUT_MAX",
-                "RLock",
                 "get_ident",
                 "get_native_id",
                 "stack_size",
+                "_set_sentinel",
             ],
             module,
         )?;
@@ -319,16 +265,24 @@ pub mod _thread {
             interp,
             "threading",
             &[
-                ("allocate_lock", "Lock"),
-                ("allocate", "Lock"),
-                ("LockType", "_LockType"),
+                ("start_new_thread", "_start_new_thread"),
+                ("start_new", "_start_new_thread"),
+                ("allocate_lock", "_allocate_lock"),
+                ("allocate", "_allocate_lock"),
+                ("RLock", "_CRLock"),
                 ("_local", "local"),
                 ("_excepthook", "excepthook"),
                 ("_ExceptHookArgs", "ExceptHookArgs"),
-                ("_set_sentinel", "Lock"),
             ],
             module,
         )?;
+        let th_mod = interp.load_module("threading")?;
+        let allocate = interp.get_attr(&th_mod, "_allocate_lock")?;
+        let lock = call_positional(interp, allocate, &[])?;
+        let lock_type = interp.get_attr(&lock, "__class__")?;
+        module
+            .borrow_mut()
+            .insert_attr("LockType".to_string(), lock_type);
         if let Some(rt_err) = lookup_exc_class("RuntimeError") {
             module
                 .borrow_mut()
