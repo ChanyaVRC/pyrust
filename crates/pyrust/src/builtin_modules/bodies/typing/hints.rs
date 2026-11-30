@@ -368,6 +368,11 @@ fn annotation_items(interp: &mut Interpreter, ann: &Value) -> Result<Vec<(Value,
     Ok(pairs)
 }
 
+/// `getattr(module, '__dict__', None)`, or a fresh empty dict when absent.
+fn module_globals_or_empty(interp: &mut Interpreter, module: &Value) -> Result<Value> {
+    Ok(getattr_opt(interp, module, "__dict__")?.unwrap_or_else(new_dict))
+}
+
 fn finish_hints(
     interp: &mut Interpreter,
     hints: Vec<(Value, Value)>,
@@ -448,13 +453,21 @@ pub(super) fn get_type_hints(interp: &mut Interpreter, args: &[ExpandedCallArg])
         let sys = interp.load_module("sys")?;
         let modules = interp.get_attr(&sys, "modules")?;
         let mut hints: Vec<(Value, Value)> = Vec::new();
+        let builtins_module = crate::interpreter::cached_builtins_module();
         for base in bases {
+            // Reading `builtins.__dict__` hands out a live alias and
+            // permanently disables the builtin `LoadGlobal` cache (#3561).
+            // Every class MRO ends in `object`, whose module is `builtins`, so
+            // defer that one read until an annotation actually needs it.
+            let mut deferred_builtins_globals = false;
             let mut base_globals = if globalns.is_none() {
                 let module_name = interp.get_attr(&base, "__module__")?;
                 let module = call_method(interp, &modules, "get", &[module_name, Value::none()])?;
-                match getattr_opt(interp, &module, "__dict__")? {
-                    Some(dict) => dict,
-                    None => new_dict(),
+                if module.is_identical_to(&builtins_module) {
+                    deferred_builtins_globals = true;
+                    Value::none()
+                } else {
+                    module_globals_or_empty(interp, &module)?
                 }
             } else {
                 globalns.clone()
@@ -473,13 +486,22 @@ pub(super) fn get_type_hints(interp: &mut Interpreter, args: &[ExpandedCallArg])
             } else {
                 localns.clone()
             };
+            let items = annotation_items(interp, &ann)?;
+            if deferred_builtins_globals {
+                base_globals = if items.is_empty() {
+                    // Never passed to `eval`, so the exact dict is unobservable.
+                    new_dict()
+                } else {
+                    module_globals_or_empty(interp, &builtins_module)?
+                };
+            }
             if localns.is_none() && globalns.is_none() {
                 // Before Python 3.10 `get_type_hints` only evaluated the
                 // class globals; the namespaces are swapped so `eval()` looks
                 // into the globals first.
                 std::mem::swap(&mut base_globals, &mut base_locals);
             }
-            for (name, value) in annotation_items(interp, &ann)? {
+            for (name, value) in items {
                 let value = if value.is_none() {
                     none_type()
                 } else if value.as_str().is_some() {
