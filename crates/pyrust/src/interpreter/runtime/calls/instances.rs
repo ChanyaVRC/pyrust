@@ -222,8 +222,10 @@ impl Interpreter {
 
     /// Allocate the bare instance of a plain class, counting it for the
     /// finalizer bookkeeping when its class defines `__del__` (#3341).
+    ///
+    /// Also the allocation step of the VM's constructor trampoline (#3567).
     #[inline]
-    fn allocate_plain_instance(
+    pub(crate) fn allocate_plain_instance(
         &mut self,
         class: &Rc<RefCell<PyClass>>,
         plan: &PlainClassPlan,

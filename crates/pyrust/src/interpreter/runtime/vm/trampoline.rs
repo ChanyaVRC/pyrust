@@ -102,8 +102,10 @@ fn vm_tramp_fill_omitted_defaults(
 /// defaulted parameters (`nsupplied < trampoline_arity`) additionally
 /// consults the cold [`vm_tramp_omitted_defaults_ok`] (#3381); too many
 /// arguments always decline. Then verifies the caller is outside any `try` and
-/// that the fixed-capacity `tramp_arena` has room without reallocating (which
-/// would dangle live `RegSlice`s).
+/// that the fixed-capacity `tramp_arena` has room for the callee's registers
+/// plus `extra_slots` hidden slots above them (the constructor trampoline's
+/// instance slot, #3567) without reallocating (which would dangle live
+/// `RegSlice`s).
 #[inline(always)]
 fn vm_tramp_check_gate<'a>(
     f: &'a pyrust_core::UserFunction,
@@ -111,6 +113,7 @@ fn vm_tramp_check_gate<'a>(
     pc: usize,
     exc_handlers: &ExcHandlersBuf,
     nsupplied: usize,
+    extra_slots: usize,
     tramp_arena: &mut Vec<Value>,
 ) -> Option<(&'a crate::bytecode::FnCode, usize)> {
     let arity = f.trampoline_arity as usize;
@@ -146,7 +149,7 @@ fn vm_tramp_check_gate<'a>(
     debug_assert!(!callee_code.is_coroutine);
     debug_assert!(!callee_code.has_exc_handlers);
     debug_assert!(!callee_code.has_own_cells());
-    let num_regs = callee_code.num_regs as usize;
+    let slots = callee_code.num_regs as usize + extra_slots;
     if tramp_arena.capacity() == 0 {
         // Reserve once while no slices are live so later `resize`s never
         // reallocate (which would dangle saved/active `RegSlice`s across both
@@ -156,7 +159,7 @@ fn vm_tramp_check_gate<'a>(
     }
     let base = tramp_arena.len();
     if base
-        .checked_add(num_regs)
+        .checked_add(slots)
         .is_none_or(|end| end > tramp_arena.capacity())
     {
         return None;
@@ -258,7 +261,7 @@ impl Interpreter {
         };
         let handle = PARKED_ITER_SLOTS.with_borrow_mut(|stack| {
             let handle = stack.len();
-            debug_assert!(handle < NO_PARKED_ITER_SLOTS as usize);
+            debug_assert!(handle < CONSTRUCTOR_NO_PARKED_ITER_SLOTS as usize);
             stack.push(parked);
             handle as u32
         });
@@ -317,6 +320,7 @@ impl Interpreter {
             *st.pc,
             st.exc_handlers,
             argc as usize,
+            0,
             &mut self.tramp_arena,
         ) else {
             return Ok(TrampEnter::Fallback(func));
@@ -388,6 +392,7 @@ impl Interpreter {
             *st.pc,
             st.exc_handlers,
             argc as usize,
+            0,
             &mut self.tramp_arena,
         ) else {
             return Ok(TrampEnter::Fallback(()));
@@ -459,6 +464,7 @@ impl Interpreter {
             *st.pc,
             st.exc_handlers,
             (argc as usize) + 1,
+            0,
             &mut self.tramp_arena,
         ) else {
             return Ok(TrampEnter::Fallback(()));
@@ -503,6 +509,114 @@ impl Interpreter {
             None,
             st,
         );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Plain-class construction trampoline entry (#3567): `Cls(*args)` on a
+    /// call site whose current [`PlainClassPlan`] resolves `__init__` to an
+    /// ordinary Python function runs that `__init__` as a trampolined frame
+    /// instead of a nested native VM entry.
+    ///
+    /// Allocates the instance exactly as `construct_plain_class` does
+    /// (including the #3341 finalizer accounting), then binds it to `self` and
+    /// the call's arguments to the remaining parameters like a bound-method
+    /// call. A second reference to the instance waits in one hidden arena slot
+    /// just above the callee's registers, out of the frame's reach: `__init__`
+    /// may rebind its local `self`, yet the call still produces the allocated
+    /// object. The frame's `dst` carries [`TRAMP_DST_CONSTRUCTOR`], so its
+    /// return goes through [`Self::vm_tramp_constructor_return`]; an unwind
+    /// truncates the slot with the frame, dropping the half-built instance.
+    ///
+    /// Out of line, unlike the other entries: only constructions reach it
+    /// (allocation-only plans are filtered inline by the caller), so its body
+    /// stays out of the hot `Insn::Call` arm for a call's few ns.
+    #[inline(never)]
+    fn vm_tramp_try_plain_class_init(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func_reg: u32,
+        argc: u8,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &super::calls::PlainClassPlan,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        // An allocation-only plan declines on its first test. A stale plan is
+        // refreshed (or the site demoted) by the native construction path.
+        let Some(f) = plan.trampoline_init() else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        if !plan.is_current(class) {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let nsupplied = (argc as usize) + 1;
+        let Some((callee_code, base)) = vm_tramp_check_gate(
+            &f,
+            code,
+            *st.pc,
+            st.exc_handlers,
+            nsupplied,
+            1,
+            &mut self.tramp_arena,
+        ) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        let instance_slot = base + num_regs;
+        self.tramp_arena.resize(instance_slot + 1, Value::unset());
+        for i in 0..argc as u32 {
+            let v = match vm_read(st.regs, func_reg + 1 + i, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[1 + i as usize] {
+                self.tramp_arena[base + r as usize] = v;
+            }
+        }
+        let instance = self.allocate_plain_instance(class, plan);
+        if let pyrust_core::ParamBind::Reg(r) = f.param_binds[0] {
+            self.tramp_arena[base + r as usize] = instance.clone();
+        }
+        self.tramp_arena[instance_slot] = instance;
+        if nsupplied < f.trampoline_arity as usize {
+            vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, &f, nsupplied);
+        }
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&f));
+        }
+        debug_assert_eq!(func_reg & TRAMP_DST_CONSTRUCTOR, 0);
+        self.vm_tramp_commit_frame(
+            func_reg | TRAMP_DST_CONSTRUCTOR,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            f,
+            depth_guard,
+            None,
+            st,
+        );
+        // A loop-bearing `__init__` already holds a real handle; mark a
+        // loop-free one so its return still leaves the plain path.
+        if let Some(frame) = self.tramp_stack.last_mut()
+            && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
+        {
+            frame.parked_iter_slots = CONSTRUCTOR_NO_PARKED_ITER_SLOTS;
+        }
         Ok(TrampEnter::Entered)
     }
 
@@ -594,10 +708,16 @@ impl Interpreter {
         }
         if self.tramp_stack.len() > st.tramp_base {
             // First, while nothing of the frame is live across the out-of-line
-            // call: the loop-free path keeps just this test.
+            // call: the loop-free path keeps just this test. A constructor
+            // frame (#3567) never carries `NO_PARKED_ITER_SLOTS`, so it also
+            // leaves here, for its own return.
             if let Some(top) = self.tramp_stack.last()
                 && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
             {
+                if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
+                    self.vm_tramp_constructor_return(value, st);
+                    return None;
+                }
                 Self::vm_tramp_unpark_iter_slots(
                     top.parked_iter_slots,
                     st.iters,
@@ -630,6 +750,61 @@ impl Interpreter {
             return None;
         }
         Some(value)
+    }
+
+    /// Return from the constructor frame on top of `tramp_stack`, entered by
+    /// [`Self::vm_tramp_try_plain_class_init`] (#3567).
+    ///
+    /// Takes the allocated instance out of its hidden slot above the callee's
+    /// registers before they are released, restores the caller exactly as
+    /// [`Self::vm_tramp_return`] does, and then does what
+    /// `construct_plain_class` does after `__init__`: the instance is the
+    /// call's result, and a non-`None` result is CPython's `TypeError` (the
+    /// instance is dropped).
+    ///
+    /// The error is raised in the restored caller at its call instruction, as
+    /// a failed call would be. So the hot return path keeps its error-free
+    /// signature (an `Err` arm at every return site measurably slowed plain
+    /// calls), it is handed over as `pending_caller_raise` with `pc` parked on
+    /// [`VM_PC_PENDING_RAISE`]; the dispatch loop's out-of-range-`pc` branch
+    /// puts `pc` back and raises it through `vm_try!`. All frame state is the
+    /// caller's by then, so nothing dangles.
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_constructor_return(&mut self, value: Value, st: &mut UnwindState) {
+        let saved = self.tramp_stack.pop().unwrap();
+        if saved.parked_iter_slots != CONSTRUCTOR_NO_PARKED_ITER_SLOTS {
+            Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
+        }
+        debug_assert!(saved.memo_key.is_none());
+        let instance_slot = *st.tramp_active_base + st.regs.len();
+        debug_assert_eq!(self.tramp_arena.len(), instance_slot + 1);
+        let instance = std::mem::replace(&mut self.tramp_arena[instance_slot], Value::unset());
+        let detached_view = self.detach_vm_frame_view();
+        self.tramp_arena.truncate(*st.tramp_active_base);
+        *st.tramp_active_base = saved.saved_base;
+        *st.regs = saved.saved_regs;
+        *st.cells = saved.saved_cells;
+        *st.pc = saved.saved_pc;
+        *st.code_ptr = saved.saved_code_ptr;
+        *st.num_locals = saved.saved_num_locals;
+        if let Some(saved_env) = saved.saved_env {
+            self.env = saved_env;
+        }
+        drop(detached_view);
+        self.finish_pop_vm_frame_view();
+        if !value.is_none() {
+            drop(instance);
+            let err = pyrust_core::type_err!(&format!(
+                "__init__() should return None, not '{}'",
+                pyrust_core::builtin_type_name(&value),
+            ));
+            debug_assert!(self.cold.pending_caller_raise.is_none());
+            self.cold.pending_caller_raise = Some((err, *st.pc));
+            *st.pc = VM_PC_PENDING_RAISE;
+            return;
+        }
+        st.regs[(saved.dst & !TRAMP_DST_CONSTRUCTOR) as usize] = instance;
     }
 
     /// Driven generator returned (`return` / fell off the end): mark it
