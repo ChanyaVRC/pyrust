@@ -57,15 +57,15 @@
 // Reference: <https://docs.python.org/3.12/library/threading.html>
 
 #[path = "threading/args.rs"]
-mod args;
+pub(crate) mod args;
 #[path = "threading/docs.rs"]
 mod docs;
 #[path = "threading/local.rs"]
 mod local;
 #[path = "threading/lock.rs"]
-mod lock;
+pub(crate) mod lock;
 #[path = "threading/support.rs"]
-mod support;
+pub(crate) mod support;
 #[path = "threading/sync.rs"]
 mod sync;
 #[cfg(test)]

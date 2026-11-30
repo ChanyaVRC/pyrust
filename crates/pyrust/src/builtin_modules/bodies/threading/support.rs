@@ -424,16 +424,16 @@ pub(super) fn check_assert(cond: bool, msg: Option<&str>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// An exception caught by [`try_catch`], not handled yet.
-pub(super) struct Caught {
+pub(crate) struct Caught {
     /// The original error, re-raised unchanged by [`Caught::reraise`].
-    pub(super) error: PyError,
+    pub(crate) error: PyError,
     /// The exception object.
-    pub(super) exc: Value,
+    pub(crate) exc: Value,
     saved_frames: Option<Vec<pyrust_core::FrameInfo>>,
 }
 
 /// Run `body` as the `try:` of an `except BaseException:` clause.
-pub(super) fn try_catch<T>(
+pub(crate) fn try_catch<T>(
     interp: &mut Interpreter,
     body: impl FnOnce(&mut Interpreter) -> Result<T>,
 ) -> Result<std::result::Result<T, Caught>> {
@@ -455,7 +455,7 @@ pub(super) fn try_catch<T>(
 
 impl Caught {
     /// Whether the exception is an instance of the builtin class `name`.
-    pub(super) fn is(&self, name: &str) -> bool {
+    pub(crate) fn is(&self, name: &str) -> bool {
         let Some(class) = crate::interpreter::lookup_exc_class(name) else {
             return false;
         };
@@ -502,7 +502,7 @@ impl Caught {
     }
 
     /// Leave the `except` clause without running anything.
-    pub(super) fn leave(self) {
+    pub(crate) fn leave(self) {
         pyrust_core::reset_captured_error_frames();
         for frame in self.saved_frames.into_iter().flatten().rev() {
             pyrust_core::record_traceback_frame(frame);
@@ -510,14 +510,14 @@ impl Caught {
     }
 
     /// A bare `raise` of the caught exception.
-    pub(super) fn reraise(self) -> PyError {
+    pub(crate) fn reraise(self) -> PyError {
         self.error
     }
 }
 
 /// `with mgr: body` — `Ok(None)` when `mgr.__exit__` suppressed an
 /// exception the body raised (execution continues after the block).
-pub(super) fn with_cm<T>(
+pub(crate) fn with_cm<T>(
     interp: &mut Interpreter,
     mgr: &Value,
     body: impl FnOnce(&mut Interpreter) -> Result<T>,

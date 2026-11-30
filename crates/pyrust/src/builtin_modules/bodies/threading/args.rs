@@ -14,7 +14,7 @@ use crate::value::Value;
 use super::support::type_error;
 
 /// The signature of one Python `def`.
-pub(super) struct Sig {
+pub(crate) struct Sig {
     /// `co_qualname` (`"Thread.join"`).
     pub(super) qualname: &'static str,
     /// Positional parameters, `self` included.
@@ -32,7 +32,7 @@ pub(super) struct Sig {
 }
 
 /// `def qualname(params...)` with `defaults` trailing defaults.
-pub(super) const fn sig(
+pub(crate) const fn sig(
     qualname: &'static str,
     params: &'static [&'static str],
     defaults: usize,
@@ -118,7 +118,7 @@ pub(super) const fn sig_posonly(
 }
 
 /// Arguments bound to a [`Sig`].
-pub(super) struct Bound {
+pub(crate) struct Bound {
     /// The positional slots followed by the keyword-only slots, `None` where
     /// the default applies.
     slots: Vec<Option<Value>>,
@@ -130,17 +130,17 @@ pub(super) struct Bound {
 
 impl Bound {
     /// The bound value of slot `i`, or `dflt()` when it was not passed.
-    pub(super) fn or(&mut self, i: usize, dflt: impl FnOnce() -> Value) -> Value {
+    pub(crate) fn or(&mut self, i: usize, dflt: impl FnOnce() -> Value) -> Value {
         self.slots[i].take().unwrap_or_else(dflt)
     }
 
     /// The bound value of slot `i`, or Python `None`.
-    pub(super) fn or_none(&mut self, i: usize) -> Value {
+    pub(crate) fn or_none(&mut self, i: usize) -> Value {
         self.or(i, Value::none)
     }
 
     /// The bound value of required slot `i`.
-    pub(super) fn req(&mut self, i: usize) -> Value {
+    pub(crate) fn req(&mut self, i: usize) -> Value {
         self.slots[i].take().unwrap_or_else(Value::none)
     }
 }
@@ -161,7 +161,7 @@ fn format_names(names: &[&str]) -> String {
 }
 
 /// Bind call arguments the way CPython binds a Python function's.
-pub(super) fn bind(sig: &Sig, args: &[ExpandedCallArg]) -> Result<Bound> {
+pub(crate) fn bind(sig: &Sig, args: &[ExpandedCallArg]) -> Result<Bound> {
     let n = sig.params.len();
     let mut slots: Vec<Option<Value>> = vec![None; n + sig.kwonly.len()];
     let mut var_pos = Vec::new();
@@ -274,7 +274,7 @@ pub(super) fn bind(sig: &Sig, args: &[ExpandedCallArg]) -> Result<Bound> {
 // --- C-level (`PyArg_Parse*`) argument checks --------------------------------
 
 /// The receiver of a C method (`args[0]`).
-pub(super) fn receiver(args: &[ExpandedCallArg]) -> Result<(&Value, &[ExpandedCallArg])> {
+pub(crate) fn receiver(args: &[ExpandedCallArg]) -> Result<(&Value, &[ExpandedCallArg])> {
     match args.split_first() {
         Some((first, rest)) if first.name.is_none() => Ok((&first.value, rest)),
         _ => Err(type_error("descriptor needs an argument")),
@@ -282,7 +282,7 @@ pub(super) fn receiver(args: &[ExpandedCallArg]) -> Result<(&Value, &[ExpandedCa
 }
 
 /// `METH_NOARGS`: `"{name}() takes no arguments ({n} given)"`.
-pub(super) fn no_args(name: &str, rest: &[ExpandedCallArg]) -> Result<()> {
+pub(crate) fn no_args(name: &str, rest: &[ExpandedCallArg]) -> Result<()> {
     if rest.iter().any(|a| a.name.is_some()) {
         return Err(type_error(format!("{name}() takes no keyword arguments")));
     }
@@ -305,7 +305,7 @@ pub(super) fn varargs_no_kw(name: &str, rest: &[ExpandedCallArg]) -> Result<Vec<
 
 /// `PyArg_ParseTupleAndKeywords(args, kw, "|...:fname", kwlist)`: up to
 /// `kwlist.len()` optional arguments by position or keyword.
-pub(super) fn parse_optional(
+pub(crate) fn parse_optional(
     fname: &str,
     kwlist: &[&str],
     rest: &[ExpandedCallArg],

@@ -910,12 +910,6 @@ define_reexport_shims! {
         }
     },
 
-    _queue {
-        init(interp, module) {
-            copy_selected_from(interp, "queue", &["Empty", "SimpleQueue"], module)
-        }
-    },
-
     _md5 {
         init(interp, module) {
             copy_selected_from(interp, "hashlib", &["md5"], module)?;
@@ -1130,7 +1124,6 @@ register_shim_dispatch!(
     _warnings,
     _codecs,
     _contextvars,
-    _queue,
     _hashlib,
     _md5,
     _sha1,
