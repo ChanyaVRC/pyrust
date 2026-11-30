@@ -120,6 +120,33 @@ impl Interpreter {
         }
         false
     }
+
+    /// Finish the `BinOp` just before `resume_pc` after its cached forward
+    /// user-class dunder returned `NotImplemented` on the trampoline (#3572):
+    /// the reflected dunder and the operator's fallback run exactly as the
+    /// generic dispatch would have run them, without a second forward call.
+    #[cold]
+    #[inline(never)]
+    fn exec_binop_resume_after_dunder(
+        &mut self,
+        regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        resume_pc: usize,
+        num_locals: crate::bytecode::Reg,
+    ) -> Result<()> {
+        let Some(crate::bytecode::Insn::BinOp(dst, lhs, op, rhs)) =
+            resume_pc.checked_sub(1).and_then(|pc| code.insns.get(pc))
+        else {
+            return Err(PyError::runtime(
+                "bytecode error: binary-dunder resume outside a BinOp".to_string(),
+            ));
+        };
+        let l = vm_read(regs, *lhs, num_locals)?;
+        let r = vm_read(regs, *rhs, num_locals)?;
+        regs[*dst as usize] = self.eval_binary_after_forward_not_implemented(l, *op, r)?;
+        Ok(())
+    }
+
     /// Slow fallback for `CmpJumpIf*` / `CountCmpJump*` when fast integer or
     /// constant comparison declines.
     #[cold]

@@ -635,6 +635,10 @@ pub(crate) struct InterpreterColdState {
     /// it up in its cold out-of-range-`pc` branch (`VM_PC_PENDING_RAISE`), so
     /// the hot return path keeps its error-free signature.
     pub(crate) pending_caller_raise: Option<(PyError, usize)>,
+    /// The resume pc of a caller whose cached binary-operator dunder frame
+    /// (#3572) returned `NotImplemented`; picked up by the dispatch loop's
+    /// out-of-range-`pc` branch (`VM_PC_PENDING_BINARY_RESUME`).
+    pub(crate) pending_binary_resume: Option<usize>,
     /// Side-stack of `(caller_regs_ptr, line)` for non-trampolined calls so
     /// cold frame inspection (`warnings.warn(stacklevel=...)`) can recover the
     /// exact caller line without changing `VmFrameView` or `Interpreter` size.
@@ -788,6 +792,7 @@ impl InterpreterColdState {
             safepoint_visits: 0,
             inlined_comp_escaped_span: None,
             pending_caller_raise: None,
+            pending_binary_resume: None,
             call_site_lines: Vec::new(),
             feature_states,
             runtime_config: Rc::new(RuntimeConfig::default()),

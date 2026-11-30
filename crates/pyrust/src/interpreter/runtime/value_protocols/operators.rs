@@ -70,7 +70,23 @@ impl Interpreter {
         method: &str,
         rmethod: &str,
     ) -> Option<Result<Value>> {
-        self.try_dunder_binary_inner(left, right, method, rmethod, false)
+        self.try_dunder_binary_inner(left, right, method, rmethod, false, false)
+    }
+
+    /// [`Self::try_dunder_binary`] that, with `skip_forward`, treats the left
+    /// operand's forward slot as having already returned `NotImplemented`
+    /// (a user-dunder inline-cache hit dispatched it, #3572).  Every other
+    /// step of the chain is unchanged.
+    #[inline]
+    pub(super) fn try_dunder_binary_from(
+        &mut self,
+        left: &Value,
+        right: &Value,
+        method: &str,
+        rmethod: &str,
+        skip_forward: bool,
+    ) -> Option<Result<Value>> {
+        self.try_dunder_binary_inner(left, right, method, rmethod, false, skip_forward)
     }
 
     /// Comparison-only dispatch used by callback-capable container scans.
@@ -81,7 +97,7 @@ impl Interpreter {
         method: &str,
         rmethod: &str,
     ) -> Option<Result<Value>> {
-        self.try_dunder_binary_inner(left, right, method, rmethod, true)
+        self.try_dunder_binary_inner(left, right, method, rmethod, true, false)
     }
 
     fn try_dunder_binary_inner(
@@ -91,6 +107,7 @@ impl Interpreter {
         method: &str,
         rmethod: &str,
         comparison_callback: bool,
+        skip_forward: bool,
     ) -> Option<Result<Value>> {
         // Subtype priority mirrors two CPython dispatch paths:
         //
@@ -153,7 +170,9 @@ impl Interpreter {
             }
         }
 
-        if let ValueKind::PyInstance(inst) = left.kind() {
+        if skip_forward && matches!(left.kind(), ValueKind::PyInstance(_)) {
+            // The forward slot already ran and returned NotImplemented.
+        } else if let ValueKind::PyInstance(inst) = left.kind() {
             let class = Rc::clone(&inst.borrow().class);
             if let Some(m) = lookup_class_attr(&class, method)
                 && !super::expressions::is_inherited_sequence_binary_slot(&class, method, &m)
@@ -575,4 +594,120 @@ impl Interpreter {
             Ok(sequence_order_length_cmp(a, b))
         }))
     }
+}
+
+/// The dispatch facts a user-dunder inline cache (#3572) may record for one
+/// `lhs <op> rhs` (or `lhs[rhs]`) observation.
+pub(crate) struct OperatorDunderPlan {
+    /// The left operand's class.
+    pub(crate) class: Rc<RefCell<pyrust_core::PyClass>>,
+    /// The right operand's class when it is a Python-class instance (`None`
+    /// for any other right operand, and for a subscript).
+    pub(crate) rhs_class: Option<Rc<RefCell<pyrust_core::PyClass>>>,
+    /// The forward dunder, a `Regular` Python function.
+    pub(crate) function: Rc<pyrust_core::UserFunction>,
+}
+
+/// The forward dunder `eval_binary` tries first on a plain-instance left
+/// operand for `op`, or `None` for an operator that never dispatches one.
+fn operator_forward_dunder_name(op: crate::ast::BinaryOp) -> Option<&'static str> {
+    use crate::ast::BinaryOp;
+    Some(match op {
+        BinaryOp::Add => "__add__",
+        BinaryOp::Sub => "__sub__",
+        BinaryOp::Mul => "__mul__",
+        BinaryOp::MatMul => "__matmul__",
+        BinaryOp::Div => "__truediv__",
+        BinaryOp::FloorDiv => "__floordiv__",
+        BinaryOp::Mod => "__mod__",
+        BinaryOp::Pow => "__pow__",
+        BinaryOp::BitAnd => "__and__",
+        BinaryOp::BitOr => "__or__",
+        BinaryOp::BitXor => "__xor__",
+        BinaryOp::LShift => "__lshift__",
+        BinaryOp::RShift => "__rshift__",
+        BinaryOp::Eq => "__eq__",
+        BinaryOp::Ne => "__ne__",
+        BinaryOp::Lt => "__lt__",
+        BinaryOp::Le => "__le__",
+        BinaryOp::Gt => "__gt__",
+        BinaryOp::Ge => "__ge__",
+        BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::In
+        | BinaryOp::NotIn
+        | BinaryOp::Is
+        | BinaryOp::IsNot => return None,
+    })
+}
+
+/// Whether `lhs <op> rhs` (`op` is `None` for the subscript `lhs[rhs]`)
+/// provably starts by calling one `Regular` Python function as
+/// `function(lhs, rhs)`, the left operand's class's forward dunder, and if so
+/// which (#3572).
+///
+/// That holds exactly when:
+///
+/// - the left operand is a Python-class instance with no built-in storage
+///   (no `str %`, sequence-repeat, backing-value or `deque` path runs before
+///   the dunder) and, for a subscript, not a `type` alias;
+/// - for a binary operator, the right operand is not an instance of a proper
+///   subclass of the left operand's class (CPython's reflected-subclass
+///   priority, `binary_op1` / `do_richcompare`), nor a built-in object
+///   (`mappingproxy` operands are unwrapped before `==`, `!=` and `|`); for a
+///   subscript it is not a built-in object (a `slice` object is routed
+///   through slicing first);
+/// - the dunder resolves through the class MRO to a `Regular` Python
+///   function (for `!=`, the class's own `__ne__`, never the `__eq__`
+///   derivation of `object.__ne__`).
+///
+/// Everything after that dunder returns `NotImplemented` is
+/// `eval_binary_after_forward_not_implemented`'s job.
+pub(crate) fn operator_dunder_cache_plan(
+    lhs: &Value,
+    rhs: &Value,
+    op: Option<crate::ast::BinaryOp>,
+) -> Option<OperatorDunderPlan> {
+    let class = Rc::clone(&lhs.as_some()?.as_py_instance_rc()?.borrow().class);
+    if builtin_data_backing(lhs).is_some() || crate::interpreter::is_deque_value(lhs) {
+        return None;
+    }
+    if rhs.is_unset() || rhs.is_builtin_object() {
+        return None;
+    }
+    let (method, rhs_class) = match op {
+        None => {
+            if super::is_type_alias_class(&class) {
+                return None;
+            }
+            ("__getitem__", None)
+        }
+        Some(op) => {
+            let method = operator_forward_dunder_name(op)?;
+            let rhs_class = match rhs.as_py_instance_rc() {
+                Some(rhs_inst) => {
+                    let rhs_class = Rc::clone(&rhs_inst.borrow().class);
+                    if !Rc::ptr_eq(&rhs_class, &class) && class_is_subclass_of(&rhs_class, &class) {
+                        return None;
+                    }
+                    Some(rhs_class)
+                }
+                None => None,
+            };
+            (method, rhs_class)
+        }
+    };
+    let function = match lookup_class_attr(&class, method)?.kind() {
+        ValueKind::UserFunction(function)
+            if matches!(function.kind, pyrust_core::UserFunctionKind::Regular) =>
+        {
+            Rc::clone(function)
+        }
+        _ => return None,
+    };
+    Some(OperatorDunderPlan {
+        class,
+        rhs_class,
+        function,
+    })
 }

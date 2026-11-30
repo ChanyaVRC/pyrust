@@ -276,7 +276,7 @@ impl Interpreter {
         };
         let handle = PARKED_ITER_SLOTS.with_borrow_mut(|stack| {
             let handle = stack.len();
-            debug_assert!(handle < CONSTRUCTOR_NO_PARKED_ITER_SLOTS as usize);
+            debug_assert!(handle < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS as usize);
             stack.push(parked);
             handle as u32
         });
@@ -610,9 +610,109 @@ impl Interpreter {
         if let Some(frame) = self.tramp_stack.last_mut()
             && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
         {
-            frame.parked_iter_slots = CONSTRUCTOR_NO_PARKED_ITER_SLOTS;
+            frame.parked_iter_slots = SPECIAL_RETURN_NO_PARKED_ITER_SLOTS;
         }
         Ok(TrampEnter::Entered)
+    }
+
+    /// User-class operator dunder trampoline entry (#3572): runs the forward
+    /// dunder a `BinOp` / `GetItem` site's user-dunder cache resolved as
+    /// `function(regs[lhs], regs[rhs])`, binding like a bound-method call.
+    ///
+    /// With `binary`, the frame carries [`TRAMP_DST_BINARY_DUNDER`] so its
+    /// return goes through [`Self::vm_tramp_binary_dunder_return`], which
+    /// hands a `NotImplemented` result back to the generic dispatch chain.
+    /// A subscript frame is an ordinary frame: `__getitem__`'s result is the
+    /// subscript's value whatever it is.
+    ///
+    /// Inlined into the two out-of-line site handlers below, so the `BinOp` /
+    /// `GetItem` arms keep their size on the primitive paths.
+    #[inline(always)]
+    fn vm_tramp_try_user_dunder(
+        &mut self,
+        dst: u32,
+        binary: bool,
+        function: &Rc<pyrust_core::UserFunction>,
+        lhs: u32,
+        rhs: u32,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        debug_assert_eq!(dst & TRAMP_DST_SPECIAL_RETURN, 0);
+        let recv = match vm_read(st.regs, lhs, *st.num_locals) {
+            Ok(v) => v,
+            Err(e) => return Ok(TrampEnter::VmErr(e)),
+        };
+        let flagged_dst = if binary {
+            dst | TRAMP_DST_BINARY_DUNDER
+        } else {
+            dst
+        };
+        let entered = self.vm_tramp_try_method(flagged_dst, function, recv, rhs, 1, st)?;
+        if binary
+            && matches!(entered, TrampEnter::Entered)
+            && let Some(frame) = self.tramp_stack.last_mut()
+            && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
+        {
+            // Route a loop-free dunder's return off the plain path too.
+            frame.parked_iter_slots = SPECIAL_RETURN_NO_PARKED_ITER_SLOTS;
+        }
+        Ok(entered)
+    }
+
+    /// `Insn::BinOp` whose user-dunder cache hit (#3572): run `function` on
+    /// the trampoline, or — when the trampoline declines — evaluate the
+    /// operator through the generic dispatch (which resolves and calls the
+    /// same dunder natively) and report `Fallback`.
+    #[inline(never)]
+    fn vm_binop_user_dunder(
+        &mut self,
+        function: &Rc<pyrust_core::UserFunction>,
+        dst: u32,
+        lhs: u32,
+        op: crate::ast::BinaryOp,
+        rhs: u32,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        match self.vm_tramp_try_user_dunder(dst, true, function, lhs, rhs, st)? {
+            TrampEnter::Fallback(()) => {}
+            other => return Ok(other),
+        }
+        match self.exec_binop_eval_slow(st.regs, dst, lhs, op, rhs, *st.num_locals) {
+            Ok(()) => Ok(TrampEnter::Fallback(())),
+            Err(e) => Ok(TrampEnter::VmErr(e)),
+        }
+    }
+
+    /// `Insn::GetItem` on a Python-class instance (#3572): on a user-dunder
+    /// cache hit, run the cached `__getitem__` on the trampoline; otherwise
+    /// fill the site's cache and report `Fallback`, after which the arm
+    /// evaluates the subscript generically.
+    #[inline(never)]
+    fn vm_get_item_user_dunder(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        dst: u32,
+        obj: u32,
+        idx: u32,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let site_pc = *st.pc - 1;
+        let Some(function) = probe_user_dunder_cache(
+            code,
+            site_pc,
+            &st.regs[obj as usize],
+            &st.regs[idx as usize],
+        ) else {
+            fill_user_dunder_cache(
+                code,
+                site_pc,
+                &st.regs[obj as usize],
+                &st.regs[idx as usize],
+                UserDunderSite::Subscript,
+            );
+            return Ok(TrampEnter::Fallback(()));
+        };
+        self.vm_tramp_try_user_dunder(dst, false, &function, obj, idx, st)
     }
 
     /// Execute `Insn::CallMemo`, probing the memo cache and entering the VM
@@ -697,13 +797,18 @@ impl Interpreter {
         if self.tramp_stack.len() > st.tramp_base {
             // First, while nothing of the frame is live across the out-of-line
             // call: the loop-free path keeps just this test. A constructor
-            // frame (#3567) never carries `NO_PARKED_ITER_SLOTS`, so it also
-            // leaves here, for its own return.
+            // frame (#3567) or binary-operator dunder frame (#3572) never
+            // carries `NO_PARKED_ITER_SLOTS`, so it also leaves here, for its
+            // own return.
             if let Some(top) = self.tramp_stack.last()
                 && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
             {
-                if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
-                    self.vm_tramp_constructor_return(value, st);
+                if top.dst & TRAMP_DST_SPECIAL_RETURN != 0 {
+                    if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
+                        self.vm_tramp_constructor_return(value, st);
+                    } else {
+                        self.vm_tramp_binary_dunder_return(value, st);
+                    }
                     return None;
                 }
                 Self::vm_tramp_unpark_iter_slots(
@@ -740,6 +845,45 @@ impl Interpreter {
         Some(value)
     }
 
+    /// Return from the binary-operator dunder frame on top of `tramp_stack`,
+    /// entered by [`Self::vm_tramp_try_user_dunder`] (#3572).
+    ///
+    /// Restores the caller exactly as [`Self::vm_tramp_return`] does. A
+    /// `NotImplemented` result is not the operator's value: the forward dunder
+    /// declined, so the caller's `BinOp` must continue with the reflected
+    /// dunder and the operator's fallback (or `TypeError`). Like a constructor
+    /// frame's error, that is handed to the dispatch loop's out-of-range-`pc`
+    /// branch ([`VM_PC_PENDING_BINARY_RESUME`], resume pc in
+    /// `cold.pending_binary_resume`), where the caller's frame state is live.
+    #[inline(never)]
+    fn vm_tramp_binary_dunder_return(&mut self, value: Value, st: &mut UnwindState) {
+        let saved = self.tramp_stack.pop().unwrap();
+        if saved.parked_iter_slots != SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
+            Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
+        }
+        debug_assert!(saved.memo_key.is_none());
+        let detached_view = self.detach_vm_frame_view();
+        self.tramp_arena.truncate(*st.tramp_active_base);
+        *st.tramp_active_base = saved.saved_base;
+        *st.regs = saved.saved_regs;
+        *st.cells = saved.saved_cells;
+        *st.pc = saved.saved_pc;
+        *st.code_ptr = saved.saved_code_ptr;
+        *st.num_locals = saved.saved_num_locals;
+        if let Some(saved_env) = saved.saved_env {
+            self.env = saved_env;
+        }
+        drop(detached_view);
+        self.finish_pop_vm_frame_view();
+        if value.is_not_implemented() {
+            debug_assert!(self.cold.pending_binary_resume.is_none());
+            self.cold.pending_binary_resume = Some(*st.pc);
+            *st.pc = VM_PC_PENDING_BINARY_RESUME;
+            return;
+        }
+        st.regs[(saved.dst & !TRAMP_DST_BINARY_DUNDER) as usize] = value;
+    }
+
     /// Return from the constructor frame on top of `tramp_stack`, entered by
     /// [`Self::vm_tramp_try_plain_class_init`] (#3567).
     ///
@@ -761,7 +905,7 @@ impl Interpreter {
     #[inline(never)]
     fn vm_tramp_constructor_return(&mut self, value: Value, st: &mut UnwindState) {
         let saved = self.tramp_stack.pop().unwrap();
-        if saved.parked_iter_slots != CONSTRUCTOR_NO_PARKED_ITER_SLOTS {
+        if saved.parked_iter_slots != SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
             Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
         }
         debug_assert!(saved.memo_key.is_none());

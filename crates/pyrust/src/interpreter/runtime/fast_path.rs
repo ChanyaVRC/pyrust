@@ -10,6 +10,7 @@ include!("fast_path/loop_iteration.rs");
 include!("fast_path/binary_support.rs");
 include!("fast_path/control_flow.rs");
 include!("fast_path/collection_support.rs");
+include!("fast_path/user_dunder.rs");
 include!("fast_path/binop_and_getattr.rs");
 include!("fast_path/keyword_calls.rs");
 include!("fast_path/expanded_calls.rs");

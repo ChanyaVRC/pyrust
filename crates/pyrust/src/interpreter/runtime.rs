@@ -32,7 +32,9 @@ pub(crate) use value_protocols::{
     slot_is_descriptor, slot_is_dispatchable, slot_supports_descriptor_get,
     try_extract_buffer_bytes,
 };
-use value_protocols::{coerce_operand_backing, is_not_implemented};
+use value_protocols::{
+    OperatorDunderPlan, coerce_operand_backing, is_not_implemented, operator_dunder_cache_plan,
+};
 
 mod formatting {
     use super::{
@@ -226,11 +228,12 @@ mod fast_path {
     use super::{
         BigRangeState, BinaryOp, CallBuiltinCacheEntry, CellSlice, ExpandedCallArg, GeneratorKind,
         GlobalCacheEntry, GlobalResolutionCache, GlobalStoreCacheEntry, Interpreter, IterState,
-        LiveDictViewItem, MemoKey, NativeClassMethodCachePlan, OrderedIterationWatch, PyDict,
-        PyError, PyKey, Rc, ReadAttributeCachePlan, ReadMethodCachePlan, RegSlice, Result, StrKey,
-        UserFunction, Value, ValueKind, WriteAttributeCachePlan, active_live_class_namespace,
-        bind_builtin_attribute, bind_cached_native_class_method, comp_read_is_free, float_divmod,
-        indexed_sequence_item, invoke_class_method, live_collection_len, live_dict_view_item,
+        LiveDictViewItem, MemoKey, NativeClassMethodCachePlan, OperatorDunderPlan,
+        OrderedIterationWatch, PyDict, PyError, PyKey, Rc, ReadAttributeCachePlan,
+        ReadMethodCachePlan, RegSlice, Result, StrKey, UserFunction, Value, ValueKind,
+        WriteAttributeCachePlan, active_live_class_namespace, bind_builtin_attribute,
+        bind_cached_native_class_method, comp_read_is_free, float_divmod, indexed_sequence_item,
+        invoke_class_method, live_collection_len, live_dict_view_item, operator_dunder_cache_plan,
         ordered_mapping_guard_outcome, py_mod_i64, read_attribute_cache_plan,
         read_method_cache_plan, resolve_zero_arg_super, super_plain_method, unbound_binding_error,
         value_from_bigint, write_attribute_cache_plan,
@@ -410,9 +413,10 @@ pub(crate) fn is_ordered_dict_class_or_subclass(class: &Rc<RefCell<PyClass>>) ->
 mod execution {
     use super::fast_path::{
         BuiltinCallProbe, BuiltinVectorcallDispatch, LoopFastOutcome, MemoCallProbe,
-        PositionalCallCacheProbe, advance_loop_fast_state, build_string_fast, dict_reserve_hint,
-        iter_slot_is_indexed_sequence, iter_slot_is_int_range, iter_slot_is_int_range_exact,
-        list_reserve_hint, try_builtin_sequence_len, try_constant_compare_fast,
+        PositionalCallCacheProbe, UserDunderSite, advance_loop_fast_state, build_string_fast,
+        dict_reserve_hint, fill_user_dunder_cache, iter_slot_is_indexed_sequence,
+        iter_slot_is_int_range, iter_slot_is_int_range_exact, list_reserve_hint,
+        probe_user_dunder_cache, try_builtin_sequence_len, try_constant_compare_fast,
         try_indexed_sequence_int_element, try_inline_leaf_binop, try_integer_compare_fast,
         try_scalar_truthiness_fast, try_tagged_int_unary, value_is_builtin_len,
     };
@@ -429,6 +433,7 @@ mod execution {
     };
     include!("runtime/vm.rs");
     include!("runtime/vm/tests.rs");
+    include!("runtime/vm/user_dunder_tests.rs");
 }
 pub(crate) use execution::{
     AnextAwaitable, AsyncGenASend, CoroStep, GenDriveFrame, GeneratorFrame, RegsBuf, TrampFrame,

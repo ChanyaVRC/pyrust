@@ -427,12 +427,13 @@ pub(crate) struct TrampFrame {
 /// [`TrampFrame::parked_iter_slots`] value for a callee without `for` loops.
 const NO_PARKED_ITER_SLOTS: u32 = u32::MAX;
 
-/// [`TrampFrame::parked_iter_slots`] value for a loop-free constructor frame
-/// (#3567). It parks nothing, but differs from [`NO_PARKED_ITER_SLOTS`], so
-/// the return's existing single test routes every constructor frame to the
-/// out-of-line path and plain returns pay nothing for constructors.  Real
-/// handles stay below it.
-const CONSTRUCTOR_NO_PARKED_ITER_SLOTS: u32 = u32::MAX - 1;
+/// [`TrampFrame::parked_iter_slots`] value for a loop-free frame with a
+/// special return: a constructor frame (#3567) or a binary-operator dunder
+/// frame (#3572). It parks nothing, but differs from
+/// [`NO_PARKED_ITER_SLOTS`], so the return's existing single test routes
+/// every such frame to the out-of-line path and plain returns pay nothing for
+/// them.  Real handles stay below it.
+const SPECIAL_RETURN_NO_PARKED_ITER_SLOTS: u32 = u32::MAX - 1;
 
 /// Out-of-range `pc` a returning constructor frame (#3567) leaves when its
 /// `__init__` returned a value: the dispatch loop's out-of-range branch then
@@ -440,12 +441,29 @@ const CONSTRUCTOR_NO_PARKED_ITER_SLOTS: u32 = u32::MAX - 1;
 /// Never a real instruction index, nor any code's `insns.len()`.
 const VM_PC_PENDING_RAISE: usize = usize::MAX;
 
+/// Out-of-range `pc` a returning binary-operator dunder frame (#3572) leaves
+/// when the dunder returned `NotImplemented`: the dispatch loop's
+/// out-of-range branch then finishes the caller's `BinOp` (whose resume pc
+/// waits in `Interpreter::cold.pending_binary_resume`) through the rest of
+/// the generic dispatch chain.
+const VM_PC_PENDING_BINARY_RESUME: usize = usize::MAX - 1;
+
 /// [`TrampFrame::dst`] flag of a frame running a planned `__init__` for
 /// `Cls(*args)` (#3567). Its return delivers the instance parked in the
 /// hidden arena slot above the callee's registers instead of the returned
 /// value. Register indices never reach this bit. Such a frame's
 /// `parked_iter_slots` is never [`NO_PARKED_ITER_SLOTS`].
 const TRAMP_DST_CONSTRUCTOR: u32 = 1 << 31;
+
+/// [`TrampFrame::dst`] flag of a frame running a cached user-class binary
+/// operator dunder (#3572). Its return checks for `NotImplemented`, which
+/// hands the caller's `BinOp` back to the generic dispatch chain instead of
+/// storing the value. Like a constructor frame, such a frame's
+/// `parked_iter_slots` is never [`NO_PARKED_ITER_SLOTS`].
+const TRAMP_DST_BINARY_DUNDER: u32 = 1 << 30;
+
+/// Every [`TrampFrame::dst`] flag that selects a special return.
+const TRAMP_DST_SPECIAL_RETURN: u32 = TRAMP_DST_CONSTRUCTOR | TRAMP_DST_BINARY_DUNDER;
 
 /// The dispatch loop's frame-local `iters` / `iter_next_cache` pair, moved out
 /// wholesale (the buffers are never copied element-wise) while a trampolined
