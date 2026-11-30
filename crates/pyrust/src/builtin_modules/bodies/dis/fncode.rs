@@ -822,6 +822,13 @@ pub(super) fn decode_insn(
             argval: Value::int(i64::from(*src)),
             argrepr: format!("hint r{src} -> r{dst}"),
         },
+        Insn::BuildDictReserve(dst, src) => DecodedInsn {
+            opname: "BUILD_DICT_RESERVE",
+            opcode: 111,
+            arg: Some(i64::from(*dst)),
+            argval: Value::int(i64::from(*src)),
+            argrepr: format!("hint r{src} -> r{dst}"),
+        },
         Insn::BuildTuple(dst, base, n) => DecodedInsn {
             opname: "BUILD_TUPLE",
             opcode: 58,

@@ -264,14 +264,16 @@ struct Compiler {
     /// `sum(<genexpr>)` (#3384).  In that mode the synthesized accumulator
     /// step `.acc.sum_step(.v)` is lowered directly to `Insn::SumStep`.
     is_sum_reduction: bool,
-    /// True when this Compiler is a **list comprehension** body whose single
-    /// unconditional clause lets the accumulator be pre-sized from the source
-    /// length (`[f(x) for x in src]`): the element count equals `len(src)`, so
-    /// the synthesized `.acc = []` init is lowered to `Insn::BuildListReserve`,
-    /// reserving capacity up front to skip the geometric-growth reallocations.
+    /// True when this Compiler is a **list or dict comprehension** body whose
+    /// single unconditional clause lets the accumulator be pre-sized from the
+    /// source length (`[f(x) for x in src]`, `{k: v for ...}`): the element
+    /// count is bounded by `len(src)`, so the synthesized `.acc = []` /
+    /// `.acc = {}` init is lowered to `Insn::BuildListReserve` /
+    /// `Insn::BuildDictReserve`, reserving capacity up front to skip the
+    /// geometric-growth reallocations.
     /// Set only when there is exactly one clause, no `if` condition, and the
-    /// comprehension is not async (see `compile_list_comp`).
-    list_comp_presize: bool,
+    /// comprehension is not async (see `compile_list_comp` / `compile_dict_comp`).
+    comp_presize: bool,
     /// True when this Compiler is producing the implicit function body of a
     /// list / set / dict comprehension — the forms CPython 3.12 *inlines* into
     /// the enclosing frame (PEP 709).  pyrust still runs them as a separate

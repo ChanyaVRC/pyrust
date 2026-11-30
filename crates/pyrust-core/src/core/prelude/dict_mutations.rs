@@ -185,6 +185,16 @@ impl PyDict {
         replaced
     }
 
+    /// Reserve entry storage for `additional` more keys without touching the
+    /// CPython hash-table size/kind model (unlike
+    /// [`Self::with_capacity_and_hasher`], which seeds the modelled initial
+    /// table size). Used by dict comprehensions, which in CPython start from an
+    /// empty dict and grow incrementally.
+    #[inline]
+    pub fn reserve_entry_storage(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
     pub fn extend(&mut self, entries: impl IntoIterator<Item = (PyKey, Value)>) {
         let entries = entries.into_iter();
         self.entries.reserve(entries.size_hint().0);

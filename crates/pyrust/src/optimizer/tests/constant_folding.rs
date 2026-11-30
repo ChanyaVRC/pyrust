@@ -633,6 +633,7 @@ fn named_local_effect_classifier_is_a_conservative_false_whitelist() {
         Insn::CheckLocal(0, 0),
         Insn::BuildList(0, 1, 1),
         Insn::BuildListReserve(0, 1),
+        Insn::BuildDictReserve(0, 1),
         Insn::BuildTuple(0, 1, 1),
         Insn::BuildString(0, 1, 1),
         Insn::BuildSlice(0, 1),

@@ -409,7 +409,7 @@ pub(crate) fn is_ordered_dict_class_or_subclass(class: &Rc<RefCell<PyClass>>) ->
 mod execution {
     use super::fast_path::{
         BuiltinCallProbe, BuiltinVectorcallDispatch, LoopFastOutcome, MemoCallProbe,
-        PositionalCallCacheProbe, advance_loop_fast_state, build_string_fast,
+        PositionalCallCacheProbe, advance_loop_fast_state, build_string_fast, dict_reserve_hint,
         iter_slot_is_indexed_sequence, iter_slot_is_int_range, iter_slot_is_int_range_exact,
         list_reserve_hint, try_builtin_sequence_len, try_constant_compare_fast,
         try_indexed_sequence_int_element, try_inline_leaf_binop, try_integer_compare_fast,

@@ -70,6 +70,15 @@ impl Interpreter {
         self.call_set_method_resolved(spec.method(), receiver, pos)
     }
 
+    /// Current entry count of the backing mapping when `value` is a
+    /// `dict_keys`/`dict_values`/`dict_items` view, read without running user
+    /// code. Used as a pre-sizing hint by dict comprehensions
+    /// (`BuildDictReserve`).
+    pub(crate) fn dict_view_backing_len(value: &Value) -> Option<usize> {
+        let backing = pyrust_builtins::dict_views::as_dict_rc(value)?;
+        Some(pyrust_builtins::dict_views::backing_len(&backing))
+    }
+
     /// Build a live, `Rc`-shared `dict_views` view (`keys`/`values`/`items`)
     /// from a dict-subclass instance's backing dict (issue #2436).  Sharing the
     /// backing `IndexMap` `Rc` — instead of the snapshot `list` that

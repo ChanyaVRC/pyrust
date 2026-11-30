@@ -125,6 +125,7 @@ fn insn_reg_access(
         | Insn::GetAttrForWith(dst, src, _, _)
         | Insn::LenSeqOrExit(dst, src, _)
         | Insn::BuildListReserve(dst, src)
+        | Insn::BuildDictReserve(dst, src)
         | Insn::FormatValue(dst, src)
         | Insn::ImportFromAttr(dst, src, _)
         | Insn::LoadExcTraceback(dst, src)

@@ -698,6 +698,16 @@ pub enum Insn {
     /// Semantically identical to `BuildList(dst, _, 0)` (always an empty list) —
     /// the reservation is purely a capacity optimisation.
     BuildListReserve(Reg, Reg),
+    /// R[dst] = a fresh empty dict whose entry storage is reserved to the
+    /// (capped) length hint of R[src].
+    ///
+    /// Dict analogue of [`Insn::BuildListReserve`], emitted only for the
+    /// accumulator of a single-clause, unconditional dict comprehension. Only
+    /// the entry storage is reserved: the CPython-modelled hash-table size
+    /// metadata stays that of an empty dict, so `sys.getsizeof`/probe order are
+    /// unchanged. The hint is capped so a huge lazy source (`range(10**12)`)
+    /// can never allocate gigabytes before iteration starts.
+    BuildDictReserve(Reg, Reg),
     /// R[dst] = (R[base], R[base+1], ..., R[base+n-1])
     BuildTuple(Reg, Reg, u32),
     /// R[dst] = R[base] ++ R[base+1] ++ ... ++ R[base+n-1]

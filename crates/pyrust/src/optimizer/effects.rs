@@ -31,6 +31,7 @@ fn may_invalidate_named_locals(insn: &crate::bytecode::Insn) -> bool {
             // compiler-guaranteed strings.
             | BuildList(..)
             | BuildListReserve(..)
+            | BuildDictReserve(..)
             | BuildTuple(..)
             | BuildString(..)
             | BuildSlice(..)
@@ -128,6 +129,7 @@ fn insn_may_raise(insn: &Insn) -> bool {
             | Insn::ReturnNone
             | Insn::BuildList(..)
             | Insn::BuildListReserve(..)
+            | Insn::BuildDictReserve(..)
             | Insn::BuildTuple(..)
             | Insn::BuildString(..)
             | Insn::BuildSlice(..)

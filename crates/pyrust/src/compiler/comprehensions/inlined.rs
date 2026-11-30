@@ -36,9 +36,10 @@ impl Compiler {
             // List comprehensions lower `.acc.append(elt)` to Insn::ListAppend (#1862).
             is_list_comp: comp_name == "listcomp",
             is_sum_reduction: false,
-            // Only a single-clause, unconditional, non-async list comp reaches
-            // here with presize_acc — see compile_list_comp.
-            list_comp_presize: presize_acc,
+            // Only a single-clause, unconditional, non-async list/dict comp
+            // reaches here with presize_acc — see compile_list_comp /
+            // compile_dict_comp.
+            comp_presize: presize_acc,
             // PEP 709 (#2993): carry the enclosing statement's source line and
             // caret span into the implicit helper.
             first_lineno: self.current_lineno,
@@ -131,7 +132,13 @@ impl Compiler {
         let fn_body =
             Self::build_collection_comp_body(acc_sym, Expr::Dict(vec![]), clauses, innermost);
 
-        self.compile_collection_comp_impl(iter_reg, fn_body, "dictcomp", is_async, false, comp_span)
+        // Single unconditional non-async clause: at most `len(src)` entries, so
+        // reserve the entry storage up front (`BuildDictReserve`).  Duplicate
+        // keys only leave spare capacity.  Mirrors `compile_list_comp`.
+        let presize = clauses.len() == 1 && clauses[0].cond.is_none() && !is_async;
+        self.compile_collection_comp_impl(
+            iter_reg, fn_body, "dictcomp", is_async, presize, comp_span,
+        )
     }
 
     /// Recognize a synthesized comprehension accumulator method call

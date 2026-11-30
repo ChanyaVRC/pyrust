@@ -174,6 +174,9 @@ impl Interpreter {
             Insn::BuildListReserve(dst, src) => {
                 regs[*dst as usize] = Self::exec_build_list_reserve(regs, *src, num_locals)?;
             }
+            Insn::BuildDictReserve(dst, src) => {
+                regs[*dst as usize] = Self::exec_build_dict_reserve(regs, *src, num_locals)?;
+            }
             Insn::BuildTuple(dst, base, n) => {
                 regs[*dst as usize] = Self::exec_build_tuple(regs, *base, *n, num_locals)?;
             }
@@ -321,6 +324,20 @@ impl Interpreter {
         let src_val = vm_read(regs, src, num_locals)?;
         let cap = list_reserve_hint(&src_val);
         Ok(Value::list(Vec::with_capacity(cap)))
+    }
+
+    fn exec_build_dict_reserve(
+        regs: &RegSlice,
+        src: crate::bytecode::Reg,
+        num_locals: crate::bytecode::Reg,
+    ) -> Result<Value> {
+        let src_val = vm_read(regs, src, num_locals)?;
+        let mut dict = pyrust_core::PyDict::default();
+        let cap = dict_reserve_hint(&src_val, Self::dict_view_backing_len(&src_val));
+        if cap != 0 {
+            dict.reserve_entry_storage(cap);
+        }
+        Ok(Value::dict(dict))
     }
 
     fn exec_build_tuple(

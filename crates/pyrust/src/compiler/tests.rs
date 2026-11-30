@@ -1171,3 +1171,42 @@ fn except_handlers_load_the_exception_only_when_one_binds_it() {
         assert_eq!(loads(bound), 1, "{bound:?}");
     }
 }
+
+#[test]
+fn single_unconditional_dict_and_list_comps_presize_their_accumulator() {
+    fn comp_insns(source: &str, name: &str) -> Vec<Insn> {
+        let module = compile_source(source);
+        let proto = module
+            .fn_protos
+            .iter()
+            .find(|proto| proto.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("{name} prototype for {source}"));
+        proto.code.insns.to_vec()
+    }
+
+    let has_dict_reserve = |insns: &[Insn]| {
+        insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::BuildDictReserve(..)))
+    };
+    let has_list_reserve = |insns: &[Insn]| {
+        insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::BuildListReserve(..)))
+    };
+
+    let eligible = comp_insns("d = {k: k for k in range(10)}\n", "<dictcomp>");
+    assert!(has_dict_reserve(&eligible), "{eligible:?}");
+    assert!(!has_list_reserve(&eligible));
+
+    for source in [
+        "d = {k: k for k in range(10) if k}\n",
+        "d = {(i, j): 0 for i in range(3) for j in range(3)}\n",
+    ] {
+        let insns = comp_insns(source, "<dictcomp>");
+        assert!(!has_dict_reserve(&insns), "{source}: {insns:?}");
+    }
+
+    let list = comp_insns("l = [k for k in range(10)]\n", "<listcomp>");
+    assert!(has_list_reserve(&list) && !has_dict_reserve(&list));
+}

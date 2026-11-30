@@ -170,6 +170,7 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
             Insn::GetItem(dst, obj, idx) => Insn::GetItem(dst, s(&copies, obj), s(&copies, idx)),
             Insn::GetIter(slot, src) => Insn::GetIter(slot, s(&copies, src)),
             Insn::BuildListReserve(dst, src) => Insn::BuildListReserve(dst, s(&copies, src)),
+            Insn::BuildDictReserve(dst, src) => Insn::BuildDictReserve(dst, s(&copies, src)),
             Insn::GetAwaitable(dst, src) => Insn::GetAwaitable(dst, s(&copies, src)),
             Insn::Unpack(dst, src, n) => Insn::Unpack(dst, s(&copies, src), n),
             Insn::UnpackEx {

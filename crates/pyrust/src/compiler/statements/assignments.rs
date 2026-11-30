@@ -9,13 +9,23 @@ impl Compiler {
                     // the geometric-growth reallocations of repeated `append`.
                     // `.acc` and `.0` are compiler-internal names that cannot
                     // appear in user source, so this never intercepts user code.
-                    if self.list_comp_presize
+                    // Dict comprehensions (`.acc = {}`) take the same route via
+                    // `BuildDictReserve`.
+                    if self.comp_presize
                         && name == ".acc"
-                        && matches!(expr, Expr::List(items) if items.is_empty())
                         && let Some(src_reg) = self.local_reg(".0")
                     {
-                        self.emit(Insn::BuildListReserve(reg, src_reg));
-                        return;
+                        match expr {
+                            Expr::List(items) if items.is_empty() => {
+                                self.emit(Insn::BuildListReserve(reg, src_reg));
+                                return;
+                            }
+                            Expr::Dict(items) if items.is_empty() => {
+                                self.emit(Insn::BuildDictReserve(reg, src_reg));
+                                return;
+                            }
+                            _ => {}
+                        }
                     }
                     self.compile_expr_into(expr, reg);
                     // Class-body `x = expr` is the common case; record the store
