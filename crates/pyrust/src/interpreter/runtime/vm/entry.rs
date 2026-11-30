@@ -594,7 +594,7 @@ impl Interpreter {
                 // always belong to the frame the unwind has reached (a
                 // gen-drive boundary below may resume in it). A loop-free
                 // constructor frame (#3567) parked nothing.
-                if saved.parked_iter_slots < CONSTRUCTOR_NO_PARKED_ITER_SLOTS {
+                if saved.parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
                     Self::vm_tramp_unpark_iter_slots(
                         saved.parked_iter_slots,
                         st.iters,

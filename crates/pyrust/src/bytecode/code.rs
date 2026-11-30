@@ -418,6 +418,11 @@ pub struct FnCode {
     /// method call populates an entry. See
     /// [`crate::bytecode::BuiltinMethodCacheEntry`].
     pub(crate) builtin_method_cache: RefCell<SiteCache<crate::bytecode::BuiltinMethodCacheEntry>>,
+    /// Lazily-allocated, site-indexed cache of the Python function a `BinOp` /
+    /// `GetItem` site resolved a user-class operator dunder to (#3572).
+    /// Allocates 0 heap bytes until a site with a Python-class instance on
+    /// the left runs. See [`crate::bytecode::UserDunderCacheEntry`].
+    pub(crate) user_dunder_cache: RefCell<SiteCache<crate::bytecode::UserDunderCacheEntry>>,
     /// Sparse per-site cache of the method a fused zero-argument
     /// `super().name(...)` call resolved (#3424), keyed by the
     /// `LoadSuperMethod` pc. Allocates 0 heap bytes until such a site runs.

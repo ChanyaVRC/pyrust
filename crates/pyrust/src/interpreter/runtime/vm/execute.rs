@@ -275,6 +275,16 @@ impl Interpreter {
                     vm_try!(Err::<(), _>(err));
                     unreachable!();
                 }
+                // A cached binary-operator dunder returned NotImplemented
+                // (#3572): finish the caller's `BinOp` through the rest of the
+                // generic chain, with every frame state the caller's again.
+                if pc == VM_PC_PENDING_BINARY_RESUME
+                    && let Some(resume_pc) = self.cold.pending_binary_resume.take()
+                {
+                    pc = resume_pc;
+                    vm_try!(self.exec_binop_resume_after_dunder(&mut regs, code, pc, num_locals));
+                    continue 'vm;
+                }
                 let err = vm_oob_pc_err(pc, code);
                 if self.tramp_stack.len() > tramp_base || self.gen_drive_stack.len() > gen_base {
                     tramp_unwind_err!(err);
@@ -337,9 +347,19 @@ impl Interpreter {
 
                 // ── Hot arithmetic, logic & indexing ─────────────────────
                 Insn::BinOp(dst, lhs, op, rhs) => {
-                    vm_try!(
+                    if let Some(function) = vm_try!(
                         self.exec_binop(&mut regs, code, pc, *dst, *lhs, *op, *rhs, num_locals)
-                    );
+                    ) {
+                        // Cached user-class dunder (#3572).
+                        tramp_finish!(self.vm_binop_user_dunder(
+                            &function,
+                            *dst,
+                            *lhs,
+                            *op,
+                            *rhs,
+                            &mut unwind_state!(),
+                        ));
+                    }
                 }
                 Insn::BinOpInPlace(dst, lhs, op, rhs) => {
                     vm_try!(self.exec_binop_in_place(&mut regs, *dst, *lhs, *op, *rhs, num_locals));
@@ -383,6 +403,19 @@ impl Interpreter {
                     );
                 }
                 Insn::GetItem(dst, obj, idx) => {
+                    if regs[*obj as usize]
+                        .as_some()
+                        .is_some_and(|v| v.as_py_instance_rc().is_some())
+                    {
+                        // Cached user-class `__getitem__` (#3572).
+                        tramp_finish!(self.vm_get_item_user_dunder(
+                            code,
+                            *dst,
+                            *obj,
+                            *idx,
+                            &mut unwind_state!(),
+                        ));
+                    }
                     regs[*dst as usize] =
                         vm_try!(self.exec_get_item(&regs, num_locals, *obj, *idx));
                 }

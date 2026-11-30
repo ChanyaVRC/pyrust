@@ -1,14 +1,49 @@
 impl Interpreter {
+    #[inline]
     pub(crate) fn eval_binary(&mut self, left: Value, op: BinaryOp, right: Value) -> Result<Value> {
+        self.eval_binary_impl(left, op, right, false)
+    }
+
+    /// Finish `left <op> right` after the left operand's forward dunder
+    /// already ran and returned `NotImplemented` (#3572).
+    ///
+    /// Only reached from a user-dunder inline-cache hit, whose fill policy
+    /// guarantees that the forward dunder is the first slot the full dispatch
+    /// would call: the right operand is not an instance of a proper subclass
+    /// of the left operand's class (no reflected-subclass priority), and for
+    /// `!=` the left operand's class defines its own `__ne__`.  So the rest of
+    /// the chain — the reflected dunder, then the operator's built-in
+    /// fallback or `TypeError` — runs exactly as it would have, without
+    /// calling the forward dunder a second time.
+    pub(crate) fn eval_binary_after_forward_not_implemented(
+        &mut self,
+        left: Value,
+        op: BinaryOp,
+        right: Value,
+    ) -> Result<Value> {
+        self.eval_binary_impl(left, op, right, true)
+    }
+
+    fn eval_binary_impl(
+        &mut self,
+        left: Value,
+        op: BinaryOp,
+        right: Value,
+        skip_forward: bool,
+    ) -> Result<Value> {
         match op {
             BinaryOp::Add => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__add__", "__radd__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__add__", "__radd__", skip_forward)
+                {
                     return r;
                 }
                 self.add(left, right)
             }
             BinaryOp::Sub => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__sub__", "__rsub__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__sub__", "__rsub__", skip_forward)
+                {
                     return r;
                 }
                 if let Some(r) = set_binary_op(self, &left, &right, SetOp::Sub, "-") {
@@ -26,7 +61,9 @@ impl Interpreter {
                     | (ValueKind::Int(n), ValueKind::Str(t)) => return seq_repeat_str(t, n),
                     _ => {}
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__mul__", "__rmul__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__mul__", "__rmul__", skip_forward)
+                {
                     return r;
                 }
                 // Before raising TypeError, try __index__ on the count operand
@@ -70,16 +107,25 @@ impl Interpreter {
                 self.mul(left, right)
             }
             BinaryOp::MatMul => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__matmul__", "__rmatmul__")
-                {
+                if let Some(r) = self.try_dunder_binary_from(
+                    &left,
+                    &right,
+                    "__matmul__",
+                    "__rmatmul__",
+                    skip_forward,
+                ) {
                     return r;
                 }
                 self.matmul(left, right)
             }
             BinaryOp::Div => {
-                if let Some(r) =
-                    self.try_dunder_binary(&left, &right, "__truediv__", "__rtruediv__")
-                {
+                if let Some(r) = self.try_dunder_binary_from(
+                    &left,
+                    &right,
+                    "__truediv__",
+                    "__rtruediv__",
+                    skip_forward,
+                ) {
                     return r;
                 }
                 // Issue #1204: `div` extracts the scalar backing internally and
@@ -87,9 +133,13 @@ impl Interpreter {
                 self.div(left, right)
             }
             BinaryOp::FloorDiv => {
-                if let Some(r) =
-                    self.try_dunder_binary(&left, &right, "__floordiv__", "__rfloordiv__")
-                {
+                if let Some(r) = self.try_dunder_binary_from(
+                    &left,
+                    &right,
+                    "__floordiv__",
+                    "__rfloordiv__",
+                    skip_forward,
+                ) {
                     return r;
                 }
                 // Issue #1204: `floor_div` extracts the scalar backing
@@ -133,7 +183,9 @@ impl Interpreter {
                 if let Some(data) = pyrust_builtins::bytearray::as_bytearray_snapshot(&left) {
                     return self.bytes_printf_format(&data, right, true);
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__mod__", "__rmod__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__mod__", "__rmod__", skip_forward)
+                {
                     return r;
                 }
                 // Issue #1204: `modulo` extracts the scalar backing internally
@@ -148,7 +200,9 @@ impl Interpreter {
                 // reflected `__eq__` such as `OrderedDict.__eq__` to run).
                 let left = pyrust_builtins::mapping_proxy::proxied_value(&left).unwrap_or(left);
                 let right = pyrust_builtins::mapping_proxy::proxied_value(&right).unwrap_or(right);
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__eq__", "__eq__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__eq__", "__eq__", skip_forward)
+                {
                     return r;
                 }
                 // Containers fall through here: `Value::eq` would call
@@ -198,7 +252,10 @@ impl Interpreter {
                     } else {
                         ((&left, &right), (&right, &left))
                     };
-                    if let Some(r) = self.pyinstance_ne_step(first.0, first.1) {
+                    // A cached forward `__ne__` already returned NotImplemented
+                    // (#3572): resume at the reflected step.
+                    let forward_done = skip_forward && !right_first;
+                    if !forward_done && let Some(r) = self.pyinstance_ne_step(first.0, first.1) {
                         return r;
                     }
                     if let Some(r) = self.pyinstance_ne_step(second.0, second.1) {
@@ -213,7 +270,9 @@ impl Interpreter {
                 // `values_user_eq` identity short-circuit below would wrongly
                 // report equal for `a is b`).  `values_user_eq` remains the
                 // fallback for container element-wise dispatch (issue #436).
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__eq__", "__eq__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__eq__", "__eq__", false)
+                {
                     let result = r?;
                     return Ok(Value::bool_(!self.truthy_value(&result)?));
                 }
@@ -229,7 +288,9 @@ impl Interpreter {
                 {
                     return self.eval_binary(left_proxied, BinaryOp::Lt, right);
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__lt__", "__gt__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__lt__", "__gt__", skip_forward)
+                {
                     return r;
                 }
                 if right.is_builtin_object()
@@ -248,7 +309,9 @@ impl Interpreter {
                 {
                     return self.eval_binary(left_proxied, BinaryOp::Le, right);
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__le__", "__ge__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__le__", "__ge__", skip_forward)
+                {
                     return r;
                 }
                 if right.is_builtin_object()
@@ -267,7 +330,9 @@ impl Interpreter {
                 {
                     return self.eval_binary(left_proxied, BinaryOp::Gt, right);
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__gt__", "__lt__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__gt__", "__lt__", skip_forward)
+                {
                     return r;
                 }
                 if right.is_builtin_object()
@@ -286,7 +351,9 @@ impl Interpreter {
                 {
                     return self.eval_binary(left_proxied, BinaryOp::Ge, right);
                 }
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__ge__", "__le__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__ge__", "__le__", skip_forward)
+                {
                     return r;
                 }
                 if right.is_builtin_object()
@@ -300,7 +367,9 @@ impl Interpreter {
                 self.compare(left, right, BinaryOp::Ge, ">=", |o| o.is_ge())
             }
             BinaryOp::Pow => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__pow__", "__rpow__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__pow__", "__rpow__", skip_forward)
+                {
                     return r;
                 }
                 // Issue #1204/#2544: extract scalar numeric subclass backing while
@@ -315,7 +384,9 @@ impl Interpreter {
                 Err(unsupported_operand("** or pow()", &left, &right))
             }
             BinaryOp::BitAnd => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__and__", "__rand__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__and__", "__rand__", skip_forward)
+                {
                     return r;
                 }
                 if let Some(r) = set_binary_op(self, &left, &right, SetOp::And, "&") {
@@ -341,7 +412,9 @@ impl Interpreter {
                 // and custom mapping `__or__`/`__ror__` to run).
                 let left = pyrust_builtins::mapping_proxy::proxied_value(&left).unwrap_or(left);
                 let right = pyrust_builtins::mapping_proxy::proxied_value(&right).unwrap_or(right);
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__or__", "__ror__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__or__", "__ror__", skip_forward)
+                {
                     return r;
                 }
                 // PEP 584: dict | dict → new merged dict (right wins on key collision).
@@ -439,7 +512,9 @@ impl Interpreter {
                 ))
             }
             BinaryOp::BitXor => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__xor__", "__rxor__") {
+                if let Some(r) =
+                    self.try_dunder_binary_from(&left, &right, "__xor__", "__rxor__", skip_forward)
+                {
                     return r;
                 }
                 if let Some(r) = set_binary_op(self, &left, &right, SetOp::Xor, "^") {
@@ -456,8 +531,13 @@ impl Interpreter {
                 Err(unsupported_operand("^", &left, &right))
             }
             BinaryOp::LShift => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__lshift__", "__rlshift__")
-                {
+                if let Some(r) = self.try_dunder_binary_from(
+                    &left,
+                    &right,
+                    "__lshift__",
+                    "__rlshift__",
+                    skip_forward,
+                ) {
                     return r;
                 }
                 let cl = unwrap_numeric_subclass(&left);
@@ -471,8 +551,13 @@ impl Interpreter {
                 Err(unsupported_operand("<<", &left, &right))
             }
             BinaryOp::RShift => {
-                if let Some(r) = self.try_dunder_binary(&left, &right, "__rshift__", "__rrshift__")
-                {
+                if let Some(r) = self.try_dunder_binary_from(
+                    &left,
+                    &right,
+                    "__rshift__",
+                    "__rrshift__",
+                    skip_forward,
+                ) {
                     return r;
                 }
                 let cl = unwrap_numeric_subclass(&left);

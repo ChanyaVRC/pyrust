@@ -7,6 +7,7 @@ mod global;
 mod kw_call;
 mod storage;
 mod super_method;
+mod user_dunder;
 
 pub use attr::AttrCacheEntry;
 pub(crate) use attr::class_metaclass_ptr;
@@ -25,6 +26,9 @@ pub(crate) use storage::{
     SiteCache, SparsePcCache, is_attr_cache_site, is_call_builtin_cache_site,
 };
 pub(crate) use super_method::{SuperMethodProbe, SuperMethodSite};
+pub(crate) use user_dunder::{
+    UserDunderCacheEntry, UserDunderHit, UserDunderOperand, is_user_dunder_cache_site,
+};
 
 #[cfg(test)]
 mod tests;

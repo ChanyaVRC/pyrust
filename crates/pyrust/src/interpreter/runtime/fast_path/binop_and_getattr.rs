@@ -43,7 +43,7 @@ impl Interpreter {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn exec_binop_eval_slow(
+    pub(super) fn exec_binop_eval_slow(
         &mut self,
         regs: &mut RegSlice,
         dst: crate::bytecode::Reg,
@@ -99,8 +99,27 @@ impl Interpreter {
         op: BinaryOp,
         rhs: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
-    ) -> Result<()> {
+    ) -> Result<Option<Rc<UserFunction>>> {
         use crate::bytecode::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry};
+        // User-class operator dunder cache (#3572): a hit is handed back to
+        // the dispatch loop, which runs it on the call trampoline.
+        if regs[lhs as usize]
+            .as_some()
+            .is_some_and(|v| v.as_py_instance_rc().is_some())
+        {
+            if let Some(function) =
+                probe_user_dunder_cache(code, cache_slot, &regs[lhs as usize], &regs[rhs as usize])
+            {
+                return Ok(Some(function));
+            }
+            fill_user_dunder_cache(
+                code,
+                cache_slot,
+                &regs[lhs as usize],
+                &regs[rhs as usize],
+                UserDunderSite::Binary(op),
+            );
+        }
         match cache_entry {
             BinOpCacheEntry::Counting { tag, count } => {
                 let observed = classify_binop_tag(&regs[lhs as usize], &regs[rhs as usize]);
@@ -138,13 +157,18 @@ impl Interpreter {
         let l = vm_read(regs, lhs, num_locals)?;
         let r = vm_read(regs, rhs, num_locals)?;
         regs[dst as usize] = self.eval_binary(l, op, r)?;
-        Ok(())
+        Ok(None)
     }
 
     /// Full `Insn::BinOp` body: the unconditional int–int fast path followed by
     /// the specialized Float / NumMixed / Str inline-cache hit arms.  Cold
     /// cache-warming (`Empty` / `Counting`), deopt, and `eval_binary` fallbacks
     /// live out of line in `#[cold] #[inline(never)]` helpers (#3163).
+    ///
+    /// Returns the cached forward dunder when the left operand is a plain
+    /// Python-class instance whose site's user-dunder cache hit (#3572); the
+    /// operator is then *not* evaluated, and the dispatch loop runs that
+    /// function on the call trampoline.
     #[inline(always)]
     // Hot-path VM instruction handler: the arg list is the decoded `BinOp`
     // operands (dst/lhs/op/rhs + regs/code/pc/num_locals). Bundling into a struct
@@ -160,7 +184,7 @@ impl Interpreter {
         op: BinaryOp,
         rhs: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
-    ) -> Result<()> {
+    ) -> Result<Option<Rc<UserFunction>>> {
         use crate::bytecode::{BinOpCacheEntry, BinopTypeTag};
         // Hot path: `as_int()` is a tagged-u64 check that bypasses `kind()`'s
         // scoped RefCell borrow for the List/Dict/Set kinds (#450).  Unlike
@@ -172,7 +196,7 @@ impl Interpreter {
             && let Some(result) = int_int_fast(a, b, op)
         {
             regs[dst as usize] = result;
-            return Ok(());
+            return Ok(None);
         }
         // Adaptive inline cache for float / str specialisation.  Consulted after
         // the int fast path misses, so int-int code never pays cache-lookup
@@ -198,15 +222,18 @@ impl Interpreter {
                     let b = rv.as_float_raw();
                     if let Some(result) = float_float_fast(a, b, op) {
                         regs[dst as usize] = result;
-                        return Ok(());
+                        return Ok(None);
                     }
                     // Fast path returned None (e.g. div-by-zero, unsupported
                     // op): site is still Float/Float, so keep the Specialized
                     // state and fall through to eval_binary for this edge case.
-                    return self.exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals);
+                    return self
+                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .map(|()| None);
                 }
                 // Actual type mismatch: deopt to Megamorphic.
                 self.exec_binop_deopt_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
+                    .map(|()| None)
             }
             BinOpCacheEntry::Specialized(BinopTypeTag::NumMixed) => {
                 let lv = &regs[lhs as usize];
@@ -217,15 +244,18 @@ impl Interpreter {
                 {
                     if let Some(result) = num_mixed_fast(lv, rv, op) {
                         regs[dst as usize] = result;
-                        return Ok(());
+                        return Ok(None);
                     }
                     // Unsupported op (comparison / Pow) or a div-by-zero edge:
                     // site is still mixed-numeric, so keep Specialized and fall
                     // through to eval_binary for this invocation.
-                    return self.exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals);
+                    return self
+                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .map(|()| None);
                 }
                 // Actual type mismatch: deopt to Megamorphic.
                 self.exec_binop_deopt_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
+                    .map(|()| None)
             }
             BinOpCacheEntry::Specialized(BinopTypeTag::Str) => {
                 let lv = &regs[lhs as usize];
@@ -235,15 +265,18 @@ impl Interpreter {
                     let b = rv.as_str().unwrap();
                     if let Some(result) = str_str_fast(a, b, op) {
                         regs[dst as usize] = result;
-                        return Ok(());
+                        return Ok(None);
                     }
                     // Unsupported op for str (e.g. str * str): keep Specialized,
                     // fall through to eval_binary which will raise the proper
                     // TypeError.
-                    return self.exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals);
+                    return self
+                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .map(|()| None);
                 }
                 // Type mismatch: deopt.
                 self.exec_binop_deopt_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
+                    .map(|()| None)
             }
             other => self.exec_binop_cold_state(
                 regs, code, cache_slot, other, dst, lhs, op, rhs, num_locals,
