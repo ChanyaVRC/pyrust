@@ -488,6 +488,17 @@ fn num_binop_fast(a: &Value, b: &Value, op: BinaryOp) -> Option<Value> {
     None
 }
 
+/// Truth value of `a <op> b` for two machine ints, as consumed by the fused
+/// `CmpJumpIf*` instructions (which only ever test the result's truthiness).
+///
+/// Besides the six comparisons, `pass_cmpjump_fusion` also fuses bitwise and
+/// arithmetic ops (`if x & 1:`, `if x % 2:`, `if x - y:`), so those need an
+/// int-int answer too.  Only the truthiness `result != 0` is computed, and any
+/// operand shape that could raise or leave `i64` (`x % 0`, `i64::MIN % -1`,
+/// overflowing `+ - *`) returns `None` so the slow path owns it.
+///
+/// `a % b != 0` iff `b` does not divide `a`, which is the same for Python's
+/// floored modulo and Rust's truncated remainder (they differ only in sign).
 #[inline(always)]
 fn int_cmp(a: i64, b: i64, op: BinaryOp) -> Option<bool> {
     match op {
@@ -497,6 +508,14 @@ fn int_cmp(a: i64, b: i64, op: BinaryOp) -> Option<bool> {
         BinaryOp::Le => Some(a <= b),
         BinaryOp::Gt => Some(a > b),
         BinaryOp::Ge => Some(a >= b),
+        BinaryOp::BitAnd => Some(a & b != 0),
+        BinaryOp::BitOr => Some(a | b != 0),
+        BinaryOp::BitXor => Some(a ^ b != 0),
+        BinaryOp::Add => a.checked_add(b).map(|r| r != 0),
+        BinaryOp::Sub => a.checked_sub(b).map(|r| r != 0),
+        BinaryOp::Mul => a.checked_mul(b).map(|r| r != 0),
+        // `checked_rem` is `None` for `b == 0` and `i64::MIN % -1`.
+        BinaryOp::Mod => a.checked_rem(b).map(|r| r != 0),
         _ => None,
     }
 }

@@ -69,6 +69,37 @@ fn temp_reg_live_from(insns: &[Insn], descs: &[InsnDesc], start_pc: usize, reg: 
     false
 }
 
+/// Whether the VM's fused `CmpJump*` fast path can decide `lhs <op> rhs` for
+/// the common operand shapes (int-int, plus float arithmetic) without calling
+/// the generic binary-op evaluator.
+///
+/// Fusing an op without such a path is a pessimisation: the fused instruction
+/// drops to the cold slow path on every execution, whereas the unfused
+/// `BinOp` + `JumpIfFalse` pair keeps the `BinOp` fast paths (`//`, `<<`,
+/// `>>`, `/` measured 2-3x slower fused, #3562).
+fn cmpjump_op_has_fast_path(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Is
+            | BinaryOp::IsNot
+            | BinaryOp::In
+            | BinaryOp::NotIn
+            | BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Mod
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+    )
+}
+
 fn pass_cmpjump_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn> {
     let n = insns.len();
     let mut transformed = insns;
@@ -94,22 +125,22 @@ fn pass_cmpjump_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) ->
         }
         let candidate: Option<(u32, i32, Insn)> = match (&transformed[i], &transformed[i + 1]) {
             (Insn::BinOpConst(r, lhs, op, c, _), Insn::JumpIfFalse(cond, k))
-                if *r == *cond && *r >= num_locals =>
+                if *r == *cond && *r >= num_locals && cmpjump_op_has_fast_path(*op) =>
             {
                 Some((*r, *k, Insn::CmpJumpIfFalseConst(*lhs, *op, *c, *k)))
             }
             (Insn::BinOpConst(r, lhs, op, c, _), Insn::JumpIfTrue(cond, k))
-                if *r == *cond && *r >= num_locals =>
+                if *r == *cond && *r >= num_locals && cmpjump_op_has_fast_path(*op) =>
             {
                 Some((*r, *k, Insn::CmpJumpIfTrueConst(*lhs, *op, *c, *k)))
             }
             (Insn::BinOp(r, lhs, op, rhs), Insn::JumpIfFalse(cond, k))
-                if *r == *cond && *r >= num_locals =>
+                if *r == *cond && *r >= num_locals && cmpjump_op_has_fast_path(*op) =>
             {
                 Some((*r, *k, Insn::CmpJumpIfFalse(*lhs, *op, *rhs, *k)))
             }
             (Insn::BinOp(r, lhs, op, rhs), Insn::JumpIfTrue(cond, k))
-                if *r == *cond && *r >= num_locals =>
+                if *r == *cond && *r >= num_locals && cmpjump_op_has_fast_path(*op) =>
             {
                 Some((*r, *k, Insn::CmpJumpIfTrue(*lhs, *op, *rhs, *k)))
             }

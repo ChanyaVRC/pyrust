@@ -859,6 +859,74 @@ fn cmpjump_fuses_binop_jumpiftrue() {
 }
 
 #[test]
+fn cmpjump_fuses_int_bitwise_and_arithmetic_ops() {
+    use crate::ast::BinaryOp;
+    // `if x & 1:` / `if x % 2:` / `if x - y:` have an int-int fast path in the
+    // fused jump (#3562), so they must keep fusing.
+    for op in [
+        BinaryOp::BitAnd,
+        BinaryOp::BitOr,
+        BinaryOp::BitXor,
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+        BinaryOp::Mod,
+    ] {
+        let insns = vec![
+            Insn::BinOp(5, 0, op, 1),
+            Insn::JumpIfFalse(5, 0),
+            Insn::Return(0),
+        ];
+        let out = pass_cmpjump_fusion(insns, &[], 2);
+        assert!(
+            matches!(out[0], Insn::CmpJumpIfFalse(0, fused, 1, 0) if fused == op),
+            "{op:?} must fuse"
+        );
+        let insns = vec![
+            Insn::BinOpConst(5, 0, op, 0, false),
+            Insn::JumpIfTrue(5, 0),
+            Insn::Return(0),
+        ];
+        let out = pass_cmpjump_fusion(insns, &[], 2);
+        assert!(
+            matches!(out[0], Insn::CmpJumpIfTrueConst(0, fused, 0, 0) if fused == op),
+            "{op:?} const must fuse"
+        );
+    }
+}
+
+#[test]
+fn cmpjump_skips_ops_without_a_fused_fast_path() {
+    use crate::ast::BinaryOp;
+    // `//`, `/`, `<<`, `>>`, `**` have no fused fast path: fusing them sends
+    // every execution to the slow path, 2-3x slower than the unfused pair.
+    for op in [
+        BinaryOp::FloorDiv,
+        BinaryOp::Div,
+        BinaryOp::LShift,
+        BinaryOp::RShift,
+        BinaryOp::Pow,
+        BinaryOp::MatMul,
+    ] {
+        let insns = vec![
+            Insn::BinOp(5, 0, op, 1),
+            Insn::JumpIfFalse(5, 0),
+            Insn::Return(0),
+        ];
+        let out = pass_cmpjump_fusion(insns, &[], 2);
+        assert_eq!(out.len(), 3, "{op:?} must stay unfused");
+        assert!(matches!(out[0], Insn::BinOp(5, 0, o, 1) if o == op));
+        let insns = vec![
+            Insn::BinOpConst(5, 0, op, 0, false),
+            Insn::JumpIfFalse(5, 0),
+            Insn::Return(0),
+        ];
+        let out = pass_cmpjump_fusion(insns, &[], 2);
+        assert_eq!(out.len(), 3, "{op:?} const must stay unfused");
+    }
+}
+
+#[test]
 fn cmpjump_skips_when_reg_is_local() {
     use crate::ast::BinaryOp;
     // r=1 < num_locals=3 → no fusion
