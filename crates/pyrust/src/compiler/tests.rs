@@ -902,6 +902,137 @@ fn genexpr_reduction_evaluates_the_iterable_once_before_the_guard() {
     );
 }
 
+/// The name of the builtin class a container-constructor reduction or a
+/// `join` receiver guard in `code` compares a value against (#3570).
+fn genexpr_class_guard(code: &FnCode) -> Option<String> {
+    code.insns.iter().find_map(|insn| match insn {
+        Insn::CmpJumpIfFalseConst(_, BinaryOp::Is, const_idx, _) => {
+            match code.consts[*const_idx as usize].kind() {
+                ValueKind::PyClass(class) => Some(class.borrow().name.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+fn insn_count(code: &FnCode, pred: impl Fn(&Insn) -> bool) -> usize {
+    code.insns.iter().filter(|insn| pred(insn)).count()
+}
+
+#[test]
+fn genexpr_container_guards_the_class_and_keeps_the_original_call() {
+    for (source, class) in [
+        ("r = list(x for x in xs)\n", "list"),
+        ("r = tuple(x for x in xs if x)\n", "tuple"),
+        ("r = set(x for x in xs for y in x)\n", "set"),
+        ("r = sep.join(x for x in xs)\n", "str"),
+    ] {
+        let code = compile_source(source);
+        assert_eq!(
+            genexpr_class_guard(&code).as_deref(),
+            Some(class),
+            "{source:?} must guard against the canonical class"
+        );
+        let protos = genexpr_protos(&code);
+        assert_eq!(
+            protos.len(),
+            2,
+            "{source:?} needs the collecting frame and the original generator"
+        );
+        assert!(
+            protos.iter().all(|proto| proto.is_generator),
+            "{source:?}: both frames must stay generator frames"
+        );
+        let (collect, original) = (protos[0], protos[1]);
+        let appends = insn_count(collect, |insn| matches!(insn, Insn::ListAppend(..)));
+        let adds = insn_count(collect, |insn| matches!(insn, Insn::SetAdd(..)));
+        let protected = insn_count(collect, |insn| matches!(insn, Insn::SetupExcept(_)));
+        if class == "set" {
+            assert_eq!((appends, adds, protected), (0, 1, 1), "{source:?}");
+        } else {
+            assert_eq!((appends, adds, protected), (1, 0, 0), "{source:?}");
+        }
+        assert_eq!(
+            insn_count(original, |insn| matches!(
+                insn,
+                Insn::ListAppend(..) | Insn::SetAdd(..) | Insn::SetupExcept(_)
+            )),
+            0,
+            "{source:?}: the fallback generator must be the unmodified genexpr"
+        );
+        assert_eq!(
+            insn_count(&code, |insn| matches!(insn, Insn::ForIter(..))),
+            2,
+            "{source:?}: one resume for the result, one to finish the frame"
+        );
+    }
+    // Both `join` paths meet at the one method call.
+    let code = compile_source("r = sep.join(x for x in xs)\n");
+    assert_eq!(
+        insn_count(&code, |insn| matches!(insn, Insn::CallMethod { .. })),
+        1
+    );
+}
+
+#[test]
+fn genexpr_join_on_a_str_literal_needs_no_guard() {
+    let code = compile_source("r = ', '.join(str(x) for x in xs)\n");
+    assert_eq!(
+        insn_count(&code, |insn| matches!(insn, Insn::CmpJumpIfFalseConst(..))),
+        0,
+        "a str literal receiver is statically an exact str"
+    );
+    let protos = genexpr_protos(&code);
+    assert_eq!(protos.len(), 1, "no fallback generator is needed");
+    assert_eq!(
+        insn_count(protos[0], |insn| matches!(insn, Insn::ListAppend(..))),
+        1
+    );
+    assert_eq!(
+        insn_count(&code, |insn| matches!(insn, Insn::CallMethod { .. })),
+        1
+    );
+}
+
+#[test]
+fn genexpr_container_is_skipped_for_shadowed_names_and_other_shapes() {
+    for source in [
+        "list = tuple\nr = list(x for x in xs)\n",
+        "def f(set):\n    return set(x for x in xs)\n",
+        "def f():\n    tuple = list\n    def g():\n        return tuple(x for x in xs)\n    return g\n",
+        "r = list((x for x in xs), 1)\n",
+        "r = list(iterable=(x for x in xs))\n",
+        "r = list([x for x in xs])\n",
+        "r = frozenset(x for x in xs)\n",
+        "r = b''.join(x for x in xs)\n",
+        "r = sep.join((x for x in xs), 1)\n",
+        "r = sep.join(*[(x for x in xs)])\n",
+        "r = sep.join(it=(x for x in xs))\n",
+        "r = sep.split(x for x in xs)\n",
+        "class B(A):\n    def f(self):\n        return super().join(x for x in xs)\n",
+        "async def f():\n    return list(await x for x in xs)\n",
+        "async def f():\n    return ''.join(x async for x in xs)\n",
+    ] {
+        for code in all_code_objects(&compile_source(source)) {
+            assert_eq!(
+                genexpr_class_guard(code),
+                None,
+                "{source:?} must keep the ordinary call"
+            );
+            assert!(
+                genexpr_protos(code)
+                    .iter()
+                    .all(|proto| insn_count(proto, |insn| matches!(
+                        insn,
+                        Insn::ListAppend(..) | Insn::SetAdd(..)
+                    )) == 0),
+                "{source:?} must not build a collecting frame"
+            );
+        }
+    }
+}
+
 /// Every code object nested in `code` (itself included), depth first.
 fn all_code_objects(code: &FnCode) -> Vec<&FnCode> {
     let mut out = vec![code];
