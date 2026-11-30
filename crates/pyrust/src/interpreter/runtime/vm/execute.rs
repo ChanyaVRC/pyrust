@@ -95,6 +95,7 @@ impl Interpreter {
                     let mut __st = unwind_state!();
                     match self.vm_unwind_error($e, &mut __st) {
                         UnwindOutcome::Resume(__h) => {
+                            self.vm_resume_frame_base_env(&frame_base_env);
                             pc = __h;
                             continue 'vm;
                         }
@@ -129,7 +130,15 @@ impl Interpreter {
                     match $res {
                         Ok(TrampEnter::Entered) => continue 'vm,
                         Ok(TrampEnter::Fallback(__v)) => __v,
-                        Ok(TrampEnter::UnwindErr(__err)) => tramp_unwind_err!(__err),
+                        Ok(TrampEnter::UnwindErr(__err)) => {
+                            // A recursion limit hit entering a call made from
+                            // inside a `try:` is the caller's to catch (#3571).
+                            if vm_exc_table_covers(code, pc.wrapping_sub(1)) {
+                                vm_try!(Err::<(), _>(__err));
+                                unreachable!()
+                            }
+                            tramp_unwind_err!(__err)
+                        }
                         Ok(TrampEnter::VmErr(__err)) => {
                             vm_try!(Err::<(), _>(__err));
                             unreachable!()
@@ -484,7 +493,6 @@ impl Interpreter {
                     };
                     if let Some(f) = user_fn {
                         let f = tramp_finish!(self.vm_tramp_try_user_fn(
-                            code,
                             *func_reg,
                             *argc,
                             f,
@@ -573,7 +581,6 @@ impl Interpreter {
                         let f = Rc::clone(function);
                         let recv = Value::py_instance(Rc::clone(receiver));
                         tramp_finish!(self.vm_tramp_try_method(
-                            code,
                             *func_reg,
                             &f,
                             recv,
@@ -590,7 +597,6 @@ impl Interpreter {
                         && let ValueKind::PyClass(class) = func_val.kind()
                     {
                         tramp_finish!(self.vm_tramp_try_plain_class_init(
-                            code,
                             *func_reg,
                             *argc,
                             class,
@@ -653,7 +659,6 @@ impl Interpreter {
                     {
                         let recv = Value::py_instance(recv_rc);
                         tramp_finish!(self.vm_tramp_try_method(
-                            code,
                             *dst,
                             &f,
                             recv,
@@ -671,7 +676,6 @@ impl Interpreter {
                         // first argument plays `self`; bind it like a bound
                         // method with the explicit first argument.
                         tramp_finish!(self.vm_tramp_try_method(
-                            code,
                             *dst,
                             &f,
                             first,
@@ -728,7 +732,6 @@ impl Interpreter {
                         ) {
                             let receiver = regs[desc.recv as usize].clone();
                             tramp_finish!(self.vm_tramp_try_method(
-                                code,
                                 desc.dst,
                                 &function,
                                 receiver,

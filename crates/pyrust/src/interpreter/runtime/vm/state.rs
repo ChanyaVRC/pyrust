@@ -572,8 +572,9 @@ struct UnwindState<'a> {
     regs: &'a mut RegSlice,
     cells: &'a mut CellSlice,
     /// Used by `vm_enter_gen_drive` (saved as the consumer resume pc, then set to
-    /// the generator's pc); the unwinder reports its resume pc via `Resume`
-    /// instead and leaves this untouched.
+    /// the generator's pc). The unwinder restores each popped trampolined
+    /// frame's caller pc here but reports the handler pc to resume at via
+    /// `Resume`.
     pc: &'a mut usize,
     code_ptr: &'a mut *const crate::bytecode::FnCode,
     num_locals: &'a mut u32,
@@ -590,7 +591,8 @@ struct UnwindState<'a> {
 
 /// Result of [`Interpreter::vm_unwind_error`].
 enum UnwindOutcome {
-    /// A generator consumer caught the error: resume the dispatch loop here.
+    /// A generator consumer, or the caller of an unwound trampolined frame
+    /// (#3571), caught the error: resume the dispatch loop here.
     Resume(usize),
     /// The error escaped every active frame: return it from the VM.
     Escape(PyError),
