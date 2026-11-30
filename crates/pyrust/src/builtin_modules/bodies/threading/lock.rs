@@ -35,9 +35,9 @@ pub(super) const TIMEOUT_MAX: f64 = 9_223_372_036.0;
 
 /// `PY_TIMEOUT_MAX` in microseconds.
 #[cfg(windows)]
-const PY_TIMEOUT_MAX_US: i64 = 0xFFFF_FFFE * 1000;
+pub(crate) const PY_TIMEOUT_MAX_US: i64 = 0xFFFF_FFFE * 1000;
 #[cfg(not(windows))]
-const PY_TIMEOUT_MAX_US: i64 = i64::MAX / 1000;
+pub(crate) const PY_TIMEOUT_MAX_US: i64 = i64::MAX / 1000;
 
 /// The "no timeout" value of `acquire(timeout=-1)`, in nanoseconds.
 const UNSET_TIMEOUT_NS: i64 = -1_000_000_000;
@@ -145,7 +145,7 @@ fn time_t_overflow() -> PyError {
 }
 
 /// `_PyTime_FromSecondsObject(obj, _PyTime_ROUND_TIMEOUT)` in nanoseconds.
-pub(super) fn timeout_ns(interp: &mut Interpreter, value: &Value) -> Result<i64> {
+pub(crate) fn timeout_ns(interp: &mut Interpreter, value: &Value) -> Result<i64> {
     if let Some(seconds) = float_of(value) {
         if seconds.is_nan() {
             return Err(value_error("Invalid value NaN (not a number)"));

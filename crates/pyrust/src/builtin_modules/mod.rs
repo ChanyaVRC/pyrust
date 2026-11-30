@@ -336,6 +336,8 @@ macro_rules! pyrust_builtin_modules {
                 "traceback" => return traceback::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "threading" => return threading::post_load_init(interp, module),
+                "queue" => return queue::post_load_init(interp, module),
+                "_queue" => return _queue::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
@@ -578,6 +580,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| traceback::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
         .or_else(|| threading::native_doc(registry_key))
+        .or_else(|| queue::native_doc(registry_key))
+        .or_else(|| _queue::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
 }
@@ -963,15 +967,19 @@ pyrust_builtin_modules! {
     // `BaseRequestHandler`, `StreamRequestHandler`, `DatagramRequestHandler`).
     socketserver @inject,
     // `copyreg`, `graphlib`, `threading`, and `queue` (issues #3208, #3459,
-    // #3462, #3555): Python 3.12 pickle/copy extension registry and
+    // #3462, #3555, #3556): Python 3.12 pickle/copy extension registry and
     // topological graph sorter (`copyreg` and `graphlib` are 100% native Rust
     // in `copyreg.rs` / `graphlib.rs`, no Python injection), real OS-thread
     // synchronization primitives and threads (`threading` is 100% native Rust
-    // in `threading.rs`, no Python injection), and synchronized queues.
+    // in `threading.rs`, no Python injection), and synchronized queues (`queue` is 100% native Rust in
+    // `queue.rs`, no Python injection).
     copyreg,
     graphlib,
     threading,
-    queue @inject,
+    queue,
+    // `_queue` (issue #3556): `Empty` and `SimpleQueue`
+    // (`Modules/_queuemodule.c`), 100% native Rust in `_queue.rs`.
+    _queue,
     // `stat` (issues #3209, #3355) and `platform` (issues #3209, #3469) are 100%
     // native Rust in `stat.rs` / `platform.rs`, no Python injection;
     // `atexit` and `signal` (issues #3209, #3506): Python 3.12
