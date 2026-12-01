@@ -1,9 +1,30 @@
-// `datetime` module — body for the `datetime @inject` entry in
-// `pyrust_builtin_modules!` (issue #2805).
+// `datetime` module — 100% native-Rust Python 3.12 implementation (issues
+// #2805, #3609); there is no Python-source injection.
 //
-// This file is the thin Python-registration and injection facade. Core
-// Gregorian calendar math, ISO-8601 parsing, `strftime` formatting, and
-// `strptime` parsing live in submodules under `bodies/datetime/`.
+// CPython 3.12's `datetime` re-exports the C accelerator `_datetime`
+// (`Modules/_datetimemodule.c`), so this is a port of that C module:
+// `timedelta`, `date`, `tzinfo`, `timezone`, `time`, `datetime` and the
+// hidden `IsoCalendarDate` tuple type, with the same algorithms, argument
+// parsing (`getargs.c` wording), error messages, comparison / hashing rules
+// (PEP 495 `fold`), dynamic dispatch points (`str()` calls
+// `self.isoformat()`, `strftime()` calls `self.timetuple()`, tzinfo methods
+// are looked up on the tzinfo object, subclass constructors are called for
+// subclass results) and compact pickle states.
+//
+// Each instance is a `PyInstance` of the module class (or a Python
+// subclass) carrying an invisible native payload (`datetime/state.rs`);
+// `post_load_init` installs the class constants (`min`, `max`,
+// `resolution`, `timezone.utc`), makes the C types final / dict-less where
+// CPython's are, and records the classes in a `gil_local!` registry.
+//
+// Submodules: `args` (getargs), `calendar` (ordinal math and normalizers),
+// `iso_parse` (`fromisoformat`), `strftime` / `strptime`, `state`
+// (payloads, registry, constructors), `delta` (timedelta), `tz` (tzinfo
+// calls), `local` (timestamps and local time), `methods` / `dt_methods`
+// (method bodies).
+//
+// Deliberate difference: CPython's module also binds the `datetime_CAPI`
+// capsule, which only matters to C extensions and is omitted.
 //
 // Reference: <https://docs.python.org/3/library/datetime.html>
 
@@ -11,250 +32,979 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter, reject_keyword_args_expanded};
-use crate::value::{PyKey, Value, ValueKind};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
 use pyrust_derive::pyrust_module;
 
+#[path = "datetime/args.rs"]
+mod args;
 #[path = "datetime/calendar.rs"]
 mod calendar;
+#[path = "datetime/delta.rs"]
+mod delta;
+#[path = "datetime/docs.rs"]
+mod docs;
+#[path = "datetime/dt_methods.rs"]
+mod dt_methods;
 #[path = "datetime/iso_parse.rs"]
 mod iso_parse;
+#[path = "datetime/local.rs"]
+mod local;
+#[path = "datetime/methods.rs"]
+mod methods;
+#[path = "datetime/state.rs"]
+mod state;
 #[path = "datetime/strftime.rs"]
 mod strftime;
 #[path = "datetime/strptime.rs"]
 mod strptime;
+#[path = "datetime/tz.rs"]
+mod tz;
 
-use self::calendar::{
-    MAX_ORDINAL, calc_iso_calendar, from_iso_cal, ord_to_ymd, validate_ymd, ymd_to_ord,
-};
-use self::iso_parse::{parse_iso_date_bytes, parse_iso_datetime_bytes, parse_iso_time_bytes};
-use self::strftime::strftime_format;
-use self::strptime::strptime_parse;
+use delta::DeltaOp;
+use methods::CmpOp;
+use state::{ClassRc, Delta, Hms, Payload, Ymd};
+use tz::OffsetKind;
 
-/// Python-source definitions for the public `datetime` classes and constants.
-const DATETIME_PY_SOURCE: &str = include_str!("datetime_py.py");
+/// `cls(*args)` arguments for `_strptime._strptime_datetime(cls, data,
+/// format)`: `(year, month, day, hour, minute, second, microsecond[, tz])`.
+pub(crate) fn strptime_datetime_args(
+    interp: &mut Interpreter,
+    data: &str,
+    format: &str,
+) -> Result<Vec<Value>> {
+    dt_methods::strptime_args(interp, data, format)
+}
 
-/// Internal native helpers seeded into the injected exec namespace and removed
-/// from `datetime.__dict__` after injection.
-const DATETIME_NATIVE_HELPERS: [&str; 9] = [
-    "_ymd_to_ordinal",
-    "_ordinal_to_ymd",
-    "_iso_calendar",
-    "_from_iso_calendar",
-    "_parse_iso_date",
-    "_parse_iso_time",
-    "_parse_iso_datetime",
-    "_format_strftime",
-    "_parse_strptime",
-];
+/// The docstring of a native callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
+}
 
-/// Public names exported from `DATETIME_PY_SOURCE` onto the `datetime` module.
-const DATETIME_PY_EXPORTS: [&str; 9] = [
-    "MINYEAR",
-    "MAXYEAR",
-    "UTC",
+/// CPython's module namespace order for the names this module binds.
+const MODULE_ORDER: &[&str] = &[
     "date",
-    "time",
     "datetime",
+    "time",
     "timedelta",
     "tzinfo",
     "timezone",
+    "MINYEAR",
+    "MAXYEAR",
+    "UTC",
+    "__all__",
 ];
 
-/// Execute `DATETIME_PY_SOURCE` once and publish its public names onto `module`.
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    {
-        let mut module_ref = module.borrow_mut();
-        for helper in DATETIME_NATIVE_HELPERS {
-            if let Some(func) = module_ref.attrs.shift_remove(helper) {
-                ns.dict_insert(PyKey::str_from(helper), func)?;
-            }
+fn module_class(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<ClassRc> {
+    match module.borrow().attrs.get(name).map(Value::kind) {
+        Some(ValueKind::PyClass(class)) => Ok(Rc::clone(class)),
+        _ => Err(PyError::runtime(format!("datetime: missing class {name}"))),
+    }
+}
+
+fn set_class_attrs(class: &ClassRc, attrs: Vec<(&str, Value)>) {
+    let mut class = class.borrow_mut();
+    for (name, value) in attrs {
+        class.attrs.insert(name.to_string(), value);
+    }
+    class.bump_mutation_version();
+}
+
+/// Post-import hook: class constants, CPython type flags and the registry.
+pub(crate) fn post_load_init(
+    _interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let date = module_class(module, "date")?;
+    let datetime = module_class(module, "datetime")?;
+    let time = module_class(module, "time")?;
+    let timedelta = module_class(module, "timedelta")?;
+    let tzinfo = module_class(module, "tzinfo")?;
+    let timezone = module_class(module, "timezone")?;
+    let iso_calendar_date = module_class(module, "IsoCalendarDate")?;
+
+    for (class, tp_name) in [
+        (&date, "datetime.date"),
+        (&datetime, "datetime.datetime"),
+        (&time, "datetime.time"),
+        (&timedelta, "datetime.timedelta"),
+        (&tzinfo, "datetime.tzinfo"),
+        (&timezone, "datetime.timezone"),
+        (&iso_calendar_date, "datetime.IsoCalendarDate"),
+    ] {
+        let mut class = class.borrow_mut();
+        class.error_name = Some(tp_name);
+        // The C types have no instance `__dict__` (Python subclasses do).
+        class.slots = Some(Default::default());
+        if matches!(tp_name, "datetime.timezone" | "datetime.IsoCalendarDate") {
+            class.non_subclassable_name = Some(tp_name);
         }
     }
-    let deps: Vec<(&str, Value)> = [
-        ("_time", "time"),
-        ("_math", "math"),
-        ("_operator", "operator"),
-    ]
-    .into_iter()
-    .map(|(alias, mod_name)| interp.load_module(mod_name).map(|m| (alias, m)))
-    .collect::<Result<_>>()?;
-    ns.dict_with_mut(|d| {
-        for (alias, m) in &deps {
-            d.insert(PyKey::str_from(alias), m.clone());
-        }
+
+    let delta = |days, seconds, us| -> Result<Value> {
+        state::alloc(
+            &timedelta,
+            Payload::Delta(state::check_delta(Delta { days, seconds, us })?),
+        )
+    };
+    let zero = delta(0, 0, 0)?;
+    let utc = state::create_timezone(&timezone, zero, Delta::default(), None)?;
+    let tz_min = state::create_timezone(
+        &timezone,
+        delta(-1, 60, 0)?,
+        Delta {
+            days: -1,
+            seconds: 60,
+            us: 0,
+        },
+        None,
+    )?;
+    let tz_max = state::create_timezone(
+        &timezone,
+        delta(0, (23 * 60 + 59) * 60, 0)?,
+        Delta {
+            days: 0,
+            seconds: (23 * 60 + 59) * 60,
+            us: 0,
+        },
+        None,
+    )?;
+    let naive_time = |hour, minute, second, us| Hms {
+        hour,
+        minute,
+        second,
+        us,
+        fold: 0,
+        tzinfo: None,
+    };
+    let ymd = |year, month, day| Ymd { year, month, day };
+    let epoch = state::alloc(
+        &datetime,
+        Payload::DateTime(
+            ymd(1970, 1, 1),
+            Hms {
+                tzinfo: Some(utc.clone()),
+                ..naive_time(0, 0, 0, 0)
+            },
+        ),
+    )?;
+
+    set_class_attrs(
+        &timedelta,
+        vec![
+            ("min", delta(-calendar::MAX_DELTA_DAYS, 0, 0)?),
+            ("max", delta(calendar::MAX_DELTA_DAYS, 86_399, 999_999)?),
+            ("resolution", delta(0, 0, 1)?),
+        ],
+    );
+    set_class_attrs(
+        &date,
+        vec![
+            ("min", state::alloc(&date, Payload::Date(ymd(1, 1, 1)))?),
+            (
+                "max",
+                state::alloc(&date, Payload::Date(ymd(9999, 12, 31)))?,
+            ),
+            ("resolution", delta(1, 0, 0)?),
+        ],
+    );
+    set_class_attrs(
+        &time,
+        vec![
+            (
+                "min",
+                state::alloc(&time, Payload::Time(naive_time(0, 0, 0, 0)))?,
+            ),
+            (
+                "max",
+                state::alloc(&time, Payload::Time(naive_time(23, 59, 59, 999_999)))?,
+            ),
+            ("resolution", delta(0, 0, 1)?),
+        ],
+    );
+    set_class_attrs(
+        &datetime,
+        vec![
+            (
+                "min",
+                state::alloc(
+                    &datetime,
+                    Payload::DateTime(ymd(1, 1, 1), naive_time(0, 0, 0, 0)),
+                )?,
+            ),
+            (
+                "max",
+                state::alloc(
+                    &datetime,
+                    Payload::DateTime(ymd(9999, 12, 31), naive_time(23, 59, 59, 999_999)),
+                )?,
+            ),
+            ("resolution", delta(0, 0, 1)?),
+        ],
+    );
+    set_class_attrs(
+        &timezone,
+        vec![("utc", utc.clone()), ("min", tz_min), ("max", tz_max)],
+    );
+
+    state::register(state::Classes {
+        date,
+        datetime,
+        time,
+        timedelta,
+        tzinfo,
+        timezone,
+        iso_calendar_date,
+        utc: utc.clone(),
+        epoch,
     });
-    interp.exec_source(DATETIME_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("datetime: exec namespace not a dict".into()))?;
-    for name in DATETIME_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                let mut class = cls_rc.borrow_mut();
-                class
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("datetime"));
-                class.error_name = match name {
-                    "date" => Some("datetime.date"),
-                    "time" => Some("datetime.time"),
-                    "datetime" => Some("datetime.datetime"),
-                    "timedelta" => Some("datetime.timedelta"),
-                    "tzinfo" => Some("datetime.tzinfo"),
-                    "timezone" => Some("datetime.timezone"),
-                    _ => None,
-                };
-            }
-            module
-                .borrow_mut()
-                .attrs
-                .insert(name.to_string(), val.clone());
+
+    let mut module = module.borrow_mut();
+    module.attrs.shift_remove("IsoCalendarDate");
+    module.attrs.insert("UTC".to_string(), utc);
+    for name in MODULE_ORDER {
+        if let Some(value) = module.attrs.shift_remove(*name) {
+            module.attrs.insert((*name).to_string(), value);
         }
     }
-    Ok(Some(ns.clone()))
+    Ok(())
 }
 
-fn expect_int_arg(val: &Value, label: &str) -> Result<i64> {
-    match val.kind() {
-        ValueKind::Int(n) => Ok(n),
-        ValueKind::Bool(b) => Ok(i64::from(b)),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!("'{label}' must be an integer"),
-        )),
-    }
-}
-
-fn expect_str_arg<'a>(val: &'a Value, label: &str) -> Result<&'a str> {
-    match val.kind() {
-        ValueKind::Str(s) => Ok(s),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!("{label}: argument must be str"),
-        )),
-    }
+fn hms_int(f: fn(&Hms) -> i64) -> impl Fn(&Hms) -> Value {
+    move |h| Value::int(f(h))
 }
 
 pyrust_module! {
-    fn _ymd_to_ordinal(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let y = expect_int_arg(&args[0].value, "year")?;
-        let m = expect_int_arg(&args[1].value, "month")?;
-        let d = expect_int_arg(&args[2].value, "day")?;
-        validate_ymd(y, m, d)?;
-        Ok(Value::int(ymd_to_ord(y, m, d)))
+    constants {
+        "__doc__" => Value::string(docs::MODULE_DOC),
+        "MINYEAR" => Value::int(calendar::MIN_YEAR),
+        "MAXYEAR" => Value::int(calendar::MAX_YEAR),
+        "__all__" => Value::tuple(
+            ["date", "datetime", "time", "timedelta", "timezone", "tzinfo", "MINYEAR",
+             "MAXYEAR", "UTC"]
+                .into_iter()
+                .map(Value::string)
+                .collect(),
+        ),
     }
 
-    fn _ordinal_to_ymd(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let ord = expect_int_arg(&args[0].value, "ordinal")?;
-        if !(1..=MAX_ORDINAL).contains(&ord) {
-            return Err(PyError::named(
-                "ValueError",
-                format!("ordinal must be >= 1 and <= {MAX_ORDINAL}"),
-            ));
+    class timedelta {
+        constants {
+            "__doc__" => Value::string(docs::TIMEDELTA_DOC),
         }
-        let (y, m, d) = ord_to_ymd(ord);
-        Ok(Value::tuple(vec![Value::int(y), Value::int(m), Value::int(d)]))
+
+        fn __new__(args) -> Result<Value> {
+            methods::delta_new(args)
+        }
+
+        #[getter]
+        fn days(args) -> Result<Value> {
+            methods::delta_field(args, |d| d.days)
+        }
+
+        #[getter]
+        fn seconds(args) -> Result<Value> {
+            methods::delta_field(args, |d| d.seconds)
+        }
+
+        #[getter]
+        fn microseconds(args) -> Result<Value> {
+            methods::delta_field(args, |d| d.us)
+        }
+
+        fn total_seconds(args) -> Result<Value> {
+            methods::delta_total_seconds(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            methods::delta_reduce(args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            methods::delta_repr(args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            methods::delta_str(args)
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            methods::delta_hash(_interp, args)
+        }
+
+        fn __bool__(args) -> Result<Value> {
+            methods::delta_bool(args)
+        }
+
+        fn __add__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Add, false)
+        }
+
+        fn __radd__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Add, true)
+        }
+
+        fn __sub__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Sub, false)
+        }
+
+        fn __rsub__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Sub, true)
+        }
+
+        fn __mul__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Mul, false)
+        }
+
+        fn __rmul__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Mul, true)
+        }
+
+        fn __floordiv__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::FloorDiv, false)
+        }
+
+        fn __rfloordiv__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::FloorDiv, true)
+        }
+
+        fn __truediv__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::TrueDiv, false)
+        }
+
+        fn __rtruediv__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::TrueDiv, true)
+        }
+
+        fn __mod__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Mod, false)
+        }
+
+        fn __rmod__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::Mod, true)
+        }
+
+        fn __divmod__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::DivMod, false)
+        }
+
+        fn __rdivmod__(args) -> Result<Value> {
+            methods::delta_binary(_interp, args, DeltaOp::DivMod, true)
+        }
+
+        fn __neg__(args) -> Result<Value> {
+            methods::delta_unary(args, b'-')
+        }
+
+        fn __pos__(args) -> Result<Value> {
+            methods::delta_unary(args, b'+')
+        }
+
+        fn __abs__(args) -> Result<Value> {
+            methods::delta_unary(args, b'a')
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Ne)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            methods::delta_compare(args, CmpOp::Ge)
+        }
     }
 
-    fn _iso_calendar(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let y = expect_int_arg(&args[0].value, "year")?;
-        let m = expect_int_arg(&args[1].value, "month")?;
-        let d = expect_int_arg(&args[2].value, "day")?;
-        let (iy, iw, id) = calc_iso_calendar(y, m, d);
-        Ok(Value::tuple(vec![Value::int(iy), Value::int(iw), Value::int(id)]))
+    class date {
+        constants {
+            "__doc__" => Value::string(docs::DATE_DOC),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            methods::date_new(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromtimestamp(args) -> Result<Value> {
+            methods::date_fromtimestamp(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromordinal(args) -> Result<Value> {
+            methods::date_fromordinal(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromisoformat(args) -> Result<Value> {
+            methods::date_fromisoformat(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromisocalendar(args) -> Result<Value> {
+            methods::date_fromisocalendar(_interp, args)
+        }
+
+        #[classmethod]
+        fn today(args) -> Result<Value> {
+            methods::date_today(_interp, args)
+        }
+
+        #[getter]
+        fn year(args) -> Result<Value> {
+            methods::date_field(args, |d| d.year)
+        }
+
+        #[getter]
+        fn month(args) -> Result<Value> {
+            methods::date_field(args, |d| d.month)
+        }
+
+        #[getter]
+        fn day(args) -> Result<Value> {
+            methods::date_field(args, |d| d.day)
+        }
+
+        fn ctime(args) -> Result<Value> {
+            methods::date_ctime(args)
+        }
+
+        fn strftime(args) -> Result<Value> {
+            methods::date_strftime(_interp, args)
+        }
+
+        fn __format__(args) -> Result<Value> {
+            methods::date_format(_interp, args)
+        }
+
+        fn timetuple(args) -> Result<Value> {
+            methods::date_timetuple(args)
+        }
+
+        fn isocalendar(args) -> Result<Value> {
+            methods::date_isocalendar(args)
+        }
+
+        fn isoformat(args) -> Result<Value> {
+            methods::date_isoformat(args)
+        }
+
+        fn isoweekday(args) -> Result<Value> {
+            methods::date_weekday(args, true)
+        }
+
+        fn toordinal(args) -> Result<Value> {
+            methods::date_toordinal(args)
+        }
+
+        fn weekday(args) -> Result<Value> {
+            methods::date_weekday(args, false)
+        }
+
+        fn replace(args) -> Result<Value> {
+            methods::date_replace(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            methods::date_reduce(args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            methods::date_repr(args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            methods::date_str(_interp, args)
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            methods::date_hash(_interp, args)
+        }
+
+        fn __add__(args) -> Result<Value> {
+            methods::date_binary(_interp, args, false, false)
+        }
+
+        fn __radd__(args) -> Result<Value> {
+            methods::date_binary(_interp, args, false, true)
+        }
+
+        fn __sub__(args) -> Result<Value> {
+            methods::date_binary(_interp, args, true, false)
+        }
+
+        fn __rsub__(args) -> Result<Value> {
+            methods::date_binary(_interp, args, true, true)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Ne)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            methods::date_compare(args, CmpOp::Ge)
+        }
     }
 
-    fn _from_iso_calendar(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let iy = expect_int_arg(&args[0].value, "year")?;
-        let iw = expect_int_arg(&args[1].value, "week")?;
-        let id = expect_int_arg(&args[2].value, "day")?;
-        let (y, m, d) = from_iso_cal(iy, iw, id)?;
-        Ok(Value::tuple(vec![Value::int(y), Value::int(m), Value::int(d)]))
+    class tzinfo {
+        constants {
+            "__doc__" => Value::string(docs::TZINFO_DOC),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            methods::tzinfo_new(args)
+        }
+
+        fn tzname(args) -> Result<Value> {
+            methods::tzinfo_nogo(args, "tzname")
+        }
+
+        fn utcoffset(args) -> Result<Value> {
+            methods::tzinfo_nogo(args, "utcoffset")
+        }
+
+        fn dst(args) -> Result<Value> {
+            methods::tzinfo_nogo(args, "dst")
+        }
+
+        fn fromutc(args) -> Result<Value> {
+            methods::tzinfo_fromutc(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            methods::tzinfo_reduce(_interp, args)
+        }
     }
 
-    fn _parse_iso_date(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let s = expect_str_arg(&args[0].value, "fromisoformat")?;
-        let (y, m, d) = parse_iso_date_bytes(s.as_bytes(), s)?;
-        Ok(Value::tuple(vec![Value::int(y), Value::int(m), Value::int(d)]))
+    class timezone("tzinfo") {
+        constants {
+            "__doc__" => Value::string(docs::TIMEZONE_DOC),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            methods::timezone_new(_interp, args)
+        }
+
+        fn tzname(args) -> Result<Value> {
+            methods::timezone_tzname(args)
+        }
+
+        fn utcoffset(args) -> Result<Value> {
+            methods::timezone_utcoffset(args)
+        }
+
+        fn dst(args) -> Result<Value> {
+            methods::timezone_dst(args)
+        }
+
+        fn fromutc(args) -> Result<Value> {
+            methods::timezone_fromutc(_interp, args)
+        }
+
+        fn __getinitargs__(args) -> Result<Value> {
+            methods::timezone_getinitargs(args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            methods::timezone_repr(_interp, args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            methods::timezone_str(args)
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            methods::timezone_hash(_interp, args)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Ne)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            methods::timezone_compare(args, CmpOp::Ge)
+        }
     }
 
-    fn _parse_iso_time(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let s = expect_str_arg(&args[0].value, "fromisoformat")?;
-        let (h, m, se, us, tz) = parse_iso_time_bytes(s.as_bytes(), s)?;
-        Ok(Value::tuple(vec![
-            Value::int(h),
-            Value::int(m),
-            Value::int(se),
-            Value::int(us),
-            tz.map_or_else(Value::none, Value::int),
-        ]))
+    class time {
+        constants {
+            "__doc__" => Value::string(docs::TIME_DOC),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            dt_methods::time_new(_interp, args)
+        }
+
+        #[getter]
+        fn hour(args) -> Result<Value> {
+            dt_methods::time_field(args, hms_int(|h| h.hour))
+        }
+
+        #[getter]
+        fn minute(args) -> Result<Value> {
+            dt_methods::time_field(args, hms_int(|h| h.minute))
+        }
+
+        #[getter]
+        fn second(args) -> Result<Value> {
+            dt_methods::time_field(args, hms_int(|h| h.second))
+        }
+
+        #[getter]
+        fn microsecond(args) -> Result<Value> {
+            dt_methods::time_field(args, hms_int(|h| h.us))
+        }
+
+        #[getter]
+        fn tzinfo(args) -> Result<Value> {
+            dt_methods::time_field(args, Hms::tz)
+        }
+
+        #[getter]
+        fn fold(args) -> Result<Value> {
+            dt_methods::time_field(args, hms_int(|h| h.fold))
+        }
+
+        fn isoformat(args) -> Result<Value> {
+            dt_methods::time_isoformat(_interp, args)
+        }
+
+        fn strftime(args) -> Result<Value> {
+            dt_methods::time_strftime(_interp, args)
+        }
+
+        fn __format__(args) -> Result<Value> {
+            methods::date_format(_interp, args)
+        }
+
+        fn utcoffset(args) -> Result<Value> {
+            dt_methods::time_offset(_interp, args, OffsetKind::UtcOffset)
+        }
+
+        fn tzname(args) -> Result<Value> {
+            dt_methods::time_tzname(_interp, args)
+        }
+
+        fn dst(args) -> Result<Value> {
+            dt_methods::time_offset(_interp, args, OffsetKind::Dst)
+        }
+
+        fn replace(args) -> Result<Value> {
+            dt_methods::time_replace(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromisoformat(args) -> Result<Value> {
+            dt_methods::time_fromisoformat(_interp, args)
+        }
+
+        fn __reduce_ex__(args) -> Result<Value> {
+            dt_methods::time_reduce_ex(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            dt_methods::time_reduce(args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            dt_methods::time_repr(_interp, args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            dt_methods::time_str(_interp, args)
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            dt_methods::time_hash(_interp, args)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Ne)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            dt_methods::time_compare(_interp, args, CmpOp::Ge)
+        }
     }
 
-    fn _parse_iso_datetime(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let s = expect_str_arg(&args[0].value, "fromisoformat")?;
-        let (y, mo, d, h, mi, se, us, tz) = parse_iso_datetime_bytes(s.as_bytes(), s)?;
-        Ok(Value::tuple(vec![
-            Value::int(y),
-            Value::int(mo),
-            Value::int(d),
-            Value::int(h),
-            Value::int(mi),
-            Value::int(se),
-            Value::int(us),
-            tz.map_or_else(Value::none, Value::int),
-        ]))
+    class datetime("date") {
+        constants {
+            "__doc__" => Value::string(docs::DATETIME_DOC),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            dt_methods::datetime_new(_interp, args)
+        }
+
+        #[getter]
+        fn hour(args) -> Result<Value> {
+            dt_methods::datetime_field(args, hms_int(|h| h.hour))
+        }
+
+        #[getter]
+        fn minute(args) -> Result<Value> {
+            dt_methods::datetime_field(args, hms_int(|h| h.minute))
+        }
+
+        #[getter]
+        fn second(args) -> Result<Value> {
+            dt_methods::datetime_field(args, hms_int(|h| h.second))
+        }
+
+        #[getter]
+        fn microsecond(args) -> Result<Value> {
+            dt_methods::datetime_field(args, hms_int(|h| h.us))
+        }
+
+        #[getter]
+        fn tzinfo(args) -> Result<Value> {
+            dt_methods::datetime_field(args, Hms::tz)
+        }
+
+        #[getter]
+        fn fold(args) -> Result<Value> {
+            dt_methods::datetime_field(args, hms_int(|h| h.fold))
+        }
+
+        #[classmethod]
+        fn now(args) -> Result<Value> {
+            dt_methods::datetime_now(_interp, args)
+        }
+
+        #[classmethod]
+        fn utcnow(args) -> Result<Value> {
+            dt_methods::datetime_utcnow(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromtimestamp(args) -> Result<Value> {
+            dt_methods::datetime_fromtimestamp(_interp, args)
+        }
+
+        #[classmethod]
+        fn utcfromtimestamp(args) -> Result<Value> {
+            dt_methods::datetime_utcfromtimestamp(_interp, args)
+        }
+
+        #[classmethod]
+        fn strptime(args) -> Result<Value> {
+            dt_methods::datetime_strptime(_interp, args)
+        }
+
+        #[classmethod]
+        fn combine(args) -> Result<Value> {
+            dt_methods::datetime_combine(_interp, args)
+        }
+
+        #[classmethod]
+        fn fromisoformat(args) -> Result<Value> {
+            dt_methods::datetime_fromisoformat(_interp, args)
+        }
+
+        fn date(args) -> Result<Value> {
+            dt_methods::datetime_date(args)
+        }
+
+        fn time(args) -> Result<Value> {
+            dt_methods::datetime_time(args, false)
+        }
+
+        fn timetz(args) -> Result<Value> {
+            dt_methods::datetime_time(args, true)
+        }
+
+        fn ctime(args) -> Result<Value> {
+            dt_methods::datetime_ctime(args)
+        }
+
+        fn timetuple(args) -> Result<Value> {
+            dt_methods::datetime_timetuple(_interp, args)
+        }
+
+        fn timestamp(args) -> Result<Value> {
+            dt_methods::datetime_timestamp(_interp, args)
+        }
+
+        fn utctimetuple(args) -> Result<Value> {
+            dt_methods::datetime_utctimetuple(_interp, args)
+        }
+
+        fn isoformat(args) -> Result<Value> {
+            dt_methods::datetime_isoformat(_interp, args)
+        }
+
+        fn utcoffset(args) -> Result<Value> {
+            dt_methods::datetime_offset(_interp, args, OffsetKind::UtcOffset)
+        }
+
+        fn tzname(args) -> Result<Value> {
+            dt_methods::datetime_tzname(_interp, args)
+        }
+
+        fn dst(args) -> Result<Value> {
+            dt_methods::datetime_offset(_interp, args, OffsetKind::Dst)
+        }
+
+        fn replace(args) -> Result<Value> {
+            dt_methods::datetime_replace(_interp, args)
+        }
+
+        fn astimezone(args) -> Result<Value> {
+            dt_methods::datetime_astimezone(_interp, args)
+        }
+
+        fn __reduce_ex__(args) -> Result<Value> {
+            dt_methods::datetime_reduce_ex(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            dt_methods::datetime_reduce(args)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            dt_methods::datetime_repr(_interp, args)
+        }
+
+        fn __str__(args) -> Result<Value> {
+            dt_methods::datetime_str(_interp, args)
+        }
+
+        fn __hash__(args) -> Result<Value> {
+            dt_methods::datetime_hash(_interp, args)
+        }
+
+        fn __add__(args) -> Result<Value> {
+            dt_methods::datetime_binary(_interp, args, false, false)
+        }
+
+        fn __radd__(args) -> Result<Value> {
+            dt_methods::datetime_binary(_interp, args, false, true)
+        }
+
+        fn __sub__(args) -> Result<Value> {
+            dt_methods::datetime_binary(_interp, args, true, false)
+        }
+
+        fn __rsub__(args) -> Result<Value> {
+            dt_methods::datetime_binary(_interp, args, true, true)
+        }
+
+        fn __eq__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Eq)
+        }
+
+        fn __ne__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Ne)
+        }
+
+        fn __lt__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Lt)
+        }
+
+        fn __le__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Le)
+        }
+
+        fn __gt__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Gt)
+        }
+
+        fn __ge__(args) -> Result<Value> {
+            dt_methods::datetime_compare(_interp, args, CmpOp::Ge)
+        }
     }
 
-    fn _format_strftime(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let fmt = expect_str_arg(&args[0].value, "strftime")?;
-        let y = expect_int_arg(&args[1].value, "year")?;
-        let mo = expect_int_arg(&args[2].value, "month")?;
-        let d = expect_int_arg(&args[3].value, "day")?;
-        let h = expect_int_arg(&args[4].value, "hour")?;
-        let mi = expect_int_arg(&args[5].value, "minute")?;
-        let se = expect_int_arg(&args[6].value, "second")?;
-        let us = expect_int_arg(&args[7].value, "microsecond")?;
-        let tz_us = match args[8].value.kind() {
-            ValueKind::None => None,
-            _ => Some(expect_int_arg(&args[8].value, "tz_offset")?),
-        };
-        let tz_name = match args[9].value.kind() {
-            ValueKind::None => None,
-            ValueKind::Str(s) => Some(s),
-            _ => None,
-        };
-        Ok(Value::string(strftime_format(
-            fmt, y, mo, d, h, mi, se, us, tz_us, tz_name,
-        )))
-    }
+    class IsoCalendarDate("tuple") {
+        constants {
+            "__doc__" => Value::string(docs::ISO_CALENDAR_DATE_DOC),
+        }
 
-    fn _parse_strptime(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        let text = expect_str_arg(&args[0].value, "strptime")?;
-        let fmt = expect_str_arg(&args[1].value, "strptime")?;
-        let (y, mo, d, h, mi, se, us, tz_us, tz_name) = strptime_parse(text, fmt)?;
-        Ok(Value::tuple(vec![
-            Value::int(y),
-            Value::int(mo),
-            Value::int(d),
-            Value::int(h),
-            Value::int(mi),
-            Value::int(se),
-            Value::int(us),
-            tz_us.map_or_else(Value::none, Value::int),
-            tz_name.map_or_else(Value::none, Value::string),
-        ]))
+        fn __new__(args) -> Result<Value> {
+            methods::iso_calendar_new(_interp, args)
+        }
+
+        #[getter]
+        fn year(args) -> Result<Value> {
+            methods::iso_calendar_field(args, 0)
+        }
+
+        #[getter]
+        fn week(args) -> Result<Value> {
+            methods::iso_calendar_field(args, 1)
+        }
+
+        #[getter]
+        fn weekday(args) -> Result<Value> {
+            methods::iso_calendar_field(args, 2)
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            methods::iso_calendar_repr(_interp, args)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            methods::iso_calendar_reduce(args)
+        }
     }
 }
