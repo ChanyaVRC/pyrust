@@ -2147,6 +2147,106 @@ assert caught == 3, caught
         assert!(interp.tramp_arena.is_empty());
     }
 
+    /// #3637: positional and keyword calls into `*args` / `**kwargs` callees
+    /// (plain functions, fused method calls and bound methods) enter the call
+    /// trampoline, give every call a fresh `**kwargs` dict, and leave the
+    /// arena and frame stack balanced, also after errors and the recursion
+    /// limit unwind out of variadic frames.
+    #[test]
+    fn variadic_calls_run_on_the_call_trampoline() {
+        use super::TRAMP_ARENA_CAPACITY;
+
+        let programs = [
+            r#"
+def f(*a, **k):
+    k["n"] = len(a)
+    return k
+
+out = []
+for v in (1, 2, 3):
+    out.append(f(v, v))
+assert out == [{"n": 2}] * 3, out
+assert out[0] is not out[1]
+"#,
+            r#"
+def f(x, /, *a, y=1, **k):
+    return (x, a, y, k)
+
+out = []
+for v in (1, 2):
+    out.append(f(v, x=-v))
+assert out == [(1, (), 1, {"x": -1}), (2, (), 1, {"x": -2})], out
+"#,
+            r#"
+class P:
+    def m(self, *a, **k):
+        return (len(a), k)
+
+p = P()
+out = []
+for v in (1, 2):
+    out.append(p.m(v, v))
+    out.append(p.m(v, z=v))
+assert out == [(2, {}), (1, {"z": 1}), (2, {}), (1, {"z": 2})], out
+"#,
+            r#"
+class P:
+    def m(self, a, **k):
+        return (a, k)
+
+bound = P().m
+out = []
+for v in (1, 2):
+    out.append(bound(v, q=v))
+assert out == [(1, {"q": 1}), (2, {"q": 2})], out
+"#,
+        ];
+        for source in programs {
+            let mut interp = Interpreter::default();
+            interp
+                .exec_source(source, None, None)
+                .expect("variadic calls must run");
+            assert_eq!(
+                interp.tramp_arena.capacity(),
+                TRAMP_ARENA_CAPACITY,
+                "a variadic call must enter the call trampoline:\n{source}"
+            );
+            assert!(interp.tramp_stack.is_empty());
+            assert!(interp.tramp_arena.is_empty());
+        }
+
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+def boom(a, *rest, **k):
+    return a // k["d"]
+
+caught = 0
+for v in range(4):
+    try:
+        boom(v, d=v % 2)
+    except ZeroDivisionError:
+        caught += 1
+assert caught == 2, caught
+
+def down(*a, **k):
+    return down(1, x=1)
+
+try:
+    down()
+except RecursionError:
+    caught += 1
+assert caught == 3, caught
+"#,
+                None,
+                None,
+            )
+            .expect("errors out of variadic frames must unwind");
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+    }
+
     /// #3592: keyword construction `Cls(a=..., b=...)` on a cached plain-class
     /// plan runs its Python `__init__` on the call trampoline (keyword-only
     /// parameters and defaults included), delivers the allocated instance

@@ -21,7 +21,9 @@ pub(crate) use builtin_method::{
 pub(crate) use global::GlobalStoreCacheEntry;
 pub(crate) use global::{GlobalCacheEntry, global_cache_interest_mask};
 pub use kw_call::KwCallCacheEntry;
-pub use kw_call::{KwCallExArgsCache, KwCallExSimpleCache, KwCallSimpleCache};
+pub use kw_call::{
+    KW_SLOT_VARKW, KwCallExArgsCache, KwCallExSimpleCache, KwCallSimpleCache, KwCallVariadicCache,
+};
 pub(crate) use storage::{
     SiteCache, SparsePcCache, is_attr_cache_site, is_call_builtin_cache_site,
 };

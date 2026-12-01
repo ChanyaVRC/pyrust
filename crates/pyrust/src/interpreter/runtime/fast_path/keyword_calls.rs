@@ -384,7 +384,8 @@ impl Interpreter {
         };
         match site_state {
             Some(true) => {}
-            // Pinned `Fallback`, or polymorphic on the callee prototype.
+            // Pinned `Fallback`, a trampoline-only `Variadic` plan, or
+            // polymorphic on the callee prototype.
             Some(false) => return None,
             None => {
                 let Some(kwnames) = code
@@ -396,9 +397,15 @@ impl Interpreter {
                         "bytecode error: CallKw kwnames is not a tuple".to_string(),
                     )));
                 };
+                // A `*args` / `**kwargs` callee records a trampoline-only
+                // plan (#3637); this call and any the trampoline declines
+                // take the general binder, as a `Fallback` site does.
                 let entry = match Self::kwcall_simple_plan(f, eff_npos, kwnames) {
                     Some(plan) => KwCallCacheEntry::Simple(Box::new(plan)),
-                    None => KwCallCacheEntry::Fallback,
+                    None => match Self::kwcall_variadic_plan(f, eff_npos, kwnames) {
+                        Some(plan) => KwCallCacheEntry::Variadic(Box::new(plan)),
+                        None => KwCallCacheEntry::Fallback,
+                    },
                 };
                 let simple = matches!(entry, KwCallCacheEntry::Simple(_));
                 code.kwcall_cache.borrow_mut().insert(site_pc, entry);

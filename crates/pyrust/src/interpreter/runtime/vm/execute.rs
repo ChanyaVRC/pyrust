@@ -543,8 +543,19 @@ impl Interpreter {
                             f,
                             &mut unwind_state!(),
                         ));
-                        // `*args`-only callee (#3422): bind straight from the
-                        // argument registers.
+                        // `*args` / `**kwargs` callee (#3637): enter it on the
+                        // trampoline, else a `*args`-only one (#3422) binds
+                        // straight from the argument registers.
+                        if Self::has_variadic_param(&f) {
+                            tramp_finish!(self.vm_tramp_try_variadic(
+                                *func_reg,
+                                &f,
+                                None,
+                                *func_reg + 1,
+                                *argc,
+                                &mut unwind_state!(),
+                            ));
+                        }
                         if Self::is_varargs_positional_callee(&f) {
                             regs[*func_reg as usize] =
                                 vm_try!(self.call_varargs_positional_from_regs(
@@ -649,9 +660,25 @@ impl Interpreter {
                             &mut unwind_state!(),
                         ));
                     }
-                    // Bound `*args`-only method (#3422) — notably the `__exit__`
-                    // a `with` statement fetched, called with `(None, None,
-                    // None)` or the in-flight exception triple.
+                    // Bound `*args` / `**kwargs` method (#3637) on the
+                    // trampoline, else a bound `*args`-only one (#3422) —
+                    // notably the `__exit__` a `with` statement fetched,
+                    // called with `(None, None, None)` or the in-flight
+                    // exception triple.
+                    if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
+                        && Self::has_variadic_param(function)
+                    {
+                        let f = Rc::clone(function);
+                        let recv = Value::py_instance(Rc::clone(receiver));
+                        tramp_finish!(self.vm_tramp_try_variadic(
+                            *func_reg,
+                            &f,
+                            Some(recv),
+                            *func_reg + 1,
+                            *argc,
+                            &mut unwind_state!(),
+                        ));
+                    }
                     if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
                         && Self::is_varargs_positional_callee(function)
                     {
@@ -700,17 +727,30 @@ impl Interpreter {
                     if let Some(method) = code.names.get(*name_idx as usize)
                         && let Some((f, recv_rc)) =
                             self.resolve_method_cached(&regs, *obj, method, code, pc - 1)
-                        && vm_tramp_arity_may_fit(f.trampoline_arity, (*nargs as usize) + 1)
                     {
-                        let recv = Value::py_instance(recv_rc);
-                        tramp_finish!(self.vm_tramp_try_method(
-                            *dst,
-                            &f,
-                            recv,
-                            *args_base,
-                            *nargs,
-                            &mut unwind_state!(),
-                        ));
+                        // (A resolved instance method rules out the
+                        // class-object `Base.f(o, x)` branch below.)
+                        if vm_tramp_arity_may_fit(f.trampoline_arity, (*nargs as usize) + 1) {
+                            let recv = Value::py_instance(recv_rc);
+                            tramp_finish!(self.vm_tramp_try_method(
+                                *dst,
+                                &f,
+                                recv,
+                                *args_base,
+                                *nargs,
+                                &mut unwind_state!(),
+                            ));
+                        } else if Self::has_variadic_param(&f) {
+                            // `o.m(x, y)` on `def m(self, *a, **k)` (#3637).
+                            tramp_finish!(self.vm_tramp_try_variadic(
+                                *dst,
+                                &f,
+                                Some(Value::py_instance(recv_rc)),
+                                *args_base,
+                                *nargs,
+                                &mut unwind_state!(),
+                            ));
+                        }
                     } else if *nargs != 0
                         && let Some(f) =
                             self.resolve_class_function_cached(&regs, *obj, code, pc - 1)

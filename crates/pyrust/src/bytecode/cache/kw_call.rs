@@ -57,6 +57,42 @@ pub struct KwCallSimpleCache {
     pub omitted: SmallVec<[u32; 4]>,
 }
 
+/// [`KwCallVariadicCache::slots`] marker: this keyword collects into the
+/// callee's `**kwargs` dict instead of binding a named parameter (#3637).
+pub const KW_SLOT_VARKW: u32 = u32::MAX;
+
+/// Boxed payload for [`KwCallCacheEntry::Variadic`] (#3637): the keyword plan
+/// of a call site whose callee has `*args` and/or `**kwargs`.
+///
+/// Built only for a trampoline-eligible callee and a call shape that binds
+/// without any diagnostic: the positionals fill the `nfixed` leading
+/// positional parameters, the surplus (if any) collects into `*args`; each
+/// keyword names a distinct, unbound, non-positional-only parameter or (with
+/// `**kwargs`) collects into the dict; and every parameter left unbound has a
+/// default. Consumed only by the VM trampoline; the native keyword path treats
+/// it like `Fallback` and runs the general binder.
+#[derive(Clone)]
+pub struct KwCallVariadicCache {
+    pub param_binds_ptr: std::rc::Weak<Vec<pyrust_core::ParamBind>>,
+    /// Positional arguments, a bound method's receiver included.
+    pub npos: u8,
+    /// Leading parameters that accept a positional argument.
+    pub nfixed: u32,
+    /// The `*args` parameter's index, when the callee has one.
+    pub star: Option<u32>,
+    /// The `**kwargs` parameter's index, when the callee has one.
+    pub varkw: Option<u32>,
+    /// One param index per keyword name, in `kwnames` tuple order, or
+    /// [`KW_SLOT_VARKW`] for a keyword collected into `**kwargs`.
+    pub slots: SmallVec<[u32; 4]>,
+    /// The names of the [`KW_SLOT_VARKW`] keywords, in call order: the
+    /// `**kwargs` dict's keys.
+    pub varkw_names: SmallVec<[pyrust_core::Value; 2]>,
+    /// The fixed and keyword-only params this call shape leaves unbound, in
+    /// ascending order, each filled from its default on every call.
+    pub omitted: SmallVec<[u32; 4]>,
+}
+
 /// Boxed payload for [`KwCallCacheEntry::ExSimple`] so the enum stays compact
 /// (`<= 24` bytes instead of inlining `SmallVec<[Box<str>; 4]>` + `SmallVec<[u32; 4]>`).
 #[derive(Clone)]
@@ -87,6 +123,9 @@ pub enum KwCallCacheEntry {
     /// `slots[i]` = param index for keyword `i`; `npos` positional args fill
     /// params `0..npos`.  Validated by `param_binds_ptr` identity.
     Simple(Box<KwCallSimpleCache>),
+    /// Monomorphic keyword plan for a `*args` / `**kwargs` callee (#3637),
+    /// consumed by the VM trampoline only.
+    Variadic(Box<KwCallVariadicCache>),
     /// This site is not simple (or went polymorphic) — always use the general
     /// binder.  Set permanently; never re-filled.
     Fallback,
@@ -145,6 +184,13 @@ impl std::fmt::Debug for KwCallCacheEntry {
                 write!(
                     f,
                     "Simple {{ npos: {}, slots: {:?} }}",
+                    entry.npos, entry.slots
+                )
+            }
+            KwCallCacheEntry::Variadic(entry) => {
+                write!(
+                    f,
+                    "Variadic {{ npos: {}, slots: {:?} }}",
                     entry.npos, entry.slots
                 )
             }
