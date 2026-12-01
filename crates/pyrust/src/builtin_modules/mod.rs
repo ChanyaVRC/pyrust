@@ -373,6 +373,7 @@ macro_rules! pyrust_builtin_modules {
                 "email.message" => return email_message::post_load_init(interp, module),
                 "email.parser" => return email_parser::post_load_init(interp, module),
                 "tokenize" => return tokenize::post_load_init(interp, module),
+                "ast" => return ast::post_load_init(interp, module),
                 "contextvars" => return contextvars::post_load_init(interp, module),
                 #[cfg(unix)]
                 "posix" => return posix::post_load_init(interp, module),
@@ -623,6 +624,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| http_server::native_doc(registry_key))
         .or_else(|| ipaddress::native_doc(registry_key))
         .or_else(|| zoneinfo::native_doc(registry_key))
+        .or_else(|| ast::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -999,11 +1001,12 @@ pyrust_builtin_modules! {
     // `token` (issues #3204, #3348): 100% native Rust token constants in
     // `token.rs`.  `tokenize` (issues #3204, #3479) is 100% native Rust in
     // `tokenize.rs` on top of the stateful PEP 701 lexer
-    // (`tokenize/lexer.rs`); `ast` (issue #3204) is the full Python 3.12 AST
-    // parser, class hierarchy, visitors, literal_eval, and unparser.
+    // (`tokenize/lexer.rs`); `ast` (issues #3204, #3648) is 100% native Rust in
+    // `ast.rs` (+ `ast/`): full Python 3.12 AST parser, class hierarchy,
+    // visitors, literal_eval, and unparser (no `@inject`).
     token,
     tokenize,
-    ast @inject,
+    ast,
     // `ipaddress`, `_socket`, `socket`, and `selectors` (issues #3205, #3453,
     // #3611, #3629): Python 3.12 networking foundation modules — IPv4/IPv6
     // address/network/interface arithmetic in `ipaddress.rs` (+ `ipaddress/`),
