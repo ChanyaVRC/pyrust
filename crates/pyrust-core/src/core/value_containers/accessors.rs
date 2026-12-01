@@ -29,6 +29,7 @@ impl Value {
     /// Borrow the tuple's elements as a slice.  Backs both the heap path
     /// (`TAG_TUPLE`, an `Rc<TupleInner>` since #2268) and the inline small-tuple
     /// path (`Opaque::SmallTuple1/2/3`); see #281.
+    #[inline]
     pub fn as_tuple(&self) -> Option<&[Value]> {
         debug_assert!(
             !self.is_unset(),
@@ -47,6 +48,16 @@ impl Value {
             }
         }
         None
+    }
+
+    /// Fast exact `range` extraction (`i64` start/stop/step; excludes `BigRange`).
+    #[inline]
+    pub fn as_range(&self) -> Option<(i64, i64, i64)> {
+        if let Some(Opaque::Range { start, stop, step }) = self.as_opaque() {
+            Some((*start, *stop, *step))
+        } else {
+            None
+        }
     }
 
     pub fn as_opaque(&self) -> Option<&Opaque> {

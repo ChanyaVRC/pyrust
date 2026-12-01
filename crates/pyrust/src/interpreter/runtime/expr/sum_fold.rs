@@ -47,6 +47,175 @@ impl SumAccumulator {
         }
     }
 
+    /// Neumaier (Kahan–Babuška) compensated float addition step, matching
+    /// CPython 3.12's float fast path bit-for-bit.
+    #[inline(always)]
+    fn neumaier_step(sum: &mut f64, compensation: &mut f64, x: f64) {
+        let total = *sum + x;
+        *compensation += if sum.abs() >= x.abs() {
+            (*sum - total) + x
+        } else {
+            (x - total) + *sum
+        };
+        *sum = total;
+    }
+
+    /// Tight direct-slice float accumulation loop over `items[start_idx..]`.
+    ///
+    /// Returns `None` when every remaining item was absorbed; otherwise returns
+    /// `Some(idx)` pointing at the first item requiring generic `__add__`
+    /// dispatch (`BigInt`, non-numeric, user object, etc.).
+    #[inline]
+    fn fold_float_slice(
+        sum: &mut f64,
+        compensation: &mut f64,
+        items: &[Value],
+        start_idx: usize,
+    ) -> Option<usize> {
+        let mut s = *sum;
+        let mut c = *compensation;
+        for (offset, item) in items[start_idx..].iter().enumerate() {
+            if let Some(x) = item.as_float() {
+                Self::neumaier_step(&mut s, &mut c, x);
+            } else if let Some(n) = item.as_inline_int() {
+                // CPython adds small ints plainly (no compensation) in float mode.
+                s += n as f64;
+            } else {
+                match item.kind() {
+                    ValueKind::Bool(b) => s += i64::from(b) as f64,
+                    ValueKind::Int(n) => s += n as f64,
+                    _ => {
+                        *sum = s;
+                        *compensation = c;
+                        return Some(start_idx + offset);
+                    }
+                }
+            }
+        }
+        *sum = s;
+        *compensation = c;
+        None
+    }
+
+    /// Tight direct-slice numeric accumulation loop for exact `list` / `tuple`
+    /// storage (#3635).
+    ///
+    /// Never calls into Python or mutates interpreter state, so callers may
+    /// hold a list's `RefCell` borrow across this call. Returns `None` when
+    /// every item was absorbed, or `Some(resume_idx)` when generic `__add__`
+    /// dispatch is needed starting at `items[resume_idx]`.
+    #[inline]
+    pub(crate) fn add_slice_fast(&mut self, items: &[Value]) -> Option<usize> {
+        match self {
+            Self::Int(sum_ref) => {
+                let mut sum = *sum_ref;
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(n) = item.as_inline_int() {
+                        match sum.checked_add(n) {
+                            Some(total) => sum = total,
+                            None => {
+                                *sum_ref = sum;
+                                return Some(i);
+                            }
+                        }
+                    } else if let Some(f) = item.as_float() {
+                        // Transition to float mode identically to CPython:
+                        // `(double)i_result + item` with zero compensation.
+                        let mut fsum = (sum as f64) + f;
+                        let mut comp = 0.0;
+                        let resume = Self::fold_float_slice(&mut fsum, &mut comp, items, i + 1);
+                        *self = Self::Float(fsum, comp);
+                        return resume;
+                    } else {
+                        let n = match item.kind() {
+                            ValueKind::Bool(b) => i64::from(b),
+                            ValueKind::Int(n) => n,
+                            _ => {
+                                *sum_ref = sum;
+                                return Some(i);
+                            }
+                        };
+                        match sum.checked_add(n) {
+                            Some(total) => sum = total,
+                            None => {
+                                *sum_ref = sum;
+                                return Some(i);
+                            }
+                        }
+                    }
+                }
+                *sum_ref = sum;
+                None
+            }
+            Self::Float(sum, compensation) => Self::fold_float_slice(sum, compensation, items, 0),
+            Self::Generic(_) => (!items.is_empty()).then_some(0),
+        }
+    }
+
+    /// Accumulate an exact `i64`-domain `range(start, stop, step)` directly
+    /// without allocating a `RangeIter` (#3635).
+    pub(crate) fn add_range(
+        &mut self,
+        interp: &mut Interpreter,
+        start: i64,
+        stop: i64,
+        step: i64,
+    ) -> Result<()> {
+        let len = pyrust_core::range_len(start, stop, step);
+        if len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Int(sum) => {
+                // Arithmetic series sum: `len * (first + last) / 2`.
+                // Every yielded element fits in `i64`, so `first + last` fits
+                // in `i128` and either `len` or `first + last` is even.
+                let first = i128::from(start);
+                let last = first + (len - 1) * i128::from(step);
+                let pair_sum = first + last;
+                let (f1, f2) = if len % 2 == 0 {
+                    (len / 2, pair_sum)
+                } else {
+                    (len, pair_sum / 2)
+                };
+                if let Some(total) = f1
+                    .checked_mul(f2)
+                    .and_then(|series| series.checked_add(i128::from(*sum)))
+                {
+                    if let Ok(n) = i64::try_from(total) {
+                        *sum = n;
+                    } else {
+                        *self = Self::Generic(value_from_bigint(PyBigInt::from(total)));
+                    }
+                } else {
+                    let series = PyBigInt::from(f1) * PyBigInt::from(f2) + PyBigInt::from(*sum);
+                    *self = Self::Generic(value_from_bigint(series));
+                }
+                Ok(())
+            }
+            Self::Float(sum, _) => {
+                // Float addition is non-associative, so preserve exact
+                // left-to-right accumulation order (`sum += cur as f64`).
+                let mut fsum = *sum;
+                let mut cur = start;
+                for _ in 0..len {
+                    fsum += cur as f64;
+                    cur = cur.wrapping_add(step);
+                }
+                *sum = fsum;
+                Ok(())
+            }
+            Self::Generic(_) => {
+                let mut cur = start;
+                for _ in 0..len {
+                    self.add(interp, Value::int(cur))?;
+                    cur = cur.wrapping_add(step);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Fold one element into the accumulator.
     pub(crate) fn add(&mut self, interp: &mut Interpreter, item: Value) -> Result<()> {
         // Classify the element without holding a borrow of `item` (so it can
@@ -89,15 +258,7 @@ impl SumAccumulator {
             Self::Float(sum, compensation) => match num {
                 // Floats go through the Neumaier step, bit-identical to
                 // CPython 3.12's float fast path …
-                Num::Float(x) => {
-                    let total = *sum + x;
-                    *compensation += if sum.abs() >= x.abs() {
-                        (*sum - total) + x
-                    } else {
-                        (x - total) + *sum
-                    };
-                    *sum = total;
-                }
+                Num::Float(x) => Self::neumaier_step(sum, compensation, x),
                 // … but ints are added plainly (no compensation), exactly as
                 // CPython's float loop handles small `PyLong` items.
                 Num::Int(n) => *sum += n as f64,

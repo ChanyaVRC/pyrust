@@ -116,6 +116,47 @@ impl Value {
         f64::from_bits(self.0)
     }
 
+    /// Fast inline `i48` int extraction (`TAG_INT` only, no opaque deref).
+    ///
+    /// Returns `None` for out-of-`i48` ints stored in `Opaque::PyBigInt`,
+    /// `bool`, `float`, and all other variants so hot numeric loops can keep
+    /// the common inline-int path branch-minimal and handle wider ints / bools
+    /// on a cold branch.
+    #[inline(always)]
+    pub fn as_inline_int(&self) -> Option<i64> {
+        debug_assert!(
+            !self.is_unset(),
+            "Value::as_inline_int() called on an uninitialised register slot (Value::unset()). \
+             A CheckLocal instruction is missing for this read."
+        );
+        if top16(self.0) == TAG_INT {
+            Some(((self.0 << 16) as i64) >> 16)
+        } else {
+            None
+        }
+    }
+
+    /// Fast `float` extraction (excludes reserved positive-NaN sentinels).
+    #[inline(always)]
+    pub fn as_float(&self) -> Option<f64> {
+        debug_assert!(
+            !self.is_unset(),
+            "Value::as_float() called on an uninitialised register slot (Value::unset()). \
+             A CheckLocal instruction is missing for this read."
+        );
+        let tag = top16(self.0);
+        if tag <= TAG_FLOAT_MAX
+            && (tag != 0x7FF8
+                || (self.0 != NOT_IMPLEMENTED_BITS
+                    && self.0 != UNSET_BITS
+                    && self.0 != ELLIPSIS_BITS))
+        {
+            Some(f64::from_bits(self.0))
+        } else {
+            None
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         debug_assert!(
             !self.is_unset(),
