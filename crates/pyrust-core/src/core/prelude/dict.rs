@@ -28,6 +28,12 @@ pub struct PyDict {
     /// Key-table kind survives deletion of the last non-string key. Presized
     /// empty dictionaries choose Unicode/General from their first key.
     python_key_table_kind: DictKeyTableKind,
+    /// Set once this dict is a native module's live namespace handed to Python
+    /// code (`builtins.__dict__`, `vars(sys)`, ...): every mutation then
+    /// advances that module's mutation token at the storage boundary (#3593).
+    /// Stored in the struct's tail padding, so ordinary dictionaries pay one
+    /// byte test on mutation and no extra size. Never copied by `Clone`.
+    module_namespace: bool,
 }
 
 impl PartialEq for PyDict {
@@ -52,6 +58,7 @@ impl Clone for PyDict {
                 python_hash_initial_table_size: 0,
                 python_hash_initial_table_kind: DictKeyTableKind::Unicode,
                 python_key_table_kind: DictKeyTableKind::Unicode,
+                module_namespace: false,
             };
         }
         let metadata_was_precise = self.live_object_key_count != POISONED_OBJECT_KEY_COUNT;
@@ -155,6 +162,7 @@ impl Clone for PyDict {
             python_hash_initial_table_size,
             python_hash_initial_table_kind,
             python_key_table_kind,
+            module_namespace: false,
         }
     }
 }
@@ -177,6 +185,7 @@ impl PyDict {
             python_hash_initial_table_size,
             python_hash_initial_table_kind: initial_kind,
             python_key_table_kind: initial_kind,
+            module_namespace: false,
         }
     }
 
@@ -208,6 +217,19 @@ impl PyDict {
         dict
     }
 
+    /// Whether this dict is an escaped native-module namespace whose mutations
+    /// advance the module's mutation token (#3593).
+    #[inline(always)]
+    pub(crate) fn is_module_namespace(&self) -> bool {
+        self.module_namespace
+    }
+
+    /// Mark this dict as an escaped native-module namespace (#3593).
+    #[inline]
+    pub(crate) fn mark_module_namespace(&mut self) {
+        self.module_namespace = true;
+    }
+
     /// Largest retained entry capacity for which a dropped dict body is parked
     /// on the thread-local recycle list instead of being freed.
     pub const RECYCLE_MAX_ENTRY_CAPACITY: usize = 8;
@@ -229,6 +251,7 @@ impl PyDict {
         self.python_hash_initial_table_size = 0;
         self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
         self.python_key_table_kind = DictKeyTableKind::Unicode;
+        self.module_namespace = false;
         true
     }
 

@@ -384,7 +384,14 @@ fn exposing_a_native_module_namespace_keeps_its_caches_enabled() {
     let exposed = state
         .cache_version()
         .expect("a read-only __dict__ alias must not saturate the module token (#3593)");
-    assert!(crate::environment::namespace_alias_tracking_active());
+    assert_eq!(
+        namespace.dict_with(PyDict::is_module_namespace),
+        Some(true)
+    );
+    // Module tracking is per dict: it never switches on the thread-wide gate
+    // that every ordinary dict mutation tests.
+    assert!(!crate::environment::namespace_alias_tracking_active());
+    assert_eq!(crate::environment::live_module_namespace_alias_count(), 1);
 
     // Reads, and handing the same dict out again, advance nothing.
     let names = namespace.dict_with(|dict| dict.len()).unwrap();
@@ -392,7 +399,20 @@ fn exposing_a_native_module_namespace_keeps_its_caches_enabled() {
     let again = module.attach_live_namespace_with_dunders();
     assert!(again.is_identical_to(&namespace));
     module.track_live_namespace_alias();
-    assert_eq!(module.exposed_live_namespace().map(|ns| ns.is_identical_to(&namespace)), Some(true));
+    assert_eq!(
+        module
+            .exposed_live_namespace()
+            .map(|ns| ns.is_identical_to(&namespace)),
+        Some(true)
+    );
+    assert_eq!(state.cache_version(), Some(exposed));
+    assert_eq!(crate::environment::live_module_namespace_alias_count(), 1);
+
+    // A copy of the namespace is an ordinary, untracked dict.
+    let copy = Value::dict(namespace.dict_with(PyDict::clone).unwrap());
+    assert_eq!(copy.dict_with(PyDict::is_module_namespace), Some(false));
+    copy.dict_insert(PyKey::str_from("len"), Value::int(0))
+        .unwrap();
     assert_eq!(state.cache_version(), Some(exposed));
 }
 
@@ -474,17 +494,19 @@ fn every_exposed_native_module_namespace_mutation_advances_its_token() {
 #[test]
 fn a_dropped_native_module_namespace_stops_alias_tracking() {
     let (module, namespace, state) = exposed_native_module_fixture();
-    assert!(crate::environment::namespace_alias_tracking_active());
+    assert_eq!(crate::environment::live_module_namespace_alias_count(), 1);
     drop(module);
     drop(namespace);
+    assert_eq!(crate::environment::live_module_namespace_alias_count(), 0);
 
-    // The next dictionary mutation prunes the dead entry and closes the gate,
-    // so ordinary dictionaries return to the untracked fast path.
+    // Registering another module prunes the dead entry; dicts created since
+    // are never flagged and never advance the dropped module's token.
+    let (_module, _namespace, _state) = exposed_native_module_fixture();
     let other = Value::dict(PyDict::default());
     let before = state.version();
     other.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
     assert_eq!(state.version(), before);
-    assert!(!crate::environment::namespace_alias_tracking_active());
+    assert_eq!(crate::environment::live_module_namespace_alias_count(), 1);
 }
 
 #[test]

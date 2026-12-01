@@ -7,8 +7,7 @@
 /// `f_builtins`.  Materializing it eagerly here would hand out a live alias
 /// of `builtins.__dict__` every time `sys._getframe()`, `inspect`,
 /// `traceback`, `logging`, or `typing.TypeVar()` builds a frame object
-/// (#3561), switching on storage-boundary tracking for every dict mutation
-/// (#3593) for no reason.
+/// (#3561), materializing every deferred builtin for no reason.
 pub(super) fn frame_builtins_for_globals(globals: &Value) -> Value {
     let provider = globals
         .as_dict()

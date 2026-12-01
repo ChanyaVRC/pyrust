@@ -1,7 +1,8 @@
 // Thread-local justification:
 // (a) Why `thread_local!`: Tracks `!Send` `Weak<RootNamespaceState>` owners,
-//     `!Send` weak native-module namespace dictionaries, and a non-atomic
-//     `Cell<u8>` fast-path gate for escaped namespace dicts on this thread.
+//     `!Send` weak native-module namespace dicts with their `Rc`-based
+//     mutation tokens, and a non-atomic `Cell<bool>` fast-path gate for
+//     escaped namespace dicts on this thread.
 // (b) Multi-interpreter / multi-threaded impact: Multiple interpreters on one
 //     thread share monotonic namespace ids and an address-keyed weak alias map
 //     (no cross-interpreter state bleed); separate threads are fully isolated.
@@ -13,45 +14,27 @@ crate::gil_local! {
     /// identity of their shared `Rc<RefCell<PyDict>>` backing.
     static NAMESPACE_ALIAS_OWNERS: RefCell<HashMap<usize, Vec<Weak<RootNamespaceState>>>> =
         RefCell::new(HashMap::new());
-    /// Live namespace dictionaries of native modules (`builtins`, `sys`,
+    /// Ordinary dictionaries pay only this branch until a namespace mapping
+    /// has actually escaped on the current GIL group.
+    static HAS_NAMESPACE_ALIASES: Cell<bool> = const { Cell::new(false) };
+    /// Live namespace dicts of native modules (`builtins`, `sys`,
     /// `types.ModuleType` instances, ...) whose `__dict__` escaped to Python
-    /// code, each paired with its module's mutation token (#3593). Every
-    /// mutation of such a dictionary advances the token at the storage
-    /// boundary, so module-backed caches stay enabled instead of saturating.
-    /// Only a handful of modules are ever exposed, so a linear scan beats a
-    /// hashed lookup here.
+    /// code, each paired with its module's mutation token (#3593). Consulted
+    /// only for a dict flagged by `PyDict::is_module_namespace`, so ordinary
+    /// dictionaries never reach it; only a handful of modules are ever
+    /// exposed, so a linear scan beats a hashed lookup.
     static MODULE_NAMESPACE_ALIASES: RefCell<Vec<ModuleNamespaceAlias>> =
         RefCell::new(Vec::new());
-    /// Ordinary dictionaries pay only this branch until a namespace mapping
-    /// has actually escaped on the current GIL group. Bit
-    /// [`ROOT_NAMESPACE_ALIASES`] tracks root namespace aliases, bit
-    /// [`MODULE_NAMESPACE_ALIAS_BIT`] native module namespace aliases.
-    static HAS_NAMESPACE_ALIASES: Cell<u8> = const { Cell::new(0) };
 }
 
-/// [`HAS_NAMESPACE_ALIASES`] bit: some root namespace dict is aliased.
-const ROOT_NAMESPACE_ALIASES: u8 = 1;
-/// [`HAS_NAMESPACE_ALIASES`] bit: some native module namespace dict escaped.
-const MODULE_NAMESPACE_ALIAS_BIT: u8 = 2;
-
-/// One escaped native-module namespace dictionary (#3593).
+/// One escaped native-module namespace dict (#3593).
 ///
-/// The weak handle pins the dictionary's allocation, so its address cannot be
-/// reused by another dictionary while this entry exists: pointer equality is
-/// an exact identity test.
+/// The weak handle pins the dict's allocation, so its address cannot be
+/// reused by another dict while this entry exists: pointer equality is an
+/// exact identity test.
 struct ModuleNamespaceAlias {
     dict: Weak<RefCell<PyDict>>,
     state: ModuleMutationState,
-}
-
-#[inline]
-fn set_namespace_alias_bit(bit: u8) {
-    HAS_NAMESPACE_ALIASES.with(|active| active.set(active.get() | bit));
-}
-
-#[inline]
-fn clear_namespace_alias_bit(active: &Cell<u8>, bit: u8) {
-    active.set(active.get() & !bit);
 }
 
 fn fresh_root_namespace_id() -> u64 {
@@ -470,8 +453,7 @@ impl Drop for RootNamespaceState {
                 }
             }
             if owners.is_empty() {
-                let _ = HAS_NAMESPACE_ALIASES
-                    .try_with(|active| clear_namespace_alias_bit(active, ROOT_NAMESPACE_ALIASES));
+                let _ = HAS_NAMESPACE_ALIASES.try_with(|active| active.set(false));
             }
         });
     }
@@ -510,20 +492,82 @@ fn register_namespace_alias(root: &Rc<RootNamespaceState>, value: &Value) {
             identities.push(identity);
         }
     }
-    set_namespace_alias_bit(ROOT_NAMESPACE_ALIASES);
+    HAS_NAMESPACE_ALIASES.with(|active| active.set(true));
 }
 
-/// Track mutations of a native module's escaped live namespace dictionary
-/// (#3593).
+#[inline]
+pub(crate) fn namespace_alias_tracking_active() -> bool {
+    HAS_NAMESPACE_ALIASES.with(Cell::get)
+}
+
+fn namespace_alias_roots(dict: &Rc<RefCell<PyDict>>) -> Vec<Rc<RootNamespaceState>> {
+    if !HAS_NAMESPACE_ALIASES.with(Cell::get) {
+        return Vec::new();
+    }
+    let identity = namespace_dict_identity(dict);
+    NAMESPACE_ALIAS_OWNERS.with(|owners| {
+        let mut owners = owners.borrow_mut();
+        let Some(providers) = owners.get_mut(&identity) else {
+            return Vec::new();
+        };
+        let roots: Vec<_> = providers.iter().filter_map(Weak::upgrade).collect();
+        providers.retain(|provider| provider.upgrade().is_some());
+        if providers.is_empty() {
+            owners.remove(&identity);
+        }
+        if owners.is_empty() {
+            HAS_NAMESPACE_ALIASES.with(|active| active.set(false));
+        }
+        roots
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn notify_namespace_dict_key_mutation_slow(dict: &Rc<RefCell<PyDict>>, name: &str) {
+    for root in namespace_alias_roots(dict) {
+        root.synchronize_alias_key_mutation(dict, name);
+    }
+}
+
+/// Notify every live root whose Python-visible namespace uses this dictionary
+/// backing that one exact string key changed. Called only after the mutable
+/// dictionary borrow has been dropped.
+#[inline]
+pub(crate) fn notify_namespace_dict_key_mutation(dict: &Rc<RefCell<PyDict>>, name: &str) {
+    if !HAS_NAMESPACE_ALIASES.with(Cell::get) {
+        return;
+    }
+    notify_namespace_dict_key_mutation_slow(dict, name);
+}
+
+#[cold]
+#[inline(never)]
+fn notify_namespace_dict_mutation_slow(dict: &Rc<RefCell<PyDict>>) {
+    for root in namespace_alias_roots(dict) {
+        root.synchronize_alias_full_mutation(dict);
+    }
+}
+
+/// Notify namespace owners after an opaque or batched dictionary mutation.
+/// This is intentionally the cold full-refresh path; single-key operations
+/// use [`notify_namespace_dict_key_mutation`] to avoid O(locals) work.
+#[inline]
+pub(crate) fn notify_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
+    if !HAS_NAMESPACE_ALIASES.with(Cell::get) {
+        return;
+    }
+    notify_namespace_dict_mutation_slow(dict);
+}
+
+/// Track mutations of a native module's escaped live namespace dict (#3593).
 ///
-/// From now on every mutation of `namespace` through any alias —
-/// `d[k] = v`, `del d[k]`, `update`, `clear`, `pop`, `popitem`,
-/// `setdefault`, `|=`, ... — advances `state` at the dictionary storage
-/// boundary, exactly as an exposed root namespace advances its structure
-/// generation (#3425). Module-backed caches such as the builtin `LoadGlobal`
-/// cache therefore stay enabled while the dictionary is only read, and miss
-/// immediately after it changes. Registering the same dictionary again is a
-/// no-op.
+/// Flags the dict so that from now on every mutation through any alias —
+/// `d[k] = v`, `del d[k]`, `update`, `clear`, `pop`, `popitem`, `setdefault`,
+/// `|=`, ... — advances `state` at the dictionary storage boundary, whatever
+/// the key type. Module-backed caches such as the builtin `LoadGlobal` cache
+/// therefore stay enabled while the dict is only read, and miss immediately
+/// after it changes. Registering the same dict again is a no-op.
 pub(crate) fn register_module_namespace_alias(namespace: &Value, state: &ModuleMutationState) {
     let Some(dict) = namespace.get_dict_rc() else {
         return;
@@ -542,122 +586,33 @@ pub(crate) fn register_module_namespace_alias(namespace: &Value, state: &ModuleM
             state: state.clone(),
         });
     });
-    set_namespace_alias_bit(MODULE_NAMESPACE_ALIAS_BIT);
+    dict.borrow_mut().mark_module_namespace();
 }
 
 /// Advance the mutation token of every native module whose escaped namespace
-/// is `dict`. Dead entries found on the way are pruned.
-fn bump_module_namespace_aliases(dict: &Rc<RefCell<PyDict>>) {
+/// is `dict`, a dict flagged by `PyDict::is_module_namespace` (#3593). Called
+/// only after the mutable dictionary borrow has been dropped.
+#[cold]
+#[inline(never)]
+pub(crate) fn notify_module_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
     let _ = MODULE_NAMESPACE_ALIASES.try_with(|aliases| {
-        let mut saw_dead = false;
-        {
-            let aliases = aliases.borrow();
-            for alias in aliases.iter() {
-                if std::ptr::eq(alias.dict.as_ptr(), Rc::as_ptr(dict)) {
-                    alias.state.bump();
-                } else if alias.dict.strong_count() == 0 {
-                    saw_dead = true;
-                }
-            }
-        }
-        if saw_dead {
-            let mut aliases = aliases.borrow_mut();
-            aliases.retain(|alias| alias.dict.strong_count() != 0);
-            if aliases.is_empty() {
-                HAS_NAMESPACE_ALIASES
-                    .with(|active| clear_namespace_alias_bit(active, MODULE_NAMESPACE_ALIAS_BIT));
+        let aliases = aliases.borrow();
+        for alias in aliases.iter() {
+            if std::ptr::eq(alias.dict.as_ptr(), Rc::as_ptr(dict)) {
+                alias.state.bump();
             }
         }
     });
 }
 
-#[inline]
-pub(crate) fn namespace_alias_tracking_active() -> bool {
-    HAS_NAMESPACE_ALIASES.with(Cell::get) != 0
-}
-
-fn namespace_alias_roots(dict: &Rc<RefCell<PyDict>>) -> Vec<Rc<RootNamespaceState>> {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) & ROOT_NAMESPACE_ALIASES == 0 {
-        return Vec::new();
-    }
-    let identity = namespace_dict_identity(dict);
-    NAMESPACE_ALIAS_OWNERS.with(|owners| {
-        let mut owners = owners.borrow_mut();
-        let Some(providers) = owners.get_mut(&identity) else {
-            return Vec::new();
-        };
-        let roots: Vec<_> = providers.iter().filter_map(Weak::upgrade).collect();
-        providers.retain(|provider| provider.upgrade().is_some());
-        if providers.is_empty() {
-            owners.remove(&identity);
-        }
-        if owners.is_empty() {
-            HAS_NAMESPACE_ALIASES
-                .with(|active| clear_namespace_alias_bit(active, ROOT_NAMESPACE_ALIASES));
-        }
-        roots
+/// Number of live registered native-module namespace dicts, for tests.
+#[cfg(test)]
+pub(crate) fn live_module_namespace_alias_count() -> usize {
+    MODULE_NAMESPACE_ALIASES.with(|aliases| {
+        aliases
+            .borrow()
+            .iter()
+            .filter(|alias| alias.dict.strong_count() != 0)
+            .count()
     })
-}
-
-#[cold]
-#[inline(never)]
-fn notify_namespace_dict_key_mutation_slow(dict: &Rc<RefCell<PyDict>>, name: &str) {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) & MODULE_NAMESPACE_ALIAS_BIT != 0 {
-        bump_module_namespace_aliases(dict);
-    }
-    for root in namespace_alias_roots(dict) {
-        root.synchronize_alias_key_mutation(dict, name);
-    }
-}
-
-/// Notify every live root whose Python-visible namespace uses this dictionary
-/// backing that one exact string key changed. Called only after the mutable
-/// dictionary borrow has been dropped.
-#[inline]
-pub(crate) fn notify_namespace_dict_key_mutation(dict: &Rc<RefCell<PyDict>>, name: &str) {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) == 0 {
-        return;
-    }
-    notify_namespace_dict_key_mutation_slow(dict, name);
-}
-
-#[cold]
-#[inline(never)]
-fn notify_namespace_dict_mutation_slow(dict: &Rc<RefCell<PyDict>>) {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) & MODULE_NAMESPACE_ALIAS_BIT != 0 {
-        bump_module_namespace_aliases(dict);
-    }
-    for root in namespace_alias_roots(dict) {
-        root.synchronize_alias_full_mutation(dict);
-    }
-}
-
-/// Notify namespace owners after an opaque or batched dictionary mutation.
-/// This is intentionally the cold full-refresh path; single-key operations
-/// use [`notify_namespace_dict_key_mutation`] to avoid O(locals) work.
-#[inline]
-pub(crate) fn notify_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) == 0 {
-        return;
-    }
-    notify_namespace_dict_mutation_slow(dict);
-}
-
-#[cold]
-#[inline(never)]
-fn notify_module_namespace_dict_mutation_slow(dict: &Rc<RefCell<PyDict>>) {
-    bump_module_namespace_aliases(dict);
-}
-
-/// Notify native-module namespace owners only, after a mutation that root
-/// namespaces need not observe: a non-string key, or an owner write that
-/// already synchronized its root (#3593). A module token is advanced on every
-/// mutation of its escaped dictionary, whatever the key, because an object key
-/// with `str`-equal hashing can rebind an attribute.
-#[inline]
-pub(crate) fn notify_module_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
-    if HAS_NAMESPACE_ALIASES.with(Cell::get) & MODULE_NAMESPACE_ALIAS_BIT == 0 {
-        return;
-    }
-    notify_module_namespace_dict_mutation_slow(dict);
 }
