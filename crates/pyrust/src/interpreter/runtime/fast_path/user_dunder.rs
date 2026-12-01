@@ -1,13 +1,14 @@
 // ---------------------------------------------------------------------------
-// User-class operator dunder inline cache (#3572).
+// User-class operator dunder & collections.defaultdict subscript inline cache
+// (#3572, #3633).
 //
 // `BinOp` and `GetItem` sites whose left operand is an instance of a plain
 // Python class cache the `Regular` Python function the operator's forward
 // dunder resolves to (`FnCode::user_dunder_cache`), so a warm hit hands it
 // straight to the call trampoline instead of repeating the special-method MRO
-// lookup and a native call frame.  The dispatch loop owns the trampoline entry
-// and the `NotImplemented` hand-back; this file owns the cache protocol: the
-// hit guard and the fill policy.
+// lookup and a native call frame.  `GetItem` and `SetItem` sites observing an
+// unoverridden `collections.defaultdict` cache its class stamp and route warm
+// hits straight to `builtin_methods`'s direct dict-backing helpers.
 // ---------------------------------------------------------------------------
 
 /// The operator a [`user_dunder_cache`](crate::bytecode::FnCode::user_dunder_cache)
@@ -20,13 +21,23 @@ pub(super) enum UserDunderSite {
     Subscript,
 }
 
-/// Probe the user-dunder cache of the `BinOp` / `GetItem` at `site_pc` for
-/// the operands `lhs` / `rhs` (the subscript for `GetItem`).
+/// Outcome of probing a `GetItem` site's `user_dunder_cache` for a
+/// `PyInstance` receiver (#3572, #3633).
+pub(super) enum SubscriptInstanceCacheProbe {
+    /// Cached `Regular` Python `__getitem__` to enter on the call trampoline.
+    UserDunder(Rc<UserFunction>),
+    /// Cached unoverridden `collections.defaultdict` receiver.
+    DefaultDict,
+    /// Cache empty, stale, or mismatched; caller should fill/deopt and fall back.
+    Miss,
+}
+
+/// Probe the user-dunder cache of the `BinOp` at `site_pc` for `lhs` / `rhs`.
 ///
 /// A hit returns the cached forward dunder, which the caller runs with
 /// `(lhs, rhs)` exactly as the generic dispatch would have run it first.
 #[inline]
-pub(super) fn probe_user_dunder_cache(
+fn probe_user_dunder_cache(
     code: &crate::bytecode::FnCode,
     site_pc: usize,
     lhs: &Value,
@@ -66,51 +77,133 @@ pub(super) fn probe_user_dunder_cache(
     hit.function.upgrade()
 }
 
+/// Probe the `user_dunder_cache` of the `GetItem` at `site_pc` for a
+/// `PyInstance` receiver `lhs` and subscript `rhs` in a single cache borrow.
+#[inline]
+pub(super) fn probe_subscript_instance_cache(
+    code: &crate::bytecode::FnCode,
+    site_pc: usize,
+    lhs: &Value,
+    rhs: &Value,
+) -> SubscriptInstanceCacheProbe {
+    use crate::bytecode::{UserDunderCacheEntry, UserDunderOperand};
+    let cache = code.user_dunder_cache.borrow();
+    match cache.get(site_pc) {
+        Some(UserDunderCacheEntry::DefaultDictGetItem(hit)) => {
+            if rhs.is_unset() || rhs.is_builtin_object() {
+                return SubscriptInstanceCacheProbe::Miss;
+            }
+            let Some(inst) = lhs.as_some().and_then(Value::as_py_instance_rc) else {
+                return SubscriptInstanceCacheProbe::Miss;
+            };
+            let inst = inst.borrow();
+            if Rc::as_ptr(&inst.class) == hit.class_ptr.as_ptr()
+                && pyrust_core::class_cache_stamp_matches(
+                    inst.class.borrow().mutation_version.get(),
+                    hit.class_version,
+                    hit.epoch,
+                )
+            {
+                SubscriptInstanceCacheProbe::DefaultDict
+            } else {
+                SubscriptInstanceCacheProbe::Miss
+            }
+        }
+        Some(UserDunderCacheEntry::Hit(hit)) => {
+            if !matches!(hit.operand, UserDunderOperand::Subscript)
+                || rhs.is_unset()
+                || rhs.is_builtin_object()
+            {
+                return SubscriptInstanceCacheProbe::Miss;
+            }
+            let Some(inst) = lhs.as_some().and_then(Value::as_py_instance_rc) else {
+                return SubscriptInstanceCacheProbe::Miss;
+            };
+            {
+                let inst = inst.borrow();
+                if Rc::as_ptr(&inst.class) != hit.class_ptr.as_ptr()
+                    || !pyrust_core::class_cache_stamp_matches(
+                        inst.class.borrow().mutation_version.get(),
+                        hit.class_version,
+                        hit.epoch,
+                    )
+                {
+                    return SubscriptInstanceCacheProbe::Miss;
+                }
+            }
+            match hit.function.upgrade() {
+                Some(function) => SubscriptInstanceCacheProbe::UserDunder(function),
+                None => SubscriptInstanceCacheProbe::Miss,
+            }
+        }
+        _ => SubscriptInstanceCacheProbe::Miss,
+    }
+}
+
+/// Planned cache entry produced from a slow-path observation.
+enum PlannedUserDunderEntry {
+    UserDunder(crate::bytecode::UserDunderHit),
+    DefaultDictGetItem(crate::bytecode::DefaultDictSubscriptHit),
+}
+
 /// The cache entry `lhs` / `rhs` would fill for `site`, or `None` when the
 /// observation is uncacheable (the site then goes megamorphic).
 ///
 /// The operator-dispatch owner decides whether the generic dispatch provably
-/// starts with the left operand's class's forward dunder
-/// ([`operator_dunder_cache_plan`]); this adds the cache's own conditions: the
-/// dunder must be able to enter the call trampoline with two arguments, and
-/// the class must still have a cacheable stamp.
+/// starts with the left operand's class's forward dunder or canonical
+/// `collections.defaultdict` subscript ([`operator_dunder_cache_plan`]); this
+/// adds the cache's own conditions (trampoline arity and cacheable stamp).
 #[cold]
 #[inline(never)]
 fn plan_user_dunder_cache(
     lhs: &Value,
     rhs: &Value,
     site: UserDunderSite,
-) -> Option<crate::bytecode::UserDunderHit> {
-    use crate::bytecode::{UserDunderHit, UserDunderOperand};
+) -> Option<PlannedUserDunderEntry> {
+    use crate::bytecode::{DefaultDictSubscriptHit, UserDunderHit, UserDunderOperand};
     let op = match site {
         UserDunderSite::Binary(op) => Some(op),
         UserDunderSite::Subscript => None,
     };
-    let OperatorDunderPlan {
-        class,
-        rhs_class,
-        function,
-    } = operator_dunder_cache_plan(lhs, rhs, op)?;
-    let arity = function.trampoline_arity;
-    if arity != 2 && (arity < 2 || arity == UserFunction::TRAMPOLINE_INELIGIBLE) {
-        return None;
-    }
-    let operand = match (site, rhs_class) {
-        (UserDunderSite::Subscript, _) => UserDunderOperand::Subscript,
-        (UserDunderSite::Binary(_), Some(rhs_class)) => {
-            UserDunderOperand::Instance(Rc::downgrade(&rhs_class))
+    match operator_dunder_cache_plan(lhs, rhs, op)? {
+        OperatorCachePlan::DefaultDictGetItem { class } => {
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            Some(PlannedUserDunderEntry::DefaultDictGetItem(
+                DefaultDictSubscriptHit {
+                    class_ptr: Rc::downgrade(&class),
+                    class_version,
+                    epoch,
+                },
+            ))
         }
-        (UserDunderSite::Binary(_), None) => UserDunderOperand::NonInstance,
-    };
-    let (class_version, epoch) =
-        pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
-    Some(UserDunderHit {
-        class_ptr: Rc::downgrade(&class),
-        class_version,
-        epoch,
-        operand,
-        function: Rc::downgrade(&function),
-    })
+        OperatorCachePlan::UserDunder(OperatorDunderPlan {
+            class,
+            rhs_class,
+            function,
+        }) => {
+            let arity = function.trampoline_arity;
+            if arity != 2 && (arity < 2 || arity == UserFunction::TRAMPOLINE_INELIGIBLE) {
+                return None;
+            }
+            let operand = match (site, rhs_class) {
+                (UserDunderSite::Subscript, _) => UserDunderOperand::Subscript,
+                (UserDunderSite::Binary(_), Some(rhs_class)) => {
+                    UserDunderOperand::Instance(Rc::downgrade(&rhs_class))
+                }
+                (UserDunderSite::Binary(_), None) => UserDunderOperand::NonInstance,
+            };
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            Some(PlannedUserDunderEntry::UserDunder(UserDunderHit {
+                class_ptr: Rc::downgrade(&class),
+                class_version,
+                epoch,
+                operand,
+                function: Rc::downgrade(&function),
+            }))
+        }
+    }
 }
 
 /// Whether two right-operand keys accept the same operands.
@@ -144,24 +237,41 @@ pub(super) fn fill_user_dunder_cache(
     site: UserDunderSite,
 ) {
     use crate::bytecode::{UserDunderCacheEntry, is_user_dunder_cache_site};
-    let plan = {
+    let entry = {
         let cache = code.user_dunder_cache.borrow();
         let existing = match cache.get(site_pc) {
             Some(UserDunderCacheEntry::Megamorphic) => return,
-            Some(UserDunderCacheEntry::Hit(hit)) => Some(hit.clone()),
+            Some(entry @ UserDunderCacheEntry::Hit(_))
+            | Some(entry @ UserDunderCacheEntry::DefaultDictGetItem(_)) => Some(entry.clone()),
+            Some(UserDunderCacheEntry::DefaultDictSetItem(_)) => return,
             Some(UserDunderCacheEntry::Empty) | None => None,
         };
         drop(cache);
         let plan = plan_user_dunder_cache(lhs, rhs, site);
         match (existing, plan) {
-            (None, Some(plan)) => UserDunderCacheEntry::Hit(Box::new(plan)),
-            (Some(old), Some(plan))
-                if old.class_ptr.ptr_eq(&plan.class_ptr)
-                    && user_dunder_operands_match(&old.operand, &plan.operand) =>
+            (None, Some(PlannedUserDunderEntry::UserDunder(plan))) => {
+                UserDunderCacheEntry::Hit(Box::new(plan))
+            }
+            (None, Some(PlannedUserDunderEntry::DefaultDictGetItem(plan))) => {
+                UserDunderCacheEntry::DefaultDictGetItem(Box::new(plan))
+            }
+            (
+                Some(UserDunderCacheEntry::Hit(old)),
+                Some(PlannedUserDunderEntry::UserDunder(plan)),
+            ) if old.class_ptr.ptr_eq(&plan.class_ptr)
+                && user_dunder_operands_match(&old.operand, &plan.operand) =>
             {
                 // Same shape whose probe missed: a stale stamp (or a dead
                 // function) is simply refreshed.
                 UserDunderCacheEntry::Hit(Box::new(plan))
+            }
+            (
+                Some(UserDunderCacheEntry::DefaultDictGetItem(old)),
+                Some(PlannedUserDunderEntry::DefaultDictGetItem(plan)),
+            ) if old.class_ptr.ptr_eq(&plan.class_ptr) => {
+                // Unrelated class attribute edit on the same defaultdict class
+                // refreshes the stamp without permanently deoptimizing.
+                UserDunderCacheEntry::DefaultDictGetItem(Box::new(plan))
             }
             _ => UserDunderCacheEntry::Megamorphic,
         }
@@ -171,6 +281,119 @@ pub(super) fn fill_user_dunder_cache(
         site_pc,
         is_user_dunder_cache_site,
         || UserDunderCacheEntry::Empty,
-        plan,
+        entry,
     );
+}
+
+#[cold]
+#[inline(never)]
+fn fill_defaultdict_setitem_cache(
+    code: &crate::bytecode::FnCode,
+    site_pc: usize,
+    lhs: &Value,
+) -> bool {
+    use crate::bytecode::{
+        DefaultDictSubscriptHit, UserDunderCacheEntry, is_user_dunder_cache_site,
+    };
+    let (entry, hit_now) = {
+        let cache = code.user_dunder_cache.borrow();
+        let existing = match cache.get(site_pc) {
+            Some(UserDunderCacheEntry::Megamorphic) => return false,
+            Some(UserDunderCacheEntry::DefaultDictSetItem(hit)) => Some(hit.clone()),
+            Some(UserDunderCacheEntry::Empty) | None => None,
+            Some(_) => return false,
+        };
+        drop(cache);
+        let plan = defaultdict_setitem_cache_plan(lhs).and_then(|class| {
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            Some(DefaultDictSubscriptHit {
+                class_ptr: Rc::downgrade(&class),
+                class_version,
+                epoch,
+            })
+        });
+        match (existing, plan) {
+            (None, Some(plan)) => (
+                UserDunderCacheEntry::DefaultDictSetItem(Box::new(plan)),
+                true,
+            ),
+            (Some(old), Some(plan)) if old.class_ptr.ptr_eq(&plan.class_ptr) => (
+                UserDunderCacheEntry::DefaultDictSetItem(Box::new(plan)),
+                true,
+            ),
+            _ => (UserDunderCacheEntry::Megamorphic, false),
+        }
+    };
+    code.user_dunder_cache.borrow_mut().set_or_init(
+        &code.insns,
+        site_pc,
+        is_user_dunder_cache_site,
+        || UserDunderCacheEntry::Empty,
+        entry,
+    );
+    hit_now
+}
+
+/// Cached `SetItem` fast path for unoverridden `collections.defaultdict`
+/// instances (#3633).
+///
+/// Returns `Ok(None)` when the write completed directly on the backing dict,
+/// or `Ok(Some((key, value)))` when the site is not an eligible `defaultdict`
+/// and must fall through to generic `SetItem` dispatch.
+#[inline]
+pub(super) fn try_exec_defaultdict_setitem_cached(
+    interp: &mut Interpreter,
+    code: &crate::bytecode::FnCode,
+    site_pc: usize,
+    lhs: &Value,
+    key: Value,
+    value: Value,
+) -> Result<Option<(Value, Value)>> {
+    use crate::bytecode::UserDunderCacheEntry;
+    enum Probe {
+        Hit,
+        Megamorphic,
+        Miss,
+    }
+    let probe = {
+        let cache = code.user_dunder_cache.borrow();
+        match cache.get(site_pc) {
+            Some(UserDunderCacheEntry::DefaultDictSetItem(hit)) => {
+                if let Some(inst) = lhs.as_some().and_then(Value::as_py_instance_rc) {
+                    let inst = inst.borrow();
+                    if Rc::as_ptr(&inst.class) == hit.class_ptr.as_ptr()
+                        && pyrust_core::class_cache_stamp_matches(
+                            inst.class.borrow().mutation_version.get(),
+                            hit.class_version,
+                            hit.epoch,
+                        )
+                    {
+                        Probe::Hit
+                    } else {
+                        Probe::Miss
+                    }
+                } else {
+                    Probe::Miss
+                }
+            }
+            Some(UserDunderCacheEntry::Megamorphic) => Probe::Megamorphic,
+            _ => Probe::Miss,
+        }
+    };
+    match probe {
+        Probe::Hit => {
+            interp.exec_defaultdict_setitem(lhs, key, value)?;
+            Ok(None)
+        }
+        Probe::Megamorphic => Ok(Some((key, value))),
+        Probe::Miss => {
+            if fill_defaultdict_setitem_cache(code, site_pc, lhs) {
+                interp.exec_defaultdict_setitem(lhs, key, value)?;
+                Ok(None)
+            } else {
+                Ok(Some((key, value)))
+            }
+        }
+    }
 }

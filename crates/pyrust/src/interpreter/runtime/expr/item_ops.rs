@@ -253,6 +253,36 @@ impl Interpreter {
         idx: crate::bytecode::Reg,
         val: crate::bytecode::Reg,
     ) -> Result<()> {
+        self.exec_set_item_inner(None, regs, num_locals, obj, idx, val)
+    }
+
+    /// Site-aware `Insn::SetItem` entry used by the VM dispatch loop so
+    /// unoverridden `collections.defaultdict` writes can hit their per-site
+    /// cache (#3633).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_set_item_site(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        regs: &mut RegSlice,
+        num_locals: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        idx: crate::bytecode::Reg,
+        val: crate::bytecode::Reg,
+    ) -> Result<()> {
+        self.exec_set_item_inner(Some((code, site_pc)), regs, num_locals, obj, idx, val)
+    }
+
+    #[inline(always)]
+    fn exec_set_item_inner(
+        &mut self,
+        site: Option<(&crate::bytecode::FnCode, usize)>,
+        regs: &mut RegSlice,
+        num_locals: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        idx: crate::bytecode::Reg,
+        val: crate::bytecode::Reg,
+    ) -> Result<()> {
         if let Some(raw_i) = regs[idx as usize].as_int() {
             if let Some(len) = regs[obj as usize].list_len() {
                 let j = if raw_i < 0 { raw_i + len as i64 } else { raw_i };
@@ -316,6 +346,21 @@ impl Interpreter {
                 self.set_item_into_dict(regs, obj, idx_val, val_val)?;
             }
             3 => {
+                let (idx_val, val_val) = if let Some((code, site_pc)) = site {
+                    match try_exec_defaultdict_setitem_cached(
+                        self,
+                        code,
+                        site_pc,
+                        &regs[obj as usize],
+                        idx_val,
+                        val_val,
+                    )? {
+                        None => return Ok(()),
+                        Some(pair) => pair,
+                    }
+                } else {
+                    (idx_val, val_val)
+                };
                 let obj_val = vm_read(regs, obj, num_locals)?;
                 if let ValueKind::PyInstance(inst) = obj_val.kind() {
                     let inst_rc = Rc::clone(inst);

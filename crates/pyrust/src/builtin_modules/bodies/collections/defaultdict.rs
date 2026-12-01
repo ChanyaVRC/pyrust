@@ -86,7 +86,10 @@ fn defaultdict_missing(
     if factory.is_none() {
         return Err(PyError::key_error(key_arg.value.clone()));
     }
-    let new_val = interp.call_function_expanded(factory, &[])?;
+    let new_val = match crate::interpreter::try_construct_canonical_default_factory(&factory) {
+        Some(value) => value,
+        None => interp.call_function_expanded(factory, &[])?,
+    };
     let backing = defaultdict_backing(args, fn_name)?;
     interp.dict_set_value(&backing, key_arg.value, new_val.clone())?;
     Ok(new_val)

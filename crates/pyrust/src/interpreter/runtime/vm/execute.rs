@@ -407,14 +407,18 @@ impl Interpreter {
                         .as_some()
                         .is_some_and(|v| v.as_py_instance_rc().is_some())
                     {
-                        // Cached user-class `__getitem__` (#3572).
-                        tramp_finish!(self.vm_get_item_user_dunder(
+                        // Cached user-class `__getitem__` (#3572) or canonical
+                        // `collections.defaultdict` fast path (#3633).
+                        if let Some(val) = tramp_finish!(self.vm_get_item_user_dunder(
                             code,
                             *dst,
                             *obj,
                             *idx,
                             &mut unwind_state!(),
-                        ));
+                        )) {
+                            regs[*dst as usize] = val;
+                            continue 'vm;
+                        }
                     }
                     regs[*dst as usize] =
                         vm_try!(self.exec_get_item(&regs, num_locals, *obj, *idx));
@@ -424,7 +428,15 @@ impl Interpreter {
                         vm_try!(self.exec_get_slice(&regs, num_locals, *obj, *base));
                 }
                 Insn::SetItem(obj, idx, val) => {
-                    vm_try!(self.exec_set_item(&mut regs, num_locals, *obj, *idx, *val));
+                    vm_try!(self.exec_set_item_site(
+                        code,
+                        pc - 1,
+                        &mut regs,
+                        num_locals,
+                        *obj,
+                        *idx,
+                        *val,
+                    ));
                 }
 
                 // ── Hot control flow & specialized guards ────────────────

@@ -737,10 +737,12 @@ impl Interpreter {
         }
     }
 
-    /// `Insn::GetItem` on a Python-class instance (#3572): on a user-dunder
-    /// cache hit, run the cached `__getitem__` on the trampoline; otherwise
-    /// fill the site's cache and report `Fallback`, after which the arm
-    /// evaluates the subscript generically.
+    /// `Insn::GetItem` on a Python-class instance (#3572, #3633): on a
+    /// canonical `collections.defaultdict` cache hit, evaluate the subscript
+    /// directly on its dict backing; on a user-dunder cache hit, run the cached
+    /// `__getitem__` on the trampoline; otherwise fill the site's cache and
+    /// report `Fallback(None)`, after which the arm evaluates the subscript
+    /// generically.
     #[inline(never)]
     fn vm_get_item_user_dunder(
         &mut self,
@@ -749,24 +751,40 @@ impl Interpreter {
         obj: u32,
         idx: u32,
         st: &mut UnwindState,
-    ) -> Result<TrampEnter<()>> {
+    ) -> Result<TrampEnter<Option<Value>>> {
         let site_pc = *st.pc - 1;
-        let Some(function) = probe_user_dunder_cache(
+        match probe_subscript_instance_cache(
             code,
             site_pc,
             &st.regs[obj as usize],
             &st.regs[idx as usize],
-        ) else {
-            fill_user_dunder_cache(
-                code,
-                site_pc,
-                &st.regs[obj as usize],
-                &st.regs[idx as usize],
-                UserDunderSite::Subscript,
-            );
-            return Ok(TrampEnter::Fallback(()));
-        };
-        self.vm_tramp_try_user_dunder(dst, false, &function, obj, idx, st)
+        ) {
+            SubscriptInstanceCacheProbe::DefaultDict => {
+                match self.exec_defaultdict_getitem(&st.regs[obj as usize], &st.regs[idx as usize])
+                {
+                    Ok(val) => Ok(TrampEnter::Fallback(Some(val))),
+                    Err(e) => Ok(TrampEnter::VmErr(e)),
+                }
+            }
+            SubscriptInstanceCacheProbe::UserDunder(function) => {
+                match self.vm_tramp_try_user_dunder(dst, false, &function, obj, idx, st)? {
+                    TrampEnter::Entered => Ok(TrampEnter::Entered),
+                    TrampEnter::Fallback(()) => Ok(TrampEnter::Fallback(None)),
+                    TrampEnter::UnwindErr(e) => Ok(TrampEnter::UnwindErr(e)),
+                    TrampEnter::VmErr(e) => Ok(TrampEnter::VmErr(e)),
+                }
+            }
+            SubscriptInstanceCacheProbe::Miss => {
+                fill_user_dunder_cache(
+                    code,
+                    site_pc,
+                    &st.regs[obj as usize],
+                    &st.regs[idx as usize],
+                    UserDunderSite::Subscript,
+                );
+                Ok(TrampEnter::Fallback(None))
+            }
+        }
     }
 
     /// Keyword-plan trampoline entry (#3591), shared by `Insn::CallKw` and
