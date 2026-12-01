@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::value::{InstanceAttrs, PyClass, PyInstance, PyKey, Value, ValueKind};
+use crate::value::{InstanceAttrs, PyClass, PyInstance, Value, ValueKind};
 
 use super::super::tokenize::lexer::{
     LexError, LexToken, TOK_AMPER, TOK_AMPEREQUAL, TOK_AT, TOK_ATEQUAL, TOK_CIRCUMFLEX,
@@ -143,25 +143,15 @@ struct ParsedStmt {
 type FStringPartItem = (Value, Span, Option<String>);
 
 /// Lookup table mapping AST class names (`"Module"`, `"Name"`, …) to their
-/// live Python `PyClass` objects from `ast_py.py`.
+/// live Python `PyClass` objects.
+#[derive(Clone)]
 pub(crate) struct AstClasses {
     map: HashMap<String, Rc<RefCell<PyClass>>>,
 }
 
 impl AstClasses {
-    pub(crate) fn from_dict(dict_val: &Value) -> Result<Self, String> {
-        let dict = dict_val
-            .as_dict()
-            .ok_or_else(|| "internal error: AST class table must be a dict".to_string())?;
-        let mut map = HashMap::new();
-        for (k, v) in dict.iter() {
-            if let PyKey::Str(name) = k
-                && let ValueKind::PyClass(cls) = v.kind()
-            {
-                map.insert(name.to_string(), Rc::clone(cls));
-            }
-        }
-        Ok(Self { map })
+    pub(crate) fn from_map(map: HashMap<String, Rc<RefCell<PyClass>>>) -> Self {
+        Self { map }
     }
 
     fn class(&self, name: &str) -> Rc<RefCell<PyClass>> {
