@@ -339,6 +339,7 @@ macro_rules! pyrust_builtin_modules {
                 "queue" => return queue::post_load_init(interp, module),
                 "_socket" => return _socket::post_load_init(interp, module),
                 "socket" => return socket::post_load_init(interp, module),
+                "ipaddress" => return ipaddress::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
                 "pkgutil" => return pkgutil::post_load_init(interp, module),
                 "runpy" => return runpy::post_load_init(interp, module),
@@ -614,6 +615,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| datetime::native_doc(registry_key))
         .or_else(|| http_client::native_doc(registry_key))
         .or_else(|| http_server::native_doc(registry_key))
+        .or_else(|| ipaddress::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -994,12 +996,12 @@ pyrust_builtin_modules! {
     tokenize,
     ast @inject,
     // `ipaddress`, `_socket`, `socket`, and `selectors` (issues #3205, #3453,
-    // #3611): Python 3.12 networking foundation modules — IPv4/IPv6
-    // address/network/interface arithmetic in `ipaddress_py.py`, the
-    // `std::net`-backed `_socket` (`Modules/socketmodule.c`) in `_socket.rs`,
-    // `socket` (`Lib/socket.py`) in `socket.rs`, and `selectors`; `_socket`,
-    // `socket` and `selectors` are 100% native Rust (no Python injection).
-    ipaddress @inject,
+    // #3611, #3629): Python 3.12 networking foundation modules — IPv4/IPv6
+    // address/network/interface arithmetic in `ipaddress.rs` (+ `ipaddress/`),
+    // the `std::net`-backed `_socket` (`Modules/socketmodule.c`) in
+    // `_socket.rs`, `socket` (`Lib/socket.py`) in `socket.rs`, and `selectors`;
+    // all four are 100% native Rust (no Python injection).
+    ipaddress,
     _socket,
     socket,
     selectors,
