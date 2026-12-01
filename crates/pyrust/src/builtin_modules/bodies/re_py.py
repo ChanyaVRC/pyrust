@@ -516,7 +516,7 @@ class _Parser:
     def _decode_class_escape_at(self, esc, esc_start):
         if esc in ('x', 'u', 'U'):
             return self._parse_hex_escape(esc, esc_start)
-        if esc == '0':
+        if esc in '01234567':  # octal escape of up to three digits
             return self._parse_octal_escape(esc)
         return _decode_class_escape(esc)
 

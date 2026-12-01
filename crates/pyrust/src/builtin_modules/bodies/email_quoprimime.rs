@@ -6,9 +6,15 @@
 
 use pyrust_derive::pyrust_module;
 
+use crate::ast::BinaryOp;
+use crate::builtin_modules::email_parseaddr::support::{
+    binop, call_builtin, getitem, length, method, text_of, truthy,
+};
 use crate::error::{PyError, Result};
 use crate::interpreter::ExpandedCallArg;
-use crate::interpreter::builtin_args::{PyBytesLike, PyIndex, PyStr, PyValueRef};
+use crate::interpreter::builtin_args::{
+    OptValueRef, OptionalArg, PyBytesLike, PyIndex, PyStr, PyValue, PyValueRef,
+};
 use crate::value::Value;
 
 #[inline]
@@ -333,6 +339,43 @@ pyrust_module! {
         "CRLF" => Value::string("\r\n"),
         "NL" => Value::string("\n"),
         "EMPTYSTRING" => Value::string(""),
+    }
+
+    /// `_max_append(L, s, maxlen, extra='')`: append `s` to the last string of
+    /// `L` when it still fits in `maxlen`, else start a new entry.
+    fn _max_append(
+        l: PyValue,
+        s: PyValue,
+        maxlen: PyValue,
+        #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+    ) -> Result<Value> {
+        let l = l.0;
+        let mut s = s.0;
+        if text_of(&s).is_none() {
+            s = call_builtin(_interp, "chr", &[s])?;
+        }
+        let extra = extra
+            .as_value()
+            .cloned()
+            .unwrap_or_else(|| Value::string(""));
+        let mut append = !truthy(_interp, &l)?;
+        if !append {
+            let last = getitem(_interp, &l, &Value::int(-1))?;
+            let total = length(_interp, &last)? + length(_interp, &s)?;
+            let fits = binop(_interp, &Value::int(total), BinaryOp::Le, &maxlen.0)?;
+            if truthy(_interp, &fits)? {
+                let tail = binop(_interp, &extra, BinaryOp::Add, &s)?;
+                let joined = binop(_interp, &last, BinaryOp::Add, &tail)?;
+                method(_interp, &l, "__setitem__", &[Value::int(-1), joined])?;
+            } else {
+                append = true;
+            }
+        }
+        if append {
+            let stripped = method(_interp, &s, "lstrip", &[])?;
+            method(_interp, &l, "append", &[stripped])?;
+        }
+        Ok(Value::none())
     }
 
     fn header_check(octet: PyIndex) -> Result<Value> {

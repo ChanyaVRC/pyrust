@@ -362,6 +362,7 @@ macro_rules! pyrust_builtin_modules {
                 "datetime" => return datetime::post_load_init(interp, module),
                 "email._parseaddr" => return email_parseaddr::post_load_init(interp, module),
                 "email.utils" => return email_utils::post_load_init(interp, module),
+                "email.header" => return email_header::post_load_init(interp, module),
                 "tokenize" => return tokenize::post_load_init(interp, module),
                 "contextvars" => return contextvars::post_load_init(interp, module),
                 #[cfg(unix)]
@@ -601,6 +602,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| dataclasses::native_doc(registry_key))
         .or_else(|| email_parseaddr::native_doc(registry_key))
         .or_else(|| email_utils::native_doc(registry_key))
+        .or_else(|| email_header::native_doc(registry_key))
         .or_else(|| datetime::native_doc(registry_key))
 }
 
@@ -611,6 +613,7 @@ pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Val
     shutil::native_attr(registry_key, name)
         .or_else(|| email_parseaddr::native_attr(registry_key, name))
         .or_else(|| email_utils::native_attr(registry_key, name))
+        .or_else(|| email_header::native_attr(registry_key, name))
 }
 
 pyrust_builtin_modules! {
@@ -1033,6 +1036,7 @@ pyrust_builtin_modules! {
     // `email.parser`) and `mimetypes` (issues #3211, #3513; `mimetypes` is 100%
     // native Rust in `mimetypes.rs`, no Python injection), plus all remaining 19
     // native-Rust `email.*` submodules and `mailbox` (issue #3257).
+    // `email.header` (issue #3618) is 100% native Rust in `email_header.rs`.
     // `email.utils` and `email._parseaddr` (issue #3610) are 100% native Rust
     // in `email_utils.rs` and `email_parseaddr.rs` (no `@inject`).
     "email.errors" as email_errors,
@@ -1056,7 +1060,7 @@ pyrust_builtin_modules! {
     "email.mime.message" as email_mime_message,
     "email._parseaddr" as email_parseaddr,
     "email.utils" as email_utils,
-    "email.header" as email_header @inject,
+    "email.header" as email_header,
     "email.policy" as email_policy @inject,
     "email.message" as email_message @inject,
     "email.parser" as email_parser @inject,
