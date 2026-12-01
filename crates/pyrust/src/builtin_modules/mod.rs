@@ -352,6 +352,7 @@ macro_rules! pyrust_builtin_modules {
                 "uuid" => return uuid::post_load_init(interp, module),
                 "http" => return http::post_load_init(interp, module),
                 "http.client" => return http_client::post_load_init(interp, module),
+                "http.server" => return http_server::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
@@ -610,6 +611,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| email_policy::native_doc(registry_key))
         .or_else(|| datetime::native_doc(registry_key))
         .or_else(|| http_client::native_doc(registry_key))
+        .or_else(|| http_server::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1032,12 +1034,13 @@ pyrust_builtin_modules! {
     // `http`, `http.client`, `http.server`, and `http.cookies` (issue #3207;
     // `http.cookies` is 100% native Rust in `http_cookies.rs`, issue #3478;
     // `http` itself is 100% native Rust in `http.rs`, issue #3507;
-    // `http.client` is 100% native Rust in `http_client.rs`, issue #3612):
+    // `http.client` is 100% native Rust in `http_client.rs`, issue #3612;
+    // `http.server` is 100% native Rust in `http_server.rs`, issue #3626):
     // Python 3.12 HTTP enums (`HTTPStatus`, `HTTPMethod`), HTTP/1.1 client,
     // socket-backed HTTP server and static file handler, and RFC cookie
     // serialization/parsing.
     "http.client" as http_client,
-    "http.server" as http_server @inject,
+    "http.server" as http_server,
     "http.cookies" as http_cookies,
     "http.cookiejar" as http_cookiejar,
     http,
