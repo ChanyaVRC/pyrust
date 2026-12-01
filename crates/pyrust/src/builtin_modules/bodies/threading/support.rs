@@ -487,7 +487,7 @@ impl Caught {
     /// exception is `sys.exc_info()` / `sys.exception()` and its
     /// `__traceback__` holds the frames it unwound through.  Leaving the
     /// clause drops the frames captured while it unwound.
-    pub(super) fn handle<T>(
+    pub(crate) fn handle<T>(
         self,
         interp: &mut Interpreter,
         handler: impl FnOnce(&mut Interpreter, &Value) -> Result<T>,
@@ -495,10 +495,33 @@ impl Caught {
         let catch_lineno = pyrust_core::get_current_vm_line();
         interp.record_caught_exception_traceback(&self.exc, catch_lineno as u32, false);
         let previous = interp.active_exception.replace(self.exc.clone());
+        let mark = interp.enter_native_handler(&self.exc);
         let outcome = handler(interp, &self.exc);
+        interp.leave_native_handler(mark);
         interp.active_exception = previous;
         self.leave();
         outcome
+    }
+
+    /// Run `handler` as the body of an `except:` clause that ends in a bare
+    /// `raise`: the error to propagate is the handler's own when it raises,
+    /// the caught one (traceback frames intact) otherwise.
+    pub(crate) fn handle_then_reraise(
+        self,
+        interp: &mut Interpreter,
+        handler: impl FnOnce(&mut Interpreter, &Value) -> Result<()>,
+    ) -> PyError {
+        let catch_lineno = pyrust_core::get_current_vm_line();
+        interp.record_caught_exception_traceback(&self.exc, catch_lineno as u32, false);
+        let previous = interp.active_exception.replace(self.exc.clone());
+        let mark = interp.enter_native_handler(&self.exc);
+        let outcome = handler(interp, &self.exc);
+        interp.leave_native_handler(mark);
+        interp.active_exception = previous;
+        match outcome {
+            Ok(()) => self.error,
+            Err(err) => err,
+        }
     }
 
     /// Leave the `except` clause without running anything.
