@@ -142,19 +142,15 @@ impl Value {
                 "dict_replace_existing receiver is not a dict".to_string(),
             )
         })?;
-        let (replaced, module) = {
+        let (old, module) = {
             let mut dict = rc.borrow_mut();
             dict.prepare_python_insert_is_str(key_is_str);
-            if let Some(slot) = dict.get_mut(key) {
-                (
-                    Some(std::mem::replace(slot, value)),
-                    dict.is_module_namespace(),
-                )
-            } else {
-                return Ok(Err(value));
+            let module = dict.is_module_namespace();
+            match dict.get_mut(key) {
+                Some(slot) => (std::mem::replace(slot, value), module),
+                None => return Ok(Err(value)),
             }
         };
-        let old = replaced.expect("just replaced existing dict value");
         if let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) {
             bump_active_collection_mutation_state(Some(mutation_state), None);
         }
