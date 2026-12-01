@@ -366,7 +366,7 @@ impl Interpreter {
         self.call_direct_container_method(handle, receiver, args)
     }
 
-    /// Warm per-site hit on a native-class instance method (#3379).
+    /// Warm per-site hit on a native-class instance method (#3379, #3632).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn exec_builtin_native_site_hit(
@@ -380,7 +380,45 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
+        if nargs == 0 {
+            if let Some(result) =
+                Self::try_call_direct_native_method_0arg(handle, &regs[obj as usize])?
+            {
+                return Ok(result);
+            }
+        } else if nargs == 1 {
+            let arg = vm_read(regs, args_base, num_locals)?;
+            match Self::try_call_direct_native_method_1arg(handle, &regs[obj as usize], arg) {
+                Ok(result) => return Ok(result),
+                Err(arg) => {
+                    return self.exec_builtin_native_site_slow(
+                        regs,
+                        obj,
+                        smallvec::smallvec![arg],
+                        handle,
+                        code,
+                        call_site_pc,
+                    );
+                }
+            }
+        }
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
+        self.exec_builtin_native_site_slow(regs, obj, args, handle, code, call_site_pc)
+    }
+
+    /// General native-method dispatch fallback for methods that may re-enter
+    /// Python or need lazy initialization / arity diagnostics.
+    #[cold]
+    #[inline(never)]
+    fn exec_builtin_native_site_slow(
+        &mut self,
+        regs: &RegSlice,
+        obj: crate::bytecode::Reg,
+        args: smallvec::SmallVec<[Value; 4]>,
+        handle: crate::interpreter::DirectNativeMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
         let receiver = regs[obj as usize].clone();
         // Native methods may run Python code (`deque.extend(gen)`, `__eq__`
         // in `deque.count`); publish the call-site line for frames created

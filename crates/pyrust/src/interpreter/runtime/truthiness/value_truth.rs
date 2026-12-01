@@ -19,24 +19,43 @@ impl Interpreter {
                 Ok(true)
             }
             ValueKind::PyInstance(inst) => {
-                let inst_rc = Rc::clone(inst);
-                let class = Rc::clone(&inst_rc.borrow().class);
+                // Fast path for `collections.deque` (and non-overriding
+                // subclasses): `while d:` / `bool(d)` avoids `invoke_class_method`
+                // and receiver `Value` allocation when `__bool__` is absent and
+                // `__len__` resolves to `collections.deque.__len__` (#3632).
+                let (bool_method, len_method) = {
+                    let borrowed = inst.borrow();
+                    let bool_slot = lookup_class_attr(&borrowed.class, "__bool__");
+                    if bool_slot.is_some() {
+                        (bool_slot, None)
+                    } else {
+                        let len_slot = lookup_class_attr(&borrowed.class, "__len__");
+                        if let Some(ref m) = len_slot
+                            && pyrust_builtins::deque_storage::is_len_builtin(m)
+                            && let Some(n) =
+                                pyrust_builtins::deque_storage::try_instance_len(&borrowed)
+                        {
+                            return Ok(n != 0);
+                        }
+                        (None, len_slot)
+                    }
+                };
                 // Try __bool__ first.
-                if let Some(method_val) = lookup_class_attr(&class, "__bool__") {
+                if let Some(method_val) = bool_method {
                     let self_val = if is_primitive_builtin_slot(&method_val) {
                         coerce_numeric(value)
                     } else {
-                        Value::py_instance(Rc::clone(&inst_rc))
+                        Value::py_instance(Rc::clone(inst))
                     };
                     let result = invoke_class_method(self, method_val, self_val, &[])?;
                     return truthy_bool_slot_result(&result);
                 }
                 // Fall back to __len__.
-                if let Some(method_val) = lookup_class_attr(&class, "__len__") {
+                if let Some(method_val) = len_method {
                     let self_val = if is_primitive_builtin_slot(&method_val) {
                         coerce_numeric(value)
                     } else {
-                        Value::py_instance(Rc::clone(&inst_rc))
+                        Value::py_instance(Rc::clone(inst))
                     };
                     let result = invoke_class_method(self, method_val, self_val, &[])?;
                     return Ok(self.normalize_len_result(&result)? != 0);

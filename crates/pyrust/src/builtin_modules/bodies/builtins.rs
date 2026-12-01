@@ -121,7 +121,7 @@ mod reflection {
 
 mod length {
     use super::{
-        ExpandedCallArg, FN_PREFIX, MODULE_NAME, PyError, PyToPrimitive, PyValue, Rc, Result,
+        ExpandedCallArg, FN_PREFIX, MODULE_NAME, PyError, PyToPrimitive, PyValueRef, Rc, Result,
         Value, ValueKind, effective_builtin_receiver, invoke_class_method, lookup_class_attr,
         range_len,
     };
