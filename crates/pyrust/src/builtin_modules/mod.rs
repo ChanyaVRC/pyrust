@@ -337,6 +337,8 @@ macro_rules! pyrust_builtin_modules {
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "threading" => return threading::post_load_init(interp, module),
                 "queue" => return queue::post_load_init(interp, module),
+                "_socket" => return _socket::post_load_init(interp, module),
+                "socket" => return socket::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
                 "pkgutil" => return pkgutil::post_load_init(interp, module),
                 "runpy" => return runpy::post_load_init(interp, module),
@@ -589,6 +591,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| threading::native_doc(registry_key))
         .or_else(|| queue::native_doc(registry_key))
         .or_else(|| _queue::native_doc(registry_key))
+        .or_else(|| _socket::native_doc(registry_key))
+        .or_else(|| socket::native_doc(registry_key))
         .or_else(|| socketserver::native_doc(registry_key))
         .or_else(|| pkgutil::native_doc(registry_key))
         .or_else(|| runpy::native_doc(registry_key))
@@ -973,13 +977,15 @@ pyrust_builtin_modules! {
     token,
     tokenize,
     ast @inject,
-    // `ipaddress`, `socket`, and `selectors` (issues #3205, #3453): Python 3.12
-    // networking foundation modules — IPv4/IPv6 address/network/interface
-    // arithmetic in `ipaddress_py.py`, Rust `std::net`-backed `socket` in
-    // `socket.rs`/`socket_py.py`, and `selectors`, which is 100% native Rust
-    // in `selectors.rs` (no Python injection).
+    // `ipaddress`, `_socket`, `socket`, and `selectors` (issues #3205, #3453,
+    // #3611): Python 3.12 networking foundation modules — IPv4/IPv6
+    // address/network/interface arithmetic in `ipaddress_py.py`, the
+    // `std::net`-backed `_socket` (`Modules/socketmodule.c`) in `_socket.rs`,
+    // `socket` (`Lib/socket.py`) in `socket.rs`, and `selectors`; `_socket`,
+    // `socket` and `selectors` are 100% native Rust (no Python injection).
     ipaddress @inject,
-    socket @inject,
+    _socket,
+    socket,
     selectors,
     // `socketserver` (issues #3223, #3595): Python 3.12 generic socket server
     // framework (`BaseServer`, `TCPServer`, `UDPServer`, `ThreadingMixIn`,

@@ -1415,15 +1415,15 @@ fn map_sock_io_err(
     err: &io::Error,
     is_read: bool,
 ) -> PyError {
-    if err.kind() == io::ErrorKind::WouldBlock && super::socket::handle_is_nonblocking(handle) {
+    if err.kind() == io::ErrorKind::WouldBlock && super::_socket::handle_is_nonblocking(handle) {
         return if is_read {
             raise_want_read(interp)
         } else {
             raise_want_write(interp)
         };
     }
-    let timeout = super::socket::handle_timeout(handle);
-    super::socket::io_error_to_socket_py_pub(err, timeout)
+    let timeout = super::_socket::handle_timeout(handle);
+    super::_socket::io_error_to_socket_py_pub(err, timeout)
 }
 
 pub(crate) fn sock_flush_tls(
@@ -1448,7 +1448,7 @@ pub(crate) fn sock_flush_tls(
         }
         let mut written = 0usize;
         while written < out_buf.len() {
-            match super::socket::handle_write_raw(handle, &out_buf[written..]) {
+            match super::_socket::handle_write_raw(handle, &out_buf[written..]) {
                 Ok(0) => {
                     return Err(raise_ssl_eof(
                         interp,
@@ -1469,7 +1469,7 @@ fn sock_read_tls_step(
     handle: &Value,
 ) -> Result<usize> {
     let mut wire = [0u8; 16384];
-    let n = super::socket::handle_read_raw(handle, &mut wire)
+    let n = super::_socket::handle_read_raw(handle, &mut wire)
         .map_err(|e| map_sock_io_err(interp, handle, &e, true))?;
     if n == 0 {
         return Ok(0);
@@ -1499,7 +1499,7 @@ fn sock_read_tls_step(
 fn handle_read_exact_raw(handle: &Value, buf: &mut [u8]) -> io::Result<bool> {
     let mut filled = 0usize;
     while filled < buf.len() {
-        let n = super::socket::handle_read_raw(handle, &mut buf[filled..])?;
+        let n = super::_socket::handle_read_raw(handle, &mut buf[filled..])?;
         if n == 0 {
             return Ok(false);
         }
