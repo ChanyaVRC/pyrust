@@ -372,7 +372,7 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
 
     // Perform OS readiness poll (or sleep if no sockets are registered).
     if !read_fds.is_empty() || !write_fds.is_empty() {
-        match crate::builtin_modules::socket::select_raw_handles(&read_fds, &write_fds, timeout) {
+        match crate::builtin_modules::_socket::select_raw_handles(&read_fds, &write_fds, timeout) {
             Ok((ready_r, ready_w)) => {
                 // Collect watchers for ready FDs and enqueue them into `ready`.
                 let mut to_schedule: Vec<(Value, Vec<Value>, Value)> = Vec::new();
@@ -1001,7 +1001,7 @@ fn deliver_data_to_protocol(
                 let remaining = data.len() - offset;
                 let buf = call_pos(interp, get_buf.clone(), &[Value::int(remaining as i64)])?;
                 let (buf_rc, start, end) =
-                    crate::builtin_modules::socket::extract_writable_buffer_pub(&buf)?;
+                    crate::builtin_modules::_socket::extract_writable_buffer_pub(&buf)?;
                 let avail = end.saturating_sub(start);
                 let n = remaining.min(avail);
                 if n == 0 {

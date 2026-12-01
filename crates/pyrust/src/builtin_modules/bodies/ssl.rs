@@ -259,7 +259,7 @@ fn format_alpn_value(conn: &Connection) -> Value {
 }
 
 fn write_into_py_buffer(buf_val: &Value, data: &[u8]) -> Result<Value> {
-    let (dst_rc, offset, capacity) = super::socket::extract_writable_buffer_pub(buf_val)?;
+    let (dst_rc, offset, capacity) = super::_socket::extract_writable_buffer_pub(buf_val)?;
     if data.len() > capacity {
         return Err(PyError::named(
             "ValueError",
@@ -387,7 +387,7 @@ fn ssl_socket_ensure_conn(interp: &mut Interpreter, self_val: &Value) -> Result<
 
 fn ssl_socket_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> Result<()> {
     let handle = get_sock_handle(interp, self_val)?;
-    if super::socket::is_closed_handle(&handle) {
+    if super::_socket::is_closed_handle(&handle) {
         return Err(PyError::named(
             "ValueError",
             "operation on closed SSLSocket",
@@ -415,7 +415,7 @@ fn ssl_socket_read_impl(
         return Err(PyError::named("ValueError", "size should not be negative"));
     }
     let handle = get_sock_handle(interp, self_val)?;
-    if super::socket::is_closed_handle(&handle) {
+    if super::_socket::is_closed_handle(&handle) {
         return Err(PyError::named(
             "ValueError",
             "Read on closed or unwrapped SSL socket.",
@@ -428,7 +428,7 @@ fn ssl_socket_read_impl(
     }
 
     let max_len = if let Some(buf_v) = buffer {
-        let (_, _, cap) = super::socket::extract_writable_buffer_pub(buf_v)?;
+        let (_, _, cap) = super::_socket::extract_writable_buffer_pub(buf_v)?;
         if len_i64 == 0 {
             cap
         } else {
@@ -465,7 +465,7 @@ fn ssl_socket_read_impl(
 
 fn ssl_socket_write_impl(interp: &mut Interpreter, self_val: &Value, data: &[u8]) -> Result<usize> {
     let handle = get_sock_handle(interp, self_val)?;
-    if super::socket::is_closed_handle(&handle) {
+    if super::_socket::is_closed_handle(&handle) {
         return Err(PyError::named(
             "ValueError",
             "Write on closed or unwrapped SSL socket.",
@@ -764,7 +764,7 @@ pyrust_module! {
             }
             let buf_opt = buffer.as_value().filter(|v| !v.is_none());
             let max_len = if let Some(buf_v) = buf_opt {
-                let (_, _, cap) = super::socket::extract_writable_buffer_pub(buf_v)?;
+                let (_, _, cap) = super::_socket::extract_writable_buffer_pub(buf_v)?;
                 if len_i64 == 0 {
                     cap
                 } else {
@@ -940,9 +940,7 @@ pyrust_module! {
 
         fn connect(#[positional_only] self_val: PyValueRef<'_>, addr: PyValue) -> Result<Value> {
             let handle = get_sock_handle(_interp, self_val.0)?;
-            let sock_mod = _interp.load_module("socket")?;
-            let gaierror = _interp.get_attr(&sock_mod, "gaierror")?;
-            super::socket::handle_connect_raw(_interp, &handle, &addr.0, &gaierror)?;
+            super::_socket::handle_connect_raw(_interp, &handle, &addr.0)?;
             let do_hs = with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
                 st.connected = true;
                 Ok(st.do_handshake_on_connect)
@@ -955,9 +953,7 @@ pyrust_module! {
 
         fn connect_ex(#[positional_only] self_val: PyValueRef<'_>, addr: PyValue) -> Result<Value> {
             let handle = get_sock_handle(_interp, self_val.0)?;
-            let sock_mod = _interp.load_module("socket")?;
-            let gaierror = _interp.get_attr(&sock_mod, "gaierror")?;
-            let rc = super::socket::handle_connect_ex_raw(_interp, &handle, &addr.0, &gaierror)?;
+            let rc = super::_socket::handle_connect_ex_raw(_interp, &handle, &addr.0)?;
             if rc == 0 {
                 let do_hs =
                     with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
@@ -977,7 +973,7 @@ pyrust_module! {
             let get_dt = _interp.get_attr(&sock_mod, "getdefaulttimeout")?;
             let default_timeout = call_pos(_interp, get_dt, &[])?;
             let (new_handle, peer_addr) =
-                super::socket::handle_accept_raw(_interp, &handle, &default_timeout)?;
+                super::_socket::handle_accept_raw(_interp, &handle, &default_timeout)?;
 
             let family = _interp.get_attr(self_val.0, "_family")?;
             let sock_type = _interp.get_attr(self_val.0, "_type")?;
@@ -1133,33 +1129,13 @@ pyrust_module! {
                 Ok(())
             })?;
 
-            let detached = super::socket::detach_socket_handle(&handle)?;
+            let detached = super::_socket::detach_socket_handle(&handle)?;
             let family = _interp.get_attr(self_val.0, "_family")?;
             let sock_type = _interp.get_attr(self_val.0, "_type")?;
             let proto = _interp.get_attr(self_val.0, "_proto")?;
             let _ = _interp.assign_attr(self_val.0.clone(), "_closed", Value::bool_(true));
 
-            let sock_mod = _interp.load_module("socket")?;
-            let sock_cls = _interp.get_attr(&sock_mod, "socket")?;
-            let call_args = [
-                ExpandedCallArg {
-                    name: Some("family".to_string()),
-                    value: family,
-                },
-                ExpandedCallArg {
-                    name: Some("type".to_string()),
-                    value: sock_type,
-                },
-                ExpandedCallArg {
-                    name: Some("proto".to_string()),
-                    value: proto,
-                },
-                ExpandedCallArg {
-                    name: Some("_handle".to_string()),
-                    value: detached,
-                },
-            ];
-            _interp.call_function_expanded(sock_cls, &call_args)
+            super::_socket::wrap_handle_as_socket(_interp, detached, family, sock_type, proto)
         }
 
         fn shutdown(#[positional_only] self_val: PyValueRef<'_>, how: PyIndex) -> Result<Value> {
@@ -1172,7 +1148,7 @@ pyrust_module! {
                 }
                 Ok(())
             })?;
-            super::socket::handle_shutdown_raw(&handle, how_i64)?;
+            super::_socket::handle_shutdown_raw(&handle, how_i64)?;
             Ok(Value::none())
         }
 
@@ -1181,7 +1157,7 @@ pyrust_module! {
             let _ = with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
                 if let Some(ref mut conn) = st.conn
                     && st.handshake_done
-                    && !super::socket::is_closed_handle(&handle)
+                    && !super::_socket::is_closed_handle(&handle)
                 {
                     conn.send_close_notify();
                     let _ = ssl_engine::sock_flush_tls(_interp, conn, &handle);
@@ -1190,7 +1166,7 @@ pyrust_module! {
                 st.handshake_done = false;
                 Ok(())
             });
-            let _ = super::socket::handle_close_raw(&handle);
+            let _ = super::_socket::handle_close_raw(&handle);
             Ok(Value::none())
         }
 
@@ -1748,7 +1724,7 @@ pyrust_module! {
             }
 
             let raw_handle = get_sock_handle(_interp, &sock.0)?;
-            let connected = super::socket::is_tcp_connected(&raw_handle)?;
+            let connected = super::_socket::is_tcp_connected(&raw_handle)?;
             let family = _interp.get_attr(&sock.0, "_family")?;
             let sock_type = _interp.get_attr(&sock.0, "_type")?;
             let proto = _interp.get_attr(&sock.0, "_proto")?;
@@ -1762,7 +1738,7 @@ pyrust_module! {
                 ));
             }
 
-            let owned_handle = super::socket::detach_socket_handle(&raw_handle)?;
+            let owned_handle = super::_socket::detach_socket_handle(&raw_handle)?;
             let _ = _interp.assign_attr(sock.0.clone(), "_closed", Value::bool_(true));
 
             instantiate_ssl_socket(

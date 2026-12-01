@@ -361,7 +361,7 @@ pyrust_module! {
         // Wait with the GIL released, as CPython does around every blocking
         // `select` / `poll` / `epoll_wait` / `kevent` call in this module.
         let (ready_r_fds, ready_w_fds, ready_x_fds) = _interp.release_gil_during(|| {
-            super::socket::select_raw_handles_3(&r_fds, &w_fds, &x_fds, timeout_dur)
+            super::_socket::select_raw_handles_3(&r_fds, &w_fds, &x_fds, timeout_dur)
         })?;
 
         let ready_r: Vec<Value> = r_pairs
