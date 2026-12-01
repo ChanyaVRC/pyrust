@@ -85,7 +85,7 @@ mod numeric_functions {
 mod aggregation {
     use super::{
         ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, PyValue,
-        PyValueRef, Result, SumAccumulator, Value, ValueKind,
+        PyValueRef, Result, SumAccumulator, Value, ValueKind, make_iterator,
     };
     include!("builtins/aggregation.rs");
 }

@@ -29,35 +29,88 @@ pyrust_module! {
         // CPython rejects str/bytes/bytearray as the *start* (accumulator)
         // before entering the loop; element-level rejection falls out of the
         // normal `int + str` TypeError in the generic path.
-        if let Some(s) = start {
-            if s.is_str() {
-                return Err(PyError::named(
-                    "TypeError",
-                    "sum() can't sum strings [use ''.join(seq) instead]",
-                ));
+        // Fast path: omitted start (0) or inline int/float cannot be str/bytes/bytearray.
+        let mut acc = match start {
+            None => SumAccumulator::Int(0),
+            Some(s) => {
+                if let Some(n) = s.as_inline_int() {
+                    SumAccumulator::Int(n)
+                } else if let Some(f) = s.as_float() {
+                    SumAccumulator::Float(f, 0.0)
+                } else {
+                    if s.is_str() {
+                        return Err(PyError::named(
+                            "TypeError",
+                            "sum() can't sum strings [use ''.join(seq) instead]",
+                        ));
+                    }
+                    if matches!(s.kind(), ValueKind::Bytes(_)) {
+                        return Err(PyError::named(
+                            "TypeError",
+                            "sum() can't sum bytes [use b''.join(seq) instead]",
+                        ));
+                    }
+                    if let ValueKind::BuiltinObject { ops, .. } = s.kind()
+                        && ops.canonical_class_tag()
+                            == Some(pyrust_core::CanonicalClassTag::Bytearray)
+                    {
+                        return Err(PyError::named(
+                            "TypeError",
+                            "sum() can't sum bytearray [use b''.join(seq) instead]",
+                        ));
+                    }
+                    SumAccumulator::from_start(Some(s))
+                }
             }
-            if matches!(s.kind(), ValueKind::Bytes(_)) {
-                return Err(PyError::named(
-                    "TypeError",
-                    "sum() can't sum bytes [use b''.join(seq) instead]",
-                ));
+        };
+
+        // Fast path for exact `list`: single RefCell borrow across the tight
+        // numeric slice loop, dropping the borrow before any generic fallback
+        // so user `__add__` / `__radd__` can safely observe or mutate the list.
+        if iterable.0.is_list() {
+            let resume = if matches!(acc, SumAccumulator::Generic(_)) {
+                Some(0)
+            } else {
+                iterable.0.list_with(|items| acc.add_slice_fast(items)).flatten()
+            };
+            if let Some(mut idx) = resume {
+                loop {
+                    let Some(item) = iterable
+                        .0
+                        .list_with(|items| items.get(idx).cloned())
+                        .flatten()
+                    else {
+                        break;
+                    };
+                    idx += 1;
+                    acc.add(_interp, item)?;
+                }
             }
-            if let ValueKind::BuiltinObject { ops, .. } = s.kind()
-                && ops.canonical_class_tag() == Some(pyrust_core::CanonicalClassTag::Bytearray)
-            {
-                return Err(PyError::named(
-                    "TypeError",
-                    "sum() can't sum bytearray [use b''.join(seq) instead]",
-                ));
-            }
+            return Ok(acc.finish());
         }
 
-        let mut acc = SumAccumulator::from_start(start);
+        // Fast path for exact `tuple`: immutable slice, no RefCell borrow.
+        if let Some(items) = iterable.0.as_tuple() {
+            let resume = if matches!(acc, SumAccumulator::Generic(_)) {
+                Some(0)
+            } else {
+                acc.add_slice_fast(items)
+            };
+            if let Some(start_idx) = resume {
+                for item in &items[start_idx..] {
+                    acc.add(_interp, item.clone())?;
+                }
+            }
+            return Ok(acc.finish());
+        }
 
-        let iter = _interp.call_function_expanded(
-            Value::builtin_function("iter"),
-            &[ExpandedCallArg { name: None, value: iterable.0.clone() }],
-        )?;
+        // Fast path for exact `i64`-domain `range`.
+        if let Some((rstart, rstop, rstep)) = iterable.0.as_range() {
+            acc.add_range(_interp, rstart, rstop, rstep)?;
+            return Ok(acc.finish());
+        }
+
+        let iter = make_iterator(_interp, iterable.0)?;
 
         loop {
             let item = match _interp.call_next(&iter, None) {
