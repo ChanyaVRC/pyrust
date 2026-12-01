@@ -384,10 +384,7 @@ fn exposing_a_native_module_namespace_keeps_its_caches_enabled() {
     let exposed = state
         .cache_version()
         .expect("a read-only __dict__ alias must not saturate the module token (#3593)");
-    assert_eq!(
-        namespace.dict_with(PyDict::is_module_namespace),
-        Some(true)
-    );
+    assert_eq!(namespace.dict_with(PyDict::is_module_namespace), Some(true));
     // Module tracking is per dict: it never switches on the thread-wide gate
     // that every ordinary dict mutation tests.
     assert!(!crate::environment::namespace_alias_tracking_active());
@@ -436,7 +433,9 @@ fn every_exposed_native_module_namespace_mutation_advances_its_token() {
         .dict_insert(PyKey::str_from("fresh"), Value::int(11))
         .unwrap();
     expect_bump("inserting a new name");
-    namespace.dict_insert(PyKey::Int(7), Value::int(12)).unwrap();
+    namespace
+        .dict_insert(PyKey::Int(7), Value::int(12))
+        .unwrap();
     expect_bump("inserting a non-string key");
     assert!(
         namespace
@@ -485,7 +484,9 @@ fn every_exposed_native_module_namespace_mutation_advances_its_token() {
 
     // Mutations of unrelated dictionaries leave the module token alone.
     let other = Value::dict(PyDict::default());
-    other.dict_insert(PyKey::str_from("len"), Value::int(1)).unwrap();
+    other
+        .dict_insert(PyKey::str_from("len"), Value::int(1))
+        .unwrap();
     other.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
     other.dict_clear().unwrap();
     assert_eq!(state.cache_version(), Some(last));

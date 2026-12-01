@@ -141,7 +141,10 @@ fn exposed_builtins_dict_mutations_invalidate_and_recache_load_global() {
             ("d['_tmp_3593'] = 1\nd.popitem()", 40),
             ("saved = dict(d)\nd.clear()\nd.update(saved)", 40),
             ("d.update([('len', fake)])", 140),
-            ("d.update({'len': orig_len, 1: 'non-str key'})\ndel d[1]", 40),
+            (
+                "d.update({'len': orig_len, 1: 'non-str key'})\ndel d[1]",
+                40,
+            ),
         ];
         for &(mutation, expected) in steps {
             interpreter
@@ -155,7 +158,10 @@ fn exposed_builtins_dict_mutations_invalidate_and_recache_load_global() {
             let now = state
                 .cache_version()
                 .unwrap_or_else(|| panic!("{mutation:?} must not saturate the builtins token"));
-            assert!(now > version, "{mutation:?} must advance the builtins token");
+            assert!(
+                now > version,
+                "{mutation:?} must advance the builtins token"
+            );
             version = now;
             assert_eq!(
                 probe_len_builtin_entry(&interpreter),
