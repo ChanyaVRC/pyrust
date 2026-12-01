@@ -33,7 +33,8 @@ pub(crate) use value_protocols::{
     try_extract_buffer_bytes,
 };
 use value_protocols::{
-    OperatorDunderPlan, coerce_operand_backing, is_not_implemented, operator_dunder_cache_plan,
+    OperatorCachePlan, OperatorDunderPlan, coerce_operand_backing, defaultdict_setitem_cache_plan,
+    is_not_implemented, operator_dunder_cache_plan,
 };
 
 mod formatting {
@@ -189,7 +190,9 @@ pub(crate) use builtin_methods::{
     bind_cached_native_class_method, builtin_callable_metadata, builtin_callable_presentation,
     default_instance_state, dir_names, is_builtin_callable_adapter,
     is_builtin_class_getitem_sentinel, is_class_bound_any_callable, is_object_protocol_method,
+    is_unoverridden_defaultdict_getitem_class, is_unoverridden_defaultdict_setitem_class,
     make_builtin_generic_alias, primitive_owned_object_dunder,
+    try_construct_canonical_default_factory,
 };
 
 mod collection_keys {
@@ -228,15 +231,15 @@ mod fast_path {
     use super::{
         BigRangeState, BinaryOp, CallBuiltinCacheEntry, CellSlice, ExpandedCallArg, GeneratorKind,
         GlobalCacheEntry, GlobalResolutionCache, GlobalStoreCacheEntry, Interpreter, IterState,
-        LiveDictViewItem, MemoKey, NativeClassMethodCachePlan, OperatorDunderPlan,
-        OrderedIterationWatch, PyDict, PyError, PyKey, Rc, ReadAttributeCachePlan,
-        ReadMethodCachePlan, RegSlice, Result, StrKey, UserFunction, Value, ValueKind,
-        WriteAttributeCachePlan, active_live_class_namespace, bind_builtin_attribute,
-        bind_cached_native_class_method, comp_read_is_free, float_divmod, indexed_sequence_item,
-        invoke_class_method, live_collection_len, live_dict_view_item, operator_dunder_cache_plan,
-        ordered_mapping_guard_outcome, py_mod_i64, read_attribute_cache_plan,
-        read_method_cache_plan, resolve_zero_arg_super, super_plain_method, unbound_binding_error,
-        value_from_bigint, write_attribute_cache_plan,
+        LiveDictViewItem, MemoKey, NativeClassMethodCachePlan, OperatorCachePlan,
+        OperatorDunderPlan, OrderedIterationWatch, PyDict, PyError, PyKey, Rc,
+        ReadAttributeCachePlan, ReadMethodCachePlan, RegSlice, Result, StrKey, UserFunction, Value,
+        ValueKind, WriteAttributeCachePlan, active_live_class_namespace, bind_builtin_attribute,
+        bind_cached_native_class_method, comp_read_is_free, defaultdict_setitem_cache_plan,
+        float_divmod, indexed_sequence_item, invoke_class_method, live_collection_len,
+        live_dict_view_item, operator_dunder_cache_plan, ordered_mapping_guard_outcome, py_mod_i64,
+        read_attribute_cache_plan, read_method_cache_plan, resolve_zero_arg_super,
+        super_plain_method, unbound_binding_error, value_from_bigint, write_attribute_cache_plan,
     };
     include!("runtime/fast_path.rs");
 }
@@ -248,7 +251,7 @@ mod expressions {
         intersection_scan_order, is_mapping_proxy, set_binary_op, set_has_object_key,
         set_items_from_value, set_subset_cmp, set_subtract_in_place,
     };
-    use super::fast_path::try_tagged_int_unary;
+    use super::fast_path::{try_exec_defaultdict_setitem_cached, try_tagged_int_unary};
     use super::{
         BinaryOp, ExpandedCallArg, Interpreter, IterFallback, PyBigInt, PyDict, PyError, PyKey,
         PySet, PyToPrimitive, Rc, RegSlice, ResolvedIterSlot, Result, UnaryOp, Value, ValueKind,
@@ -413,13 +416,13 @@ pub(crate) fn is_ordered_dict_class_or_subclass(class: &Rc<RefCell<PyClass>>) ->
 mod execution {
     use super::fast_path::{
         BuiltinCallProbe, BuiltinVectorcallDispatch, LoopFastOutcome, MemoCallProbe,
-        PositionalCallCacheProbe, UserDunderSite, advance_loop_fast_state, build_string_fast,
-        dict_reserve_hint, fill_user_dunder_cache, iter_slot_is_indexed_sequence,
-        iter_slot_is_int_range, iter_slot_is_int_range_exact, kw_call_user_target,
-        list_reserve_hint, probe_user_dunder_cache, try_builtin_sequence_len,
-        try_constant_compare_fast, try_indexed_sequence_int_element, try_inline_leaf_binop,
-        try_integer_compare_fast, try_scalar_truthiness_fast, try_tagged_int_unary,
-        value_is_builtin_len,
+        PositionalCallCacheProbe, SubscriptInstanceCacheProbe, UserDunderSite,
+        advance_loop_fast_state, build_string_fast, dict_reserve_hint, fill_user_dunder_cache,
+        iter_slot_is_indexed_sequence, iter_slot_is_int_range, iter_slot_is_int_range_exact,
+        kw_call_user_target, list_reserve_hint, probe_subscript_instance_cache,
+        try_builtin_sequence_len, try_constant_compare_fast, try_indexed_sequence_int_element,
+        try_inline_leaf_binop, try_integer_compare_fast, try_scalar_truthiness_fast,
+        try_tagged_int_unary, value_is_builtin_len,
     };
     use super::{
         CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCell, Interpreter,

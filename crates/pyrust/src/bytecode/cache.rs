@@ -27,7 +27,8 @@ pub(crate) use storage::{
 };
 pub(crate) use super_method::{SuperMethodProbe, SuperMethodSite};
 pub(crate) use user_dunder::{
-    UserDunderCacheEntry, UserDunderHit, UserDunderOperand, is_user_dunder_cache_site,
+    DefaultDictSubscriptHit, UserDunderCacheEntry, UserDunderHit, UserDunderOperand,
+    is_user_dunder_cache_site,
 };
 
 #[cfg(test)]

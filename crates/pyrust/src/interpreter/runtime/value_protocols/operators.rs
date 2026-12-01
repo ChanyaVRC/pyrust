@@ -608,6 +608,17 @@ pub(crate) struct OperatorDunderPlan {
     pub(crate) function: Rc<pyrust_core::UserFunction>,
 }
 
+/// Typed inline-cache plan for `BinOp` / `GetItem` on a `PyInstance` (#3572,
+/// #3633).
+pub(crate) enum OperatorCachePlan {
+    /// Forward `Regular` Python dunder executed on the call trampoline.
+    UserDunder(OperatorDunderPlan),
+    /// Exact `collections.defaultdict` (or unoverridden subclass) `GetItem`.
+    DefaultDictGetItem {
+        class: Rc<RefCell<pyrust_core::PyClass>>,
+    },
+}
+
 /// The forward dunder `eval_binary` tries first on a plain-instance left
 /// operand for `op`, or `None` for an operator that never dispatches one.
 fn operator_forward_dunder_name(op: crate::ast::BinaryOp) -> Option<&'static str> {
@@ -667,12 +678,15 @@ pub(crate) fn operator_dunder_cache_plan(
     lhs: &Value,
     rhs: &Value,
     op: Option<crate::ast::BinaryOp>,
-) -> Option<OperatorDunderPlan> {
+) -> Option<OperatorCachePlan> {
     let class = Rc::clone(&lhs.as_some()?.as_py_instance_rc()?.borrow().class);
-    if builtin_data_backing(lhs).is_some() || crate::interpreter::is_deque_value(lhs) {
+    if rhs.is_unset() || rhs.is_builtin_object() {
         return None;
     }
-    if rhs.is_unset() || rhs.is_builtin_object() {
+    if op.is_none() && super::is_unoverridden_defaultdict_getitem_class(&class) {
+        return Some(OperatorCachePlan::DefaultDictGetItem { class });
+    }
+    if builtin_data_backing(lhs).is_some() || crate::interpreter::is_deque_value(lhs) {
         return None;
     }
     let (method, rhs_class) = match op {
@@ -705,9 +719,18 @@ pub(crate) fn operator_dunder_cache_plan(
         }
         _ => return None,
     };
-    Some(OperatorDunderPlan {
+    Some(OperatorCachePlan::UserDunder(OperatorDunderPlan {
         class,
         rhs_class,
         function,
-    })
+    }))
+}
+
+/// Whether `lhs[idx] = val` can take the cached `collections.defaultdict`
+/// `SetItem` fast path (#3633).
+pub(crate) fn defaultdict_setitem_cache_plan(
+    lhs: &Value,
+) -> Option<Rc<RefCell<pyrust_core::PyClass>>> {
+    let class = Rc::clone(&lhs.as_some()?.as_py_instance_rc()?.borrow().class);
+    super::is_unoverridden_defaultdict_setitem_class(&class).then_some(class)
 }

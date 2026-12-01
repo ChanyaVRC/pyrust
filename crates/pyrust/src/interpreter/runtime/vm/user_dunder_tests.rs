@@ -50,6 +50,8 @@ mod user_dunder_cache_tests {
                     UserDunderOperand::NonInstance => "hit:non-instance",
                     UserDunderOperand::Instance(_) => "hit:instance",
                 },
+                Some(UserDunderCacheEntry::DefaultDictGetItem(_)) => "hit:defaultdict-getitem",
+                Some(UserDunderCacheEntry::DefaultDictSetItem(_)) => "hit:defaultdict-setitem",
             })
             .collect()
     }
@@ -225,5 +227,90 @@ result = [add(A(), B()) for _ in range(3)]
             .flat_map(|_| [Value::string("A.add"), Value::string("B.radd")])
             .collect();
         assert_eq!(global(&interpreter, "calls"), Value::list(expected));
+    }
+
+    #[test]
+    fn defaultdict_getitem_and_setitem_sites_cache_canonical_hits() {
+        let interpreter = run("\
+from collections import defaultdict
+def work_list(dd, n):
+    for i in range(n):
+        dd[i & 3].append(i)
+def work_int(dd, n):
+    for i in range(n):
+        dd[i & 3] += 1
+dl = defaultdict(list)
+di = defaultdict(int)
+work_list(dl, 12)
+work_int(di, 12)
+res_list = sorted((k, list(v)) for k, v in dl.items())
+res_int = sorted(di.items())
+");
+        let list_states = site_states(&interpreter, "work_list");
+        assert!(
+            list_states.contains(&"hit:defaultdict-getitem"),
+            "expected defaultdict GetItem cache hit, got {list_states:?}"
+        );
+        let int_states = site_states(&interpreter, "work_int");
+        assert!(
+            int_states.contains(&"hit:defaultdict-getitem"),
+            "expected defaultdict GetItem cache hit in work_int, got {int_states:?}"
+        );
+        assert!(
+            int_states.contains(&"hit:defaultdict-setitem"),
+            "expected defaultdict SetItem cache hit in work_int, got {int_states:?}"
+        );
+        assert_eq!(
+            global(&interpreter, "res_int"),
+            Value::list(vec![
+                Value::tuple(vec![Value::int(0), Value::int(3)]),
+                Value::tuple(vec![Value::int(1), Value::int(3)]),
+                Value::tuple(vec![Value::int(2), Value::int(3)]),
+                Value::tuple(vec![Value::int(3), Value::int(3)]),
+            ])
+        );
+    }
+
+    #[test]
+    fn defaultdict_subclass_overrides_never_cache_fast_path_and_class_mutation_invalidates() {
+        let interpreter = run("\
+from collections import defaultdict
+class OverMissing(defaultdict):
+    def __missing__(self, k):
+        self[k] = f'missing:{k}'
+        return self[k]
+class OverGetItem(defaultdict):
+    def __getitem__(self, k):
+        return f'get:{k}'
+class PlainSub(defaultdict):
+    pass
+def read(d, k):
+    return d[k]
+def read_plain(d, k):
+    return d[k]
+m = OverMissing(list)
+g = OverGetItem(list)
+r_missing = [read(m, 'a'), read(m, 'a')]
+r_get = [read(g, 'b'), read(g, 'b')]
+p = PlainSub(int)
+before = [read_plain(p, 'x'), read_plain(p, 'x')]
+PlainSub.__missing__ = lambda self, k: 'patched:' + str(k)
+after = read_plain(p, 'y')
+");
+        assert_eq!(site_states(&interpreter, "read"), ["megamorphic"]);
+        assert_eq!(site_states(&interpreter, "read_plain"), ["megamorphic"]);
+        assert_eq!(
+            global(&interpreter, "r_missing"),
+            Value::list(vec![Value::string("missing:a"), Value::string("missing:a")])
+        );
+        assert_eq!(
+            global(&interpreter, "r_get"),
+            Value::list(vec![Value::string("get:b"), Value::string("get:b")])
+        );
+        assert_eq!(
+            global(&interpreter, "before"),
+            Value::list(vec![Value::int(0), Value::int(0)])
+        );
+        assert_eq!(global(&interpreter, "after"), Value::string("patched:y"));
     }
 }

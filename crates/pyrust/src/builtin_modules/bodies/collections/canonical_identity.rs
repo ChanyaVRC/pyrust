@@ -147,7 +147,6 @@ pub(crate) fn is_canonical_counter_class_or_subclass(class: &Rc<RefCell<PyClass>
     is_canonical_collection_class_or_subclass(class, CanonicalCollectionKind::Counter)
 }
 
-#[allow(dead_code)]
 pub(crate) fn is_canonical_defaultdict_class_or_subclass(class: &Rc<RefCell<PyClass>>) -> bool {
     is_canonical_collection_class_or_subclass(class, CanonicalCollectionKind::DefaultDict)
 }

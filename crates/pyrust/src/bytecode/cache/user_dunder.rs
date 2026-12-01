@@ -20,7 +20,10 @@ use crate::bytecode::Insn;
 /// [`crate::bytecode::FnCode::user_dunder_cache`].
 #[inline]
 pub(crate) fn is_user_dunder_cache_site(insn: &Insn) -> bool {
-    matches!(insn, Insn::BinOp(..) | Insn::GetItem(..))
+    matches!(
+        insn,
+        Insn::BinOp(..) | Insn::GetItem(..) | Insn::SetItem(..)
+    )
 }
 
 /// What the right operand (or subscript) of a cached site must look like for
@@ -60,6 +63,19 @@ pub(crate) struct UserDunderHit {
     pub(crate) function: std::rc::Weak<pyrust_core::UserFunction>,
 }
 
+/// Boxed payload for [`UserDunderCacheEntry::DefaultDictGetItem`] and
+/// [`UserDunderCacheEntry::DefaultDictSetItem`] (#3633).
+#[derive(Clone, Debug)]
+pub(crate) struct DefaultDictSubscriptHit {
+    /// Weak allocation identity of the receiver's class at fill time
+    /// (`collections.defaultdict` or an unoverridden subclass).
+    pub(crate) class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    /// `PyClass::mutation_version` at fill time.
+    pub(crate) class_version: u64,
+    /// `pyrust_core::class_epoch()` at fill time.
+    pub(crate) epoch: u64,
+}
+
 /// Per-site state of [`crate::bytecode::FnCode::user_dunder_cache`].
 #[derive(Clone, Debug)]
 pub(crate) enum UserDunderCacheEntry {
@@ -67,6 +83,14 @@ pub(crate) enum UserDunderCacheEntry {
     Empty,
     /// Monomorphic cached forward dunder.
     Hit(Box<UserDunderHit>),
+    /// Monomorphic cached `collections.defaultdict` subscript read (`GetItem`)
+    /// whose `__getitem__`, `__missing__`, and `__setitem__` all resolve to
+    /// the canonical native `defaultdict` implementations (#3633).
+    DefaultDictGetItem(Box<DefaultDictSubscriptHit>),
+    /// Monomorphic cached `collections.defaultdict` subscript write (`SetItem`)
+    /// whose `__setitem__` resolves to the canonical native implementation
+    /// (#3633).
+    DefaultDictSetItem(Box<DefaultDictSubscriptHit>),
     /// The site saw an uncacheable resolution or several operand shapes; it
     /// permanently takes the generic path.
     Megamorphic,

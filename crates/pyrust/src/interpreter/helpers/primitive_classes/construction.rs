@@ -343,6 +343,15 @@ pub(crate) fn is_canonical_deque_class(class: &Rc<RefCell<PyClass>>) -> bool {
     crate::builtin_modules::collections::is_canonical_deque_class(class)
 }
 
+/// Whether `class` is a canonical `collections.defaultdict` class or subclass.
+///
+/// The built-in module owns the reload-aware identity registry; runtime
+/// consumers use this typed interpreter facade instead of reaching into a
+/// concrete module implementation.
+pub(crate) fn is_canonical_defaultdict_class_or_subclass(class: &Rc<RefCell<PyClass>>) -> bool {
+    crate::builtin_modules::collections::is_canonical_defaultdict_class_or_subclass(class)
+}
+
 pub(crate) fn is_deque_value(value: &Value) -> bool {
     crate::builtin_modules::collections::is_deque_value(value)
 }
