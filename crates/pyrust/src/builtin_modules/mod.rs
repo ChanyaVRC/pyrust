@@ -362,6 +362,8 @@ macro_rules! pyrust_builtin_modules {
                 "pprint" => return pprint::post_load_init(interp, module),
                 "platform" => return platform::post_load_init(interp, module),
                 "csv" => return csv::post_load_init(interp, module),
+                "sqlite3" => return sqlite3::post_load_init(interp, module),
+                "sqlite3.dbapi2" => return sqlite3_dbapi2::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
                 "datetime" => return datetime::post_load_init(interp, module),
                 "zoneinfo" => return zoneinfo::post_load_init(interp, module),
@@ -625,6 +627,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| ipaddress::native_doc(registry_key))
         .or_else(|| zoneinfo::native_doc(registry_key))
         .or_else(|| ast::native_doc(registry_key))
+        .or_else(|| sqlite3::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1130,11 +1133,11 @@ pyrust_builtin_modules! {
     "xml.etree.cElementTree" as xml_etree_celementtree,
     "xml.etree" as xml_etree,
     xml,
-    // `sqlite3` and `sqlite3.dbapi2` (issue #3225): Python 3.12 DB-API 2.0
-    // SQLite interface backed by bundled SQLite (`rusqlite::ffi`) in
-    // `sqlite3.rs` plus the full public surface in `sqlite3_py.py`.
-    sqlite3 @inject,
-    "sqlite3.dbapi2" as sqlite3_dbapi2 @inject,
+    // `sqlite3` and `sqlite3.dbapi2` (issues #3225, #3647): 100% native-Rust
+    // Python 3.12 DB-API 2.0 SQLite interface backed by bundled SQLite
+    // (`rusqlite::ffi`); no `@inject`.
+    sqlite3,
+    "sqlite3.dbapi2" as sqlite3_dbapi2,
     // `unittest.mock` and `doctest` (issue #3222): Python 3.12 mocking/patching
     // library (`Mock`, `MagicMock`, `AsyncMock`, `PropertyMock`, `patch`,
     // `create_autospec`, `mock_open`, `seal`) and docstring example runner
