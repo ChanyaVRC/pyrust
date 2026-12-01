@@ -122,6 +122,39 @@ impl Value {
         }
     }
 
+    /// Build a dict presized like [`PyDict::with_capacity_and_known_key_kind`]
+    /// and populate it through `fill`, reusing a recycled body (and its entry
+    /// storage) when one is parked on this thread (#3589). The dict is not yet
+    /// visible to any observer, so `fill` mutates it without mutation tracking.
+    /// An `Err` from `fill` drops the partial dict.
+    #[inline]
+    pub fn dict_presized_with<E>(
+        capacity: usize,
+        unicode_only: bool,
+        fill: impl FnOnce(&mut PyDict) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        let mut body = match pool_dict_take() {
+            Some(mut body) => {
+                Rc::get_mut(&mut body)
+                    .expect("recycled dict body is uniquely owned")
+                    .get_mut()
+                    .reinit_with_known_key_kind(capacity, unicode_only);
+                body
+            }
+            None => Rc::new(RefCell::new(PyDict::with_capacity_and_known_key_kind(
+                capacity,
+                Default::default(),
+                unicode_only,
+            ))),
+        };
+        fill(
+            Rc::get_mut(&mut body)
+                .expect("fresh dict body is uniquely owned")
+                .get_mut(),
+        )?;
+        Ok(Value::opaque(Opaque::Dict(body)))
+    }
+
     pub fn dict(d: PyDict) -> Self {
         Value::opaque(Opaque::Dict(Rc::new(RefCell::new(d))))
     }

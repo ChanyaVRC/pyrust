@@ -28,7 +28,8 @@ use crate::errors::{PyError, Result};
 use crate::numeric_ops::bigint_float_eq;
 use crate::object_identity::{ObjectIdentity, next_obj_id};
 use crate::pool::{
-    alloc_or_handle, pool_b_alloc, pool_b_dealloc, pool_opaque_alloc, pool_opaque_dealloc,
+    alloc_or_handle, pool_b_alloc, pool_b_dealloc, pool_dict_recycle, pool_dict_take,
+    pool_opaque_alloc, pool_opaque_dealloc,
 };
 
 include!("dict_probe_index.rs");

@@ -25,7 +25,18 @@ pub(crate) fn try_dict_insert_primitive_fast(
 }
 
 impl Interpreter {
-    /// Build a fresh dict from Python-level key/value pairs.
+    /// Build a fresh dict from Python-level key/value pairs, evaluated and
+    /// inserted left to right (`BUILD_MAP`).
+    ///
+    /// CPython's `_PyDict_FromItems` scans the already evaluated keys before
+    /// inserting any so it can choose a Unicode or General presized table;
+    /// `unicode_only` carries that scan's result. `str`, `int`, `bool` and
+    /// `None` keys carry no user `__hash__`/`__eq__`, and a dict holding none
+    /// of the object-bearing keys never needs `dict_insert`'s `__eq__` dedup
+    /// scan, so those go straight to `PyDict::insert` (CPython's table-kind
+    /// preparation, first key position kept on duplicates). Anything else takes
+    /// the general path. The dict body is recycled from the thread-local pool
+    /// when possible (#3589).
     pub(crate) fn dict_from_value_pairs<I>(
         &mut self,
         capacity: usize,
@@ -35,20 +46,27 @@ impl Interpreter {
     where
         I: IntoIterator<Item = Result<(Value, Value)>>,
     {
-        // CPython's `_PyDict_FromItems` scans the already evaluated BUILD_MAP
-        // keys before hashing/inserting any of them so it can choose a Unicode
-        // or General presized table. Preserve that distinction: inferring from
-        // only the first key shrinks duplicate-heavy mixed literals during a
-        // spurious Unicode→General conversion and changes observable probe
-        // order.
-        let mut dict =
-            PyDict::with_capacity_and_known_key_kind(capacity, Default::default(), unicode_only);
-        for pair in pairs {
-            let (key, value) = pair?;
-            let key = self.value_to_pykey(&key)?;
-            self.dict_insert(&mut dict, key, value)?;
-        }
-        Ok(Value::dict(dict))
+        Value::dict_presized_with(capacity, unicode_only, |dict| {
+            for pair in pairs {
+                let (key, value) = pair?;
+                let pykey = if key.is_str() {
+                    PyKey::Str(key)
+                } else {
+                    match key.kind() {
+                        ValueKind::Int(v) => PyKey::Int(v),
+                        ValueKind::Bool(v) => PyKey::Bool(v),
+                        ValueKind::None => PyKey::None,
+                        _ => {
+                            let pykey = self.value_to_pykey(&key)?;
+                            self.dict_insert(dict, pykey, value)?;
+                            continue;
+                        }
+                    }
+                };
+                dict.insert(pykey, value);
+            }
+            Ok(())
+        })
     }
 
     /// Insert `(key, value)` into a dict that lives at register/local
