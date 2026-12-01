@@ -72,6 +72,18 @@ impl Interpreter {
             return res;
         }
 
+        // `dict(a=..., b=...)` / `dict(exact_dict, a=...)` on the canonical
+        // builtin `dict` (#3636): built straight from the caller's registers.
+        if npos <= 1
+            && let ValueKind::PyClass(class) = func_val.kind()
+            && self.vm_hooks_flags & VM_HOOK_PROFILE == 0
+            && class.borrow().canonical_tag == Some(pyrust_core::CanonicalClassTag::Dict)
+            && let Some(res) =
+                Self::construct_dict_kw(regs, func + 1, npos, kwnames_idx, num_locals, code)
+        {
+            return res;
+        }
+
         // `Cls(a=..., b=...)` on a plain class (#3592): the site's
         // construction plan, as a positional `Insn::Call` site has.  A
         // profiler observes the generic class call.
@@ -148,6 +160,64 @@ impl Interpreter {
         buf.clear();
         self.call_arg_buf = buf;
         call_result
+    }
+
+    /// Keyword construction of the canonical builtin `dict` (#3636):
+    /// `dict(k=v, ...)`, or `dict(exact_dict, k=v, ...)`.
+    ///
+    /// The keyword values sit in `regs[args_base + npos_args..]`, named by the
+    /// const-pool tuple `consts[kwnames_idx]`.  The result is built directly in
+    /// a recycled presized body, with no intermediate argument buffer, kwargs
+    /// map or class-call dispatch.  For one positional the source's entries
+    /// are copied first and the keywords then overwrite them, as CPython's
+    /// `dict_update_arg` followed by the keyword merge does.  Returns `None`,
+    /// having done nothing observable, when the positional is anything but an
+    /// exact `dict` (mappings, iterables, subclasses, errors): the generic
+    /// construction owns those.
+    fn construct_dict_kw(
+        regs: &RegSlice,
+        args_base: crate::bytecode::Reg,
+        npos_args: usize,
+        kwnames_idx: u16,
+        num_locals: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+    ) -> Option<Result<Value>> {
+        let kwnames = code
+            .consts
+            .get(kwnames_idx as usize)
+            .and_then(|c| c.as_tuple())?;
+        if !kwnames.iter().all(Value::is_str) {
+            return None;
+        }
+        let kw_base = args_base + npos_args as u32;
+        if npos_args == 0 {
+            return Some(Value::dict_presized_with(kwnames.len(), true, |dict| {
+                for (i, name) in kwnames.iter().enumerate() {
+                    let value = vm_read(regs, kw_base + i as u32, num_locals)?;
+                    dict.insert(PyKey::Str(name.clone()), value);
+                }
+                Ok(())
+            }));
+        }
+        let source = match vm_read(regs, args_base, num_locals) {
+            Ok(source) => source,
+            Err(e) => return Some(Err(e)),
+        };
+        let ValueKind::Dict(entries) = source.kind() else {
+            return None;
+        };
+        Some(Value::dict_presized_with(
+            entries.len() + kwnames.len(),
+            true,
+            |dict| {
+                *dict = entries.clone();
+                for (i, name) in kwnames.iter().enumerate() {
+                    let value = vm_read(regs, kw_base + i as u32, num_locals)?;
+                    dict.insert(PyKey::Str(name.clone()), value);
+                }
+                Ok(())
+            },
+        ))
     }
 
     /// Keyword construction `Cls(*pos, **kw)` through the call site's
