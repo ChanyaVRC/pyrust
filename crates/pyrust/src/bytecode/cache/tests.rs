@@ -595,6 +595,14 @@ fn site_cache_and_sparse_pc_cache_allocate_zero_until_populated() {
         call_insns.len() + std::mem::size_of::<crate::interpreter::CallBuiltinCacheEntry>()
     );
 
+    // A keyword construction site caches its class plan too (#3592).
+    assert!(is_call_builtin_cache_site(&Insn::CallKw {
+        func: 0,
+        total: 1,
+        nkw: 1,
+        kwnames_idx: 0,
+    }));
+
     let mut sparse: SparsePcCache<KwCallCacheEntry> = SparsePcCache::new();
     assert!(sparse.is_empty());
     assert_eq!(sparse.capacity(), 0);

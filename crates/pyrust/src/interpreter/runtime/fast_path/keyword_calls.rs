@@ -72,6 +72,27 @@ impl Interpreter {
             return res;
         }
 
+        // `Cls(a=..., b=...)` on a plain class (#3592): the site's
+        // construction plan, as a positional `Insn::Call` site has.  A
+        // profiler observes the generic class call.
+        if let ValueKind::PyClass(class) = func_val.kind()
+            && self.vm_hooks_flags & VM_HOOK_PROFILE == 0
+            && let Some(plan) = self.keyword_class_site_plan(code, pc - 1, &func_val, class)
+            && let Some(res) = self.construct_plain_class_kw(
+                class,
+                &plan,
+                regs,
+                func + 1,
+                npos,
+                kwnames_idx,
+                num_locals,
+                code,
+                pc - 1,
+            )
+        {
+            return res;
+        }
+
         // Slow path: build an `ExpandedCallArg` buffer (positionals, then named
         // keyword args) and dispatch through the general call machinery, which
         // owns CPython-parity argument binding + diagnostics for every callee.
@@ -127,6 +148,128 @@ impl Interpreter {
         buf.clear();
         self.call_arg_buf = buf;
         call_result
+    }
+
+    /// Keyword construction `Cls(*pos, **kw)` through the call site's
+    /// current [`super::calls::PlainClassPlan`] (#3592), when the VM
+    /// trampoline did not take it: the native counterpart of
+    /// `construct_plain_class` for `Insn::CallKw`.
+    ///
+    /// The `npos_args` positionals sit in `regs[args_base..]`, followed by
+    /// the keyword values named by `consts[kwnames_idx]`.  A native
+    /// `__init__` (a generated `@dataclass` one) runs through its
+    /// [`super::NativeInitPlan`]'s keyword entry; a Python `__init__` binds
+    /// the new instance plus the arguments through the site's keyword plan
+    /// ([`Self::call_kw_plan_native`]), or through the general binder (which
+    /// owns every diagnostic) when that plan does not apply.  Returns `None`,
+    /// having done nothing, for a plan whose construction rejects keyword
+    /// arguments (allocation only, a base-layout exception): the generic
+    /// path raises that error.
+    #[allow(clippy::too_many_arguments)]
+    fn construct_plain_class_kw(
+        &mut self,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        plan: &super::calls::PlainClassPlan,
+        regs: &RegSlice,
+        args_base: crate::bytecode::Reg,
+        npos_args: usize,
+        kwnames_idx: u16,
+        num_locals: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+    ) -> Option<Result<Value>> {
+        if plan.is_allocation_only() || plan.is_base_layout_exception() {
+            return None;
+        }
+        let kwnames = code
+            .consts
+            .get(kwnames_idx as usize)
+            .and_then(|c| c.as_tuple())?;
+        let total = npos_args + kwnames.len();
+        let cur_line = code.line_at(site_pc);
+        if let Some((native, function)) = plan.native_init() {
+            let mut values: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+            for i in 0..total as u32 {
+                match vm_read(regs, args_base + i, num_locals) {
+                    Ok(v) => values.push(v),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            let instance = self.allocate_plain_instance(class, plan);
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let res = native.run_keywords(
+                self,
+                &function,
+                &instance,
+                &values[..npos_args],
+                kwnames,
+                &values[npos_args..],
+            );
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return Some(res.map(|()| instance));
+        }
+        let function = plan.python_init()?;
+        let instance = self.allocate_plain_instance(class, plan);
+        let planned = if function.defaults_override.borrow().is_none() {
+            self.call_kw_plan_native(
+                &function,
+                Some(instance.clone()),
+                regs,
+                args_base,
+                npos_args,
+                kwnames_idx,
+                num_locals,
+                code,
+                site_pc,
+            )
+        } else {
+            None
+        };
+        let result = match planned {
+            Some(result) => result,
+            None => {
+                let mut values: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+                for i in 0..total as u32 {
+                    match vm_read(regs, args_base + i, num_locals) {
+                        Ok(v) => values.push(v),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                let args = super::calls::expanded_keyword_args(
+                    &values[..npos_args],
+                    kwnames,
+                    &values[npos_args..],
+                );
+                if cur_line != 0 {
+                    self.cold
+                        .call_site_lines
+                        .push((regs.non_null_ptr().as_ptr(), cur_line));
+                }
+                let result = self.call_user_function_expanded(
+                    function,
+                    &args,
+                    std::slice::from_ref(&instance),
+                );
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                result
+            }
+        };
+        Some(match result {
+            Ok(result) if result.is_none() => Ok(instance),
+            Ok(result) => Err(pyrust_core::type_err!(&format!(
+                "__init__() should return None, not '{}'",
+                pyrust_core::builtin_type_name(&result),
+            ))),
+            Err(e) => Err(e),
+        })
     }
 
     /// Native keyword call through the site's keyword plan

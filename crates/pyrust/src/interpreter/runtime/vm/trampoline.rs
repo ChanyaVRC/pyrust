@@ -171,11 +171,13 @@ fn vm_tramp_check_gate<'a>(
 /// built (`KwCallSimpleCache::trampoline`), and the plan binds every
 /// parameter by index (keyword-only ones included), so only the per-call
 /// conditions of [`vm_tramp_check_gate`] remain: no live dynamic handler
-/// stack, precompiled bytecode, and room in the fixed-capacity arena.
+/// stack, precompiled bytecode, and room in the fixed-capacity arena for the
+/// callee's registers plus `extra_slots` hidden ones above them.
 #[inline(always)]
 fn vm_tramp_kw_gate<'a>(
     f: &'a pyrust_core::UserFunction,
     exc_handlers: &ExcHandlersBuf,
+    extra_slots: usize,
     tramp_arena: &mut Vec<Value>,
 ) -> Option<(&'a crate::bytecode::FnCode, usize)> {
     if !exc_handlers.is_empty() {
@@ -191,7 +193,7 @@ fn vm_tramp_kw_gate<'a>(
     debug_assert!(!callee_code.is_coroutine);
     debug_assert!(!callee_code.has_exc_handlers);
     debug_assert!(!callee_code.has_own_cells());
-    let base = vm_tramp_arena_reserve(callee_code.num_regs as usize, tramp_arena)?;
+    let base = vm_tramp_arena_reserve(callee_code.num_regs as usize + extra_slots, tramp_arena)?;
     Some((callee_code, base))
 }
 
@@ -808,7 +810,8 @@ impl Interpreter {
         {
             return Ok(TrampEnter::Fallback(()));
         }
-        let Some((callee_code, base)) = vm_tramp_kw_gate(f, st.exc_handlers, &mut self.tramp_arena)
+        let Some((callee_code, base)) =
+            vm_tramp_kw_gate(f, st.exc_handlers, 0, &mut self.tramp_arena)
         else {
             return Ok(TrampEnter::Fallback(()));
         };
@@ -884,6 +887,136 @@ impl Interpreter {
         Ok(TrampEnter::Entered)
     }
 
+    /// Keyword plain-class construction trampoline entry (#3592):
+    /// `Cls(*pos, **kw)` on an `Insn::CallKw` site whose current
+    /// [`PlainClassPlan`] resolves `__init__` to an ordinary Python function,
+    /// and whose keyword plan ([`crate::bytecode::KwCallSimpleCache`], built
+    /// for that `__init__` with the instance as its first positional) matches,
+    /// runs `__init__` as a trampolined constructor frame.
+    ///
+    /// The keyword counterpart of [`Self::vm_tramp_try_plain_class_init`]: the
+    /// arguments bind as [`Self::vm_tramp_try_kw_plan`] binds them, then the
+    /// instance is allocated (with the #3341 finalizer accounting), bound to
+    /// `self` and parked in the hidden slot above the callee's registers, and
+    /// the frame returns through [`Self::vm_tramp_constructor_return`].  Any
+    /// missing, stale or non-matching plan declines; the native keyword
+    /// construction then refreshes the plans or raises the diagnostic.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn vm_tramp_try_plain_class_init_kw(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        func_reg: u32,
+        callee: &Value,
+        class: &Rc<RefCell<PyClass>>,
+        npos_args: usize,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let Some(plan) = Self::probe_keyword_class_plan(code, site_pc, callee) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let Some(f) = plan.python_init() else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        if !plan.is_current(class) || f.defaults_override.borrow().is_some() {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let eff_npos = npos_args + 1;
+        let cache = code.kwcall_cache.borrow();
+        let Some(crate::bytecode::KwCallCacheEntry::Simple(kw_plan)) = cache.get(site_pc) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        if !kw_plan.trampoline
+            || kw_plan.npos as usize != eff_npos
+            || kw_plan.param_binds_ptr.as_ptr() != Rc::as_ptr(&f.param_binds)
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some((callee_code, base)) =
+            vm_tramp_kw_gate(&f, st.exc_handlers, 1, &mut self.tramp_arena)
+        else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        let instance_slot = base + num_regs;
+        self.tramp_arena.resize(instance_slot + 1, Value::unset());
+        for i in 0..npos_args {
+            let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[1 + i] {
+                self.tramp_arena[base + r as usize] = v;
+            }
+        }
+        let kw_base = func_reg + 1 + npos_args as u32;
+        for (i, &pi) in kw_plan.slots.iter().enumerate() {
+            let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
+                self.tramp_arena[base + r as usize] = v;
+            }
+        }
+        for &pi in &kw_plan.omitted {
+            // Present while no `__defaults__` override is installed (see
+            // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
+            let Some(default) = &f.params[pi as usize].default else {
+                self.tramp_arena.truncate(base);
+                return Ok(TrampEnter::Fallback(()));
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
+                self.tramp_arena[base + r as usize] = default.clone();
+            }
+        }
+        drop(cache);
+        let instance = self.allocate_plain_instance(class, &plan);
+        if let pyrust_core::ParamBind::Reg(r) = f.param_binds[0] {
+            self.tramp_arena[base + r as usize] = instance.clone();
+        }
+        self.tramp_arena[instance_slot] = instance;
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&f));
+        }
+        debug_assert_eq!(func_reg & TRAMP_DST_CONSTRUCTOR, 0);
+        self.vm_tramp_commit_frame(
+            func_reg | TRAMP_DST_CONSTRUCTOR,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            f,
+            depth_guard,
+            None,
+            st,
+        );
+        // As in the positional entry: a loop-free `__init__` still leaves the
+        // plain return path.
+        if let Some(frame) = self.tramp_stack.last_mut()
+            && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
+        {
+            frame.parked_iter_slots = SPECIAL_RETURN_NO_PARKED_ITER_SLOTS;
+        }
+        Ok(TrampEnter::Entered)
+    }
+
     /// Execute an `Insn::CallKw` or `Insn::CallMethodKw` (#3591).
     ///
     /// Out of line, behind a single dispatch arm, so the hot loop grows by
@@ -930,8 +1063,8 @@ impl Interpreter {
         {
             // Own the callee: entering the frame swaps out the caller's registers.
             let callee = st.regs[func as usize].clone();
+            let npos_args = usize::from(total - nkw);
             if let Some((f, recv)) = kw_call_user_target(&callee) {
-                let npos_args = usize::from(total - nkw);
                 match self.vm_tramp_try_kw_plan(
                     code,
                     pc - 1,
@@ -939,6 +1072,19 @@ impl Interpreter {
                     f,
                     recv,
                     func + 1,
+                    npos_args,
+                    st,
+                )? {
+                    TrampEnter::Fallback(()) => {}
+                    other => return Ok(other),
+                }
+            } else if let ValueKind::PyClass(class) = callee.kind() {
+                match self.vm_tramp_try_plain_class_init_kw(
+                    code,
+                    pc - 1,
+                    func,
+                    &callee,
+                    class,
                     npos_args,
                     st,
                 )? {

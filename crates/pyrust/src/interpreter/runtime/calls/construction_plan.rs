@@ -232,6 +232,50 @@ pub(crate) trait NativeInitPlan: std::fmt::Debug {
         instance: &Value,
         args: &[ExpandedCallArg],
     ) -> Result<()>;
+
+    /// [`Self::run`] for a keyword construction `Cls(*positional, **kw)`
+    /// (issue #3592), with the keyword names `kwnames` (Python `str`s, in
+    /// call order) and their values `kwvalues` still apart, so a plan can
+    /// bind them by name without building named [`ExpandedCallArg`]s.
+    ///
+    /// The default builds them and defers to [`Self::run`].
+    fn run_keywords(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        positional: &[Value],
+        kwnames: &[Value],
+        kwvalues: &[Value],
+    ) -> Result<()> {
+        let args = expanded_keyword_args(positional, kwnames, kwvalues);
+        self.run(interp, function, instance, &args)
+    }
+}
+
+/// `positional` followed by each `kwnames[i] = kwvalues[i]`, as the general
+/// binder's argument list.
+pub(crate) fn expanded_keyword_args(
+    positional: &[Value],
+    kwnames: &[Value],
+    kwvalues: &[Value],
+) -> Vec<ExpandedCallArg> {
+    debug_assert_eq!(kwnames.len(), kwvalues.len());
+    let mut args = Vec::with_capacity(positional.len() + kwvalues.len());
+    args.extend(positional.iter().map(|value| ExpandedCallArg {
+        name: None,
+        value: value.clone(),
+    }));
+    args.extend(
+        kwnames
+            .iter()
+            .zip(kwvalues)
+            .map(|(name, value)| ExpandedCallArg {
+                name: Some(name.as_str().unwrap_or_default().to_string()),
+                value: value.clone(),
+            }),
+    );
+    args
 }
 
 /// Plans the native `__init__` `function` (a function registered under the
@@ -314,6 +358,30 @@ impl PlainClassPlan {
         }
         debug_assert_eq!(self.shape, PlainClassShape::Instance);
         init.function.upgrade()
+    }
+
+    /// The ordinary-function `__init__` of the plan, whatever its signature
+    /// (issue #3592): a keyword construction binds it through its call
+    /// site's keyword plan, which decides for itself whether the signature
+    /// is simple.  `None` when construction is allocation only or the
+    /// `__init__` is native.
+    #[inline]
+    pub(crate) fn python_init(&self) -> Option<Rc<UserFunction>> {
+        let init = self.init.as_ref()?;
+        if init.native.is_some() {
+            return None;
+        }
+        debug_assert_eq!(self.shape, PlainClassShape::Instance);
+        init.function.upgrade()
+    }
+
+    /// The native `__init__` of the plan and its [`NativeInitPlan`]
+    /// (issue #3592), or `None` when it is not native.
+    #[inline]
+    pub(crate) fn native_init(&self) -> Option<(Rc<dyn NativeInitPlan>, Rc<UserFunction>)> {
+        let init = self.init.as_ref()?;
+        let native = init.native.as_ref()?;
+        Some((Rc::clone(native), init.function.upgrade()?))
     }
 
     /// Whether constructions are offered to the finalizer bookkeeping.
