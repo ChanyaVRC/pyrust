@@ -6,16 +6,12 @@ import re
 import sys
 
 from email import header as _header
-from email.utils import (
-    _CHARSET_ALIASES,
-    _UNKNOWN8BIT,
-    _has_surrogates,
-    _quopri_body_encode,
-    _quopri_header_encode,
-    _b64_header_encode,
-    _quopri_header_length,
-    _b64_header_length,
-)
+from email.base64mime import header_encode as _b64_header_encode
+from email.base64mime import header_length as _b64_header_length
+from email.charset import UNKNOWN8BIT as _UNKNOWN8BIT
+from email.quoprimime import header_encode as _quopri_header_encode
+from email.quoprimime import header_length as _quopri_header_length
+from email.utils import _has_surrogates
 
 __all__ = [
     "Compat32",

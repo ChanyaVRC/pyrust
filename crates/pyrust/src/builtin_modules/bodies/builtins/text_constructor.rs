@@ -75,7 +75,10 @@ pyrust_module! {
                 _ => {
                     return Err(PyError::named(
                         "TypeError",
-                        format!("{FN_NAME}() argument 2 (encoding) must be a str"),
+                        format!(
+                            "{FN_NAME}() argument 'encoding' must be str, not {}",
+                            pyrust_core::builtin_type_name(e)
+                        ),
                     ));
                 }
             },
@@ -87,7 +90,10 @@ pyrust_module! {
                 _ => {
                     return Err(PyError::named(
                         "TypeError",
-                        format!("{FN_NAME}() argument 3 (errors) must be a str"),
+                        format!(
+                            "{FN_NAME}() argument 'errors' must be str, not {}",
+                            pyrust_core::builtin_type_name(e)
+                        ),
                     ));
                 }
             },

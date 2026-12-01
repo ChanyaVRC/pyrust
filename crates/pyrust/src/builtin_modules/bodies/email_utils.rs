@@ -1,30 +1,84 @@
-// `email.utils` module — body for the `"email.utils" as email_utils @inject`
-// entry in `pyrust_builtin_modules!` (issue #3211).
+// `email.utils` module — 100% native Rust port of CPython 3.12.3's
+// `Lib/email/utils.py` (issues #3211, #3610); no Python source is injected.
 //
-// Pure-Python implementation of CPython 3.12's `email.utils` module
-// (`email_utils_py.py`): RFC 2822 address parsing/formatting (`parseaddr`,
-// `formataddr`, `getaddresses`), date parsing/formatting (`parsedate`,
-// `parsedate_tz`, `parsedate_to_datetime`, `formatdate`, `format_datetime`,
-// `mktime_tz`, `localtime`), `make_msgid`, `quote`/`unquote`, and RFC 2231
-// parameter helpers (`encode_rfc2231`, `decode_rfc2231`, `decode_params`,
-// `collapse_rfc2231_value`).
+// The surface is the source's: `__all__`, the imports (`os`, `re`, `time`,
+// `random`, `socket`, `datetime`, `urllib`), the names imported from
+// `email._parseaddr` (`quote`, `_AddressList`, `mktime_tz`, `parsedate`,
+// `parsedate_tz`, `_parsedate_tz`) and `email.charset` (`Charset`), the
+// constants (`COMMASPACE`, `EMPTYSTRING`, `UEMPTYSTRING`, `CRLF`, `TICK`),
+// the compiled patterns (`specialsre`, `escapesre`, `rfc2231_continuation`)
+// and the functions `_has_surrogates`, `_sanitize`, `formataddr`,
+// `getaddresses`, `_format_timetuple_and_zone`, `formatdate`,
+// `format_datetime`, `make_msgid`, `parsedate_to_datetime`, `parseaddr`,
+// `unquote`, `decode_rfc2231`, `encode_rfc2231`, `decode_params`,
+// `collapse_rfc2231_value` and `localtime`, with CPython's docstrings,
+// signatures (`__text_signature__`) and namespace order.
 //
-// Reference: <https://docs.python.org/3/library/email.utils.html>
+// CPython 3.12.3 has no `strict` keyword on `parseaddr` / `getaddresses`
+// (it arrived in a later 3.12 maintenance release with the CVE-2023-27043
+// fix), so neither has one here.
+//
+// Layout of `bodies/email_utils/`: `api` (the functions and the module
+// state), `docs` (CPython's docstrings), `tests` (Rust unit tests).  The
+// address and date parsers live in `email._parseaddr`
+// (`bodies/email_parseaddr.rs`).
+//
+// Reference: <https://github.com/python/cpython/blob/v3.12.3/Lib/email/utils.py>
+
+#[path = "email_utils/api.rs"]
+mod api;
+#[path = "email_utils/docs.rs"]
+mod docs;
+#[cfg(test)]
+#[path = "email_utils/tests.rs"]
+mod tests;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::error::{PyError, Result};
-use crate::interpreter::Interpreter;
-use crate::value::{PyKey, Value, ValueKind};
 use pyrust_derive::pyrust_module;
 
-/// Python-source definitions for `email.utils`.
-const EMAIL_UTILS_PY_SOURCE: &str = include_str!("email_utils_py.py");
+use crate::error::Result;
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value};
 
-/// Public and internal names exported onto `email.utils`.
-const EMAIL_UTILS_PY_EXPORTS: &[&str] = &[
+/// `__all__`.
+const ALL: [&str; 15] = [
+    "collapse_rfc2231_value",
+    "decode_params",
+    "decode_rfc2231",
+    "encode_rfc2231",
+    "formataddr",
+    "formatdate",
+    "format_datetime",
+    "getaddresses",
+    "make_msgid",
+    "mktime_tz",
+    "parseaddr",
+    "parsedate",
+    "parsedate_tz",
+    "parsedate_to_datetime",
+    "unquote",
+];
+
+/// Module attributes in CPython's namespace order.
+const MODULE_ORDER: [&str; 40] = [
+    "__doc__",
     "__all__",
+    "os",
+    "re",
+    "time",
+    "random",
+    "socket",
+    "datetime",
+    "urllib",
+    "quote",
+    "_AddressList",
+    "mktime_tz",
+    "parsedate",
+    "parsedate_tz",
+    "_parsedate_tz",
+    "Charset",
     "COMMASPACE",
     "EMPTYSTRING",
     "UEMPTYSTRING",
@@ -32,79 +86,200 @@ const EMAIL_UTILS_PY_EXPORTS: &[&str] = &[
     "TICK",
     "specialsre",
     "escapesre",
-    "rfc2231_continuation",
-    "AddrlistClass",
-    "AddressList",
-    "parseaddr",
-    "formataddr",
-    "getaddresses",
-    "parsedate",
-    "parsedate_tz",
-    "_parsedate_tz",
-    "parsedate_to_datetime",
-    "formatdate",
-    "format_datetime",
-    "mktime_tz",
-    "make_msgid",
-    "quote",
-    "unquote",
-    "localtime",
-    "encode_rfc2231",
-    "decode_rfc2231",
-    "decode_params",
-    "collapse_rfc2231_value",
     "_has_surrogates",
     "_sanitize",
-    "_Charset",
-    "_QUOPRI_HEADER_MAP",
-    "_QUOPRI_BODY_MAP",
-    "_quopri_header_encode",
-    "_quopri_header_decode",
-    "_quopri_header_length",
-    "_quopri_body_encode",
-    "_quopri_body_decode",
-    "_b64_header_encode",
-    "_b64_header_length",
-    "_b64_body_encode",
-    "_b64_decode",
-    "_decode_b_with_defects",
-    "_CHARSET_ALIASES",
-    "_UNKNOWN8BIT",
-    "_QP",
-    "_BASE64",
-    "_SHORTEST",
-    "_encode_with_codec",
-    "_MessageError",
-    "_MessageParseError",
-    "_HeaderParseError",
-    "_CharsetError",
+    "formataddr",
+    "getaddresses",
+    "_format_timetuple_and_zone",
+    "formatdate",
+    "format_datetime",
+    "make_msgid",
+    "parsedate_to_datetime",
+    "parseaddr",
+    "unquote",
+    "decode_rfc2231",
+    "encode_rfc2231",
+    "rfc2231_continuation",
+    "decode_params",
+    "collapse_rfc2231_value",
+    "localtime",
 ];
 
-/// Execute `EMAIL_UTILS_PY_SOURCE` once and copy its exports onto `email.utils`.
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    interp.exec_source(EMAIL_UTILS_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("email.utils: exec namespace not a dict".into()))?;
-    for name in EMAIL_UTILS_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                cls_rc
-                    .borrow_mut()
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("email.utils"));
-            }
-            module
-                .borrow_mut()
-                .attrs
-                .insert((*name).to_string(), val.clone());
-        }
-    }
-    Ok(Some(ns.clone()))
+/// The docstring of a native `email.utils` callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
 }
 
-pyrust_module! {}
+/// `__text_signature__` of the module functions (what `inspect.signature`
+/// reports for the source's `def`s).
+pub(crate) fn native_attr(registry_key: &str, name: &str) -> Option<Value> {
+    if name != "__text_signature__" {
+        return None;
+    }
+    let function = registry_key.strip_prefix("email.utils.")?;
+    api::text_signature(function).map(Value::string)
+}
+
+/// `re.compile(pattern, flags)`.
+fn compile(
+    interp: &mut Interpreter,
+    re: &Value,
+    pattern: &str,
+    flags: Option<Value>,
+) -> Result<Value> {
+    let compile = interp.get_attr(re, "compile")?;
+    let mut args = vec![Value::string(pattern)];
+    args.extend(flags);
+    crate::builtin_modules::email_parseaddr::support::call(interp, compile, &args)
+}
+
+/// Bind what `Lib/email/utils.py` gets from its imports and module-level
+/// statements, and put the namespace in CPython's order.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    api::install(module);
+    // import os, re, time, random, socket, datetime, urllib.parse
+    let os = interp.load_module("os")?;
+    let re = interp.load_module("re")?;
+    let time = interp.load_module("time")?;
+    let random = interp.load_module("random")?;
+    let socket = interp.load_module("socket")?;
+    let datetime = interp.load_module("datetime")?;
+    interp.load_module("urllib.parse")?;
+    let urllib = interp.load_module("urllib")?;
+
+    // from email._parseaddr import quote, AddressList as _AddressList,
+    //     mktime_tz, parsedate, parsedate_tz, _parsedate_tz
+    let parseaddr = interp.load_module("email._parseaddr")?;
+    let mut imported = Vec::new();
+    for (name, source) in [
+        ("quote", "quote"),
+        ("_AddressList", "AddressList"),
+        ("mktime_tz", "mktime_tz"),
+        ("parsedate", "parsedate"),
+        ("parsedate_tz", "parsedate_tz"),
+        ("_parsedate_tz", "_parsedate_tz"),
+    ] {
+        imported.push((name, interp.get_attr(&parseaddr, source)?));
+    }
+    // from email.charset import Charset
+    let charset = interp.load_module("email.charset")?;
+    let charset_class = interp.get_attr(&charset, "Charset")?;
+
+    let specialsre = compile(interp, &re, r#"[][\\()<>@,:;".]"#, None)?;
+    let escapesre = compile(interp, &re, r#"[\\"]"#, None)?;
+    let ascii = interp.get_attr(&re, "ASCII")?;
+    let rfc2231_continuation = compile(
+        interp,
+        &re,
+        r"^(?P<name>\w+)\*((?P<num>[0-9]+)\*?)?$",
+        Some(ascii),
+    )?;
+
+    let mut m = module.borrow_mut();
+    let all = Value::list(ALL.iter().map(|name| Value::string(*name)).collect());
+    for (name, value) in [
+        ("__doc__", Value::string(docs::MODULE_DOC)),
+        ("__all__", all),
+        ("os", os),
+        ("re", re),
+        ("time", time),
+        ("random", random),
+        ("socket", socket),
+        ("datetime", datetime),
+        ("urllib", urllib),
+    ] {
+        m.insert_attr(name.to_string(), value);
+    }
+    for (name, value) in imported {
+        m.insert_attr(name.to_string(), value);
+    }
+    for (name, value) in [
+        ("Charset", charset_class),
+        ("COMMASPACE", Value::string(", ")),
+        ("EMPTYSTRING", Value::string("")),
+        ("UEMPTYSTRING", Value::string("")),
+        ("CRLF", Value::string("\r\n")),
+        ("TICK", Value::string("'")),
+        ("specialsre", specialsre),
+        ("escapesre", escapesre),
+        ("rfc2231_continuation", rfc2231_continuation),
+    ] {
+        m.insert_attr(name.to_string(), value);
+    }
+    let attrs = &mut m.attrs;
+    for name in MODULE_ORDER.iter().rev() {
+        if let Some(value) = attrs.shift_remove(*name) {
+            attrs.shift_insert(0, (*name).to_string(), value);
+        }
+    }
+    Ok(())
+}
+
+pyrust_module! {
+    fn _has_surrogates(args) -> Result<Value> {
+        api::has_surrogates(_interp, args)
+    }
+
+    fn _sanitize(args) -> Result<Value> {
+        api::sanitize(_interp, args)
+    }
+
+    fn formataddr(args) -> Result<Value> {
+        api::formataddr(_interp, args)
+    }
+
+    fn getaddresses(args) -> Result<Value> {
+        api::getaddresses(_interp, args)
+    }
+
+    fn _format_timetuple_and_zone(args) -> Result<Value> {
+        api::format_timetuple_and_zone_entry(_interp, args)
+    }
+
+    fn formatdate(args) -> Result<Value> {
+        api::formatdate(_interp, args)
+    }
+
+    fn format_datetime(args) -> Result<Value> {
+        api::format_datetime_entry(_interp, args)
+    }
+
+    fn make_msgid(args) -> Result<Value> {
+        api::make_msgid(_interp, args)
+    }
+
+    fn parsedate_to_datetime(args) -> Result<Value> {
+        api::parsedate_to_datetime(_interp, args)
+    }
+
+    fn parseaddr(args) -> Result<Value> {
+        api::parseaddr(_interp, args)
+    }
+
+    fn unquote(args) -> Result<Value> {
+        api::unquote_entry(_interp, args)
+    }
+
+    fn decode_rfc2231(args) -> Result<Value> {
+        api::decode_rfc2231_entry(_interp, args)
+    }
+
+    fn encode_rfc2231(args) -> Result<Value> {
+        api::encode_rfc2231(_interp, args)
+    }
+
+    fn decode_params(args) -> Result<Value> {
+        api::decode_params(_interp, args)
+    }
+
+    fn collapse_rfc2231_value(args) -> Result<Value> {
+        api::collapse_rfc2231_value(_interp, args)
+    }
+
+    fn localtime(args) -> Result<Value> {
+        api::localtime(_interp, args)
+    }
+}

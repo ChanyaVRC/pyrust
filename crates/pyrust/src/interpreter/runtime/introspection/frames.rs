@@ -261,6 +261,7 @@ fn warns_natively(name: &str) -> bool {
             | "locale.getpreferredencoding"
             | "pkgutil.get_loader"
             | "pkgutil.find_loader"
+            | "email.utils.localtime"
     )
 }
 

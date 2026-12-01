@@ -43,7 +43,10 @@ pub fn decode_bytes(bytes: &[u8], encoding: &str, errors: &str) -> Result<Value>
             let s: String = bytes.iter().map(|&b| b as char).collect();
             Ok(Value::string(&s))
         }
-        "ascii" => {
+        // `ascii` and the aliases `encodings.aliases` maps to it (`us-ascii`,
+        // `us_ascii`, `646`, ...), spelled after the normalisation above.
+        "ascii" | "usascii" | "us" | "646" | "csascii" | "cp367" | "ibm367" | "iso646us"
+        | "isoir6" | "ansix3.41968" | "ansix341968" | "ansix3.41986" | "iso646.irv1991" => {
             // Find the first non-ASCII byte, if any.
             let has_bad = bytes.iter().any(|&b| b > 0x7F);
             if !has_bad {
