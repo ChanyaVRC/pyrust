@@ -340,6 +340,7 @@ macro_rules! pyrust_builtin_modules {
                 "socketserver" => return socketserver::post_load_init(interp, module),
                 "pkgutil" => return pkgutil::post_load_init(interp, module),
                 "runpy" => return runpy::post_load_init(interp, module),
+                "rlcompleter" => return rlcompleter::post_load_init(interp, module),
                 "_queue" => return _queue::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
@@ -588,6 +589,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| socketserver::native_doc(registry_key))
         .or_else(|| pkgutil::native_doc(registry_key))
         .or_else(|| runpy::native_doc(registry_key))
+        .or_else(|| rlcompleter::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
 }
@@ -1095,13 +1097,13 @@ pyrust_builtin_modules! {
     dis,
     // `codeop`, `code`, and `rlcompleter` (issue #3228): Python 3.12
     // interactive interpreter and readline-completion stdlib modules.  `cmd`
-    // (issues #3228, #3477), `codeop` (issue #3515) and `code` (issue #3516)
-    // are 100% native Rust in `cmd.rs`, `codeop.rs` and `code.rs` (no
-    // `@inject`).
+    // (issues #3228, #3477), `codeop` (issue #3515), `code` (issue #3516) and
+    // `rlcompleter` (issue #3598) are 100% native Rust in `cmd.rs`, `codeop.rs`,
+    // `code.rs` and `rlcompleter.rs` (no `@inject`).
     codeop,
     code,
     cmd,
-    rlcompleter @inject,
+    rlcompleter,
     // `zoneinfo` (PEP 615, issue #3226): Python 3.12 IANA time zone support
     // (TZif v1/v2/v3 parser + POSIX TZ rules).
     zoneinfo @inject,
