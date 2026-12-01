@@ -480,8 +480,9 @@ impl DeadTempMemo {
 }
 
 /// Static liveness facts of a code object's temporary registers, computed once
-/// by the VM's `weakref` / `__del__` safepoint. Both bit sets are row-major
-/// bitmaps with one row (or bit) per instruction.
+/// by the VM's `weakref` / `__del__` safepoint. `live_in` is a row-major bitmap
+/// with one row per instruction; `release` has one [`ReleaseHint`] word per
+/// instruction.
 #[derive(Debug)]
 pub(crate) struct SafepointTable {
     /// First temporary register (`num_locals`).
@@ -492,9 +493,40 @@ pub(crate) struct SafepointTable {
     words: usize,
     /// `live_in[pc]`: temporaries some path from `pc` may read before writing.
     live_in: Box<[u64]>,
-    /// Bit `pc`: a temporary can die on an edge into `pc`, so the safepoint
-    /// before `pc` may have something to release.
-    may_release: Box<[u64]>,
+    /// `release[pc]`: the temporaries that can die on an edge into `pc`, as an
+    /// encoded [`ReleaseHint`] (issue #3639).
+    release: Box<[u32]>,
+}
+
+/// Encoding of one `SafepointTable::release` word: the temporaries that can
+/// die on an edge into an instruction, as a base register and a 16-bit mask of
+/// the registers `base..base + 16` (`(base << 16) | mask`).
+///
+/// - [`ReleaseHint::NONE`] (`0`): nothing can die there.
+/// - mask `!= 0`: exactly the masked registers can die there.
+/// - [`ReleaseHint::ALWAYS`] (mask `0`, base `0xFFFF`): the set does not fit
+///   the window, or is unknown (an exception handler entered from anywhere in
+///   its `try` body), so the safepoint always runs.
+pub(crate) struct ReleaseHint;
+
+impl ReleaseHint {
+    pub(crate) const NONE: u32 = 0;
+    pub(crate) const ALWAYS: u32 = 0xFFFF_0000;
+    /// Registers one hint word can name.
+    pub(crate) const SPAN: u32 = 16;
+
+    /// The hint naming the sorted registers `regs`, or [`Self::ALWAYS`] when
+    /// they do not fit one window.
+    pub(crate) fn encode(regs: &[u32]) -> u32 {
+        let (Some(&base), Some(&last)) = (regs.first(), regs.last()) else {
+            return Self::NONE;
+        };
+        if base >= 0xFFFF || last - base >= Self::SPAN {
+            return Self::ALWAYS;
+        }
+        regs.iter()
+            .fold(base << 16, |hint, &reg| hint | 1 << (reg - base))
+    }
 }
 
 impl SafepointTable {
@@ -502,23 +534,55 @@ impl SafepointTable {
         first_temp: u32,
         temps: u32,
         live_in: Box<[u64]>,
-        may_release: Box<[u64]>,
+        release: Box<[u32]>,
     ) -> Self {
         Self {
             first_temp,
             temps,
             words: (temps as usize).div_ceil(64),
             live_in,
-            may_release,
+            release,
         }
     }
 
     /// Whether the safepoint before `pc` may have a dead temporary to release.
     #[inline(always)]
     pub(crate) fn may_release(&self, pc: usize) -> bool {
-        self.may_release
-            .get(pc / 64)
-            .is_some_and(|word| word >> (pc % 64) & 1 != 0)
+        self.release
+            .get(pc)
+            .is_some_and(|&hint| hint != ReleaseHint::NONE)
+    }
+
+    /// The [`ReleaseHint`] word for the edges into `pc`.
+    #[inline(always)]
+    pub(crate) fn release_hint(&self, pc: usize) -> u32 {
+        self.release.get(pc).copied().unwrap_or(ReleaseHint::NONE)
+    }
+
+    /// Whether a temporary must be released before `pc`: one of the
+    /// temporaries that can die on the way into `pc` holds a value whose drop
+    /// could free another object, or the hint is [`ReleaseHint::ALWAYS`]. A
+    /// temporary that died holding an int, float, str or `None` is left in
+    /// place: dropping it can never run a `__del__` or kill a weakref target,
+    /// and a later full safepoint releases it with the rest (issue #3639).
+    #[inline(always)]
+    pub(crate) fn release_due(&self, pc: usize, regs: &[Value]) -> bool {
+        let Some(&hint) = self.release.get(pc) else {
+            return false;
+        };
+        let mut mask = hint & 0xFFFF;
+        if mask == 0 {
+            return hint != ReleaseHint::NONE;
+        }
+        let base = (hint >> 16) as usize;
+        while mask != 0 {
+            let reg = base + mask.trailing_zeros() as usize;
+            if regs.get(reg).is_some_and(Value::may_hold_references) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
     }
 
     /// Calls `f` with every temporary register that no path from `pc` reads.

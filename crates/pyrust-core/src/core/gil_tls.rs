@@ -213,6 +213,22 @@ pub fn try_active_tls() -> Option<&'static HotTlsState> {
     Some(unsafe { &*ptr })
 }
 
+/// Whether a weakref callback or a `__del__` call is queued, without the lazy
+/// initialization of [`try_active_tls`]: a thread with no active state cannot
+/// have queued anything, because queueing goes through `try_active_tls`. One
+/// TLS pointer load and two byte loads, for the VM loop's inline safepoint
+/// gate (#3380, #3639).
+#[inline(always)]
+pub fn peek_pending_hook_work() -> bool {
+    let ptr = ACTIVE_TLS.try_with(Cell::get).unwrap_or(std::ptr::null());
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Same lifetime & GIL exclusivity guarantee as `active_tls`.
+    let tls = unsafe { &*ptr };
+    tls.has_pending_finalizers.get() | tls.has_pending_weakref_callbacks.get()
+}
+
 /// Return the [`Arc<HotTlsOwner>`] backing the current OS thread's home TLS,
 /// initializing it if needed.
 ///

@@ -28,6 +28,16 @@ impl Value {
         top16(self.0) == TAG_STR
     }
 
+    /// Whether dropping this value could free some other object: `false` for
+    /// the unboxed kinds and strings (float, `None`, bool, small int, str and
+    /// the reserved sentinels), whose drop never reaches an instance, a
+    /// weakref target or a `__del__`. A single compare on the NaN-box tag, for
+    /// the VM's `weakref` / `__del__` safepoint gate (issue #3639).
+    #[inline(always)]
+    pub fn may_hold_references(&self) -> bool {
+        top16(self.0) >= TAG_TUPLE
+    }
+
     pub fn is_tuple(&self) -> bool {
         if top16(self.0) == TAG_TUPLE {
             return true;

@@ -88,6 +88,105 @@ mod vm_tests {
         assert_eq!(dead, [1, 2, 3]);
     }
 
+    /// The release gate checks only the registers that died on the way into a
+    /// pc, and only when one holds a value that can own another object: a loop
+    /// moving ints through temporaries never takes the cold path (#3639).
+    #[test]
+    fn safepoint_release_gate_ignores_dead_unboxed_values() {
+        let mut code = empty_code(vec![
+            Insn::LoadConst(2, 0),   // 0: r2 = const
+            Insn::Move(0, 2),        // 1: local0 = r2 (last read of r2)
+            Insn::LoadConst(3, 0),   // 2: r3 = const
+            Insn::JumpIfFalse(3, 1), // 3: if not r3 goto 5
+            Insn::Move(0, 3),        // 4: local0 = r3
+            Insn::Return(0),         // 5
+        ]);
+        code.num_locals = 1;
+        code.num_regs = 4;
+        let table = super::build_safepoint_table(&code, 1, 4);
+        let mut regs = vec![
+            Value::unset(),
+            Value::unset(),
+            Value::int(7),
+            Value::float(1.5),
+        ];
+        for pc in 0..6 {
+            assert!(!table.release_due(pc, &regs), "pc {pc}");
+        }
+        regs[2] = Value::string("not an owner");
+        assert!(!table.release_due(2, &regs));
+        regs[2] = Value::list(vec![Value::int(1)]);
+        assert!(table.release_due(2, &regs));
+        // r2 cannot die on the way into pc 5, only r3.
+        assert!(!table.release_due(5, &regs));
+        regs[3] = Value::list(Vec::new());
+        assert!(table.release_due(5, &regs));
+        assert!(!table.release_due(4, &regs));
+    }
+
+    /// The inline release clears exactly the dying registers that hold an
+    /// owner, and leaves unboxed values and still-live registers alone.
+    #[test]
+    fn safepoint_inline_release_clears_only_dying_owners() {
+        let mut code = empty_code(vec![
+            Insn::BuildList(2, 4, 0), // 0: r2 = []
+            Insn::LoadConst(3, 0),    // 1: r3 = const
+            Insn::Move(0, 2),         // 2: local0 = r2 (last read of r2)
+            Insn::Move(1, 3),         // 3: local1 = r3 (last read of r3)
+            Insn::Return(0),          // 4
+        ]);
+        code.num_locals = 2;
+        code.num_regs = 5;
+        let table = super::build_safepoint_table(&code, 2, 5);
+        let owner = Value::list(Vec::new());
+        let mut storage = vec![
+            Value::unset(),
+            Value::unset(),
+            owner.clone(),
+            Value::int(3),
+            Value::unset(),
+        ];
+        let mut regs = unsafe { RegSlice::from_raw(storage.as_mut_ptr(), storage.len()) };
+        let mut interp = Interpreter::default();
+        // r2 dies on the way into pc 3, r3 on the way into pc 4.
+        assert!(table.release_due(3, &regs));
+        assert!(!interp.vm_release_dying_owners(&table, 3, &mut regs));
+        assert!(regs[2].is_unset());
+        assert!(!table.release_due(4, &regs));
+        assert!(!interp.vm_release_dying_owners(&table, 4, &mut regs));
+        assert_eq!(regs[3].as_int(), Some(3));
+        assert!(storage[2].is_unset());
+        assert!(owner.is_list());
+    }
+
+    #[test]
+    fn release_hint_encodes_a_window_or_always() {
+        use crate::bytecode::ReleaseHint;
+        assert_eq!(ReleaseHint::encode(&[]), ReleaseHint::NONE);
+        assert_eq!(ReleaseHint::encode(&[5]), 5 << 16 | 1);
+        assert_eq!(ReleaseHint::encode(&[5, 6, 20]), 5 << 16 | 1 | 2 | 1 << 15);
+        assert_eq!(ReleaseHint::encode(&[5, 21]), ReleaseHint::ALWAYS);
+        assert_eq!(ReleaseHint::encode(&[0xFFFF]), ReleaseHint::ALWAYS);
+    }
+
+    /// A handler entered by a raise from anywhere in its `try` body always runs
+    /// the safepoint, whatever the dying registers hold.
+    #[test]
+    fn safepoint_table_always_releases_at_setup_except_targets() {
+        let mut code = empty_code(vec![
+            Insn::SetupExcept(2),  // 0: handler at 3
+            Insn::LoadConst(1, 0), // 1
+            Insn::Move(0, 1),      // 2
+            Insn::ReturnNone,      // 3
+        ]);
+        code.num_locals = 1;
+        code.num_regs = 2;
+        let table = super::build_safepoint_table(&code, 1, 2);
+        let regs = vec![Value::unset(), Value::int(1)];
+        assert!(table.release_due(3, &regs));
+        assert!(!table.release_due(1, &regs));
+    }
+
     #[test]
     fn safepoint_table_for_code_without_temporaries_never_releases() {
         let mut code = empty_code(vec![Insn::LoadNone(0), Insn::Return(0)]);

@@ -62,9 +62,7 @@ pub fn has_pending_finalizers() -> bool {
 /// safepoint gate (#3380).
 #[inline(always)]
 pub fn has_pending_hook_work() -> bool {
-    crate::gil_tls::try_active_tls().is_some_and(|tls| {
-        tls.has_pending_finalizers.get() | tls.has_pending_weakref_callbacks.get()
-    })
+    crate::gil_tls::peek_pending_hook_work()
 }
 
 /// Take every instance waiting for its `__del__` call, oldest first.

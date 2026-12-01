@@ -33,6 +33,10 @@ enum RegAccess {
     /// Instruction unconditionally overwrites `target_reg` without reading it
     /// first (kills liveness along this path).
     WritesOnly,
+    /// Instruction may write `target_reg` without reading it, but not on every
+    /// path (so it does not kill liveness). The register still counts as
+    /// touched: the value it gets can die on the way to the next instruction.
+    MayWrite,
     /// Instruction does not access `target_reg`.
     None,
 }
@@ -287,8 +291,8 @@ fn insn_reg_access(
             if d.callee == target || d.a == target || d.b == target {
                 RegAccess::Reads
             } else if d.dst == target {
-                // Only conditionally writes (may fall through), so treat as None.
-                RegAccess::None
+                // Only conditionally writes (may fall through).
+                RegAccess::MayWrite
             } else {
                 RegAccess::None
             }
@@ -355,6 +359,9 @@ fn insn_reg_access(
             let d = code.descs[*desc_idx as usize].as_match_class_positional();
             if d.subj == target || d.cls == target {
                 RegAccess::Reads
+            } else if reg_in_range(target, d.dst_base, d.window_len()) {
+                // The result window is not written when the match fails early.
+                RegAccess::MayWrite
             } else {
                 RegAccess::None
             }
@@ -375,6 +382,8 @@ fn insn_reg_access(
             let d = code.descs[*desc_idx as usize].as_match_except_star();
             if d.type_reg == target || d.src_group == target {
                 RegAccess::Reads
+            } else if d.matched_dst == target {
+                RegAccess::MayWrite
             } else {
                 RegAccess::None
             }
@@ -435,8 +444,8 @@ fn insn_reg_access(
         }
         Insn::ForIter(dst, _, _) => {
             if *dst == target {
-                // Only writes on non-exhausted branch; conservative None.
-                RegAccess::None
+                // Only writes on the non-exhausted branch.
+                RegAccess::MayWrite
             } else {
                 RegAccess::None
             }
@@ -539,43 +548,43 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
 }
 
 /// Computes, once per code object, the static facts the dead-temporary
-/// safepoint needs (issues #3341 / #3380):
+/// safepoint needs (issues #3341 / #3380 / #3639):
 ///
 /// - `live_in[pc]`: the temporaries some path from `pc` may read before
 ///   overwriting them (backward liveness over the CFG, including exception
 ///   handler edges and treating an unrecognised access as a read, so the
 ///   answer is conservative);
-/// - `may_release[pc]`: whether a temporary can *die on an edge into* `pc`,
-///   i.e. some predecessor `q` reads or writes it, or has it live, and it is
-///   dead at `pc`.
+/// - `release[pc]`: the temporaries that can *die on an edge into* `pc`, i.e.
+///   some predecessor `q` reads or writes them, or has them live, and they are
+///   dead at `pc` (a [`crate::bytecode::ReleaseHint`]).
 ///
-/// If the safepoint released every dead temporary at each step it ran, a dead
-/// temporary can only hold a value when the instruction just executed touched
-/// it or it was live there, so `may_release == false` proves the step has
-/// nothing to release.
+/// If the safepoint released every dead temporary that can own another object
+/// at each step it ran, a dead temporary can only hold such a value when the
+/// instruction just executed touched it or it was live there, so checking the
+/// `release[pc]` registers proves whether the step has anything to release.
 fn build_safepoint_table(
     code: &crate::bytecode::FnCode,
     num_locals: usize,
     regs_len: usize,
 ) -> crate::bytecode::SafepointTable {
-    use crate::bytecode::Insn;
+    use crate::bytecode::{Insn, ReleaseHint};
     let len = code.insns.len();
     let temps = regs_len.saturating_sub(num_locals);
     let words = temps.div_ceil(64);
-    let mut may_release = vec![0u64; len.div_ceil(64)];
     if temps == 0 || len == 0 {
         return crate::bytecode::SafepointTable::new(
             num_locals as u32,
             0,
             Box::default(),
-            may_release.into_boxed_slice(),
+            vec![ReleaseHint::NONE; len].into_boxed_slice(),
         );
     }
 
-    // Registers each instruction reads (`uses`) or overwrites without reading
-    // first (`defs`).
+    // Registers each instruction reads (`uses`), overwrites without reading
+    // first (`defs`), or may overwrite on some paths only (`maybe_defs`).
     let mut uses = vec![0u64; len * words];
     let mut defs = vec![0u64; len * words];
+    let mut maybe_defs = vec![0u64; len * words];
     for (pc, insn) in code.insns.iter().enumerate() {
         for t in 0..temps {
             let slot = pc * words + t / 64;
@@ -583,6 +592,7 @@ fn build_safepoint_table(
             match insn_reg_access(insn, code, (num_locals + t) as u32) {
                 RegAccess::Reads => uses[slot] |= bit,
                 RegAccess::WritesOnly => defs[slot] |= bit,
+                RegAccess::MayWrite => maybe_defs[slot] |= bit,
                 RegAccess::None => {}
             }
         }
@@ -596,18 +606,6 @@ fn build_safepoint_table(
         for_each_successor(code, pc, |next| succ.push(next));
     }
     succ_start.push(succ.len());
-
-    // Without the zero-cost exception table, a raise jumps to the handler
-    // pushed by `SetupExcept` from whichever instruction raised: that edge is
-    // not in the CFG, so always release at those targets.
-    for (pc, insn) in code.insns.iter().enumerate() {
-        if let Insn::SetupExcept(off) = insn {
-            let target = pc as i64 + 1 + i64::from(*off);
-            if target >= 0 && (target as usize) < len {
-                may_release[target as usize / 64] |= 1 << (target as usize % 64);
-            }
-        }
-    }
 
     let mut live_in = vec![0u64; len * words];
     let mut live_out = vec![0u64; words];
@@ -638,15 +636,42 @@ fn build_safepoint_table(
         0 => u64::MAX,
         n => (1u64 << n) - 1,
     };
+    // `dying[next]`: temporaries touched or live at a predecessor and dead at
+    // `next`.
+    let mut dying = vec![0u64; len * words];
     for pc in 0..len {
         for &next in &succ[succ_start[pc]..succ_start[pc + 1]] {
-            let releases = (0..words).any(|w| {
+            for w in 0..words {
                 let mask = if w + 1 == words { tail_mask } else { u64::MAX };
-                (live_in[pc * words + w] | defs[pc * words + w]) & !live_in[next * words + w] & mask
-                    != 0
-            });
-            if releases {
-                may_release[next / 64] |= 1 << (next % 64);
+                let i = pc * words + w;
+                dying[next * words + w] |=
+                    (live_in[i] | defs[i] | maybe_defs[i]) & !live_in[next * words + w] & mask;
+            }
+        }
+    }
+
+    let mut release = vec![ReleaseHint::NONE; len];
+    let mut regs: Vec<u32> = Vec::new();
+    for (pc, hint) in release.iter_mut().enumerate() {
+        regs.clear();
+        for w in 0..words {
+            let mut bits = dying[pc * words + w];
+            while bits != 0 {
+                regs.push((num_locals + w * 64) as u32 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        *hint = ReleaseHint::encode(&regs);
+    }
+
+    // Without the zero-cost exception table, a raise jumps to the handler
+    // pushed by `SetupExcept` from whichever instruction raised: that edge is
+    // not in the CFG, so always release at those targets.
+    for (pc, insn) in code.insns.iter().enumerate() {
+        if let Insn::SetupExcept(off) = insn {
+            let target = pc as i64 + 1 + i64::from(*off);
+            if target >= 0 && (target as usize) < len {
+                release[target as usize] = ReleaseHint::ALWAYS;
             }
         }
     }
@@ -655,7 +680,7 @@ fn build_safepoint_table(
         num_locals as u32,
         temps as u32,
         live_in.into_boxed_slice(),
-        may_release.into_boxed_slice(),
+        release.into_boxed_slice(),
     )
 }
 
@@ -709,14 +734,62 @@ impl Interpreter {
 
     /// Inline gate of the VM loop: with only the `weakref` / `__del__` bits
     /// armed, whether this instruction must visit the cold safepoint. It must
-    /// when the code has no table yet, when a temporary can die on the way into
-    /// `pc`, or when a weakref callback or finalizer is queued.
+    /// when the code has no table yet, when a temporary that died on the way
+    /// into `pc` holds a value whose drop could free another object, or when a
+    /// weakref callback or finalizer is queued. Loops that only move ints,
+    /// floats and strings through their temporaries never leave the hot path,
+    /// however many weakrefs or `__del__` instances are alive (issue #3639).
+    ///
+    /// A dying temporary that can own an object is released right here, which
+    /// is a reference-count decrement unless it was the last reference; the
+    /// cold safepoint runs only if that (or anything else) queued a weakref
+    /// callback or finalizer.
     #[inline(always)]
-    pub(crate) fn vm_safepoint_due(&self, code: &crate::bytecode::FnCode, pc: usize) -> bool {
-        match code.dead_temps.get() {
-            None => true,
-            Some(table) => table.may_release(pc) || pyrust_core::has_pending_hook_work(),
+    pub(crate) fn vm_safepoint_due(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        pc: usize,
+        regs: &mut RegSlice,
+    ) -> bool {
+        let Some(table) = code.dead_temps.get() else {
+            return true;
+        };
+        (table.release_due(pc, regs) && self.vm_release_dying_owners(table, pc, regs))
+            || pyrust_core::has_pending_hook_work()
+    }
+
+    /// Release the temporaries that died on the way into `pc` holding a value
+    /// that can own another object (issue #3639). The others hold ints, floats,
+    /// strings or nothing, and a later full safepoint releases them. Returns
+    /// `true` when the hint is [`crate::bytecode::ReleaseHint::ALWAYS`]: the
+    /// full safepoint must release every dead temporary instead.
+    #[inline(never)]
+    fn vm_release_dying_owners(
+        &mut self,
+        table: &crate::bytecode::SafepointTable,
+        pc: usize,
+        regs: &mut RegSlice,
+    ) -> bool {
+        let hint = table.release_hint(pc);
+        let mut mask = hint & 0xFFFF;
+        if mask == 0 {
+            return true;
         }
+        let base = (hint >> 16) as usize;
+        while mask != 0 {
+            let reg = base + mask.trailing_zeros() as usize;
+            if reg < regs.len() && regs[reg].may_hold_references() {
+                // The register is cleared before the value drops; a drop only
+                // queues callbacks and never re-enters Python.
+                drop(std::mem::replace(&mut regs[reg], Value::unset()));
+            }
+            mask &= mask - 1;
+        }
+        self.cold.safepoint_visits = self.cold.safepoint_visits.wrapping_add(1);
+        if self.cold.safepoint_visits.is_multiple_of(64) {
+            self.vm_disarm_idle_safepoint();
+        }
+        false
     }
 
     /// Per-step `weakref` / `__del__` safepoint, run only while live weakrefs or
@@ -730,7 +803,7 @@ impl Interpreter {
     /// before the next instruction executes.
     ///
     /// Between two steps of one frame only a temporary the instruction just
-    /// touched can have died, which `SafepointTable::may_release` precomputes;
+    /// touched can have died, which `SafepointTable::release_due` checks;
     /// the VM loop skips this call when it is clear. `stale` means the frame's
     /// temporaries may have been left unreleased (the safepoint was just
     /// switched on), so every dead temporary of the frame is released once.
@@ -781,9 +854,16 @@ impl Interpreter {
         // thread-local lookups, so do it only now and then: a stale bit merely
         // keeps the cheap inline gate armed a little longer.
         self.cold.safepoint_visits = self.cold.safepoint_visits.wrapping_add(1);
-        if !(ran_callbacks || stale || self.cold.safepoint_visits.is_multiple_of(64)) {
-            return;
+        if ran_callbacks || stale || self.cold.safepoint_visits.is_multiple_of(64) {
+            self.vm_disarm_idle_safepoint();
         }
+    }
+
+    /// Switch the `weakref` / `__del__` bits off once nothing is left that could
+    /// make a weakref callback or finalizer due.
+    #[cold]
+    #[inline(never)]
+    fn vm_disarm_idle_safepoint(&mut self) {
         if self.vm_hooks_flags & VM_HOOK_WEAKREF != 0
             && !pyrust_core::has_live_weakrefs()
             && !pyrust_core::has_pending_weakref_callbacks()
