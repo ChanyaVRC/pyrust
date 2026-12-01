@@ -119,19 +119,14 @@ impl Compiler {
         let mut handler_end_patches: Vec<usize> = Vec::new();
 
         if has_handlers {
-            // The caught exception is copied into a register only when some
-            // handler binds it (`as VAR`); matching reads the VM's active
-            // exception directly.  An unbound copy would just keep the
-            // exception alive in a dead temporary until the frame exits,
-            // long after CPython has released it (issue #3426).
-            let exc_tmp = if handlers.iter().any(|handler| handler.name.is_some()) {
-                let exc_tmp = self.alloc_temp();
-                self.emit(Insn::LoadExc(exc_tmp));
-                Some(exc_tmp)
-            } else {
-                None
-            };
-
+            // Matching reads the VM's active exception directly, and a handler
+            // that binds it (`as VAR`) loads it only once it has matched,
+            // straight into its target where it can.  A copy in a shared
+            // temporary would keep the exception alive after PEP 3110 deletes
+            // `VAR`, until that temporary is next overwritten, long after
+            // CPython has released it (issues #3426, #3590) — and a live
+            // previous exception also stops the next catch in this frame from
+            // reusing its deferred-traceback placeholder.
             for handler in handlers {
                 let skip_patch: Option<usize> = if let Some(kind_expr) = &handler.kind {
                     let handler_line = match kind_expr {
@@ -154,11 +149,9 @@ impl Compiler {
                 };
 
                 // Bind exception variable if `as VAR`
-                if let Some(var_name) = &handler.name
-                    && let Some(exc_tmp) = exc_tmp
-                {
+                if let Some(var_name) = &handler.name {
                     if let Some(reg) = self.local_reg(var_name) {
-                        self.emit(Insn::Move(reg, exc_tmp));
+                        self.emit(Insn::LoadExc(reg));
                         self.mark_def(reg);
                         self.maybe_record_class_store(reg);
                         // Issue #820: sync into module_globals_dict at module scope.
@@ -166,11 +159,17 @@ impl Compiler {
                             let name_idx = self.intern_name(var_name);
                             self.emit(Insn::SyncModuleGlobal(reg, name_idx));
                         }
-                    } else if let Some(cell_idx) = self.resolve_cell_slot_for_write(var_name) {
-                        self.emit(Insn::StoreCell(cell_idx, exc_tmp));
                     } else {
-                        let name_idx = self.intern_name(var_name);
-                        self.emit(Insn::StoreGlobal(name_idx, exc_tmp));
+                        // Cell or name binding: stage through a temporary.
+                        let exc_tmp = self.alloc_temp();
+                        self.emit(Insn::LoadExc(exc_tmp));
+                        if let Some(cell_idx) = self.resolve_cell_slot_for_write(var_name) {
+                            self.emit(Insn::StoreCell(cell_idx, exc_tmp));
+                        } else {
+                            let name_idx = self.intern_name(var_name);
+                            self.emit(Insn::StoreGlobal(name_idx, exc_tmp));
+                        }
+                        self.free_temp(exc_tmp);
                     }
                 }
 
@@ -255,9 +254,6 @@ impl Compiler {
             // Restore the try-body lineno so the re-raise is attributed to the
             // failing statement in the try block, not to handler body code.
             self.set_lineno(try_body_lineno);
-            if let Some(exc_tmp) = exc_tmp {
-                self.free_temp(exc_tmp);
-            }
             self.emit(Insn::RaiseReRaise);
         }
 

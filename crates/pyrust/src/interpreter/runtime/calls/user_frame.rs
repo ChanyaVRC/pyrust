@@ -1,4 +1,28 @@
 impl Interpreter {
+    /// The traceback `FrameInfo::funcname` for a frame of a function declared
+    /// as `name`: a refcount bump of a recently recorded copy, or a fresh
+    /// `Arc<str>` remembered for the next unwind (#3590).
+    ///
+    /// The small cache is matched by content, so it can never hand out a
+    /// wrong name; a loop that keeps raising through the same few functions
+    /// stops allocating one string per unwound frame.
+    pub(crate) fn traceback_funcname(&mut self, name: &str) -> std::sync::Arc<str> {
+        let cold = &mut *self.cold;
+        if let Some(cached) = cold
+            .traceback_funcnames
+            .iter()
+            .flatten()
+            .find(|cached| ***cached == *name)
+        {
+            return std::sync::Arc::clone(cached);
+        }
+        let fresh: std::sync::Arc<str> = std::sync::Arc::from(name);
+        let slot = usize::from(cold.traceback_funcname_next) % cold.traceback_funcnames.len();
+        cold.traceback_funcnames[slot] = Some(std::sync::Arc::clone(&fresh));
+        cold.traceback_funcname_next = cold.traceback_funcname_next.wrapping_add(1);
+        fresh
+    }
+
     /// Cold error-exit traceback recorder shared by native user-function frames
     /// (`user_frame`, `expanded_user_call`, `variadic_user_call`) and generator
     /// resume frames (`vm/entry.rs`).
@@ -36,7 +60,7 @@ impl Interpreter {
         let (tb_locals, tb_frame) = self.capture_unwinding_traceback_frame(tb_lineno);
         let funcname = prebuilt_funcname
             .cloned()
-            .unwrap_or_else(|| std::sync::Arc::from(&function.name[..]));
+            .unwrap_or_else(|| self.traceback_funcname(&function.name));
         pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
             filename: tb_filename,
             lineno: tb_lineno,
