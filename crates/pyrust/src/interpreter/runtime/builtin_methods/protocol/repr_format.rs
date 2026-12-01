@@ -131,6 +131,14 @@ impl Interpreter {
                 }
             };
             if let Some(backing) = builtin_data_backing(&self_arg.value) {
+                // `int.__format__(x, "")` — likewise `float` / `complex` /
+                // `str` — is `str(x)`, so a subclass `__str__` shows through
+                // (an `IntFlag` with its own `__str__`, `re.RegexFlag`).
+                if spec.is_empty()
+                    && matches!(type_name, "int" | "bool" | "float" | "complex" | "str")
+                {
+                    return Ok(Value::string(self.render_value_as_str(&self_arg.value)?));
+                }
                 let owner = value_type_name_str(&self_arg.value);
                 return apply_format_spec_named(&backing, &spec, Some(&owner));
             }

@@ -1015,6 +1015,7 @@ dependencies = [
  "indexmap",
  "libc",
  "lzma-rust2",
+ "memchr",
  "num-bigint",
  "num-traits",
  "pyrust-builtins",

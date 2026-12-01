@@ -494,11 +494,9 @@ pub mod _sre {
         fn unicode_tolower(#[positional_only] c: PyIndex) -> Result<Value> {
             let _ = _interp;
             let cp = c.expect_i64(FN_NAME, "c")?;
+            // The same mapping the native `re` engine folds case with.
             let res = u32::try_from(cp)
-                .ok()
-                .and_then(char::from_u32)
-                .and_then(|ch| ch.to_lowercase().next())
-                .map(|ch| i64::from(ch as u32))
+                .map(|ch| i64::from(crate::builtin_modules::re_mod::unicode::lower_unicode(ch)))
                 .unwrap_or(cp);
             Ok(Value::int(res))
         }
@@ -507,9 +505,7 @@ pub mod _sre {
             let _ = _interp;
             let cp = c.expect_i64(FN_NAME, "c")?;
             let res = u32::try_from(cp)
-                .ok()
-                .and_then(char::from_u32)
-                .is_some_and(|ch| ch.is_lowercase() || ch.is_uppercase());
+                .is_ok_and(crate::builtin_modules::re_mod::unicode::unicode_iscased);
             Ok(Value::bool_(res))
         }
     }

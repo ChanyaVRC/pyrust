@@ -251,6 +251,12 @@ fn str_istitle(s: &str, is_ascii: bool) -> bool {
     has_cased
 }
 
+/// Python's `str.isidentifier()` on a Rust string (also the group-name rule of
+/// the native `re` parser).
+pub fn is_python_identifier(s: &str) -> bool {
+    str_isidentifier(s, s.is_ascii())
+}
+
 fn str_isidentifier(s: &str, is_ascii: bool) -> bool {
     if s.is_empty() {
         return false;
@@ -465,7 +471,7 @@ pub fn is_python_digit(c: char) -> bool {
 /// `general_category` tracks a newer Unicode database than CPython 3.12
 /// (Unicode 15.0); codepoints assigned in Unicode 16.0+ were `Cn` in 15.0, so
 /// they must classify as non-alphabetic to stay byte-identical to python3.12.
-fn is_python_alpha(c: char) -> bool {
+pub fn is_python_alpha(c: char) -> bool {
     !unicode_data::is_assigned_after_15_0(c)
         && matches!(
             c.general_category(),

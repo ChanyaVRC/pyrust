@@ -192,8 +192,9 @@ impl Interpreter {
         // body executes on this same `code` object) re-enters `GetAttr` and
         // calls `code.attr_cache.borrow_mut()` in `fill_get_attr_cache`,
         // panicking with "RefCell already borrowed" if the outer borrow is
-        // still alive.  `re_py.py`'s deeply recursive `_Matcher` methods made
-        // this re-entrant collision reachable (issue #2625).
+        // still alive.  The deeply recursive `_Matcher` methods of the former
+        // pure-Python `re` engine made this re-entrant collision reachable
+        // (issue #2625).
         enum CachedMethodResolution {
             Instance(Value, Rc<std::cell::RefCell<pyrust_core::PyInstance>>),
             NativeClassMethod(
