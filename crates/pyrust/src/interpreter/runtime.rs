@@ -365,14 +365,15 @@ mod iteration {
 }
 pub(crate) use iteration::{
     BigRangeIter, BigRangeState, CallableIter, ConsumerIterator, EnumerateIter, FilterIter,
-    GetItemIter, IterCacheBuf, IterFallback, IterSrcBuf, IterState, IteratorCopy, ItersBuf,
-    LiveDictViewItem, LoopIteratorAdvance, MapIter, NativeIterFrame, OrderedIterationWatch,
-    ProviderGenOp, ProviderIterator, ProviderIteratorGenFn, RangeIter, ResolvedIterSlot, ZipIter,
-    builtin_iterator_has_length_hint, copy_iterator_object, copy_provider_iterator,
-    getitem_iterator_reduce, getitem_iterator_setstate, indexed_sequence_item, is_getitem_iterator,
-    is_reversed_iterator, iter_values, iterator_retained_values, live_collection_len,
-    live_dict_view_item, make_getitem_iterator, make_iterator, make_reversed_dict_iter,
-    make_reversed_getitem_iterator, make_reversed_mapping_snapshot_iter,
+    GeneratorCallDrive, GetItemIter, IterCacheBuf, IterFallback, IterSrcBuf, IterState,
+    IteratorCopy, ItersBuf, LiveDictViewItem, LoopIteratorAdvance, MapIter, NativeIterFrame,
+    OrderedIterationWatch, ProviderGenOp, ProviderIterator, ProviderIteratorGenFn, RangeIter,
+    ResolvedIterSlot, ZipIter, builtin_iterator_has_length_hint, classify_generator_call_drive,
+    copy_iterator_object, copy_provider_iterator, getitem_iterator_reduce,
+    getitem_iterator_setstate, indexed_sequence_item, is_getitem_iterator,
+    is_plain_generator_value, is_reversed_iterator, iter_values, iterator_retained_values,
+    live_collection_len, live_dict_view_item, make_getitem_iterator, make_iterator,
+    make_reversed_dict_iter, make_reversed_getitem_iterator, make_reversed_mapping_snapshot_iter,
     make_reversed_range_iterator, make_reversed_sequence_iterator,
     native_bytearray_iterator_setstate, native_iterator_class, native_iterator_object_method_arity,
     native_iterator_reduce, ordered_mapping_guard_outcome, resolve_iter_fallback,
@@ -425,12 +426,13 @@ mod execution {
         try_tagged_int_unary, value_is_builtin_len,
     };
     use super::{
-        CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCell, Interpreter,
-        IterCacheBuf, IterState, ItersBuf, KwCallMappingMerge, LoopIteratorAdvance, MemoKey,
-        PyClass, PyError, Rc, RefCell, RegSlice, Result, Value, ValueKind, VmFrameCache,
+        CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCallDrive, GeneratorCell,
+        Interpreter, IterCacheBuf, IterState, ItersBuf, KwCallMappingMerge, LoopIteratorAdvance,
+        MemoKey, PyClass, PyError, Rc, RefCell, RegSlice, Result, Value, ValueKind, VmFrameCache,
         VmFrameView, bump_global_struct_version, call_depth, callable_error_name,
-        duplicate_keyword_error, extract_stop_iteration_value, format_single_exc_line,
-        initialize_typevar_attr, is_stop_iteration_error, keyword_mapping_operand_error,
+        classify_generator_call_drive, duplicate_keyword_error, extract_stop_iteration_value,
+        format_single_exc_line, initialize_typevar_attr, is_generator_send_method,
+        is_plain_generator_value, is_stop_iteration_error, keyword_mapping_operand_error,
         lookup_class_attr, make_slice_value, make_type_alias_from_syntax,
         make_type_param_from_syntax, max_call_depth, star_operand_error, unbound_binding_error,
         value_class_object, value_type_name_str,
@@ -461,7 +463,7 @@ mod generator_protocols {
 }
 use generator_protocols::extract_stop_iteration_value;
 pub(crate) use generator_protocols::{
-    is_async_generator_value, is_coroutine_value, is_stop_iteration_error,
+    is_async_generator_value, is_coroutine_value, is_generator_send_method, is_stop_iteration_error,
 };
 
 mod introspection {

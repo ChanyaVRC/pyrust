@@ -54,3 +54,13 @@ pub(crate) fn is_async_generator_value(value: &Value) -> bool {
         ValueKind::Generator(cell) if cell.kind() == GeneratorKind::AsyncGenerator
     )
 }
+
+/// Is `name` the generator method whose call the VM resumes directly on its
+/// generator trampoline (`g.send(v)`, #3638)?
+///
+/// The VM gates that path on this protocol-owned predicate instead of naming
+/// the method itself; the generic method path keeps every other name.
+#[inline]
+pub(crate) fn is_generator_send_method(name: &str) -> bool {
+    name == "send"
+}

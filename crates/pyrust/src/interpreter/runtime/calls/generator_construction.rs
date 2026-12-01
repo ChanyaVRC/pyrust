@@ -42,7 +42,7 @@ impl Interpreter {
             display_names: Rc::clone(&display_names),
             cold: std::cell::RefCell::new(None),
             yield_dst: 0,
-            suspended_line: 0,
+            suspended_pc: 0,
             done: false,
             is_coroutine,
         };

@@ -150,7 +150,8 @@ impl Interpreter {
             macro_rules! vm_yield {
                 ($yielded:expr, $resume_pc:expr, $yield_dst:expr) => {{
                     let __resume_pc = $resume_pc;
-                    let __yield_line = code.line_at(pc.wrapping_sub(1));
+                    // Resolved to a line only if a `throw()` needs it (#3638).
+                    let __yield_pc = pc.wrapping_sub(1) as u32;
                     if self.gen_drive_stack.len() > gen_base
                         && self
                             .gen_drive_stack
@@ -162,7 +163,7 @@ impl Interpreter {
                             $yielded,
                             __resume_pc,
                             $yield_dst,
-                            __yield_line,
+                            __yield_pc,
                             &mut __st,
                         );
                         continue 'vm;
@@ -171,7 +172,7 @@ impl Interpreter {
                         $yielded,
                         __resume_pc,
                         $yield_dst,
-                        __yield_line,
+                        __yield_pc,
                         exc_ctx_frame_base,
                         exc_saved_active_frame_base,
                         &mut iters,
@@ -571,6 +572,27 @@ impl Interpreter {
                         ));
                         continue 'vm;
                     }
+                    // Canonical `next(g)` / `next(g, default)` (#3638): a
+                    // plain generator resumes on the generator trampoline.
+                    // Gated on the argument first so other calls (and other
+                    // iterators) pay one tag check.
+                    if (*argc == 1 || *argc == 2)
+                        && is_plain_generator_value(&regs[(*func_reg + 1) as usize])
+                        && matches!(
+                            regs[*func_reg as usize].kind(),
+                            ValueKind::BuiltinFunction("next")
+                        )
+                    {
+                        let mut st = unwind_state!();
+                        match vm_try!(self.vm_exec_next_call(*func_reg, *argc, &mut st)) {
+                            NextCallOutcome::Driving => continue 'vm,
+                            NextCallOutcome::Done(value) => {
+                                regs[*func_reg as usize] = value;
+                                continue 'vm;
+                            }
+                            NextCallOutcome::Generic => {}
+                        }
+                    }
                     let probe = {
                         let function = &regs[*func_reg as usize];
                         let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
@@ -728,6 +750,18 @@ impl Interpreter {
                             *nargs - 1,
                             &mut unwind_state!(),
                         ));
+                    } else if *nargs == 1
+                        && is_plain_generator_value(&regs[*obj as usize])
+                        && code
+                            .names
+                            .get(*name_idx as usize)
+                            .is_some_and(|n| is_generator_send_method(n))
+                    {
+                        // `g.send(v)` on a plain generator (#3638).
+                        let mut st = unwind_state!();
+                        if vm_try!(self.vm_try_enter_send_drive(*dst, *obj, *args_base, &mut st)) {
+                            continue 'vm;
+                        }
                     }
                     let r = self.exec_call_method(
                         &mut regs,

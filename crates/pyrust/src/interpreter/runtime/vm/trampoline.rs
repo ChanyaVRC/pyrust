@@ -1414,6 +1414,10 @@ impl Interpreter {
     #[inline(always)]
     fn vm_gen_drive_return(&mut self, value: Value, st: &mut UnwindState) {
         let mut gd = self.gen_drive_stack.pop().unwrap();
+        if gd.exit_pc == GEN_DRIVE_EXIT_CALL {
+            self.vm_gen_drive_call_return(gd, value, st);
+            return;
+        }
         gd.gframe.done = true;
         gd.gframe.last_return_value = Some(value);
         self.sync_top_generator_frame_cache_if_present();
@@ -1435,6 +1439,142 @@ impl Interpreter {
         *gd.state_rc.borrow_mut() = boxed;
     }
 
+    /// A generator driven by a `next(g)` / `next(g, default)` / `g.send(v)`
+    /// call (#3638) returned: finish it as `resume_generator_with_exc` does
+    /// for a native resume, restore the caller after its call instruction, and
+    /// hand the call its result. That is the default when there is one;
+    /// otherwise `StopIteration(value)` is raised at the call site, through
+    /// the dispatch loop's out-of-range-`pc` branch ([`VM_PC_PENDING_RAISE`]),
+    /// exactly like a constructor frame's error, so the return path keeps its
+    /// error-free signature.
+    #[inline(never)]
+    fn vm_gen_drive_call_return(
+        &mut self,
+        mut gd: GenDriveFrame,
+        value: Value,
+        st: &mut UnwindState,
+    ) {
+        gd.gframe.done = true;
+        gd.gframe.last_return_value = Some(value.clone());
+        self.sync_top_generator_frame_cache_if_present();
+        self.vm_frame_views.pop();
+        *st.regs = gd.saved_regs;
+        *st.cells = gd.saved_cells;
+        *st.pc = gd.saved_pc;
+        *st.code_ptr = gd.saved_code_ptr;
+        *st.num_locals = gd.saved_num_locals;
+        self.env = gd.saved_env;
+        *st.iters = gd.saved_iters;
+        *st.iter_next_cache = gd.saved_iter_cache;
+        *st.exc_handlers = gd.saved_exc_handlers;
+        *st.tramp_active_base = gd.saved_base;
+        if gd.gframe.has_frame_cache() {
+            self.link_finished_generator_frame_back(&gd.gframe);
+        }
+        if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
+            gd.gframe.release_locals();
+        }
+        let boxed: Box<dyn std::any::Any> = gd.gframe;
+        *gd.state_rc.borrow_mut() = boxed;
+        if !gd.call_default.is_unset() {
+            st.regs[gd.dst as usize] = gd.call_default;
+            return;
+        }
+        // CPython: a `None` return raises `StopIteration()` with empty args.
+        let args = if value.is_none() {
+            Vec::new()
+        } else {
+            vec![value]
+        };
+        let err = self
+            .generator_completion_error(args)
+            .unwrap_or_else(|error| error);
+        debug_assert!(self.cold.pending_caller_raise.is_none());
+        self.cold.pending_caller_raise = Some((err, *st.pc));
+        *st.pc = VM_PC_PENDING_RAISE;
+    }
+
+    /// Canonical `next(g)` / `next(g, default)` (#3638). A plain generator
+    /// resumes on the generator trampoline, as a `for` loop drives it, instead
+    /// of through the builtin and a nested native VM entry; a finished one
+    /// hands back the default without building the `StopIteration` the
+    /// builtin would discard. [`NextCallOutcome::Generic`] leaves the call to
+    /// the generic path: any other iterator, a missing default on a finished
+    /// generator, an unset argument register, or trace/profile hooks (which
+    /// observe the builtin call).
+    #[inline(never)]
+    fn vm_exec_next_call(
+        &mut self,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<NextCallOutcome> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+            return Ok(NextCallOutcome::Generic);
+        }
+        let base = func_reg as usize + 1;
+        let state_rc = match classify_generator_call_drive(&st.regs[base], None) {
+            GeneratorCallDrive::Drive(state_rc) => state_rc,
+            GeneratorCallDrive::Exhausted if argc == 2 => {
+                return Ok(match st.regs[base + 1].as_some() {
+                    Some(default) => NextCallOutcome::Done(default.clone()),
+                    None => NextCallOutcome::Generic,
+                });
+            }
+            GeneratorCallDrive::Exhausted | GeneratorCallDrive::Other => {
+                return Ok(NextCallOutcome::Generic);
+            }
+        };
+        let call_default = if argc == 2 {
+            match st.regs[base + 1].as_some() {
+                Some(default) => default.clone(),
+                None => return Ok(NextCallOutcome::Generic),
+            }
+        } else {
+            Value::unset()
+        };
+        self.vm_enter_gen_drive(state_rc, func_reg, GEN_DRIVE_EXIT_CALL, st)?;
+        if !call_default.is_unset()
+            && let Some(drive) = self.gen_drive_stack.last_mut()
+        {
+            drive.call_default = call_default;
+        }
+        Ok(NextCallOutcome::Driving)
+    }
+
+    /// `g.send(v)` on a plain generator (#3638): resume it on the generator
+    /// trampoline with `v` delivered to its suspended `yield`. `Ok(false)`
+    /// leaves the call to the generic method path.
+    #[inline(never)]
+    fn vm_try_enter_send_drive(
+        &mut self,
+        dst: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        arg: crate::bytecode::Reg,
+        st: &mut UnwindState,
+    ) -> Result<bool> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+            return Ok(false);
+        }
+        let Some(sent) = st.regs[arg as usize].as_some().cloned() else {
+            return Ok(false);
+        };
+        let GeneratorCallDrive::Drive(state_rc) =
+            classify_generator_call_drive(&st.regs[obj as usize], Some(&sent))
+        else {
+            return Ok(false);
+        };
+        self.vm_enter_gen_drive(state_rc, dst, GEN_DRIVE_EXIT_CALL, st)?;
+        // Deliver `v` where the entry delivered the implicit `None` (a fresh
+        // generator only gets here with `v is None`, and has no yield yet).
+        if let Some(drive) = self.gen_drive_stack.last()
+            && drive.gframe.pc != 0
+        {
+            st.regs[drive.gframe.yield_dst as usize] = sent;
+        }
+        Ok(true)
+    }
+
     /// Driven generator suspended (`Yield` / `YieldFrom`, #2253 / #2338): save
     /// its resume state, restore its consumer, and deliver `yielded` to the
     /// consumer's `ForIter` destination register.
@@ -1444,7 +1584,7 @@ impl Interpreter {
         yielded: Value,
         resume_pc: usize,
         yield_dst: crate::bytecode::Reg,
-        suspended_line: u32,
+        suspended_pc: u32,
         st: &mut UnwindState,
     ) {
         let mut gd = self.gen_drive_stack.pop().unwrap();
@@ -1453,9 +1593,9 @@ impl Interpreter {
         gd.gframe
             .store_exc_handlers(std::mem::take(st.exc_handlers));
         gd.gframe.yield_dst = yield_dst;
-        // Issue #2445: persist the yield / yield-from line so a later
-        // `generator.throw()` reports it.
-        gd.gframe.suspended_line = suspended_line;
+        // Issue #2445: persist the yield / yield-from site so a later
+        // `generator.throw()` reports its line.
+        gd.gframe.suspended_pc = suspended_pc;
         self.sync_top_generator_frame_cache_if_present();
         self.vm_frame_views.pop();
         let dst_reg = gd.dst as usize;
@@ -1482,7 +1622,7 @@ impl Interpreter {
         yielded: Value,
         resume_pc: usize,
         yield_dst: crate::bytecode::Reg,
-        cur_line: u32,
+        suspended_pc: u32,
         exc_ctx_frame_base: usize,
         exc_saved_active_frame_base: usize,
         iters: &mut ItersBuf,
@@ -1502,7 +1642,7 @@ impl Interpreter {
                 active_exception: saved_active,
                 exc_saved_active_slice: saved_exc_saved_active,
                 yield_dst,
-                suspended_line: cur_line,
+                suspended_pc,
             }),
         }
     }
