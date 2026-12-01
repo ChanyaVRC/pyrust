@@ -271,28 +271,33 @@ pub(crate) fn qp_decode_str(encoded: &str, eol: &str) -> String {
 }
 
 pub(crate) fn qp_header_decode_str(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(s.len());
+    // `_` and `=XX` are ASCII, so the scan runs over bytes and copies every
+    // other run verbatim: text holding lone surrogates (surrogate-escaped
+    // header bytes) is never decoded into `char`s.
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut run = 0;
     let mut i = 0;
     while i < n {
-        let c = chars[i];
-        if c == '_' {
+        if bytes[i] == b'_' {
+            out.push_str(&s[run..i]);
             out.push(' ');
             i += 1;
-        } else if c == '='
+            run = i;
+        } else if bytes[i] == b'='
             && i + 2 < n
-            && chars[i + 1].is_ascii()
-            && chars[i + 2].is_ascii()
-            && let (Some(h1), Some(h2)) = (hex_val(chars[i + 1] as u8), hex_val(chars[i + 2] as u8))
+            && let (Some(h1), Some(h2)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
+            out.push_str(&s[run..i]);
             out.push(((h1 << 4) | h2) as char);
             i += 3;
+            run = i;
         } else {
-            out.push(c);
             i += 1;
         }
     }
+    out.push_str(&s[run..]);
     out
 }
 

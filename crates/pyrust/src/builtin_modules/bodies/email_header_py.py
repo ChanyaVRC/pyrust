@@ -3,14 +3,10 @@
 import binascii
 import re
 
-from email.charset import Charset
+from email.base64mime import decode as _b64_decode
+from email.charset import Charset, UNKNOWN8BIT, _encode as _encode_with_codec
 from email.errors import HeaderParseError
-from email.utils import (
-    _UNKNOWN8BIT as UNKNOWN8BIT,
-    _b64_decode,
-    _encode_with_codec,
-    _quopri_header_decode,
-)
+from email.quoprimime import header_decode as _quopri_header_decode
 
 __all__ = [
     "Header",

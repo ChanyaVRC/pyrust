@@ -12,10 +12,6 @@ from email import utils
 from email.charset import Charset
 from email.errors import HeaderParseError
 from email.policy import compat32
-from email.utils import (
-    _decode_b_with_defects,
-    _quopri_body_decode,
-)
 
 __all__ = ["Message", "EmailMessage"]
 
@@ -24,6 +20,31 @@ tspecials = re.compile(r'[ \(\)<>@,;:\\"/\[\]\?=]')
 _FMT_BOUNDARY_WIDTH = len(repr(sys.maxsize - 1))
 _FMT_BOUNDARY = "%%0%dd" % _FMT_BOUNDARY_WIDTH
 _NLCRE = re.compile(r"\r\n|\r|\n")
+
+
+def _decode_b_with_defects(encoded):
+    """Lenient base64 decode matching email._encoded_words.decode_b."""
+    if isinstance(encoded, str):
+        encoded = encoded.encode("ascii", "surrogateescape")
+    # Strip whitespace and pad to multiple of 4
+    cleaned = re.sub(rb"\s+", b"", encoded)
+    pad_err = len(cleaned) % 4
+    missing_padding = b"==="[: 4 - pad_err] if pad_err else b""
+    try:
+        return binascii.a2b_base64(cleaned + missing_padding), []
+    except binascii.Error:
+        try:
+            return binascii.a2b_base64(cleaned + b"==="), []
+        except binascii.Error:
+            # Strip non-base64 chars as last resort
+            stripped = re.sub(rb"[^A-Za-z0-9+/=]", b"", cleaned)
+            rem = len(stripped) % 4
+            if rem:
+                stripped += b"==="[: 4 - rem]
+            try:
+                return binascii.a2b_base64(stripped), []
+            except binascii.Error:
+                return b"", []
 
 
 def _splitparam(param):
@@ -364,7 +385,7 @@ class Message:
         else:
             return payload
         if cte == "quoted-printable":
-            return _quopri_body_decode(bpayload)
+            return binascii.a2b_qp(bpayload)
         if cte == "base64":
             value, defects = _decode_b_with_defects(
                 b"".join(bpayload.splitlines())

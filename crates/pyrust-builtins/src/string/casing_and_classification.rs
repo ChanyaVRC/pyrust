@@ -24,7 +24,7 @@ fn unicode_casefold(s: &str, is_ascii: bool) -> String {
 /// `str.upper()` for a non-ASCII receiver.  `str::to_uppercase` decodes
 /// `char`s, so lone surrogates (which CPython leaves unchanged) are copied
 /// around it rather than fed to it (#3315).
-fn unicode_upper(s: &str) -> String {
+pub fn unicode_upper(s: &str) -> String {
     if str_has_surrogates(s) {
         map_str_segments(s, |text, out| out.push_str(&text.to_uppercase()))
     } else {
@@ -427,7 +427,7 @@ pub fn is_python_decimal(c: char) -> bool {
 
 /// Python's str.isdigit(): Unicode Nd (DecimalNumber) category plus all codepoints with
 /// Numeric_Type=Digit (category No). Authoritative list from CPython 3.12 / Unicode 15.
-fn is_python_digit(c: char) -> bool {
+pub fn is_python_digit(c: char) -> bool {
     // Nd covers all decimal digit scripts (Arabic-Indic, Devanagari, etc.).
     // `general_category` tracks a newer Unicode than CPython 3.12 (Unicode 15.0),
     // so skip codepoints assigned in 16.0+ (Cn in 15.0) to keep parity.
