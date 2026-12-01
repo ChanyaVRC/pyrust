@@ -623,6 +623,29 @@ pub(crate) fn builtin_type_class_issubclass_fast(
     })
 }
 
+/// Fast `issubclass` check when `classinfo` is an interpreter-owned primitive
+/// class (`int`, `str`, `bool`, ...).
+///
+/// Primitive classes have immutable identity, carry no `__subclasscheck__`
+/// hook (their metatype is plain `type`), and cannot be Protocol subclasses or
+/// legacy `typing` aliases, so a class-object candidate settles with the typed
+/// MRO walk. Non-class candidates return `None` and keep the caller's
+/// `TypeError` / hook path.
+#[inline]
+pub(crate) fn primitive_class_issubclass_fast(
+    candidate: &Value,
+    classinfo: &Rc<RefCell<PyClass>>,
+) -> Option<bool> {
+    classinfo
+        .borrow()
+        .canonical_tag
+        .filter(|tag| tag.is_primitive())?;
+    let ValueKind::PyClass(candidate) = candidate.kind() else {
+        return None;
+    };
+    Some(class_is_subclass_of(candidate, classinfo))
+}
+
 /// Does this class inherit a native built-in layout whose allocator cannot be
 /// bypassed through `object.__new__`?
 ///

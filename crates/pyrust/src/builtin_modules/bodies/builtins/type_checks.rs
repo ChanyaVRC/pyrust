@@ -135,9 +135,33 @@ fn isinstance_check(
     cls: &Value,
     interp: &mut crate::Interpreter,
 ) -> Result<bool> {
-    if let ValueKind::Tuple(items) = cls.kind() {
-        let items: Vec<Value> = items.to_vec();
-        for item in &items {
+    match cls.kind() {
+        ValueKind::Tuple(items) => {
+            for item in items.iter() {
+                if isinstance_check(fn_name, obj, item, interp)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        // Fast path: exact interpreter-owned primitive and iterator/slice
+        // classes settle from immutable tags before the union / typing /
+        // metaclass / Protocol scaffolding below (none of which can match a
+        // `PyClass`). Dynamic subclass, provider and metatype carriers return
+        // `None` and retain the normal typed-class path.
+        ValueKind::PyClass(cls_rc) => {
+            if let Some(hit) = crate::interpreter::canonical_class_isinstance_fast(obj, cls_rc) {
+                return Ok(hit);
+            }
+        }
+        _ => {}
+    }
+    // `class T(tuple)` instances are tuples too (CPython's `PyTuple_Check`
+    // precedes any `__instancecheck__` lookup): walk the backing tuple.
+    if let Some(backing) = tuple_subclass_backing(cls)
+        && let ValueKind::Tuple(items) = backing.kind()
+    {
+        for item in items.iter() {
             if isinstance_check(fn_name, obj, item, interp)? {
                 return Ok(true);
             }
@@ -147,8 +171,7 @@ fn isinstance_check(
     // PEP 604: `isinstance(x, int | str)` — unwrap UnionType to its __args__.
     if let Some(args) = pyrust_builtins::union_type::union_type_args(cls) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if isinstance_check(fn_name, obj, item, interp)? {
                     return Ok(true);
                 }
@@ -162,8 +185,7 @@ fn isinstance_check(
     // special form and recurse over its members.
     if let Some(args) = pyrust_builtins::generic_alias::as_typing_union_args(cls) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if isinstance_check(fn_name, obj, item, interp)? {
                     return Ok(true);
                 }
@@ -201,13 +223,6 @@ fn isinstance_check(
     // (e.g. all ABC classes). We look up the attr via get_attr so its explicit
     // classmethod descriptor binds the ABC before the hook is called.
     if let ValueKind::PyClass(cls_rc) = cls.kind() {
-        // Fast path: exact interpreter-owned primitive and iterator/slice
-        // classes settle from immutable tags before metaclass and Protocol
-        // scaffolding. Dynamic subclass, provider and metatype carriers return
-        // `None` and retain the normal typed-class path.
-        if let Some(hit) = crate::interpreter::canonical_class_isinstance_fast(obj, cls_rc) {
-            return Ok(hit);
-        }
         // Issue #1955 / #2939 / #2947 / #2987: a metaclass `__instancecheck__`
         // override takes precedence, mirroring CPython's
         // `type(cls).__instancecheck__(cls, x)` dispatch.  `metaclass_dunder_for_call`
@@ -290,6 +305,17 @@ fn isinstance_check(
         }
     }
     Ok(false)
+}
+
+/// Backing tuple of a `class T(tuple)` instance used as `classinfo`.  Only
+/// `PyInstance` operands reach the lookup, so the plain-class hot path pays one
+/// kind check.
+#[inline]
+fn tuple_subclass_backing(v: &Value) -> Option<Value> {
+    if !matches!(v.kind(), ValueKind::PyInstance(_)) {
+        return None;
+    }
+    effective_builtin_receiver(v, &[]).filter(|b| matches!(b.kind(), ValueKind::Tuple(_)))
 }
 
 /// `cls._is_protocol` as recorded by `Protocol.__init_subclass__`: a
@@ -475,13 +501,29 @@ fn issubclass_check(
     interp: &mut crate::Interpreter,
 ) -> Result<bool> {
     if let ValueKind::Tuple(items) = classinfo.kind() {
-        let items: Vec<Value> = items.to_vec();
-        for item in &items {
+        for item in items.iter() {
             if issubclass_check(fn_name, cls, item, interp)? {
                 return Ok(true);
             }
         }
         return Ok(false);
+    }
+    if let Some(backing) = tuple_subclass_backing(classinfo)
+        && let ValueKind::Tuple(items) = backing.kind()
+    {
+        for item in items.iter() {
+            if issubclass_check(fn_name, cls, item, interp)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    // Primitive `classinfo` (`int`, `str`, ...): immutable, hook-free, never a
+    // Protocol or legacy alias, so a class candidate settles right here.
+    if let ValueKind::PyClass(classinfo_rc) = classinfo.kind()
+        && let Some(hit) = crate::interpreter::primitive_class_issubclass_fast(cls, classinfo_rc)
+    {
+        return Ok(hit);
     }
     // Deprecated `typing.List`/`typing.Dict`/… aliases (#2601): delegate the
     // check to the underlying builtin so `issubclass(list, typing.List)`
@@ -494,8 +536,7 @@ fn issubclass_check(
     // PEP 604: `issubclass(X, int | str)` — unwrap UnionType to its __args__.
     if let Some(args) = pyrust_builtins::union_type::union_type_args(classinfo) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if issubclass_check(fn_name, cls, item, interp)? {
                     return Ok(true);
                 }
@@ -508,8 +549,7 @@ fn issubclass_check(
     // (CPython 3.12).
     if let Some(args) = pyrust_builtins::generic_alias::as_typing_union_args(classinfo) {
         if let ValueKind::Tuple(items) = args.kind() {
-            let items: Vec<Value> = items.to_vec();
-            for item in &items {
+            for item in items.iter() {
                 if issubclass_check(fn_name, cls, item, interp)? {
                     return Ok(true);
                 }
