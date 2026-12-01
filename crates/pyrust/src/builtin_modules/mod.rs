@@ -339,6 +339,7 @@ macro_rules! pyrust_builtin_modules {
                 "queue" => return queue::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
                 "pkgutil" => return pkgutil::post_load_init(interp, module),
+                "runpy" => return runpy::post_load_init(interp, module),
                 "_queue" => return _queue::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
@@ -586,6 +587,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _queue::native_doc(registry_key))
         .or_else(|| socketserver::native_doc(registry_key))
         .or_else(|| pkgutil::native_doc(registry_key))
+        .or_else(|| runpy::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
 }
@@ -1128,10 +1130,11 @@ pyrust_builtin_modules! {
     // discovery/resolution utilities, module/script runner, and
     // build/install-scheme configuration interface.  `sysconfig` (issue #3521)
     // is 100% native Rust in `sysconfig.rs`, with no `@inject`; so is
-    // `pkgutil` (issue #3596) in `pkgutil.rs` (+ `pkgutil/`), whose
+    // `pkgutil` (issue #3596) in `pkgutil.rs` (+ `pkgutil/`) and `runpy` (issue
+    // #3597) in `runpy.rs` (+ `runpy/`), whose
     // `post_load_init` binds the module globals.
     pkgutil,
-    runpy @inject,
+    runpy,
     sysconfig,
     // `colorsys` (issues #3230, #3329) and `getopt` (issues #3230, #3330): 100%
     // native Rust in `colorsys.rs` / `getopt.rs`; no Python-source injection.

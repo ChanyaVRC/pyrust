@@ -325,4 +325,32 @@ pyrust_module! {
             stream_repr(args, FN_NAME, "_io.BytesIO")
         }
     }
+
+    /// `io.open_code(path)`: opens the provided file with the intent to
+    /// import the contents; interchangeable with `open(path, 'rb')`.
+    fn open_code(args) -> Result<Value> {
+        let mut bound = crate::builtin_modules::threading::args::bind(
+            &crate::builtin_modules::threading::args::sig("open_code", &["path"], 0),
+            args,
+        )?;
+        let path = bound.req(0);
+        if crate::builtin_modules::bz2::support::str_text(&path).is_none() {
+            return Err(crate::error::PyError::named(
+                "TypeError",
+                format!(
+                    "open_code() argument 'path' must be str, not {}",
+                    crate::interpreter::value_type_name_str(&path)
+                ),
+            ));
+        }
+        let builtins = _interp.load_module("builtins")?;
+        let open = _interp.get_attr(&builtins, "open")?;
+        _interp.call_function_expanded(
+            open,
+            &[
+                crate::interpreter::ExpandedCallArg { name: None, value: path },
+                crate::interpreter::ExpandedCallArg { name: None, value: Value::string("rb") },
+            ],
+        )
+    }
 }
