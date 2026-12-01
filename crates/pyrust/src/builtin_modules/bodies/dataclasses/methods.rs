@@ -726,6 +726,89 @@ impl crate::interpreter::NativeInitPlan for InitPlan {
         let this = bound.or_none(0);
         init_body(interp, &spec, init, &this, |slot| bound.take(slot))
     }
+
+    /// A keyword construction `DC(x=..., y=...)` (issue #3592): each keyword
+    /// binds to its parameter by name without building named arguments.
+    /// Any call that is not provably complete (an unknown, duplicate or
+    /// `self` keyword, too many positionals, a missing required parameter)
+    /// takes [`Self::run`], whose binder owns the diagnostics.
+    fn run_keywords(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        positional: &[Value],
+        kwnames: &[Value],
+        kwvalues: &[Value],
+    ) -> Result<()> {
+        if let Some(spec) = self.spec.upgrade()
+            && let Some(init) = spec.init.as_ref()
+            && let Some(mut slots) = bind_init_keywords(init, positional, kwnames, kwvalues)
+        {
+            return init_body(interp, &spec, init, instance, |slot| {
+                slots.get_mut(slot).and_then(Option::take)
+            });
+        }
+        let mut args = Vec::with_capacity(positional.len() + kwvalues.len());
+        args.extend(positional.iter().map(|value| ExpandedCallArg {
+            name: None,
+            value: value.clone(),
+        }));
+        for (name, value) in kwnames.iter().zip(kwvalues) {
+            args.push(ExpandedCallArg {
+                name: Some(name.as_str().unwrap_or_default().to_string()),
+                value: value.clone(),
+            });
+        }
+        self.run(interp, function, instance, &args)
+    }
+}
+
+/// Bind a keyword call of a generated `__init__` (`self` already supplied)
+/// into the binder's slot layout: the positional parameters, `self` first,
+/// then the keyword-only ones.  `None` unless the binding is complete and
+/// error-free, so the caller can leave every diagnostic to the binder.
+pub(super) fn bind_init_keywords(
+    init: &InitSpec,
+    positional: &[Value],
+    kwnames: &[Value],
+    kwvalues: &[Value],
+) -> Option<smallvec::SmallVec<[Option<Value>; 8]>> {
+    let n = init.params.len();
+    if positional.len() + 1 > n {
+        return None;
+    }
+    let mut slots: smallvec::SmallVec<[Option<Value>; 8]> =
+        smallvec::smallvec![None; n + init.kwonly.len()];
+    for (slot, value) in slots[1..].iter_mut().zip(positional) {
+        *slot = Some(value.clone());
+    }
+    for (name, value) in kwnames.iter().zip(kwvalues) {
+        let name = name.as_str()?;
+        let slot = init
+            .params
+            .iter()
+            .chain(init.kwonly.iter())
+            .position(|param| param == name)?;
+        // `self` by keyword, or a parameter bound twice.
+        if slot == 0 || slots[slot].is_some() {
+            return None;
+        }
+        slots[slot] = Some(value.clone());
+    }
+    let required = n.checked_sub(init.defaults)?;
+    if slots[1..required].iter().any(Option::is_none) {
+        return None;
+    }
+    if init
+        .kwonly_required
+        .iter()
+        .zip(&slots[n..])
+        .any(|(required, slot)| *required && slot.is_none())
+    {
+        return None;
+    }
+    Some(slots)
 }
 
 /// Plans a generated `__init__` for class construction.

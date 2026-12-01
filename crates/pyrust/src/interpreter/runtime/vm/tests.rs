@@ -2142,6 +2142,105 @@ assert caught == 3, caught
         assert!(interp.tramp_arena.is_empty());
     }
 
+    /// #3592: keyword construction `Cls(a=..., b=...)` on a cached plain-class
+    /// plan runs its Python `__init__` on the call trampoline (keyword-only
+    /// parameters and defaults included), delivers the allocated instance
+    /// even when `__init__` rebinds `self`, raises in the caller for a
+    /// non-`None` result, and leaves the arena and frame stack balanced.
+    #[test]
+    fn keyword_plain_class_init_runs_on_the_call_trampoline() {
+        use super::TRAMP_ARENA_CAPACITY;
+
+        let programs = [
+            r#"
+class C:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+out = []
+for v in (1, 2, 3):
+    out.append(C(b=v, a=-v))
+assert (out[0].a, out[0].b, out[2].a, out[2].b) == (-1, 1, -3, 3)
+"#,
+            r#"
+class S:
+    __slots__ = ("x", "y", "k")
+
+    def __init__(self, x, y=10, *, k=5):
+        self.x = x
+        self.y = y
+        self.k = k
+        self = None
+
+out = []
+for v in (1, 2, 3):
+    out.append(S(v, k=v * 2))
+assert (out[0].x, out[0].y, out[0].k, out[2].x, out[2].k) == (1, 10, 2, 3, 6)
+"#,
+        ];
+        for source in programs {
+            let mut interp = Interpreter::default();
+            interp
+                .exec_source(source, None, None)
+                .expect("keyword constructions must run");
+            assert_eq!(
+                interp.tramp_arena.capacity(),
+                TRAMP_ARENA_CAPACITY,
+                "a cached keyword construction must enter the call trampoline:\n{source}"
+            );
+            assert!(interp.tramp_stack.is_empty());
+            assert!(interp.tramp_arena.is_empty());
+        }
+
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+class Bad:
+    def __init__(self, v):
+        return v
+
+def make_bad(v):
+    return Bad(v=v)
+
+for _ in range(3):
+    try:
+        make_bad(7)
+    except TypeError as e:
+        assert str(e) == "__init__() should return None, not 'int'", e
+    else:
+        raise AssertionError("non-None __init__ result must raise")
+assert type(make_bad(None)).__name__ == "Bad"
+
+dropped = []
+
+class Half:
+    def __init__(self, tag):
+        self.tag = tag
+        raise ValueError(tag)
+
+    def __del__(self):
+        dropped.append(self.tag)
+
+def make_half(tag):
+    return Half(tag=tag)
+
+for tag in range(3):
+    try:
+        make_half(tag)
+    except ValueError:
+        pass
+assert sorted(dropped) == [0, 1, 2], dropped
+"#,
+                None,
+                None,
+            )
+            .expect("keyword constructor frames must unwind and return");
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+    }
+
     /// #3377: a callee containing `for` loops runs on the trampoline with its
     /// own iterator slots, and every exit (return, early return out of a live
     /// loop, error unwind, generator-drive unwind) hands the caller's slots

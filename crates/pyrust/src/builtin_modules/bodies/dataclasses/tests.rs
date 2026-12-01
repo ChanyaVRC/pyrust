@@ -221,3 +221,57 @@ fn generated_init_constructs_through_a_plain_class_plan() {
         }
     }
 }
+
+#[test]
+fn generated_init_binds_keyword_constructions_by_name() {
+    use super::methods::{bind_init_keywords, generated_init_spec};
+    use crate::value::Value;
+
+    let mut interp = Interpreter::default();
+    run(
+        &mut interp,
+        "from dataclasses import dataclass, field\n\
+         @dataclass\n\
+         class D:\n    x: int\n    y: int = 2\n    k: int = field(kw_only=True)\n",
+    );
+    let class = interp.lookup_name("D").unwrap().expect("class is defined");
+    let init = interp.get_attr(&class, "__init__").unwrap();
+    let spec = generated_init_spec(&init).expect("generated __init__ has a spec");
+    let init = spec.init.as_ref().unwrap();
+    let names =
+        |names: &[&str]| -> Vec<Value> { names.iter().map(|n| Value::string(*n)).collect() };
+    let ints = |values: &[i64]| -> Vec<Value> { values.iter().map(|v| Value::int(*v)).collect() };
+    let bound = |pos: &[i64], kw: &[&str], vals: &[i64]| {
+        bind_init_keywords(init, &ints(pos), &names(kw), &ints(vals)).map(|slots| {
+            slots
+                .iter()
+                .map(|slot| slot.as_ref().and_then(Value::as_int))
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Slots: self, x, y, then the keyword-only k.
+    assert_eq!(
+        bound(&[], &["k", "x"], &[3, 1]),
+        Some(vec![None, Some(1), None, Some(3)])
+    );
+    assert_eq!(
+        bound(&[1], &["y", "k"], &[5, 6]),
+        Some(vec![None, Some(1), Some(5), Some(6)])
+    );
+    // Every diagnostic is left to the binder.
+    assert_eq!(bound(&[], &["x"], &[1]), None, "missing keyword-only k");
+    assert_eq!(bound(&[], &["k"], &[1]), None, "missing positional x");
+    assert_eq!(bound(&[1], &["x", "k"], &[1, 2]), None, "duplicate x");
+    assert_eq!(bound(&[], &["x", "k", "z"], &[1, 2, 3]), None, "unknown z");
+    assert_eq!(
+        bound(&[], &["self", "x", "k"], &[0, 1, 2]),
+        None,
+        "self by keyword"
+    );
+    assert_eq!(
+        bound(&[1, 2, 3], &["k"], &[4]),
+        None,
+        "too many positionals"
+    );
+}

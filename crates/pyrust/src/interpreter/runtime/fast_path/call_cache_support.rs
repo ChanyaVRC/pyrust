@@ -586,6 +586,84 @@ impl Interpreter {
         self.call_arg_buf = buffer;
         result
     }
+
+    /// The plain-class plan an `Insn::CallKw` site cached for the class
+    /// `function` (issue #3592), without validating its stamp or touching
+    /// the cache otherwise: the keyword constructor trampoline's probe.
+    #[inline]
+    pub(super) fn probe_keyword_class_plan(
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        function: &Value,
+    ) -> Option<Rc<super::calls::PlainClassPlan>> {
+        match Self::probe_builtin_call_cache(code, call_site, function, None) {
+            BuiltinCallProbe::PlainClass(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// The current plain-class plan of the `Insn::CallKw` site `call_site`
+    /// constructing `class` (the callee `function`), maintained exactly as
+    /// a positional `Insn::Call` site maintains its own (issue #3592): the
+    /// first class seen installs its plan, a stale plan is refreshed in
+    /// place or replaced, and a class that is (or stops being) plain marks
+    /// the site with a negative class entry.  `None` sends the construction
+    /// down the generic class-call path.
+    pub(super) fn keyword_class_site_plan(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        function: &Value,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+    ) -> Option<Rc<super::calls::PlainClassPlan>> {
+        let demote = |class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>| {
+            Self::store_call_builtin_cache_entry(
+                code,
+                call_site,
+                CallBuiltinCacheEntry::ClassAfterPrimitiveMiss(Rc::downgrade(class)),
+            );
+        };
+        match Self::probe_builtin_call_cache(code, call_site, function, None) {
+            BuiltinCallProbe::PlainClass(plan) => {
+                if plan.is_current(class) {
+                    return Some(plan);
+                }
+                let Some(fresh) = self.resolve_plain_class_plan(class) else {
+                    demote(class);
+                    return None;
+                };
+                if plan.refresh_from(&fresh) {
+                    return Some(plan);
+                }
+                let fresh = Rc::new(fresh);
+                Self::store_call_builtin_cache_entry(
+                    code,
+                    call_site,
+                    CallBuiltinCacheEntry::PlainClass(Rc::clone(&fresh)),
+                );
+                Some(fresh)
+            }
+            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::FirstClass) => {
+                // A primitive class (`dict(a=1)`) is constructed by its own
+                // dispatcher on the generic path.
+                if super::primitive_class_dispatch(class).is_none()
+                    && let Some(plan) = self.resolve_plain_class_plan(class)
+                {
+                    let plan = Rc::new(plan);
+                    Self::store_call_builtin_cache_entry(
+                        code,
+                        call_site,
+                        CallBuiltinCacheEntry::PlainClass(Rc::clone(&plan)),
+                    );
+                    return Some(plan);
+                }
+                demote(class);
+                None
+            }
+            // A negative entry for this class, or a polymorphic site.
+            _ => None,
+        }
+    }
 }
 
 #[inline]
