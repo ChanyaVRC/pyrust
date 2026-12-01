@@ -613,6 +613,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| email_policy::native_doc(registry_key))
         .or_else(|| email_message::native_doc(registry_key))
         .or_else(|| email_parser::native_doc(registry_key))
+        .or_else(|| email::native_doc(registry_key))
         .or_else(|| datetime::native_doc(registry_key))
         .or_else(|| http_client::native_doc(registry_key))
         .or_else(|| http_server::native_doc(registry_key))
@@ -630,6 +631,7 @@ pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Val
         .or_else(|| email_policy::native_attr(registry_key, name))
         .or_else(|| email_message::native_attr(registry_key, name))
         .or_else(|| email_parser::native_attr(registry_key, name))
+        .or_else(|| email::native_attr(registry_key, name))
 }
 
 pyrust_builtin_modules! {
@@ -1059,6 +1061,7 @@ pyrust_builtin_modules! {
     // in `email_policybase.rs` and `email_policy.rs` (no `@inject`).
     // `email.message` (issue #3620) is 100% native Rust in `email_message.rs`.
     // `email.parser` (issue #3621) is 100% native Rust in `email_parser.rs`.
+    // `email` package root (issue #3622) is 100% native Rust in `email.rs` (no `@inject`).
     // `email.utils` and `email._parseaddr` (issue #3610) are 100% native Rust
     // in `email_utils.rs` and `email_parseaddr.rs` (no `@inject`).
     "email.errors" as email_errors,
@@ -1087,7 +1090,7 @@ pyrust_builtin_modules! {
     "email.policy" as email_policy,
     "email.message" as email_message,
     "email.parser" as email_parser,
-    email @inject,
+    email,
     mailbox,
     mimetypes,
     // `pyexpat`, `xml.parsers.expat`, `xml.sax.*`, `xml.dom.*`, and
