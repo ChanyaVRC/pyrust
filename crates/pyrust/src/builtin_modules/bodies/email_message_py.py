@@ -7,11 +7,10 @@ import sys
 import time
 from io import BytesIO, StringIO
 
-from email import policy as _policy
 from email import utils
 from email.charset import Charset
 from email.errors import HeaderParseError
-from email.policy import compat32
+from email._policybase import compat32
 
 __all__ = ["Message", "EmailMessage"]
 
@@ -796,7 +795,8 @@ class MIMEPart(Message):
 
     def __init__(self, policy=None):
         if policy is None:
-            policy = _policy.default
+            from email.policy import default
+            policy = default
         super().__init__(policy)
 
     def as_string(self, unixfrom=False, maxheaderlen=None, policy=None):

@@ -3,7 +3,7 @@
 from io import StringIO
 
 from email.feedparser import BytesFeedParser, FeedParser
-from email.policy import compat32
+from email._policybase import compat32
 
 __all__ = [
     "Parser",

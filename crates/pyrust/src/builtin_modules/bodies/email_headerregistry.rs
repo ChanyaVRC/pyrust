@@ -902,8 +902,14 @@ pyrust_module! {
         ) -> Result<Value> {
             let name = _interp.get_attr(self_val.0, "name")?;
             let val_str = super::email_errors::py_str(_interp, self_val.0)?;
-            let fold_fn = _interp.get_attr(&policy.0, "fold")?;
-            call_pos(_interp, fold_fn, &[name, Value::string(val_str)])
+            // PyRust has no `email._header_value_parser`: the header text is
+            // folded by the helper `EmailPolicy._fold` also uses.
+            crate::builtin_modules::email_policy::fold::fold_header_value(
+                _interp,
+                &name,
+                &Value::string(val_str),
+                &policy.0,
+            )
         }
     }
 
