@@ -409,6 +409,7 @@ macro_rules! pyrust_builtin_modules {
                 "encodings.punycode" => return encodings_punycode::post_load_init(interp, module),
                 "encodings.idna" => return encodings_idna::post_load_init(interp, module),
                 "_compression" => return _compression::post_load_init(interp, module),
+                "logging" => return logging::post_load_init(interp, module),
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
                 "json" => return json::post_load_init(interp, module),
@@ -632,6 +633,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| zoneinfo::native_doc(registry_key))
         .or_else(|| ast::native_doc(registry_key))
         .or_else(|| sqlite3::native_doc(registry_key))
+        .or_else(|| logging::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -890,13 +892,13 @@ pyrust_builtin_modules! {
     _markupbase,
     "html.parser" as html_parser,
     html,
-    // `logging` (issue #3151): Python 3.12 standard logging facility —
-    // levels, `Logger`/`Manager`/`PlaceHolder`/`LoggerAdapter`, `LogRecord`,
-    // `Handler`/`StreamHandler`/`FileHandler`/`NullHandler`/`lastResort`,
-    // `Formatter` (`%`, `{`, `$` styles)/`BufferingFormatter`, `Filter`,
-    // `basicConfig`, and `captureWarnings` — injected from `logging_py.py`
-    // backed by a real `std::fs::File` stream helper in `logging.rs`.
-    logging @inject,
+    // `logging` (issues #3151, #3662): 100% native Rust port of CPython 3.12.3
+    // `Lib/logging/__init__.py` — levels, `Logger`/`Manager`/`PlaceHolder`/
+    // `LoggerAdapter`, `LogRecord`, `Handler`/`StreamHandler`/`FileHandler`/
+    // `NullHandler`/`lastResort`, `Formatter` (`%`, `{`, `$` styles)/
+    // `BufferingFormatter`, `Filter`, `basicConfig`, and `captureWarnings`
+    // in `logging.rs` (+ `logging/`), with no `@inject`.
+    logging,
     // `unittest` (issue #3153): Python 3.12 unit testing framework (`TestCase`,
     // `FunctionTestCase`, `IsolatedAsyncioTestCase`, `TestSuite`, `TestLoader`,
     // `TestResult`, `TextTestResult`, `TextTestRunner`, `TestProgram`/`main`,
