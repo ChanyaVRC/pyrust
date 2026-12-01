@@ -208,6 +208,55 @@ impl PyDict {
         dict
     }
 
+    /// Largest retained entry capacity for which a dropped dict body is parked
+    /// on the thread-local recycle list instead of being freed.
+    pub const RECYCLE_MAX_ENTRY_CAPACITY: usize = 8;
+
+    /// Drop every entry and restore the freshly-constructed (capacity 0)
+    /// metadata while keeping the small backing allocation for reuse by
+    /// [`Self::reinit_with_known_key_kind`]. Returns `false`, touching
+    /// nothing, when the storage is too large to be worth retaining.
+    pub fn reset_for_recycle(&mut self) -> bool {
+        if self.entries.capacity() > Self::RECYCLE_MAX_ENTRY_CAPACITY {
+            return false;
+        }
+        self.entries.clear();
+        self.live_object_key_count = 0;
+        self.live_dynamic_key_count = 0;
+        self.structural_version = 0;
+        self.python_hash_index = None;
+        self.python_hash_mutation_journal = None;
+        self.python_hash_initial_table_size = 0;
+        self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
+        self.python_key_table_kind = DictKeyTableKind::Unicode;
+        true
+    }
+
+    /// Re-initialise a recycled empty dict exactly like
+    /// [`Self::with_capacity_and_known_key_kind`], reusing its entry storage.
+    pub fn reinit_with_known_key_kind(&mut self, capacity: usize, unicode_only: bool) {
+        debug_assert!(self.entries.is_empty());
+        self.entries.reserve(capacity);
+        self.python_hash_initial_table_size =
+            DictPythonHashIndex::table_size_for_capacity(capacity);
+        let initial_kind = if capacity == 0 {
+            DictKeyTableKind::Unicode
+        } else {
+            DictKeyTableKind::Unknown
+        };
+        self.python_hash_initial_table_kind = initial_kind;
+        self.python_key_table_kind = initial_kind;
+        if capacity > dict_probe_usable_fraction(8) {
+            let kind = if unicode_only {
+                DictKeyTableKind::Unicode
+            } else {
+                DictKeyTableKind::General
+            };
+            self.python_hash_initial_table_kind = kind;
+            self.python_key_table_kind = kind;
+        }
+    }
+
     /// Construct the destination used by CPython's exact dict/set
     /// `_PyDict_FromKeys` shortcuts. Unlike general presizing, that path calls
     /// `dictresize(estimate_log2_keysize(n))` even for tiny inputs (so sizes

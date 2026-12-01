@@ -40,14 +40,18 @@
 //!   thread exit with zero cross-thread contention.
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-use crate::object_model::{STR_SLICE_LAYOUT_SIZE, opaque_layout};
+use crate::object_model::{PyDict, STR_SLICE_LAYOUT_SIZE, opaque_layout};
 
 pub(crate) type FreeListState = (*mut u8, usize);
 
 /// Bounded capacity (in 32-byte blocks) of the per-thread string-slice pool.
 pub(crate) const POOL_B_CAP: usize = 64;
+
+/// Bounded number of empty dict bodies parked per thread (#3589).
+pub(crate) const POOL_DICT_CAP: usize = 32;
 
 /// Bounded capacity (in `OpaqueSlot` slabs) of the per-thread opaque-value pool (#281).
 pub(crate) const POOL_OPAQUE_CAP: usize = 128;
@@ -181,6 +185,10 @@ thread_local! {
     /// `Value` drops.
     static POOL_OPAQUE: PoolOpaque = const { PoolOpaque::new() };
 
+    /// Empty, uniquely owned `Rc<RefCell<PyDict>>` bodies (with their small
+    /// entry storage) recycled from dropped dicts (#3589).
+    static POOL_DICT: RefCell<Vec<Rc<RefCell<PyDict>>>> = const { RefCell::new(Vec::new()) };
+
     /// Test-only counter of `pool_opaque_alloc` calls on the current thread so
     /// tests can assert zero slab allocations across repeated cache hits.
     #[cfg(test)]
@@ -274,6 +282,36 @@ pub(crate) unsafe fn pool_opaque_dealloc(ptr: *mut u8) {
     }
 }
 
+/// Park a dropped dict's body for reuse. The caller guarantees `body` is the
+/// only strong reference and that no `Weak` to it exists. Entries are dropped
+/// here, with no pool borrow held, so a re-entrant drop can recycle freely.
+pub(crate) fn pool_dict_recycle(body: Rc<RefCell<PyDict>>) {
+    let reusable = match body.try_borrow_mut() {
+        Ok(mut dict) => dict.reset_for_recycle(),
+        Err(_) => false,
+    };
+    if !reusable {
+        return;
+    }
+    // A destroyed TLS key simply drops `body` (the closure never runs).
+    let _ = POOL_DICT.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_DICT_CAP
+        {
+            pool.push(body);
+        }
+    });
+}
+
+/// Pop a recycled empty dict body, if any.
+#[inline]
+pub(crate) fn pool_dict_take() -> Option<Rc<RefCell<PyDict>>> {
+    POOL_DICT
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 pub(crate) fn pool_b_len() -> usize {
     POOL_B.with(|pool| pool.0.get().1)
@@ -282,6 +320,11 @@ pub(crate) fn pool_b_len() -> usize {
 #[cfg(test)]
 pub(crate) fn pool_opaque_len() -> usize {
     POOL_OPAQUE.with(|pool| pool.0.get().1)
+}
+
+#[cfg(test)]
+pub(crate) fn pool_dict_len() -> usize {
+    POOL_DICT.with(|pool| pool.borrow().len())
 }
 
 #[cfg(test)]
@@ -386,5 +429,65 @@ mod tests {
         let empty = Cell::new((std::ptr::null_mut(), 0));
         assert_eq!(unsafe { drain_free_list(&empty, pool_b_layout()) }, 0);
         assert_eq!(empty.get(), (std::ptr::null_mut(), 0));
+    }
+    fn small_dict(unicode_only: bool, keys: &[&str]) -> crate::Value {
+        crate::Value::dict_presized_with::<()>(keys.len(), unicode_only, |dict| {
+            for (i, key) in keys.iter().enumerate() {
+                dict.insert(
+                    crate::PyKey::Str(crate::Value::string(key)),
+                    crate::Value::int(i as i64),
+                );
+            }
+            Ok(())
+        })
+        .expect("infallible fill")
+    }
+
+    #[test]
+    fn dict_body_recycles_and_reinitialises_like_a_fresh_dict() {
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_dict_len(), 0);
+            let d = small_dict(true, &["a", "b"]);
+            let alias = d.clone();
+            drop(d);
+            // A live alias keeps the body out of the pool.
+            assert_eq!(super::pool_dict_len(), 0);
+            drop(alias);
+            assert_eq!(super::pool_dict_len(), 1);
+
+            let reused = crate::Value::dict_presized_with::<()>(0, true, |_| Ok(()))
+                .expect("infallible fill");
+            assert_eq!(super::pool_dict_len(), 0);
+            reused
+                .dict_with(|dict| {
+                    assert!(dict.is_empty());
+                    assert_eq!(dict.structural_version(), 0);
+                    assert!(!dict.may_have_object_key());
+                    assert!(!dict.has_python_hash_index());
+                })
+                .expect("dict");
+        })
+        .join()
+        .expect("dict recycle test thread");
+    }
+
+    #[test]
+    fn dict_pool_is_bounded_and_skips_large_bodies() {
+        std::thread::spawn(|| {
+            let dicts: Vec<crate::Value> = (0..super::POOL_DICT_CAP + 4)
+                .map(|_| small_dict(true, &["a"]))
+                .collect();
+            drop(dicts);
+            assert_eq!(super::pool_dict_len(), super::POOL_DICT_CAP);
+
+            // Drain, then a dict that outgrew the retention limit is freed.
+            while super::pool_dict_take().is_some() {}
+            let big = crate::Value::dict_presized_with::<()>(64, true, |_| Ok(()))
+                .expect("infallible fill");
+            drop(big);
+            assert_eq!(super::pool_dict_len(), 0);
+        })
+        .join()
+        .expect("dict pool bound test thread");
     }
 }

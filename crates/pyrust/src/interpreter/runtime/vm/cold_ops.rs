@@ -193,10 +193,6 @@ impl Interpreter {
             Insn::BuildSlice(dst, base) => {
                 regs[*dst as usize] = Self::exec_build_slice(regs, *base, num_locals)?;
             }
-            Insn::BuildDict(dst, base, n, key_kind_hint) => {
-                regs[*dst as usize] =
-                    self.exec_build_dict(regs, *base, *n, *key_kind_hint, num_locals)?;
-            }
             Insn::SetAdd(set_reg, val_reg) => {
                 self.exec_set_add(regs, *set_reg, *val_reg, num_locals)?;
             }
@@ -332,12 +328,13 @@ impl Interpreter {
         num_locals: crate::bytecode::Reg,
     ) -> Result<Value> {
         let src_val = vm_read(regs, src, num_locals)?;
-        let mut dict = pyrust_core::PyDict::default();
         let cap = dict_reserve_hint(&src_val, Self::dict_view_backing_len(&src_val));
-        if cap != 0 {
-            dict.reserve_entry_storage(cap);
-        }
-        Ok(Value::dict(dict))
+        Value::dict_presized_with(0, true, |dict| {
+            if cap != 0 {
+                dict.reserve_entry_storage(cap);
+            }
+            Ok(())
+        })
     }
 
     fn exec_build_tuple(

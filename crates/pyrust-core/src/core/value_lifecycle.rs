@@ -138,7 +138,19 @@ impl Drop for Value {
                 if drop_hooks_active() {
                     notify_opaque_slot_dropping(ptr);
                 }
+                // A uniquely owned dict body is parked for reuse rather than
+                // freed (#3589). `Weak` handles (mutation tracking) forbid it,
+                // so a stale upgrade can never reach a recycled body.
+                let recyclable = match &*std::ptr::addr_of!((*ptr).value).cast::<Opaque>() {
+                    Opaque::Dict(rc) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
+                        Some(Rc::clone(rc))
+                    }
+                    _ => None,
+                };
                 std::ptr::drop_in_place(std::ptr::addr_of_mut!((*ptr).value).cast::<Opaque>());
+                if let Some(body) = recyclable {
+                    pool_dict_recycle(body);
+                }
                 let weak = (*ptr).weak.get();
                 debug_assert!(weak > 0, "opaque slot missing implicit weak reference");
                 if weak == 1 {

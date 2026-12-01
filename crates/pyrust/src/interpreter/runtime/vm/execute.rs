@@ -847,6 +847,10 @@ impl Interpreter {
                         continue 'vm;
                     }
                 }
+                Insn::BuildDict(dst, base, n, key_kind_hint) => {
+                    regs[*dst as usize] =
+                        vm_try!(self.exec_build_dict(&regs, *base, *n, *key_kind_hint, num_locals));
+                }
                 Insn::CheckLocal(reg, name_idx) => {
                     let name = pool_get!(code.names, *name_idx, "name");
                     vm_try!(self.check_local_binding(&regs[*reg as usize], name));
