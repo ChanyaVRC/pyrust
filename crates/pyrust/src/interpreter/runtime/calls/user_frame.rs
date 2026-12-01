@@ -180,6 +180,83 @@ impl Interpreter {
         self.run_bound_user_frame_inline(function, code, regs, cells)
     }
 
+    /// Native keyword-call bind against a borrowed site plan (#2382 / #3591).
+    ///
+    /// Binds `recv` (when present) to param 0, the `npos_args` positionals in
+    /// `regs[args_base..]` to the following params, each keyword value (the
+    /// registers right after the positionals) to its `plan.slots` param, and
+    /// every `plan.omitted` param from its default. Reads the plan in place, so
+    /// the caller holds the site cache's borrow only for this bind and drops it
+    /// before running the frame with [`Self::run_kw_plan_frame`].
+    ///
+    /// The caller validated the plan for this callee prototype and call shape,
+    /// so no per-call diagnostic is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_user_function_kw_plan(
+        function: &Rc<UserFunction>,
+        code: &crate::bytecode::FnCode,
+        recv: Option<Value>,
+        regs: &RegSlice,
+        args_base: crate::bytecode::Reg,
+        npos_args: usize,
+        num_locals: crate::bytecode::Reg,
+        plan: &crate::bytecode::KwCallSimpleCache,
+    ) -> Result<(RegsBuf, CellsBuf)> {
+        let num_regs = code.num_regs as usize;
+        let mut frame_regs: RegsBuf = smallvec![Value::unset(); num_regs];
+        let cells = allocate_frame_cells(code, &function.closure_cells);
+        let first_arg = usize::from(recv.is_some());
+        if let Some(recv) = recv {
+            bind_param_direct(function, num_regs, &mut frame_regs, &cells, 0, recv)?;
+        }
+        for i in 0..npos_args {
+            let val = vm_read(regs, args_base + i as u32, num_locals)?;
+            bind_param_direct(
+                function,
+                num_regs,
+                &mut frame_regs,
+                &cells,
+                first_arg + i,
+                val,
+            )?;
+        }
+        let kw_base = args_base + npos_args as u32;
+        for (i, &slot) in plan.slots.iter().enumerate() {
+            let val = vm_read(regs, kw_base + i as u32, num_locals)?;
+            bind_param_direct(
+                function,
+                num_regs,
+                &mut frame_regs,
+                &cells,
+                slot as usize,
+                val,
+            )?;
+        }
+        for &pi in &plan.omitted {
+            let pi = pi as usize;
+            let default = if function.params[pi].is_keyword_only {
+                function.kwonly_default(pi)
+            } else {
+                function.positional_default(pi)
+            };
+            if let Some(d) = default {
+                bind_param_direct(function, num_regs, &mut frame_regs, &cells, pi, d)?;
+            }
+        }
+        Ok((frame_regs, cells))
+    }
+
+    /// Run a frame bound by [`Self::bind_user_function_kw_plan`].
+    pub(super) fn run_kw_plan_frame(
+        &mut self,
+        function: &Rc<UserFunction>,
+        code: &Rc<crate::bytecode::FnCode>,
+        regs: &mut RegsBuf,
+        cells: &mut CellsBuf,
+    ) -> Result<Value> {
+        self.run_bound_user_frame(function, code, regs, cells)
+    }
+
     /// Keyword-call fast bind (#2382).  Binds `npos` positional values
     /// (`pos[0..npos]`) into the leading parameters and each keyword value
     /// (`kw[i]`) into the parameter slot `slots[i]`, fills defaults for any

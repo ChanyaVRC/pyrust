@@ -731,6 +731,12 @@ impl Interpreter {
                     regs[*dst as usize] = vm_try!(r);
                 }
 
+                // Keyword calls on the trampoline through the site's keyword
+                // plan (#3591). One out-of-line call keeps the loop small.
+                Insn::CallKw { .. } | Insn::CallMethodKw(_) => {
+                    tramp_finish!(self.vm_exec_keyword_call(code, insn, &mut unwind_state!()));
+                }
+
                 // Fused zero-argument `super().name(...)` (#3424).
                 Insn::LoadSuperMethod {
                     func,

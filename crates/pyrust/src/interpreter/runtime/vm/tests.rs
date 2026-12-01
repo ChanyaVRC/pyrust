@@ -2051,6 +2051,97 @@ dropped_count = len(dropped)
         );
     }
 
+    /// #3591: keyword calls to a plain function (`f(a=1)`), a keyword-only
+    /// callee, a fused method call (`o.m(a=1)`) and a bound method
+    /// (`m = o.m; m(a=1)`) enter the call trampoline once their site's keyword
+    /// plan is cached, bind defaults and keyword-only parameters, and leave
+    /// the arena and frame stack balanced, also after an error unwinds out
+    /// of a keyword-called frame.
+    #[test]
+    fn keyword_calls_run_on_the_call_trampoline() {
+        use super::TRAMP_ARENA_CAPACITY;
+
+        let programs = [
+            r#"
+def f(a, b=10, *, k=5):
+    return a + b + k
+
+out = []
+for v in (1, 2, 3):
+    out.append(f(a=v))
+assert out == [16, 17, 18], out
+"#,
+            r#"
+class P:
+    base = 100
+
+    def m(self, a, b=2):
+        return self.base + a + b
+
+p = P()
+out = []
+for v in (1, 2, 3):
+    out.append(p.m(a=v))
+assert out == [103, 104, 105], out
+"#,
+            r#"
+class P:
+    def m(self, a, *, scale=1):
+        return a * scale
+
+bound = P().m
+out = []
+for v in (1, 2, 3):
+    out.append(bound(a=v, scale=2))
+assert out == [2, 4, 6], out
+"#,
+        ];
+        for source in programs {
+            let mut interp = Interpreter::default();
+            interp
+                .exec_source(source, None, None)
+                .expect("keyword calls must run");
+            assert_eq!(
+                interp.tramp_arena.capacity(),
+                TRAMP_ARENA_CAPACITY,
+                "a cached keyword call must enter the call trampoline:\n{source}"
+            );
+            assert!(interp.tramp_stack.is_empty());
+            assert!(interp.tramp_arena.is_empty());
+        }
+
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+def boom(a, b=0):
+    return a // b
+
+caught = 0
+for v in range(4):
+    try:
+        boom(a=v, b=v % 2)
+    except ZeroDivisionError:
+        caught += 1
+assert caught == 2, caught
+
+def down(n):
+    return down(n=n + 1)
+
+try:
+    down(n=0)
+except RecursionError:
+    caught += 1
+assert caught == 3, caught
+"#,
+                None,
+                None,
+            )
+            .expect("errors out of keyword-called frames must unwind");
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+    }
+
     /// #3377: a callee containing `for` loops runs on the trampoline with its
     /// own iterator slots, and every exit (return, early return out of a live
     /// loop, error unwind, generator-drive unwind) hands the caller's slots

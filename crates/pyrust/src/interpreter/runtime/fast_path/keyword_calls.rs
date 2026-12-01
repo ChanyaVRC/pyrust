@@ -1,16 +1,40 @@
+/// A keyword-call callee's plain Python function and, for a bound method, its
+/// receiver (#3591).
+pub(super) type KwCallUserTarget<'a> = (
+    &'a Rc<pyrust_core::UserFunction>,
+    Option<&'a Rc<std::cell::RefCell<pyrust_core::PyInstance>>>,
+);
+
+/// The plain Python function behind a keyword-call callee (#3591): a `Regular`
+/// `UserFunction`, or a bound method of one (with its receiver). Any other
+/// callee takes the general binder.
+#[inline(always)]
+pub(super) fn kw_call_user_target(callee: &Value) -> Option<KwCallUserTarget<'_>> {
+    match callee.kind() {
+        ValueKind::UserFunction(f) if matches!(f.kind, pyrust_core::UserFunctionKind::Regular) => {
+            Some((f, None))
+        }
+        ValueKind::BoundMethod { function, receiver }
+            if matches!(function.kind, pyrust_core::UserFunctionKind::Regular) =>
+        {
+            Some((function, Some(receiver)))
+        }
+        _ => None,
+    }
+}
+
 impl Interpreter {
-    /// Full body of `Insn::CallKw` (issue #2382).  The args occupy
-    /// `R[func+1 .. func+1+total]`; the trailing `nkw` of them are keyword args
-    /// whose names are the const-pool tuple `consts[kwnames_idx]`.  Returns the
-    /// call result (the dispatch arm writes it back to `R[func]`).
+    /// Full body of `Insn::CallKw` (issue #2382) when the VM trampoline did not
+    /// take the call (#3591).  The args occupy `R[func+1 .. func+1+total]`; the
+    /// trailing `nkw` of them are keyword args whose names are the const-pool
+    /// tuple `consts[kwnames_idx]`.  Returns the call result (the dispatch arm
+    /// writes it back to `R[func]`).
     ///
-    /// A per-call-site cache ([`KwCallCacheEntry`]) records the keyword→param
-    /// slot mapping for a monomorphic, plain-`UserFunction` callee.  On a hit
-    /// (same `param_binds` identity) the keyword values bind straight into their
-    /// slots with no name scan — `call_user_function_kw_cached`.  On a miss the
-    /// general binder (`call_function_expanded`) runs, which owns every
-    /// CPython-parity diagnostic; if that call's shape is *simple* the cache is
-    /// filled, otherwise it is set to `Fallback` (permanent slow path).
+    /// A plain `UserFunction` callee, or a bound method of one, goes through
+    /// the per-call-site keyword plan ([`Self::call_kw_plan_native`]).  Every
+    /// other callee, and a site whose plan does not apply, takes the general
+    /// binder (`call_function_expanded`), which owns every CPython-parity
+    /// diagnostic.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn exec_call_kw(
         &mut self,
@@ -23,142 +47,29 @@ impl Interpreter {
         kwnames_idx: u16,
         num_locals: crate::bytecode::Reg,
     ) -> Result<Value> {
-        use crate::bytecode::{KwCallCacheEntry, KwCallSimpleCache};
         let total = total as u32;
         let nkw = nkw as usize;
         let npos = total as usize - nkw;
         let func_val = vm_read(regs, func, num_locals)?;
 
-        // The fast bind only applies to a plain user function (Regular kind).
-        // Bound methods, classes, builtins, class/static methods, etc. take the
-        // general `call_function_expanded` path below, which handles them all.
-        let user_fn = match func_val.kind() {
-            ValueKind::UserFunction(f)
-                if matches!(f.kind, pyrust_core::UserFunctionKind::Regular) =>
-            {
-                Some(Rc::clone(f))
-            }
-            _ => None,
-        };
-
-        // #2395: bypass kw-call cache when __defaults__ has been overridden; the
-        // cache was built against compile-time defaults and would serve stale values.
-        if let Some(f) = user_fn.filter(|f| f.defaults_override.borrow().is_none()) {
-            let pbptr = Rc::as_ptr(&f.param_binds);
-            // Cache hit?
-            let cached: Option<(u8, smallvec::SmallVec<[u32; 4]>)> = {
-                let cache = code.kwcall_cache.borrow();
-                match cache.get(pc - 1) {
-                    Some(KwCallCacheEntry::Simple(entry))
-                        if entry.param_binds_ptr.as_ptr() == pbptr
-                            && entry.npos as usize == npos =>
-                    {
-                        Some((entry.npos, entry.slots.clone()))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some((_, slots)) = cached {
-                let Some(callee_code) = self.get_or_compile_bytecode(&f) else {
-                    return Err(PyError::runtime(format!("no bytecode for '{}'", f.name)));
-                };
-                // Read the positional and keyword values from their registers.
-                let mut pos_vals: smallvec::SmallVec<[Value; 4]> =
-                    smallvec::SmallVec::with_capacity(npos);
-                for i in 0..npos as u32 {
-                    pos_vals.push(vm_read(regs, func + 1 + i, num_locals)?);
-                }
-                let mut kw_vals: smallvec::SmallVec<[Value; 4]> =
-                    smallvec::SmallVec::with_capacity(nkw);
-                for i in 0..nkw as u32 {
-                    kw_vals.push(vm_read(regs, func + 1 + npos as u32 + i, num_locals)?);
-                }
-                let cur_line = code.line_at(pc - 1);
-                if cur_line != 0 {
-                    self.cold
-                        .call_site_lines
-                        .push((regs.non_null_ptr().as_ptr(), cur_line));
-                }
-                let res = self.call_user_function_kw_cached(
-                    &f,
-                    &callee_code,
-                    npos,
-                    &mut pos_vals.into_iter(),
-                    &slots,
-                    &mut kw_vals.into_iter(),
-                );
-                if cur_line != 0 {
-                    self.cold.call_site_lines.pop();
-                }
-                return res;
-            }
-
-            // Cache empty (or shape changed): try to resolve this call as simple.
-            // Only fill when no slot exists yet — a `Fallback` slot stays permanent.
-            let is_empty = code.kwcall_cache.borrow().get(pc - 1).is_none();
-            if is_empty {
-                let kwnames = match code
-                    .consts
-                    .get(kwnames_idx as usize)
-                    .and_then(|c| c.as_tuple())
-                {
-                    Some(t) => t.to_vec(),
-                    None => {
-                        return Err(PyError::runtime(
-                            "bytecode error: CallKw kwnames is not a tuple".to_string(),
-                        ));
-                    }
-                };
-                match Self::kwcall_resolve_simple(&f, npos, &kwnames) {
-                    Some(slots) => {
-                        code.kwcall_cache.borrow_mut().insert(
-                            pc - 1,
-                            KwCallCacheEntry::Simple(Box::new(KwCallSimpleCache {
-                                param_binds_ptr: Rc::downgrade(&f.param_binds),
-                                npos: npos as u8,
-                                slots: slots.clone(),
-                            })),
-                        );
-                        let Some(callee_code) = self.get_or_compile_bytecode(&f) else {
-                            return Err(PyError::runtime(format!("no bytecode for '{}'", f.name)));
-                        };
-                        let mut pos_vals: smallvec::SmallVec<[Value; 4]> =
-                            smallvec::SmallVec::with_capacity(npos);
-                        for i in 0..npos as u32 {
-                            pos_vals.push(vm_read(regs, func + 1 + i, num_locals)?);
-                        }
-                        let mut kw_vals: smallvec::SmallVec<[Value; 4]> =
-                            smallvec::SmallVec::with_capacity(nkw);
-                        for i in 0..nkw as u32 {
-                            kw_vals.push(vm_read(regs, func + 1 + npos as u32 + i, num_locals)?);
-                        }
-                        let cur_line = code.line_at(pc - 1);
-                        if cur_line != 0 {
-                            self.cold
-                                .call_site_lines
-                                .push((regs.non_null_ptr().as_ptr(), cur_line));
-                        }
-                        let res = self.call_user_function_kw_cached(
-                            &f,
-                            &callee_code,
-                            npos,
-                            &mut pos_vals.into_iter(),
-                            &slots,
-                            &mut kw_vals.into_iter(),
-                        );
-                        if cur_line != 0 {
-                            self.cold.call_site_lines.pop();
-                        }
-                        return res;
-                    }
-                    None => {
-                        // Not simple — permanent fallback to the general binder.
-                        code.kwcall_cache
-                            .borrow_mut()
-                            .insert(pc - 1, KwCallCacheEntry::Fallback);
-                    }
-                }
-            }
+        // #2395: bypass the kw-call cache when `__defaults__` /
+        // `__kwdefaults__` has been overridden; the plan was built against the
+        // compile-time defaults.
+        if let Some((f, recv)) = kw_call_user_target(&func_val)
+            && f.defaults_override.borrow().is_none()
+            && let Some(res) = self.call_kw_plan_native(
+                f,
+                recv.map(|r| Value::py_instance(Rc::clone(r))),
+                regs,
+                func + 1,
+                npos,
+                kwnames_idx,
+                num_locals,
+                code,
+                pc - 1,
+            )
+        {
+            return res;
         }
 
         // Slow path: build an `ExpandedCallArg` buffer (positionals, then named
@@ -218,20 +129,125 @@ impl Interpreter {
         call_result
     }
 
-    /// Full body of `Insn::CallMethodKw` (issue #2392) — a keyword method call
+    /// Native keyword call through the site's keyword plan
+    /// ([`KwCallCacheEntry::Simple`], #2382 / #3591), shared by `Insn::CallKw`
+    /// and `Insn::CallMethodKw`.
+    ///
+    /// `f` is a plain `Regular` function with no `__defaults__` override,
+    /// called with `recv` (a bound method's receiver, bound to param 0), the
+    /// `npos_args` positionals in `regs[args_base..]`, and the keyword values
+    /// right after them, named by `consts[kwnames_idx]`.
+    ///
+    /// A plan matching `f`'s prototype (`param_binds` identity) and the
+    /// effective positional count binds in place under the cache's short
+    /// borrow, with nothing cloned, and then runs the frame natively. An empty
+    /// site is filled once: a simple shape records its plan, anything else pins
+    /// `Fallback`. Returns `None` when the plan does not apply (pinned
+    /// `Fallback`, or a different callee prototype or shape), so the caller
+    /// takes the general binder.
+    #[allow(clippy::too_many_arguments)]
+    fn call_kw_plan_native(
+        &mut self,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Option<Value>,
+        regs: &RegSlice,
+        args_base: crate::bytecode::Reg,
+        npos_args: usize,
+        kwnames_idx: u16,
+        num_locals: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+    ) -> Option<Result<Value>> {
+        use crate::bytecode::KwCallCacheEntry;
+        let eff_npos = npos_args + usize::from(recv.is_some());
+        let pbptr = Rc::as_ptr(&f.param_binds);
+        let plan_matches = |plan: &crate::bytecode::KwCallSimpleCache| {
+            plan.param_binds_ptr.as_ptr() == pbptr && plan.npos as usize == eff_npos
+        };
+        let site_state = match code.kwcall_cache.borrow().get(site_pc) {
+            Some(KwCallCacheEntry::Simple(plan)) => Some(plan_matches(plan)),
+            Some(_) => Some(false),
+            None => None,
+        };
+        match site_state {
+            Some(true) => {}
+            // Pinned `Fallback`, or polymorphic on the callee prototype.
+            Some(false) => return None,
+            None => {
+                let Some(kwnames) = code
+                    .consts
+                    .get(kwnames_idx as usize)
+                    .and_then(|c| c.as_tuple())
+                else {
+                    return Some(Err(PyError::runtime(
+                        "bytecode error: CallKw kwnames is not a tuple".to_string(),
+                    )));
+                };
+                let entry = match Self::kwcall_simple_plan(f, eff_npos, kwnames) {
+                    Some(plan) => KwCallCacheEntry::Simple(Box::new(plan)),
+                    None => KwCallCacheEntry::Fallback,
+                };
+                let simple = matches!(entry, KwCallCacheEntry::Simple(_));
+                code.kwcall_cache.borrow_mut().insert(site_pc, entry);
+                if !simple {
+                    return None;
+                }
+            }
+        }
+        let Some(callee_code) = self.get_or_compile_bytecode(f) else {
+            return Some(Err(PyError::runtime(format!(
+                "no bytecode for '{}'",
+                f.name
+            ))));
+        };
+        let bound = {
+            let cache = code.kwcall_cache.borrow();
+            let Some(KwCallCacheEntry::Simple(plan)) = cache.get(site_pc) else {
+                unreachable!("keyword plan vanished while binding");
+            };
+            Self::bind_user_function_kw_plan(
+                f,
+                &callee_code,
+                recv,
+                regs,
+                args_base,
+                npos_args,
+                num_locals,
+                plan,
+            )
+        };
+        let (mut frame_regs, mut cells) = match bound {
+            Ok(frame) => frame,
+            Err(e) => return Some(Err(e)),
+        };
+        let cur_line = code.line_at(site_pc);
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let res = self.run_kw_plan_frame(f, &callee_code, &mut frame_regs, &mut cells);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        Some(res)
+    }
+
+    /// Full body of `Insn::CallMethodKw` (issue #2392) when the VM trampoline
+    /// did not take the call (#3591) — a keyword method call
     /// `R[obj].name(<pos…>, k=v…)` with no splats.  The receiver is in `R[obj]`;
     /// the `total` argument values live in `R[args_base .. args_base+total]`, the
     /// trailing `nkw` of them being keyword args named by `consts[kwnames_idx]`.
     /// Returns the call result (the dispatch arm writes it back to `R[dst]`).
     ///
-    /// Fast path: a monomorphic inline-cache hit for a plain `Regular`
-    /// `UserFunction` method (the same resolution `Insn::CallMethod` uses) plus a
-    /// per-call-site keyword-shape cache ([`KwCallCacheEntry::Simple`]).  The
+    /// Fast path: `resolved` is the monomorphic inline-cache hit for a plain
+    /// `Regular` `UserFunction` method and its receiver (the same resolution
+    /// `Insn::CallMethod` uses), which the caller already looked up.  The
     /// receiver binds to parameter 0 (so the effective positional count is
-    /// `1 + (total - nkw)`), and the keyword values bind straight into their
-    /// cached slots via the #2382 `call_user_function_kw_cached` — no dict/list
-    /// build, no name scan.  The cache key is `param_binds` identity (shared by
-    /// every closure from one `def`), exactly as for plain `Insn::CallKw`.
+    /// `1 + (total - nkw)`), and the call goes through the site's keyword plan
+    /// ([`Self::call_kw_plan_native`]) — no dict/list build, no name scan.  The
+    /// cache key is `param_binds` identity (shared by every closure from one
+    /// `def`), exactly as for plain `Insn::CallKw`.
     ///
     /// Slow path: a cache miss (first call at the site, polymorphic receiver
     /// class, shadowed attribute, builtin/backing method, or a structurally
@@ -244,127 +260,39 @@ impl Interpreter {
         &mut self,
         regs: &mut RegSlice,
         num_locals: crate::bytecode::Reg,
-        _dst: crate::bytecode::Reg,
         obj: crate::bytecode::Reg,
         name_idx: u16,
         args_base: crate::bytecode::Reg,
         total: u8,
         nkw: u8,
         kwnames_idx: u16,
+        resolved: Option<(
+            Rc<pyrust_core::UserFunction>,
+            Rc<std::cell::RefCell<pyrust_core::PyInstance>>,
+        )>,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
-        use crate::bytecode::{KwCallCacheEntry, KwCallSimpleCache};
         let total = total as u32;
         let nkw = nkw as usize;
         let npos_args = total as usize - nkw;
-        // Effective positionals seen by the callee: receiver fills param 0.
-        let eff_npos = npos_args + 1;
 
-        // Try the inline method cache (same resolution as `Insn::CallMethod`).  A
-        // hit yields a plain `Regular` user method and the resolved receiver.
-        if let Some(method) = code.names.get(name_idx as usize)
-            && let Some((f, recv_rc)) =
-                self.resolve_method_cached(regs, obj, method, code, call_site_pc)
+        // #2395: bypass the kw-call cache when `__defaults__` has been overridden.
+        if let Some((f, recv_rc)) = resolved
+            && f.defaults_override.borrow().is_none()
+            && let Some(res) = self.call_kw_plan_native(
+                &f,
+                Some(Value::py_instance(recv_rc)),
+                regs,
+                args_base,
+                npos_args,
+                kwnames_idx,
+                num_locals,
+                code,
+                call_site_pc,
+            )
         {
-            let pbptr = Rc::as_ptr(&f.param_binds);
-            // Keyword-shape cache hit?
-            let cached: Option<smallvec::SmallVec<[u32; 4]>> = {
-                let cache = code.kwcall_cache.borrow();
-                match cache.get(call_site_pc) {
-                    Some(KwCallCacheEntry::Simple(entry))
-                        if entry.param_binds_ptr.as_ptr() == pbptr
-                            && entry.npos as usize == eff_npos =>
-                    {
-                        Some(entry.slots.clone())
-                    }
-                    _ => None,
-                }
-            };
-
-            // #2395: bypass kw-call cache when __defaults__ has been overridden.
-            let resolved: Option<smallvec::SmallVec<[u32; 4]>> =
-                if f.defaults_override.borrow().is_some() {
-                    None
-                } else if let Some(slots) = cached {
-                    Some(slots)
-                } else if code.kwcall_cache.borrow().get(call_site_pc).is_none() {
-                    // Fill the shape cache once.  The keyword names map to parameters
-                    // *after* the receiver-occupied param 0, so `eff_npos` positionals
-                    // (receiver + plain positionals) fill the leading params.
-                    let kwnames = match code
-                        .consts
-                        .get(kwnames_idx as usize)
-                        .and_then(|c| c.as_tuple())
-                    {
-                        Some(t) => t.to_vec(),
-                        None => {
-                            return Err(PyError::runtime(
-                                "bytecode error: CallMethodKw kwnames is not a tuple".to_string(),
-                            ));
-                        }
-                    };
-                    match Self::kwcall_resolve_simple(&f, eff_npos, &kwnames) {
-                        Some(slots) => {
-                            code.kwcall_cache.borrow_mut().insert(
-                                call_site_pc,
-                                KwCallCacheEntry::Simple(Box::new(KwCallSimpleCache {
-                                    param_binds_ptr: Rc::downgrade(&f.param_binds),
-                                    npos: eff_npos as u8,
-                                    slots: slots.clone(),
-                                })),
-                            );
-                            Some(slots)
-                        }
-                        None => {
-                            // Not simple — permanent fallback to the general binder.
-                            code.kwcall_cache
-                                .borrow_mut()
-                                .insert(call_site_pc, KwCallCacheEntry::Fallback);
-                            None
-                        }
-                    }
-                } else {
-                    // Fallback-pinned (or polymorphic on a non-receiver axis): general path.
-                    None
-                };
-
-            if let Some(slots) = resolved {
-                let Some(callee_code) = self.get_or_compile_bytecode(&f) else {
-                    return Err(PyError::runtime(format!("no bytecode for '{}'", f.name)));
-                };
-                // Positionals seen by the callee: receiver first, then the plain
-                // positional args from the register window.
-                let mut pos_vals: smallvec::SmallVec<[Value; 4]> =
-                    smallvec::SmallVec::with_capacity(eff_npos);
-                pos_vals.push(Value::py_instance(recv_rc));
-                for i in 0..npos_args as u32 {
-                    pos_vals.push(vm_read(regs, args_base + i, num_locals)?);
-                }
-                let mut kw_vals: smallvec::SmallVec<[Value; 4]> =
-                    smallvec::SmallVec::with_capacity(nkw);
-                for i in 0..nkw as u32 {
-                    kw_vals.push(vm_read(regs, args_base + npos_args as u32 + i, num_locals)?);
-                }
-                let cur_line = code.line_at(call_site_pc);
-                if cur_line != 0 {
-                    self.cold
-                        .call_site_lines
-                        .push((regs.non_null_ptr().as_ptr(), cur_line));
-                }
-                let res = self.call_user_function_kw_cached(
-                    &f,
-                    &callee_code,
-                    eff_npos,
-                    &mut pos_vals.into_iter(),
-                    &slots,
-                    &mut kw_vals.into_iter(),
-                );
-                if cur_line != 0 {
-                    self.cold.call_site_lines.pop();
-                }
-                return res;
-            }
+            return res;
         }
 
         // Slow path: materialise the positionals and keyword map, then dispatch
