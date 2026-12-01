@@ -193,6 +193,123 @@ impl Parser {
         }
         error
     }
+
+    /// Narrow `start..end` by stripping redundant outer grouping parentheses
+    /// (e.g. `(1)` -> `1`, `((a, b))` -> `(a, b)`), keeping parentheses that
+    /// form a tuple (`()`, `(a,)`, `(a, b)`) or generator expression
+    /// (`(x for x in y)`), matching CPython's AST expression span (#3436).
+    #[cold]
+    fn strip_grouping_parens(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        while start + 2 < end
+            && matches!(self.tokens.get(start), Some(Token::LParen))
+            && matches!(self.tokens.get(end - 1), Some(Token::RParen))
+        {
+            let mut depth = 0usize;
+            let mut wraps_whole = true;
+            let mut is_tuple_or_genexp = false;
+            for token in &self.tokens[start + 1..end - 1] {
+                match token {
+                    Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                    Token::RParen | Token::RBracket | Token::RBrace => {
+                        if depth == 0 {
+                            wraps_whole = false;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    Token::Comma | Token::For if depth == 0 => {
+                        is_tuple_or_genexp = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !wraps_whole || depth != 0 || is_tuple_or_genexp {
+                break;
+            }
+            start += 1;
+            end -= 1;
+        }
+        (start, end)
+    }
+}
+
+/// Convert a single expression into an augmented-assignment target (`+=`, `-=`,
+/// ...).  Only a name, attribute, subscript, or slice is legal; anything else
+/// raises CPython 3.12's `'<kind>' is an illegal expression for augmented
+/// assignment` SyntaxError at parse time (#3436).
+fn expr_to_augassign_target(expr: &Expr) -> Result<AssignTarget> {
+    match expr {
+        Expr::Var(name, _) if name == "__debug__" => {
+            Err(PyError::parse("cannot assign to __debug__".to_string()))
+        }
+        Expr::Var(name, _) => Ok(AssignTarget::Name(*name)),
+        Expr::Attr {
+            target, name, span, ..
+        } => Ok(AssignTarget::Attr(target.clone(), *name, *span)),
+        Expr::Index { target, index, .. } => Ok(AssignTarget::Index(target.clone(), index.clone())),
+        Expr::Slice {
+            target,
+            lower,
+            upper,
+            step,
+        } => Ok(AssignTarget::Slice {
+            target: target.clone(),
+            lower: lower.clone(),
+            upper: upper.clone(),
+            step: step.clone(),
+        }),
+        other => Err(PyError::parse(format!(
+            "'{}' is an illegal expression for augmented assignment",
+            augassign_expr_name(other)
+        ))),
+    }
+}
+
+fn augassign_expr_name(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::Tuple(_) => "tuple",
+        Expr::List(_) => "list",
+        Expr::Starred(_) => "starred",
+        Expr::None => "None",
+        Expr::Bool(true) => "True",
+        Expr::Bool(false) => "False",
+        Expr::Ellipsis => "ellipsis",
+        Expr::Int(_)
+        | Expr::BigInt(_)
+        | Expr::Float(_)
+        | Expr::Complex(_, _)
+        | Expr::Str(_)
+        | Expr::Bytes(_) => "literal",
+        Expr::FString(_) => "f-string expression",
+        Expr::Call { .. } => "function call",
+        Expr::Dict(_) => "dict literal",
+        Expr::DictComp { .. } => "dict comprehension",
+        Expr::Set(_) => "set display",
+        Expr::SetComp { .. } => "set comprehension",
+        Expr::ListComp { .. } => "list comprehension",
+        Expr::GenExp { .. } => "generator expression",
+        Expr::Lambda { .. } => "lambda",
+        Expr::Ternary { .. } => "conditional expression",
+        Expr::Compare { .. }
+        | Expr::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::In
+                | BinaryOp::NotIn
+                | BinaryOp::Is
+                | BinaryOp::IsNot,
+            ..
+        } => "comparison",
+        Expr::Yield { .. } | Expr::YieldFrom { .. } => "yield expression",
+        Expr::Named { .. } => "named expression",
+        Expr::Await { .. } => "await expression",
+        _ => "expression",
+    }
 }
 
 fn expr_to_assign_target(expr: &Expr) -> Result<AssignTarget> {

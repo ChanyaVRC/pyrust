@@ -574,7 +574,7 @@ impl Parser {
             Ok((out, linenos))
         } else {
             let stmt_lineno = self.current_lineno();
-            let stmts = self.parse_stmt_sequence()?;
+            let stmts = self.parse_simple_stmts()?;
             // Consume the trailing newline (and any blank lines that follow) so
             // that callers can immediately check for continuation keywords such
             // as `except`, `elif`, `else`, and `finally` without needing their

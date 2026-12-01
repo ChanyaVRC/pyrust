@@ -458,6 +458,11 @@ impl Parser {
                 return program_error.unwrap_or_else(|| self.locate_error(item_error));
             }
             if !self.is(&Token::Comma) {
+                if !self.at_line_end()
+                    && let Some(err) = self.maybe_legacy_call_error(item_start)
+                {
+                    return err;
+                }
                 self.skip_newlines();
                 break;
             }
@@ -581,22 +586,126 @@ impl Parser {
         Ok((stmts, linenos))
     }
 
-    fn parse_stmt_sequence(&mut self) -> Result<Vec<Stmt>> {
-        let mut stmts = Vec::new();
-        stmts.extend(self.parse_stmt()?);
-        while self.is(&Token::Semicolon) {
-            self.bump();
-            if self.at_stmt_end() {
-                break;
+    fn starts_compound_stmt(&self) -> bool {
+        match self.current() {
+            Some(
+                Token::At
+                | Token::Def
+                | Token::Class
+                | Token::If
+                | Token::While
+                | Token::For
+                | Token::Try
+                | Token::With,
+            ) => true,
+            Some(Token::Ident(kw)) if kw == "async" => {
+                matches!(self.peek(), Some(Token::Def | Token::For | Token::With))
             }
-            stmts.extend(self.parse_stmt()?);
+            Some(Token::Ident(kw)) if kw == "match" => {
+                self.is_match_stmt() || self.match_missing_block().is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_stmt_sequence(&mut self) -> Result<Vec<Stmt>> {
+        if self.starts_compound_stmt() {
+            return self.parse_compound_stmt();
+        }
+        self.parse_simple_stmts()
+    }
+
+    fn parse_simple_stmts(&mut self) -> Result<Vec<Stmt>> {
+        let mut stmts = Vec::new();
+        loop {
+            let stmt_start = self.pos;
+            stmts.extend(self.parse_simple_stmt()?);
+            if self.is(&Token::Semicolon) {
+                self.bump();
+                if self.at_line_end() {
+                    break;
+                }
+                continue;
+            }
+            if !self.at_line_end() {
+                return Err(self.unexpected_stmt_continuation_error(stmt_start));
+            }
+            break;
         }
         Ok(stmts)
     }
 
+    #[cold]
+    fn unexpected_stmt_continuation_error(&mut self, stmt_start: usize) -> PyError {
+        if let Some(err) = self.maybe_legacy_call_error(stmt_start) {
+            return err;
+        }
+        PyError::parse("invalid syntax".to_string())
+    }
+
+    /// Detect Python 2 `print x` / `exec x` statements when a bare `print` or
+    /// `exec` identifier is immediately followed by an expression on the same
+    /// line, raising CPython 3.12's `Missing parentheses in call to '...'` hint
+    /// anchored across `name .. args` (#3436).
+    #[cold]
+    fn maybe_legacy_call_error(&mut self, stmt_start: usize) -> Option<PyError> {
+        if self.pos != stmt_start + 1 || self.is(&Token::LParen) {
+            return None;
+        }
+        let name = match self.tokens.get(stmt_start) {
+            Some(Token::Ident(kw)) if kw == "print" || kw == "exec" => kw.as_str(),
+            _ => return None,
+        };
+        let saved_pos = self.pos;
+        match self.parse_legacy_call_args() {
+            Ok(()) if self.pos > saved_pos => {
+                let arg_end = self.pos;
+                Some(self.locate_error_at(
+                    PyError::parse(format!(
+                        "Missing parentheses in call to '{name}'. Did you mean {name}(...)?"
+                    )),
+                    stmt_start,
+                    arg_end,
+                ))
+            }
+            Err(err)
+                if err
+                    .syntax_message()
+                    .is_some_and(|m| m.ends_with("was never closed")) =>
+            {
+                Some(self.locate_error(err))
+            }
+            _ => {
+                self.pos = saved_pos;
+                None
+            }
+        }
+    }
+
+    #[cold]
+    fn parse_legacy_call_args(&mut self) -> Result<()> {
+        let first = self.parse_seq_item_no_walrus()?;
+        if !self.is(&Token::Comma) {
+            if matches!(first, Expr::Starred(_)) {
+                return Err(PyError::parse(
+                    "can't use starred expression here".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        while self.is(&Token::Comma) {
+            self.bump();
+            if self.at_stmt_end() {
+                break;
+            }
+            self.parse_seq_item_no_walrus()?;
+        }
+        Ok(())
+    }
+
     // ── Statements ─────────────────────────────────────────────────────────
 
-    fn parse_stmt(&mut self) -> Result<Vec<Stmt>> {
+    fn parse_compound_stmt(&mut self) -> Result<Vec<Stmt>> {
         // Collect decorators before def/class.  CPython 3.12 reports the line
         // of the *first decorator* (not the `def`) as `co_firstlineno` for a
         // decorated function, so capture the `@` line before consuming it
@@ -643,17 +752,10 @@ impl Parser {
             _ if !decorators.is_empty() => Err(PyError::parse(
                 "decorator must be followed by def or class".to_string(),
             )),
-            Some(Token::Global) => Ok(vec![self.parse_global()?]),
-            Some(Token::Nonlocal) => Ok(vec![self.parse_nonlocal()?]),
             Some(Token::If) => Ok(vec![self.parse_if()?]),
             Some(Token::While) => Ok(vec![self.parse_while()?]),
             Some(Token::For) => Ok(vec![self.parse_for(false)?]),
             Some(Token::Try) => Ok(vec![self.parse_try()?]),
-            Some(Token::Raise) => Ok(vec![self.parse_raise()?]),
-            Some(Token::Import) => Ok(vec![self.parse_import()?]),
-            Some(Token::From) => Ok(vec![self.parse_import_from()?]),
-            Some(Token::Del) => Ok(vec![self.parse_del()?]),
-            Some(Token::Assert) => Ok(vec![self.parse_assert()?]),
             Some(Token::With) => Ok(vec![self.parse_with(false)?]),
             // `match` is a soft keyword: `match <expr>:` followed by indented `case` arms.
             Some(Token::Ident(kw)) if kw == "match" && self.is_match_stmt() => {
@@ -662,6 +764,23 @@ impl Parser {
             Some(Token::Ident(kw)) if kw == "match" && self.match_missing_block().is_some() => {
                 Err(self.match_missing_block_error())
             }
+            _ => Err(PyError::parse("invalid syntax".to_string())),
+        }
+    }
+
+    fn parse_simple_stmt(&mut self) -> Result<Vec<Stmt>> {
+        if self.starts_compound_stmt() {
+            return Err(PyError::parse("invalid syntax".to_string()));
+        }
+        match self.current() {
+            Some(Token::Semicolon) => Err(PyError::parse("invalid syntax".to_string())),
+            Some(Token::Global) => Ok(vec![self.parse_global()?]),
+            Some(Token::Nonlocal) => Ok(vec![self.parse_nonlocal()?]),
+            Some(Token::Raise) => Ok(vec![self.parse_raise()?]),
+            Some(Token::Import) => Ok(vec![self.parse_import()?]),
+            Some(Token::From) => Ok(vec![self.parse_import_from()?]),
+            Some(Token::Del) => Ok(vec![self.parse_del()?]),
+            Some(Token::Assert) => Ok(vec![self.parse_assert()?]),
             Some(Token::Indent) => Err(PyError::parse("unexpected indent".to_string())),
             // `type` is a soft keyword (PEP 695): `type <name> = <expr>`.
             // Only treat it as a type alias when followed by an identifier and `=`.
