@@ -206,6 +206,10 @@ impl Interpreter {
                         let (lhs, rhs) = if reverse { (kb, ka) } else { (ka, kb) };
                         lhs.as_str().unwrap_or("").cmp(rhs.as_str().unwrap_or(""))
                     }),
+                    pyrust_core::SortKind::AllFloat => keyed.sort_by(|(ka, _), (kb, _)| {
+                        let (lhs, rhs) = if reverse { (kb, ka) } else { (ka, kb) };
+                        pyrust_core::sort_float_order(lhs, rhs)
+                    }),
                     pyrust_core::SortKind::HasInstance | pyrust_core::SortKind::General => {
                         keyed.sort_by(|(left_key, _), (right_key, _)| {
                             if sort_err.is_some() {
@@ -245,7 +249,9 @@ impl Interpreter {
         }
         if matches!(
             sort_kind,
-            pyrust_core::SortKind::AllInt | pyrust_core::SortKind::AllStr
+            pyrust_core::SortKind::AllInt
+                | pyrust_core::SortKind::AllStr
+                | pyrust_core::SortKind::AllFloat
         ) {
             // Primitive fast path: delegate to builtins with the already-resolved
             // `reverse` bool (issue #2126).  Going through `call("sort", …)` would
