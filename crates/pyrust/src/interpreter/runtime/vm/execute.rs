@@ -300,7 +300,7 @@ impl Interpreter {
                 let epoch = self.cold.safepoint_epoch;
                 if safepoint_epoch != epoch
                     || hooks & VM_HOOK_EVERY_STEP_MASK != 0
-                    || self.vm_safepoint_due(code, pc)
+                    || self.vm_safepoint_due(code, pc, &mut regs)
                 {
                     vm_try!(self.vm_dispatch_step_hooks(
                         code,
