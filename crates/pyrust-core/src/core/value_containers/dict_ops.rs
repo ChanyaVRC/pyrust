@@ -28,20 +28,16 @@ impl Value {
     pub fn dict_with_mut<R>(&self, f: impl FnOnce(&mut PyDict) -> R) -> Option<R> {
         let rc = self.dict_rc()?;
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            let result = {
-                let mut dict = rc.borrow_mut();
-                f(&mut dict)
-            };
+            let (result, module) = mutate_dict(rc, f);
+            notify_module_namespace_if(rc, module);
             crate::environment::notify_namespace_dict_mutation(rc);
             return Some(result);
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        let result = {
-            let mut dict = rc.borrow_mut();
-            f(&mut dict)
-        };
+        let (result, module) = mutate_dict(rc, f);
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
+        notify_module_namespace_if(rc, module);
         crate::environment::notify_namespace_dict_mutation(rc);
         Some(result)
     }
@@ -73,7 +69,8 @@ impl Value {
         }
 
         let mutation_state = active_collection_mutation_state(dict_container_key(rc));
-        rc.borrow_mut().move_index(from, to);
+        let ((), module) = mutate_dict(rc, |dict| dict.move_index(from, to));
+        notify_module_namespace_if(rc, module);
         if let Some(state) = mutation_state {
             state
                 .entry_order
@@ -100,7 +97,8 @@ impl Value {
             None
         };
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            let replaced = rc.borrow_mut().insert(key, value);
+            let (replaced, module) = mutate_dict(rc, |dict| dict.insert(key, value));
+            notify_module_namespace_if(rc, module);
             if let Some(PyKey::Str(key)) = namespace_key.as_ref()
                 && let Some(name) = key.as_str()
             {
@@ -110,8 +108,9 @@ impl Value {
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        let replaced = rc.borrow_mut().insert(key, value);
+        let (replaced, module) = mutate_dict(rc, |dict| dict.insert(key, value));
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
+        notify_module_namespace_if(rc, module);
         if let Some(PyKey::Str(key)) = namespace_key.as_ref()
             && let Some(name) = key.as_str()
         {
@@ -143,19 +142,19 @@ impl Value {
                 "dict_replace_existing receiver is not a dict".to_string(),
             )
         })?;
-        let replaced = {
+        let (old, module) = {
             let mut dict = rc.borrow_mut();
             dict.prepare_python_insert_is_str(key_is_str);
-            if let Some(slot) = dict.get_mut(key) {
-                Some(std::mem::replace(slot, value))
-            } else {
-                return Ok(Err(value));
+            let module = dict.is_module_namespace();
+            match dict.get_mut(key) {
+                Some(slot) => (std::mem::replace(slot, value), module),
+                None => return Ok(Err(value)),
             }
         };
-        let old = replaced.expect("just replaced existing dict value");
         if let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) {
             bump_active_collection_mutation_state(Some(mutation_state), None);
         }
+        notify_module_namespace_if(rc, module);
         if crate::environment::namespace_alias_tracking_active()
             && let Some(name) = str_name
         {
@@ -173,7 +172,8 @@ impl Value {
             )
         })?;
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            let removed = rc.borrow_mut().shift_remove(key);
+            let (removed, module) = mutate_dict(rc, |dict| dict.shift_remove(key));
+            notify_module_namespace_if(rc, module && removed.is_some());
             if removed.is_some()
                 && let PyKey::Str(key) = key
                 && let Some(name) = key.as_str()
@@ -184,8 +184,9 @@ impl Value {
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        let removed = rc.borrow_mut().shift_remove(key);
+        let (removed, module) = mutate_dict(rc, |dict| dict.shift_remove(key));
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
+        notify_module_namespace_if(rc, module && removed.is_some());
         if removed.is_some()
             && let PyKey::Str(key) = key
             && let Some(name) = key.as_str()
@@ -220,28 +221,25 @@ impl Value {
         }
 
         let keys: HashSet<PyKey, FxBuildHasher> = keys.into_iter().collect();
+        let remove = |dict: &mut PyDict| {
+            let old_len = dict.len();
+            dict.retain(|key, _| !keys.contains(key));
+            old_len - dict.len()
+        };
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            let removed = {
-                let mut dict = rc.borrow_mut();
-                let old_len = dict.len();
-                dict.retain(|key, _| !keys.contains(key));
-                old_len - dict.len()
-            };
+            let (removed, module) = mutate_dict(rc, remove);
             if removed != 0 {
+                notify_module_namespace_if(rc, module);
                 crate::environment::notify_namespace_dict_mutation(rc);
             }
             return Ok(removed);
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        let removed = {
-            let mut dict = rc.borrow_mut();
-            let old_len = dict.len();
-            dict.retain(|key, _| !keys.contains(key));
-            old_len - dict.len()
-        };
+        let (removed, module) = mutate_dict(rc, remove);
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
         if removed != 0 {
+            notify_module_namespace_if(rc, module);
             crate::environment::notify_namespace_dict_mutation(rc);
         }
         Ok(removed)
@@ -252,24 +250,25 @@ impl Value {
         let rc = self.dict_rc().ok_or_else(|| {
             PyError::named("TypeError", "dict_clear receiver is not a dict".to_string())
         })?;
+        let clear = |dict: &mut PyDict| {
+            let changed = !dict.is_empty();
+            dict.clear();
+            changed
+        };
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            let changed = {
-                let mut dict = rc.borrow_mut();
-                let changed = !dict.is_empty();
-                dict.clear();
-                changed
-            };
+            let (changed, module) = mutate_dict(rc, clear);
             if changed {
+                notify_module_namespace_if(rc, module);
                 crate::environment::notify_namespace_dict_mutation(rc);
             }
             return Ok(());
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        let changed = !rc.borrow().is_empty();
-        rc.borrow_mut().clear();
+        let (changed, module) = mutate_dict(rc, clear);
         finish_tracked_dict_mutation(mutation_state, before, rc, true);
         if changed {
+            notify_module_namespace_if(rc, module);
             crate::environment::notify_namespace_dict_mutation(rc);
         }
         Ok(())
@@ -300,8 +299,9 @@ impl Value {
             Vec::new()
         };
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
-            rc.borrow_mut().extend(snapshot);
+            let ((), module) = mutate_dict(rc, |dict| dict.extend(snapshot));
             if changed {
+                notify_module_namespace_if(rc, module);
                 for name in &namespace_names {
                     crate::environment::notify_namespace_dict_key_mutation(rc, name);
                 }
@@ -310,13 +310,35 @@ impl Value {
         };
         let mutation_state = Some(mutation_state);
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
-        rc.borrow_mut().extend(snapshot);
+        let ((), module) = mutate_dict(rc, |dict| dict.extend(snapshot));
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
         if changed {
+            notify_module_namespace_if(rc, module);
             for name in &namespace_names {
                 crate::environment::notify_namespace_dict_key_mutation(rc, name);
             }
         }
         Ok(())
+    }
+}
+
+/// Run one storage mutation under the dict's mutable borrow and report, from
+/// the same borrow, whether the dict is an escaped native-module namespace
+/// (#3593). For every other dict this costs one byte test on a field that
+/// shares the already-borrowed cache line.
+#[inline(always)]
+fn mutate_dict<R>(rc: &Rc<RefCell<PyDict>>, f: impl FnOnce(&mut PyDict) -> R) -> (R, bool) {
+    let mut dict = rc.borrow_mut();
+    let result = f(&mut dict);
+    let module = dict.is_module_namespace();
+    (result, module)
+}
+
+/// Advance the owning module's mutation token after a mutation of an escaped
+/// native-module namespace dict. Must run after the dict borrow is released.
+#[inline(always)]
+fn notify_module_namespace_if(rc: &Rc<RefCell<PyDict>>, module: bool) {
+    if module {
+        crate::environment::notify_module_namespace_dict_mutation(rc);
     }
 }

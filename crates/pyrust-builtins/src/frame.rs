@@ -30,7 +30,7 @@ pub struct FrameState {
     /// `f_builtins` provider — the builtins namespace dict (distinct from
     /// `f_globals`), or the builtins module whose live `__dict__` is only
     /// materialized when `f_builtins` is read.  Exposing that dict eagerly
-    /// would permanently disable the module's lookup caches (#3561).
+    /// would materialize every deferred builtin on each frame read (#3561).
     pub builtins: Value,
     /// `f_lasti` — last executed bytecode offset (`-1` if not yet started).
     pub lasti: i64,

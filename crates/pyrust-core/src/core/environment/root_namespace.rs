@@ -1,7 +1,8 @@
 // Thread-local justification:
-// (a) Why `thread_local!`: Tracks `!Send` `Weak<RootNamespaceState>` owners and
-//     a non-atomic `Cell<bool>` fast-path gate for escaped namespace dicts on
-//     this thread.
+// (a) Why `thread_local!`: Tracks `!Send` `Weak<RootNamespaceState>` owners,
+//     `!Send` weak native-module namespace dicts with their `Rc`-based
+//     mutation tokens, and a non-atomic `Cell<bool>` fast-path gate for
+//     escaped namespace dicts on this thread.
 // (b) Multi-interpreter / multi-threaded impact: Multiple interpreters on one
 //     thread share monotonic namespace ids and an address-keyed weak alias map
 //     (no cross-interpreter state bleed); separate threads are fully isolated.
@@ -16,6 +17,24 @@ crate::gil_local! {
     /// Ordinary dictionaries pay only this branch until a namespace mapping
     /// has actually escaped on the current GIL group.
     static HAS_NAMESPACE_ALIASES: Cell<bool> = const { Cell::new(false) };
+    /// Live namespace dicts of native modules (`builtins`, `sys`,
+    /// `types.ModuleType` instances, ...) whose `__dict__` escaped to Python
+    /// code, each paired with its module's mutation token (#3593). Consulted
+    /// only for a dict flagged by `PyDict::is_module_namespace`, so ordinary
+    /// dictionaries never reach it; only a handful of modules are ever
+    /// exposed, so a linear scan beats a hashed lookup.
+    static MODULE_NAMESPACE_ALIASES: RefCell<Vec<ModuleNamespaceAlias>> =
+        RefCell::new(Vec::new());
+}
+
+/// One escaped native-module namespace dict (#3593).
+///
+/// The weak handle pins the dict's allocation, so its address cannot be
+/// reused by another dict while this entry exists: pointer equality is an
+/// exact identity test.
+struct ModuleNamespaceAlias {
+    dict: Weak<RefCell<PyDict>>,
+    state: ModuleMutationState,
 }
 
 fn fresh_root_namespace_id() -> u64 {
@@ -539,4 +558,61 @@ pub(crate) fn notify_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
         return;
     }
     notify_namespace_dict_mutation_slow(dict);
+}
+
+/// Track mutations of a native module's escaped live namespace dict (#3593).
+///
+/// Flags the dict so that from now on every mutation through any alias —
+/// `d[k] = v`, `del d[k]`, `update`, `clear`, `pop`, `popitem`, `setdefault`,
+/// `|=`, ... — advances `state` at the dictionary storage boundary, whatever
+/// the key type. Module-backed caches such as the builtin `LoadGlobal` cache
+/// therefore stay enabled while the dict is only read, and miss immediately
+/// after it changes. Registering the same dict again is a no-op.
+pub(crate) fn register_module_namespace_alias(namespace: &Value, state: &ModuleMutationState) {
+    let Some(dict) = namespace.get_dict_rc() else {
+        return;
+    };
+    MODULE_NAMESPACE_ALIASES.with(|aliases| {
+        let mut aliases = aliases.borrow_mut();
+        if aliases
+            .iter()
+            .any(|alias| std::ptr::eq(alias.dict.as_ptr(), Rc::as_ptr(dict)))
+        {
+            return;
+        }
+        aliases.retain(|alias| alias.dict.strong_count() != 0);
+        aliases.push(ModuleNamespaceAlias {
+            dict: Rc::downgrade(dict),
+            state: state.clone(),
+        });
+    });
+    dict.borrow_mut().mark_module_namespace();
+}
+
+/// Advance the mutation token of every native module whose escaped namespace
+/// is `dict`, a dict flagged by `PyDict::is_module_namespace` (#3593). Called
+/// only after the mutable dictionary borrow has been dropped.
+#[cold]
+#[inline(never)]
+pub(crate) fn notify_module_namespace_dict_mutation(dict: &Rc<RefCell<PyDict>>) {
+    let _ = MODULE_NAMESPACE_ALIASES.try_with(|aliases| {
+        let aliases = aliases.borrow();
+        for alias in aliases.iter() {
+            if std::ptr::eq(alias.dict.as_ptr(), Rc::as_ptr(dict)) {
+                alias.state.bump();
+            }
+        }
+    });
+}
+
+/// Number of live registered native-module namespace dicts, for tests.
+#[cfg(test)]
+pub(crate) fn live_module_namespace_alias_count() -> usize {
+    MODULE_NAMESPACE_ALIASES.with(|aliases| {
+        aliases
+            .borrow()
+            .iter()
+            .filter(|alias| alias.dict.strong_count() != 0)
+            .count()
+    })
 }

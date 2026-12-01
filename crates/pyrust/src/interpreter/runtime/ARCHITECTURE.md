@@ -156,6 +156,17 @@ namespace and hides which domain a caller depends on.
     generations its cache-interest masks require and updates its own mirrors,
     so the report skips that root and still reaches every other root that
     aliases the dictionary.
+    A native module's live namespace dictionary (`builtins.__dict__`,
+    `vars(sys)`, `frame.f_builtins`, a `types.ModuleType` instance's
+    `__dict__`) uses the same boundary once it is handed to Python
+    (`PyModule::track_live_namespace_alias`): the dict is flagged in its own
+    storage (`PyDict::is_module_namespace`), and every mutation of it,
+    whatever the key type and including owner writes, advances the module's
+    `ModuleMutationState`. Exposure therefore no longer saturates that
+    generation, the builtin `LoadGlobal` cache survives a read-only
+    `vars(builtins)`, and ordinary dicts pay only a one-byte flag test under
+    their existing mutable borrow — the thread-wide alias gate stays off
+    (#3593).
 27. A live script frame registers its fast-local layout with the root namespace
     through an RAII mirror guard. The root advances a non-wrapping mirror epoch
     whenever that stack changes. A global-cache entry may retain weak layout

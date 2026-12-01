@@ -5,9 +5,9 @@
 /// A module provider is stored as the module itself: the frame object only
 /// upgrades it to its live `__dict__` when Python code actually reads
 /// `f_builtins`.  Materializing it eagerly here would hand out a live alias
-/// of `builtins.__dict__` — permanently disabling the builtin `LoadGlobal`
-/// cache — every time `sys._getframe()`, `inspect`, `traceback`, `logging`,
-/// or `typing.TypeVar()` builds a frame object (#3561).
+/// of `builtins.__dict__` every time `sys._getframe()`, `inspect`,
+/// `traceback`, `logging`, or `typing.TypeVar()` builds a frame object
+/// (#3561), materializing every deferred builtin for no reason.
 pub(super) fn frame_builtins_for_globals(globals: &Value) -> Value {
     let provider = globals
         .as_dict()

@@ -127,17 +127,19 @@ impl Interpreter {
 
         // Native modules that already hold a live namespace (`sys`,
         // `types.ModuleType` instances, or built-in modules upgraded on first
-        // `__dict__` read) return their exact backing dict.  Saturate the
-        // mutation token whenever an alias is exposed so caches never observe
-        // stale values after direct dict mutation (#2970).  Handing the dict
-        // out also materializes any still-deferred attribute into it first.
+        // `__dict__` read) return their exact backing dict.  The exposed dict
+        // is registered for storage-boundary tracking, so every direct dict
+        // mutation advances the module's mutation token and caches never
+        // observe stale values (#2970), while a read-only alias leaves them
+        // enabled (#3593).  Handing the dict out also materializes any
+        // still-deferred attribute into it first.
         if name == "__dict__"
             && let Some(namespace) = live_namespace
         {
             if module.borrow().has_pending_lazy_attrs() {
                 return Ok(module.borrow_mut().attach_live_namespace_with_dunders());
             }
-            module.borrow().disable_cache();
+            module.borrow().track_live_namespace_alias();
             return Ok(namespace);
         }
 

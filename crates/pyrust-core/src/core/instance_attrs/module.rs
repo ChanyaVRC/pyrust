@@ -200,9 +200,12 @@ pub struct PyModule {
     ///
     /// Built-in modules that never expose `__dict__` retain the compact direct
     /// `attrs` fast path and keep equality-based caches enabled.  First access
-    /// to `__dict__` lazily upgrades to this live dictionary and saturates
-    /// `mutation_state`, so direct dictionary writes and attribute access share
-    /// one authoritative backing without slowing down hot unexposed modules.
+    /// to `__dict__` lazily upgrades to this live dictionary, so direct
+    /// dictionary writes and attribute access share one authoritative backing
+    /// without slowing down hot unexposed modules.  Once handed to Python the
+    /// dictionary is tracked at the storage boundary: each mutation through any
+    /// alias advances `mutation_state`, and reads alone keep caches enabled
+    /// (#3593).
     live_namespace: Option<Value>,
     /// Boxed so the built-in-module common case pays only one nullable pointer
     /// and continues to use its existing direct `attrs` fast path.
@@ -420,6 +423,7 @@ impl PyModule {
     pub fn exposed_live_namespace(&mut self) -> Option<Value> {
         self.live_namespace.as_ref()?;
         self.materialize_lazy_attrs();
+        self.track_live_namespace_alias();
         self.live_namespace.clone()
     }
 
@@ -431,15 +435,19 @@ impl PyModule {
     /// `__package__`, `__loader__`, `__spec__`) at the head in CPython's order,
     /// omitting any slot previously tombstoned via `del`, then extends with all
     /// live attributes in declaration order so rebound slots keep their head
-    /// position (issue #2918 / PR #2969).  Permanently disables equality-based
-    /// caches on `mutation_state` because arbitrary Python aliases to the
-    /// returned dict can now mutate the namespace directly.
+    /// position (issue #2918 / PR #2969).
+    ///
+    /// Arbitrary Python aliases to the returned dict can now mutate the
+    /// namespace directly, so the dict is registered for storage-boundary
+    /// tracking: each such mutation advances `mutation_state`, and
+    /// equality-based caches stay enabled while it is only read (#3593).
     pub fn attach_live_namespace_with_dunders(&mut self) -> Value {
         debug_assert!(self.filesystem_namespace.is_none());
         self.materialize_lazy_attrs();
         if let Some(namespace) = self.live_namespace.as_ref() {
-            self.mutation_state.disable_cache();
-            return namespace.clone();
+            let namespace = namespace.clone();
+            self.track_live_namespace_alias();
+            return namespace;
         }
         let existing = std::mem::take(&mut self.attrs);
         let is_live = |key: &str| !existing.get(key).is_some_and(Value::is_unset);
@@ -468,15 +476,27 @@ impl PyModule {
         );
         let namespace = Value::dict(dict);
         self.live_namespace = Some(namespace.clone());
-        self.mutation_state.disable_cache();
+        // The attributes moved from compact `attrs` into the dict and gained
+        // the dunder head, so caches filled before the upgrade must miss.
+        self.mutation_state.bump();
+        self.track_live_namespace_alias();
         namespace
     }
 
-    /// Permanently disable equality-based caches for this module provider when
-    /// a live `__dict__` alias is handed to Python code.
+    /// Register the live namespace dict, about to be handed to Python code, for
+    /// storage-boundary mutation tracking (#3593).
+    ///
+    /// Every later mutation through any alias of the dict — subscript
+    /// assignment, `del`, `update`, `clear`, `pop`, `popitem`, `setdefault`,
+    /// `|=`, ... — advances `mutation_state`, so caches keyed on it (the
+    /// builtin `LoadGlobal` cache, module attribute caches) stay enabled while
+    /// the dict is only read and miss immediately after it changes. Repeated
+    /// registration is a no-op and advances nothing.
     #[inline]
-    pub fn disable_cache(&self) {
-        self.mutation_state.disable_cache();
+    pub fn track_live_namespace_alias(&self) {
+        if let Some(namespace) = self.live_namespace.as_ref() {
+            crate::environment::register_module_namespace_alias(namespace, &self.mutation_state);
+        }
     }
 
     /// Format `repr(module)`, mirroring CPython's `module_repr` (`<module %R>`
