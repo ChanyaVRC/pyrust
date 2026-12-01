@@ -79,7 +79,7 @@ pyrust_module! {
             let pol = match policy.as_value() {
                 Some(v) if !v.is_none() => v.clone(),
                 _ => {
-                    let pm = _interp.load_module("email.policy")?;
+                    let pm = _interp.load_module("email._policybase")?;
                     _interp.get_attr(&pm, "compat32")?
                 }
             };

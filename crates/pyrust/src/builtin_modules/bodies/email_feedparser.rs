@@ -41,7 +41,7 @@ fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<V
 }
 
 fn default_policy(interp: &mut Interpreter) -> Result<Value> {
-    let policy_mod = interp.load_module("email.policy")?;
+    let policy_mod = interp.load_module("email._policybase")?;
     interp.get_attr(&policy_mod, "compat32")
 }
 
