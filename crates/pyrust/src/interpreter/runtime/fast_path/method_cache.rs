@@ -283,6 +283,7 @@ impl Interpreter {
         // Exact builtin sentinel decoding and backing-storage selection belong
         // to `builtin_methods`; this cache layer delegates through Values and
         // remains independent of concrete Python method names.
+        Self::publish_frame_line_for_builtin(&unbound, code, call_site_pc);
         if let Some(result) =
             self.try_dispatch_cached_builtin_method(&unbound, &inst_rc_clone, args)
         {

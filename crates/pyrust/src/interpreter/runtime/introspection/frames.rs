@@ -270,10 +270,45 @@ fn warns_natively(name: &str) -> bool {
 /// calling line.
 #[inline]
 fn reads_caller_frame(name: &str) -> bool {
-    matches!(
-        name.strip_prefix("traceback."),
-        Some("extract_stack" | "format_stack" | "print_stack")
-    )
+    if let Some(rest) = name.strip_prefix("traceback.") {
+        return matches!(rest, "extract_stack" | "format_stack" | "print_stack");
+    }
+    if let Some(rest) = name.strip_prefix("logging.") {
+        return matches!(
+            rest,
+            "currentframe"
+                | "critical"
+                | "fatal"
+                | "error"
+                | "exception"
+                | "warning"
+                | "warn"
+                | "info"
+                | "debug"
+                | "log"
+                | "Logger.debug"
+                | "Logger.info"
+                | "Logger.warning"
+                | "Logger.warn"
+                | "Logger.error"
+                | "Logger.exception"
+                | "Logger.critical"
+                | "Logger.fatal"
+                | "Logger.log"
+                | "Logger._log"
+                | "Logger.findCaller"
+                | "LoggerAdapter.debug"
+                | "LoggerAdapter.info"
+                | "LoggerAdapter.warning"
+                | "LoggerAdapter.warn"
+                | "LoggerAdapter.error"
+                | "LoggerAdapter.exception"
+                | "LoggerAdapter.critical"
+                | "LoggerAdapter.log"
+                | "LoggerAdapter._log"
+        );
+    }
+    false
 }
 
 impl Interpreter {
@@ -286,14 +321,79 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) {
-        if matches!(
-            callable.kind(),
-            ValueKind::BuiltinFunction(name)
-                if name.ends_with("_getframe")
-                    || name == "warnings.warn"
-                    || warns_natively(name)
-                    || reads_caller_frame(name)
-        ) {
+        let should_publish = |name: &str| {
+            name.ends_with("_getframe")
+                || name == "warnings.warn"
+                || warns_natively(name)
+                || reads_caller_frame(name)
+        };
+        let needs_line = match callable.kind() {
+            ValueKind::BuiltinFunction(name) => should_publish(name),
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_core::builtin_ops_is::<pyrust_builtins::bound_method::BoundMethodOps>(
+                    ops,
+                ) =>
+            {
+                state
+                    .borrow()
+                    .downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()
+                    .is_some_and(|s| {
+                        if let Some(desc) = s.target_descriptor {
+                            should_publish(desc)
+                        } else if matches!(
+                            s.name.as_str(),
+                            "debug"
+                                | "info"
+                                | "warning"
+                                | "warn"
+                                | "error"
+                                | "exception"
+                                | "critical"
+                                | "fatal"
+                                | "log"
+                                | "_log"
+                                | "findCaller"
+                        ) && let ValueKind::PyInstance(inst) = s.receiver.kind()
+                        {
+                            fn check_cls(
+                                cls: &Rc<std::cell::RefCell<crate::value::PyClass>>,
+                                name: &str,
+                                pred: &impl Fn(&str) -> bool,
+                            ) -> bool {
+                                let b = cls.borrow();
+                                if let Some(v) = b.attrs.get(name) {
+                                    return matches!(v.kind(), ValueKind::BuiltinFunction(fn_name) if pred(fn_name));
+                                }
+                                let base = b.base.clone();
+                                let extra = b.extra_bases.clone();
+                                drop(b);
+                                if let Some(ref parent) = base
+                                    && check_cls(parent, name, pred)
+                                {
+                                    return true;
+                                }
+                                extra.iter().any(|eb| check_cls(eb, name, pred))
+                            }
+                            let cls = Rc::clone(&inst.borrow().class);
+                            check_cls(&cls, s.name.as_str(), &should_publish)
+                        } else {
+                            false
+                        }
+                    })
+            }
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_core::builtin_ops_is::<
+                    pyrust_builtins::super_bound_builtin::SuperBoundBuiltinOps,
+                >(ops) =>
+            {
+                state
+                    .borrow()
+                    .downcast_ref::<pyrust_builtins::super_bound_builtin::SuperBoundBuiltinState>()
+                    .is_some_and(|s| should_publish(&s.fn_name))
+            }
+            _ => false,
+        };
+        if needs_line {
             pyrust_core::set_current_vm_line(code.line_at(call_site_pc));
             pyrust_core::set_current_vm_pc(call_site_pc as u32);
         }
