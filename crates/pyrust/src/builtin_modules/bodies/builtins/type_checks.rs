@@ -135,13 +135,26 @@ fn isinstance_check(
     cls: &Value,
     interp: &mut crate::Interpreter,
 ) -> Result<bool> {
-    if let ValueKind::Tuple(items) = cls.kind() {
-        for item in items.iter() {
-            if isinstance_check(fn_name, obj, item, interp)? {
-                return Ok(true);
+    match cls.kind() {
+        ValueKind::Tuple(items) => {
+            for item in items.iter() {
+                if isinstance_check(fn_name, obj, item, interp)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        // Fast path: exact interpreter-owned primitive and iterator/slice
+        // classes settle from immutable tags before the union / typing /
+        // metaclass / Protocol scaffolding below (none of which can match a
+        // `PyClass`). Dynamic subclass, provider and metatype carriers return
+        // `None` and retain the normal typed-class path.
+        ValueKind::PyClass(cls_rc) => {
+            if let Some(hit) = crate::interpreter::canonical_class_isinstance_fast(obj, cls_rc) {
+                return Ok(hit);
             }
         }
-        return Ok(false);
+        _ => {}
     }
     // `class T(tuple)` instances are tuples too (CPython's `PyTuple_Check`
     // precedes any `__instancecheck__` lookup): walk the backing tuple.
@@ -210,13 +223,6 @@ fn isinstance_check(
     // (e.g. all ABC classes). We look up the attr via get_attr so its explicit
     // classmethod descriptor binds the ABC before the hook is called.
     if let ValueKind::PyClass(cls_rc) = cls.kind() {
-        // Fast path: exact interpreter-owned primitive and iterator/slice
-        // classes settle from immutable tags before metaclass and Protocol
-        // scaffolding. Dynamic subclass, provider and metatype carriers return
-        // `None` and retain the normal typed-class path.
-        if let Some(hit) = crate::interpreter::canonical_class_isinstance_fast(obj, cls_rc) {
-            return Ok(hit);
-        }
         // Issue #1955 / #2939 / #2947 / #2987: a metaclass `__instancecheck__`
         // override takes precedence, mirroring CPython's
         // `type(cls).__instancecheck__(cls, x)` dispatch.  `metaclass_dunder_for_call`
@@ -511,6 +517,13 @@ fn issubclass_check(
             }
         }
         return Ok(false);
+    }
+    // Primitive `classinfo` (`int`, `str`, ...): immutable, hook-free, never a
+    // Protocol or legacy alias, so a class candidate settles right here.
+    if let ValueKind::PyClass(classinfo_rc) = classinfo.kind()
+        && let Some(hit) = crate::interpreter::primitive_class_issubclass_fast(cls, classinfo_rc)
+    {
+        return Ok(hit);
     }
     // Deprecated `typing.List`/`typing.Dict`/… aliases (#2601): delegate the
     // check to the underlying builtin so `issubclass(list, typing.List)`
