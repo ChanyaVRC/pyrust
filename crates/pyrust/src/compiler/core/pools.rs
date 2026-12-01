@@ -75,6 +75,7 @@ impl Compiler {
             comp_presize: false,
             is_inlined_comp: false,
             comp_enclosing_locals: None,
+            comp_shadows: SmallVec::new(),
             comp_outer_for_span: None,
             optimize: 0,
             allow_top_level_await: false,

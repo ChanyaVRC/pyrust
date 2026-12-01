@@ -217,8 +217,32 @@ impl Compiler {
         !self.cell_vars.is_empty() && self.cell_vars.contains(&Symbol::intern(name))
     }
 
+    /// Hidden register of an inlined comprehension's own binding `name`
+    /// (PEP 709, #3594), innermost comprehension first.
+    #[inline]
+    fn comp_shadow_reg(&self, name: &str) -> Option<Reg> {
+        if self.comp_shadows.is_empty() {
+            return None;
+        }
+        self.comp_shadows
+            .iter()
+            .rev()
+            .find(|(sym, _)| sym.as_str() == name)
+            .map(|&(_, reg)| reg)
+    }
+
+    /// Whether a store to `name` must be mirrored into the live module
+    /// namespace (`SyncModuleGlobal`): module scope, except for an inlined
+    /// comprehension's hidden binding.
+    fn syncs_module_global(&self, name: &str) -> bool {
+        self.is_module_scope && self.comp_shadow_reg(name).is_none()
+    }
+
     /// Register index for a local variable, or None if the name is global/nonlocal/cell.
     fn local_reg(&self, name: &str) -> Option<Reg> {
+        if let Some(reg) = self.comp_shadow_reg(name) {
+            return Some(reg);
+        }
         if self.is_cell(name) {
             return None;
         }

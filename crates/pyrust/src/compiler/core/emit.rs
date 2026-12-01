@@ -199,7 +199,7 @@ impl Compiler {
             // At module scope, publish the register write to the root namespace
             // so aliases, overlapping EnvValues, and global-cache generations
             // stay coherent. The runtime keeps the no-alias path allocation-free.
-            if self.is_module_scope {
+            if self.syncs_module_global(name) {
                 let name_idx = self.intern_name(name);
                 self.emit(Insn::SyncModuleGlobal(reg, name_idx));
             }

@@ -288,6 +288,13 @@ struct Compiler {
     /// (`UnboundLocalError`) or a free variable owned by a grandparent scope
     /// (`NameError`) — see issue #2457.  `None` outside an inlined comp.
     comp_enclosing_locals: Option<Rc<HashSet<Symbol>>>,
+    /// PEP 709 (#3594): names bound by the list / set / dict comprehensions
+    /// currently being compiled *inline* into this frame (their iteration
+    /// targets plus the synthesized `.0` source and `.acc` accumulator),
+    /// innermost last.  Each maps to a hidden register reserved for the
+    /// comprehension, so a target never touches the enclosing scope's
+    /// same-named local, cell, or global.  Empty outside inlined bodies.
+    comp_shadows: SmallVec<[(Symbol, Reg); 4]>,
     /// PEP 657 caret span covering an inlined comprehension (`[...]` / `{...}`),
     /// attached to its outermost `.0` iteration (`GetIter`/`ForIter` or
     /// `async for` await drive) so exceptions from iterating the comprehension

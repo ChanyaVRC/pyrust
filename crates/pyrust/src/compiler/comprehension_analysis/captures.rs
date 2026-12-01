@@ -241,6 +241,7 @@ fn deferred_annotation_captures_in_expr(
 fn promote_comp_captures(
     result_exprs: &[&Expr],
     clauses: &[CompClause],
+    is_collection_comp: bool,
     local_index: &HashMap<String, Reg>,
     is_class_scope: bool,
     cells: &mut HashSet<String>,
@@ -252,33 +253,54 @@ fn promote_comp_captures(
     if is_class_scope {
         return;
     }
-    // Everything inside the comprehension body runs in its own scope.
-    // Collect free-var reads from that inner body, subtract the names
-    // bound by the comprehension's own clause targets, and promote any
-    // remaining names that live in the enclosing local_index to cell vars.
-    let mut inner_uses: HashSet<String> = HashSet::new();
-    if let Some(first) = clauses.first()
-        && let Some(c) = &first.cond
-    {
-        collect_free_var_reads_in_expr(c, &mut inner_uses);
-    }
-    for clause in clauses.iter().skip(1) {
-        collect_free_var_reads_in_expr(&clause.iter, &mut inner_uses);
-        if let Some(c) = &clause.cond {
-            collect_free_var_reads_in_expr(c, &mut inner_uses);
-        }
-    }
-    for expr in result_exprs {
-        collect_free_var_reads_in_expr(expr, &mut inner_uses);
-    }
-    // Remove names bound by the comprehension's own clause targets.
     let mut bound: HashSet<String> = HashSet::new();
     for clause in clauses {
         collect_written_target(&clause.target, &mut bound);
     }
-    for name in inner_uses {
-        if !bound.contains(&name) && local_index.contains_key(&name) {
-            cells.insert(name);
+    // PEP 709 (#3594): an inlined list / set / dict comprehension runs in this
+    // very frame, so its direct reads need no cell — only the scopes nested
+    // inside it (lambdas, generator expressions, and comprehensions that are
+    // not inlined) can capture from here.  Its walrus targets keep the
+    // promotion below: at module scope that keeps them env-backed so the
+    // store is CPython's `STORE_GLOBAL` (globals, not an `exec`/`eval`
+    // locals mapping).
+    if is_collection_comp && comp_is_inlinable(result_exprs, clauses) {
+        for expr in result_exprs {
+            lambda_captures_in_expr(expr, local_index, is_class_scope, cells);
+        }
+        for (idx, clause) in clauses.iter().enumerate() {
+            if idx > 0 {
+                lambda_captures_in_expr(&clause.iter, local_index, is_class_scope, cells);
+            }
+            if let Some(cond) = &clause.cond {
+                lambda_captures_in_expr(cond, local_index, is_class_scope, cells);
+            }
+        }
+    } else {
+        // Everything inside the comprehension body runs in its own scope.
+        // Collect free-var reads from that inner body, subtract the names
+        // bound by the comprehension's own clause targets, and promote any
+        // remaining names that live in the enclosing local_index to cell vars.
+        let mut inner_uses: HashSet<String> = HashSet::new();
+        if let Some(first) = clauses.first()
+            && let Some(c) = &first.cond
+        {
+            collect_free_var_reads_in_expr(c, &mut inner_uses);
+        }
+        for clause in clauses.iter().skip(1) {
+            collect_free_var_reads_in_expr(&clause.iter, &mut inner_uses);
+            if let Some(c) = &clause.cond {
+                collect_free_var_reads_in_expr(c, &mut inner_uses);
+            }
+        }
+        for expr in result_exprs {
+            collect_free_var_reads_in_expr(expr, &mut inner_uses);
+        }
+        // Remove names bound by the comprehension's own clause targets.
+        for name in inner_uses {
+            if !bound.contains(&name) && local_index.contains_key(&name) {
+                cells.insert(name);
+            }
         }
     }
     // PEP 572: walrus targets in a comprehension body belong to the enclosing
@@ -396,15 +418,23 @@ fn lambda_captures_in_expr(
                 }
             }
         }
-        Expr::ListComp { elt, clauses, .. }
-        | Expr::SetComp { elt, clauses, .. }
-        | Expr::GenExp { elt, clauses, .. } => {
-            promote_comp_captures(&[elt], clauses, local_index, is_class_scope, cells);
+        Expr::ListComp { elt, clauses, .. } | Expr::SetComp { elt, clauses, .. } => {
+            promote_comp_captures(&[elt], clauses, true, local_index, is_class_scope, cells);
+        }
+        Expr::GenExp { elt, clauses, .. } => {
+            promote_comp_captures(&[elt], clauses, false, local_index, is_class_scope, cells);
         }
         Expr::DictComp {
             key, val, clauses, ..
         } => {
-            promote_comp_captures(&[key, val], clauses, local_index, is_class_scope, cells);
+            promote_comp_captures(
+                &[key, val],
+                clauses,
+                true,
+                local_index,
+                is_class_scope,
+                cells,
+            );
         }
         Expr::Ternary { cond, then, else_ } => {
             lambda_captures_in_expr(cond, local_index, is_class_scope, cells);
