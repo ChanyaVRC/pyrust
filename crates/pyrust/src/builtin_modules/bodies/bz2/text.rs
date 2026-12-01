@@ -30,6 +30,23 @@ const SEEN_CR: u8 = 1;
 const SEEN_LF: u8 = 2;
 const SEEN_CRLF: u8 = 4;
 
+const CR: u32 = b'\r' as u32;
+const LF: u32 = b'\n' as u32;
+
+/// Reassemble decoded Python codepoints (which may include CESU-8 lone
+/// surrogates from `surrogateescape`) into PyRust's `String` representation.
+fn codepoints_to_string(codepoints: &[u32]) -> String {
+    let mut out = String::with_capacity(codepoints.len());
+    for &cp in codepoints {
+        if (0xD800..=0xDFFF).contains(&cp) {
+            out.push_str(&pyrust_core::cesu8_encode_codepoint(cp));
+        } else if let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// `IncrementalNewlineDecoder` around the codec's incremental decoder (or the
 /// bare codec decoder when `newline` is not universal).
 struct Decoder {
@@ -44,12 +61,7 @@ struct NewlineState {
 }
 
 impl Decoder {
-    fn decode(
-        &mut self,
-        interp: &mut Interpreter,
-        input: &[u8],
-        final_: bool,
-    ) -> Result<Vec<char>> {
+    fn decode(&mut self, interp: &mut Interpreter, input: &[u8], final_: bool) -> Result<Vec<u32>> {
         let output = method(
             interp,
             &self.inner,
@@ -62,17 +74,17 @@ impl Decoder {
                 value_type_name_str(&output)
             )));
         };
-        let mut chars: Vec<char> = text.chars().collect();
+        let mut chars: Vec<u32> = pyrust_core::cesu8_codepoints(&text).collect();
         let Some(nl) = &mut self.universal else {
             return Ok(chars);
         };
         if nl.pendingcr && (final_ || !chars.is_empty()) {
-            chars.insert(0, '\r');
+            chars.insert(0, CR);
             nl.pendingcr = false;
         }
         // Retain last \r even when not translating data: then readline() is
         // sure to get \r\n in one pass.
-        if !final_ && chars.last() == Some(&'\r') {
+        if !final_ && chars.last() == Some(&CR) {
             chars.pop();
             nl.pendingcr = true;
         }
@@ -81,22 +93,22 @@ impl Decoder {
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            if c == '\r' {
-                if chars.get(i + 1) == Some(&'\n') {
+            if c == CR {
+                if chars.get(i + 1) == Some(&LF) {
                     seen |= SEEN_CRLF;
                     i += 1;
                     if nl.translate {
-                        out.push('\n');
+                        out.push(LF);
                     } else {
-                        out.push('\r');
-                        out.push('\n');
+                        out.push(CR);
+                        out.push(LF);
                     }
                 } else {
                     seen |= SEEN_CR;
-                    out.push(if nl.translate { '\n' } else { '\r' });
+                    out.push(if nl.translate { LF } else { CR });
                 }
             } else {
-                if c == '\n' {
+                if c == LF {
                     seen |= SEEN_LF;
                 }
                 out.push(c);
@@ -249,7 +261,7 @@ pub(super) struct TextState {
     errors: Value,
     readuniversal: bool,
     readtranslate: bool,
-    readnl: Option<Vec<char>>,
+    readnl: Option<Vec<u32>>,
     writetranslate: bool,
     writenl: Option<String>,
     line_buffering: bool,
@@ -258,7 +270,7 @@ pub(super) struct TextState {
     encoder: Option<Value>,
     encodefunc: Option<EncodeFunc>,
     encoding_start_of_stream: bool,
-    decoded: Vec<char>,
+    decoded: Vec<u32>,
     decoded_used: usize,
     snapshot: Option<(i64, Vec<u8>)>,
     seekable: bool,
@@ -452,7 +464,7 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
         errors,
         readuniversal,
         readtranslate,
-        readnl: newline.map(|nl| nl.chars().collect()),
+        readnl: newline.map(|nl| pyrust_core::cesu8_codepoints(&nl).collect()),
         writetranslate,
         writenl,
         line_buffering,
@@ -494,13 +506,13 @@ impl TextState {
         Ok(buffer)
     }
 
-    fn set_decoded(&mut self, chars: Vec<char>) {
+    fn set_decoded(&mut self, chars: Vec<u32>) {
         self.decoded = chars;
         self.decoded_used = 0;
     }
 
     /// `textiowrapper_get_decoded_chars(n)`; `None` takes everything.
-    fn get_decoded(&mut self, n: Option<usize>) -> Vec<char> {
+    fn get_decoded(&mut self, n: Option<usize>) -> Vec<u32> {
         let avail = self.decoded.len() - self.decoded_used;
         let n = n.map_or(avail, |n| n.min(avail));
         let out = self.decoded[self.decoded_used..self.decoded_used + n].to_vec();
@@ -589,7 +601,7 @@ impl TextState {
             result.extend(decoded);
             self.set_decoded(Vec::new());
             self.snapshot = None;
-            return Ok(result.into_iter().collect());
+            return Ok(codepoints_to_string(&result));
         }
         let n = n as usize;
         let mut result = self.get_decoded(Some(n));
@@ -603,16 +615,16 @@ impl TextState {
             remaining -= more.len();
             result.extend(more);
         }
-        Ok(result.into_iter().collect())
+        Ok(codepoints_to_string(&result))
     }
 
     /// `_PyIO_find_line_ending`: `(Some(end), _)` when a line ending is
     /// found, else `(None, consumed)`.
-    fn find_line_ending(&self, chars: &[char]) -> (Option<usize>, usize) {
+    fn find_line_ending(&self, chars: &[u32]) -> (Option<usize>, usize) {
         let len = chars.len();
         if self.readtranslate {
             // Newlines are already translated, only search for \n.
-            return match chars.iter().position(|&c| c == '\n') {
+            return match chars.iter().position(|&c| c == LF) {
                 Some(pos) => (Some(pos + 1), 0),
                 None => (None, len),
             };
@@ -620,11 +632,11 @@ impl TextState {
         if self.readuniversal {
             // Universal newline search. Find any of \r, \r\n, \n.
             for (i, &c) in chars.iter().enumerate() {
-                if c == '\n' {
+                if c == LF {
                     return (Some(i + 1), 0);
                 }
-                if c == '\r' {
-                    return if chars.get(i + 1) == Some(&'\n') {
+                if c == CR {
+                    return if chars.get(i + 1) == Some(&LF) {
                         (Some(i + 2), 0)
                     } else {
                         (Some(i + 1), 0)
@@ -633,7 +645,7 @@ impl TextState {
             }
             return (None, len);
         }
-        let nl = self.readnl.as_deref().unwrap_or(&['\n']);
+        let nl = self.readnl.as_deref().unwrap_or(&[LF]);
         if nl.len() == 1 {
             return match chars.iter().position(|&c| c == nl[0]) {
                 Some(pos) => (Some(pos + 1), 0),
@@ -655,10 +667,10 @@ impl TextState {
         self.open_buffer(interp)?;
         self.writeflush(interp)?;
         let limit = usize::try_from(limit).ok();
-        let mut chunks: Vec<char> = Vec::new();
+        let mut chunks: Vec<u32> = Vec::new();
         let mut chunked = 0usize;
-        let mut remaining: Option<Vec<char>> = None;
-        let mut found: Option<(Vec<char>, usize, usize, usize)> = None;
+        let mut remaining: Option<Vec<u32>> = None;
+        let mut found: Option<(Vec<u32>, usize, usize, usize)> = None;
         loop {
             // First, get some data if necessary.
             let mut res = true;
@@ -726,7 +738,7 @@ impl TextState {
             self.decoded_used = endpos.saturating_sub(offset_to_buffer);
             result.extend_from_slice(&line[start..endpos]);
         }
-        Ok(result.into_iter().collect())
+        Ok(codepoints_to_string(&result))
     }
 
     fn write(&mut self, interp: &mut Interpreter, text: &str) -> Result<i64> {
@@ -734,19 +746,19 @@ impl TextState {
         let Some(encoder) = self.encoder.clone() else {
             return Err(unsupported(interp, "not writable"));
         };
-        let textlen = text.chars().count() as i64;
+        let textlen = pyrust_core::cesu8_codepoints(text).count() as i64;
         let haslf = ((self.writetranslate && self.writenl.is_some()) || self.line_buffering)
-            && text.contains('\n');
+            && text.as_bytes().contains(&b'\n');
         let translated;
         let text = match &self.writenl {
             Some(nl) if haslf && self.writetranslate => {
-                translated = text.replace('\n', nl);
+                translated = text.replace("\n", nl);
                 translated.as_str()
             }
             _ => text,
         };
         let text_needflush = self.write_through;
-        let needflush = self.line_buffering && (haslf || text.contains('\r'));
+        let needflush = self.line_buffering && (haslf || text.as_bytes().contains(&b'\r'));
         let encoded = match self.encodefunc {
             Some(EncodeFunc::AsciiCompatible) if text.is_ascii() && text.len() <= CHUNK_SIZE => {
                 Value::bytes(text.as_bytes().to_vec())
@@ -1227,7 +1239,8 @@ pub(super) fn readlines(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
     let mut length = 0i64;
     let mut iter = ConsumerIterator::new(interp, &this)?;
     while let Some(line) = iter.next(interp)? {
-        let line_length = str_text(&line).map_or(0, |s| s.chars().count() as i64);
+        let line_length =
+            str_text(&line).map_or(0, |s| pyrust_core::cesu8_codepoints(&s).count() as i64);
         lines.push(line);
         if hint > 0 {
             if line_length > hint - length {
