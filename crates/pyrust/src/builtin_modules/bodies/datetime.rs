@@ -76,6 +76,39 @@ pub(crate) fn strptime_datetime_args(
     dt_methods::strptime_args(interp, data, format)
 }
 
+/// Construct a `datetime.timedelta(seconds=seconds)` in the current interpreter.
+pub(crate) fn make_timedelta_seconds(seconds: i64) -> Result<Value> {
+    state::new_delta(0, seconds, 0)
+}
+
+/// Unpacked components of a `datetime.datetime` instance for internal stdlib callers.
+pub(crate) struct DateTimeParts {
+    pub(crate) year: i64,
+    pub(crate) month: i64,
+    pub(crate) day: i64,
+    pub(crate) hour: i64,
+    pub(crate) minute: i64,
+    pub(crate) second: i64,
+    pub(crate) fold: i64,
+    pub(crate) tzinfo: Option<Value>,
+}
+
+/// Extract unpacked fields when `value` is a `datetime.datetime` instance
+/// (including subclasses).
+pub(crate) fn extract_datetime_parts(value: &Value) -> Option<DateTimeParts> {
+    let (ymd, hms) = state::datetime_of(value)?;
+    Some(DateTimeParts {
+        year: ymd.year,
+        month: ymd.month,
+        day: ymd.day,
+        hour: hms.hour,
+        minute: hms.minute,
+        second: hms.second,
+        fold: hms.fold,
+        tzinfo: hms.tzinfo,
+    })
+}
+
 /// The docstring of a native callable, by registry name.
 pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
     docs::callable_doc(registry_key)

@@ -1047,20 +1047,35 @@ pyrust_module! {
         // A class whose metaclass defines `__dir__` (e.g. an `Enum` subclass
         // under `EnumType`) dispatches the metaclass slot with the class as
         // the receiver (#3339).
-        let dir_method = match target.kind() {
+        // A module with a PEP 562 module-level `__dir__()` calls it with no
+        // arguments.
+        let dir_call = match target.kind() {
             ValueKind::PyInstance(inst) => {
                 let class = Rc::clone(&inst.borrow().class);
-                lookup_class_attr(&class, "__dir__").map(Ok)
+                lookup_class_attr(&class, "__dir__").map(|m| Ok((m, true)))
             }
             ValueKind::PyClass(cls) => {
                 crate::interpreter::metaclass_dunder_for_call(cls, "__dir__")
+                    .map(|res| res.map(|m| (m, true)))
+            }
+            ValueKind::PyModule(module) => {
+                _interp.ensure_module_namespace_synced(module);
+                module
+                    .borrow()
+                    .get_attr_value("__dir__")
+                    .filter(|v| !v.is_unset())
+                    .map(|m| Ok((m, false)))
             }
             _ => None,
         };
         {
-            if let Some(method_val) = dir_method {
-                let result =
-                    invoke_class_method(_interp, method_val?, target.clone(), &[])?;
+            if let Some(method_res) = dir_call {
+                let (method_val, pass_self) = method_res?;
+                let result = if pass_self {
+                    invoke_class_method(_interp, method_val, target.clone(), &[])?
+                } else {
+                    _interp.call_function_expanded(method_val, &[])?
+                };
                 let mut items = _interp.collect_iterable(&result)?;
                 // Sort the collected values exactly as `sorted()` would,
                 // surfacing the element comparison error verbatim.
@@ -1100,9 +1115,6 @@ pyrust_module! {
                 }
                 return Ok(Value::list(items));
             }
-        }
-        if let ValueKind::PyModule(module) = target.kind() {
-            _interp.ensure_module_namespace_synced(module);
         }
         let mut names: Vec<String> = dir_names(target);
         names.sort();

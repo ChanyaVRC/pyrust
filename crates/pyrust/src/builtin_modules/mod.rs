@@ -364,6 +364,7 @@ macro_rules! pyrust_builtin_modules {
                 "csv" => return csv::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
                 "datetime" => return datetime::post_load_init(interp, module),
+                "zoneinfo" => return zoneinfo::post_load_init(interp, module),
                 "email._parseaddr" => return email_parseaddr::post_load_init(interp, module),
                 "email.utils" => return email_utils::post_load_init(interp, module),
                 "email.header" => return email_header::post_load_init(interp, module),
@@ -621,6 +622,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| http_client::native_doc(registry_key))
         .or_else(|| http_server::native_doc(registry_key))
         .or_else(|| ipaddress::native_doc(registry_key))
+        .or_else(|| zoneinfo::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1158,9 +1160,13 @@ pyrust_builtin_modules! {
     code,
     cmd,
     rlcompleter,
-    // `zoneinfo` (PEP 615, issue #3226): Python 3.12 IANA time zone support
-    // (TZif v1/v2/v3 parser + POSIX TZ rules).
-    zoneinfo @inject,
+    // `zoneinfo` (PEP 615, issues #3226, #3628): 100% native Rust in
+    // `zoneinfo.rs` (+ `zoneinfo/`) — full TZif v1/v2/v3/v4 binary parser,
+    // POSIX TZ footer evaluator, PEP 495 fold/gap disambiguation, per-class
+    // weak+strong cache, `TZPATH`/`reset_tzpath`/`available_timezones`;
+    // `post_load_init` links `ZoneInfo` onto `datetime.tzinfo`.  No
+    // Python-source injection.
+    zoneinfo,
     // `locale` (issues #3226, #3539): 100% native Rust in `locale.rs`
     // (+ `locale/`) — CPython 3.12.3's number formatting APIs, the
     // `normalize` aliasing engine over `locale_alias` / `locale_encoding_alias`
