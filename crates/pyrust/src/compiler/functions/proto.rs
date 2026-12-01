@@ -27,11 +27,19 @@ impl Compiler {
         // ordering / annotation / no-binding diagnostics, so check it first.
         for p in params {
             if inner_global.contains(p.name.as_str()) {
-                self.set_syntax_error(&format!("name '{}' is parameter and global", p.name));
+                let span = crate::interpreter::declaration_span(body, &p.name, false);
+                self.set_symtable_error_at(
+                    &format!("name '{}' is parameter and global", p.name),
+                    span,
+                );
                 return None;
             }
             if inner_nonlocal.contains(p.name.as_str()) {
-                self.set_syntax_error(&format!("name '{}' is parameter and nonlocal", p.name));
+                let span = crate::interpreter::declaration_span(body, &p.name, true);
+                self.set_symtable_error_at(
+                    &format!("name '{}' is parameter and nonlocal", p.name),
+                    span,
+                );
                 return None;
             }
         }
@@ -81,12 +89,8 @@ impl Compiler {
         // Validate ordering: global/nonlocal declarations must appear before
         // any assignment or use of the same name in the function body.
         // CPython 3.12 raises SyntaxError for `def f(): x = 1; global x`.
-        if let Some(msg) = crate::interpreter::check_global_nonlocal_order(body) {
-            self.failed = true;
-            self.is_syntax_error = true;
-            if self.error_msg.is_none() {
-                self.error_msg = Some(msg);
-            }
+        if let Some((msg, span)) = crate::interpreter::check_global_nonlocal_order(body) {
+            self.set_symtable_error_at(&msg, span);
             return None;
         }
 
@@ -96,11 +100,19 @@ impl Compiler {
         let def_ann_targets = crate::interpreter::collect_annotation_target_names(body);
         for ann_name in &def_ann_targets {
             if inner_global.contains(ann_name) {
-                self.set_syntax_error(&format!("annotated name '{}' can't be global", ann_name));
+                let span = crate::interpreter::annotation_conflict_span(body, ann_name, false);
+                self.set_symtable_error_at(
+                    &format!("annotated name '{ann_name}' can't be global"),
+                    span,
+                );
                 return None;
             }
             if inner_nonlocal.contains(ann_name) {
-                self.set_syntax_error(&format!("annotated name '{}' can't be nonlocal", ann_name));
+                let span = crate::interpreter::annotation_conflict_span(body, ann_name, true);
+                self.set_symtable_error_at(
+                    &format!("annotated name '{ann_name}' can't be nonlocal"),
+                    span,
+                );
                 return None;
             }
         }
@@ -120,10 +132,11 @@ impl Compiler {
                 .any(|m| m.contains_key(nonlocal_name))
                 || (self.is_function_scope && self.local_index.contains_key(nonlocal_name));
             if !found {
-                self.set_syntax_error(&format!(
-                    "no binding for nonlocal '{}' found",
-                    nonlocal_name
-                ));
+                let span = crate::interpreter::declaration_span(body, nonlocal_name, true);
+                self.set_symtable_error_at(
+                    &format!("no binding for nonlocal '{nonlocal_name}' found"),
+                    span,
+                );
                 return None;
             }
         }
@@ -177,18 +190,7 @@ impl Compiler {
         let mut inner_code = match sub.finish() {
             Ok(c) => c,
             Err(e) => {
-                self.failed = true;
-                if matches!(e.kind(), crate::error::PyErrorKind::Named(cls, _) if cls.as_ref() == "SyntaxError")
-                {
-                    self.is_syntax_error = true;
-                }
-                if self.error_msg.is_none() {
-                    self.error_msg = Some(match e.into_kind() {
-                        crate::error::PyErrorKind::Named(_, msg)
-                        | crate::error::PyErrorKind::Runtime(msg) => msg,
-                        other => other.to_string(),
-                    });
-                }
+                self.absorb_child_error(e);
                 return None;
             }
         };

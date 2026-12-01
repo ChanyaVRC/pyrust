@@ -186,6 +186,9 @@ impl Parser {
 
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>> {
         let mut args = Vec::new();
+        // Token range of each keyword argument, parallel to the named entries
+        // of `args`, to locate a repeated keyword (#3434).
+        let mut keyword_ranges: Vec<(usize, usize)> = Vec::new();
         let mut seen_keyword = false;
         if self.is(&Token::RParen) {
             return Ok(args);
@@ -225,6 +228,7 @@ impl Parser {
                         splat: false,
                         double_splat: false,
                     });
+                    keyword_ranges.push((arg_start, self.pos));
                 } else {
                     if seen_keyword {
                         return Err(PyError::parse(
@@ -301,11 +305,17 @@ impl Parser {
         // CPython rejects a literal keyword repeated in a call (`f(x=1, x=2)`)
         // at compile time.  `**dict` splats are not checked here.
         let mut seen_kw: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for a in &args {
+        for (a, &(start, end)) in args
+            .iter()
+            .filter(|a| a.name.is_some())
+            .zip(&keyword_ranges)
+        {
             if let Some(name) = &a.name
                 && !seen_kw.insert(name.as_str())
             {
-                return Err(PyError::parse(format!("keyword argument repeated: {name}")));
+                let span = self.src_span_range(start, end);
+                let msg = format!("keyword argument repeated: {name}");
+                return Err(self.compile_stage_error_at(&msg, span, false));
             }
         }
         Ok(args)

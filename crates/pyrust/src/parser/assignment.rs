@@ -147,6 +147,12 @@ impl Parser {
                     expr_to_assign_target(item).err()
                 };
                 if probe.as_ref().and_then(PyError::syntax_message) == Some(msg.as_str()) {
+                    // CPython's compiler, not its parser, rejects starred
+                    // targets (#3434).
+                    if is_compile_stage_message(&msg) {
+                        let span = self.src_span_range(item_start, item_end);
+                        return self.compile_stage_error_at(&msg, span, false);
+                    }
                     return self.locate_error_at(error, item_start, item_end);
                 }
             }
@@ -320,24 +326,37 @@ fn expr_to_assign_target(expr: &Expr) -> Result<AssignTarget> {
     }
 }
 
-/// Reject a duplicated parameter name in a `def`/`lambda` parameter list, and
-/// a parameter named `__debug__`, matching CPython 3.12.  Duplicate detection
-/// runs first (`duplicate argument '<n>' in function definition`); a non-dup
-/// `__debug__` parameter then yields `cannot assign to __debug__`.
-fn check_duplicate_params(params: &[FunctionParam]) -> Result<()> {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for p in params {
-        if !seen.insert(p.name.as_str()) {
-            return Err(PyError::parse(format!(
-                "duplicate argument '{}' in function definition",
-                p.name
-            )));
+impl Parser {
+    /// Reject a duplicated parameter name in a `def`/`lambda` parameter list, and
+    /// a parameter named `__debug__`, matching CPython 3.12.  Duplicate detection
+    /// runs first (`duplicate argument '<n>' in function definition`); a non-dup
+    /// `__debug__` parameter then yields `cannot assign to __debug__`.
+    ///
+    /// `name_pos[i]` is the token index of `params[i]`'s name: CPython's symtable
+    /// reports a duplicate on the repeated name (#3434), visiting the named
+    /// parameters before `*args` and `**kwargs`.
+    fn check_duplicate_params(&self, params: &[FunctionParam], name_pos: &[usize]) -> Result<()> {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let symtable_order = (params.iter().enumerate())
+            .filter(|(_, p)| !p.is_args && !p.is_kwargs)
+            .chain(params.iter().enumerate().filter(|(_, p)| p.is_args))
+            .chain(params.iter().enumerate().filter(|(_, p)| p.is_kwargs));
+        for (index, p) in symtable_order {
+            if !seen.insert(p.name.as_str()) {
+                let msg = format!("duplicate argument '{}' in function definition", p.name);
+                return Err(match name_pos.get(index) {
+                    Some(&pos) => {
+                        self.compile_stage_error_at(&msg, self.src_span_range(pos, pos + 1), true)
+                    }
+                    None => PyError::parse(msg),
+                });
+            }
         }
-    }
-    for p in params {
-        if p.name == "__debug__" {
-            return Err(PyError::parse("cannot assign to __debug__".to_string()));
+        for p in params {
+            if p.name == "__debug__" {
+                return Err(PyError::parse("cannot assign to __debug__".to_string()));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }

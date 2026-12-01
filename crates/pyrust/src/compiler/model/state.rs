@@ -215,6 +215,9 @@ struct Compiler {
     /// `nonlocal` declaration with no enclosing binding).  Controls whether
     /// `finish()` emits `PyError::Named("SyntaxError", …)` or `PyError::Runtime`.
     is_syntax_error: bool,
+    /// The located `SyntaxError` behind `error_msg`, when the failing node
+    /// carried a source span (#3434).  `finish()` raises it as is.
+    error_location: Option<Box<pyrust_core::SyntaxErrorInfo>>,
     /// True when this Compiler is producing the top-level module/script body.
     /// In that mode, every local-register store emits a `SyncModuleGlobal`
     /// immediately after the `Move`, so that `module_globals_dict` stays live

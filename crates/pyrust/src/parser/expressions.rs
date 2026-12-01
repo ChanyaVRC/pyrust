@@ -45,11 +45,14 @@ impl Parser {
     /// Unparenthesized walrus (`a := ...`) is not permitted in `star_expressions`,
     /// and a bare `*expr` without a comma is rejected with CPython's error.
     fn parse_for_iter(&mut self) -> Result<Expr> {
+        let start = self.pos;
         let first = self.parse_seq_item_no_walrus()?;
         if !self.is(&Token::Comma) {
             if matches!(first, Expr::Starred(_)) {
-                return Err(PyError::parse(
-                    "can't use starred expression here".to_string(),
+                return Err(self.compile_stage_error(
+                    "can't use starred expression here",
+                    start,
+                    false,
                 ));
             }
             return Ok(first);
@@ -132,10 +135,13 @@ impl Parser {
                 lineno: kw_lineno,
             });
         }
+        let val_start = self.pos;
         let val = self.parse_expr_or_tuple()?;
         if matches!(val, Expr::Starred(_)) {
-            return Err(PyError::parse(
-                "can't use starred expression here".to_string(),
+            return Err(self.compile_stage_error(
+                "can't use starred expression here",
+                val_start,
+                false,
             ));
         }
         let span = self.make_whole_span(kw_col, kw_lineno);
@@ -204,6 +210,8 @@ impl Parser {
     /// Lambda params cannot have type annotations (CPython 3.12).
     fn parse_lambda_params(&mut self) -> Result<Vec<FunctionParam>> {
         let mut params: Vec<FunctionParam> = Vec::new();
+        // Token index of each parameter name, to locate a duplicate (#3434).
+        let mut name_pos: Vec<usize> = Vec::new();
         let mut seen_default = false;
         let mut seen_star = false;
         let mut seen_kwargs = false;
@@ -244,6 +252,7 @@ impl Parser {
                     ));
                 }
                 self.bump();
+                name_pos.push(self.pos);
                 let name = self.expect_ident("kwargs parameter name")?;
                 params.push(FunctionParam {
                     name,
@@ -270,6 +279,7 @@ impl Parser {
                     // bare * separator: keyword-only params must follow
                     bare_star_needs_kwonly = true;
                 } else {
+                    name_pos.push(self.pos);
                     let name = self.expect_ident("args parameter name")?;
                     params.push(FunctionParam {
                         name,
@@ -285,6 +295,7 @@ impl Parser {
                 match self.current().cloned() {
                     Some(Token::Ident(name)) => {
                         let param_start = self.pos;
+                        name_pos.push(param_start);
                         self.bump();
                         let default = if self.is(&Token::Assign) {
                             self.bump();
@@ -341,7 +352,7 @@ impl Parser {
             }
         }
 
-        check_duplicate_params(&params)?;
+        self.check_duplicate_params(&params, &name_pos)?;
         Ok(params)
     }
 

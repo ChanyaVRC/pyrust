@@ -20,8 +20,8 @@ impl Compiler {
         if let [(cond, body)] = branches
             && else_branch.is_none()
             && let [only] = body.as_slice()
-            && (matches!(only, Stmt::Break)
-                || (matches!(only, Stmt::Continue)
+            && (matches!(only, Stmt::Break(_))
+                || (matches!(only, Stmt::Continue(_))
                     && self
                         .loops
                         .last()
@@ -35,8 +35,8 @@ impl Compiler {
             self.free_temp(cond_reg);
             let last = self.loops.len() - 1;
             match only {
-                Stmt::Break => self.loops[last].break_patches.push(jmp),
-                Stmt::Continue => {
+                Stmt::Break(_) => self.loops[last].break_patches.push(jmp),
+                Stmt::Continue(_) => {
                     let target = self.loops[last]
                         .continue_target
                         .expect("guarded by peephole eligibility");

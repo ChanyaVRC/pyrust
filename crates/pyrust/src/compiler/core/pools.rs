@@ -63,6 +63,7 @@ impl Compiler {
             is_async_function: false,
             is_async_generator_fn: false,
             is_syntax_error: false,
+            error_location: None,
             is_module_scope: false,
             print_exprs: false,
             module_namespace_may_be_exposed: false,

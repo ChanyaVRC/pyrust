@@ -5,9 +5,9 @@ impl Compiler {
         }
         match stmt {
             Stmt::Pass => {}
-            Stmt::Break => {
+            Stmt::Break(span) => {
                 if self.loops.is_empty() {
-                    self.set_syntax_error("'break' outside loop");
+                    self.set_syntax_error_at("'break' outside loop", *span);
                     return;
                 }
                 let last = self.loops.len() - 1;
@@ -20,9 +20,9 @@ impl Compiler {
                 let last = self.loops.len() - 1;
                 self.loops[last].break_patches.push(idx);
             }
-            Stmt::Continue => {
+            Stmt::Continue(span) => {
                 if self.loops.is_empty() {
-                    self.set_syntax_error("'continue' not properly in loop");
+                    self.set_syntax_error_at("'continue' not properly in loop", *span);
                     return;
                 }
                 let last = self.loops.len() - 1;
@@ -43,9 +43,9 @@ impl Compiler {
                     self.loops[last].continue_patches.push(idx);
                 }
             }
-            Stmt::Return(None) => {
+            Stmt::Return(None, span) => {
                 if !self.is_function_scope {
-                    self.set_syntax_error("'return' outside function");
+                    self.set_syntax_error_at("'return' outside function", *span);
                     return;
                 }
                 self.emit_early_exit_cleanups(0);
@@ -54,16 +54,16 @@ impl Compiler {
                 }
                 self.emit(Insn::ReturnNone);
             }
-            Stmt::Return(Some(expr)) => {
+            Stmt::Return(Some(expr), span) => {
                 if !self.is_function_scope {
-                    self.set_syntax_error("'return' outside function");
+                    self.set_syntax_error_at("'return' outside function", *span);
                     return;
                 }
                 // `return <value>` (including a literal `return None`) inside an
                 // async generator is a SyntaxError (#2280); only a bare `return`
                 // is allowed.  Matches CPython 3.12.
                 if self.is_async_generator_fn {
-                    self.set_syntax_error("'return' with value in async generator");
+                    self.set_syntax_error_at("'return' with value in async generator", *span);
                     return;
                 }
                 let r = self.compile_expr(expr);
@@ -109,6 +109,7 @@ impl Compiler {
                 name,
                 annotation,
                 value,
+                ..
             } => {
                 self.compile_ann_assign(name, annotation, value.as_ref().map(|v| v as &Expr));
             }
@@ -219,9 +220,15 @@ impl Compiler {
                 else_branch,
                 body_linenos,
                 else_linenos,
-                is_async,
+                async_span,
             } => {
-                if *is_async {
+                if let Some(span) = async_span {
+                    // Checked here, where the statement span is known (#3434);
+                    // `compile_async_for` keeps its own guard.
+                    if !self.async_statement_allowed() {
+                        self.set_syntax_error_at("'async for' outside async function", **span);
+                        return;
+                    }
                     self.compile_async_for(
                         target,
                         iter,
@@ -241,15 +248,18 @@ impl Compiler {
                     );
                 }
             }
-            Stmt::Global(_) => {
+            Stmt::Global(..) => {
                 // Purely a compile-time declaration; no runtime effect.
             }
-            Stmt::Nonlocal(_) => {
+            Stmt::Nonlocal(_, span) => {
                 // Nonlocal is a compile-time declaration in function bodies.
                 // At module level (not inside any function or class), it is a
                 // SyntaxError — CPython rejects it at compile time.
                 if !self.is_function_scope && !self.is_class_body {
-                    self.set_syntax_error("nonlocal declaration not allowed at module level");
+                    self.set_symtable_error_at(
+                        "nonlocal declaration not allowed at module level",
+                        *span,
+                    );
                 }
             }
             Stmt::Raise { expr, cause, span } => {
@@ -266,8 +276,12 @@ impl Compiler {
             Stmt::Import { names } => {
                 self.compile_import(names);
             }
-            Stmt::ImportFrom { module, names } => {
-                self.compile_import_from(module, names);
+            Stmt::ImportFrom {
+                module,
+                names,
+                span,
+            } => {
+                self.compile_import_from(module, names, *span);
             }
             Stmt::Def {
                 name,
@@ -335,8 +349,13 @@ impl Compiler {
                 body,
                 body_linenos,
                 is_async,
+                span,
             } => {
                 if *is_async {
+                    if !items.is_empty() && !self.async_statement_allowed() {
+                        self.set_syntax_error_at("'async with' outside async function", *span);
+                        return;
+                    }
                     self.compile_async_with(items, body, body_linenos);
                 } else {
                     self.compile_with(items, body, body_linenos);

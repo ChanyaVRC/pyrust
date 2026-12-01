@@ -65,6 +65,7 @@ impl Compiler {
         clauses: &[CompClause],
         kind: &str,
         require_enclosing_async: bool,
+        span: Option<crate::ast::CaretSpan>,
     ) -> Option<bool> {
         if clauses.is_empty() {
             self.failed = true;
@@ -80,7 +81,11 @@ impl Compiler {
             return None;
         }
         if require_enclosing_async && is_async && !self.is_async_function {
-            self.set_syntax_error("asynchronous comprehension outside of an asynchronous function");
+            let for_lineno = clauses[0].for_lineno;
+            self.set_syntax_error_at(
+                "asynchronous comprehension outside of an asynchronous function",
+                crate::ast::SrcSpan::from_comprehension(span, for_lineno),
+            );
             return None;
         }
         Some(is_async)
@@ -145,7 +150,9 @@ impl Compiler {
                 body_linenos,
                 else_linenos: vec![],
                 // `async for` clause (#2283): lowers to compile_async_for.
-                is_async: clause.is_async,
+                async_span: clause
+                    .is_async
+                    .then(|| Box::new(crate::ast::SrcSpan::UNKNOWN)),
             }];
             body_linenos = vec![clause.for_lineno];
         }
@@ -157,7 +164,9 @@ impl Compiler {
             else_branch: None,
             body_linenos,
             else_linenos: vec![],
-            is_async: clauses[0].is_async,
+            async_span: clauses[0]
+                .is_async
+                .then(|| Box::new(crate::ast::SrcSpan::UNKNOWN)),
         }];
         let outer_linenos = vec![clauses[0].for_lineno];
         (body, outer_linenos)
@@ -214,7 +223,11 @@ impl Compiler {
                 .any(|scope| scope.contains_key(name))
                 || (self.is_function_scope && self.local_index.contains_key(name));
             if !found {
-                self.set_syntax_error(&format!("no binding for nonlocal '{name}' found"));
+                let span = crate::interpreter::declaration_span(body, name, true);
+                self.set_symtable_error_at(
+                    &format!("no binding for nonlocal '{name}' found"),
+                    span,
+                );
                 return None;
             }
         }
@@ -316,18 +329,7 @@ impl Compiler {
         let mut inner_code = match sub.finish() {
             Ok(c) => c,
             Err(e) => {
-                self.failed = true;
-                if matches!(e.kind(), crate::error::PyErrorKind::Named(cls, _) if cls.as_ref() == "SyntaxError")
-                {
-                    self.is_syntax_error = true;
-                }
-                if self.error_msg.is_none() {
-                    self.error_msg = Some(match e.into_kind() {
-                        crate::error::PyErrorKind::Named(_, msg)
-                        | crate::error::PyErrorKind::Runtime(msg) => msg,
-                        other => other.to_string(),
-                    });
-                }
+                self.absorb_child_error(e);
                 return 0;
             }
         };

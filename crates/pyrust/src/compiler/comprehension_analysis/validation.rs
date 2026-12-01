@@ -36,7 +36,9 @@ impl Compiler {
     fn collect_walrus_targets_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
         for stmt in stmts {
             match stmt {
-                Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::AnnAssign { value: Some(e), .. } => {
+                Stmt::Expr(e)
+                | Stmt::Return(Some(e), _)
+                | Stmt::AnnAssign { value: Some(e), .. } => {
                     Self::collect_walrus_targets_in_expr(e, out);
                 }
                 Stmt::Assign(target, e) => {

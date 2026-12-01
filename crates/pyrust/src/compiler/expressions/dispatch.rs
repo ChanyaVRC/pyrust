@@ -186,7 +186,10 @@ impl Compiler {
         lineno: u32,
     ) -> Reg {
         if !self.is_function_scope {
-            self.set_syntax_error("'yield' outside function");
+            self.set_syntax_error_at(
+                "'yield' outside function",
+                crate::ast::SrcSpan::from_caret(span, lineno),
+            );
             return 0;
         }
         // Compile the yielded value (or None if bare `yield`).
@@ -216,12 +219,18 @@ impl Compiler {
         lineno: u32,
     ) -> Reg {
         if !self.is_function_scope {
-            self.set_syntax_error("'yield' outside function");
+            self.set_syntax_error_at(
+                "'yield' outside function",
+                crate::ast::SrcSpan::from_caret(span, lineno),
+            );
             return 0;
         }
         // `yield from` is not allowed inside an `async def` body (#2280).
         if self.is_async_function {
-            self.set_syntax_error("'yield from' inside async function");
+            self.set_syntax_error_at(
+                "'yield from' inside async function",
+                crate::ast::SrcSpan::from_caret(span, lineno),
+            );
             return 0;
         }
         // PEP 380 `yield from` delegation via the single YieldFrom instruction.
@@ -271,11 +280,17 @@ impl Compiler {
             if self.allow_top_level_await {
                 self.saw_top_level_await = true;
             } else {
-                self.set_syntax_error("'await' outside function");
+                self.set_syntax_error_at(
+                    "'await' outside function",
+                    crate::ast::SrcSpan::from_caret(span, lineno),
+                );
                 return 0;
             }
         } else if !self.is_async_function {
-            self.set_syntax_error("'await' outside async function");
+            self.set_syntax_error_at(
+                "'await' outside async function",
+                crate::ast::SrcSpan::from_caret(span, lineno),
+            );
             return 0;
         }
         // Allocate `result_reg` FIRST so it sits below the scratch temps

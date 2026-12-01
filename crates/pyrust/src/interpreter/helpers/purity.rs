@@ -290,7 +290,7 @@ fn is_pure_body(body: &[Stmt], context: &MemoPurityContext<'_>) -> bool {
 fn is_pure_stmt(stmt: &Stmt, context: &MemoPurityContext<'_>) -> bool {
     match stmt {
         // Explicit side effects on outer state.
-        Stmt::Global(_) | Stmt::Nonlocal(_) => false,
+        Stmt::Global(..) | Stmt::Nonlocal(..) => false,
         // Object / container mutation.
         Stmt::AttrAssign { .. } | Stmt::IndexAssign { .. } | Stmt::SliceAssign { .. } => false,
         // Deletion and imports can affect shared state.
@@ -307,8 +307,8 @@ fn is_pure_stmt(stmt: &Stmt, context: &MemoPurityContext<'_>) -> bool {
             is_pure_aug_assign_target(target, *op, context.local_names)
                 && is_pure_expr(expr, context)
         }
-        Stmt::Return(Some(expr)) => is_pure_expr(expr, context),
-        Stmt::Return(None) => true,
+        Stmt::Return(Some(expr), _) => is_pure_expr(expr, context),
+        Stmt::Return(None, _) => true,
         // `raise` and a failing `assert` are not memo-pure: caching a previous
         // scalar result could skip their control-flow effect.
         Stmt::Assert { .. } => false,
@@ -381,7 +381,7 @@ fn is_pure_stmt(stmt: &Stmt, context: &MemoPurityContext<'_>) -> bool {
         // PyClass), so any function that defines and returns one is non-pure: successive
         // calls with identical arguments produce values with distinct identities.
         Stmt::Def { .. } | Stmt::Class { .. } => false,
-        Stmt::Pass | Stmt::Break | Stmt::Continue => true,
+        Stmt::Pass | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::Match { subject, arms } => {
             is_pure_expr(subject, context)
                 && arms.iter().all(|arm| {

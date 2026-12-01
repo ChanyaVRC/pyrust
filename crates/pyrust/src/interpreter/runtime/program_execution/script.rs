@@ -887,6 +887,8 @@ impl Interpreter {
                 format!("UnicodeEncodeError: {msg}")
             }
             pyrust_core::PyErrorKind::Syntax(info) => {
+                let mut info = info.clone();
+                resolve_compile_stage(&mut info, None, None);
                 let location = info.lineno.map(|lineno| SyntaxErrorLocation {
                     filename: info.filename.clone().unwrap_or_else(|| "<string>".into()),
                     lineno,
@@ -1001,7 +1003,7 @@ impl Interpreter {
         };
         let code = match compiled {
             Ok(c) => Rc::new(crate::optimizer::optimize(c)),
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Err(resolve_compile_error(e, src))),
         };
         // Seed standard module-level dunders (issue #675), including __doc__
         // (issue #711).  Must happen after compilation (so `local_index` is

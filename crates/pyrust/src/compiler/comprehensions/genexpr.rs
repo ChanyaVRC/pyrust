@@ -19,9 +19,13 @@ impl Compiler {
         // generator* expression (#2283, #2304). Unlike a collection
         // comprehension it does NOT require an enclosing async function — it
         // constructs an `async_generator` object anywhere.
-        let Some(is_async) =
-            self.validate_comprehension_clauses(&[elt], clauses, "generator expression", false)
-        else {
+        let Some(is_async) = self.validate_comprehension_clauses(
+            &[elt],
+            clauses,
+            "generator expression",
+            false,
+            None,
+        ) else {
             return 0;
         };
 

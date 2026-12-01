@@ -5,7 +5,10 @@ impl Compiler {
         // directly instead of routing it through an impossible `<lambda>`
         // global name; that keeps compiler transport out of Python namespaces
         // and avoids StoreGlobal/LoadGlobal/DeleteName on every lambda.
-        let body_stmts = vec![Stmt::Return(Some(body.clone()))];
+        let body_stmts = vec![Stmt::Return(
+            Some(body.clone()),
+            crate::ast::SrcSpan::UNKNOWN,
+        )];
         let Some((proto_idx, _, _)) = self.build_def_proto(
             "<lambda>",
             params,

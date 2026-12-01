@@ -245,7 +245,12 @@ impl Compiler {
         }
     }
 
-    fn compile_import_from(&mut self, module: &str, names: &[(Symbol, Option<Symbol>)]) {
+    fn compile_import_from(
+        &mut self,
+        module: &str,
+        names: &[(Symbol, Option<Symbol>)],
+        span: crate::ast::SrcSpan,
+    ) {
         // `from __future__ import X` is a compiler directive in CPython — no
         // runtime import is performed.  Validate the feature name(s) and emit
         // nothing (no-op).  Unrecognised names or star-imports are SyntaxErrors
@@ -255,14 +260,10 @@ impl Compiler {
             // module — not inside functions, class bodies, or after any
             // non-__future__ statement (other than the module docstring).
             if !self.is_module_scope || self.past_future_zone {
-                self.failed = true;
-                self.is_syntax_error = true;
-                if self.error_msg.is_none() {
-                    self.error_msg = Some(
-                        "from __future__ imports must occur at the beginning of the file"
-                            .to_string(),
-                    );
-                }
+                self.set_syntax_error_at(
+                    "from __future__ imports must occur at the beginning of the file",
+                    span,
+                );
                 return;
             }
             const VALID: &[&str] = &[
@@ -279,11 +280,7 @@ impl Compiler {
             ];
             for (name, _alias) in names {
                 if !VALID.contains(&name.as_str()) {
-                    self.failed = true;
-                    self.is_syntax_error = true;
-                    if self.error_msg.is_none() {
-                        self.error_msg = Some(format!("future feature {} is not defined", name));
-                    }
+                    self.set_future_feature_error(name, span);
                     return;
                 }
             }
@@ -309,7 +306,14 @@ impl Compiler {
             // CPython: `from MOD import *` is only allowed at module level.
             if !self.is_module_scope {
                 self.free_temp(mod_reg);
-                self.set_syntax_error("import * only allowed at module level");
+                // CPython's symtable reports it on the `*`, which ends the
+                // statement (#3434).
+                let star = crate::ast::SrcSpan {
+                    lineno: span.end_lineno,
+                    col: span.end_col.saturating_sub(1),
+                    ..span
+                };
+                self.set_symtable_error_at("import * only allowed at module level", star);
                 return;
             }
             // Star import: emit ImportStar which iterates the module's __all__

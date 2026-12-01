@@ -127,6 +127,69 @@ impl Parser {
         self.end_col_at(self.pos.checked_sub(1)?)
     }
 
+    /// The source range from token `start` through the last token consumed,
+    /// leaving out the NEWLINE / INDENT / DEDENT tokens that close a block.
+    /// Recorded on the nodes CPython's compiler and symtable pass report
+    /// errors on (#3434); unknown without a line table.
+    fn src_span_from(&self, start: usize) -> crate::ast::SrcSpan {
+        self.src_span_range(start, self.pos)
+    }
+
+    /// [`Parser::src_span_from`] for the tokens `start..end`.
+    fn src_span_range(&self, start: usize, end: usize) -> crate::ast::SrcSpan {
+        let lineno = self.line_nos.get(start).copied().unwrap_or(0);
+        let Some(&col) = self.cols.get(start) else {
+            return crate::ast::SrcSpan::UNKNOWN;
+        };
+        if lineno == 0 {
+            return crate::ast::SrcSpan::UNKNOWN;
+        }
+        let mut end = end;
+        while end > start + 1
+            && matches!(
+                self.tokens.get(end - 1),
+                Some(Token::Newline | Token::Indent | Token::Dedent)
+            )
+        {
+            end -= 1;
+        }
+        let last = end.saturating_sub(1).max(start);
+        let (end_lineno, end_col) = match self.end_col_at(last) {
+            Some(end_col) => (self.line_nos.get(last).copied().unwrap_or(0), end_col),
+            None => (0, 0),
+        };
+        crate::ast::SrcSpan {
+            lineno,
+            col,
+            end_lineno,
+            end_col,
+        }
+    }
+
+    /// A [compile-stage](is_compile_stage_message) `SyntaxError` the parser
+    /// detects, located like CPython's compiler (`symtable == false`) or
+    /// symtable pass locates it: on `span` (#3434).  Location-less without a
+    /// line table.
+    #[cold]
+    fn compile_stage_error_at(
+        &self,
+        msg: &str,
+        span: crate::ast::SrcSpan,
+        symtable: bool,
+    ) -> PyError {
+        match span.compile_stage_error(msg, None, symtable) {
+            Some(info) => PyError::syntax(info),
+            None => PyError::parse(msg.to_string()),
+        }
+    }
+
+    /// [`Parser::compile_stage_error_at`] spanning token `start` through the
+    /// last token consumed.
+    #[cold]
+    fn compile_stage_error(&self, msg: &str, start: usize, symtable: bool) -> PyError {
+        self.compile_stage_error_at(msg, self.src_span_from(start), symtable)
+    }
+
     /// Return the innermost opening delimiter that has not been closed before
     /// the current token. Used only on the parser's EOF error path.
     fn unclosed_delimiter(&self) -> Option<char> {
@@ -809,26 +872,32 @@ impl Parser {
                 Ok(vec![self.parse_type_alias()?])
             }
             Some(Token::Return) => {
+                let start = self.pos;
                 self.bump();
                 if self.at_stmt_end() {
-                    Ok(vec![Stmt::Return(None)])
+                    Ok(vec![Stmt::Return(None, self.src_span_from(start))])
                 } else {
+                    let value_start = self.pos;
                     let value = self.parse_expr_or_tuple()?;
                     if matches!(value, Expr::Starred(_)) {
-                        return Err(PyError::parse(
-                            "can't use starred expression here".to_string(),
+                        return Err(self.compile_stage_error(
+                            "can't use starred expression here",
+                            value_start,
+                            false,
                         ));
                     }
-                    Ok(vec![Stmt::Return(Some(value))])
+                    Ok(vec![Stmt::Return(Some(value), self.src_span_from(start))])
                 }
             }
             Some(Token::Break) => {
+                let start = self.pos;
                 self.bump();
-                Ok(vec![Stmt::Break])
+                Ok(vec![Stmt::Break(self.src_span_from(start))])
             }
             Some(Token::Continue) => {
+                let start = self.pos;
                 self.bump();
-                Ok(vec![Stmt::Continue])
+                Ok(vec![Stmt::Continue(self.src_span_from(start))])
             }
             Some(Token::Pass) => {
                 self.bump();

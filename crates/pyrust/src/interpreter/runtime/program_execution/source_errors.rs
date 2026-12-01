@@ -79,6 +79,10 @@ pub(crate) fn resolve_syntax_error(e: PyError, src: SyntaxErrorSource<'_>) -> Py
         pyrust_core::PyErrorKind::Syntax(info) => info,
         other => return lex_parse_to_exc(PyError::new(other)),
     };
+    if info.pending == Some(pyrust_core::SyntaxErrorPending::Compile) {
+        resolve_compile_stage(&mut info, Some(src.filename), Some(src.source));
+        return PyError::new(pyrust_core::PyErrorKind::Syntax(info));
+    }
     if info.class_name == "SyntaxError" {
         info.class_name = syntax_error_class(&info.msg);
     }
@@ -147,7 +151,7 @@ pub(crate) fn resolve_syntax_error(e: PyError, src: SyntaxErrorSource<'_>) -> Py
                 n => i64::from(n),
             };
             let from_file = (src.mode == SourceMode::Exec)
-                .then(|| program_text_line(src.filename, lineno))
+                .then(|| program_text_line(src.filename, lineno, true))
                 .flatten();
             match (from_file, line) {
                 (Some(text), _) => text,
@@ -165,6 +169,78 @@ pub(crate) fn resolve_syntax_error(e: PyError, src: SyntaxErrorSource<'_>) -> Py
     });
     info.filename = Some(src.filename.to_string());
     PyError::new(pyrust_core::PyErrorKind::Syntax(info))
+}
+
+/// Resolve a compiler- or symtable-stage `SyntaxError` (#3434) raised while
+/// compiling `source` against it; any other error passes through unchanged.
+pub(crate) fn resolve_compile_error(e: PyError, source: &str) -> PyError {
+    match e.into_kind() {
+        pyrust_core::PyErrorKind::Syntax(mut info)
+            if info.pending == Some(pyrust_core::SyntaxErrorPending::Compile) =>
+        {
+            resolve_compile_stage(&mut info, None, Some(source));
+            PyError::new(pyrust_core::PyErrorKind::Syntax(info))
+        }
+        other => PyError::new(other),
+    }
+}
+
+/// Finish a [`pyrust_core::SyntaxErrorPending::Compile`] location the way
+/// CPython's compiler and symtable pass report it (#3434):
+/// - `filename` is the code's filename (`filename` when not yet known);
+/// - `offset` / `end_offset` count UTF-8 bytes, not chars, measured on the
+///   line of `source` (or of the named file when there is no source);
+/// - `text` is the line read back from the named file with its newline, and
+///   `None` for pseudo filenames such as `<string>`, whatever the mode.
+///
+/// Errors in any other state are left alone.
+pub(crate) fn resolve_compile_stage(
+    info: &mut pyrust_core::SyntaxErrorInfo,
+    filename: Option<&str>,
+    source: Option<&str>,
+) {
+    if info.pending != Some(pyrust_core::SyntaxErrorPending::Compile) {
+        return;
+    }
+    info.pending = None;
+    if info.filename.is_none() {
+        info.filename = filename.map(str::to_string);
+    }
+    let file = info.filename.as_deref().unwrap_or("");
+    let text = info
+        .lineno
+        .and_then(|lineno| program_text_line(file, lineno, false));
+    // The line the columns were counted on: the lexer never sees a BOM.
+    let line = |lineno: Option<i64>| -> Option<String> {
+        let index = usize::try_from(lineno?.checked_sub(1)?).ok()?;
+        match source {
+            Some(source) => source.split_inclusive('\n').nth(index).map(str::to_string),
+            None => program_text_line(file, lineno?, true),
+        }
+    };
+    info.offset = info
+        .offset
+        .map(|offset| char_to_byte_offset(line(info.lineno), offset));
+    info.end_offset = info
+        .end_offset
+        .map(|offset| char_to_byte_offset(line(info.end_lineno), offset));
+    info.text = text;
+}
+
+/// Convert a 1-based char offset within `line` to CPython's 1-based UTF-8
+/// byte offset; chars past the end of the line count one byte each.
+fn char_to_byte_offset(line: Option<String>, offset: i64) -> i64 {
+    let Some(line) = line.filter(|_| offset >= 1) else {
+        return offset;
+    };
+    let chars = usize::try_from(offset - 1).unwrap_or(0);
+    let mut bytes = 0usize;
+    let mut counted = 0usize;
+    for ch in line.chars().take(chars) {
+        bytes += ch.len_utf8();
+        counted += 1;
+    }
+    i64::try_from(bytes + (chars - counted)).map_or(offset, |bytes| bytes + 1)
 }
 
 /// In `eval` / `single` input (no newline appended), CPython's tokenizer
@@ -205,7 +281,10 @@ pub(crate) fn is_empty_input_error(error: &PyError) -> bool {
 /// mode: universal newlines, a UTF-8 BOM dropped on line 1, undecodable bytes
 /// replaced.  `None` for pseudo filenames (`<string>`), unreadable files and
 /// lines past the end — the caller then falls back to the source buffer.
-fn program_text_line(filename: &str, lineno: i64) -> Option<String> {
+///
+/// The compiler and symtable read the same line but keep the BOM (#3434), so
+/// `strip_bom` is `false` for them.
+fn program_text_line(filename: &str, lineno: i64, strip_bom: bool) -> Option<String> {
     if filename.starts_with('<') || lineno < 1 {
         return None;
     }
@@ -214,7 +293,7 @@ fn program_text_line(filename: &str, lineno: i64) -> Option<String> {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let line = contents.split_inclusive('\n').nth((lineno - 1) as usize)?;
-    let line = if lineno == 1 {
+    let line = if lineno == 1 && strip_bom {
         line.strip_prefix('\u{feff}').unwrap_or(line)
     } else {
         line

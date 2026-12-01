@@ -863,7 +863,7 @@ pyrust_module! {
             let future_sym = pyrust_core::Symbol::intern("__future__");
             let annotations_sym = pyrust_core::Symbol::intern("annotations");
             let mut future_end = 0usize;
-            while let Some(crate::ast::Stmt::ImportFrom { module, names }) = program.get(future_end)
+            while let Some(crate::ast::Stmt::ImportFrom { module, names, .. }) = program.get(future_end)
             {
                 if *module != future_sym {
                     break;
@@ -880,6 +880,7 @@ pyrust_module! {
                 crate::ast::Stmt::ImportFrom {
                     module: future_sym,
                     names: vec![(annotations_sym, Some(alias))],
+                    span: crate::ast::SrcSpan::UNKNOWN,
                 },
             );
             linenos.insert(0, first_line);
@@ -937,6 +938,7 @@ pyrust_module! {
                     &compile_filename,
                     compile_opts,
                 )
+                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,
@@ -964,6 +966,7 @@ pyrust_module! {
                     &compile_filename,
                     compile_opts,
                 )
+                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,
@@ -1008,6 +1011,7 @@ pyrust_module! {
                     &compile_filename,
                     compile_opts,
                 )
+                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,

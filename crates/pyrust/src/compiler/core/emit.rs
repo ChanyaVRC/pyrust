@@ -72,6 +72,96 @@ impl Compiler {
         }
     }
 
+    /// [`Compiler::set_syntax_error`] for an error CPython's compiler raises
+    /// on the node at `span`: `args == (msg, (filename, lineno, ...))`
+    /// (#3434).  Location-less when the span is unknown.
+    #[cold]
+    fn set_syntax_error_at(&mut self, msg: &str, span: crate::ast::SrcSpan) {
+        self.set_located_syntax_error(msg, span, false);
+    }
+
+    /// [`Compiler::set_syntax_error_at`] for an error CPython raises from its
+    /// symtable pass, which sets the location as attributes only:
+    /// `args == (msg,)` (#3434).
+    #[cold]
+    fn set_symtable_error_at(&mut self, msg: &str, span: crate::ast::SrcSpan) {
+        self.set_located_syntax_error(msg, span, true);
+    }
+
+    #[cold]
+    fn set_located_syntax_error(&mut self, msg: &str, span: crate::ast::SrcSpan, symtable: bool) {
+        if self.error_msg.is_none() {
+            self.error_location = span
+                .compile_stage_error(msg, Some(self.filename.to_string()), symtable)
+                .map(Box::new);
+        }
+        self.set_syntax_error(msg);
+    }
+
+    /// `from __future__ import <name>` with an unknown feature.  CPython's
+    /// future pass words `braces` specially and reports both at the start of
+    /// the statement with no end column, setting the location as attributes
+    /// only (`args == (msg,)`) like its symtable pass (#3434).
+    #[cold]
+    fn set_future_feature_error(&mut self, name: &str, span: crate::ast::SrcSpan) {
+        let msg = if name == "braces" {
+            "not a chance".to_string()
+        } else {
+            format!("future feature {name} is not defined")
+        };
+        let first = self.error_msg.is_none();
+        let start = crate::ast::SrcSpan {
+            end_lineno: 0,
+            end_col: 0,
+            ..span
+        };
+        self.set_symtable_error_at(&msg, start);
+        if first && let Some(info) = self.error_location.as_mut() {
+            info.end_lineno = info.lineno;
+        }
+    }
+
+    /// Whether an `async for` / `async with` statement may appear here:
+    /// inside an `async def`, or at top level when top-level `await` is
+    /// allowed.
+    fn async_statement_allowed(&self) -> bool {
+        self.is_async_function || (!self.is_function_scope && self.allow_top_level_await)
+    }
+
+    /// Record the error a child compiler (function, class or comprehension
+    /// body) failed with, keeping a located `SyntaxError` intact (#3434).
+    #[cold]
+    fn absorb_child_error(&mut self, e: PyError) {
+        self.failed = true;
+        match e.into_kind() {
+            crate::error::PyErrorKind::Syntax(info) => {
+                self.is_syntax_error = true;
+                if self.error_msg.is_none() {
+                    self.error_msg = Some(info.msg.clone());
+                    self.error_location = Some(info);
+                }
+            }
+            crate::error::PyErrorKind::Named(cls, msg) => {
+                if cls.as_ref() == "SyntaxError" {
+                    self.is_syntax_error = true;
+                }
+                if self.error_msg.is_none() {
+                    self.error_msg = Some(msg);
+                }
+            }
+            crate::error::PyErrorKind::Runtime(msg) => {
+                if self.error_msg.is_none() {
+                    self.error_msg = Some(msg);
+                }
+            }
+            other => {
+                if self.error_msg.is_none() {
+                    self.error_msg = Some(other.to_string());
+                }
+            }
+        }
+    }
+
     fn pc(&self) -> usize {
         self.insns.len()
     }

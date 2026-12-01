@@ -1,6 +1,9 @@
 impl Compiler {
     fn finish(mut self) -> Result<FnCode, PyError> {
         if self.failed {
+            if let Some(info) = self.error_location.take() {
+                return Err(PyError::syntax(*info));
+            }
             let msg = self
                 .error_msg
                 .unwrap_or_else(|| "compilation failed".to_string());

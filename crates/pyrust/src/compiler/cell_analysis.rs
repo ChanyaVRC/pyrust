@@ -279,7 +279,7 @@ fn collect_cell_vars_in(
 fn collect_nonlocal_names_through_classes(body: &[Stmt], out: &mut HashSet<String>) {
     for stmt in body {
         match stmt {
-            Stmt::Nonlocal(names) => {
+            Stmt::Nonlocal(names, _) => {
                 out.extend(names.iter().map(|s| s.to_string()));
             }
             Stmt::Class {
@@ -357,7 +357,7 @@ fn collect_nonlocal_names_through_classes(body: &[Stmt], out: &mut HashSet<Strin
 fn collect_transitive_global_names(body: &[Stmt], out: &mut HashSet<String>) {
     for stmt in body {
         match stmt {
-            Stmt::Global(names) => {
+            Stmt::Global(names, _) => {
                 out.extend(names.iter().map(|s| s.to_string()));
             }
             Stmt::Def {
@@ -444,7 +444,7 @@ fn collect_global_names_via_class_chain(body: &[Stmt]) -> HashSet<String> {
 fn collect_global_names_via_class_chain_into(body: &[Stmt], out: &mut HashSet<String>) {
     for stmt in body {
         match stmt {
-            Stmt::Global(names) => {
+            Stmt::Global(names, _) => {
                 out.extend(names.iter().map(|s| s.to_string()));
             }
             Stmt::Class { body: nested, .. } => {

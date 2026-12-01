@@ -198,7 +198,10 @@ impl Compiler {
     ) -> Vec<Stmt> {
         let mut fn_body = vec![Stmt::Assign(AssignTarget::Name(acc_sym), acc_init)];
         fn_body.extend(Self::build_comp_loop_body(clauses, innermost));
-        fn_body.push(Stmt::Return(Some(Expr::Var(acc_sym, None))));
+        fn_body.push(Stmt::Return(
+            Some(Expr::Var(acc_sym, None)),
+            crate::ast::SrcSpan::UNKNOWN,
+        ));
         fn_body
     }
 
@@ -226,9 +229,13 @@ impl Compiler {
         clauses: &[CompClause],
         comp_span: Option<crate::ast::CaretSpan>,
     ) -> Reg {
-        let Some(is_async) =
-            self.validate_comprehension_clauses(&[elt], clauses, "list comprehension", true)
-        else {
+        let Some(is_async) = self.validate_comprehension_clauses(
+            &[elt],
+            clauses,
+            "list comprehension",
+            true,
+            comp_span,
+        ) else {
             return 0;
         };
 
@@ -266,9 +273,13 @@ impl Compiler {
         clauses: &[CompClause],
         comp_span: Option<crate::ast::CaretSpan>,
     ) -> Reg {
-        let Some(is_async) =
-            self.validate_comprehension_clauses(&[key, val], clauses, "dict comprehension", true)
-        else {
+        let Some(is_async) = self.validate_comprehension_clauses(
+            &[key, val],
+            clauses,
+            "dict comprehension",
+            true,
+            comp_span,
+        ) else {
             return 0;
         };
 
@@ -351,9 +362,13 @@ impl Compiler {
         clauses: &[CompClause],
         comp_span: Option<crate::ast::CaretSpan>,
     ) -> Reg {
-        let Some(is_async) =
-            self.validate_comprehension_clauses(&[elt], clauses, "set comprehension", true)
-        else {
+        let Some(is_async) = self.validate_comprehension_clauses(
+            &[elt],
+            clauses,
+            "set comprehension",
+            true,
+            comp_span,
+        ) else {
             return 0;
         };
 

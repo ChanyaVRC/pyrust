@@ -78,8 +78,8 @@ fn lambda_captures_in_stmt(
             });
             lambda_captures_in_expr(expr, local_index, is_class_scope, cells);
         }
-        Stmt::Return(Some(e)) => lambda_captures_in_expr(e, local_index, is_class_scope, cells),
-        Stmt::Return(None) => {}
+        Stmt::Return(Some(e), _) => lambda_captures_in_expr(e, local_index, is_class_scope, cells),
+        Stmt::Return(None, _) => {}
         Stmt::Expr(e) => lambda_captures_in_expr(e, local_index, is_class_scope, cells),
         Stmt::If {
             branches,
@@ -205,11 +205,11 @@ fn lambda_captures_in_stmt(
         }
         Stmt::Import { .. }
         | Stmt::ImportFrom { .. }
-        | Stmt::Global(_)
-        | Stmt::Nonlocal(_)
+        | Stmt::Global(..)
+        | Stmt::Nonlocal(..)
         | Stmt::Pass
-        | Stmt::Break
-        | Stmt::Continue
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
         | Stmt::Raise { expr: None, .. } => {}
     }
 }

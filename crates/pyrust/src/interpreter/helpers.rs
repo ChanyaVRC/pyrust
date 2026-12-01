@@ -55,8 +55,9 @@ mod scope_analysis {
     include!("helpers/scope_analysis/references.rs");
 }
 pub(crate) use scope_analysis::{
-    check_global_nonlocal_order, collect_annotation_target_names, collect_global_names,
-    collect_local_names, collect_nonlocal_names, compute_def_bound_mask,
+    annotation_conflict_span, check_global_nonlocal_order, collect_annotation_target_names,
+    collect_global_names, collect_local_names, collect_nonlocal_names, compute_def_bound_mask,
+    declaration_span,
 };
 
 include!("helpers/value_identity.rs");

@@ -12,7 +12,7 @@ mod program_execution {
 }
 pub(crate) use program_execution::{
     incomplete_input_error, is_incomplete_input, lex_parse_to_exc, needs_implied_dedent,
-    resolve_frame_source_line, unclosed_block_error,
+    resolve_compile_error, resolve_compile_stage, resolve_frame_source_line, unclosed_block_error,
 };
 
 mod value_protocols {

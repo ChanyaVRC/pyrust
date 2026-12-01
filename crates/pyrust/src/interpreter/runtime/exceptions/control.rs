@@ -83,8 +83,10 @@ impl Interpreter {
     /// `args == (msg,)`.
     fn instantiate_syntax_error_exception(
         &self,
-        info: pyrust_core::SyntaxErrorInfo,
+        mut info: pyrust_core::SyntaxErrorInfo,
     ) -> Result<Value> {
+        // A compiler/symtable error that never met its source (#3434).
+        crate::interpreter::resolve_compile_stage(&mut info, None, None);
         let class = lookup_exc_class(info.class_name).ok_or_else(|| {
             PyError::runtime(format!(
                 "built-in exception '{}' is not defined",
@@ -92,19 +94,33 @@ impl Interpreter {
             ))
         })?;
         let mut args = vec![Value::string(info.msg)];
-        if info.lineno.is_some() || info.filename.is_some() {
-            let int = |n: Option<i64>| n.map_or_else(Value::none, Value::int);
-            let string = |s: Option<String>| s.map_or_else(Value::none, Value::string);
-            args.push(Value::tuple(vec![
-                string(info.filename),
-                int(info.lineno),
-                int(info.offset),
-                string(info.text),
-                int(info.end_lineno),
-                int(info.end_offset),
-            ]));
+        if info.lineno.is_none() && info.filename.is_none() {
+            return Ok(instantiate_exception(class, args));
         }
-        Ok(instantiate_exception(class, args))
+        let int = |n: Option<i64>| n.map_or_else(Value::none, Value::int);
+        let string = |s: Option<String>| s.map_or_else(Value::none, Value::string);
+        let location = [
+            ("filename", string(info.filename)),
+            ("lineno", int(info.lineno)),
+            ("offset", int(info.offset)),
+            ("text", string(info.text)),
+            ("end_lineno", int(info.end_lineno)),
+            ("end_offset", int(info.end_offset)),
+        ];
+        if !info.symtable {
+            args.push(Value::tuple(location.into_iter().map(|(_, v)| v).collect()));
+            return Ok(instantiate_exception(class, args));
+        }
+        // CPython's symtable and future passes set the location as
+        // attributes on an exception built from `msg` alone (#3434).
+        let exception = instantiate_exception(class, args);
+        if let Some(instance) = exception.as_py_instance_rc() {
+            let mut instance = instance.borrow_mut();
+            for (name, value) in location {
+                instance.attrs.insert_slot(name, value);
+            }
+        }
+        Ok(exception)
     }
 
     /// Attach implicit context before an uncaught error escapes a frame.

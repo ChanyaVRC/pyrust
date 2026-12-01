@@ -194,6 +194,11 @@ pub enum SyntaxErrorPending {
     /// (`0` for empty input), both offsets are `0`, and `text` is the last
     /// line as written.
     EmptyInput,
+    /// An error CPython raises from its compiler or symtable pass (#3434).
+    /// The offsets are still 1-based *char* columns; CPython reports UTF-8
+    /// byte columns there, and reads `text` back from the named file only
+    /// (`None` for pseudo filenames such as `<string>`), whatever the mode.
+    Compile,
 }
 
 /// Structured payload of [`PyErrorKind::Syntax`]: the exception class plus the
@@ -212,9 +217,40 @@ pub struct SyntaxErrorInfo {
     pub end_offset: Option<i64>,
     /// `Some` while the error still needs its source text / filename.
     pub pending: Option<SyntaxErrorPending>,
+    /// Raised by CPython's symtable or future pass (`nonlocal` at module
+    /// level, duplicate arguments, unknown `__future__` features, ...), which
+    /// set the location as attributes after building the exception, so
+    /// `args == (msg,)` (#3434).
+    pub symtable: bool,
 }
 
 impl SyntaxErrorInfo {
+    /// A `SyntaxError` raised by CPython's compiler (`symtable == false`) or
+    /// symtable pass (`symtable == true`) at a known 1-based line and 1-based
+    /// *char* offsets (see [`SyntaxErrorPending::Compile`]).  `end` is `None`
+    /// when the end of the node is not known.  `filename` is filled in
+    /// on resolution when not given here.
+    pub fn compile_stage(
+        msg: impl Into<String>,
+        filename: Option<String>,
+        (lineno, offset): (u32, u32),
+        end: Option<(u32, u32)>,
+        symtable: bool,
+    ) -> Self {
+        Self {
+            class_name: "SyntaxError",
+            msg: msg.into(),
+            filename,
+            lineno: Some(i64::from(lineno)),
+            offset: Some(i64::from(offset)),
+            text: None,
+            end_lineno: end.map(|(line, _)| i64::from(line)),
+            end_offset: end.map(|(_, offset)| i64::from(offset)),
+            pending: Some(SyntaxErrorPending::Compile),
+            symtable,
+        }
+    }
+
     /// A `SyntaxError` positioned by absolute char indices into the source
     /// being lexed (see [`SyntaxErrorPending::Chars`]).
     pub fn at_chars(
@@ -233,6 +269,7 @@ impl SyntaxErrorInfo {
             end_lineno: None,
             end_offset: None,
             pending: Some(SyntaxErrorPending::Chars { cur, end_cur, rule }),
+            symtable: false,
         }
     }
 
@@ -258,6 +295,7 @@ impl SyntaxErrorInfo {
                 rule,
                 newline_token,
             }),
+            symtable: false,
         }
     }
 
@@ -275,6 +313,7 @@ impl SyntaxErrorInfo {
             end_lineno: None,
             end_offset: None,
             pending: Some(SyntaxErrorPending::EmptyInput),
+            symtable: false,
         }
     }
 }
