@@ -828,7 +828,16 @@ impl Interpreter {
                 if let Some(locals) = cached_function_locals(self, view_index) {
                     Value::dict_shared(locals)
                 } else {
-                    Value::dict(snapshot_view_locals(self, &self.vm_frame_views[view_index]))
+                    let view = &self.vm_frame_views[view_index];
+                    match capture_unwound_function_locals(view) {
+                        UnwoundLocalsCapture::Lazy(locals) => locals,
+                        // A traceback frame without captured locals gets a
+                        // fresh empty `f_locals` dict when materialized.
+                        UnwoundLocalsCapture::Empty => return (None, None),
+                        UnwoundLocalsCapture::Snapshot => {
+                            Value::dict(snapshot_view_locals(self, view))
+                        }
+                    }
                 }
             }
             FrameKind::Class => class_frame_locals_value(self, &self.vm_frame_views[view_index]),

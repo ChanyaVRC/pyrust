@@ -34,6 +34,14 @@ impl Interpreter {
                 // f_globals` identity (issue #2926).  Unwound function, generator,
                 // and class frames carry the locals snapshot captured at unwind
                 // time (issue #3029).
+                // Lazily captured unwound-frame locals (#3590) become their
+                // dict here.
+                let frame_locals = || {
+                    fi.locals.as_ref().map_or_else(
+                        || Value::dict(Default::default()),
+                        resolve_unwound_frame_locals,
+                    )
+                };
                 let (globals, locals) = match fi.globals.as_ref() {
                     Some(owner) if fi.funcname.as_ref() == "<module>" => (
                         self.globals_for_environment(owner.environment()),
@@ -41,16 +49,9 @@ impl Interpreter {
                     ),
                     Some(owner) => (
                         self.globals_for_environment(owner.environment()),
-                        fi.locals
-                            .clone()
-                            .unwrap_or_else(|| Value::dict(Default::default())),
+                        frame_locals(),
                     ),
-                    None => (
-                        Value::dict(Default::default()),
-                        fi.locals
-                            .clone()
-                            .unwrap_or_else(|| Value::dict(Default::default())),
-                    ),
+                    None => (Value::dict(Default::default()), frame_locals()),
                 };
                 let builtins = frame_builtins_for_globals(&globals);
                 frame_obj::frame(co, lineno, Value::none(), globals, locals, builtins, 0)
@@ -169,7 +170,11 @@ impl Interpreter {
         tail: Value,
         drop_innermost: bool,
     ) -> Value {
-        let mut captured = pyrust_core::clone_captured_error_frames();
+        let mut captured = if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+            pyrust_core::take_captured_error_frames().unwrap_or_default()
+        } else {
+            pyrust_core::clone_captured_error_frames()
+        };
         // Bare re-raise (#2405): the innermost captured frame is the re-raising
         // frame itself, which CPython does not give its own traceback node.
         if drop_innermost && !captured.is_empty() {

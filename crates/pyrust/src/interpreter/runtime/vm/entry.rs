@@ -576,14 +576,20 @@ impl Interpreter {
                     (caller_code.line_at(call_pc), caller_code.col_at(call_pc))
                 };
                 let tb_lineno = if line == 0 { None } else { Some(line) };
-                let top_is_inlined_comp = self
+                // The popped callee's function, resolved once per frame: its
+                // code object (a borrowing downcast, no `Rc` traffic) decides
+                // the PEP 709 inlined-comprehension case and supplies the
+                // traceback filename below.
+                let callee_fn: Option<Rc<pyrust_core::UserFunction>> = self
                     .vm_frame_views
                     .last()
-                    .and_then(|v| v.function())
-                    .and_then(|f| f.precompiled_code.as_ref())
-                    .and_then(|rc| Rc::clone(rc).downcast::<crate::bytecode::FnCode>().ok())
-                    .is_some_and(|c| c.is_inlined_comp);
-                let (tb_locals, tb_frame) = if top_is_inlined_comp {
+                    .and_then(|v| v.function().cloned());
+                let callee_code: Option<&crate::bytecode::FnCode> = callee_fn
+                    .as_deref()
+                    .and_then(|f| f.precompiled_code.as_deref())
+                    .and_then(|code| code.downcast_ref::<crate::bytecode::FnCode>());
+                let callee_is_inlined_comp = callee_code.is_some_and(|c| c.is_inlined_comp);
+                let (tb_locals, tb_frame) = if callee_is_inlined_comp {
                     (None, None)
                 } else {
                     self.capture_unwinding_traceback_frame(tb_lineno)
@@ -618,40 +624,31 @@ impl Interpreter {
                 // materializes the exception, as a native return would have.
                 drop(saved._depth_guard);
                 self.finish_pop_vm_frame_view();
-                let mut callee_is_inlined_comp = false;
-                if let Some(view) = view
-                    && let Some(func) = view.into_function()
-                {
-                    let callee_code = func
-                        .precompiled_code
-                        .as_ref()
-                        .and_then(|rc| Rc::clone(rc).downcast::<crate::bytecode::FnCode>().ok());
-                    if callee_code.as_ref().is_some_and(|c| c.is_inlined_comp) {
-                        // PEP 709 (#2993): list/set/dict comprehensions are
-                        // inlined into the enclosing frame — do not emit a
-                        // `<listcomp>`/`<setcomp>`/`<dictcomp>` traceback frame
-                        // and keep the inner PEP 657 caret anchor.
-                        callee_is_inlined_comp = true;
-                    } else {
-                        let frame_col = innermost_col;
-                        // Callee's own code-object filename (#2438): a trampolined
-                        // call into an imported module's function reports that
-                        // module's source file, not the running script's path.
-                        let file = callee_code
-                            .map(|c| c.filename.clone())
-                            .unwrap_or_else(|| std::sync::Arc::from("<unknown>"));
-                        pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
-                            filename: file,
-                            lineno: tb_lineno,
-                            source_line: None,
-                            funcname: std::sync::Arc::from(&func.name[..]),
-                            globals: Some(pyrust_core::FrameGlobals::for_environment(&func.env)),
-                            col_span: frame_col,
-                            locals: tb_locals,
-                            frame: tb_frame,
-                        });
-                    }
+                // The detached view's function is `callee_fn` (same top view).
+                drop(view);
+                // PEP 709 (#2993): list/set/dict comprehensions are inlined
+                // into the enclosing frame — do not emit a
+                // `<listcomp>`/`<setcomp>`/`<dictcomp>` traceback frame and
+                // keep the inner PEP 657 caret anchor.
+                if !callee_is_inlined_comp && let Some(func) = callee_fn.as_deref() {
+                    // Callee's own code-object filename (#2438): a trampolined
+                    // call into an imported module's function reports that
+                    // module's source file, not the running script's path.
+                    let file = callee_code
+                        .map(|c| c.filename.clone())
+                        .unwrap_or_else(|| std::sync::Arc::from("<unknown>"));
+                    pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
+                        filename: file,
+                        lineno: tb_lineno,
+                        source_line: None,
+                        funcname: self.traceback_funcname(&func.name),
+                        globals: Some(pyrust_core::FrameGlobals::for_environment(&func.env)),
+                        col_span: innermost_col,
+                        locals: tb_locals,
+                        frame: tb_frame,
+                    });
                 }
+                drop(callee_fn);
                 if callee_is_inlined_comp {
                     innermost_col = innermost_col.or(caller_call_col);
                     if line == 0 {
@@ -809,7 +806,11 @@ impl Interpreter {
         let exc_val = self.materialize_pyerror(e)?;
         self.attach_implicit_context(&exc_val);
         let is_bare_reraise = std::mem::take(&mut self.reraise_is_bare);
+        // The captured unwind frames are reset just below, so the deferred
+        // traceback built here takes them rather than cloning them (#3590).
+        self.cold.catch_takes_captured_frames = true;
         self.record_caught_exception_traceback(&exc_val, catch_lineno, is_bare_reraise);
+        self.cold.catch_takes_captured_frames = false;
         // Issue #2583: now that this exception is caught and its `__traceback__`
         // snapshot has been cloned out of the captured-frame thread-local, clear
         // the snapshot so a *new* exception raised inside this handler body

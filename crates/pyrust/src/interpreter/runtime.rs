@@ -463,10 +463,11 @@ pub(crate) use generator_protocols::{
 mod introspection {
     use super::{
         FrameKind, GeneratorFrame, Interpreter, PendingCatchLocals, PyDict, PyError, PyKey, Rc,
-        Result, UserFunction, Value, ValueKind, VmFrameCache, VmFrameView, cached_builtins_module,
-        class_frame_identity, class_frame_locals_value, compiler_owned_frame_local_keys,
-        lookup_enclosing_function_value, module_env, resolve_frame_source_line,
-        snapshot_view_locals, value_class, values_are_identical,
+        Result, UnwoundLocalsCapture, UserFunction, Value, ValueKind, VmFrameCache, VmFrameView,
+        cached_builtins_module, capture_unwound_function_locals, class_frame_identity,
+        class_frame_locals_value, compiler_owned_frame_local_keys, lookup_enclosing_function_value,
+        module_env, resolve_frame_source_line, resolve_unwound_frame_locals, snapshot_view_locals,
+        value_class, values_are_identical,
     };
     include!("runtime/introspection.rs");
 }

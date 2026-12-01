@@ -669,3 +669,124 @@ pub(crate) fn snapshot_view_locals(interp: &Interpreter, view: &VmFrameView) -> 
     }
     dict
 }
+
+/// The `f_locals` of a function frame unwinding on an exception, captured
+/// without building the dict (issue #3590).
+///
+/// Most caught exceptions never have `tb_frame.f_locals` read, so the frame's
+/// named fast locals are cloned into a compact slot vector and the dict that
+/// [`snapshot_view_locals`] would have built is produced only when the
+/// traceback is materialized ([`resolve_unwound_frame_locals`]).  The values
+/// are taken now, so the mapping is the one at unwind time, exactly as the
+/// eager snapshot; the vector keeps only named slots, so no temporary outlives
+/// the frame.
+///
+/// Frames whose mapping also needs cells, free variables, or the defining
+/// namespace chain are left to the eager snapshot.
+pub(crate) fn capture_unwound_function_locals(view: &VmFrameView) -> UnwoundLocalsCapture {
+    let Some(function) = view.function() else {
+        return UnwoundLocalsCapture::Snapshot;
+    };
+    // Same fast gate as `merge_frame_cells_into_dict`: then the mapping is
+    // exactly `merge_frame_view_into_dict`'s fast-local walk.
+    if !view.cells.is_empty() || function.env.borrow().parent.is_some() {
+        return UnwoundLocalsCapture::Snapshot;
+    }
+    let local_index = &function.local_index;
+    let Some(len) = local_index.values().map(|&slot| slot as usize + 1).max() else {
+        return UnwoundLocalsCapture::Empty;
+    };
+    let len = len.min(view.regs_len);
+    let mut values: smallvec::SmallVec<[Value; 4]> = smallvec::smallvec![Value::unset(); len];
+    for &slot in local_index.values() {
+        let slot = slot as usize;
+        if slot < len {
+            // SAFETY: `slot < view.regs_len` (`len` is capped by it); see
+            // `merge_frame_view_into_dict` for why reading the live register
+            // file through `regs_ptr` is sound here.
+            values[slot] = unsafe { view.regs_ptr.add(slot).as_ref() }.clone();
+        }
+    }
+    UnwoundLocalsCapture::Lazy(Value::builtin_object(
+        UNWOUND_FRAME_LOCALS_OPS,
+        Box::new(UnwoundFrameLocals::Captured {
+            local_index: Rc::clone(local_index),
+            values,
+        }),
+    ))
+}
+
+/// How [`capture_unwound_function_locals`] captured a frame's `f_locals`.
+pub(crate) enum UnwoundLocalsCapture {
+    /// Not eligible: snapshot the mapping eagerly.
+    Snapshot,
+    /// No named locals at all: the mapping is a fresh empty dict, which a
+    /// traceback frame recorded with `locals: None` already builds, so
+    /// nothing needs allocating now.
+    Empty,
+    /// Placeholder for [`resolve_unwound_frame_locals`].
+    Lazy(Value),
+}
+
+/// The Python-visible `f_locals` for a traceback frame's captured locals:
+/// builds (once) and returns the dict behind a
+/// [`capture_unwound_function_locals`] placeholder, or clones any other value.
+/// Every clone of the placeholder resolves to the same dict object.
+pub(crate) fn resolve_unwound_frame_locals(locals: &Value) -> Value {
+    let ValueKind::BuiltinObject { ops, state } = locals.kind() else {
+        return locals.clone();
+    };
+    if !pyrust_core::builtin_ops_is::<UnwoundFrameLocalsOps>(ops) {
+        return locals.clone();
+    }
+    let mut state = state.borrow_mut();
+    let state = state
+        .downcast_mut::<UnwoundFrameLocals>()
+        .expect("unwound frame locals placeholder state");
+    let dict = match state {
+        UnwoundFrameLocals::Resolved(dict) => return dict.clone(),
+        UnwoundFrameLocals::Captured {
+            local_index,
+            values,
+        } => {
+            // Same key order and filtering as `merge_frame_view_into_dict`.
+            let mut by_slot: Vec<(usize, &String)> = local_index
+                .iter()
+                .map(|(name, &slot)| (slot as usize, name))
+                .collect();
+            by_slot.sort_by_key(|(slot, _)| *slot);
+            let mut dict = PyDict::default();
+            for (slot, name) in by_slot {
+                if let Some(value) = values.get(slot)
+                    && !value.is_unset()
+                {
+                    dict.insert(PyKey::str_from(name), value.clone());
+                }
+            }
+            Value::dict(dict)
+        }
+    };
+    *state = UnwoundFrameLocals::Resolved(dict.clone());
+    dict
+}
+
+enum UnwoundFrameLocals {
+    /// Named fast-local slots (unnamed ones unset) and the name table.
+    Captured {
+        local_index: Rc<HashMap<String, u32>>,
+        values: smallvec::SmallVec<[Value; 4]>,
+    },
+    /// The dict every resolution returns once built.
+    Resolved(Value),
+}
+
+/// Never Python-visible: the traceback builder resolves it first.
+const UNWOUND_FRAME_LOCALS_OPS: &UnwoundFrameLocalsOps = &UnwoundFrameLocalsOps;
+
+struct UnwoundFrameLocalsOps;
+
+impl pyrust_core::BuiltinTypeOps for UnwoundFrameLocalsOps {
+    fn type_name(&self) -> &'static str {
+        "<unwound frame locals>"
+    }
+}

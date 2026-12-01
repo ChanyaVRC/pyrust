@@ -566,6 +566,18 @@ pub(crate) struct InterpreterColdState {
     /// identity, so a re-raise that never reaches a handler (swallowed by an
     /// `__exit__`) cannot affect a later, unrelated exception.
     pub(crate) reraised_with_traceback: Option<Weak<RefCell<PyInstance>>>,
+    /// Set by the VM catch site (`handle_vm_error`) around recording the
+    /// caught exception's traceback: it resets the captured unwind frames
+    /// right afterwards, so the deferred traceback may take them instead
+    /// of cloning them (#3590).
+    pub(crate) catch_takes_captured_frames: bool,
+    /// Recently recorded traceback function names, handed out by
+    /// [`Interpreter::traceback_funcname`] so an unwound frame bumps a
+    /// refcount instead of allocating a fresh `Arc<str>` (#3590).  Kept
+    /// here, not on `FnCode`, whose layout the call path is sensitive to.
+    pub(crate) traceback_funcnames: [Option<std::sync::Arc<str>>; 4],
+    /// Next `traceback_funcnames` slot to replace on a miss.
+    pub(crate) traceback_funcname_next: u8,
     /// Reusable argument buffer for `invoke_class_method`'s `BuiltinFunction`
     /// path — avoids a per-invocation heap allocation on the dunder
     /// dispatch path (`__add__`, `__iter__`, `__next__`, `__len__`, …).
@@ -777,6 +789,9 @@ impl InterpreterColdState {
             memo_stats: std::collections::HashMap::new(),
             memo_in_flight: std::collections::HashSet::new(),
             reraised_with_traceback: None,
+            catch_takes_captured_frames: false,
+            traceback_funcnames: Default::default(),
+            traceback_funcname_next: 0,
             invoke_arg_buf: ExpandedArgBuf::new(),
             class_store_order: Vec::new(),
             class_annotation_scopes: Vec::new(),
@@ -1127,14 +1142,6 @@ impl VmFrameView {
     #[inline]
     pub(crate) fn function(&self) -> Option<&Rc<UserFunction>> {
         match &self.owner {
-            FrameOwner::Function(f) | FrameOwner::ClassMethod(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn into_function(self) -> Option<Rc<UserFunction>> {
-        match self.owner {
             FrameOwner::Function(f) | FrameOwner::ClassMethod(f) => Some(f),
             _ => None,
         }
