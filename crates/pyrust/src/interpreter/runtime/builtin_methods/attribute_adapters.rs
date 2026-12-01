@@ -1,17 +1,27 @@
 // Attribute surfaces owned by concrete builtin callable/object adapters.
 
-/// `__doc__` of a native-Rust bound method (`Cmd().do_help`): the docstring
-/// registered for the callable the receiver's class resolves `method_name` to.
+/// `__doc__` of a native-Rust bound method (`Cmd().do_help`) or bound
+/// classmethod (`TarFile.open`): the docstring registered for the callable
+/// the receiver's class resolves `method_name` to.
 fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'static str> {
-    let ValueKind::PyInstance(instance) = receiver.kind() else {
-        return None;
+    let class = match receiver.kind() {
+        ValueKind::PyInstance(instance) => Rc::clone(&instance.borrow().class),
+        ValueKind::PyClass(class) => Rc::clone(class),
+        _ => return None,
     };
-    let class = Rc::clone(&instance.borrow().class);
     let callable = lookup_class_attr(&class, method_name)?;
-    let ValueKind::BuiltinFunction(registry_key) = callable.kind() else {
-        return None;
-    };
-    crate::builtin_registry::native_callable_doc(registry_key).flatten()
+    match callable.kind() {
+        ValueKind::BuiltinFunction(registry_key) => {
+            crate::builtin_registry::native_callable_doc(registry_key).flatten()
+        }
+        _ => pyrust_builtins::classmethod::with_class_method_any(&callable, |cm| {
+            let ValueKind::BuiltinFunction(registry_key) = cm.wrapped.kind() else {
+                return None;
+            };
+            crate::builtin_registry::native_callable_doc(registry_key).flatten()
+        })
+        .flatten(),
+    }
 }
 
 /// Bind class-level attributes whose behavior is specific to a concrete
@@ -610,6 +620,14 @@ impl Interpreter {
                     }
                 }
             }
+        }
+        if name == "__doc__"
+            && let Some(native_call) =
+                pyrust_builtins::native_builtin_callable::as_native_static_builtin(target)
+            && let ValueKind::BuiltinFunction(registry_key) = native_call.wrapped.kind()
+            && let Some(doc) = crate::builtin_registry::native_callable_doc(registry_key)
+        {
+            return Ok(doc.map_or_else(Value::none, Value::string));
         }
         if name == "__call__"
             && pyrust_builtins::native_builtin_callable::as_native_static_builtin(target).is_some()

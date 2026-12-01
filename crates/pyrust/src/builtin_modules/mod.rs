@@ -326,6 +326,7 @@ macro_rules! pyrust_builtin_modules {
                 "gzip" => return gzip::post_load_init(interp, module),
                 "_lzma" => return _lzma::post_load_init(interp, module),
                 "lzma" => return lzma::post_load_init(interp, module),
+                "tarfile" => return tarfile::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
@@ -591,6 +592,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| tempfile::native_doc(registry_key))
         .or_else(|| gzip::native_doc(registry_key))
         .or_else(|| lzma::native_doc(registry_key))
+        .or_else(|| tarfile::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
         .or_else(|| gettext::native_doc(registry_key))
@@ -956,7 +958,13 @@ pyrust_builtin_modules! {
     // (`Modules/_lzmamodule.c`) over the pure-Rust `lzma-rust2`.
     _lzma,
     zipfile @inject,
-    tarfile @inject,
+    // `tarfile` (issues #3186, #3649): 100% native Rust port of CPython 3.12.3's
+    // `Lib/tarfile.py` in `tarfile.rs` (+ `tarfile/`) — USTAR / GNU / PAX
+    // headers, uncompressed/gz/bz2/xz archives, streaming `_Stream`,
+    // `ExFileObject`, PEP 706 extraction filters, `TarInfo`, and `TarFile`;
+    // `post_load_init` wires `ExFileObject`'s `io.BufferedIOBase` base,
+    // `TarFile` defaults, `open = TarFile.open`, and `ENCODING`. No `@inject`.
+    tarfile,
     // `subprocess` (issues #3187, #3548): Python 3.12 subprocess management
     // (`Popen`, `CompletedProcess`, `run`, `call`, `check_call`,
     // `check_output`, `list2cmdline`, `getstatusoutput`, `getoutput`,
