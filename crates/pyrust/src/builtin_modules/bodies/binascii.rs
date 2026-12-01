@@ -339,6 +339,26 @@ fn encode_base64(data: &[u8], newline: bool) -> Vec<u8> {
     out
 }
 
+/// `binascii.a2b_base64(data, strict_mode=strict_mode)`: the decoded bytes,
+/// or the `binascii.Error` message.
+pub(crate) fn a2b_base64_bytes(
+    data: &[u8],
+    strict_mode: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    decode_base64(data, strict_mode).map_err(|err| err.0)
+}
+
+/// `binascii.a2b_uu(data)`: the decoded bytes, or the `binascii.Error`
+/// message.
+pub(crate) fn a2b_uu_bytes(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    decode_uu(data).map_err(|err| err.0)
+}
+
+/// A `binascii.Error(msg)` to raise.
+pub(crate) fn binascii_error(interp: &mut Interpreter, msg: String) -> PyError {
+    raise_binascii_error(interp, CodecError::new(msg))
+}
+
 fn decode_base64(data: &[u8], strict_mode: bool) -> CodecResult<Vec<u8>> {
     if strict_mode && !data.is_empty() && data[0] == b'=' {
         return Err(CodecError::new("Leading padding not allowed"));

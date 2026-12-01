@@ -37,26 +37,30 @@ fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<V
     call_kw(interp, callee, args, &[])
 }
 
+/// `fcre.sub('>From ', text)` with `fcre = re.compile(r'^From ', re.M)`.
+///
+/// The text is only split at ASCII bytes and copied through otherwise, so
+/// surrogate-escaped payloads (lone surrogates in PyRust's string storage)
+/// pass unchanged; `str::chars` would reject them.
 fn mangle_from_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut at_line_start = true;
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if at_line_start && text[i..].starts_with("From ") {
-            out.push_str(">From ");
-            i += 5;
-            at_line_start = false;
-            continue;
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut last = 0;
+    let mut at_line_start = true;
+    for (i, &b) in bytes.iter().enumerate() {
+        if at_line_start && bytes[i..].starts_with(b"From ") {
+            out.push_str(&text[last..i]);
+            out.push('>');
+            last = i;
         }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-        at_line_start = ch == '\n';
+        at_line_start = b == b'\n';
     }
+    out.push_str(&text[last..]);
     out
 }
 
+/// `NLCRE.split(text)` joined with `nl` (`NLCRE = r'\r\n|\r|\n'`), split at
+/// ASCII bytes only (see [`mangle_from_lines`]).
 fn normalize_newlines(text: &str, nl: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -64,24 +68,30 @@ fn normalize_newlines(text: &str, nl: &str) -> String {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(text.len());
+    let mut last = 0;
     let mut i = 0;
     while i < n {
-        if bytes[i] == b'\r' {
-            out.push_str(nl);
-            if i + 1 < n && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
+        match bytes[i] {
+            b'\r' => {
+                out.push_str(&text[last..i]);
+                out.push_str(nl);
+                i += if i + 1 < n && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                last = i;
             }
-        } else if bytes[i] == b'\n' {
-            out.push_str(nl);
-            i += 1;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            b'\n' => {
+                out.push_str(&text[last..i]);
+                out.push_str(nl);
+                i += 1;
+                last = i;
+            }
+            _ => i += 1,
         }
     }
+    out.push_str(&text[last..]);
     out
 }
 
