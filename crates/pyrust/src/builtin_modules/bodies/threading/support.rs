@@ -545,10 +545,20 @@ pub(crate) fn with_cm<T>(
     mgr: &Value,
     body: impl FnOnce(&mut Interpreter) -> Result<T>,
 ) -> Result<Option<T>> {
+    with_cm_as(interp, mgr, |interp, _entered| body(interp))
+}
+
+/// `with mgr as entered: body` — like [`with_cm`], the body receives what
+/// `mgr.__enter__()` returned.
+pub(crate) fn with_cm_as<T>(
+    interp: &mut Interpreter,
+    mgr: &Value,
+    body: impl FnOnce(&mut Interpreter, Value) -> Result<T>,
+) -> Result<Option<T>> {
     let exit = context_exit(interp, mgr)?;
     let enter = interp.get_attr(mgr, "__enter__")?;
-    call(interp, enter, &[])?;
-    match try_catch(interp, body)? {
+    let entered = call(interp, enter, &[])?;
+    match try_catch(interp, |interp| body(interp, entered))? {
         Ok(value) => {
             call(interp, exit, &[Value::none(), Value::none(), Value::none()])?;
             Ok(Some(value))
