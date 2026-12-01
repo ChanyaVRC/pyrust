@@ -66,7 +66,7 @@ pub(crate) const fn sig_star(
 }
 
 /// `def qualname(params..., *args, **kwargs)`.
-pub(super) const fn sig_star_kw(
+pub(crate) const fn sig_star_kw(
     qualname: &'static str,
     params: &'static [&'static str],
     defaults: usize,
@@ -123,9 +123,9 @@ pub(crate) struct Bound {
     /// the default applies.
     slots: Vec<Option<Value>>,
     /// Extra positional arguments collected by `*args`.
-    pub(super) var_pos: Vec<Value>,
+    pub(crate) var_pos: Vec<Value>,
     /// Extra keyword arguments collected by `**kwargs`, in call order.
-    pub(super) var_kw: Vec<(String, Value)>,
+    pub(crate) var_kw: Vec<(String, Value)>,
 }
 
 impl Bound {

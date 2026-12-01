@@ -166,6 +166,9 @@ pub(crate) struct SslContextState {
     pub(crate) private_key_kind: Option<PrivateKeyKind>,
     pub(crate) use_webpki_roots: bool,
     pub(crate) ca_certs: Vec<CertificateDer<'static>>,
+    /// `SSLContext.post_handshake_auth` (TLS 1.3 post-handshake client
+    /// authentication); recorded only, as rustls has no PHA.
+    pub(crate) post_handshake_auth: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +225,7 @@ impl SslContextState {
             private_key_kind: None,
             use_webpki_roots: false,
             ca_certs: Vec::new(),
+            post_handshake_auth: false,
         })
     }
 

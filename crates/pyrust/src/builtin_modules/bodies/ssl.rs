@@ -1366,6 +1366,22 @@ pyrust_module! {
         }
 
         #[getter]
+        fn post_handshake_auth(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(st.post_handshake_auth))
+        }
+
+        #[setter("post_handshake_auth")]
+        fn set_post_handshake_auth(
+            #[state_mut] st: &mut SslContextState,
+            val: PyBool,
+        ) -> Result<Value> {
+            let _ = _interp;
+            st.post_handshake_auth = val.0;
+            Ok(Value::none())
+        }
+
+        #[getter]
         fn minimum_version(#[state] st: &SslContextState) -> Result<Value> {
             enum_wrap(_interp, "TLSVersion", st.minimum_version)
         }
