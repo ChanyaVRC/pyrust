@@ -65,6 +65,17 @@ impl DirectContainerMethod {
     }
 }
 
+/// Non-reentrant direct execution tag for hot `collections.deque` instance
+/// methods (#3632). Kept opaque to `fast_path`; all method-name recognition
+/// and `pyrust_builtins` storage access stay inside `builtin_methods`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectDequeOp {
+    Append,
+    AppendLeft,
+    Pop,
+    PopLeft,
+}
+
 /// A native-class instance method (`collections.deque.append`,
 /// `Counter.most_common`, …) resolved once for a `CallMethod` site.
 ///
@@ -78,6 +89,7 @@ impl DirectContainerMethod {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirectNativeMethod {
     dispatch: crate::builtin_registry::BuiltinDispatchFn,
+    deque_op: Option<DirectDequeOp>,
 }
 
 impl DirectNativeMethod {
@@ -98,8 +110,16 @@ impl DirectNativeMethod {
         {
             return None;
         }
+        let deque_op = match name {
+            "collections.deque.append" => Some(DirectDequeOp::Append),
+            "collections.deque.appendleft" => Some(DirectDequeOp::AppendLeft),
+            "collections.deque.pop" => Some(DirectDequeOp::Pop),
+            "collections.deque.popleft" => Some(DirectDequeOp::PopLeft),
+            _ => None,
+        };
         Some(Self {
             dispatch: registration.dispatch,
+            deque_op,
         })
     }
 }
@@ -176,6 +196,73 @@ impl Interpreter {
                 Ok(Err(arg))
             }
             _ => Ok(Err(arg)),
+        }
+    }
+
+    /// Allocation-free zero-argument form of [`Self::call_direct_native_method`]
+    /// for hot non-reentrant native methods (`collections.deque.pop`,
+    /// `collections.deque.popleft`, #3632).
+    ///
+    /// Returns `Ok(Some(value))` when handled directly, `Ok(None)` when the
+    /// handle has no 0-arg fast body or needs slow-path initialization/error
+    /// reporting, and `Err(err)` for canonical empty-deque `IndexError`.
+    #[inline]
+    pub(crate) fn try_call_direct_native_method_0arg(
+        handle: DirectNativeMethod,
+        receiver: &Value,
+    ) -> Result<Option<Value>> {
+        let left = match handle.deque_op {
+            Some(DirectDequeOp::Pop) => false,
+            Some(DirectDequeOp::PopLeft) => true,
+            _ => return Ok(None),
+        };
+        let Some(inst_rc) = receiver.as_py_instance_rc() else {
+            return Ok(None);
+        };
+        let popped = {
+            let inst = inst_rc.borrow();
+            pyrust_builtins::deque_storage::try_pop_end(&inst, left)
+        };
+        match popped {
+            Some(Ok(value)) => Ok(Some(value)),
+            Some(Err(())) => Err(PyError::named(
+                "IndexError",
+                "pop from an empty deque".to_string(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Allocation-free single-argument form of
+    /// [`Self::call_direct_native_method`] for hot non-reentrant native methods
+    /// (`collections.deque.append`, `collections.deque.appendleft`, #3632).
+    ///
+    /// Returns `Ok(value)` when handled directly, or `Err(arg)` to hand `arg`
+    /// back to the general native dispatch path without cloning.
+    #[inline]
+    pub(crate) fn try_call_direct_native_method_1arg(
+        handle: DirectNativeMethod,
+        receiver: &Value,
+        arg: Value,
+    ) -> std::result::Result<Value, Value> {
+        let left = match handle.deque_op {
+            Some(DirectDequeOp::Append) => false,
+            Some(DirectDequeOp::AppendLeft) => true,
+            _ => return Err(arg),
+        };
+        let Some(inst_rc) = receiver.as_py_instance_rc() else {
+            return Err(arg);
+        };
+        let pushed = {
+            let inst = inst_rc.borrow();
+            pyrust_builtins::deque_storage::try_push_end(&inst, arg, left)
+        };
+        match pushed {
+            Ok(evicted) => {
+                drop(evicted);
+                Ok(Value::none())
+            }
+            Err(arg) => Err(arg),
         }
     }
 

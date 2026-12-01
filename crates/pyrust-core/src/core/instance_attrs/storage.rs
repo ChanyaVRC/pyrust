@@ -551,6 +551,9 @@ impl InstanceAttrs {
     /// obtained before `obj.__dict__` was replaced.
     #[inline]
     pub fn inline_contains_key(&self, name: &str) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         if let Some(index) = self.aux.as_ref().and_then(|aux| aux.index.as_ref()) {
             return index.contains_key(name);
         }

@@ -107,14 +107,22 @@ impl Interpreter {
                     else {
                         return;
                     };
-                    Self::fill_builtin_native_method_cache(
+                    if Self::fill_builtin_native_method_cache(
                         &inst.class,
                         class_version,
                         epoch,
                         &unbound_value,
                         code,
                         call_site_pc,
-                    );
+                    ) {
+                        // The dedicated `builtin_method_cache` now owns this
+                        // site with identical class/version/epoch/shadow
+                        // guards; leaving `attr_cache` empty lets the VM's
+                        // `resolve_method_cached` trampoline check exit
+                        // immediately without borrowing the receiver or
+                        // upgrading a non-trampolinable `BuiltinFunction`.
+                        return;
+                    }
                     AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &unbound_value)
                 }
                 ReadMethodCachePlan::NativeClassMethod(plan) => {
@@ -488,7 +496,8 @@ impl Interpreter {
     /// Record a native-class method target alongside a fresh `ClassAttr`
     /// method fill.  `unbound` is the class attribute the attribute domain's
     /// method cache plan approved; `builtin_methods` decides whether it has a
-    /// direct dispatch target.
+    /// direct dispatch target.  Returns `true` when `builtin_method_cache`
+    /// took ownership of the site.
     fn fill_builtin_native_method_cache(
         class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
         class_version: u64,
@@ -496,7 +505,7 @@ impl Interpreter {
         unbound: &Value,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
-    ) {
+    ) -> bool {
         use crate::bytecode::{BuiltinMethodCacheEntry, NativeMethodCacheEntry};
 
         let fillable = matches!(
@@ -504,10 +513,10 @@ impl Interpreter {
             None | Some(BuiltinMethodCacheEntry::Empty)
         );
         if !fillable {
-            return;
+            return false;
         }
         let Some(method) = crate::interpreter::DirectNativeMethod::resolve(unbound) else {
-            return;
+            return false;
         };
         let entry = BuiltinMethodCacheEntry::NativeMethod(Box::new(NativeMethodCacheEntry {
             class_ptr: Rc::downgrade(class),
@@ -516,6 +525,7 @@ impl Interpreter {
             method,
         }));
         Self::store_builtin_method_cache(code, call_site_pc, entry);
+        true
     }
 
     #[cold]

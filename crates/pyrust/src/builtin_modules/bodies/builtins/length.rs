@@ -10,8 +10,8 @@ pyrust_module! {
     // "takes exactly one argument" arity guard and the "takes no keyword
     // arguments" rejection that the legacy body used to spell out by hand.
     #[arity_style(takes_exactly_one)]
-    fn len(#[positional_only] obj: PyValue) -> Result<Value> {
-        let value = &obj.0;
+    fn len(#[positional_only] obj: PyValueRef) -> Result<Value> {
+        let value = obj.0;
         let size = match value.kind() {
             ValueKind::Str(_) => value.str_codepoint_len() as i64,
             ValueKind::List(items) => items.len() as i64,
@@ -68,23 +68,48 @@ pyrust_module! {
                 }
             }
             ValueKind::PyInstance(inst) => {
-                let inst_rc = Rc::clone(inst);
+                // Fast path for exact `collections.deque` (and inheriting
+                // subclasses without a custom `__len__`): read the opaque
+                // deque storage length directly under a single borrow without
+                // allocating a receiver `Value` or going through
+                // `invoke_class_method` / `normalize_len_result` (#3632).
+                let method_val = {
+                    let borrowed = inst.borrow();
+                    let class_borrowed = borrowed.class.borrow();
+                    if let Some(m) = class_borrowed.attrs.get("__len__") {
+                        if pyrust_builtins::deque_storage::is_len_builtin(m)
+                            && let Some(n) =
+                                pyrust_builtins::deque_storage::try_instance_len(&borrowed)
+                        {
+                            return Ok(Value::int(n as i64));
+                        }
+                        Some(m.clone())
+                    } else {
+                        drop(class_borrowed);
+                        let resolved = lookup_class_attr(&borrowed.class, "__len__");
+                        if let Some(ref m) = resolved
+                            && pyrust_builtins::deque_storage::is_len_builtin(m)
+                            && let Some(n) =
+                                pyrust_builtins::deque_storage::try_instance_len(&borrowed)
+                        {
+                            return Ok(Value::int(n as i64));
+                        }
+                        resolved
+                    }
+                };
                 // Always check for a user-defined __len__ override first.
                 // Only fall back to backing primitive data when the class
                 // does not define __len__. This matches CPython's dunder
                 // dispatch semantics (issue #1448).
-                let class = Rc::clone(&inst_rc.borrow().class);
-                if let Some(method_val) = lookup_class_attr(&class, "__len__") {
+                if let Some(method_val) = method_val {
                     let result = invoke_class_method(
                         _interp,
                         method_val,
-                        Value::py_instance(inst_rc),
+                        Value::py_instance(Rc::clone(inst)),
                         &[],
                     )?;
                     _interp.normalize_len_result(&result)?
-                } else if let Some(backing) =
-                    effective_builtin_receiver(&Value::py_instance(Rc::clone(&inst_rc)), &[])
-                {
+                } else if let Some(backing) = effective_builtin_receiver(value, &[]) {
                     // No user __len__: delegate to validated backing primitive
                     // for all builtin subclasses (including BuiltinObject-backed
                     // bytearray and frozenset, issue #976/#994/#2386).
@@ -102,9 +127,7 @@ pyrust_module! {
                                     "TypeError",
                                     format!(
                                         "object of type '{}' has no len()",
-                                        pyrust_core::error_type_name(&Value::py_instance(
-                                            Rc::clone(&inst_rc)
-                                        )),
+                                        pyrust_core::error_type_name(value),
                                     ),
                                 ));
                             }
@@ -114,9 +137,7 @@ pyrust_module! {
                                 "TypeError",
                                 format!(
                                     "object of type '{}' has no len()",
-                                    pyrust_core::error_type_name(&Value::py_instance(Rc::clone(
-                                        &inst_rc
-                                    ))),
+                                    pyrust_core::error_type_name(value),
                                 ),
                             ));
                         }
@@ -126,7 +147,7 @@ pyrust_module! {
                         "TypeError",
                         format!(
                             "object of type '{}' has no len()",
-                            pyrust_core::error_type_name(&Value::py_instance(Rc::clone(&inst_rc))),
+                            pyrust_core::error_type_name(value),
                         ),
                     ));
                 }

@@ -111,6 +111,17 @@ fn deque_init(interp: &mut Interpreter, args: &[ExpandedCallArg], fn_name: &str)
 fn deque_append_end(args: &[ExpandedCallArg], fn_name: &str, left: bool) -> Result<Value> {
     let (inst, arg) = expect_self_one_arg(args, fn_name)?;
     let x = arg.clone();
+    let fast = {
+        let borrowed = inst.borrow();
+        pyrust_builtins::deque_storage::try_push_end(&borrowed, x, left)
+    };
+    let x = match fast {
+        Ok(evicted) => {
+            drop(evicted);
+            return Ok(Value::none());
+        }
+        Err(x) => x,
+    };
     let maxlen = deque_maxlen(&inst);
     if let Some(0) = maxlen {
         deque_bump_state(&inst);
@@ -124,6 +135,20 @@ fn deque_append_end(args: &[ExpandedCallArg], fn_name: &str, left: bool) -> Resu
 
 fn deque_pop_end(args: &[ExpandedCallArg], fn_name: &str, left: bool) -> Result<Value> {
     let inst = expect_self_no_args(args, fn_name)?;
+    let fast = {
+        let borrowed = inst.borrow();
+        pyrust_builtins::deque_storage::try_pop_end(&borrowed, left)
+    };
+    match fast {
+        Some(Ok(popped)) => return Ok(popped),
+        Some(Err(())) => {
+            return Err(PyError::named(
+                "IndexError",
+                "pop from an empty deque".to_string(),
+            ));
+        }
+        None => {}
+    }
     let items = deque_items_data(&inst)?;
     let popped = {
         let mut guard = items.borrow_mut();

@@ -843,6 +843,15 @@ for _ in range(4):
         entry_at("on_deque", &mut interp),
         Some(BuiltinMethodCacheEntry::NativeMethod(_))
     ));
+    {
+        let (_keepalive, deque_code) = executed_function_code(&mut interp, "on_deque");
+        // SAFETY: `_keepalive` keeps the function's `FnCode` alive.
+        let deque_code = unsafe { &*deque_code };
+        assert!(
+            deque_code.attr_cache.borrow().is_empty(),
+            "native-method site claimed by builtin_method_cache must not populate attr_cache"
+        );
+    }
     assert!(matches!(
         entry_at("on_both", &mut interp),
         Some(BuiltinMethodCacheEntry::Megamorphic)
