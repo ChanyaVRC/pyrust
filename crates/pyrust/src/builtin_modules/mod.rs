@@ -332,6 +332,7 @@ macro_rules! pyrust_builtin_modules {
                 "locale" => return locale::post_load_init(interp, module),
                 "configparser" => return configparser::post_load_init(interp, module),
                 "urllib.parse" => return urllib_parse::post_load_init(interp, module),
+                "urllib.request" => return urllib_request::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
@@ -593,6 +594,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| _locale::native_doc(registry_key))
         .or_else(|| configparser::native_doc(registry_key))
         .or_else(|| urllib_parse::native_doc(registry_key))
+        .or_else(|| urllib_request::native_doc(registry_key))
         .or_else(|| dis::native_doc(registry_key))
         .or_else(|| traceback::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
@@ -859,13 +861,13 @@ pyrust_builtin_modules! {
     // `urllib.request`) (issues #3149, #3223): RFC 3986 URL parsing/quoting,
     // response wrappers, exception hierarchy, and extensible URL opener
     // exposed as submodules on the `urllib` parent package.  `urllib.parse`
-    // (issue #3545) is 100% native Rust in `urllib_parse.rs` (+
-    // `urllib_parse/`), wired by its `post_load_init` hook with no
-    // Python-source injection.
+    // (issue #3545) and `urllib.request` (issue #3627) are 100% native Rust
+    // in `urllib_parse.rs` / `urllib_request.rs`, wired by their
+    // `post_load_init` hooks with no Python-source injection.
     "urllib.parse" as urllib_parse,
     "urllib.response" as urllib_response,
     "urllib.error" as urllib_error,
-    "urllib.request" as urllib_request @inject,
+    "urllib.request" as urllib_request,
     "urllib.robotparser" as urllib_robotparser,
     urllib,
     // `html.entities`, `html.parser`, and `html` (issues #3149, #3446, #3524):
