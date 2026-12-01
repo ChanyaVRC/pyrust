@@ -456,7 +456,16 @@ pyrust_module! {
                 - extra;
 
             let mut lines: Vec<Value> = Vec::new();
-            let mut current_line: Vec<char> = Vec::new();
+            // Code points, not `char`s: the string may hold lone surrogates
+            // (`unknown-8bit` keeps undecodable bytes as surrogate escapes).
+            let mut current_line: Vec<u32> = Vec::new();
+            let line_text = |cps: &[u32]| -> String {
+                let mut out = String::with_capacity(cps.len());
+                for &cp in cps {
+                    pyrust_core::push_codepoint(&mut out, cp);
+                }
+                out
+            };
 
             let encode_chunk = |bytes: &[u8]| -> String {
                 match kind {
@@ -481,9 +490,10 @@ pyrust_module! {
                 }
             };
 
-            for ch in string.0.chars() {
+            let code_points: Vec<u32> = pyrust_core::cesu8_codepoints(string.0.as_ref()).collect();
+            for ch in code_points {
                 current_line.push(ch);
-                let this_line: String = current_line.iter().collect();
+                let this_line = line_text(&current_line);
                 let this_bytes = encode_string_with_codec(_interp, &this_line, &charset)?;
                 let length = measure_chunk(&this_bytes);
                 if length > maxlen {
@@ -491,7 +501,7 @@ pyrust_module! {
                     if lines.is_empty() && current_line.is_empty() {
                         lines.push(Value::none());
                     } else {
-                        let joined: String = current_line.iter().collect();
+                        let joined = line_text(&current_line);
                         let hb = encode_string_with_codec(_interp, &joined, &codec)?;
                         lines.push(Value::string(encode_chunk(&hb)));
                     }
@@ -502,7 +512,7 @@ pyrust_module! {
                         - extra;
                 }
             }
-            let joined: String = current_line.iter().collect();
+            let joined = line_text(&current_line);
             let hb = encode_string_with_codec(_interp, &joined, &codec)?;
             lines.push(Value::string(encode_chunk(&hb)));
             Ok(Value::list(lines))
