@@ -11,6 +11,8 @@
 #[derive(Clone, Copy)]
 pub(crate) enum C {
     Int(i64),
+    /// Only Windows exports string constants (`BDADDR_*`, `HV_GUID_*`).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Str(&'static str),
 }
 

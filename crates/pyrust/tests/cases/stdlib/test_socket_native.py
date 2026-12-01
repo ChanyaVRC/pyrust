@@ -284,15 +284,16 @@ print(x.recv(16))
 x.close()
 y.close()
 if sys.platform == "win32":
-    # The loopback fallback `Lib/socket.py` uses without `_socket.socketpair`.
+    # The loopback fallback `Lib/socket.py` uses without `_socket.socketpair`
+    # (on Linux `_socket.socketpair` is the OS call, AF_UNIX only).
     show("socketpair type", lambda: socket.socketpair(socket.AF_INET, socket.SOCK_DGRAM))
     show("socketpair proto", lambda: socket.socketpair(socket.AF_INET, socket.SOCK_STREAM, 6))
     show("socketpair family", lambda: socket.socketpair(12345))
-a6, b6 = socket.socketpair(socket.AF_INET)
-a6.sendall(b"inet")
-print(b6.recv(16))
-a6.close()
-b6.close()
+    a6, b6 = socket.socketpair(socket.AF_INET)
+    a6.sendall(b"inet")
+    print(b6.recv(16))
+    a6.close()
+    b6.close()
 
 print("== share / fromshare")
 if hasattr(socket.socket, "share"):
