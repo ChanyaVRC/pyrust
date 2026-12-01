@@ -562,4 +562,11 @@ impl Parser {
                 | None
         )
     }
+
+    fn at_line_end(&self) -> bool {
+        matches!(
+            self.current(),
+            Some(Token::Newline) | Some(Token::Dedent) | Some(Token::Eof) | None
+        )
+    }
 }

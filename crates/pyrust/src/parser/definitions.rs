@@ -40,7 +40,8 @@ impl Parser {
             let mut flags = vec![first_starred];
             while self.is(&Token::Comma) {
                 self.bump();
-                if self.at_stmt_end() {
+                if self.at_stmt_end() || self.is(&Token::Assign) || self.current_aug_op().is_some()
+                {
                     break;
                 }
                 if self.is(&Token::Star) {
@@ -80,7 +81,12 @@ impl Parser {
             let annotation = self.parse_expr()?;
             if self.is(&Token::Assign) {
                 self.bump(); // consume =
-                let rhs = self.parse_expr()?;
+                let rhs = self.parse_expr_or_tuple()?;
+                if matches!(rhs, Expr::Starred(_)) {
+                    return Err(PyError::parse(
+                        "can't use starred expression here".to_string(),
+                    ));
+                }
                 // For a simple name target, emit AnnAssign so the compiler can
                 // detect conflicts with global/nonlocal (CPython SyntaxError).
                 if let Expr::Var(name, _) = &targets[0] {
@@ -165,7 +171,7 @@ impl Parser {
                     let mut flags = vec![next_first_starred];
                     while self.is(&Token::Comma) {
                         self.bump();
-                        if self.at_stmt_end() {
+                        if self.at_stmt_end() || self.is(&Token::Assign) {
                             break;
                         }
                         if self.is(&Token::Star) {
@@ -223,31 +229,51 @@ impl Parser {
                 .map_err(|e| self.locate_target_error(e, &target_groups, &group_ranges));
         }
 
-        // Starred item outside assignment is invalid
-        if starred_flags.iter().any(|&s| s) {
-            return Err(PyError::parse(
-                "can't use starred expression here".to_string(),
-            ));
-        }
-
         // Augmented assignment: += -= etc.
         if let Some(aug_op) = self.current_aug_op() {
             let target_end = self.pos;
             self.bump();
-            let rhs = self.parse_expr()?;
-            let target = if targets.len() == 1 {
-                expr_to_assign_target(&targets[0])
-                    .map_err(|e| self.locate_error_at(e, group_start, target_end))?
-            } else {
+            let rhs = self.parse_expr_or_tuple()?;
+            if matches!(rhs, Expr::Starred(_)) {
                 return Err(PyError::parse(
-                    "invalid augmented assignment target".to_string(),
+                    "can't use starred expression here".to_string(),
                 ));
+            }
+            let target = if had_comma {
+                return Err(self.locate_error_at(
+                    PyError::parse(
+                        "'tuple' is an illegal expression for augmented assignment".to_string(),
+                    ),
+                    group_start,
+                    target_end,
+                ));
+            } else if starred_flags[0] {
+                return Err(self.locate_error_at(
+                    PyError::parse(
+                        "'starred' is an illegal expression for augmented assignment".to_string(),
+                    ),
+                    group_start,
+                    target_end,
+                ));
+            } else {
+                expr_to_augassign_target(&targets[0]).map_err(|e| {
+                    let (span_start, span_end) =
+                        self.strip_grouping_parens(group_start, target_end);
+                    self.locate_error_at(e, span_start, span_end)
+                })?
             };
             return Ok(vec![Stmt::AugAssign {
                 target,
                 op: aug_op,
                 expr: rhs,
             }]);
+        }
+
+        // Starred item outside assignment is invalid
+        if starred_flags.iter().any(|&s| s) {
+            return Err(PyError::parse(
+                "can't use starred expression here".to_string(),
+            ));
         }
 
         // Plain expression statement
@@ -333,6 +359,7 @@ impl Parser {
         let mut seen_args = false;
         let mut seen_kwargs = false;
         let mut seen_star = false; // bare * or *args seen — params after are keyword-only
+        let mut bare_star_pos: Option<usize> = None;
         let mut seen_slash = false;
 
         if self.is(&Token::RParen) {
@@ -363,6 +390,13 @@ impl Parser {
                 seen_slash = true;
                 self.bump();
             } else if self.is(&Token::StarStar) {
+                if let Some(star_pos) = bare_star_pos {
+                    return Err(self.locate_error_at(
+                        PyError::parse("named arguments must follow bare *".to_string()),
+                        star_pos,
+                        star_pos + 1,
+                    ));
+                }
                 self.bump();
                 let name = self.expect_ident("kwargs parameter name")?;
                 // **kwargs can have an annotation in theory but it is very rare
@@ -391,10 +425,20 @@ impl Parser {
                 });
                 seen_kwargs = true;
             } else if self.is(&Token::Star) {
+                if seen_star {
+                    let msg = if matches!(self.peek(), Some(Token::Comma | Token::RParen)) {
+                        "invalid syntax"
+                    } else {
+                        "* argument may appear only once"
+                    };
+                    return Err(PyError::parse(msg.to_string()));
+                }
+                let star_pos = self.pos;
                 self.bump();
                 seen_star = true;
                 if self.is(&Token::Comma) || self.is(&Token::RParen) {
-                    // bare * separator: keyword-only follows
+                    // bare * separator: keyword-only params must follow
+                    bare_star_pos = Some(star_pos);
                 } else {
                     let name = self.expect_ident("args parameter name")?;
                     // *args can have an annotation, including a PEP 646 starred
@@ -452,6 +496,9 @@ impl Parser {
                             }
                             None
                         };
+                        if seen_star {
+                            bare_star_pos = None;
+                        }
                         params.push(FunctionParam {
                             name,
                             default,
@@ -471,10 +518,24 @@ impl Parser {
             }
 
             if self.is(&Token::RParen) {
+                if let Some(star_pos) = bare_star_pos {
+                    return Err(self.locate_error_at(
+                        PyError::parse("named arguments must follow bare *".to_string()),
+                        star_pos,
+                        star_pos + 1,
+                    ));
+                }
                 break;
             }
             self.expect(&Token::Comma)?;
             if self.is(&Token::RParen) {
+                if let Some(star_pos) = bare_star_pos {
+                    return Err(self.locate_error_at(
+                        PyError::parse("named arguments must follow bare *".to_string()),
+                        star_pos,
+                        star_pos + 1,
+                    ));
+                }
                 break;
             }
         }

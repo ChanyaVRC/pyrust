@@ -227,6 +227,11 @@ impl Parser {
                 seen_slash = true;
                 self.bump();
             } else if self.is(&Token::StarStar) {
+                if bare_star_needs_kwonly {
+                    return Err(PyError::parse(
+                        "named arguments must follow bare *".to_string(),
+                    ));
+                }
                 self.bump();
                 let name = self.expect_ident("kwargs parameter name")?;
                 params.push(FunctionParam {
@@ -241,9 +246,12 @@ impl Parser {
                 seen_kwargs = true;
             } else if self.is(&Token::Star) {
                 if seen_star {
-                    return Err(PyError::parse(
-                        "* argument may appear only once".to_string(),
-                    ));
+                    let msg = if matches!(self.peek(), Some(Token::Comma | Token::Colon)) {
+                        "invalid syntax"
+                    } else {
+                        "* argument may appear only once"
+                    };
+                    return Err(PyError::parse(msg.to_string()));
                 }
                 self.bump();
                 seen_star = true;
