@@ -8,6 +8,7 @@ mod tests {
     use indexmap::IndexMap;
 
     use crate::environment::Environment;
+    use crate::object_model::ModuleMutationState;
     use crate::pool::{drain_free_list, pool_b_len, pool_opaque_len, take_thread_exit_drains};
 
     use super::{

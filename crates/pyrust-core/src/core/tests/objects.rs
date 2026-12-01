@@ -368,6 +368,125 @@ fn live_module_namespace_shares_alias_mutations_and_collection_generation() {
     assert!(module.attrs.is_empty(), "the live dict is authoritative");
 }
 
+fn exposed_native_module_fixture() -> (PyModule, Value, ModuleMutationState) {
+    let mut attrs = ModuleAttrs::default();
+    attrs.insert("len".to_string(), Value::int(1));
+    attrs.insert("abs".to_string(), Value::int(2));
+    let mut module = PyModule::new("builtins".to_string(), attrs);
+    let state = module.mutation_state();
+    let namespace = module.attach_live_namespace_with_dunders();
+    (module, namespace, state)
+}
+
+#[test]
+fn exposing_a_native_module_namespace_keeps_its_caches_enabled() {
+    let (mut module, namespace, state) = exposed_native_module_fixture();
+    let exposed = state
+        .cache_version()
+        .expect("a read-only __dict__ alias must not saturate the module token (#3593)");
+    assert!(crate::environment::namespace_alias_tracking_active());
+
+    // Reads, and handing the same dict out again, advance nothing.
+    let names = namespace.dict_with(|dict| dict.len()).unwrap();
+    assert_eq!(names, 7);
+    let again = module.attach_live_namespace_with_dunders();
+    assert!(again.is_identical_to(&namespace));
+    module.track_live_namespace_alias();
+    assert_eq!(module.exposed_live_namespace().map(|ns| ns.is_identical_to(&namespace)), Some(true));
+    assert_eq!(state.cache_version(), Some(exposed));
+}
+
+#[test]
+fn every_exposed_native_module_namespace_mutation_advances_its_token() {
+    let (mut module, namespace, state) = exposed_native_module_fixture();
+    let mut last = state.cache_version().unwrap();
+    let mut expect_bump = |what: &str| {
+        let now = state
+            .cache_version()
+            .unwrap_or_else(|| panic!("{what} must not saturate the module token"));
+        assert!(now > last, "{what} must advance the module token");
+        last = now;
+    };
+
+    namespace
+        .dict_insert(PyKey::str_from("len"), Value::int(10))
+        .unwrap();
+    expect_bump("d['len'] = v");
+    namespace
+        .dict_insert(PyKey::str_from("fresh"), Value::int(11))
+        .unwrap();
+    expect_bump("inserting a new name");
+    namespace.dict_insert(PyKey::Int(7), Value::int(12)).unwrap();
+    expect_bump("inserting a non-string key");
+    assert!(
+        namespace
+            .dict_replace_existing(&StrKey("abs"), true, Some("abs"), Value::int(13))
+            .unwrap()
+            .is_ok()
+    );
+    expect_bump("replacing a named entry in place");
+    assert!(
+        namespace
+            .dict_replace_existing(&StrKey("abs"), true, None, Value::int(14))
+            .unwrap()
+            .is_ok()
+    );
+    expect_bump("an unreported (owner) in-place replacement");
+    namespace
+        .dict_shift_remove(&PyKey::str_from("fresh"))
+        .unwrap();
+    expect_bump("del d['fresh']");
+    namespace.dict_shift_remove(&PyKey::Int(7)).unwrap();
+    expect_bump("removing a non-string key");
+    namespace
+        .dict_extend(vec![(PyKey::str_from("len"), Value::int(15))])
+        .unwrap();
+    expect_bump("d.update(len=...)");
+    namespace
+        .dict_extend(vec![(PyKey::Int(8), Value::int(16))])
+        .unwrap();
+    expect_bump("d.update({8: ...})");
+    namespace
+        .dict_shift_remove_many(vec![PyKey::Int(8)])
+        .unwrap();
+    expect_bump("a batched removal (popitem/pop)");
+    namespace.dict_move_index(0, 1).unwrap();
+    expect_bump("reordering entries");
+    namespace
+        .dict_with_mut(|dict| dict.insert(PyKey::str_from("abs"), Value::int(17)))
+        .unwrap();
+    expect_bump("an opaque mutation");
+    module.insert_attr("len".to_string(), Value::int(18));
+    expect_bump("setattr(module, ...)");
+    module.remove_attr("len");
+    expect_bump("delattr(module, ...)");
+    namespace.dict_clear().unwrap();
+    expect_bump("d.clear()");
+
+    // Mutations of unrelated dictionaries leave the module token alone.
+    let other = Value::dict(PyDict::default());
+    other.dict_insert(PyKey::str_from("len"), Value::int(1)).unwrap();
+    other.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
+    other.dict_clear().unwrap();
+    assert_eq!(state.cache_version(), Some(last));
+}
+
+#[test]
+fn a_dropped_native_module_namespace_stops_alias_tracking() {
+    let (module, namespace, state) = exposed_native_module_fixture();
+    assert!(crate::environment::namespace_alias_tracking_active());
+    drop(module);
+    drop(namespace);
+
+    // The next dictionary mutation prunes the dead entry and closes the gate,
+    // so ordinary dictionaries return to the untracked fast path.
+    let other = Value::dict(PyDict::default());
+    let before = state.version();
+    other.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
+    assert_eq!(state.version(), before);
+    assert!(!crate::environment::namespace_alias_tracking_active());
+}
+
 #[test]
 fn filesystem_module_shares_root_globals_without_owning_environment_strongly() {
     let root = Environment::new(None);

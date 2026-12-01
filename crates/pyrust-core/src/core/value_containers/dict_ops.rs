@@ -92,19 +92,16 @@ impl Value {
                 "dict_insert receiver is not a dict".to_string(),
             )
         })?;
-        let namespace_key = if crate::environment::namespace_alias_tracking_active()
-            && matches!(&key, PyKey::Str(_))
-        {
+        let tracking = crate::environment::namespace_alias_tracking_active();
+        let namespace_key = if tracking && matches!(&key, PyKey::Str(_)) {
             Some(key.clone())
         } else {
             None
         };
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
             let replaced = rc.borrow_mut().insert(key, value);
-            if let Some(PyKey::Str(key)) = namespace_key.as_ref()
-                && let Some(name) = key.as_str()
-            {
-                crate::environment::notify_namespace_dict_key_mutation(rc, name);
+            if tracking {
+                notify_namespace_dict_inserted_key(rc, namespace_key.as_ref());
             }
             return Ok(replaced);
         };
@@ -112,10 +109,8 @@ impl Value {
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
         let replaced = rc.borrow_mut().insert(key, value);
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
-        if let Some(PyKey::Str(key)) = namespace_key.as_ref()
-            && let Some(name) = key.as_str()
-        {
-            crate::environment::notify_namespace_dict_key_mutation(rc, name);
+        if tracking {
+            notify_namespace_dict_inserted_key(rc, namespace_key.as_ref());
         }
         Ok(replaced)
     }
@@ -156,10 +151,14 @@ impl Value {
         if let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) {
             bump_active_collection_mutation_state(Some(mutation_state), None);
         }
-        if crate::environment::namespace_alias_tracking_active()
-            && let Some(name) = str_name
-        {
-            crate::environment::notify_namespace_dict_key_mutation(rc, name);
+        if crate::environment::namespace_alias_tracking_active() {
+            match str_name {
+                Some(name) => crate::environment::notify_namespace_dict_key_mutation(rc, name),
+                // No key to report to root namespaces (a non-string key, or an
+                // owner write that already synchronized its root); an escaped
+                // native-module namespace still observes the change (#3593).
+                None => crate::environment::notify_module_namespace_dict_mutation(rc),
+            }
         }
         Ok(Ok(old))
     }
@@ -174,11 +173,8 @@ impl Value {
         })?;
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
             let removed = rc.borrow_mut().shift_remove(key);
-            if removed.is_some()
-                && let PyKey::Str(key) = key
-                && let Some(name) = key.as_str()
-            {
-                crate::environment::notify_namespace_dict_key_mutation(rc, name);
+            if removed.is_some() {
+                notify_namespace_dict_changed_key(rc, key);
             }
             return Ok(removed);
         };
@@ -186,11 +182,8 @@ impl Value {
         let before = begin_tracked_dict_mutation(&mutation_state, rc);
         let removed = rc.borrow_mut().shift_remove(key);
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
-        if removed.is_some()
-            && let PyKey::Str(key) = key
-            && let Some(name) = key.as_str()
-        {
-            crate::environment::notify_namespace_dict_key_mutation(rc, name);
+        if removed.is_some() {
+            notify_namespace_dict_changed_key(rc, key);
         }
         Ok(removed)
     }
@@ -284,6 +277,7 @@ impl Value {
             )
         })?;
         let changed = !snapshot.is_empty();
+        let snapshot_len = snapshot.len();
         // A bulk update still has exact storage keys. Preserve that information
         // for namespace aliases instead of degrading to an opaque full-mirror
         // refresh. The thread-local gate keeps ordinary dictionaries on the
@@ -302,9 +296,7 @@ impl Value {
         let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) else {
             rc.borrow_mut().extend(snapshot);
             if changed {
-                for name in &namespace_names {
-                    crate::environment::notify_namespace_dict_key_mutation(rc, name);
-                }
+                notify_namespace_dict_extended(rc, &namespace_names, snapshot_len);
             }
             return Ok(());
         };
@@ -313,10 +305,48 @@ impl Value {
         rc.borrow_mut().extend(snapshot);
         finish_tracked_dict_mutation(mutation_state, before, rc, false);
         if changed {
-            for name in &namespace_names {
-                crate::environment::notify_namespace_dict_key_mutation(rc, name);
-            }
+            notify_namespace_dict_extended(rc, &namespace_names, snapshot_len);
         }
         Ok(())
+    }
+}
+
+/// Report one inserted or replaced key to namespace observers. Called only
+/// while namespace alias tracking is active; `key` is the cloned string key,
+/// or `None` for any other key type.
+#[inline]
+fn notify_namespace_dict_inserted_key(rc: &Rc<RefCell<PyDict>>, key: Option<&PyKey>) {
+    match key {
+        Some(key) => notify_namespace_dict_changed_key(rc, key),
+        None => crate::environment::notify_module_namespace_dict_mutation(rc),
+    }
+}
+
+/// Report one changed key to namespace observers: root namespaces observe
+/// string keys, escaped native-module namespaces observe every key (#3593).
+#[inline]
+fn notify_namespace_dict_changed_key(rc: &Rc<RefCell<PyDict>>, key: &PyKey) {
+    let name = match key {
+        PyKey::Str(key) => key.as_str(),
+        _ => None,
+    };
+    match name {
+        Some(name) => crate::environment::notify_namespace_dict_key_mutation(rc, name),
+        None => crate::environment::notify_module_namespace_dict_mutation(rc),
+    }
+}
+
+/// Report a bulk update: every string key to root namespaces, plus one
+/// module-only notification when the snapshot also held other keys.
+fn notify_namespace_dict_extended(
+    rc: &Rc<RefCell<PyDict>>,
+    namespace_names: &[String],
+    snapshot_len: usize,
+) {
+    for name in namespace_names {
+        crate::environment::notify_namespace_dict_key_mutation(rc, name);
+    }
+    if namespace_names.len() != snapshot_len {
+        crate::environment::notify_module_namespace_dict_mutation(rc);
     }
 }
