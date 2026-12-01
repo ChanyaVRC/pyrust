@@ -256,7 +256,11 @@ fn warns_natively(name: &str) -> bool {
     }
     matches!(
         name,
-        "locale.getdefaultlocale" | "locale.resetlocale" | "locale.getpreferredencoding"
+        "locale.getdefaultlocale"
+            | "locale.resetlocale"
+            | "locale.getpreferredencoding"
+            | "pkgutil.get_loader"
+            | "pkgutil.find_loader"
     )
 }
 

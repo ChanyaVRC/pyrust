@@ -55,7 +55,7 @@ mod frame_summary;
 #[path = "traceback/stack_summary.rs"]
 mod stack_summary;
 #[path = "traceback/support.rs"]
-mod support;
+pub(crate) mod support;
 #[cfg(test)]
 #[path = "traceback/tests.rs"]
 mod tests;

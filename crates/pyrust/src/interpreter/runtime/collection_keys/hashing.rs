@@ -196,6 +196,12 @@ fn hash_value(value: &Value) -> Result<i64> {
             let ptr = Rc::as_ptr(cell) as i64;
             Ok(if ptr == -1 { -2 } else { ptr })
         }
+        // Modules inherit `object.__hash__` (pointer identity) in CPython
+        // (`module in sys.modules`, `{module: ...}`).
+        ValueKind::PyModule(rc) => {
+            let ptr = Rc::as_ptr(rc) as i64;
+            Ok(if ptr == -1 { -2 } else { ptr })
+        }
         // Complex: CPython Objects/complexobject.c complex_hash.
         //
         //   hash_real = _Py_HashDouble(re)  (as Py_uhash_t)

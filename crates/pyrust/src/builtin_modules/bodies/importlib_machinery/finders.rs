@@ -382,6 +382,17 @@ fn fallback_file_finder(interp: &mut Interpreter, path: &Value) -> Result<Value>
     call(interp, &file_finder, &args)
 }
 
+/// What CPython's `FileFinder.path_hook(*_get_supported_file_loaders())`
+/// entry of `sys.path_hooks`, which PyRust's list lacks, returns for `path`:
+/// a `FileFinder` for a directory (`''` is the current directory), `None`
+/// where that hook raises `ImportError`.
+pub(super) fn default_file_finder(interp: &mut Interpreter, path: &Value) -> Result<Option<Value>> {
+    if !path_isdir(interp, path)? {
+        return Ok(None);
+    }
+    fallback_file_finder(interp, path).map(Some)
+}
+
 pub(super) fn path_importer_cache(
     interp: &mut Interpreter,
     cls: &Value,
