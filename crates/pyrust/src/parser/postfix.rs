@@ -191,6 +191,7 @@ impl Parser {
             return Ok(args);
         }
         loop {
+            let arg_start = self.pos;
             if self.is(&Token::StarStar) {
                 self.bump();
                 seen_keyword = true;
@@ -288,6 +289,9 @@ impl Parser {
             }
             if self.is(&Token::RParen) {
                 break;
+            }
+            if !self.is(&Token::Comma) {
+                self.check_fstring_missing_comma(arg_start, &Token::RParen)?;
             }
             self.expect(&Token::Comma)?;
             if self.is(&Token::RParen) {

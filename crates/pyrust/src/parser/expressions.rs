@@ -155,6 +155,7 @@ impl Parser {
         if self.is(&Token::Lambda) {
             return self.parse_lambda();
         }
+        let expr_start = self.pos;
         let expr = self.parse_or()?;
         // Walrus operator: NAME := expr
         if allow_walrus && self.is(&Token::Walrus) {
@@ -178,6 +179,16 @@ impl Parser {
         if self.is(&Token::If) {
             self.bump();
             let cond = self.parse_or()?;
+            if let Some((_, delim_line, _)) = self.fstring_delim
+                && !self.is(&Token::Else)
+            {
+                return Err(self.locate_error_at_tokenizer_line(
+                    PyError::parse("expected 'else' after 'if' expression".to_string()),
+                    expr_start,
+                    self.pos,
+                    delim_line,
+                ));
+            }
             self.expect(&Token::Else)?;
             let else_ = self.parse_expr_with_walrus(allow_walrus)?;
             return Ok(Expr::Ternary {
@@ -255,7 +266,7 @@ impl Parser {
                 }
                 self.bump();
                 seen_star = true;
-                if self.is(&Token::Comma) || self.is(&Token::Colon) {
+                if self.is(&Token::Comma) || self.is(&Token::Colon) || self.at_fstring_colon() {
                     // bare * separator: keyword-only params must follow
                     bare_star_needs_kwonly = true;
                 } else {
@@ -315,20 +326,16 @@ impl Parser {
                 }
             }
 
-            if self.is(&Token::Colon) {
+            if self.is(&Token::Colon) || self.at_fstring_colon() {
                 if bare_star_needs_kwonly {
-                    return Err(PyError::parse(
-                        "named arguments must follow bare *".to_string(),
-                    ));
+                    return Err(self.bare_star_fstring_error());
                 }
                 break;
             }
             self.expect(&Token::Comma)?;
-            if self.is(&Token::Colon) {
+            if self.is(&Token::Colon) || self.at_fstring_colon() {
                 if bare_star_needs_kwonly {
-                    return Err(PyError::parse(
-                        "named arguments must follow bare *".to_string(),
-                    ));
+                    return Err(self.bare_star_fstring_error());
                 }
                 break;
             }
@@ -338,13 +345,64 @@ impl Parser {
         Ok(params)
     }
 
+    /// True when the sub-parser is at `Eof` because a top-level `:` in an
+    /// f-string field was consumed as the format-spec separator (#3435).
+    fn at_fstring_colon(&self) -> bool {
+        self.is(&Token::Eof) && matches!(self.fstring_delim, Some((':', _, _)))
+    }
+
+    #[cold]
+    fn bare_star_fstring_error(&self) -> PyError {
+        let err = PyError::parse("named arguments must follow bare *".to_string());
+        if let Some((':', delim_line, delim_col)) = self.fstring_delim
+            && self.is(&Token::Eof)
+            && delim_line != 0
+        {
+            return located_parse_error(
+                err,
+                (delim_line, delim_col),
+                (delim_line, delim_col + 1),
+                delim_line,
+            );
+        }
+        err
+    }
+
+    #[cold]
+    fn fstring_lambda_without_parens_error(&self, lambda_start: usize) -> PyError {
+        let err = PyError::parse(
+            "f-string: lambda expressions are not allowed without parentheses".to_string(),
+        );
+        if let Some((':', delim_line, delim_col)) = self.fstring_delim
+            && let (Some(&start_line), Some(&start_col)) =
+                (self.line_nos.get(lambda_start), self.cols.get(lambda_start))
+            && start_line != 0
+            && delim_line != 0
+        {
+            return located_parse_error(
+                err,
+                (start_line, start_col),
+                (delim_line, delim_col + 1),
+                delim_line,
+            );
+        }
+        err
+    }
+
     fn parse_lambda(&mut self) -> Result<Expr> {
+        let lambda_start = self.pos;
         self.expect(&Token::Lambda)?;
+        if self.at_fstring_colon() {
+            return Err(self.fstring_lambda_without_parens_error(lambda_start));
+        }
         let params = if self.is(&Token::Colon) {
             Vec::new()
         } else {
             self.parse_lambda_params()?
         };
+        if self.at_fstring_colon() {
+            return Err(self.fstring_lambda_without_parens_error(lambda_start));
+        }
         self.expect(&Token::Colon)?;
         let body = self.parse_expr_rejecting_yield()?;
         Ok(Expr::Lambda {

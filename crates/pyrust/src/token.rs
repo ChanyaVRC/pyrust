@@ -34,6 +34,23 @@ pub enum FStringPart {
         /// line of a multi-line f-string, or when no column info is available.
         field_cols: Option<(u32, u32)>,
         line_offset: u32,
+        /// 0-based absolute column of the first character of `src` (the char
+        /// right after `{`) on its physical line (`token_line + line_offset`),
+        /// used to shift inner expression tokens into absolute source
+        /// coordinates (#3435).
+        expr_col: u32,
+        /// The field delimiter that terminated `src` (`'}'`, `'!'`, `':'`, or
+        /// `'='`), together with its line offset from the f-string start and
+        /// its 0-based absolute column (#3435).
+        delim: char,
+        delim_line_offset: u32,
+        delim_col: u32,
+        /// Optional syntax error detected after `src` (e.g. invalid conversion
+        /// character, stray token after `=` / `!r`, or unterminated format
+        /// spec before the closing quote).  Deferred until after `src` itself
+        /// parses cleanly so errors inside the expression take precedence,
+        /// matching CPython 3.12 (#3435).
+        post_expr_err: Option<Box<crate::error::SyntaxErrorInfo>>,
     },
 }
 
