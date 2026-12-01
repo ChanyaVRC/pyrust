@@ -118,6 +118,27 @@ pub(crate) const fn sig_kwonly(
     }
 }
 
+/// `def qualname(params..., [*args,] kwonly..., [**kwargs])`; every
+/// keyword-only parameter has a default.
+pub(crate) const fn sig_general(
+    qualname: &'static str,
+    params: &'static [&'static str],
+    defaults: usize,
+    var_pos: bool,
+    kwonly: &'static [&'static str],
+    var_kw: bool,
+) -> Sig {
+    Sig {
+        qualname,
+        params,
+        posonly: 0,
+        defaults,
+        var_pos,
+        kwonly,
+        var_kw,
+    }
+}
+
 /// `def qualname(params..., /)` (every parameter positional-only).
 pub(super) const fn sig_posonly(
     qualname: &'static str,

@@ -6,7 +6,8 @@
 //
 // The clock / sleep functions are pure Rust (`std::time` + a process-wide
 // monotonic epoch).  Calendar conversion (`gmtime` / `localtime` / `mktime` /
-// `strftime`) is implemented in pure Rust (proleptic-Gregorian integer math),
+// `strftime` / `asctime` / `ctime`) is implemented in pure Rust
+// (proleptic-Gregorian integer math),
 // so it builds and behaves identically on every platform, including MSVC
 // Windows where the Unix-only `libc` crate is unavailable.  The timezone
 // constants and `process_time` still consult the platform on Unix and fall
@@ -171,6 +172,39 @@ pyrust_module! {
         let secs = optional_secs(FN_NAME, args)?;
         let tm = broken_down(secs, true)?;
         Ok(make_struct_time(&tm, true))
+    }
+
+    /// CPython: time.asctime([t]) → str.  Format the `struct_time` `t`
+    /// (default: current local time) as `'Sun Jun 20 23:21:05 1993'`.
+    /// <https://docs.python.org/3/library/time.html#time.asctime>
+    fn asctime(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        if args.len() > 1 {
+            return Err(PyError::named(
+                "TypeError",
+                format!("asctime expected at most 1 argument, got {}", args.len()),
+            ));
+        }
+        let tm = match args.first() {
+            Some(arg) => struct_time_to_tm(_interp, FN_NAME, &arg.value)?,
+            None => broken_down(unix_time_secs(), true)?,
+        };
+        Ok(Value::string(asctime_text(&tm)))
+    }
+
+    /// CPython: time.ctime([secs]) → str.  `asctime(localtime(secs))`.
+    /// <https://docs.python.org/3/library/time.html#time.ctime>
+    fn ctime(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        if args.len() > 1 {
+            return Err(PyError::named(
+                "TypeError",
+                format!("ctime expected at most 1 argument, got {}", args.len()),
+            ));
+        }
+        let secs = optional_secs(FN_NAME, args)?;
+        let tm = broken_down(secs, true)?;
+        Ok(Value::string(asctime_text(&tm)))
     }
 
     /// CPython: time.mktime(t) → float.  Inverse of `localtime`: interpret the
@@ -368,6 +402,21 @@ struct Tm {
     wday: i64, // 0=Monday..6=Sunday
     yday: i64, // 1-based day of year
     isdst: i64,
+}
+
+/// CPython's `_asctime`: `"%s %s%3d %.2d:%.2d:%.2d %d"` of the weekday and
+/// month abbreviations, day, time and year.
+fn asctime_text(tm: &Tm) -> String {
+    const WDAY: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let wday = WDAY[usize::try_from(tm.wday.rem_euclid(7)).unwrap_or(0)];
+    let mon = MON[usize::try_from((tm.mon - 1).rem_euclid(12)).unwrap_or(0)];
+    format!(
+        "{wday} {mon}{:>3} {:02}:{:02}:{:02} {}",
+        tm.mday, tm.hour, tm.min, tm.sec, tm.year
+    )
 }
 
 /// Convert `secs` (seconds since the epoch) into broken-down time, either UTC
