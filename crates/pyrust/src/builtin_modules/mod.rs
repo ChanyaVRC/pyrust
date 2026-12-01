@@ -338,6 +338,7 @@ macro_rules! pyrust_builtin_modules {
                 "threading" => return threading::post_load_init(interp, module),
                 "queue" => return queue::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
+                "pkgutil" => return pkgutil::post_load_init(interp, module),
                 "_queue" => return _queue::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
@@ -584,6 +585,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| queue::native_doc(registry_key))
         .or_else(|| _queue::native_doc(registry_key))
         .or_else(|| socketserver::native_doc(registry_key))
+        .or_else(|| pkgutil::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
 }
@@ -1125,8 +1127,10 @@ pyrust_builtin_modules! {
     // `pkgutil`, `runpy`, and `sysconfig` (issue #3229): Python 3.12 package
     // discovery/resolution utilities, module/script runner, and
     // build/install-scheme configuration interface.  `sysconfig` (issue #3521)
-    // is 100% native Rust in `sysconfig.rs`, with no `@inject`.
-    pkgutil @inject,
+    // is 100% native Rust in `sysconfig.rs`, with no `@inject`; so is
+    // `pkgutil` (issue #3596) in `pkgutil.rs` (+ `pkgutil/`), whose
+    // `post_load_init` binds the module globals.
+    pkgutil,
     runpy @inject,
     sysconfig,
     // `colorsys` (issues #3230, #3329) and `getopt` (issues #3230, #3330): 100%

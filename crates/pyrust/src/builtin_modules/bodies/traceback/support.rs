@@ -321,18 +321,18 @@ pub(super) fn join(interp: &mut Interpreter, sep: &str, items: Vec<Value>) -> Re
 }
 
 /// A lazily stepped Python iterator.
-pub(super) struct PyIter(Value);
+pub(crate) struct PyIter(Value);
 
 impl PyIter {
     /// `iter(value)`.
-    pub(super) fn new(interp: &mut Interpreter, value: &Value) -> Result<Self> {
+    pub(crate) fn new(interp: &mut Interpreter, value: &Value) -> Result<Self> {
         Ok(Self(make_iterator(interp, value)?))
     }
 
     /// `next(it)`, `None` at exhaustion.  The `StopIteration` a user
     /// `__next__` raised is handled here (the source's `for` loop), so the
     /// traceback frames it captured while unwinding are dropped.
-    pub(super) fn next(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
+    pub(crate) fn next(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
         let saved = (pyrust_core::captured_error_frames_len() > 0)
             .then(pyrust_core::clone_captured_error_frames);
         match interp.call_next(&self.0, None) {
@@ -348,7 +348,7 @@ impl PyIter {
         }
     }
 
-    pub(super) fn value(&self) -> &Value {
+    pub(crate) fn value(&self) -> &Value {
         &self.0
     }
 }
@@ -362,7 +362,7 @@ pub(super) fn tuple_items(value: &Value) -> Option<Vec<Value>> {
 }
 
 /// `a, b, ... = value` with CPython's unpacking errors.
-pub(super) fn unpack(
+pub(crate) fn unpack(
     interp: &mut Interpreter,
     value: &Value,
     expected: usize,
@@ -577,7 +577,7 @@ pub(super) fn safe_str(interp: &mut Interpreter, value: &Value, what: &str) -> R
 
 /// The body of a native generator: `step` runs it to its next `yield`
 /// (`None` once it returns).
-pub(super) trait GenBody: 'static {
+pub(crate) trait GenBody: 'static {
     fn step(&mut self, interp: &mut Interpreter) -> Result<Option<Value>>;
 
     /// The iterator a `yield from` is delegating to, so that `throw()` and
@@ -589,7 +589,7 @@ pub(super) trait GenBody: 'static {
 
 /// `yield from` one step: the subiterator's next value, or `None` (and the
 /// delegation ends) once it is exhausted.
-pub(super) fn drive(interp: &mut Interpreter, sub: &mut Option<PyIter>) -> Result<Option<Value>> {
+pub(crate) fn drive(interp: &mut Interpreter, sub: &mut Option<PyIter>) -> Result<Option<Value>> {
     let Some(iter) = sub.as_ref() else {
         return Ok(None);
     };
@@ -751,7 +751,7 @@ fn generator_op<T: GenBody>(
 }
 
 /// A lazy Python `generator` object running `body`.
-pub(super) fn generator<T: GenBody>(body: T) -> Value {
+pub(crate) fn generator<T: GenBody>(body: T) -> Value {
     let slot = GenSlot {
         body: Some(body),
         started: false,

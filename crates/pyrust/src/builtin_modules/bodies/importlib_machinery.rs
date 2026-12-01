@@ -530,6 +530,14 @@ pub(crate) fn bare_namespace_loader(interp: &mut Interpreter, path: Value) -> Re
     Ok(loader)
 }
 
+/// What CPython's `FileFinder` entry of `sys.path_hooks` (missing from
+/// PyRust's list) returns for `path`: a `FileFinder` for a directory, `None`
+/// where that hook would raise `ImportError`.  `pkgutil.get_importer` falls
+/// back to it once every `sys.path_hooks` entry rejected `path`.
+pub(crate) fn default_path_hook(interp: &mut Interpreter, path: &Value) -> Result<Option<Value>> {
+    finders::default_file_finder(interp, path)
+}
+
 /// Classes whose CPython home is `_frozen_importlib` (`_bootstrap`); every
 /// other class comes from `_frozen_importlib_external`.
 const BOOTSTRAP_CLASSES: &[&str] = &["ModuleSpec", "BuiltinImporter", "FrozenImporter"];

@@ -116,6 +116,15 @@ impl Interpreter {
                 value: value.clone(),
             });
         }
+        // Modules hash by identity too (`module in sys.modules`).
+        if let ValueKind::PyModule(module) = value.kind() {
+            let ptr = Rc::as_ptr(module) as i64;
+            let hash = (if ptr == -1 { -2 } else { ptr }) as u64;
+            return Ok(PyKey::Object {
+                hash,
+                value: value.clone(),
+            });
+        }
         // Range objects are hashable (issue #937).  `Value::to_key` returns
         // `None` for ranges (they have no `PyKey` variant), so we handle them
         // here: compute the hash via `hash_value_with_interp` (which calls the
