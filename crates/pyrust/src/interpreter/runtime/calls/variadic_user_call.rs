@@ -90,6 +90,15 @@ impl Interpreter {
         function.params.last().is_some_and(|p| p.is_args)
     }
 
+    /// Does `function` declare `*args` or `**kwargs` (#3637)? Such a callee
+    /// never passes the positional trampoline's arity gate; the VM offers it
+    /// to [`Interpreter::variadic_trampoline_shape`]'s trampoline entry
+    /// instead.
+    #[inline(always)]
+    pub(crate) fn has_variadic_param(function: &UserFunction) -> bool {
+        function.params.iter().any(|p| p.is_args || p.is_kwargs)
+    }
+
     /// `Insn::Call` into a `*args`-only callee (#3422): a plain function
     /// (`receiver` = `None`) or a bound method such as the `__exit__` a `with`
     /// statement fetched (`receiver` = its `self`), whose `argc` positional

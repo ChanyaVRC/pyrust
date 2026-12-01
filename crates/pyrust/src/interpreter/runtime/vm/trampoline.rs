@@ -165,10 +165,12 @@ fn vm_tramp_check_gate<'a>(
     Some((callee_code, base))
 }
 
-/// Gate check for a keyword-plan trampoline entry (#3591).
+/// Gate check for a keyword-plan trampoline entry (#3591), also shared by the
+/// `*args` / `**kwargs` entries (#3637).
 ///
 /// The callee shape was validated once when the call site's keyword plan was
-/// built (`KwCallSimpleCache::trampoline`), and the plan binds every
+/// built (`KwCallSimpleCache::trampoline`, or the existence of a
+/// `KwCallVariadicCache`), and the plan binds every
 /// parameter by index (keyword-only ones included), so only the per-call
 /// conditions of [`vm_tramp_check_gate`] remain: no live dynamic handler
 /// stack, precompiled bytecode, and room in the fixed-capacity arena for the
@@ -188,13 +190,52 @@ fn vm_tramp_kw_gate<'a>(
         .as_deref()
         .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())?;
     debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
-    debug_assert!(!f.params.iter().any(|p| p.is_args || p.is_kwargs));
     debug_assert!(!callee_code.is_generator);
     debug_assert!(!callee_code.is_coroutine);
     debug_assert!(!callee_code.has_exc_handlers);
     debug_assert!(!callee_code.has_own_cells());
     let base = vm_tramp_arena_reserve(callee_code.num_regs as usize + extra_slots, tramp_arena)?;
     Some((callee_code, base))
+}
+
+/// Bind `value` to parameter `pi` of a trampolined callee whose registers
+/// start at `arena[base]`. Trampoline-eligible callees bind no parameter to a
+/// cell; an unused parameter (`ParamBind::None`) drops the value.
+#[inline(always)]
+fn vm_tramp_bind_param(
+    arena: &mut [Value],
+    base: usize,
+    f: &pyrust_core::UserFunction,
+    pi: usize,
+    value: Value,
+) {
+    if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi] {
+        arena[base + r as usize] = value;
+    }
+}
+
+/// The `*args` tuple of a trampolined variadic call (#3637): the shared empty
+/// singleton or inline storage up to three elements, as
+/// [`Value::tuple_from_slice`] builds them.
+#[inline]
+fn vm_tramp_star_tuple(items: smallvec::SmallVec<[Value; 4]>) -> Value {
+    if items.len() <= 3 {
+        Value::tuple_from_slice(&items)
+    } else {
+        Value::tuple(items.into_vec())
+    }
+}
+
+/// A fresh, empty `**kwargs` dict for a positional call into a `**kwargs`
+/// callee (#3637), reusing a recycled dict body when one is parked (#3589).
+/// Every call gets its own dict, so a callee mutating it never leaks state
+/// into the next call.
+#[inline]
+fn vm_tramp_empty_kwargs() -> Value {
+    match Value::dict_presized_with(0, true, |_| Ok::<(), std::convert::Infallible>(())) {
+        Ok(dict) => dict,
+        Err(never) => match never {},
+    }
 }
 
 /// Base index of a fresh `slots`-register window on the fixed-capacity
@@ -819,8 +860,15 @@ impl Interpreter {
         }
         let eff_npos = npos_args + usize::from(recv.is_some());
         let cache = code.kwcall_cache.borrow();
-        let Some(crate::bytecode::KwCallCacheEntry::Simple(plan)) = cache.get(site_pc) else {
-            return Ok(TrampEnter::Fallback(()));
+        let plan = match cache.get(site_pc) {
+            Some(crate::bytecode::KwCallCacheEntry::Simple(plan)) => plan,
+            Some(crate::bytecode::KwCallCacheEntry::Variadic(_)) => {
+                drop(cache);
+                return self.vm_tramp_try_kw_variadic(
+                    code, site_pc, dst, f, recv, args_base, npos_args, st,
+                );
+            }
+            _ => return Ok(TrampEnter::Fallback(())),
         };
         if !plan.trampoline
             || plan.npos as usize != eff_npos
@@ -884,6 +932,283 @@ impl Interpreter {
             if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
                 self.tramp_arena[base + r as usize] = default.clone();
             }
+        }
+        drop(cache);
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(f));
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            Rc::clone(f),
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Positional trampoline entry for a callee with `*args` and/or
+    /// `**kwargs` (#3637): `f(a, b)` on `def f(*a, **k)`, `def f(x, *a)`,
+    /// `def f(x, **k)`, ..., or a bound method of one (`recv` binds first).
+    ///
+    /// The fixed parameters take the leading positionals, missing trailing
+    /// ones and every keyword-only parameter take their defaults, the surplus
+    /// positionals pack into the `*args` tuple, and `**kwargs` gets a fresh
+    /// empty dict. Declines (leaving the native binder to run the call or
+    /// raise CPython's `TypeError`) when the callee is not trampoline-eligible,
+    /// `__defaults__` / `__kwdefaults__` was reassigned, too many positionals
+    /// meet no `*args`, or a parameter would stay unbound.
+    ///
+    /// Out of line: only variadic callees, which never pass the positional
+    /// trampoline's arity gate, reach it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn vm_tramp_try_variadic(
+        &mut self,
+        dst: u32,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Option<Value>,
+        args_base: u32,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0
+            || f.defaults_override.borrow().is_some()
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some(shape) = Self::variadic_trampoline_shape(f) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let params = &f.params;
+        let nsupplied = argc as usize + usize::from(recv.is_some());
+        if nsupplied > shape.nfixed && shape.star.is_none() {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let nbound = nsupplied.min(shape.nfixed);
+        let kwonly =
+            shape.star.map_or(shape.nfixed, |s| s + 1)..shape.varkw.unwrap_or(params.len());
+        if params[nbound..shape.nfixed]
+            .iter()
+            .chain(&params[kwonly.clone()])
+            .any(|p| p.default.is_none())
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some((callee_code, base)) =
+            vm_tramp_kw_gate(f, st.exc_handlers, 0, &mut self.tramp_arena)
+        else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        self.tramp_arena.resize(base + num_regs, Value::unset());
+        let mut star_items: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+        let mut pi = 0usize;
+        if let Some(recv) = recv {
+            if shape.nfixed > 0 {
+                vm_tramp_bind_param(&mut self.tramp_arena, base, f, 0, recv);
+            } else {
+                star_items.push(recv);
+            }
+            pi = 1;
+        }
+        for i in 0..u32::from(argc) {
+            let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if pi < shape.nfixed {
+                vm_tramp_bind_param(&mut self.tramp_arena, base, f, pi, v);
+            } else {
+                star_items.push(v);
+            }
+            pi += 1;
+        }
+        for omitted in (nbound..shape.nfixed).chain(kwonly) {
+            if let Some(default) = &params[omitted].default {
+                vm_tramp_bind_param(&mut self.tramp_arena, base, f, omitted, default.clone());
+            }
+        }
+        if let Some(star) = shape.star {
+            let tuple = vm_tramp_star_tuple(star_items);
+            vm_tramp_bind_param(&mut self.tramp_arena, base, f, star, tuple);
+        }
+        if let Some(varkw) = shape.varkw {
+            vm_tramp_bind_param(
+                &mut self.tramp_arena,
+                base,
+                f,
+                varkw,
+                vm_tramp_empty_kwargs(),
+            );
+        }
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(f));
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            Rc::clone(f),
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Keyword trampoline entry for a callee with `*args` and/or `**kwargs`
+    /// (#3637), through the site's [`crate::bytecode::KwCallVariadicCache`]
+    /// plan: `f(1, x=2)` on `def f(*a, **k)`, `o.m(x=1)` on
+    /// `def m(self, **k)`, ...
+    ///
+    /// Positionals (a bound method's `recv` first) fill the fixed parameters
+    /// and pack the surplus into `*args`; each keyword binds its planned
+    /// parameter or collects, in call order, into a fresh presized `**kwargs`
+    /// dict; omitted parameters take their defaults. A plan for another
+    /// prototype or positional count, or a failing gate, declines.
+    /// `vm_tramp_try_kw_plan` already declined a `__defaults__` override.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn vm_tramp_try_kw_variadic(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        dst: u32,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Option<&Rc<RefCell<pyrust_core::PyInstance>>>,
+        args_base: u32,
+        npos_args: usize,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let eff_npos = npos_args + usize::from(recv.is_some());
+        let cache = code.kwcall_cache.borrow();
+        let Some(crate::bytecode::KwCallCacheEntry::Variadic(plan)) = cache.get(site_pc) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        if plan.npos as usize != eff_npos
+            || plan.param_binds_ptr.as_ptr() != Rc::as_ptr(&f.param_binds)
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some((callee_code, base)) =
+            vm_tramp_kw_gate(f, st.exc_handlers, 0, &mut self.tramp_arena)
+        else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        self.tramp_arena.resize(base + num_regs, Value::unset());
+        let nfixed = plan.nfixed as usize;
+        let mut star_items: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+        let mut pi = 0usize;
+        if let Some(recv) = recv {
+            let recv = Value::py_instance(Rc::clone(recv));
+            if nfixed > 0 {
+                vm_tramp_bind_param(&mut self.tramp_arena, base, f, 0, recv);
+            } else {
+                star_items.push(recv);
+            }
+            pi = 1;
+        }
+        for i in 0..npos_args as u32 {
+            let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if pi < nfixed {
+                vm_tramp_bind_param(&mut self.tramp_arena, base, f, pi, v);
+            } else {
+                star_items.push(v);
+            }
+            pi += 1;
+        }
+        let kw_base = args_base + npos_args as u32;
+        for (i, &slot) in plan.slots.iter().enumerate() {
+            if slot == crate::bytecode::KW_SLOT_VARKW {
+                continue;
+            }
+            let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            vm_tramp_bind_param(&mut self.tramp_arena, base, f, slot as usize, v);
+        }
+        if let Some(varkw) = plan.varkw {
+            let regs = &*st.regs;
+            let num_locals = *st.num_locals;
+            let dict = Value::dict_presized_with(plan.varkw_names.len(), true, |dict| {
+                let mut names = plan.varkw_names.iter();
+                for (i, &slot) in plan.slots.iter().enumerate() {
+                    if slot == crate::bytecode::KW_SLOT_VARKW
+                        && let Some(name) = names.next()
+                    {
+                        let v = vm_read(regs, kw_base + i as u32, num_locals)?;
+                        dict.insert(pyrust_core::PyKey::Str(name.clone()), v);
+                    }
+                }
+                Ok(())
+            });
+            match dict {
+                Ok(dict) => {
+                    vm_tramp_bind_param(&mut self.tramp_arena, base, f, varkw as usize, dict);
+                }
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            }
+        }
+        for &omitted in &plan.omitted {
+            // Present while no `__defaults__` override is installed (see
+            // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
+            let Some(default) = &f.params[omitted as usize].default else {
+                self.tramp_arena.truncate(base);
+                return Ok(TrampEnter::Fallback(()));
+            };
+            vm_tramp_bind_param(
+                &mut self.tramp_arena,
+                base,
+                f,
+                omitted as usize,
+                default.clone(),
+            );
+        }
+        if let Some(star) = plan.star {
+            let tuple = vm_tramp_star_tuple(star_items);
+            vm_tramp_bind_param(&mut self.tramp_arena, base, f, star as usize, tuple);
         }
         drop(cache);
         if let Some(slot) = f.self_bind {
