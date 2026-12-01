@@ -1,4 +1,145 @@
+/// Accumulator shape of a comprehension compiled inline (PEP 709, #3594).
+#[derive(Clone, Copy)]
+enum InlinedCompKind {
+    /// `presize`: reserve the result list from the source length.
+    List {
+        presize: bool,
+    },
+    Set,
+    /// `presize`: reserve the result dict's entries from the source length.
+    Dict {
+        presize: bool,
+    },
+}
+
 impl Compiler {
+    /// Whether this list / set / dict comprehension is compiled straight into
+    /// the current frame (PEP 709, #3594).  Class bodies keep the implicit
+    /// function: their comprehensions must not see class-scope names.  Cell
+    /// analysis (`promote_comp_captures`) makes the same decision.
+    fn can_inline_comprehension(&self, elts: &[&Expr], clauses: &[CompClause]) -> bool {
+        !self.is_class_body && comp_is_inlinable(elts, clauses)
+    }
+
+    /// Compile an eligible list / set / dict comprehension directly into the
+    /// current frame — CPython 3.12's PEP 709 inlining — with no
+    /// `MakeFunction` / `Call` and no nested frame.
+    ///
+    /// `iter_reg` holds the outermost iterable, already evaluated in this
+    /// scope.  The comprehension's iteration targets, the synthesized `.0`
+    /// source and the `.acc` accumulator resolve to registers reserved here
+    /// (`comp_shadows`), so the enclosing scope's same-named local, cell or
+    /// global is never read or written: there is nothing to save or restore,
+    /// on normal exit or when the body raises, and a previously unbound outer
+    /// local stays unbound.  Walrus targets are not shadowed and bind the
+    /// enclosing scope as usual (PEP 572).
+    ///
+    /// Returns the result register (the accumulator), a temp of this scope.
+    fn compile_inlined_collection_comp(
+        &mut self,
+        iter_reg: Reg,
+        kind: InlinedCompKind,
+        clauses: &[CompClause],
+        innermost: Stmt,
+        comp_span: Option<crate::ast::CaretSpan>,
+    ) -> Reg {
+        let acc_reg = self.alloc_temp();
+        match kind {
+            InlinedCompKind::List { presize: true } => {
+                self.emit(Insn::BuildListReserve(acc_reg, iter_reg));
+            }
+            InlinedCompKind::List { presize: false } => {
+                self.compile_expr_into(&Expr::List(vec![]), acc_reg);
+            }
+            InlinedCompKind::Dict { presize: true } => {
+                self.emit(Insn::BuildDictReserve(acc_reg, iter_reg));
+            }
+            InlinedCompKind::Dict { presize: false } => {
+                self.compile_expr_into(&Expr::Dict(vec![]), acc_reg);
+            }
+            InlinedCompKind::Set => {
+                // Same construction as a set display (`compile_set_literal`)
+                // and the implicit-function `.acc = set()`.
+                let set_name_idx = self.intern_name("set");
+                self.emit(Insn::LoadGlobal(acc_reg, set_name_idx));
+                self.emit(Insn::Call(acc_reg, 0));
+            }
+        }
+
+        let mut targets: HashSet<String> = HashSet::new();
+        for clause in clauses {
+            collect_written_target(&clause.target, &mut targets);
+        }
+        let mut targets: Vec<String> = targets.into_iter().collect();
+        targets.sort_unstable();
+
+        let shadow_base = self.comp_shadows.len();
+        self.comp_shadows.push((Symbol::intern(".0"), iter_reg));
+        self.comp_shadows.push((Symbol::intern(".acc"), acc_reg));
+        let mut target_regs: SmallVec<[Reg; 4]> = SmallVec::new();
+        for name in &targets {
+            let reg = self.alloc_temp();
+            target_regs.push(reg);
+            self.comp_shadows.push((Symbol::intern(name), reg));
+        }
+
+        // Registers below `base_temp` are treated as named locals: no
+        // expression in the body may reuse (`ensure_dst`) or free a hidden
+        // binding, nor the enclosing expression's live temps beneath them.
+        let saved_base_temp = self.base_temp;
+        self.base_temp = self.next_temp;
+        let saved_def_set = self.def_set;
+        let saved_is_list_comp = self.is_list_comp;
+        let saved_is_set_comp = self.is_set_comp;
+        let saved_print_exprs = self.print_exprs;
+        let saved_outer_for_span = self.comp_outer_for_span;
+        self.is_list_comp = matches!(kind, InlinedCompKind::List { .. });
+        self.is_set_comp = matches!(kind, InlinedCompKind::Set);
+        // The synthesized `.acc.append(elt)` statement is not a REPL
+        // expression statement.
+        self.print_exprs = false;
+        self.comp_outer_for_span = comp_span;
+
+        // Clause `k`'s `for` iterates on slot `first_iter_slot + k`.
+        let first_iter_slot = self.iter_depth;
+        let loop_body = Self::build_comp_loop_body(clauses, innermost);
+        self.compile_block_with_linenos(&loop_body, &[]);
+
+        self.comp_outer_for_span = saved_outer_for_span;
+        self.print_exprs = saved_print_exprs;
+        self.is_set_comp = saved_is_set_comp;
+        self.is_list_comp = saved_is_list_comp;
+        self.def_set = saved_def_set;
+        self.base_temp = saved_base_temp;
+        self.comp_shadows.truncate(shadow_base);
+
+        // Drop the last iteration's values now, as the implicit function's
+        // frame exit did, rather than keeping them alive in dead registers.
+        for reg in target_regs {
+            self.emit(Insn::LoadNone(reg));
+        }
+        // A temporary source (`[f(v) for v in make()]`) was only referenced
+        // by `.0`; release it too.  A named local source stays untouched.
+        if iter_reg >= self.base_temp {
+            self.emit(Insn::LoadNone(iter_reg));
+        }
+        // The clauses' exhausted iterators sit in this frame's iterator
+        // slots, keeping their iterables alive until the slots are reused.
+        // Re-point each slot at an empty tuple's iterator to release them
+        // (no new opcode, and plain `for` loops keep their hot `ForIter`).
+        if !self.failed {
+            let empty_idx = self.intern_const(Value::tuple(vec![]));
+            let empty_reg = self.alloc_temp();
+            self.emit(Insn::LoadConst(empty_reg, empty_idx));
+            for slot in (first_iter_slot..).take(clauses.len()) {
+                self.emit(Insn::GetIter(slot, empty_reg));
+            }
+        }
+        self.next_temp = acc_reg + 1;
+        self.free_temp(iter_reg);
+        acc_reg
+    }
+
     /// Compile a comprehension (list/set/dict) as a nested implicit function,
     /// mirroring CPython's scope-isolation behaviour.
     ///
@@ -95,8 +236,6 @@ impl Compiler {
         let iter_reg = self.compile_expr(&clauses[0].iter);
         let acc_sym = Symbol::intern(".acc");
         let innermost = Self::build_acc_method_call(acc_sym, "append", elt);
-        let fn_body =
-            Self::build_collection_comp_body(acc_sym, Expr::List(vec![]), clauses, innermost);
 
         // Pre-size the accumulator when the produced element count is exactly the
         // source length: a single clause with no `if` condition and not async.
@@ -104,6 +243,17 @@ impl Compiler {
         // reserve.  The reserve reads the source length from `.0` without running
         // user code (see `list_reserve_hint`), so it never changes semantics.
         let presize = clauses.len() == 1 && clauses[0].cond.is_none() && !is_async;
+        if self.can_inline_comprehension(&[elt], clauses) {
+            return self.compile_inlined_collection_comp(
+                iter_reg,
+                InlinedCompKind::List { presize },
+                clauses,
+                innermost,
+                comp_span,
+            );
+        }
+        let fn_body =
+            Self::build_collection_comp_body(acc_sym, Expr::List(vec![]), clauses, innermost);
         self.compile_collection_comp_impl(
             iter_reg, fn_body, "listcomp", is_async, presize, comp_span,
         )
@@ -129,13 +279,21 @@ impl Compiler {
             index: Box::new(key.clone()),
             expr: val.clone(),
         };
-        let fn_body =
-            Self::build_collection_comp_body(acc_sym, Expr::Dict(vec![]), clauses, innermost);
-
         // Single unconditional non-async clause: at most `len(src)` entries, so
         // reserve the entry storage up front (`BuildDictReserve`).  Duplicate
         // keys only leave spare capacity.  Mirrors `compile_list_comp`.
         let presize = clauses.len() == 1 && clauses[0].cond.is_none() && !is_async;
+        if self.can_inline_comprehension(&[key, val], clauses) {
+            return self.compile_inlined_collection_comp(
+                iter_reg,
+                InlinedCompKind::Dict { presize },
+                clauses,
+                innermost,
+                comp_span,
+            );
+        }
+        let fn_body =
+            Self::build_collection_comp_body(acc_sym, Expr::Dict(vec![]), clauses, innermost);
         self.compile_collection_comp_impl(
             iter_reg, fn_body, "dictcomp", is_async, presize, comp_span,
         )
@@ -202,6 +360,15 @@ impl Compiler {
         let iter_reg = self.compile_expr(&clauses[0].iter);
         let acc_sym = Symbol::intern(".acc");
         let innermost = Self::build_acc_method_call(acc_sym, "add", elt);
+        if self.can_inline_comprehension(&[elt], clauses) {
+            return self.compile_inlined_collection_comp(
+                iter_reg,
+                InlinedCompKind::Set,
+                clauses,
+                innermost,
+                comp_span,
+            );
+        }
         let acc_init = Expr::Call {
             span: None,
             lineno: 0,

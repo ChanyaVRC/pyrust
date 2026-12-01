@@ -9,7 +9,7 @@ impl Compiler {
                     }
                     self.maybe_record_class_store(reg);
                     // Issue #820: sync into module_globals_dict at module scope.
-                    if self.is_module_scope {
+                    if self.syncs_module_global(name) {
                         let name_idx = self.intern_name(name);
                         self.emit(Insn::SyncModuleGlobal(reg, name_idx));
                     }

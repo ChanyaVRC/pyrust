@@ -1305,14 +1305,10 @@ fn except_handlers_load_the_exception_only_when_one_binds_it() {
 
 #[test]
 fn single_unconditional_dict_and_list_comps_presize_their_accumulator() {
-    fn comp_insns(source: &str, name: &str) -> Vec<Insn> {
-        let module = compile_source(source);
-        let proto = module
-            .fn_protos
-            .iter()
-            .find(|proto| proto.name.as_ref() == name)
-            .unwrap_or_else(|| panic!("{name} prototype for {source}"));
-        proto.code.insns.to_vec()
+    // Module-level list / dict comprehensions are inlined (PEP 709, #3594),
+    // so the accumulator is built in the module code itself.
+    fn comp_insns(source: &str) -> Vec<Insn> {
+        compile_source(source).insns.to_vec()
     }
 
     let has_dict_reserve = |insns: &[Insn]| {
@@ -1326,7 +1322,7 @@ fn single_unconditional_dict_and_list_comps_presize_their_accumulator() {
             .any(|insn| matches!(insn, Insn::BuildListReserve(..)))
     };
 
-    let eligible = comp_insns("d = {k: k for k in range(10)}\n", "<dictcomp>");
+    let eligible = comp_insns("d = {k: k for k in range(10)}\n");
     assert!(has_dict_reserve(&eligible), "{eligible:?}");
     assert!(!has_list_reserve(&eligible));
 
@@ -1334,10 +1330,73 @@ fn single_unconditional_dict_and_list_comps_presize_their_accumulator() {
         "d = {k: k for k in range(10) if k}\n",
         "d = {(i, j): 0 for i in range(3) for j in range(3)}\n",
     ] {
-        let insns = comp_insns(source, "<dictcomp>");
+        let insns = comp_insns(source);
         assert!(!has_dict_reserve(&insns), "{source}: {insns:?}");
     }
 
-    let list = comp_insns("l = [k for k in range(10)]\n", "<listcomp>");
+    let list = comp_insns("l = [k for k in range(10)]\n");
     assert!(has_list_reserve(&list) && !has_dict_reserve(&list));
+}
+
+#[test]
+fn collection_comprehensions_inline_unless_a_nested_scope_needs_a_frame() {
+    // PEP 709 (#3594): list / set / dict comprehensions compile into the
+    // enclosing frame with no implicit `<listcomp>`-style function.
+    let proto_names = |source: &str| -> Vec<String> {
+        compile_source(source)
+            .fn_protos
+            .iter()
+            .map(|proto| proto.name.to_string())
+            .collect()
+    };
+    let nested_proto_names = |source: &str| -> Vec<String> {
+        compile_source(source).fn_protos[0]
+            .code
+            .fn_protos
+            .iter()
+            .map(|proto| proto.name.to_string())
+            .collect()
+    };
+
+    for source in [
+        "l = [x for x in (1, 2, 3)]\n",
+        "s = {x for x in (1, 2, 3)}\n",
+        "d = {k: k for k in (1, 2, 3)}\n",
+        "l = [[y for y in x] for x in ((1,), (2,))]\n",
+        "l = [x * y for x in range(3) for y in range(x) if y]\n",
+        "l = [a for a, *b in ((1, 2),)]\n",
+        "l = [(n := x) for x in range(3)]\n",
+        "l = [sum(y for y in row) for row in ((1,),)]\n",
+        "l = [lambda v=x: v for x in range(3)]\n",
+    ] {
+        let names = proto_names(source);
+        assert!(
+            names
+                .iter()
+                .all(|name| !matches!(name.as_str(), "<listcomp>" | "<setcomp>" | "<dictcomp>")),
+            "{source}: {names:?}"
+        );
+    }
+
+    // A target captured by a nested scope, a target read before its clause
+    // binds it, and frame introspection keep the frame.
+    for (source, comp) in [
+        ("l = [lambda: x for x in range(3)]\n", "<listcomp>"),
+        ("l = [list(x for _ in y) for x in ((1,),)]\n", "<listcomp>"),
+        ("l = [x for y in ((1,),) for x in x]\n", "<listcomp>"),
+        ("l = [locals() for x in range(1)]\n", "<listcomp>"),
+        ("s = {eval('x') for x in range(1)}\n", "<setcomp>"),
+    ] {
+        let names = proto_names(source);
+        assert!(names.iter().any(|name| name == comp), "{source}: {names:?}");
+    }
+
+    // Class bodies always keep the implicit function (class-scope names stay
+    // invisible to the comprehension body).
+    let names = nested_proto_names("class C:\n    l = [x for x in range(3)]\n");
+    assert!(names.iter().any(|name| name == "<listcomp>"), "{names:?}");
+
+    // Async comprehensions keep their coroutine.
+    let names = nested_proto_names("async def f(xs):\n    return [x async for x in xs]\n");
+    assert!(names.iter().any(|name| name == "<listcomp>"), "{names:?}");
 }

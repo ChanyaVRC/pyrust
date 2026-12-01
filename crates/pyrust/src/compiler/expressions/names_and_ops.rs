@@ -176,70 +176,74 @@ impl Compiler {
         if let Some(ln) = name_lineno {
             self.set_lineno(ln);
         }
-        let result =
-            if !self.shadowed_type_params.is_empty() && self.shadowed_type_params.contains(name) {
+        let result = if let Some(reg) = self.comp_shadow_reg(name) {
+            // An inlined comprehension's own binding (PEP 709, #3594): always
+            // bound when read — see `comp_is_inlinable`.
+            reg
+        } else if !self.shadowed_type_params.is_empty() && self.shadowed_type_params.contains(name)
+        {
+            let name_idx = self.intern_name(name);
+            let dst = self.alloc_temp();
+            self.set_col_span_for_next(span);
+            self.emit(Insn::LoadGlobal(dst, name_idx));
+            dst
+        } else if let Some(reg) = self.local_reg(name) {
+            if self.is_class_body {
                 let name_idx = self.intern_name(name);
                 let dst = self.alloc_temp();
                 self.set_col_span_for_next(span);
-                self.emit(Insn::LoadGlobal(dst, name_idx));
-                dst
-            } else if let Some(reg) = self.local_reg(name) {
-                if self.is_class_body {
+                self.emit(Insn::LoadClassName(dst, reg, name_idx));
+                self.set_lineno(saved_lineno);
+                return dst;
+            }
+            let definitely_bound = (reg as usize) < 64 && (self.def_set >> reg) & 1 != 0;
+            if !definitely_bound {
+                // Issue #1411: at module scope, a name that is not yet
+                // definitely bound must resolve through the global →
+                // builtins chain rather than raising NameError.
+                if self.is_module_scope {
                     let name_idx = self.intern_name(name);
                     let dst = self.alloc_temp();
                     self.set_col_span_for_next(span);
-                    self.emit(Insn::LoadClassName(dst, reg, name_idx));
+                    self.emit(Insn::LoadGlobal(dst, name_idx));
                     self.set_lineno(saved_lineno);
                     return dst;
                 }
-                let definitely_bound = (reg as usize) < 64 && (self.def_set >> reg) & 1 != 0;
-                if !definitely_bound {
-                    // Issue #1411: at module scope, a name that is not yet
-                    // definitely bound must resolve through the global →
-                    // builtins chain rather than raising NameError.
-                    if self.is_module_scope {
-                        let name_idx = self.intern_name(name);
-                        let dst = self.alloc_temp();
-                        self.set_col_span_for_next(span);
-                        self.emit(Insn::LoadGlobal(dst, name_idx));
-                        self.set_lineno(saved_lineno);
-                        return dst;
-                    }
-                    let name_idx = self.intern_name(name);
-                    self.set_col_span_for_next(span);
-                    self.emit(Insn::CheckLocal(reg, name_idx));
-                }
-                reg
-            } else {
-                // global / nonlocal / cell / free variable
-                let dst = self.alloc_temp();
+                let name_idx = self.intern_name(name);
                 self.set_col_span_for_next(span);
-                if self.is_class_body && !self.class_direct_env_names.contains(name.as_str()) {
-                    if let Some(cell_idx) = self.resolve_class_body_deref(name) {
-                        self.emit(Insn::LoadClassDeref(dst, cell_idx));
-                    } else {
-                        let name_idx = self.intern_name(name);
-                        self.emit(Insn::LoadClassName(
-                            dst,
-                            crate::bytecode::NO_CLASS_LOCAL,
-                            name_idx,
-                        ));
-                    }
-                } else if self.is_class_body && self.nonlocal_names.contains(name.as_str()) {
-                    if let Some(cell_idx) = self.resolve_cell_slot_for_write(name) {
-                        self.emit(Insn::LoadCell(dst, cell_idx));
-                    } else {
-                        let name_idx = self.intern_name(name);
-                        self.emit(Insn::LoadGlobal(dst, name_idx));
-                    }
-                } else if let Some(cell_idx) = self.resolve_cell_slot_for_read(name) {
+                self.emit(Insn::CheckLocal(reg, name_idx));
+            }
+            reg
+        } else {
+            // global / nonlocal / cell / free variable
+            let dst = self.alloc_temp();
+            self.set_col_span_for_next(span);
+            if self.is_class_body && !self.class_direct_env_names.contains(name.as_str()) {
+                if let Some(cell_idx) = self.resolve_class_body_deref(name) {
+                    self.emit(Insn::LoadClassDeref(dst, cell_idx));
+                } else {
+                    let name_idx = self.intern_name(name);
+                    self.emit(Insn::LoadClassName(
+                        dst,
+                        crate::bytecode::NO_CLASS_LOCAL,
+                        name_idx,
+                    ));
+                }
+            } else if self.is_class_body && self.nonlocal_names.contains(name.as_str()) {
+                if let Some(cell_idx) = self.resolve_cell_slot_for_write(name) {
                     self.emit(Insn::LoadCell(dst, cell_idx));
                 } else {
                     let name_idx = self.intern_name(name);
                     self.emit(Insn::LoadGlobal(dst, name_idx));
                 }
-                dst
-            };
+            } else if let Some(cell_idx) = self.resolve_cell_slot_for_read(name) {
+                self.emit(Insn::LoadCell(dst, cell_idx));
+            } else {
+                let name_idx = self.intern_name(name);
+                self.emit(Insn::LoadGlobal(dst, name_idx));
+            }
+            dst
+        };
         self.set_lineno(saved_lineno);
         result
     }
