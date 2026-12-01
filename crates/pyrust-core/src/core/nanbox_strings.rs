@@ -334,6 +334,10 @@ fn uncached_utf8_byte_offset(bytes: &[u8], index: usize, codepoint_len: usize) -
 // constructor routes the ≤ MAX case through `make_inline_str`).
 const STR_INLINE_MARK: u64 = 1; // payload bit 0
 pub(crate) const STR_INLINE_MAX: usize = 5; // bytes storable inline
+/// Bit 7 of each of the 5 inline payload bytes (bits 8..47). Unused trailing
+/// bytes are always zero, so an inline `TAG_STR` value is pure ASCII iff
+/// `bits & STR_INLINE_NON_ASCII_MASK == 0`.
+const STR_INLINE_NON_ASCII_MASK: u64 = 0x0000_8080_8080_8000;
 
 // The inline byte layout reads bytes directly out of the payload's little-endian
 // image; a big-endian target would need the offsets flipped.  All supported
@@ -348,18 +352,33 @@ fn str_is_inline_bits(bits: u64) -> bool {
     bits & STR_INLINE_MARK != 0
 }
 
+/// Encode valid UTF-8 `bytes` (which must be `≤ STR_INLINE_MAX` bytes) as an
+/// inline `TAG_STR` value. Zero allocations.
+#[inline(always)]
+pub(crate) fn make_inline_str_bytes(bytes: &[u8]) -> Value {
+    let len = bytes.len();
+    debug_assert!(len <= STR_INLINE_MAX);
+    let header: u64 = TAG_STR_BITS | STR_INLINE_MARK | ((len as u64) << 1);
+    let payload: u64 = match len {
+        0 => 0,
+        1 => (bytes[0] as u64) << 8,
+        2 => (u16::from_le_bytes([bytes[0], bytes[1]]) as u64) << 8,
+        3 => ((u16::from_le_bytes([bytes[0], bytes[1]]) as u64) | ((bytes[2] as u64) << 16)) << 8,
+        4 => (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64) << 8,
+        _ => {
+            ((u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64)
+                | ((bytes[4] as u64) << 32))
+                << 8
+        }
+    };
+    Value::from_bits(header | payload)
+}
+
 /// Encode `s` (which must be `≤ STR_INLINE_MAX` bytes) as an inline TAG_STR
 /// value.  Zero allocations.
 #[inline]
 pub(crate) fn make_inline_str(s: &str) -> Value {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    debug_assert!(len <= STR_INLINE_MAX);
-    let mut bits: u64 = TAG_STR_BITS | STR_INLINE_MARK | ((len as u64) << 1);
-    for (i, &b) in bytes.iter().enumerate() {
-        bits |= (b as u64) << (8 + i * 8);
-    }
-    Value::from_bits(bits)
+    make_inline_str_bytes(s.as_bytes())
 }
 
 /// Convert a ryu decimal string like `"0.00009999"` (or `"-0.00001"`) to

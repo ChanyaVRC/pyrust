@@ -260,6 +260,36 @@ pub fn call(method: &str, src: &Value, args: &[Value]) -> Result<Value> {
     call_prevalidated(method, src, args)
 }
 
+/// Hot exact-`str` methods cached directly on `Insn::CallMethod` sites (#3634).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectMethod {
+    Split,
+    RSplit,
+    Join,
+}
+
+impl DirectMethod {
+    #[inline(always)]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::RSplit => "rsplit",
+            Self::Join => "join",
+        }
+    }
+}
+
+/// Resolve a hot exact-`str` method name to its cached direct-dispatch tag.
+#[inline]
+pub fn direct_method(method: &str) -> Option<DirectMethod> {
+    match method {
+        "split" => Some(DirectMethod::Split),
+        "rsplit" => Some(DirectMethod::RSplit),
+        "join" => Some(DirectMethod::Join),
+        _ => None,
+    }
+}
+
 /// Dispatch after an interpreter adapter has already validated positional
 /// arity.
 #[doc(hidden)]
@@ -274,7 +304,7 @@ pub fn call_prevalidated(method: &str, src: &Value, args: &[Value]) -> Result<Va
         // Splitting / joining
         "split" => split(src, s, args),
         "rsplit" => rsplit(src, s, args),
-        "join" => join(s, args),
+        "join" => join(src, s, args),
         "splitlines" => str_splitlines(s, args),
         "partition" => {
             expect_arg_count(args, 1, 1, "partition")?;

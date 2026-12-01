@@ -437,23 +437,31 @@ impl Interpreter {
                 // Positive dispatch is safe during an internal class borrow
                 // conflict, but metadata observed under that conflict must not
                 // be retained.
-                let builtin_type_tag = match super::try_builtin_type_class_tag(&class) {
-                    Ok(tag) => tag,
-                    Err(_) => return dispatch(self, arguments),
-                };
-                // `range` is an untagged singleton class (no
-                // `BuiltinTypeClassTag`), so it is matched by identity; cold
-                // miss only, so the thread-local clone is off the hot path.
-                let registration_name = builtin_type_tag
-                    .map(|tag| super::BuiltinTypeClass::from_tag(tag).class_name())
+                let (canonical_tag, builtin_type_tag) =
+                    match super::try_primitive_class_tags(&class) {
+                        Ok(tags) => tags,
+                        Err(_) => return dispatch(self, arguments),
+                    };
+                // Resolve canonical primitive classes (`str`, `int`, `float`,
+                // `bool`, `list`, `tuple`, ...), the six `BuiltinTypeClass`
+                // singletons, and untagged `range` to their registry vectorcall
+                // entry when its dispatch matches `PRIMITIVE_CLASS_DISPATCH`.
+                let registration_name = canonical_tag
+                    .filter(|tag| tag.is_primitive())
+                    .map(|tag| tag.canonical_name())
+                    .or_else(|| {
+                        builtin_type_tag
+                            .map(|tag| super::BuiltinTypeClass::from_tag(tag).class_name())
+                    })
                     .or_else(|| {
                         std::rc::Rc::ptr_eq(&class, &crate::interpreter::range_class_singleton())
                             .then_some("range")
                     });
                 let fast = registration_name.and_then(|name| {
                     crate::builtin_registry::lookup_registration(name).and_then(|registration| {
-                        registration
-                            .fast
+                        std::ptr::fn_addr_eq(registration.dispatch, dispatch)
+                            .then_some(registration.fast)
+                            .flatten()
                             .map(|fast| (fast, registration.min_arity, registration.max_arity))
                     })
                 });
