@@ -326,6 +326,7 @@ macro_rules! pyrust_builtin_modules {
                 "gzip" => return gzip::post_load_init(interp, module),
                 "_lzma" => return _lzma::post_load_init(interp, module),
                 "lzma" => return lzma::post_load_init(interp, module),
+                "zipfile" => return zipfile::post_load_init(interp, module),
                 "tarfile" => return tarfile::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
@@ -592,6 +593,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| tempfile::native_doc(registry_key))
         .or_else(|| gzip::native_doc(registry_key))
         .or_else(|| lzma::native_doc(registry_key))
+        .or_else(|| zipfile::native_doc(registry_key))
         .or_else(|| tarfile::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
@@ -957,7 +959,12 @@ pyrust_builtin_modules! {
     // `LZMAError`, the constants and the filter-property helpers
     // (`Modules/_lzmamodule.c`) over the pure-Rust `lzma-rust2`.
     _lzma,
-    zipfile @inject,
+    // `zipfile` (issues #3186, #3650): 100% native Rust port of CPython 3.12.3's
+    // `Lib/zipfile/` in `zipfile.rs` (+ `zipfile/`) — ZIP_STORED / ZIP_DEFLATED /
+    // ZIP_BZIP2 / ZIP_LZMA, ZIP64, traditional PKWARE decryption, streaming
+    // `ZipExtFile` / `_ZipWriteFile`, `ZipInfo`, `ZipFile`, `PyZipFile`,
+    // `CompleteDirs`, `FastLookup`, and `Path`. No `@inject`.
+    zipfile,
     // `tarfile` (issues #3186, #3649): 100% native Rust port of CPython 3.12.3's
     // `Lib/tarfile.py` in `tarfile.rs` (+ `tarfile/`) — USTAR / GNU / PAX
     // headers, uncompressed/gz/bz2/xz archives, streaming `_Stream`,

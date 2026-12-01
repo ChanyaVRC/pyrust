@@ -51,6 +51,28 @@ pub(crate) fn raw_deflate(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Streaming raw DEFLATE (RFC 1951, `wbits = -15`) compressor with configurable
+/// level (`-1` default or `0..=9`), used by native `zipfile`.
+pub(crate) struct RawDeflater {
+    inner: Deflater,
+}
+
+impl RawDeflater {
+    pub(crate) fn new(level: i32) -> std::result::Result<Self, &'static str> {
+        Ok(Self {
+            inner: Deflater::new(level, 8, -15, 8, 0, Vec::new())?,
+        })
+    }
+
+    pub(crate) fn compress(&mut self, data: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
+        self.inner.compress(data)
+    }
+
+    pub(crate) fn flush(&mut self) -> std::result::Result<Vec<u8>, &'static str> {
+        self.inner.flush(4)
+    }
+}
+
 /// `zlib._ZlibDecompressor` (`Modules/zlibmodule.c`), the decompressor
 /// `gzip`'s `_GzipReader` drives: unlike `decompressobj()` it keeps the
 /// input a `max_length`-limited call could not consume and reports
