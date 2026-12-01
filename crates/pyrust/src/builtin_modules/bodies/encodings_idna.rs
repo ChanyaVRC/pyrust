@@ -187,6 +187,12 @@ fn to_unicode_val(interp: &mut Interpreter, val: &Value) -> Result<String> {
     to_unicode_bytes_rust(bytes.as_bytes())
 }
 
+/// `input.encode("idna")` (strict errors), for callers such as
+/// `http.client` that encode host names.
+pub(crate) fn idna_encode_str(input: &str) -> Result<Vec<u8>> {
+    idna_encode_rust(input, "strict").map(|(encoded, _)| encoded)
+}
+
 fn idna_encode_rust(input: &str, errors: &str) -> Result<(Vec<u8>, usize)> {
     if errors != "strict" {
         return Err(PyError::named(
