@@ -35,12 +35,26 @@ use smallvec::SmallVec;
 /// function strongly.
 /// Boxed payload for [`KwCallCacheEntry::Simple`] so the enum stays compact
 /// (`<= 24` bytes instead of inlining `SmallVec<[u32; 4]>`).
+///
+/// The whole plan is read in place under the cache's short borrow on every hit
+/// (#3591): nothing is cloned, and the values are bound straight from the
+/// caller's registers into the callee's registers.
 #[derive(Clone)]
 pub struct KwCallSimpleCache {
     pub param_binds_ptr: std::rc::Weak<Vec<pyrust_core::ParamBind>>,
+    /// Positional arguments filling params `0..npos`, a bound method's
+    /// receiver included.
     pub npos: u8,
+    /// Whether the callee prototype can run as a VM trampoline frame (#3591):
+    /// a `Regular` function whose bytecode is non-generator, non-coroutine,
+    /// handler-free and own-cell-free. Keyword-only parameters are allowed,
+    /// because the plan binds every parameter by index.
+    pub trampoline: bool,
     /// One param index per keyword name, in `kwnames` tuple order.
     pub slots: SmallVec<[u32; 4]>,
+    /// The params this call shape leaves unbound, in ascending order, each
+    /// filled from its default on every call (#3591).
+    pub omitted: SmallVec<[u32; 4]>,
 }
 
 /// Boxed payload for [`KwCallCacheEntry::ExSimple`] so the enum stays compact

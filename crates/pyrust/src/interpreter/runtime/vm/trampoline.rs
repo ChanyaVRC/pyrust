@@ -165,6 +165,58 @@ fn vm_tramp_check_gate<'a>(
     Some((callee_code, base))
 }
 
+/// Gate check for a keyword-plan trampoline entry (#3591).
+///
+/// The callee shape was validated once when the call site's keyword plan was
+/// built (`KwCallSimpleCache::trampoline`), and the plan binds every
+/// parameter by index (keyword-only ones included), so only the per-call
+/// conditions of [`vm_tramp_check_gate`] remain: no live dynamic handler
+/// stack, precompiled bytecode, and room in the fixed-capacity arena.
+#[inline(always)]
+fn vm_tramp_kw_gate<'a>(
+    f: &'a pyrust_core::UserFunction,
+    exc_handlers: &ExcHandlersBuf,
+    tramp_arena: &mut Vec<Value>,
+) -> Option<(&'a crate::bytecode::FnCode, usize)> {
+    if !exc_handlers.is_empty() {
+        return None;
+    }
+    let callee_code = f
+        .precompiled_code
+        .as_deref()
+        .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())?;
+    debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
+    debug_assert!(!f.params.iter().any(|p| p.is_args || p.is_kwargs));
+    debug_assert!(!callee_code.is_generator);
+    debug_assert!(!callee_code.is_coroutine);
+    debug_assert!(!callee_code.has_exc_handlers);
+    debug_assert!(!callee_code.has_own_cells());
+    let base = vm_tramp_arena_reserve(callee_code.num_regs as usize, tramp_arena)?;
+    Some((callee_code, base))
+}
+
+/// Base index of a fresh `slots`-register window on the fixed-capacity
+/// `tramp_arena`, or `None` when it would not fit without reallocating
+/// (which would dangle live `RegSlice`s).
+#[inline(always)]
+fn vm_tramp_arena_reserve(slots: usize, tramp_arena: &mut Vec<Value>) -> Option<usize> {
+    if tramp_arena.capacity() == 0 {
+        // Reserve once while no slices are live so later `resize`s never
+        // reallocate (which would dangle saved/active `RegSlice`s across both
+        // this entry and any enclosing nested VM entries).
+        debug_assert!(tramp_arena.is_empty());
+        tramp_arena.reserve_exact(TRAMP_ARENA_CAPACITY);
+    }
+    let base = tramp_arena.len();
+    if base
+        .checked_add(slots)
+        .is_none_or(|end| end > tramp_arena.capacity())
+    {
+        return None;
+    }
+    Some(base)
+}
+
 /// Whether `code`'s zero-cost exception table covers the instruction at
 /// `insn_pc` with a handler (#3571).
 ///
@@ -713,6 +765,260 @@ impl Interpreter {
             return Ok(TrampEnter::Fallback(()));
         };
         self.vm_tramp_try_user_dunder(dst, false, &function, obj, idx, st)
+    }
+
+    /// Keyword-plan trampoline entry (#3591), shared by `Insn::CallKw` and
+    /// `Insn::CallMethodKw`: runs `f` as a trampolined frame when the call
+    /// site's keyword plan ([`crate::bytecode::KwCallSimpleCache`]) matches
+    /// `f`'s prototype and this call's shape.
+    ///
+    /// Binds `recv` (a bound method's receiver) to param 0, the `npos_args`
+    /// positionals in `regs[args_base..]` to the following params, each keyword
+    /// value (the registers right after them) to its plan slot, and each
+    /// omitted param from its default, straight into the arena window. The plan
+    /// is read in place under the cache's short borrow, so a hit clones
+    /// nothing. A missing or non-matching plan, a callee the plan marks
+    /// ineligible, an overridden `__defaults__` / `__kwdefaults__`, or a
+    /// failing gate declines; the native keyword path then fills the plan or
+    /// raises the CPython diagnostic.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn vm_tramp_try_kw_plan(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        dst: u32,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Option<&Rc<RefCell<pyrust_core::PyInstance>>>,
+        args_base: u32,
+        npos_args: usize,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        if f.defaults_override.borrow().is_some() {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let eff_npos = npos_args + usize::from(recv.is_some());
+        let cache = code.kwcall_cache.borrow();
+        let Some(crate::bytecode::KwCallCacheEntry::Simple(plan)) = cache.get(site_pc) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        if !plan.trampoline
+            || plan.npos as usize != eff_npos
+            || plan.param_binds_ptr.as_ptr() != Rc::as_ptr(&f.param_binds)
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some((callee_code, base)) = vm_tramp_kw_gate(f, st.exc_handlers, &mut self.tramp_arena)
+        else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        self.tramp_arena.resize(base + num_regs, Value::unset());
+        let first_arg = usize::from(recv.is_some());
+        if let Some(recv) = recv
+            && let pyrust_core::ParamBind::Reg(r) = f.param_binds[0]
+        {
+            self.tramp_arena[base + r as usize] = Value::py_instance(Rc::clone(recv));
+        }
+        for i in 0..npos_args {
+            let v = match vm_read(st.regs, args_base + i as u32, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[first_arg + i] {
+                self.tramp_arena[base + r as usize] = v;
+            }
+        }
+        let kw_base = args_base + npos_args as u32;
+        for (i, &pi) in plan.slots.iter().enumerate() {
+            let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tramp_arena.truncate(base);
+                    return Ok(TrampEnter::VmErr(e));
+                }
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
+                self.tramp_arena[base + r as usize] = v;
+            }
+        }
+        for &pi in &plan.omitted {
+            // Present for every closure of the prototype the plan was built
+            // for, since no `__defaults__` override is installed; decline
+            // defensively rather than leave the parameter unbound.
+            let Some(default) = &f.params[pi as usize].default else {
+                self.tramp_arena.truncate(base);
+                return Ok(TrampEnter::Fallback(()));
+            };
+            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
+                self.tramp_arena[base + r as usize] = default.clone();
+            }
+        }
+        drop(cache);
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(f));
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            Rc::clone(f),
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Execute an `Insn::CallKw` or `Insn::CallMethodKw` (#3591).
+    ///
+    /// Out of line, behind a single dispatch arm, so the hot loop grows by
+    /// just one call: positional `Insn::Call` / `Insn::CallMethod` measurably
+    /// react to the loop's size.
+    #[inline(never)]
+    fn vm_exec_keyword_call(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        match *insn {
+            crate::bytecode::Insn::CallKw {
+                func,
+                total,
+                nkw,
+                kwnames_idx,
+            } => self.vm_exec_call_kw(code, func, total, nkw, kwnames_idx, st),
+            crate::bytecode::Insn::CallMethodKw(desc_idx) => {
+                self.vm_exec_call_method_kw(code, desc_idx, st)
+            }
+            _ => unreachable!("vm_exec_keyword_call on a non-keyword call"),
+        }
+    }
+
+    /// Execute `Insn::CallKw` (#2382 / #3591): enter a plain Python function
+    /// (or a bound method of one) on the trampoline through the site's
+    /// keyword plan, else run the call natively through `exec_call_kw` and
+    /// report `Fallback` with the result already written to `R[func]`.
+    #[inline(always)]
+    fn vm_exec_call_kw(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func: u32,
+        total: u8,
+        nkw: u8,
+        kwnames_idx: u16,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let pc = *st.pc;
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) == 0
+            && !st.regs[func as usize].is_unset()
+        {
+            // Own the callee: entering the frame swaps out the caller's registers.
+            let callee = st.regs[func as usize].clone();
+            if let Some((f, recv)) = kw_call_user_target(&callee) {
+                let npos_args = usize::from(total - nkw);
+                match self.vm_tramp_try_kw_plan(
+                    code,
+                    pc - 1,
+                    func,
+                    f,
+                    recv,
+                    func + 1,
+                    npos_args,
+                    st,
+                )? {
+                    TrampEnter::Fallback(()) => {}
+                    other => return Ok(other),
+                }
+            }
+        }
+        match self.exec_call_kw(
+            st.regs,
+            code,
+            pc,
+            func,
+            total,
+            nkw,
+            kwnames_idx,
+            *st.num_locals,
+        ) {
+            Ok(v) => {
+                st.regs[func as usize] = v;
+                Ok(TrampEnter::Fallback(()))
+            }
+            Err(e) => Ok(TrampEnter::VmErr(e)),
+        }
+    }
+
+    /// Execute `Insn::CallMethodKw` (#2392 / #3591): resolve the method through
+    /// the site's inline method cache once, enter it on the trampoline through
+    /// the site's keyword plan, else run the call natively through
+    /// `exec_call_method_kw` (handing it the resolution) and report `Fallback`
+    /// with the result already written to `R[dst]`.
+    #[inline(always)]
+    fn vm_exec_call_method_kw(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        desc_idx: crate::bytecode::DescIdx,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let desc = *code.descs[desc_idx as usize].as_call_method_kw();
+        let site_pc = *st.pc - 1;
+        let resolved = code.names.get(desc.name_idx as usize).and_then(|method| {
+            self.resolve_method_cached(st.regs, desc.obj, method, code, site_pc)
+        });
+        if let Some((f, recv)) = &resolved
+            && self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) == 0
+        {
+            let npos_args = usize::from(desc.total - desc.nkw);
+            match self.vm_tramp_try_kw_plan(
+                code,
+                site_pc,
+                desc.dst,
+                f,
+                Some(recv),
+                desc.args_base,
+                npos_args,
+                st,
+            )? {
+                TrampEnter::Fallback(()) => {}
+                other => return Ok(other),
+            }
+        }
+        match self.exec_call_method_kw(
+            st.regs,
+            *st.num_locals,
+            desc.obj,
+            desc.name_idx,
+            desc.args_base,
+            desc.total,
+            desc.nkw,
+            desc.kwnames_idx,
+            resolved,
+            code,
+            site_pc,
+        ) {
+            Ok(v) => {
+                st.regs[desc.dst as usize] = v;
+                Ok(TrampEnter::Fallback(()))
+            }
+            Err(e) => Ok(TrampEnter::VmErr(e)),
+        }
     }
 
     /// Execute `Insn::CallMemo`, probing the memo cache and entering the VM

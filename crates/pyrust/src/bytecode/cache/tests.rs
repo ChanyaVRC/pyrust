@@ -380,7 +380,9 @@ fn cache_weak_identities_keep_dropped_allocations_reserved_against_aba() {
     let kw_entry = KwCallCacheEntry::Simple(Box::new(KwCallSimpleCache {
         param_binds_ptr: Rc::downgrade(&binds),
         npos: 0,
+        trampoline: false,
         slots: smallvec::SmallVec::new(),
+        omitted: smallvec::SmallVec::new(),
     }));
     let old_binds_ptr = Rc::as_ptr(&binds);
     drop(binds);

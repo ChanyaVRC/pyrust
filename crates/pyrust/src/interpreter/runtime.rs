@@ -415,10 +415,11 @@ mod execution {
         BuiltinCallProbe, BuiltinVectorcallDispatch, LoopFastOutcome, MemoCallProbe,
         PositionalCallCacheProbe, UserDunderSite, advance_loop_fast_state, build_string_fast,
         dict_reserve_hint, fill_user_dunder_cache, iter_slot_is_indexed_sequence,
-        iter_slot_is_int_range, iter_slot_is_int_range_exact, list_reserve_hint,
-        probe_user_dunder_cache, try_builtin_sequence_len, try_constant_compare_fast,
-        try_indexed_sequence_int_element, try_inline_leaf_binop, try_integer_compare_fast,
-        try_scalar_truthiness_fast, try_tagged_int_unary, value_is_builtin_len,
+        iter_slot_is_int_range, iter_slot_is_int_range_exact, kw_call_user_target,
+        list_reserve_hint, probe_user_dunder_cache, try_builtin_sequence_len,
+        try_constant_compare_fast, try_indexed_sequence_int_element, try_inline_leaf_binop,
+        try_integer_compare_fast, try_scalar_truthiness_fast, try_tagged_int_unary,
+        value_is_builtin_len,
     };
     use super::{
         CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCell, Interpreter,

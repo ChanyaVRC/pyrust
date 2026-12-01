@@ -117,4 +117,58 @@ impl Interpreter {
         }
         Some(slots)
     }
+
+    /// Build the per-site plan for a keyword call (`Insn::CallKw` /
+    /// `Insn::CallMethodKw`) to `function` with `npos` positionals (a bound
+    /// method's receiver included) and the keyword names `kwnames` (#2382 /
+    /// #3591). `None` when the call is not simple (see
+    /// [`Self::kwcall_resolve_simple`]).
+    ///
+    /// Besides the keyword slots, the plan records which params stay unbound
+    /// (each filled from its default on every call) and whether the callee can
+    /// run as a VM trampoline frame, so a cache hit needs no per-call scan.
+    pub(super) fn kwcall_simple_plan(
+        function: &Rc<UserFunction>,
+        npos: usize,
+        kwnames: &[Value],
+    ) -> Option<crate::bytecode::KwCallSimpleCache> {
+        let npos_u8 = u8::try_from(npos).ok()?;
+        let slots = Self::kwcall_resolve_simple(function, npos, kwnames)?;
+        let omitted = (npos..function.params.len())
+            .map(|pi| pi as u32)
+            .filter(|pi| !slots.contains(pi))
+            .collect();
+        Some(crate::bytecode::KwCallSimpleCache {
+            param_binds_ptr: Rc::downgrade(&function.param_binds),
+            npos: npos_u8,
+            trampoline: Self::kwcall_trampoline_eligible(function),
+            slots,
+            omitted,
+        })
+    }
+
+    /// Whether a simple keyword call to `function` may run as a VM trampoline
+    /// frame (#3591): the positional trampoline's callee rules
+    /// (`UserFunction::trampoline_arity`) minus the keyword-only exclusion,
+    /// since a keyword plan binds every parameter by index. No parameter may
+    /// bind to a cell (the trampoline frame has no own cells).
+    fn kwcall_trampoline_eligible(function: &UserFunction) -> bool {
+        matches!(function.kind, pyrust_core::UserFunctionKind::Regular)
+            && function.params.len() < usize::from(UserFunction::TRAMPOLINE_INELIGIBLE)
+            && !function.params.iter().any(|p| p.is_args || p.is_kwargs)
+            && !function
+                .param_binds
+                .iter()
+                .any(|b| matches!(b, pyrust_core::ParamBind::Cell(_)))
+            && function
+                .precompiled_code
+                .as_deref()
+                .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+                .is_some_and(|code| {
+                    !code.is_generator
+                        && !code.is_coroutine
+                        && !code.has_exc_handlers
+                        && !code.has_own_cells()
+                })
+    }
 }

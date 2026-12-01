@@ -91,24 +91,7 @@ impl Interpreter {
                 self.delete_module_global_binding(code, *name_idx)?;
             }
 
-            // ── Keyword / splat calls ────────────────────────────────────
-            Insn::CallKw {
-                func,
-                total,
-                nkw,
-                kwnames_idx,
-            } => {
-                regs[*func as usize] = self.exec_call_kw(
-                    regs,
-                    code,
-                    pc,
-                    *func,
-                    *total,
-                    *nkw,
-                    *kwnames_idx,
-                    num_locals,
-                )?;
-            }
+            // ── Splat calls (keyword calls are hot arms, #3591) ──────────
             Insn::CallExArgs(desc_idx) => {
                 let desc = code.descs[*desc_idx as usize].as_call_ex_args();
                 regs[desc.func as usize] = if desc.args_splat == crate::bytecode::NO_ARGS_SPLAT {
@@ -146,22 +129,6 @@ impl Interpreter {
                     desc.name_idx,
                     desc.pos_list,
                     desc.kw_dict,
-                    code,
-                    pc - 1,
-                )?;
-            }
-            Insn::CallMethodKw(desc_idx) => {
-                let desc = code.descs[*desc_idx as usize].as_call_method_kw();
-                regs[desc.dst as usize] = self.exec_call_method_kw(
-                    regs,
-                    num_locals,
-                    desc.dst,
-                    desc.obj,
-                    desc.name_idx,
-                    desc.args_base,
-                    desc.total,
-                    desc.nkw,
-                    desc.kwnames_idx,
                     code,
                     pc - 1,
                 )?;
