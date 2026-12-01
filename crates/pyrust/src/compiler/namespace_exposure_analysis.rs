@@ -43,7 +43,7 @@ fn stmt_may_expose_module_namespace(stmt: &Stmt) -> bool {
 
     match stmt {
         Stmt::Import { names } => import_may_expose_module_namespace(names),
-        Stmt::ImportFrom { module, names } => {
+        Stmt::ImportFrom { module, names, .. } => {
             import_from_may_expose_module_namespace(module, names)
         }
         Stmt::Def { body, .. } | Stmt::Class { body, .. } | Stmt::With { body, .. } => {

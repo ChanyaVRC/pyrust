@@ -130,7 +130,7 @@ fn collect_transitive_free_vars_in_stmt(stmt: &Stmt, uses: &mut HashSet<String>)
             });
             collect_transitive_free_vars_in_expr(expr, uses);
         }
-        Stmt::Return(Some(e)) => collect_transitive_free_vars_in_expr(e, uses),
+        Stmt::Return(Some(e), _) => collect_transitive_free_vars_in_expr(e, uses),
         Stmt::Expr(e) => collect_transitive_free_vars_in_expr(e, uses),
         Stmt::If {
             branches,
@@ -252,14 +252,14 @@ fn collect_transitive_free_vars_in_stmt(stmt: &Stmt, uses: &mut HashSet<String>)
                 collect_free_var_reads_in_expr(expr, uses);
             });
         }
-        Stmt::Return(None)
+        Stmt::Return(None, _)
         | Stmt::Import { .. }
         | Stmt::ImportFrom { .. }
-        | Stmt::Global(_)
-        | Stmt::Nonlocal(_)
+        | Stmt::Global(..)
+        | Stmt::Nonlocal(..)
         | Stmt::Pass
-        | Stmt::Break
-        | Stmt::Continue
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
         | Stmt::Raise { expr: None, .. } => {}
     }
 }

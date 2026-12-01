@@ -56,6 +56,7 @@ pub(crate) fn incomplete_input_error(source: &str, filename: &str) -> PyError {
             end_lineno: Some(lineno),
             end_offset: Some(width + 1),
             pending: None,
+            symtable: false,
         },
     )))
 }
@@ -214,6 +215,10 @@ fn probe_parse_error(
     let pyrust_core::PyErrorKind::Syntax(info) = error.kind() else {
         return InputState::Invalid;
     };
+    // A compiler-stage error (#3434) is never cut-off input.
+    if info.pending == Some(pyrust_core::SyntaxErrorPending::Compile) {
+        return InputState::Invalid;
+    }
     if info.msg.ends_with("was never closed") {
         return InputState::Incomplete;
     }
@@ -468,6 +473,7 @@ pub(crate) fn unclosed_block_error(source: &str, filename: &str) -> PyError {
             end_lineno: Some(lineno),
             end_offset: Some(0),
             pending: None,
+            symtable: false,
         },
     )))
 }

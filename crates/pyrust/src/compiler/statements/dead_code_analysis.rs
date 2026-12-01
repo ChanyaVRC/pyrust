@@ -14,32 +14,40 @@ impl Compiler {
             // their child expressions (for example, `return await x` at module
             // scope is first and foremost a return outside a function).
             match stmt {
-                Stmt::Break if !in_loop => {
-                    self.set_syntax_error("'break' outside loop");
+                Stmt::Break(span) if !in_loop => {
+                    self.set_syntax_error_at("'break' outside loop", *span);
                 }
-                Stmt::Continue if !in_loop => {
-                    self.set_syntax_error("'continue' not properly in loop");
+                Stmt::Continue(span) if !in_loop => {
+                    self.set_syntax_error_at("'continue' not properly in loop", *span);
                 }
-                Stmt::Return(_) if !self.is_function_scope => {
-                    self.set_syntax_error("'return' outside function");
+                Stmt::Return(_, span) if !self.is_function_scope => {
+                    self.set_syntax_error_at("'return' outside function", *span);
                 }
-                Stmt::Return(Some(_)) if self.is_async_generator_fn => {
-                    self.set_syntax_error("'return' with value in async generator");
+                Stmt::Return(Some(_), span) if self.is_async_generator_fn => {
+                    self.set_syntax_error_at("'return' with value in async generator", *span);
                 }
-                Stmt::Nonlocal(_) if !self.is_function_scope && !self.is_class_body => {
-                    self.set_syntax_error("nonlocal declaration not allowed at module level");
+                Stmt::Nonlocal(_, span) if !self.is_function_scope && !self.is_class_body => {
+                    self.set_symtable_error_at(
+                        "nonlocal declaration not allowed at module level",
+                        *span,
+                    );
                 }
-                Stmt::For { is_async: true, .. }
-                    if (!self.is_function_scope && !self.allow_top_level_await)
-                        || (self.is_function_scope && !self.is_async_function) =>
+                Stmt::For {
+                    async_span: Some(span),
+                    ..
+                } if (!self.is_function_scope && !self.allow_top_level_await)
+                    || (self.is_function_scope && !self.is_async_function) =>
                 {
-                    self.set_syntax_error("'async for' outside async function");
+                    self.set_syntax_error_at("'async for' outside async function", **span);
                 }
-                Stmt::With { is_async: true, .. }
-                    if (!self.is_function_scope && !self.allow_top_level_await)
-                        || (self.is_function_scope && !self.is_async_function) =>
+                Stmt::With {
+                    is_async: true,
+                    span,
+                    ..
+                } if (!self.is_function_scope && !self.allow_top_level_await)
+                    || (self.is_function_scope && !self.is_async_function) =>
                 {
-                    self.set_syntax_error("'async with' outside async function");
+                    self.set_syntax_error_at("'async with' outside async function", *span);
                 }
                 _ => {}
             }
@@ -203,32 +211,47 @@ impl Compiler {
             return;
         }
         match expr {
-            Expr::Yield { value, .. } => {
+            Expr::Yield {
+                value,
+                span,
+                lineno,
+            } => {
+                let span = crate::ast::SrcSpan::from_caret(*span, *lineno);
                 if !self.is_function_scope {
-                    self.set_syntax_error("'yield' outside function");
+                    self.set_syntax_error_at("'yield' outside function", span);
                 } else if let Some(value) = value {
                     self.check_dead_expr(value);
                 }
             }
-            Expr::YieldFrom { expr: value, .. } => {
+            Expr::YieldFrom {
+                expr: value,
+                span,
+                lineno,
+            } => {
+                let span = crate::ast::SrcSpan::from_caret(*span, *lineno);
                 if !self.is_function_scope {
-                    self.set_syntax_error("'yield' outside function");
+                    self.set_syntax_error_at("'yield' outside function", span);
                 } else if self.is_async_function {
-                    self.set_syntax_error("'yield from' inside async function");
+                    self.set_syntax_error_at("'yield from' inside async function", span);
                 } else {
                     self.check_dead_expr(value);
                 }
             }
-            Expr::Await { expr: value, .. } => {
+            Expr::Await {
+                expr: value,
+                span,
+                lineno,
+            } => {
+                let span = crate::ast::SrcSpan::from_caret(*span, *lineno);
                 if !self.is_function_scope {
                     if self.allow_top_level_await {
                         self.saw_top_level_await = true;
                         self.check_dead_expr(value);
                     } else {
-                        self.set_syntax_error("'await' outside function");
+                        self.set_syntax_error_at("'await' outside function", span);
                     }
                 } else if !self.is_async_function {
-                    self.set_syntax_error("'await' outside async function");
+                    self.set_syntax_error_at("'await' outside async function", span);
                 } else {
                     self.check_dead_expr(value);
                 }
@@ -343,19 +366,27 @@ impl Compiler {
                 self.is_async_function = saved_is_async_function;
                 self.is_class_body = saved_is_class_body;
             }
-            Expr::ListComp { elt, clauses, .. } => {
-                self.check_dead_comprehension(&[elt], clauses, "list comprehension", true);
+            Expr::ListComp { elt, clauses, span } => {
+                self.check_dead_comprehension(&[elt], clauses, "list comprehension", Some(*span));
             }
-            Expr::SetComp { elt, clauses, .. } => {
-                self.check_dead_comprehension(&[elt], clauses, "set comprehension", true);
+            Expr::SetComp { elt, clauses, span } => {
+                self.check_dead_comprehension(&[elt], clauses, "set comprehension", Some(*span));
             }
             Expr::DictComp {
-                key, val, clauses, ..
+                key,
+                val,
+                clauses,
+                span,
             } => {
-                self.check_dead_comprehension(&[key, val], clauses, "dict comprehension", true);
+                self.check_dead_comprehension(
+                    &[key, val],
+                    clauses,
+                    "dict comprehension",
+                    Some(*span),
+                );
             }
             Expr::GenExp { elt, clauses, .. } => {
-                self.check_dead_comprehension(&[elt], clauses, "generator expression", false);
+                self.check_dead_comprehension(&[elt], clauses, "generator expression", None);
             }
             Expr::Var(_, _)
             | Expr::Int(_)
@@ -390,7 +421,9 @@ impl Compiler {
         result_exprs: &[&Expr],
         clauses: &[crate::ast::CompClause],
         kind: &str,
-        collection_requires_async_parent: bool,
+        // `Some` (the PEP 657 anchor) for a collection comprehension, which
+        // needs an async parent to run an async body; `None` for a genexp.
+        collection_span: Option<Option<crate::ast::CaretSpan>>,
     ) {
         let Some((outermost, _)) = clauses.split_first() else {
             self.set_syntax_error(&format!("{kind} requires at least one clause"));
@@ -406,8 +439,14 @@ impl Compiler {
             self.set_syntax_error(&message);
             return;
         }
-        if collection_requires_async_parent && is_async && !self.is_async_function {
-            self.set_syntax_error("asynchronous comprehension outside of an asynchronous function");
+        if let Some(span) = collection_span
+            && is_async
+            && !self.is_async_function
+        {
+            self.set_syntax_error_at(
+                "asynchronous comprehension outside of an asynchronous function",
+                crate::ast::SrcSpan::from_comprehension(span, outermost.for_lineno),
+            );
             return;
         }
 

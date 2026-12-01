@@ -219,7 +219,7 @@ fn reduction_yield(flag: Expr, payload: Expr, lineno: u32) -> Stmt {
 fn reduction_finish(result: Expr, lineno: u32) -> Vec<Stmt> {
     vec![
         reduction_yield(Expr::Bool(true), result, lineno),
-        Stmt::Return(None),
+        Stmt::Return(None, crate::ast::SrcSpan::UNKNOWN),
     ]
 }
 
@@ -250,7 +250,7 @@ fn reduction_protected(step: Vec<Stmt>, lineno: u32) -> Stmt {
             span: None,
         },
         reduction_yield(Expr::Bool(false), exc(), lineno),
-        Stmt::Return(None),
+        Stmt::Return(None, crate::ast::SrcSpan::UNKNOWN),
     ];
     Stmt::Try {
         body: step,

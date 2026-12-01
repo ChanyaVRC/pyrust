@@ -354,7 +354,7 @@ fn source_future_flags(program: &[crate::ast::Stmt]) -> i64 {
         rest = tail;
     }
     for stmt in rest {
-        let crate::ast::Stmt::ImportFrom { module, names } = stmt else {
+        let crate::ast::Stmt::ImportFrom { module, names, .. } = stmt else {
             break;
         };
         if *module != future {

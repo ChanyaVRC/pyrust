@@ -210,7 +210,8 @@ impl Interpreter {
                             optimize: self.compile_optimize_level(),
                             allow_top_level_await: false,
                         },
-                    )?;
+                    )
+                    .map_err(|e| resolve_compile_error(e, source))?;
                     Rc::new(crate::optimizer::optimize(c))
                 };
                 let num_regs = code.num_regs as usize;
@@ -242,6 +243,7 @@ impl Interpreter {
                 // Explicit globals dict: seed a fresh env from the dict, run,
                 // then write all new/changed names back to the dict.
                 self.exec_in_dict_env(&program, &linenos, filename, gdict, locals_dict)
+                    .map_err(|e| resolve_compile_error(e, source))
             }
         }
     }
@@ -275,7 +277,8 @@ impl Interpreter {
                     optimize: self.compile_optimize_level(),
                     allow_top_level_await: false,
                 },
-            )?;
+            )
+            .map_err(|e| resolve_compile_error(e, source))?;
             Rc::new(crate::optimizer::optimize(c))
         };
         match globals_dict {

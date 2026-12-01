@@ -49,7 +49,7 @@ fn collect_local_names_from_block(
                     names.insert(name.to_string());
                 }
             }
-            Stmt::Global(_) | Stmt::Nonlocal(_) => {}
+            Stmt::Global(..) | Stmt::Nonlocal(..) => {}
             Stmt::Import {
                 names: import_names,
             } => {
@@ -86,6 +86,7 @@ fn collect_local_names_from_block(
                 name,
                 annotation,
                 value,
+                ..
             } => {
                 // Both `x: T = v` (value = Some) and `x: T` (value = None) declare
                 // a local slot.  At function scope the bare form causes UnboundLocalError
@@ -153,15 +154,15 @@ fn collect_local_names_from_block(
                     collect_delete_target_names(expr, names, global_names, nonlocal_names);
                 }
             }
-            Stmt::Break | Stmt::Continue | Stmt::Pass => {}
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pass => {}
             // Walk expressions for walrus operator targets.
             Stmt::Expr(e) => {
                 collect_walrus_targets_in_expr(e, names, global_names, nonlocal_names);
             }
-            Stmt::Return(Some(e)) => {
+            Stmt::Return(Some(e), _) => {
                 collect_walrus_targets_in_expr(e, names, global_names, nonlocal_names);
             }
-            Stmt::Return(None) => {}
+            Stmt::Return(None, _) => {}
             Stmt::Assert { test, msg } => {
                 collect_walrus_targets_in_expr(test, names, global_names, nonlocal_names);
                 if let Some(m) = msg {

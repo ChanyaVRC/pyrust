@@ -97,6 +97,7 @@ impl Parser {
                         name: *name,
                         annotation,
                         value: Some(rhs),
+                        span: self.src_span_from(group_start),
                     }]);
                 }
                 return Ok(vec![lhs_to_assign_stmt(&targets[0], rhs)?]);
@@ -116,6 +117,7 @@ impl Parser {
                     name: *name,
                     annotation,
                     value: None,
+                    span: self.src_span_from(group_start),
                 }]);
             }
             return Ok(vec![Stmt::Pass]);
@@ -126,14 +128,18 @@ impl Parser {
             // Validate starred flags on the first target group.
             let star_count = starred_flags.iter().filter(|&&s| s).count();
             if star_count > 1 {
-                return Err(PyError::parse(
-                    "multiple starred expressions in assignment".to_string(),
+                return Err(self.compile_stage_error(
+                    "multiple starred expressions in assignment",
+                    group_start,
+                    false,
                 ));
             }
             // Standalone `*a = x` is invalid, but `*a, = x` (trailing comma) is valid.
             if star_count == 1 && targets.len() == 1 && !had_comma {
-                return Err(PyError::parse(
-                    "starred assignment target must be in a list or tuple".to_string(),
+                return Err(self.compile_stage_error(
+                    "starred assignment target must be in a list or tuple",
+                    group_start,
+                    false,
                 ));
             }
 
@@ -193,13 +199,17 @@ impl Parser {
                     // Another `=` follows — this group is another target list.
                     let star_count = next_flags.iter().filter(|&&s| s).count();
                     if star_count > 1 {
-                        return Err(PyError::parse(
-                            "multiple starred expressions in assignment".to_string(),
+                        return Err(self.compile_stage_error(
+                            "multiple starred expressions in assignment",
+                            next_start,
+                            false,
                         ));
                     }
                     if star_count == 1 && next_items.len() == 1 && !next_had_comma {
-                        return Err(PyError::parse(
-                            "starred assignment target must be in a list or tuple".to_string(),
+                        return Err(self.compile_stage_error(
+                            "starred assignment target must be in a list or tuple",
+                            next_start,
+                            false,
                         ));
                     }
                     target_groups.push((next_items, next_flags, next_had_comma));
@@ -210,9 +220,11 @@ impl Parser {
                 // No more `=`: this last group is the RHS.  Stars are not
                 // permitted in the RHS expression.
                 if next_flags.iter().any(|&s| s) {
-                    return Err(PyError::parse(
-                        "can't use starred expression here".to_string(),
-                    ));
+                    const MSG: &str = "can't use starred expression here";
+                    if next_items.len() == 1 && !next_had_comma {
+                        return Err(self.compile_stage_error(MSG, next_start, false));
+                    }
+                    return Err(PyError::parse(MSG.to_string()));
                 }
                 rhs = if next_items.len() == 1 && !next_had_comma {
                     next_items.into_iter().next().unwrap()
@@ -271,9 +283,11 @@ impl Parser {
 
         // Starred item outside assignment is invalid
         if starred_flags.iter().any(|&s| s) {
-            return Err(PyError::parse(
-                "can't use starred expression here".to_string(),
-            ));
+            const MSG: &str = "can't use starred expression here";
+            if targets.len() == 1 && !had_comma {
+                return Err(self.compile_stage_error(MSG, group_start, false));
+            }
+            return Err(PyError::parse(MSG.to_string()));
         }
 
         // Plain expression statement
@@ -355,6 +369,8 @@ impl Parser {
 
     fn parse_params(&mut self) -> Result<Vec<FunctionParam>> {
         let mut params = Vec::new();
+        // Token index of each parameter name, to locate a duplicate (#3434).
+        let mut name_pos: Vec<usize> = Vec::new();
         let mut seen_default = false;
         let mut seen_args = false;
         let mut seen_kwargs = false;
@@ -398,6 +414,7 @@ impl Parser {
                     ));
                 }
                 self.bump();
+                name_pos.push(self.pos);
                 let name = self.expect_ident("kwargs parameter name")?;
                 // **kwargs can have an annotation in theory but it is very rare
                 // and CPython does include it in __annotations__; retain it.
@@ -440,6 +457,7 @@ impl Parser {
                     // bare * separator: keyword-only params must follow
                     bare_star_pos = Some(star_pos);
                 } else {
+                    name_pos.push(self.pos);
                     let name = self.expect_ident("args parameter name")?;
                     // *args can have an annotation, including a PEP 646 starred
                     // annotation (`*args: *Ts`), which is only valid on varargs.
@@ -469,6 +487,7 @@ impl Parser {
                 match self.current().cloned() {
                     Some(Token::Ident(name)) => {
                         let param_start = self.pos;
+                        name_pos.push(param_start);
                         self.bump();
                         // Optional annotation
                         let annotation = if self.is(&Token::Colon) {
@@ -540,7 +559,7 @@ impl Parser {
             }
         }
 
-        check_duplicate_params(&params)?;
+        self.check_duplicate_params(&params, &name_pos)?;
         Ok(params)
     }
 
@@ -604,15 +623,17 @@ impl Parser {
     }
 
     fn parse_global(&mut self) -> Result<Stmt> {
+        let start = self.pos;
         self.expect(&Token::Global)?;
         let names = self.parse_name_list("global")?;
-        Ok(Stmt::Global(names))
+        Ok(Stmt::Global(names, self.src_span_from(start)))
     }
 
     fn parse_nonlocal(&mut self) -> Result<Stmt> {
+        let start = self.pos;
         self.expect(&Token::Nonlocal)?;
         let names = self.parse_name_list("nonlocal")?;
-        Ok(Stmt::Nonlocal(names))
+        Ok(Stmt::Nonlocal(names, self.src_span_from(start)))
     }
 
     fn parse_name_list(&mut self, ctx: &str) -> Result<Vec<pyrust_core::Symbol>> {

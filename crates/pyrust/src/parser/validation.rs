@@ -8,11 +8,11 @@ fn check_except_star_body(body: &[Stmt], in_loop: bool) -> Result<()> {
     const MSG: &str = "'break', 'continue' and 'return' cannot appear in an except* block";
     for stmt in body {
         match stmt {
-            Stmt::Return(_) => return Err(PyError::parse(MSG.to_string())),
-            Stmt::Break | Stmt::Continue if !in_loop => {
+            Stmt::Return(..) => return Err(PyError::parse(MSG.to_string())),
+            Stmt::Break(_) | Stmt::Continue(_) if !in_loop => {
                 return Err(PyError::parse(MSG.to_string()));
             }
-            Stmt::Break | Stmt::Continue => {}
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             // New scopes: control flow inside them is independent.
             Stmt::Def { .. } | Stmt::Class { .. } | Stmt::TypeAlias { .. } => {}
             Stmt::If {

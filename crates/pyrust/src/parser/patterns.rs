@@ -31,6 +31,7 @@ impl Parser {
         }
         let mut params: Vec<TypeParam> = Vec::new();
         loop {
+            let param_start = self.pos;
             let (kind, param_name) = match self.current() {
                 None | Some(Token::Eof) => {
                     return Err(PyError::parse(format!(
@@ -57,12 +58,6 @@ impl Parser {
                     )));
                 }
             };
-
-            if params.iter().any(|p| p.name == param_name) {
-                return Err(PyError::parse(format!(
-                    "duplicate type parameter '{param_name}'"
-                )));
-            }
 
             // Optional bound/constraints: `: expr`.  CPython 3.12 allows a bound
             // or constraints tuple ONLY on `TypeVar`, rejecting both on
@@ -100,6 +95,16 @@ impl Parser {
             } else {
                 None
             };
+
+            // CPython's symtable reports a duplicate on the whole repeated
+            // parameter, bound included (#3434).
+            if params.iter().any(|p| p.name == param_name) {
+                return Err(self.compile_stage_error(
+                    &format!("duplicate type parameter '{param_name}'"),
+                    param_start,
+                    true,
+                ));
+            }
 
             params.push(TypeParam {
                 name: param_name,

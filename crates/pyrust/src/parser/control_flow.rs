@@ -47,6 +47,8 @@ impl Parser {
     }
 
     fn parse_for(&mut self, is_async: bool) -> Result<Stmt> {
+        // An `async for` starts at the already-consumed `async`.
+        let start = self.pos.saturating_sub(usize::from(is_async));
         self.expect(&Token::For)?;
         // Parse possibly-tuple target, supporting starred items like `for a, *b in ...`
         let target = self.parse_for_target()?;
@@ -62,7 +64,7 @@ impl Parser {
             else_branch,
             body_linenos,
             else_linenos,
-            is_async,
+            async_span: is_async.then(|| Box::new(self.src_span_from(start))),
         })
     }
 
@@ -70,13 +72,16 @@ impl Parser {
     /// a parenthesized tuple target like `(x, y)`, or a starred-name target
     /// like `a, *b, c`.
     fn parse_for_target(&mut self) -> Result<AssignTarget> {
+        let start = self.pos;
         // Parse the first item (may be starred, a bare name, or a parenthesized tuple)
         let (first, first_starred) = self.parse_for_target_item()?;
 
         if !self.is(&Token::Comma) {
             if first_starred {
-                return Err(PyError::parse(
-                    "starred assignment target must be in a list or tuple".to_string(),
+                return Err(self.compile_stage_error(
+                    "starred assignment target must be in a list or tuple",
+                    start,
+                    false,
                 ));
             }
             return Ok(first);
@@ -99,15 +104,18 @@ impl Parser {
             let (item, is_starred) = self.parse_for_target_item()?;
             if is_starred {
                 star_count += 1;
-                if star_count > 1 {
-                    return Err(PyError::parse(
-                        "multiple starred expressions in assignment".to_string(),
-                    ));
-                }
                 items.push(AssignTarget::Starred(Box::new(item)));
             } else {
                 items.push(item);
             }
+        }
+        // CPython's compiler reports this on the whole target (#3434).
+        if star_count > 1 {
+            return Err(self.compile_stage_error(
+                "multiple starred expressions in assignment",
+                start,
+                false,
+            ));
         }
         Ok(AssignTarget::Tuple(items))
     }
@@ -185,6 +193,7 @@ impl Parser {
     }
 
     fn parse_import_from(&mut self) -> Result<Stmt> {
+        let start = self.pos;
         self.expect(&Token::From)?;
         // Count leading dots for relative imports: `from . import x`,
         // `from .. import x`, `from .pkg import x`, etc.
@@ -241,7 +250,11 @@ impl Parser {
                 self.expect(&Token::RParen)?;
             }
         }
-        Ok(Stmt::ImportFrom { module, names })
+        Ok(Stmt::ImportFrom {
+            module,
+            names,
+            span: self.src_span_from(start),
+        })
     }
 
     fn parse_try(&mut self) -> Result<Stmt> {
@@ -403,6 +416,8 @@ impl Parser {
     }
 
     fn parse_with(&mut self, is_async: bool) -> Result<Stmt> {
+        // An `async with` starts at the already-consumed `async`.
+        let start = self.pos.saturating_sub(usize::from(is_async));
         self.expect(&Token::With)?;
         let mut items = Vec::new();
 
@@ -457,6 +472,7 @@ impl Parser {
             body,
             body_linenos,
             is_async,
+            span: self.src_span_from(start),
         })
     }
 

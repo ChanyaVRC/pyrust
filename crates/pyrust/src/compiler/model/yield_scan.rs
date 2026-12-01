@@ -62,13 +62,13 @@ fn stmt_contains_yield(stmt: &Stmt) -> bool {
         | Stmt::SliceAssign { .. }
         | Stmt::AugAssign { .. }
         | Stmt::Expr(_)
-        | Stmt::Global(_)
-        | Stmt::Nonlocal(_)
+        | Stmt::Global(..)
+        | Stmt::Nonlocal(..)
         | Stmt::Import { .. }
         | Stmt::ImportFrom { .. }
-        | Stmt::Return(_)
-        | Stmt::Break
-        | Stmt::Continue
+        | Stmt::Return(..)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
         | Stmt::Pass
         | Stmt::Raise { .. }
         | Stmt::Delete(_)

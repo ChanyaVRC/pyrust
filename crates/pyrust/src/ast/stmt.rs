@@ -1,4 +1,4 @@
-use super::{AssignTarget, BinaryOp, CaretSpan, Expr, FunctionParam, MatchArm, Symbol};
+use super::{AssignTarget, BinaryOp, CaretSpan, Expr, FunctionParam, MatchArm, SrcSpan, Symbol};
 
 /// The syntactic kind of a PEP 695 type parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +55,9 @@ pub enum Stmt {
         name: Symbol,
         annotation: Expr,
         value: Option<Expr>,
+        /// The whole statement (#3434): CPython reports `annotated name .. can't
+        /// be global` here when the declaration comes first.
+        span: SrcSpan,
     },
     AttrAssign {
         target: Expr,
@@ -131,8 +134,10 @@ pub enum Stmt {
         /// parameter's name and optional bound/constraint clause.
         type_params: Vec<TypeParam>,
     },
-    Global(Vec<Symbol>),
-    Nonlocal(Vec<Symbol>),
+    /// The span covers the whole statement, where CPython's symtable
+    /// reports declaration conflicts (#3434).
+    Global(Vec<Symbol>, SrcSpan),
+    Nonlocal(Vec<Symbol>, SrcSpan),
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_branch: Option<Vec<Stmt>>,
@@ -162,9 +167,12 @@ pub enum Stmt {
         body_linenos: Vec<u32>,
         /// Per-statement 1-based line numbers for the else body.
         else_linenos: Vec<u32>,
-        /// Whether this is an `async for` (drives the async-iterator protocol
-        /// `__aiter__` / `await __anext__()`).  Only valid inside an `async def`.
-        is_async: bool,
+        /// `Some` for an `async for` (drives the async-iterator protocol
+        /// `__aiter__` / `await __anext__()`), which is only valid inside an
+        /// `async def`.  It holds the whole statement, body included, where
+        /// CPython reports one out of place (#3434); boxed so that `Stmt` does
+        /// not grow for the common synchronous loop.
+        async_span: Option<Box<SrcSpan>>,
     },
     Try {
         body: Vec<Stmt>,
@@ -195,10 +203,14 @@ pub enum Stmt {
     ImportFrom {
         module: Symbol,
         names: Vec<(Symbol, Option<Symbol>)>,
+        /// The whole statement (#3434); a `*` import ends with the `*`.
+        span: SrcSpan,
     },
-    Return(Option<Expr>),
-    Break,
-    Continue,
+    /// The spans of `return` / `break` / `continue` cover the whole statement,
+    /// where CPython's compiler reports them out of place (#3434).
+    Return(Option<Expr>, SrcSpan),
+    Break(SrcSpan),
+    Continue(SrcSpan),
     Pass,
     Delete(Vec<Expr>),
     Assert {
@@ -213,6 +225,8 @@ pub enum Stmt {
         /// Whether this is an `async with` (drives `await __aenter__()` /
         /// `await __aexit__(...)`).  Only valid inside an `async def`.
         is_async: bool,
+        /// The whole statement, body included (#3434).
+        span: SrcSpan,
     },
     Match {
         subject: Expr,
@@ -386,7 +400,7 @@ impl Stmt {
                     visitor(cause);
                 }
             }
-            Stmt::Return(value) => {
+            Stmt::Return(value, _) => {
                 if let Some(value) = value {
                     visitor(value);
                 }
@@ -422,12 +436,12 @@ impl Stmt {
             // A PEP 695 alias value is evaluated lazily in its annotation
             // scope when `__value__` is first read.
             Stmt::TypeAlias { .. } => {}
-            Stmt::Global(_)
-            | Stmt::Nonlocal(_)
+            Stmt::Global(..)
+            | Stmt::Nonlocal(..)
             | Stmt::Import { .. }
             | Stmt::ImportFrom { .. }
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Pass => {}
         }
     }
