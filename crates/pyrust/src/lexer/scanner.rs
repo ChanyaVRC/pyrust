@@ -51,6 +51,14 @@ pub struct Lexer {
     /// Start column of the token about to be emitted (issue #2426).  Set at the
     /// single per-token dispatch point in `lex_line_tokens`; read by `emit`.
     cur_col: u32,
+    /// 1-based line number of line 1 of the source slice being lexed (`1` for
+    /// top-level source; the replacement field's start line when lexing an
+    /// f-string expression, or `0` when no outer line info is available).
+    base_line: u32,
+    /// 0-based column offset of line 1 of the source slice in the enclosing
+    /// source (`0` for top-level source; the column right after `{` for an
+    /// f-string expression).  Applied only on line 1 (`line_start_pos == 0`).
+    first_line_col_offset: u32,
     /// Pending compile-time `SyntaxWarning` entries `(1-based lineno, message)`
     /// collected during lexing (e.g. invalid escape sequences in string/bytes
     /// literals, matching CPython 3.12).
@@ -86,6 +94,8 @@ impl Lexer {
             line: 1,
             line_start_pos: 0,
             cur_col: 0,
+            base_line: 1,
+            first_line_col_offset: 0,
             warnings: Vec::new(),
         };
         lexer.lex_source_inner(src, false)?;
@@ -96,15 +106,33 @@ impl Lexer {
     /// Python suppresses `NEWLINE` / `INDENT` / `DEDENT` tokens (just like inside
     /// `(...)`) while still tracking physical line numbers across newlines
     /// (PEP 701 / issue #2587).
+    #[allow(dead_code)]
     pub fn new_fstring_expr(src: &str) -> Result<Self> {
+        Self::new_fstring_expr_at(src, 0, 0)
+    }
+
+    /// Like [`Lexer::new_fstring_expr`], anchored at the replacement field's
+    /// absolute `(base_line, first_line_col_offset)` in the enclosing source
+    /// (`base_line == 0` disables absolute location tracking) (#3435).
+    pub fn new_fstring_expr_at(
+        src: &str,
+        base_line: u32,
+        first_line_col_offset: u32,
+    ) -> Result<Self> {
         let mut lexer = Self {
             tokens: Vec::new(),
             line_nos: Vec::new(),
             cols: Vec::new(),
             cols_end: Vec::new(),
-            line: 1,
+            line: if base_line == 0 { 1 } else { base_line },
             line_start_pos: 0,
             cur_col: 0,
+            base_line,
+            first_line_col_offset: if base_line == 0 {
+                0
+            } else {
+                first_line_col_offset
+            },
             warnings: Vec::new(),
         };
         lexer.lex_source_inner(src, true)?;
@@ -201,19 +229,32 @@ impl Lexer {
     /// parser anchor the error on the f-string token instead.
     #[cold]
     fn locate_error(&self, error: PyError, chars: &[char], suppress_newlines: bool) -> PyError {
-        if suppress_newlines {
+        if suppress_newlines && self.base_line == 0 {
             return match error.into_kind() {
                 crate::error::PyErrorKind::Syntax(info) => PyError::lex(info.msg),
                 other => PyError::new(other),
             };
         }
+        let base_line = self.base_line.max(1);
         match error.into_kind() {
             crate::error::PyErrorKind::Syntax(mut info) => {
                 if let Some(crate::error::SyntaxErrorPending::Chars { cur, end_cur, rule }) =
                     info.pending
                 {
-                    let (lineno, offset) = char_line_and_column(chars, cur);
-                    let (end_lineno, end_offset) = char_line_and_column(chars, end_cur);
+                    let (rel_line, rel_offset) = char_line_and_column(chars, cur);
+                    let (rel_end_line, rel_end_offset) = char_line_and_column(chars, end_cur);
+                    let lineno = rel_line + base_line - 1;
+                    let offset = if rel_line == 1 {
+                        rel_offset + i64::from(self.first_line_col_offset)
+                    } else {
+                        rel_offset
+                    };
+                    let end_lineno = rel_end_line + base_line - 1;
+                    let end_offset = if rel_end_line == 1 {
+                        rel_end_offset + i64::from(self.first_line_col_offset)
+                    } else {
+                        rel_end_offset
+                    };
                     let rule = match rule {
                         crate::error::SyntaxTextRule::TokenizerLine => rule,
                         crate::error::SyntaxTextRule::ParserLine { .. } => {
@@ -514,7 +555,12 @@ impl Lexer {
             // its char offset within the current physical line.  `saturating_sub`
             // guards the (not expected) case where a continuation re-entry leaves
             // `pos` before the tracked line start.
-            self.cur_col = tok_start.saturating_sub(self.line_start_pos) as u32;
+            let line_col_bias = if self.line_start_pos == 0 {
+                self.first_line_col_offset
+            } else {
+                0
+            };
+            self.cur_col = tok_start.saturating_sub(self.line_start_pos) as u32 + line_col_bias;
             // Token count and line before the match: used to fill in the end
             // column of a token that was emitted this iteration (issue #2411).
             let tokens_before = self.tokens.len();
@@ -610,6 +656,8 @@ impl Lexer {
                             quote,
                             true,
                             self.line_start_pos,
+                            self.base_line,
+                            self.first_line_col_offset,
                             &mut first_invalid,
                         )?;
                         self.emit(tok);
@@ -626,6 +674,8 @@ impl Lexer {
                             quote,
                             false,
                             self.line_start_pos,
+                            self.base_line,
+                            self.first_line_col_offset,
                             &mut first_invalid,
                         )?;
                         if let Some(msg) = first_invalid {
@@ -936,7 +986,7 @@ impl Lexer {
                             return Err(Self::continuation_error(
                                 "unexpected EOF while parsing",
                                 self.line,
-                                pos - self.line_start_pos,
+                                pos - self.line_start_pos + line_col_bias as usize,
                                 -1,
                             ));
                         }
@@ -944,14 +994,17 @@ impl Lexer {
                             return Err(Self::continuation_error(
                                 "unexpected character after line continuation character",
                                 self.line,
-                                pos - self.line_start_pos,
+                                pos - self.line_start_pos + line_col_bias as usize,
                                 0,
                             ));
                         }
                     }
                     line_continued = true;
-                    continuation_mark =
-                        Some((self.tokens.len(), self.line, pos - self.line_start_pos));
+                    continuation_mark = Some((
+                        self.tokens.len(),
+                        self.line,
+                        pos - self.line_start_pos + line_col_bias as usize,
+                    ));
                     pos += 1;
                 }
                 Some(c) if c.is_alphabetic() => {
@@ -985,7 +1038,8 @@ impl Lexer {
                 && !chars[tok_start..pos].contains(&'\n')
             {
                 let last = self.cols_end.len() - 1;
-                self.cols_end[last] = pos.saturating_sub(self.line_start_pos) as u32;
+                self.cols_end[last] =
+                    pos.saturating_sub(self.line_start_pos) as u32 + line_col_bias;
             }
             // Fold any physical newlines crossed by the token just lexed into
             // the line counter (multi-line string / f-string / bytes literals).

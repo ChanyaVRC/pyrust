@@ -30,6 +30,10 @@ pub struct Parser {
     /// catchable `SyntaxError` instead of overflowing the native stack
     /// (SIGABRT).  CPython rejects the same input with a `SyntaxError`.
     expr_depth: usize,
+    /// When parsing an f-string replacement-field expression, holds the field's
+    /// terminating delimiter (`'}'`, `'!'`, `':'`, or `'='`) and its absolute
+    /// `(1-based line, 0-based col)`.  `None` for ordinary parsing (#3435).
+    fstring_delim: Option<(char, u32, u32)>,
 }
 
 /// Maximum expression-nesting depth the parser accepts before raising

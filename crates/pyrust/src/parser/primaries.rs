@@ -205,6 +205,7 @@ impl Parser {
                     return Ok(value);
                 }
                 let elt_lineno = self.current_lineno();
+                let mut last_item_start = self.pos;
                 let first = self.parse_expr()?;
                 if self.is(&Token::For) || self.is_async_for() {
                     // Generator expression: (elt for target in iter ...) or async variant
@@ -225,11 +226,14 @@ impl Parser {
                         if self.is(&Token::RParen) {
                             break;
                         }
+                        last_item_start = self.pos;
                         items.push(self.parse_seq_item()?);
                     }
+                    self.check_fstring_missing_comma(last_item_start, &Token::RParen)?;
                     self.expect(&Token::RParen)?;
                     Ok(Expr::Tuple(items))
                 } else {
+                    self.check_fstring_missing_comma(last_item_start, &Token::RParen)?;
                     self.expect(&Token::RParen)?;
                     Ok(first)
                 }
@@ -256,6 +260,7 @@ impl Parser {
             self.bump();
             return Ok(Expr::List(vec![]));
         }
+        let mut last_item_start = self.pos;
         let first = self.parse_seq_item()?;
         // Detect list comprehension: [expr for ...] or [expr async for ...]
         // Comprehensions cannot start with `*expr` (PEP 448 syntax restriction).
@@ -280,8 +285,10 @@ impl Parser {
             if self.is(&Token::RBracket) {
                 break;
             }
+            last_item_start = self.pos;
             items.push(self.parse_seq_item()?);
         }
+        self.check_fstring_missing_comma(last_item_start, &Token::RBracket)?;
         self.expect(&Token::RBracket)?;
         Ok(Expr::List(items))
     }

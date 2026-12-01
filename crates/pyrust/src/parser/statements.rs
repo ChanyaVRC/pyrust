@@ -46,6 +46,7 @@ impl Parser {
             cols: Vec::new(),
             cols_end: Vec::new(),
             expr_depth: 0,
+            fstring_delim: None,
         }
     }
 
@@ -63,6 +64,7 @@ impl Parser {
             cols: Vec::new(),
             cols_end: Vec::new(),
             expr_depth: 0,
+            fstring_delim: None,
         }
     }
 
@@ -82,6 +84,7 @@ impl Parser {
             cols,
             cols_end,
             expr_depth: 0,
+            fstring_delim: None,
         }
     }
 
@@ -332,6 +335,20 @@ impl Parser {
     /// position information, pass through.
     #[cold]
     fn locate_error_at(&self, error: PyError, start: usize, end: usize) -> PyError {
+        self.locate_error_at_tokenizer_line(error, start, end, self.current_lineno())
+    }
+
+    /// Like [`Parser::locate_error_at`], with an explicit `tokenizer_lineno`
+    /// for f-string sub-parsers whose terminating delimiter sits on a known
+    /// line (#3435).
+    #[cold]
+    fn locate_error_at_tokenizer_line(
+        &self,
+        error: PyError,
+        start: usize,
+        end: usize,
+        tokenizer_lineno: u32,
+    ) -> PyError {
         if start >= end || end > self.line_nos.len() || end > self.cols.len() {
             return error;
         }
@@ -347,7 +364,11 @@ impl Parser {
             error,
             (line, col),
             (end_line, end_col),
-            self.current_lineno(),
+            if tokenizer_lineno == 0 {
+                end_line
+            } else {
+                tokenizer_lineno
+            },
         )
     }
 
