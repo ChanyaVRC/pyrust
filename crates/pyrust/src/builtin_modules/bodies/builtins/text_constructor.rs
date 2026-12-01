@@ -28,12 +28,15 @@ pyrust_module! {
         // The decoding form is selected when *either* encoding or errors is
         // supplied; otherwise this is the plain `str(object)` form.
         if encoding.is_none() && errors.is_none() {
-            // Scalar fast path (#alloc): `str(int)` formats the digits straight
-            // into the string Value via a stack buffer — one allocation instead
-            // of the intermediate heap `String` that `render_instance_str`
-            // returns before `Value::string` copies it.
-            if let ValueKind::Int(n) = object.kind() {
-                return Ok(Value::int_string(n));
+            // Exact scalar fast paths (#alloc, #3634): bypass `render_instance_str`
+            // and intermediate heap `String` allocation for exact `int`, `str`,
+            // and `bool`. Subclasses are `PyInstance`s and still take the
+            // protocol path below so overridden `__str__` runs.
+            match object.kind() {
+                ValueKind::Int(n) => return Ok(Value::int_string(n)),
+                ValueKind::Str(_) => return Ok(object.clone()),
+                ValueKind::Bool(b) => return Ok(Value::string(if b { "True" } else { "False" })),
+                _ => {}
             }
             if _interp.cold.runtime_config.bytes_warning > 0 {
                 let bytes_warn_msg = match object.kind() {

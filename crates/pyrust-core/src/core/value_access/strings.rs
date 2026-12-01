@@ -94,9 +94,10 @@ impl Value {
         if !self.is_str() {
             return false;
         }
-        // Inline (SSO, #2832): no header flag; scan the ≤ 5 bytes directly.
+        // Inline (SSO, #2832): unused bytes are always zero, so ASCII-ness is a
+        // single high-bit mask test over the 5 payload bytes.
         if str_is_inline_bits(self.0) {
-            return unsafe { self.str_as_str() }.is_ascii();
+            return self.0 & STR_INLINE_NON_ASCII_MASK == 0;
         }
         let hdr = (self.0 & PAYLOAD_MASK) as *mut u32;
         let rc_type = unsafe { *hdr };
@@ -114,6 +115,30 @@ impl Value {
         };
         unsafe { *hdr = rc_type | new_flag };
         is_ascii
+    }
+
+    /// O(1) query for a string's already-known ASCII-ness without scanning
+    /// uncomputed heap slices.
+    ///
+    /// Returns `Some(true)` / `Some(false)` for every inline string (one
+    /// bitwise test) and every heap string whose header flag is computed, or
+    /// `None` for an uncomputed slice of a non-ASCII string.
+    #[inline(always)]
+    pub fn str_is_ascii_known(&self) -> Option<bool> {
+        debug_assert!(
+            self.is_str(),
+            "Value::str_is_ascii_known() called on a non-string value"
+        );
+        if str_is_inline_bits(self.0) {
+            return Some(self.0 & STR_INLINE_NON_ASCII_MASK == 0);
+        }
+        let hdr = (self.0 & PAYLOAD_MASK) as *const u32;
+        let rc_type = unsafe { *hdr };
+        if rc_type & STR_ASCII_COMPUTED != 0 {
+            Some(rc_type & STR_IS_ASCII != 0)
+        } else {
+            None
+        }
     }
 
     /// Return the Python codepoint length of a string.

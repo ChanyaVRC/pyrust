@@ -12,6 +12,7 @@ enum DirectContainerRoute {
     List(pyrust_builtins::list::MethodSpec),
     Dict(pyrust_builtins::dict::MethodSpec),
     Set(pyrust_builtins::set::MethodSpec),
+    Str(pyrust_builtins::string::DirectMethod),
 }
 
 /// A non-dunder method on an exact built-in container receiver, resolved once
@@ -29,12 +30,10 @@ pub(crate) struct DirectContainerMethod {
 impl DirectContainerMethod {
     /// Resolve `method` on an exact built-in container `receiver`.
     ///
-    /// Only `list` / `dict` / `set` publish typed method specs.  Returns
-    /// `None` for other receivers (`tuple` / `str` / `bytes` route by name
-    /// inside their own dispatchers, so a cached handle could not skip any
-    /// work), for dunder names (protocol dispatch with type-dependent
-    /// diagnostics), and for names with no typed spec (their fallback owns
-    /// the attribute error).
+    /// `list` / `dict` / `set` publish full typed method specs; `str` caches
+    /// its hottest methods (`split`, `rsplit`, `join`, #3634).  Returns `None`
+    /// for other receivers/names (`tuple` / `bytes`, colder `str` methods,
+    /// dunder names, and unknown names).
     pub(crate) fn resolve(receiver: &Value, method: &str) -> Option<Self> {
         let kind = BuiltinContainerKind::classify(Some(receiver))?;
         if method.starts_with("__") {
@@ -50,9 +49,10 @@ impl DirectContainerMethod {
             BuiltinContainerKind::Set => {
                 DirectContainerRoute::Set(pyrust_builtins::set::method_spec(method)?)
             }
-            BuiltinContainerKind::Tuple
-            | BuiltinContainerKind::Str
-            | BuiltinContainerKind::Bytes => return None,
+            BuiltinContainerKind::Str => {
+                DirectContainerRoute::Str(pyrust_builtins::string::direct_method(method)?)
+            }
+            BuiltinContainerKind::Tuple | BuiltinContainerKind::Bytes => return None,
         };
         Some(Self { kind, route })
     }
@@ -161,6 +161,55 @@ impl Interpreter {
             DirectContainerRoute::Set(spec) => {
                 self.dispatch_set_container_spec(receiver, spec, pos.into_vec(), &kw)
             }
+            DirectContainerRoute::Str(method) => self.call_str_method(method.name(), receiver, pos),
+        }
+    }
+
+    /// Allocation-free zero-argument form of [`Self::call_direct_container_method`]
+    /// for hot non-reentrant container methods (`str.split()`, `str.rsplit()`,
+    /// #3634). Returns `Ok(None)` when the handle has no 0-arg fast body.
+    #[inline]
+    pub(crate) fn try_call_direct_container_method_0arg(
+        handle: DirectContainerMethod,
+        receiver: &Value,
+    ) -> Result<Option<Value>> {
+        match handle.route {
+            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Split) => {
+                Ok(Some(pyrust_builtins::string::split_0arg(receiver)))
+            }
+            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::RSplit) => {
+                Ok(Some(pyrust_builtins::string::rsplit_0arg(receiver)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Allocation-free borrowed single-argument form of
+    /// [`Self::call_direct_container_method`] for hot non-reentrant container
+    /// methods that only inspect their argument (`str.join(list|tuple)`,
+    /// `str.split(sep)`, `str.rsplit(sep)`, #3634).
+    ///
+    /// Returns `Ok(Some(value))` when handled directly without cloning either
+    /// receiver or argument, `Ok(None)` when the handle/argument needs the
+    /// general interpreter path (e.g. generators, `str` subclasses, or mutating
+    /// methods), and `Err(err)` for canonical type/value errors.
+    #[inline]
+    pub(crate) fn try_call_direct_container_method_1arg_ref(
+        handle: DirectContainerMethod,
+        receiver: &Value,
+        arg: &Value,
+    ) -> Result<Option<Value>> {
+        match handle.route {
+            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Join) => {
+                pyrust_builtins::string::try_join_exact_seq(receiver, arg)
+            }
+            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Split) => {
+                pyrust_builtins::string::try_split_1arg(receiver, arg)
+            }
+            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::RSplit) => {
+                pyrust_builtins::string::try_rsplit_1arg(receiver, arg)
+            }
+            _ => Ok(None),
         }
     }
 

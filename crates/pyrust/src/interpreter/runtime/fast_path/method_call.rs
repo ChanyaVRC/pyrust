@@ -352,16 +352,36 @@ impl Interpreter {
         nargs: u8,
         handle: crate::interpreter::DirectContainerMethod,
     ) -> Result<Value> {
-        let receiver = regs[obj as usize].clone();
-        if nargs == 1 {
+        if nargs == 0 {
+            if let Some(result) =
+                Self::try_call_direct_container_method_0arg(handle, &regs[obj as usize])?
+            {
+                return Ok(result);
+            }
+        } else if nargs == 1 {
+            if let Some(arg_ref) = regs[args_base as usize].as_some()
+                && let Some(result) = Self::try_call_direct_container_method_1arg_ref(
+                    handle,
+                    &regs[obj as usize],
+                    arg_ref,
+                )?
+            {
+                return Ok(result);
+            }
             let arg = vm_read(regs, args_base, num_locals)?;
-            return match Self::try_call_direct_container_method_1arg(handle, &receiver, arg)? {
+            return match Self::try_call_direct_container_method_1arg(
+                handle,
+                &regs[obj as usize],
+                arg,
+            )? {
                 Ok(result) => Ok(result),
                 Err(arg) => {
+                    let receiver = regs[obj as usize].clone();
                     self.call_direct_container_method(handle, receiver, smallvec::smallvec![arg])
                 }
             };
         }
+        let receiver = regs[obj as usize].clone();
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
         self.call_direct_container_method(handle, receiver, args)
     }

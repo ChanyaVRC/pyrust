@@ -19,16 +19,24 @@ pub(crate) fn primitive_class_dispatch(
     })
 }
 
-/// Read the optional immutable identity carried by the six canonical iterator
-/// classes without conflating an ordinary untagged class with a borrow
-/// conflict. Call-cache code may still dispatch an exact primitive identity
-/// during a conflict, but deliberately declines to retain metadata it could
-/// not inspect.
+/// Read the optional immutable identity tags carried by an interpreter-owned
+/// primitive or built-in type class without conflating an ordinary untagged
+/// class with a borrow conflict. Call-cache code may still dispatch an exact
+/// primitive identity during a conflict, but deliberately declines to retain
+/// metadata it could not inspect.
 #[inline]
-pub(crate) fn try_builtin_type_class_tag(
+pub(crate) fn try_primitive_class_tags(
     class: &Rc<RefCell<PyClass>>,
-) -> std::result::Result<Option<pyrust_core::BuiltinTypeClassTag>, std::cell::BorrowError> {
-    class.try_borrow().map(|class| class.builtin_type_tag)
+) -> std::result::Result<
+    (
+        Option<pyrust_core::CanonicalClassTag>,
+        Option<pyrust_core::BuiltinTypeClassTag>,
+    ),
+    std::cell::BorrowError,
+> {
+    class
+        .try_borrow()
+        .map(|class| (class.canonical_tag, class.builtin_type_tag))
 }
 
 /// Construct the backing value for a primitive subclass from its immutable

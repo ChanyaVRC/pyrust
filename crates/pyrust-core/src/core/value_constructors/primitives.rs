@@ -147,6 +147,33 @@ impl Value {
         self.0 == ELLIPSIS_BITS
     }
 
+    /// Empty string constant (`""`) encoded inline with zero allocation.
+    #[inline(always)]
+    pub fn empty_str() -> Self {
+        Value::from_bits(TAG_STR_BITS | STR_INLINE_MARK)
+    }
+
+    /// Construct a string from bytes already proven to be pure ASCII (and
+    /// therefore valid UTF-8), skipping the `is_ascii()` rescan on heap strings.
+    #[inline]
+    fn string_from_ascii_bytes(bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        debug_assert!(bytes.is_ascii());
+        if len <= STR_INLINE_MAX {
+            return make_inline_str_bytes(bytes);
+        }
+        let layout = nanbox_owned_string_layout(len);
+        let ptr = unsafe { alloc_or_handle(layout) };
+        unsafe {
+            (ptr as *mut u32).write(STR_RC_ONE | STR_IS_ASCII | STR_ASCII_COMPUTED);
+            (ptr.add(4) as *mut u32).write(len as u32);
+            (ptr.add(8) as *mut usize).write(0);
+            ptr.add(STR_OWNED_HEADER_SIZE)
+                .copy_from_nonoverlapping(bytes.as_ptr(), len);
+        }
+        Value::from_bits(encode_nanbox_heap_pointer(TAG_STR_BITS, ptr))
+    }
+
     pub fn string(s: impl AsRef<str>) -> Self {
         let s = s.as_ref();
         let len = s.len();
@@ -236,30 +263,116 @@ impl Value {
     }
 
     /// `str(n)` / `repr(n)` for an `i64` without the intermediate heap `String`
-    /// that `n.to_string()` allocates (#alloc): format the digits into a stack
-    /// buffer (an `i64` is at most 20 ASCII bytes including the sign) and copy
-    /// them once into the string `Value`.  Used by `str()`, `repr()`, and
-    /// f-string formatting for the common bare-integer case.
+    /// or `core::fmt` overhead (#alloc, #3634): format the base-10 digits
+    /// directly into a stack buffer (at most 20 ASCII bytes including `'-'`)
+    /// using a 2-digit lookup table, packing `≤ 5`-byte results inline and
+    /// setting the cached ASCII flag directly on heap allocations.
+    #[inline]
     pub fn int_string(n: i64) -> Self {
-        use std::fmt::Write as _;
+        const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+            2021222324252627282930313233343536373839\
+            4041424344454647484950515253545556575859\
+            6061626364656667686970717273747576777879\
+            8081828384858687888990919293949596979899";
+
+        if (0..10).contains(&n) {
+            return Value::from_bits(
+                TAG_STR_BITS | STR_INLINE_MARK | (1u64 << 1) | ((b'0' as u64 + n as u64) << 8),
+            );
+        }
+        if (10..100).contains(&n) {
+            let idx = (n as usize) * 2;
+            let d0 = DEC_DIGITS_LUT[idx] as u64;
+            let d1 = DEC_DIGITS_LUT[idx + 1] as u64;
+            return Value::from_bits(
+                TAG_STR_BITS | STR_INLINE_MARK | (2u64 << 1) | (d0 << 8) | (d1 << 16),
+            );
+        }
+
         // i64::MIN is "-9223372036854775808" — exactly 20 bytes.
-        struct Buf {
-            b: [u8; 20],
-            n: usize,
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        let neg = n < 0;
+        let mut mag = n.unsigned_abs();
+        while mag >= 100 {
+            let rem = ((mag % 100) as usize) * 2;
+            mag /= 100;
+            pos -= 2;
+            buf[pos] = DEC_DIGITS_LUT[rem];
+            buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
         }
-        impl std::fmt::Write for Buf {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let bytes = s.as_bytes();
-                self.b[self.n..self.n + bytes.len()].copy_from_slice(bytes);
-                self.n += bytes.len();
-                Ok(())
-            }
+        if mag >= 10 {
+            let rem = (mag as usize) * 2;
+            pos -= 2;
+            buf[pos] = DEC_DIGITS_LUT[rem];
+            buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+        } else {
+            pos -= 1;
+            buf[pos] = b'0' + (mag as u8);
         }
-        let mut buf = Buf { b: [0; 20], n: 0 };
-        let _ = write!(buf, "{n}");
-        // SAFETY: the `Display` impl for `i64` emits only ASCII digits and an
-        // optional leading '-', so the written prefix is valid UTF-8.
-        Value::string(unsafe { std::str::from_utf8_unchecked(&buf.b[..buf.n]) })
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        Value::string_from_ascii_bytes(&buf[pos..])
+    }
+
+    /// Build a reusable slicer for creating many substrings of `self`
+    /// (`str.split`, `str.rsplit`) without repeatedly decoding `self`'s string
+    /// header, root Layout A pointer, and ASCII flag on every slice (#3634).
+    #[inline]
+    pub fn string_slicer(&self) -> StringSlicer<'_> {
+        assert!(
+            self.is_str(),
+            "Value::string_slicer() called on a non-string value"
+        );
+        let bytes = unsafe { self.str_as_bytes() };
+        if str_is_inline_bits(self.0) {
+            return StringSlicer {
+                src: self,
+                bytes,
+                self_ref: std::ptr::null(),
+                a_ptr: std::ptr::null_mut(),
+                base_offset: 0,
+                ascii_flag: 0,
+            };
+        }
+        let hdr = (self.0 & PAYLOAD_MASK) as *const u8;
+        let rc_type = unsafe { *(hdr as *const u32) };
+        let (self_ref, a_ptr, base_offset) = if rc_type & STR_TYPE_B == 0 {
+            (
+                unsafe { hdr.add(STR_OWNED_HEADER_SIZE) },
+                hdr as *mut u8,
+                0usize,
+            )
+        } else {
+            let self_ref = unsafe { *(hdr.add(8) as *const *const u8) };
+            let base = unsafe { *(hdr.add(16) as *const u32) as usize };
+            let root_distance = base
+                .checked_add(STR_OWNED_HEADER_SIZE)
+                .unwrap_or_else(|| abort_unrepresentable_nanbox_string_length(base));
+            let a_ptr = unsafe { (self_ref as *mut u8).sub(root_distance) };
+            debug_assert!(
+                a_ptr as usize + STR_OWNED_HEADER_SIZE + base == self_ref as usize,
+                "string_slicer: Layout B offset mismatch — possible heap corruption"
+            );
+            (self_ref, a_ptr, base)
+        };
+        let ascii_flag = if rc_type & (STR_ASCII_COMPUTED | STR_IS_ASCII)
+            == (STR_ASCII_COMPUTED | STR_IS_ASCII)
+        {
+            STR_IS_ASCII | STR_ASCII_COMPUTED
+        } else {
+            0
+        };
+        StringSlicer {
+            src: self,
+            bytes,
+            self_ref,
+            a_ptr,
+            base_offset,
+            ascii_flag,
+        }
     }
 
     pub fn string_slice(&self, byte_start: usize, byte_end: usize) -> Self {
@@ -375,5 +488,66 @@ impl Value {
             (ptr.add(STR_SLICE_CACHE_OFFSET) as *mut usize).write(0);
         }
         Value::from_bits(encode_nanbox_heap_pointer(TAG_STR_BITS, ptr))
+    }
+}
+
+/// Reusable zero-copy substring builder for a validated string `Value` (#3634).
+///
+/// Created once via [`Value::string_slicer`], hoisting parent-header decoding,
+/// Layout A root resolution, and ASCII-flag propagation out of tight splitting
+/// loops.
+pub struct StringSlicer<'a> {
+    src: &'a Value,
+    bytes: &'a [u8],
+    self_ref: *const u8,
+    a_ptr: *mut u8,
+    base_offset: usize,
+    ascii_flag: u32,
+}
+
+impl<'a> StringSlicer<'a> {
+    /// Slice `byte_start..byte_end` from the parent string when the caller has
+    /// already guaranteed valid bounds and UTF-8/CESU-8 codepoint boundaries.
+    ///
+    /// # Safety
+    /// `byte_start <= byte_end <= self.bytes.len()`, and both `byte_start` and
+    /// `byte_end` must lie on UTF-8/CESU-8 codepoint boundaries of the parent
+    /// string.
+    #[inline(always)]
+    pub unsafe fn slice_unchecked_boundaries(&self, byte_start: usize, byte_end: usize) -> Value {
+        debug_assert!(byte_start <= byte_end);
+        debug_assert!(byte_end <= self.bytes.len());
+        debug_assert!(
+            utf8_codepoint_boundary(self.bytes, byte_start)
+                && utf8_codepoint_boundary(self.bytes, byte_end),
+            "slice_unchecked_boundaries: range {byte_start}..{byte_end} splits a codepoint"
+        );
+        let sub_len = byte_end - byte_start;
+        if sub_len <= STR_INLINE_MAX {
+            return make_inline_str_bytes(&self.bytes[byte_start..byte_end]);
+        }
+        if sub_len == self.bytes.len() {
+            return self.src.clone();
+        }
+        debug_assert!(!self.a_ptr.is_null());
+        let new_offset = self
+            .base_offset
+            .checked_add(byte_start)
+            .filter(|offset| *offset <= STR_MAX_BYTE_LEN)
+            .unwrap_or_else(|| {
+                abort_unrepresentable_nanbox_string_length(
+                    self.base_offset.saturating_add(byte_start),
+                )
+            });
+        unsafe {
+            str_refcount_increment(self.a_ptr as *mut u32);
+            let ptr = pool_b_alloc();
+            (ptr as *mut u32).write(STR_RC_ONE | STR_TYPE_B | self.ascii_flag);
+            (ptr.add(4) as *mut u32).write(sub_len as u32);
+            *(ptr.add(8) as *mut *const u8) = self.self_ref.add(byte_start);
+            (ptr.add(16) as *mut u32).write(new_offset as u32);
+            (ptr.add(STR_SLICE_CACHE_OFFSET) as *mut usize).write(0);
+            Value::from_bits(encode_nanbox_heap_pointer(TAG_STR_BITS, ptr))
+        }
     }
 }
