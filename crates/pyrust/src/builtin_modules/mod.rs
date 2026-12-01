@@ -368,6 +368,7 @@ macro_rules! pyrust_builtin_modules {
                 "email._policybase" => return email_policybase::post_load_init(interp, module),
                 "email.policy" => return email_policy::post_load_init(interp, module),
                 "email.message" => return email_message::post_load_init(interp, module),
+                "email.parser" => return email_parser::post_load_init(interp, module),
                 "tokenize" => return tokenize::post_load_init(interp, module),
                 "contextvars" => return contextvars::post_load_init(interp, module),
                 #[cfg(unix)]
@@ -611,6 +612,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| email_policybase::native_doc(registry_key))
         .or_else(|| email_policy::native_doc(registry_key))
         .or_else(|| email_message::native_doc(registry_key))
+        .or_else(|| email_parser::native_doc(registry_key))
         .or_else(|| datetime::native_doc(registry_key))
         .or_else(|| http_client::native_doc(registry_key))
         .or_else(|| http_server::native_doc(registry_key))
@@ -627,6 +629,7 @@ pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Val
         .or_else(|| email_policybase::native_attr(registry_key, name))
         .or_else(|| email_policy::native_attr(registry_key, name))
         .or_else(|| email_message::native_attr(registry_key, name))
+        .or_else(|| email_parser::native_attr(registry_key, name))
 }
 
 pyrust_builtin_modules! {
@@ -1055,6 +1058,7 @@ pyrust_builtin_modules! {
     // `email._policybase` and `email.policy` (issue #3619) are 100% native Rust
     // in `email_policybase.rs` and `email_policy.rs` (no `@inject`).
     // `email.message` (issue #3620) is 100% native Rust in `email_message.rs`.
+    // `email.parser` (issue #3621) is 100% native Rust in `email_parser.rs`.
     // `email.utils` and `email._parseaddr` (issue #3610) are 100% native Rust
     // in `email_utils.rs` and `email_parseaddr.rs` (no `@inject`).
     "email.errors" as email_errors,
@@ -1082,7 +1086,7 @@ pyrust_builtin_modules! {
     "email._policybase" as email_policybase,
     "email.policy" as email_policy,
     "email.message" as email_message,
-    "email.parser" as email_parser @inject,
+    "email.parser" as email_parser,
     email @inject,
     mailbox,
     mimetypes,
