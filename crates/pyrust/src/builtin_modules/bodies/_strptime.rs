@@ -64,15 +64,13 @@ fn parse_via_time(interp: &mut Interpreter, data: &str, fmt: &str) -> Result<Val
     call_positional(interp, tt_fn, &[])
 }
 
+/// `datetime.datetime(*args)` for the parsed `data` (`datetime.strptime`
+/// itself calls `_strptime_datetime`, so this must not go through it).
 fn parse_via_datetime(interp: &mut Interpreter, data: &str, fmt: &str) -> Result<Value> {
     let dt_mod = interp.load_module("datetime")?;
     let dt_cls = interp.get_attr(&dt_mod, "datetime")?;
-    let strptime_fn = interp.get_attr(&dt_cls, "strptime")?;
-    call_positional(
-        interp,
-        strptime_fn,
-        &[Value::string(data), Value::string(fmt)],
-    )
+    let args = crate::builtin_modules::datetime::strptime_datetime_args(interp, data, fmt)?;
+    call_positional(interp, dt_cls, &args)
 }
 
 pyrust_module! {
@@ -237,19 +235,9 @@ pyrust_module! {
         data_string: PyStr<'_>,
         #[default(DEFAULT_FMT.into())] format: PyStr<'_>,
     ) -> Result<Value> {
-        let dt = parse_via_datetime(_interp, &data_string, &format)?;
-        let year = _interp.get_attr(&dt, "year")?;
-        let month = _interp.get_attr(&dt, "month")?;
-        let day = _interp.get_attr(&dt, "day")?;
-        let hour = _interp.get_attr(&dt, "hour")?;
-        let minute = _interp.get_attr(&dt, "minute")?;
-        let second = _interp.get_attr(&dt, "second")?;
-        let microsecond = _interp.get_attr(&dt, "microsecond")?;
-        let tzinfo = _interp.get_attr(&dt, "tzinfo")?;
-        call_positional(
-            _interp,
-            cls.0.clone(),
-            &[year, month, day, hour, minute, second, microsecond, tzinfo],
-        )
+        // `cls(*args)`, like `Lib/_strptime.py`.
+        let args =
+            crate::builtin_modules::datetime::strptime_datetime_args(_interp, &data_string, &format)?;
+        call_positional(_interp, cls.0.clone(), &args)
     }
 }

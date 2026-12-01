@@ -299,6 +299,32 @@ pub(crate) mod native_state {
         state.try_borrow().is_ok_and(|b| b.is::<T>())
     }
 
+    /// Borrow typed Rust state `&T` stored on `self_val` and run `f`, or
+    /// return `None` (without building an error) when `self_val` holds no
+    /// such state or it is currently mutably borrowed.  For type tests on
+    /// arbitrary operands, where a miss is the common case.
+    pub(crate) fn try_with_native_state<T: 'static, R>(
+        self_val: &Value,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
+            return None;
+        };
+        let handle = {
+            let inst = inst_rc.borrow();
+            let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+            let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
+                return None;
+            };
+            if !builtin_ops_is::<NativeStateOps>(ops) {
+                return None;
+            }
+            Rc::clone(state)
+        };
+        let borrow = handle.try_borrow().ok()?;
+        borrow.downcast_ref::<T>().map(f)
+    }
+
     /// Borrow typed Rust state `&T` stored on `self_val` and run `f`.
     pub(crate) fn with_native_state<T: 'static, R>(
         self_val: &Value,

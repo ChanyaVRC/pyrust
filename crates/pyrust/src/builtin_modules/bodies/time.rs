@@ -226,6 +226,14 @@ pyrust_module! {
 
 // ── clock helpers ────────────────────────────────────────────────────────────
 
+/// The local UTC offset (seconds east of UTC) and zone name that `localtime`
+/// reports; `datetime` derives its local-time conversions from the same
+/// model so the two modules agree.
+pub(crate) fn local_gmtoff_and_zone() -> (i64, String) {
+    let tz = tz_info();
+    (-tz.timezone, tz.std_name)
+}
+
 /// Wall-clock seconds since the Unix epoch as `f64`.
 fn unix_time_secs() -> f64 {
     SystemTime::now()

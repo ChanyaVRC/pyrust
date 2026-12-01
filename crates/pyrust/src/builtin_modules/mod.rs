@@ -357,6 +357,7 @@ macro_rules! pyrust_builtin_modules {
                 "platform" => return platform::post_load_init(interp, module),
                 "csv" => return csv::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
+                "datetime" => return datetime::post_load_init(interp, module),
                 "tokenize" => return tokenize::post_load_init(interp, module),
                 "contextvars" => return contextvars::post_load_init(interp, module),
                 #[cfg(unix)]
@@ -592,6 +593,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| rlcompleter::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
+        .or_else(|| datetime::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -749,9 +751,12 @@ pyrust_builtin_modules! {
     // `_array_reconstructor`; `post_load_init` wires `ArrayType`, the CPython
     // namespace order and the `MutableSequence` registration.
     array,
-    // `datetime` (issue #2805): date/time/datetime/timedelta/tzinfo/timezone
-    // types injected from `datetime_py.py` by the `@inject` post-load hook.
-    datetime @inject,
+    // `datetime` (issues #2805, #3609): 100% native Rust in `datetime.rs`
+    // (+ `datetime/`) — a port of CPython 3.12.3's `_datetime` C module
+    // (`timedelta`, `date`, `tzinfo`, `timezone`, `time`, `datetime`);
+    // `post_load_init` installs the class constants and `UTC`.  No
+    // Python-source injection.
+    datetime,
     // `binascii` (issues #3145, #3308): 100% native hex, Base64, CRC-32,
     // CRC-HQX, uu, and quoted-printable codecs plus `Error` / `Incomplete`
     // in `binascii.rs`; no Python-source injection.
