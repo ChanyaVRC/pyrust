@@ -82,6 +82,24 @@ pub(crate) const fn sig_star_kw(
     }
 }
 
+/// `def qualname(params..., *args, kwonly..., **kwargs)`.
+pub(crate) const fn sig_star_kwonly_kw(
+    qualname: &'static str,
+    params: &'static [&'static str],
+    defaults: usize,
+    kwonly: &'static [&'static str],
+) -> Sig {
+    Sig {
+        qualname,
+        params,
+        posonly: 0,
+        defaults,
+        var_pos: true,
+        kwonly,
+        var_kw: true,
+    }
+}
+
 /// `def qualname(params..., *, kwonly...)`.
 pub(crate) const fn sig_kwonly(
     qualname: &'static str,
