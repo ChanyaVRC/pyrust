@@ -56,6 +56,10 @@ pyrust_module! {
                     let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
                     lhs.as_str().unwrap_or("").cmp(rhs.as_str().unwrap_or(""))
                 }),
+                SortKind::AllFloat => keyed.sort_by(|(a, _), (b, _)| {
+                    let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
+                    pyrust_core::sort_float_order(lhs, rhs)
+                }),
                 SortKind::HasInstance | SortKind::General => {
                     let mut sort_err: Option<PyError> = None;
                     keyed.sort_by(|(a, _), (b, _)| {
@@ -86,6 +90,10 @@ pyrust_module! {
                 SortKind::AllStr => items.sort_by(|a, b| {
                     let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
                     lhs.as_str().unwrap_or("").cmp(rhs.as_str().unwrap_or(""))
+                }),
+                SortKind::AllFloat => items.sort_by(|a, b| {
+                    let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
+                    pyrust_core::sort_float_order(lhs, rhs)
                 }),
                 SortKind::HasInstance | SortKind::General => {
                     let mut sort_err: Option<PyError> = None;

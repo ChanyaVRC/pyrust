@@ -1,6 +1,6 @@
 use pyrust_core::{
     PyDict, PyError, Result, SortKind, StrKey, Value, ValueKind, classify_sort,
-    compare_values_via_registry,
+    compare_values_via_registry, sort_float_order,
 };
 
 use crate::method_signature::{KeywordPolicy, PositionalArity};
@@ -428,6 +428,15 @@ fn sort_by_cmp(receiver: &Value, reverse: bool) -> Result<Value> {
             });
             return Ok(Value::none());
         }
+        SortKind::AllFloat => {
+            receiver.list_with_mut(|items| {
+                items.sort_by(|a, b| {
+                    let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
+                    sort_float_order(lhs, rhs)
+                });
+            });
+            return Ok(Value::none());
+        }
         SortKind::HasInstance | SortKind::General => {}
     }
 
@@ -485,6 +494,10 @@ pub fn sort_with_precomputed_keys(
         SortKind::AllStr => keyed.sort_by(|(ka, _), (kb, _)| {
             let (lhs, rhs) = if reverse { (kb, ka) } else { (ka, kb) };
             lhs.as_str().unwrap_or("").cmp(rhs.as_str().unwrap_or(""))
+        }),
+        SortKind::AllFloat => keyed.sort_by(|(ka, _), (kb, _)| {
+            let (lhs, rhs) = if reverse { (kb, ka) } else { (ka, kb) };
+            sort_float_order(lhs, rhs)
         }),
         _ => {
             keyed.sort_by(|(ka, _), (kb, _)| {

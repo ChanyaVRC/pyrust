@@ -389,6 +389,11 @@ pub enum SortKind {
     AllInt,
     /// Every element is a `str` — compare via `as_str`.
     AllStr,
+    /// Every element is an exact, non-NaN `float` — compare via
+    /// [`sort_float_order`] (no type dispatch, no `Result`, cannot raise).
+    /// NaN-containing lists stay on `General` so CPython's comparison
+    /// semantics are preserved; `int`/`bool` mixes stay on `General` too.
+    AllFloat,
     /// At least one `PyInstance` — comparisons may fire user `__lt__`, so the
     /// caller must route through the interpreter comparator.
     HasInstance,
@@ -403,21 +408,40 @@ pub enum SortKind {
 pub fn classify_sort<'a>(items: impl Iterator<Item = &'a Value>) -> SortKind {
     let mut all_int = true;
     let mut all_str = true;
+    let mut all_float = true;
     let mut has_instance = false;
     let mut any = false;
     for v in items {
         any = true;
         match v.kind() {
-            ValueKind::Int(_) => all_str = false,
-            ValueKind::Str(_) => all_int = false,
+            ValueKind::Int(_) => {
+                all_str = false;
+                all_float = false;
+            }
+            ValueKind::Str(_) => {
+                all_int = false;
+                all_float = false;
+            }
+            // A NaN anywhere disqualifies the native comparator (its `<` is
+            // never true, which `partial_cmp` cannot express as a total
+            // preorder); the general path reproduces CPython exactly.
+            ValueKind::Float(f) => {
+                all_int = false;
+                all_str = false;
+                if f.is_nan() {
+                    all_float = false;
+                }
+            }
             ValueKind::PyInstance(_) => {
                 has_instance = true;
                 all_int = false;
                 all_str = false;
+                all_float = false;
             }
             _ => {
                 all_int = false;
                 all_str = false;
+                all_float = false;
             }
         }
     }
@@ -427,7 +451,84 @@ pub fn classify_sort<'a>(items: impl Iterator<Item = &'a Value>) -> SortKind {
         SortKind::AllInt
     } else if any && all_str {
         SortKind::AllStr
+    } else if any && all_float {
+        SortKind::AllFloat
     } else {
         SortKind::General
+    }
+}
+
+/// Native comparator for [`SortKind::AllFloat`] (NaN-free exact floats).
+/// Deliberately not `f64::total_cmp`: `-0.0 == 0.0` in Python, so they must
+/// compare `Equal` to keep the stable sort's relative order.
+#[inline]
+pub fn sort_float_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    a.as_float_raw()
+        .partial_cmp(&b.as_float_raw())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+#[cfg(test)]
+mod sort_kind_tests {
+    use super::{SortKind, Value, classify_sort, sort_float_order};
+    use std::cmp::Ordering;
+
+    fn kind(items: &[Value]) -> SortKind {
+        classify_sort(items.iter())
+    }
+
+    #[test]
+    fn exact_floats_classify_all_float() {
+        let v = [
+            Value::float(1.5),
+            Value::float(-0.0),
+            Value::float(f64::INFINITY),
+        ];
+        assert!(matches!(kind(&v), SortKind::AllFloat));
+    }
+
+    #[test]
+    fn nan_disqualifies_all_float() {
+        let v = [Value::float(1.5), Value::float(f64::NAN), Value::float(2.0)];
+        assert!(matches!(kind(&v), SortKind::General));
+    }
+
+    #[test]
+    fn int_float_mix_stays_general() {
+        let v = [Value::float(1.5), Value::int(2)];
+        assert!(matches!(kind(&v), SortKind::General));
+        let v = [Value::int(2), Value::float(1.5)];
+        assert!(matches!(kind(&v), SortKind::General));
+    }
+
+    #[test]
+    fn homogeneous_int_and_str_unchanged() {
+        assert!(matches!(
+            kind(&[Value::int(1), Value::int(2)]),
+            SortKind::AllInt
+        ));
+        assert!(matches!(
+            kind(&[Value::string("a"), Value::string("b")]),
+            SortKind::AllStr
+        ));
+        assert!(matches!(kind(&[]), SortKind::General));
+    }
+
+    #[test]
+    fn float_order_treats_signed_zero_as_equal() {
+        let (pz, nz) = (Value::float(0.0), Value::float(-0.0));
+        assert_eq!(sort_float_order(&pz, &nz), Ordering::Equal);
+        assert_eq!(sort_float_order(&nz, &pz), Ordering::Equal);
+        let mut v = [pz, nz];
+        v.sort_by(sort_float_order);
+        assert!(v[0].as_float_raw().is_sign_positive());
+        assert!(v[1].as_float_raw().is_sign_negative());
+        assert_eq!(
+            sort_float_order(
+                &Value::float(f64::NEG_INFINITY),
+                &Value::float(f64::INFINITY)
+            ),
+            Ordering::Less
+        );
     }
 }
