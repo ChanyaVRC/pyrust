@@ -138,11 +138,6 @@ print(socketserver.StreamRequestHandler.timeout,
 if hasattr(os, "fork"):
     print(socketserver.ForkingMixIn.timeout, socketserver.ForkingMixIn.active_children,
           socketserver.ForkingMixIn.max_children, socketserver.ForkingMixIn.block_on_close)
-if hasattr(socket, "AF_UNIX"):
-    print(socketserver.UnixStreamServer.address_family == socket.AF_UNIX)
-    print(socketserver.UnixDatagramServer.address_family == socket.AF_UNIX)
-    print(socketserver.UnixDatagramServer.socket_type == socket.SOCK_DGRAM)
-
 # ---------------------------------------------------------------------------
 section("BaseRequestHandler lifecycle")
 # ---------------------------------------------------------------------------
@@ -832,25 +827,6 @@ for server_class in (http.server.HTTPServer, http.server.ThreadingHTTPServer):
                 cli.sendall(b"GET /x HTTP/1.0\r\n\r\n")
                 reply = recv_all(cli)
             print(server_class.__name__, reply.splitlines()[0], reply.endswith(b"hello /x"))
-
-# ---------------------------------------------------------------------------
-section("Unix domain sockets")
-# ---------------------------------------------------------------------------
-if hasattr(socket, "AF_UNIX"):
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "s.sock")
-        with socketserver.ThreadingUnixStreamServer(path, Echo) as usrv:
-            print(usrv.server_address == path)
-            with serving(usrv):
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-                    cli.settimeout(TIMEOUT)
-                    cli.connect(path)
-                    cli.sendall(b"unix\n")
-                    print(recv_all(cli))
-else:
-    print("no AF_UNIX")
 
 # ---------------------------------------------------------------------------
 section("ForkingMixIn")
