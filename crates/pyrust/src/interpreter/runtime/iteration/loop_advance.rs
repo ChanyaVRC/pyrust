@@ -194,6 +194,81 @@ fn classify_generator_loop_state(state: &Rc<GeneratorCell>) -> Option<LoopIterat
     }
 }
 
+/// How a canonical `next(g)` / `next(g, default)` / `g.send(v)` call (#3638)
+/// can advance its receiver.
+pub(crate) enum GeneratorCallDrive {
+    /// A suspended or fresh plain generator the VM can resume on its generator
+    /// trampoline.
+    Drive(Rc<GeneratorCell>),
+    /// A plain generator that already finished: the call's result is its
+    /// default, or a bare `StopIteration`.
+    Exhausted,
+    /// Anything else; the generic call path owns its result or error.
+    Other,
+}
+
+/// Is `value` a plain generator object (a `def` body containing `yield`)?
+///
+/// The VM's cheap gate for the `next(g)` / `g.send(v)` generator paths
+/// (#3638): a tag check that reads no state cell (and, unlike
+/// [`Value::kind`], borrows no list), so every other call argument and every
+/// other iterator keeps its generic call path at no extra cost.
+#[inline(always)]
+pub(crate) fn is_plain_generator_value(value: &Value) -> bool {
+    !value.is_unset()
+        && matches!(
+            value.as_opaque(),
+            Some(pyrust_core::Opaque::Generator(state))
+                if state.kind() == pyrust_core::GeneratorKind::Generator
+        )
+}
+
+/// Classify the receiver of a canonical `next(g)` / `next(g, default)` /
+/// `g.send(v)` call (#3638).
+///
+/// A plain generator is driven under the same conditions as a `for` loop's
+/// drive ([`classify_generator_loop_state`]). `sent` is the value `send()`
+/// delivers (`None` for `next`): a just-started generator only accepts
+/// `None`. A running, coroutine or async generator, a generator the
+/// trampoline cannot carry, or any other iterator is
+/// [`GeneratorCallDrive::Other`].
+#[inline]
+pub(crate) fn classify_generator_call_drive(
+    value: &Value,
+    sent: Option<&Value>,
+) -> GeneratorCallDrive {
+    let Some(ValueKind::Generator(state)) = value.as_some().map(Value::kind) else {
+        return GeneratorCallDrive::Other;
+    };
+    if state.kind() != pyrust_core::GeneratorKind::Generator {
+        return GeneratorCallDrive::Other;
+    }
+    let Ok(borrowed) = state.try_borrow() else {
+        return GeneratorCallDrive::Other;
+    };
+    let Some(frame) = borrowed.downcast_ref::<GeneratorFrame>() else {
+        return GeneratorCallDrive::Other;
+    };
+    if frame.is_coroutine {
+        return GeneratorCallDrive::Other;
+    }
+    if frame.done {
+        return GeneratorCallDrive::Exhausted;
+    }
+    let drivable = !frame.code.has_exc_handlers
+        && (frame.pc != 0 || sent.is_none_or(Value::is_none))
+        && !frame.has_exc_state()
+        && !matches!(
+            frame.code.insns.get(frame.pc),
+            Some(crate::bytecode::Insn::YieldFrom { .. })
+        );
+    if drivable {
+        GeneratorCallDrive::Drive(Rc::clone(state))
+    } else {
+        GeneratorCallDrive::Other
+    }
+}
+
 fn require_iterator_item(item: Option<Value>) -> Result<Value> {
     item.ok_or_else(stop_iteration)
 }

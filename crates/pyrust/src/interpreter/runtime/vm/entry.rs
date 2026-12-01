@@ -209,9 +209,9 @@ impl Interpreter {
         // seed the dispatch loop's `cur_line` with the suspended yield line so a
         // traceback for an exception caught inside the body reports the yield
         // line rather than the caller's throw call site.  Only relevant once the
-        // generator has yielded at least once (pc != 0 ⇒ suspended_line set).
+        // generator has yielded at least once (pc != 0 ⇒ suspended_pc set).
         if inject_exc.is_some() && frame.pc != 0 {
-            pyrust_core::set_current_vm_line(frame.suspended_line);
+            pyrust_core::set_current_vm_line(frame.code.line_at(frame.suspended_pc as usize));
         }
         let call_hook_res = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
             self.vm_hook_function_call(&frame.code)
@@ -276,7 +276,7 @@ impl Interpreter {
                     saved.exc_saved_active_slice,
                 );
                 frame.yield_dst = saved.yield_dst;
-                frame.suspended_line = saved.suspended_line;
+                frame.suspended_pc = saved.suspended_pc;
                 Ok(value)
             }
             Ok(FrameOutcome::Returned(ret_val)) => {
@@ -438,10 +438,11 @@ impl Interpreter {
     ) -> Result<()> {
         // Every native, call-trampolined, and generator-driven frame owns a
         // CallDepthGuard, so the TLS value remains complete even when an arena
-        // boundary creates a nested native VM entry.
-        if call_depth() >= max_call_depth(self) {
+        // boundary creates a nested native VM entry. One TLS access checks the
+        // limit and takes the slot (#3638).
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Err(self.recursion_limit_error()?);
-        }
+        };
         // Check the generator frame out of its `Value`.
         let mut gframe: Box<GeneratorFrame> = {
             let mut b = state_rc.borrow_mut();
@@ -456,6 +457,7 @@ impl Interpreter {
         };
         // Deliver the implicit `None` sent value to a suspended generator
         // (skipped for a fresh one, pc == 0, whose yield_dst is not yet meaningful).
+        // A `g.send(v)` drive (#3638) overwrites it once entered.
         if gframe.pc != 0 {
             let yd = gframe.yield_dst as usize;
             gframe.regs[yd] = Value::none();
@@ -492,7 +494,7 @@ impl Interpreter {
         };
         let tramp_floor = self.tramp_stack.len();
         self.gen_drive_stack.push(GenDriveFrame {
-            _depth_guard: CallDepthGuard::enter(),
+            _depth_guard: depth_guard,
             state_rc,
             gframe,
             saved_regs: std::mem::replace(st.regs, unsafe {
@@ -501,6 +503,7 @@ impl Interpreter {
             saved_cells: std::mem::replace(st.cells, gen_cells_slice),
             saved_pc: *st.pc,
             exit_pc,
+            call_default: Value::unset(),
             dst,
             saved_base: *st.tramp_active_base,
             saved_code_ptr: *st.code_ptr,

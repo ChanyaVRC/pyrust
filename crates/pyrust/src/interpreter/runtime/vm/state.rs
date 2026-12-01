@@ -107,12 +107,14 @@ pub(crate) struct GeneratorFrame {
     /// (`Value::none()` for `next()`, the caller's argument for `send()`).
     /// Meaningless until the generator has yielded at least once (`pc != 0`).
     pub(crate) yield_dst: crate::bytecode::Reg,
-    /// Source line of the `yield` the generator is currently suspended at
-    /// (`0` before the first yield).  Restored into the dispatch loop's
-    /// `cur_line` on resume so that an exception caught inside the body after a
-    /// `generator.throw()` reports the yield line — not the throw call site —
-    /// in its traceback (issue #2445).
-    pub(crate) suspended_line: u32,
+    /// Instruction index of the `yield` / `yield from` the generator is
+    /// currently suspended at (`0` before the first yield).  Its source line
+    /// is restored into the dispatch loop's `cur_line` on a `throw()` /
+    /// `close()` resume so that an exception caught inside the body reports
+    /// the yield line — not the throw call site — in its traceback (issue
+    /// #2445).  Kept as a pc and resolved only there, so a yield does not
+    /// search the line table (#3638).
+    pub(crate) suspended_pc: u32,
     pub(crate) done: bool,
     /// True when this frame backs a *coroutine* (an `async def` body, issue
     /// #1039) rather than a plain generator.  Coroutines reuse the entire
@@ -519,6 +521,25 @@ impl TrampFrame {
 /// (→ `ValueError`) instead of mis-reading it as an exhausted iterator.
 pub(super) struct GenDriving;
 
+/// [`GenDriveFrame::exit_pc`] of a generator driven by a canonical `next(g)`,
+/// `next(g, default)` or `g.send(v)` call (#3638) instead of a `ForIter`. A
+/// yield delivers the value to the call's destination register exactly like a
+/// loop drive; a return finishes the call out of line (the default, or
+/// `StopIteration` raised at the call site). Never a real instruction index.
+const GEN_DRIVE_EXIT_CALL: usize = usize::MAX;
+
+/// Outcome of the VM's canonical `next(g)` / `next(g, default)` path
+/// (`Interpreter::vm_exec_next_call`, #3638).
+enum NextCallOutcome {
+    /// A generator is now driving on the trampoline; its yield or return
+    /// finishes the call.
+    Driving,
+    /// The call's result.
+    Done(Value),
+    /// Not handled: take the generic call path.
+    Generic,
+}
+
 /// Generator-trampoline frame (#2253): the generator's checked-out frame plus
 /// the consumer state restored when the generator yields / returns / raises.
 /// Owned by `Interpreter::gen_drive_stack` across nested VM entries (#3159).
@@ -539,8 +560,12 @@ pub(crate) struct GenDriveFrame {
     saved_cells: CellSlice,
     /// Consumer pc after the `ForIter` (resume point on a yield).
     saved_pc: usize,
-    /// Consumer's `ForIter` loop-exit pc (jumped to on a generator return).
+    /// Consumer's `ForIter` loop-exit pc (jumped to on a generator return), or
+    /// [`GEN_DRIVE_EXIT_CALL`] for a `next(g)` / `g.send(v)` call drive (#3638).
     exit_pc: usize,
+    /// A call drive's `next(g, default)` fallback, delivered instead of
+    /// `StopIteration` when the generator returns; unset otherwise.
+    call_default: Value,
     /// Consumer register that receives each yielded value.
     dst: u32,
     /// Consumer's `tramp_active_base`.
@@ -634,9 +659,9 @@ pub(crate) struct GenSaveState {
     /// Carried here so `resume_generator_with_exc` can persist it onto
     /// `GeneratorFrame::yield_dst` for the subsequent send() call.
     pub(crate) yield_dst: crate::bytecode::Reg,
-    /// Source line of the `Yield` that produced this suspension, persisted onto
-    /// `GeneratorFrame::suspended_line` (issue #2445).
-    pub(crate) suspended_line: u32,
+    /// Instruction index of the `Yield` that produced this suspension,
+    /// persisted onto `GeneratorFrame::suspended_pc` (issue #2445).
+    pub(crate) suspended_pc: u32,
 }
 
 /// Outcome of executing a generator frame (returned by `run_bytecode_inner` and
