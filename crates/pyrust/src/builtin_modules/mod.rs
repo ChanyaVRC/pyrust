@@ -337,6 +337,7 @@ macro_rules! pyrust_builtin_modules {
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "threading" => return threading::post_load_init(interp, module),
                 "queue" => return queue::post_load_init(interp, module),
+                "socketserver" => return socketserver::post_load_init(interp, module),
                 "_queue" => return _queue::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
@@ -582,6 +583,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| threading::native_doc(registry_key))
         .or_else(|| queue::native_doc(registry_key))
         .or_else(|| _queue::native_doc(registry_key))
+        .or_else(|| socketserver::native_doc(registry_key))
         .or_else(|| typing::native_doc(registry_key))
         .or_else(|| dataclasses::native_doc(registry_key))
 }
@@ -962,10 +964,12 @@ pyrust_builtin_modules! {
     ipaddress @inject,
     socket @inject,
     selectors,
-    // `socketserver` (issue #3223): Python 3.12 generic TCP/UDP socket server
+    // `socketserver` (issues #3223, #3595): Python 3.12 generic socket server
     // framework (`BaseServer`, `TCPServer`, `UDPServer`, `ThreadingMixIn`,
-    // `BaseRequestHandler`, `StreamRequestHandler`, `DatagramRequestHandler`).
-    socketserver @inject,
+    // `ForkingMixIn`, `BaseRequestHandler`, `StreamRequestHandler`,
+    // `DatagramRequestHandler`), 100% native Rust in `socketserver.rs`, no
+    // Python injection.
+    socketserver,
     // `copyreg`, `graphlib`, `threading`, and `queue` (issues #3208, #3459,
     // #3462, #3555, #3556): Python 3.12 pickle/copy extension registry and
     // topological graph sorter (`copyreg` and `graphlib` are 100% native Rust

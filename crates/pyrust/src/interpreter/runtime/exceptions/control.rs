@@ -245,6 +245,20 @@ impl Interpreter {
         self.reset_captured_frames_if_reraise(residual);
     }
 
+    /// Enter a native `except` / `finally` clause that handles `exc`: an
+    /// exception raised until [`Self::leave_native_handler`] gets `exc` as its
+    /// implicit `__context__`.  Returns the mark to leave with.
+    pub(crate) fn enter_native_handler(&mut self, exc: &Value) -> usize {
+        let mark = self.handled_exc_stack.len();
+        self.handled_exc_stack.push(exc.clone());
+        mark
+    }
+
+    /// Leave the clause entered by [`Self::enter_native_handler`].
+    pub(crate) fn leave_native_handler(&mut self, mark: usize) {
+        self.handled_exc_stack.truncate(mark);
+    }
+
     /// Returns true when the two `Value`s wrap the same `PyInstance`
     /// (pointer-equal).  Used to detect when control is inside an
     /// active `except` handler body — i.e. when the interpreter's
