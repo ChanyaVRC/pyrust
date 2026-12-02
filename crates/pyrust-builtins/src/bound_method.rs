@@ -254,6 +254,42 @@ pub fn as_bound_method(value: &Value) -> Option<(Rc<String>, Value)> {
     Some((Rc::clone(&s.name), s.receiver.clone()))
 }
 
+/// Borrow `(name, receiver, target_descriptor)` from a bound-method `Value`
+/// without cloning its `Rc<String>` or receiver `Value`.
+#[inline]
+pub fn with_bound_method<R>(
+    value: &Value,
+    f: impl FnOnce(&str, &Value, Option<&'static str>) -> R,
+) -> Option<R> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !has_bound_method_ops(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let s = borrow.downcast_ref::<BoundMethodState>()?;
+    Some(f(s.name.as_str(), &s.receiver, s.target_descriptor))
+}
+
+/// Borrow the captured receiver of a value already proved to be a bound method
+/// (e.g. a warm call-site cache hit) without cloning the receiver.
+#[inline]
+pub fn with_bound_receiver<R>(value: &Value, f: impl FnOnce(&Value) -> R) -> Option<R> {
+    let ValueKind::BuiltinObject { state, .. } = value.kind() else {
+        return None;
+    };
+    let borrow = state.borrow();
+    let s = borrow.downcast_ref::<BoundMethodState>()?;
+    Some(f(&s.receiver))
+}
+
+/// Clone the captured receiver of a value already proved to be a bound method.
+#[inline]
+pub fn clone_bound_receiver(value: &Value) -> Option<Value> {
+    with_bound_receiver(value, Value::clone)
+}
+
 /// Read the per-object `__module__` slot of a captured built-in method.
 pub fn module_value(value: &Value) -> Option<Value> {
     let ValueKind::BuiltinObject { ops, state } = value.kind() else {
