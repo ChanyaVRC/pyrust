@@ -758,6 +758,16 @@ pub enum Insn {
     GetIter(u8, Reg),
     /// if iters[slot] exhausted: pc += offset; else R[dst] = next(iters[slot])
     ForIter(Reg, u8, i32),
+    /// Rotated `for` back-edge (#3680), produced only by the late
+    /// `pass_rotate_for_loops`: the bottom of `h: ForIter(dst, slot, ->exit);
+    /// body; ForIterBack(dst, slot, ->h+1); exit:`.  Behaves exactly like
+    /// `Jump(->h)` followed by the header `ForIter`: if iters[slot] yields,
+    /// R[dst] = next(iters[slot]) and pc = pc + offset (the body start, i.e.
+    /// header + 1); when exhausted, falls through to `exit`.  The VM advances
+    /// with pc already at header + 1, so errors and tracebacks are attributed
+    /// to the header `ForIter`; a user-defined iterator or drivable generator
+    /// is not stepped here but re-dispatches the header (pc = header).
+    ForIterBack(Reg, u8, i32),
     /// error if R[reg] is uninitialised: "cannot access local variable '<name>' ..."
     CheckLocal(Reg, u16),
     /// raise AssertionError(R[msg]), or AssertionError() when `msg == NO_ASSERT_MSG`.

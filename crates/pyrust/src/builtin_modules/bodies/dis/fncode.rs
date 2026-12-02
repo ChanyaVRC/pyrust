@@ -168,6 +168,7 @@ pub(super) fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::LenSeqOrExit(_, _, k)
         | Insn::CallInlineBinOp(_, k)
         | Insn::ForIter(_, _, k)
+        | Insn::ForIterBack(_, _, k)
         | Insn::SetupExcept(k)
         | Insn::MatchExcept(_, k)
         | Insn::MatchExceptStar(_, k) => i64::from(*k),
@@ -905,6 +906,16 @@ pub(super) fn decode_insn(
                 arg: Some(i64::from(*off)),
                 argval: Value::int(t),
                 argrepr: format!("iter#{slot} -> r{dst}, end to {t}"),
+            }
+        }
+        Insn::ForIterBack(dst, slot, off) => {
+            let (t, _) = target(i64::from(*off));
+            DecodedInsn {
+                opname: "FOR_ITER_BACK",
+                opcode: 112,
+                arg: Some(i64::from(*off)),
+                argval: Value::int(t),
+                argrepr: format!("iter#{slot} -> r{dst}, loop to {t}"),
             }
         }
         Insn::CheckLocal(reg, idx) => {

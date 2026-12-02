@@ -91,6 +91,7 @@ pub(crate) fn jump_offset(insn: &Insn) -> Option<i32> {
         | Insn::CmpJumpIfFalseConst(_, _, _, k)
         | Insn::CmpJumpIfTrueConst(_, _, _, k)
         | Insn::ForIter(_, _, k)
+        | Insn::ForIterBack(_, _, k)
         | Insn::SetupExcept(k)
         | Insn::MatchExcept(_, k)
         | Insn::MatchExceptStar(_, k) => Some(*k),
@@ -110,6 +111,7 @@ pub(crate) fn jump_offset_mut(insn: &mut Insn) -> Option<&mut i32> {
         | Insn::CmpJumpIfFalseConst(_, _, _, k)
         | Insn::CmpJumpIfTrueConst(_, _, _, k)
         | Insn::ForIter(_, _, k)
+        | Insn::ForIterBack(_, _, k)
         | Insn::SetupExcept(k)
         | Insn::MatchExcept(_, k)
         | Insn::MatchExceptStar(_, k) => Some(k),
@@ -173,6 +175,7 @@ macro_rules! dispatch_insn_operands {
             | ReturnNone
             | RaiseReRaise
             | ForIter(..)
+            | ForIterBack(..)
             | DeleteModuleGlobal(..)
             | CheckLocal(..)
             | RecordClassStore(..)

@@ -47,6 +47,7 @@ mod concat_and_loop_inversion;
 mod constant_folding;
 mod cross_jump;
 mod elimination;
+mod for_loop_rotation;
 mod inlining;
 mod int_loop_versioning;
 mod loop_motion;

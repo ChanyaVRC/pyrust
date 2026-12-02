@@ -86,6 +86,7 @@ fn pre_build_cfg(insns: &[Insn]) -> Option<PreCfg> {
             | Insn::CmpJumpIfFalseConst(_, _, _, k)
             | Insn::CmpJumpIfTrueConst(_, _, _, k)
             | Insn::ForIter(_, _, k)
+            | Insn::ForIterBack(_, _, k)
             | Insn::SetupExcept(k)
             | Insn::MatchExcept(_, k)
             | Insn::MatchExceptStar(_, k) => {

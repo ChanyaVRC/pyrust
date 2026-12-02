@@ -1191,14 +1191,17 @@ impl Interpreter {
     }
 
     /// Resolve `(frame, local_trace)` for a `'line'` trace event on
-    /// `view_index` when `cur_line` changed or looped back (`pc < trace_last_pc`)
-    /// and `f_trace` is non-`None` with `f_trace_lines == true`, updating
+    /// `view_index` when `cur_line` changed or looped back (`pc < trace_last_pc`,
+    /// or `back_edge`: a rotated `for` back-edge reported at its header pc,
+    /// which always arrives by a backward jump even when the loop body is
+    /// empty) and `f_trace` is non-`None` with `f_trace_lines == true`, updating
     /// `trace_last_line`, `trace_last_pc`, and `frame.f_lineno`.
     pub(crate) fn prepare_line_trace_frame(
         &mut self,
         view_index: usize,
         cur_line: u32,
         pc: usize,
+        back_edge: bool,
     ) -> Option<(Value, Value)> {
         let mut should_emit = false;
         let frame = with_frame_cache_mut(self, view_index, |slot| {
@@ -1209,7 +1212,9 @@ impl Interpreter {
                     .as_ref()
                     .and_then(pyrust_core::WeakValueCache::upgrade)
             })?;
-            if cur_line != 0 && (cur_line != cache.trace_last_line || pc < cache.trace_last_pc) {
+            if cur_line != 0
+                && (back_edge || cur_line != cache.trace_last_line || pc < cache.trace_last_pc)
+            {
                 cache.trace_last_line = cur_line;
                 cache.trace_last_pc = pc;
                 should_emit = true;

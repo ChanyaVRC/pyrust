@@ -129,6 +129,7 @@ fn pass_cross_jump_once(
             | Insn::CmpJumpIfFalseConst(_, _, _, k)
             | Insn::CmpJumpIfTrueConst(_, _, _, k)
             | Insn::ForIter(_, _, k)
+            | Insn::ForIterBack(_, _, k)
             | Insn::SetupExcept(k)
             | Insn::MatchExcept(_, k)
             | Insn::MatchExceptStar(_, k) => Some(*k),
@@ -156,6 +157,7 @@ fn pass_cross_jump_once(
                 | Insn::CmpJumpIfFalseConst(..)
                 | Insn::CmpJumpIfTrueConst(..)
                 | Insn::ForIter(..)
+                | Insn::ForIterBack(..)
                 | Insn::SetupExcept(_)
                 | Insn::MatchExcept(..)
                 | Insn::MatchExceptStar(..)

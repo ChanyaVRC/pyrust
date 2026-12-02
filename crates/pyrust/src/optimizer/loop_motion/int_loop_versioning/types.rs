@@ -417,6 +417,7 @@ fn replace_jump_offset(insn: Insn, off: i32) -> Insn {
         CountCmpJumpFalse(v, op, s, imm, _) => CountCmpJumpFalse(v, op, s, imm, off),
         CallInlineBinOp(desc, _) => CallInlineBinOp(desc, off),
         ForIter(dst, slot, _) => ForIter(dst, slot, off),
+        ForIterBack(dst, slot, _) => ForIterBack(dst, slot, off),
         SetupExcept(_) => SetupExcept(off),
         MatchExcept(r, _) => MatchExcept(r, off),
         MatchExceptStar(desc, _) => MatchExceptStar(desc, off),

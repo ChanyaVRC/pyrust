@@ -8,6 +8,7 @@ fn insn_is_back_edge(insn: &Insn) -> bool {
         | Insn::JumpIfFalse(_, k)
         | Insn::JumpIfTrue(_, k)
         | Insn::ForIter(_, _, k)
+        | Insn::ForIterBack(_, _, k)
         | Insn::CmpJumpIfFalse(_, _, _, k)
         | Insn::CmpJumpIfTrue(_, _, _, k)
         | Insn::CmpJumpIfFalseConst(_, _, _, k)
@@ -61,6 +62,7 @@ fn scratch_dead_after(insns: &[Insn], descs: &[InsnDesc], start: usize, r: u32) 
                 | Insn::CmpJumpIfFalseConst(..)
                 | Insn::CmpJumpIfTrueConst(..)
                 | Insn::ForIter(..)
+                | Insn::ForIterBack(..)
                 | Insn::SetupExcept(..)
                 | Insn::Yield { .. }
                 | Insn::YieldFrom { .. }

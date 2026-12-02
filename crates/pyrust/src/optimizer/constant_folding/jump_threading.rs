@@ -46,6 +46,7 @@ fn pass_thread_jumps(insns: Vec<Insn>) -> Vec<Insn> {
                 CmpJumpIfFalseConst(r, op, c, k) => CmpJumpIfFalseConst(r, op, c, thread(k)),
                 CmpJumpIfTrueConst(r, op, c, k) => CmpJumpIfTrueConst(r, op, c, thread(k)),
                 ForIter(dst, slot, k) => ForIter(dst, slot, thread(k)),
+                ForIterBack(dst, slot, k) => ForIterBack(dst, slot, thread(k)),
                 SetupExcept(k) => SetupExcept(thread(k)),
                 MatchExcept(r, k) => MatchExcept(r, thread(k)),
                 MatchExceptStar(desc, k) => MatchExceptStar(desc, thread(k)),

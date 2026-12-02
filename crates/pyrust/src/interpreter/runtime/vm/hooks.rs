@@ -442,7 +442,7 @@ fn insn_reg_access(
                 RegAccess::None
             }
         }
-        Insn::ForIter(dst, _, _) => {
+        Insn::ForIter(dst, _, _) | Insn::ForIterBack(dst, _, _) => {
             if *dst == target {
                 // Only writes on the non-exhausted branch.
                 RegAccess::MayWrite
@@ -473,6 +473,22 @@ fn insn_reg_access(
         | Insn::PopExcContext
         | Insn::RecordClassDel(_)
         | Insn::DeleteModuleGlobal(_) => RegAccess::None,
+    }
+}
+
+/// The header `ForIter` pc of a rotated `for` back-edge (`ForIterBack`,
+/// #3680) at `pc`, if that is what `pc` holds.  The back-edge stands in for
+/// the unrotated `Jump` back to the header plus the header itself, so a
+/// `'line'` trace step there is reported as a backward jump onto the header:
+/// the `for` line fires on every iteration (including the final, exhausting
+/// one, and for an empty one-line body whose `ForIterBack` loops onto
+/// itself), exactly as before the rotation and as in CPython.
+fn rotated_for_header_pc(code: &crate::bytecode::FnCode, pc: usize) -> Option<usize> {
+    match code.insns.get(pc) {
+        Some(crate::bytecode::Insn::ForIterBack(_, _, off)) => {
+            usize::try_from(pc as i64 + i64::from(*off)).ok()
+        }
+        _ => None,
     }
 }
 
@@ -529,6 +545,7 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
         | Insn::LenSeqOrExit(_, _, off)
         | Insn::CallInlineBinOp(_, off)
         | Insn::ForIter(_, _, off)
+        | Insn::ForIterBack(_, _, off)
         | Insn::SetupExcept(off)
         | Insn::MatchExcept(_, off)
         | Insn::MatchExceptStar(_, off) => {
@@ -991,9 +1008,13 @@ impl Interpreter {
         }
 
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0 && !code.is_inlined_comp {
-            let cur_line = code.line_at(pc);
+            let (trace_pc, back_edge) = match rotated_for_header_pc(code, pc) {
+                Some(header) => (header, true),
+                None => (pc, false),
+            };
+            let cur_line = code.line_at(trace_pc);
             if cur_line != 0 {
-                self.vm_emit_line_trace(cur_line, pc)?;
+                self.vm_emit_line_trace(cur_line, trace_pc, back_edge)?;
             }
         }
         if self.vm_hooks_flags & VM_HOOK_TRACEMALLOC != 0 {
@@ -1212,11 +1233,12 @@ impl Interpreter {
     /// (or jumped backward in a loop).
     #[cold]
     #[inline(never)]
-    fn vm_emit_line_trace(&mut self, cur_line: u32, pc: usize) -> Result<()> {
+    fn vm_emit_line_trace(&mut self, cur_line: u32, pc: usize, back_edge: bool) -> Result<()> {
         let Some(view_index) = self.visible_view_index_for_depth(0) else {
             return Ok(());
         };
-        let Some((frame, local_trace)) = self.prepare_line_trace_frame(view_index, cur_line, pc)
+        let Some((frame, local_trace)) =
+            self.prepare_line_trace_frame(view_index, cur_line, pc, back_edge)
         else {
             return Ok(());
         };

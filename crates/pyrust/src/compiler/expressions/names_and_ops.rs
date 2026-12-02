@@ -27,6 +27,7 @@ impl Compiler {
             | Insn::BuildTuple(d, ..)
             | Insn::BuildDict(d, ..)
             | Insn::ForIter(d, ..)
+            | Insn::ForIterBack(d, ..)
             | Insn::LoadExc(d)
             | Insn::ImportModule(d, ..) => d,
             Insn::MakeFunction(desc_idx) => {
