@@ -148,6 +148,22 @@ impl BytecodeEmitter<'_> {
                     defs.iter().map(|&d| self.reg_of(d)).collect()
                 };
                 let use_regs: SmallVec<[Reg; 4]> = uses.iter().map(|&u| self.reg_of(u)).collect();
+                // `Unpack` whose results were coalesced into consecutive canonical
+                // locals writes them in place instead of via a scratch window
+                // followed by one `Move` per target. The VM stores only after the
+                // whole unpack succeeded and tolerates `src` inside the window.
+                if let Insn::Unpack(_, _, n) = insn
+                    && let Some(&first) = effective_defs.first()
+                    && effective_defs.len() == *n as usize
+                    && first as usize + effective_defs.len() <= self.func.num_locals as usize
+                    && effective_defs
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &d)| d == first + k as Reg)
+                {
+                    self.emit(Insn::Unpack(first, use_regs[0], *n), ln, sp);
+                    return;
+                }
                 materialize_side_effect_insn(
                     insn,
                     &self.func.descs,

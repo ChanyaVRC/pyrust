@@ -123,17 +123,97 @@ pub(super) fn compute_coalescing(
     }
 
     // 2. Coalesce `ForIter::dst` directly into the loop variable when `body_bb`
-    //    immediately stores it via `StoreLocal { reg, val: dst }` as its sole use.
+    //    immediately stores it via `StoreLocal { reg, val: dst }`. A sole use
+    //    needs no further proof; when the body also reads `dst` (the common
+    //    `for x in xs: ... x ...` shape) `R[reg]` must stay unclobbered while
+    //    `dst` is live, exactly as for a coalesced `LoadLocal`. `ForIter` does
+    //    not write `dst` on exhaustion, so the loop variable keeps its last
+    //    (or still-unbound) value either way.
     for &bb_id in &dom.rpo {
         let bi = bb_id.0 as usize;
         if let Terminator::ForIter { dst, body_bb, .. } = func.blocks[bi].term
-            && liveness.use_count[dst.0 as usize] == 1
             && let Some(first_inst) = func.blocks[body_bb.0 as usize].instrs.first()
             && let MirOp::StoreLocal { reg, val } = first_inst.op
             && val == dst
+            && ((liveness.use_count[dst.0 as usize] == 1)
+                || ((reg as usize) < liveness.local_write_positions.len()
+                    && is_local_unclobbered_while_live(
+                        func,
+                        dom,
+                        liveness,
+                        dst,
+                        reg,
+                        body_bb.0 as usize,
+                        1,
+                    )))
         {
             val_to_reg[dst.0 as usize] = reg;
             preassigned[dst.0 as usize] = true;
+        }
+    }
+
+    // 2b. Coalesce the `n` results of an `Unpack` (`for a, b in ...`, `a, b = t`)
+    //     directly into consecutive canonical locals when every result is
+    //     immediately stored, in order, by `StoreLocal { reg: r + i, val: d_i }`
+    //     and each `R[r + i]` stays unclobbered while `d_i` is live. The VM then
+    //     writes the targets in place (`store_loop_pair` already targets the
+    //     `Unpack` window) and the trailing stores become no-ops.
+    for &bb_id in &dom.rpo {
+        let bi = bb_id.0 as usize;
+        let instrs = &func.blocks[bi].instrs;
+        for (ii, inst) in instrs.iter().enumerate() {
+            let MirOp::SideEffectInsn {
+                insn: Insn::Unpack(_, _, n),
+                defs,
+                ..
+            } = &inst.op
+            else {
+                continue;
+            };
+            let n = *n as usize;
+            if n < 2 || defs.len() != n {
+                continue;
+            }
+            let Some(stores) = instrs.get(ii + 1..ii + 1 + n) else {
+                continue;
+            };
+            let mut base: Option<Reg> = None;
+            let mut ok = true;
+            for (k, (store, &d)) in stores.iter().zip(defs.iter()).enumerate() {
+                let MirOp::StoreLocal { reg, val } = store.op else {
+                    ok = false;
+                    break;
+                };
+                let expected = *base.get_or_insert(reg) + k as Reg;
+                if val != d || reg != expected || preassigned[d.0 as usize] {
+                    ok = false;
+                    break;
+                }
+            }
+            let Some(base) = base.filter(|_| ok) else {
+                continue;
+            };
+            if (base as usize) + n > liveness.local_write_positions.len() {
+                continue;
+            }
+            let proven = defs.iter().enumerate().all(|(k, &d)| {
+                liveness.use_count[d.0 as usize] == 1
+                    || is_local_unclobbered_while_live(
+                        func,
+                        dom,
+                        liveness,
+                        d,
+                        base + k as Reg,
+                        bi,
+                        ii + 2 + k,
+                    )
+            });
+            if proven {
+                for (k, &d) in defs.iter().enumerate() {
+                    val_to_reg[d.0 as usize] = base + k as Reg;
+                    preassigned[d.0 as usize] = true;
+                }
+            }
         }
     }
 
