@@ -464,6 +464,7 @@ fn insn_reg_access(
         | Insn::Jump(_)
         | Insn::JumpIfIterNotIntRange(..)
         | Insn::JumpIfIterNotIndexedSeq(..)
+        | Insn::JumpIfIterNotPairCursor(..)
         | Insn::JumpIfIterNotIntRangeExact(..)
         | Insn::ReturnNone
         | Insn::RaiseReRaise
@@ -540,6 +541,7 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
         | Insn::CountCmpJumpFalse(_, _, _, _, off)
         | Insn::JumpIfIterNotIntRange(_, off)
         | Insn::JumpIfIterNotIndexedSeq(_, off)
+        | Insn::JumpIfIterNotPairCursor(_, off)
         | Insn::JumpIfIterNotIntRangeExact(_, off)
         | Insn::JumpIfNotBuiltinLen(_, off)
         | Insn::LenSeqOrExit(_, _, off)

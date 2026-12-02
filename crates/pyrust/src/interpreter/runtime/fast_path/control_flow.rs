@@ -112,6 +112,42 @@ pub(super) fn iter_slot_is_indexed_sequence(state: Option<&IterState>) -> bool {
     }
 }
 
+/// Whether an iterator slot currently holds a guarded native pair cursor
+/// admitted by the int-loop versioning pair guard (#3683):
+/// - `IterState::EnumerateElements`: `enumerate` over an unguarded built-in
+///   element walk or an i64 `range` iterator;
+/// - `IterState::ZipPair`: non-strict two-source `zip` over unguarded element
+///   walks;
+/// - `IterState::LiveKeysGuarded` with item kind (`dict.items()`): an
+///   unmutated plain dict walk with a stable backing.
+///
+/// Each step is infallible native state (no `__next__`, `__hash__`, or
+/// `__eq__` dispatch), and the plain dict walk can only raise after a
+/// mutation, which a versioned body of guarded integer operations cannot
+/// perform.
+#[inline(always)]
+pub(super) fn iter_slot_is_pair_cursor(state: Option<&IterState>) -> bool {
+    /// `LiveKeyCursor::kind` of a `dict.items()` walk.
+    const ITEM_PAIR_KIND: u8 = 2;
+    match state {
+        Some(IterState::EnumerateElements(_) | IterState::ZipPair(_)) => true,
+        Some(IterState::LiveKeysGuarded(guarded)) => {
+            let cursor = &guarded.state().cursor;
+            cursor.kind == ITEM_PAIR_KIND
+                && !cursor.dynamic_backing
+                && !cursor.size_changed
+                && !cursor.keys_changed
+                && !cursor.exhausted
+                && cursor.backing.is_some()
+                && cursor
+                    .mutation_state
+                    .as_ref()
+                    .is_some_and(|state| state.version() == cursor.observed_mutation)
+        }
+        _ => false,
+    }
+}
+
 /// Canonical-sequence element read for `GetItemSeqIntOrExit`: `Some(element)`
 /// only when `sequence` is an exact `list`/`tuple`, `index` is a built-in
 /// integer inside `0..len`, and the element read out is itself an `int`.

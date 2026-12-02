@@ -628,6 +628,9 @@ impl Interpreter {
             Insn::JumpIfIterNotIndexedSeq(slot, offset) => {
                 (!iter_slot_is_indexed_sequence(iters[*slot as usize].as_ref())).then_some(*offset)
             }
+            Insn::JumpIfIterNotPairCursor(slot, offset) => {
+                (!iter_slot_is_pair_cursor(iters[*slot as usize].as_ref())).then_some(*offset)
+            }
             Insn::JumpIfNotBuiltinLen(reg, offset) => {
                 (!value_is_builtin_len(&regs[*reg as usize])).then_some(*offset)
             }

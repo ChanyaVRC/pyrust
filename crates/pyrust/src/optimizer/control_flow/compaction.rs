@@ -69,6 +69,7 @@ pub(crate) fn rewrite_offsets_with(
         JumpIfNotInt(r, k) => JumpIfNotInt(r, fix(k)),
         JumpIfIterNotIntRange(s, k) => JumpIfIterNotIntRange(s, fix(k)),
         JumpIfIterNotIndexedSeq(s, k) => JumpIfIterNotIndexedSeq(s, fix(k)),
+        JumpIfIterNotPairCursor(s, k) => JumpIfIterNotPairCursor(s, fix(k)),
         JumpIfIterNotIntRangeExact(guard, k) => JumpIfIterNotIntRangeExact(guard, fix(k)),
         GetItemSeqIntOrExit(dst, obj, idx, k) => GetItemSeqIntOrExit(
             dst,
