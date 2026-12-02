@@ -17,6 +17,9 @@
 //   region and a conditional back-edge returns to its first instruction.
 // - `for … in range(…)` (int-range cursor) and `for … in <list|tuple>`
 //   (indexed-seq cursor with per-iteration `JumpIfNotInt` side exits).
+// - `for a, b in <enumerate|zip|dict.items()>` (#3683): a guarded native pair
+//   cursor fills the two `Unpack` registers directly, with per-iteration
+//   `JumpIfNotInt` side exits on the elements the body uses as ints.
 // - Straight-line linear accumulations over constant `range(…)` folded into a
 //   closed-form copy guarded by `JumpIfIterNotIntRangeExact`.
 // - `while i < len(seq):` headers guarded by `JumpIfNotBuiltinLen` +
@@ -122,6 +125,13 @@ enum IntLoopRegionInsn {
         reg: Reg,
         name_idx: u16,
     },
+    /// `Unpack(base, src, 2)`: admitted only as the instruction immediately
+    /// after a pair loop's `ForIter`, where the guarded pair cursor stores the
+    /// two elements straight into `base`/`base + 1` without materialising or
+    /// iterating a tuple.
+    PairUnpack {
+        base: Reg,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,20 +147,21 @@ impl IntLoopRegionInsn {
     /// consequently non-reentrant and non-mutating except that a destination
     /// write may replace the sequence register itself.
     fn len_hoist_safety(self, seq: Reg) -> LenHoistSafety {
-        let destination = match self {
+        let writes_seq = match self {
             Self::Copy { dst, .. }
             | Self::LoadConst { dst, .. }
             | Self::Binary { dst, .. }
             | Self::BinaryImm { dst, .. }
             | Self::BinaryConst { dst, .. }
-            | Self::Subscript { dst, .. } => Some(dst),
+            | Self::Subscript { dst, .. } => dst == seq,
+            Self::PairUnpack { base, .. } => base == seq || base.checked_add(1) == Some(seq),
             Self::Compare { .. }
             | Self::CompareConst { .. }
             | Self::Truthiness { .. }
             | Self::Jump { .. }
-            | Self::Sync { .. } => None,
+            | Self::Sync { .. } => false,
         };
-        if destination == Some(seq) {
+        if writes_seq {
             LenHoistSafety::SequenceRegisterWrite
         } else {
             LenHoistSafety::ProvenNonMutating
@@ -190,6 +201,7 @@ fn classify_int_loop_region_insn(insn: &Insn) -> Option<IntLoopRegionInsn> {
         Insn::Jump(offset) => IntLoopRegionInsn::Jump { offset },
         Insn::GetItem(dst, obj, idx) => IntLoopRegionInsn::Subscript { dst, obj, idx },
         Insn::SyncModuleGlobal(reg, name_idx) => IntLoopRegionInsn::Sync { reg, name_idx },
+        Insn::Unpack(base, _, 2) => IntLoopRegionInsn::PairUnpack { base },
         _ => return None,
     })
 }
@@ -240,6 +252,19 @@ enum IntLoopFastVariant {
     /// matter how many iterations the range describes.  Its guard pins the
     /// exact cursor state, not just the kind.
     ClosedForm,
+    /// `for a, b in <enumerate|zip|dict.items()>`: a guarded native pair
+    /// cursor fills the `Unpack` registers directly; the copy guards each
+    /// element register the body reads as an int with a `JumpIfNotInt` side
+    /// exit right after the unpack (#3683).
+    PairCursor,
+}
+
+/// A `for a, b in …` loop whose `ForIter` is immediately followed by
+/// `Unpack(base, dst, 2)`.
+struct IntLoopPairUnpack {
+    /// The unpack registers the body consumes as ints, in register order: the
+    /// copy guards each with a per-iteration side exit after the unpack.
+    int_elements: Vec<Reg>,
 }
 
 /// The latch of a `len`-header copy: the counter increment the copy folds
@@ -259,7 +284,12 @@ struct IntLoopCandidate {
     head: usize,
     back: usize,
     guards: Vec<Reg>,
+    /// Deferred syncs the exit stubs publish, in first-write order.  A sync
+    /// the region reads from a scratch copy source is published from the fast
+    /// local it was copied into (see `stub_sync_sources`).
     syncs: Vec<(Reg, u16)>,
+    /// Present for a `for a, b in …` pair loop.
+    pair: Option<IntLoopPairUnpack>,
     /// `(tmp_reg, const_idx)`: the back-edge compares against a constant
     /// pool slot; the guard block materialises it once into `tmp_reg` so
     /// the fused `CountCmpJump*` can use the register form.
@@ -339,6 +369,7 @@ fn int_loop_writes_reg(insn: &Insn, r: Reg) -> bool {
         | Insn::BinOpConst(dst, ..)
         | Insn::GetItem(dst, ..)
         | Insn::ForIter(dst, ..) => *dst == r,
+        Insn::Unpack(base, _, 2) => *base == r || base.checked_add(1) == Some(r),
         // Outside the region whitelist: assume it clobbers.
         _ => true,
     }
@@ -400,6 +431,7 @@ fn replace_jump_offset(insn: Insn, off: i32) -> Insn {
         JumpIfNotInt(r, _) => JumpIfNotInt(r, off),
         JumpIfIterNotIntRange(s2, _) => JumpIfIterNotIntRange(s2, off),
         JumpIfIterNotIndexedSeq(s2, _) => JumpIfIterNotIndexedSeq(s2, off),
+        JumpIfIterNotPairCursor(s2, _) => JumpIfIterNotPairCursor(s2, off),
         JumpIfIterNotIntRangeExact(guard, _) => JumpIfIterNotIntRangeExact(guard, off),
         GetItemSeqIntOrExit(dst, obj, idx, _) => GetItemSeqIntOrExit(
             dst,

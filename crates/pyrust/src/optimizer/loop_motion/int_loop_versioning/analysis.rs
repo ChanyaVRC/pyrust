@@ -191,6 +191,24 @@ fn find_int_loop_candidates(
             continue;
         }
 
+        // `for a, b in …`: the header's `ForIter` is immediately followed by a
+        // two-target `Unpack` of its destination.  The pair guard's cursors
+        // store the elements straight into the unpack registers.
+        let pair_base = match (&kind, &insns[h], insns.get(h + 1)) {
+            (
+                IntLoopCandidateKind::ForIter { .. },
+                Insn::ForIter(dst, _, _),
+                Some(Insn::Unpack(base, src, 2)),
+            ) if src == dst
+                && h + 1 < back
+                && base.checked_add(1).is_some_and(|second| second != *dst)
+                && base != dst =>
+            {
+                Some(*base)
+            }
+            _ => None,
+        };
+
         // Eligibility walk.
         let mut guards: Vec<Reg> = Vec::new();
         let mut syncs: Vec<(Reg, u16)> = Vec::new();
@@ -343,12 +361,36 @@ fn find_int_loop_candidates(
                         syncs.push((reg, name_idx));
                     }
                 }
+                IntLoopRegionInsn::PairUnpack { base } => {
+                    // Only the unpack the pair cursor fills: anywhere else an
+                    // `Unpack` iterates an arbitrary object.
+                    if i != h + 1 || pair_base != Some(base) {
+                        eligible = false;
+                        break;
+                    }
+                }
             }
         }
         if let IntLoopCandidateKind::ForIter { .. } = kind
             && let Insn::ForIter(dst, _, _) = &insns[h]
         {
             guards.retain(|g| g != dst);
+        }
+        // The unpack registers are refilled on every iteration, so the int
+        // facts the body needs about them are per-iteration side exits rather
+        // than entry guards.  Interior control flow is declined, exactly as for
+        // the indexed-sequence copy's element side exit.
+        let pair = pair_base.map(|base| {
+            let elements = [base, base + 1];
+            let int_elements: Vec<Reg> = elements
+                .into_iter()
+                .filter(|r| guards.contains(r))
+                .collect();
+            guards.retain(|g| !elements.contains(g));
+            IntLoopPairUnpack { int_elements }
+        });
+        if pair.is_some() && has_interior_control_flow {
+            eligible = false;
         }
         if let IntLoopCandidateKind::LenHeaderWhile { callee, .. } = kind {
             let touches = |i: usize, r: Reg| {
@@ -456,6 +498,13 @@ fn find_int_loop_candidates(
             h += 1;
             continue;
         }
+        let stale_on_entry: Vec<Reg> = pair_base.map_or_else(Vec::new, |base| vec![base, base + 1]);
+        let Some(syncs) =
+            stub_sync_sources(insns, walk_start, back, num_locals, &syncs, &stale_on_entry)
+        else {
+            h += 1;
+            continue;
+        };
 
         // Fusion opportunity: the last two non-sync insns forming a
         // BinOpImm(v,v,Add,imm) + CmpJump(v, …) back-edge pair.
@@ -549,6 +598,9 @@ fn find_int_loop_candidates(
             | IntLoopCandidateKind::LenHeaderWhile { .. } => {
                 vec![IntLoopFastVariant::Plain]
             }
+            IntLoopCandidateKind::ForIter { .. } if pair.is_some() => {
+                vec![IntLoopFastVariant::PairCursor]
+            }
             IntLoopCandidateKind::ForIter { .. } if has_interior_control_flow => {
                 vec![IntLoopFastVariant::IntRange]
             }
@@ -557,6 +609,7 @@ fn find_int_loop_candidates(
             }
         };
         let closed_form = match kind {
+            IntLoopCandidateKind::ForIter { .. } if pair.is_some() => None,
             IntLoopCandidateKind::ForIter { slot } => {
                 closed_form_for(insns, consts, names, reaching_const_reads, h, back, slot)
             }
@@ -573,6 +626,7 @@ fn find_int_loop_candidates(
             back,
             guards,
             syncs,
+            pair,
             const_fuse,
             variants,
             closed_form,
@@ -582,4 +636,66 @@ fn find_int_loop_candidates(
     }
 
     candidates
+}
+
+/// The registers the exit stubs publish each deferred sync from.
+///
+/// A module store compiles to `Move(local, src); SyncModuleGlobal(local, name)`,
+/// and copy propagation may rewrite the sync to read `src` directly.  A stub
+/// reached before the region's first copy — a zero-trip loop, or a side exit
+/// ahead of the copy — must not publish `src`: a scratch register (the two
+/// `Unpack` registers of a `for a, b in …` loop) holds an unrelated stale
+/// value, and another fast local (`x = total`) holds a value `name` was never
+/// bound to.  The fast local the copy targets is the binding itself: it equals
+/// `src` from the copy until the end of the iteration, and before the copy it
+/// still holds the value last published for `name` (or is unset, which a sync
+/// skips), so republishing it is exact on every exit.
+///
+/// Returns `None` when a source in `stale_on_entry` — a register the region
+/// overwrites before its first copy but whose entry value is unrelated to the
+/// binding — cannot be traced to such a copy, so the candidate is declined.
+/// Any other untraced source is published as is, as before.
+fn stub_sync_sources(
+    insns: &[Insn],
+    walk_start: usize,
+    back: usize,
+    num_locals: u32,
+    syncs: &[(Reg, u16)],
+    stale_on_entry: &[Reg],
+) -> Option<Vec<(Reg, u16)>> {
+    let region = walk_start..=back;
+    let traced_copy_target = |src: Reg, name_idx: u16| -> Option<Reg> {
+        let site = region.clone().find(
+            |&s| matches!(insns[s], Insn::SyncModuleGlobal(r, n) if r == src && n == name_idx),
+        )?;
+        let copy = site.checked_sub(1).filter(|c| region.contains(c))?;
+        let Insn::Move(local, copied) = insns[copy] else {
+            return None;
+        };
+        let sole_local_write = region
+            .clone()
+            .all(|k| k == copy || !int_loop_writes_reg(&insns[k], local));
+        let src_stable_after_copy = (copy + 1..=back).all(|k| !int_loop_writes_reg(&insns[k], src));
+        (copied == src
+            && local != src
+            && local < num_locals
+            && sole_local_write
+            && src_stable_after_copy)
+            .then_some(local)
+    };
+    let rewritten: Vec<(Reg, u16)> = syncs
+        .iter()
+        .map(|&(src, name_idx)| match traced_copy_target(src, name_idx) {
+            Some(local) => Some((local, name_idx)),
+            None if !stale_on_entry.contains(&src) => Some((src, name_idx)),
+            None => None,
+        })
+        .collect::<Option<_>>()?;
+    // Each published register must still map to exactly one name.
+    let unique = rewritten.iter().all(|&(reg, name_idx)| {
+        rewritten
+            .iter()
+            .all(|&(other, other_name)| other != reg || other_name == name_idx)
+    });
+    unique.then_some(rewritten)
 }

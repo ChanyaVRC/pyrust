@@ -11,6 +11,7 @@ fn jump_target(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::JumpIfNotInt(_, offset)
         | Insn::JumpIfIterNotIntRange(_, offset)
         | Insn::JumpIfIterNotIndexedSeq(_, offset)
+        | Insn::JumpIfIterNotPairCursor(_, offset)
         | Insn::JumpIfIterNotIntRangeExact(_, offset)
         | Insn::JumpIfNotBuiltinLen(_, offset)
         | Insn::LenSeqOrExit(_, _, offset)
@@ -887,6 +888,7 @@ fn every_guarded_opcode_this_pass_emits_is_classified_late_stage() {
         Insn::JumpIfNotInt(0, 1),
         Insn::JumpIfIterNotIntRange(0, 1),
         Insn::JumpIfIterNotIndexedSeq(0, 1),
+        Insn::JumpIfIterNotPairCursor(0, 1),
         Insn::JumpIfIterNotIntRangeExact(0, 1),
         Insn::GetItemSeqIntOrExit(0, 1, 2, 1),
         Insn::JumpIfNotBuiltinLen(0, 1),
@@ -1339,6 +1341,7 @@ fn closed_form_guard_leads_the_chain_without_displacing_the_ordinary_copies() {
                 Insn::JumpIfIterNotIntRangeExact(..)
                     | Insn::JumpIfIterNotIntRange(..)
                     | Insn::JumpIfIterNotIndexedSeq(..)
+                    | Insn::JumpIfIterNotPairCursor(..)
             )
             .then_some(pc)
         })
@@ -2072,5 +2075,205 @@ fn len_header_declines_for_a_non_len_global() {
         versioned_with_names(input.clone(), &[Value::int(1)], &names).insns,
         input,
         "only the built-in `len` header shape is admitted"
+    );
+}
+
+/// The out-of-line copy behind the pair-cursor guard, as `(guard_pc, head)`.
+fn pair_copy(insns: &[Insn]) -> Option<(usize, usize)> {
+    let guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotPairCursor(..)))?;
+    Some((guard, fast_copy_head(insns, guard)))
+}
+
+#[test]
+fn pair_loops_get_a_guarded_copy_with_unpack_side_exits() {
+    for (kind, source) in [
+        (
+            "dict.items",
+            "d = {1: 2}\ntotal = 0\nfor k, v in d.items():\n    total += k + v\n",
+        ),
+        (
+            "enumerate",
+            "xs = [1]\ntotal = 0\nfor k, v in enumerate(xs):\n    total += k + v\n",
+        ),
+        (
+            "zip",
+            "xs = [1]\nys = [2]\ntotal = 0\nfor k, v in zip(xs, ys):\n    total += k * v\n",
+        ),
+    ] {
+        let code = optimize(compile_fn(source));
+        let insns = &code.insns;
+        let (guard, head) =
+            pair_copy(insns).unwrap_or_else(|| panic!("{kind} must get a pair copy: {insns:?}"));
+        assert!(
+            !insns.iter().any(|insn| matches!(
+                insn,
+                Insn::JumpIfIterNotIntRange(..)
+                    | Insn::JumpIfIterNotIndexedSeq(..)
+                    | Insn::JumpIfIterNotIntRangeExact(..)
+            )),
+            "{kind}: a pair loop never takes a single-element copy: {insns:?}"
+        );
+        let Insn::ForIter(dst, slot, _) = insns[head] else {
+            panic!("{kind}: the copy opens with its ForIter: {insns:?}");
+        };
+        assert!(matches!(insns[guard], Insn::JumpIfIterNotPairCursor(s, _) if s == slot));
+        // The unpack stays adjacent to the ForIter so the cursor fills its
+        // registers directly.
+        let Insn::Unpack(base, src, 2) = insns[head + 1] else {
+            panic!("{kind}: the unpack follows the copy's ForIter: {insns:?}");
+        };
+        assert_eq!(src, dst);
+        let side_exits: Vec<Reg> = insns[head + 2..]
+            .iter()
+            .map_while(|insn| match insn {
+                Insn::JumpIfNotInt(reg, _) => Some(*reg),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            side_exits,
+            vec![base, base + 1],
+            "{kind}: both elements are per-iteration int facts: {insns:?}"
+        );
+        // The copy defers every module sync to its exit stubs.
+        let back = (head..insns.len())
+            .find(|&pc| {
+                jump_target(pc, &insns[pc]) == Some(head)
+                    || matches!(insns[pc], Insn::ForIterBack(..))
+            })
+            .expect("the copy closes its loop");
+        assert!(
+            insns[head..=back]
+                .iter()
+                .all(|insn| !matches!(insn, Insn::SyncModuleGlobal(..))),
+            "{kind}: the copy body publishes nothing: {insns:?}"
+        );
+
+        // A side exit flushes the syncs from the fast locals — never from the
+        // stale unpack scratch registers — and resumes the original loop right
+        // after its unpack, since the shared cursor already advanced.
+        let (syncs, resume) = stub_at(
+            insns,
+            jump_target(head + 2, &insns[head + 2]).expect("the side exit jumps to its stub"),
+        );
+        assert_eq!(
+            syncs.len(),
+            3,
+            "{kind}: k, v and the accumulator: {insns:?}"
+        );
+        assert!(
+            syncs.iter().all(|&(reg, _)| reg < code.num_locals),
+            "{kind}: stubs publish fast locals, not unpack scratch: {insns:?}"
+        );
+        assert!(matches!(insns[resume - 1], Insn::Unpack(b, _, 2) if b == base));
+        assert!(matches!(insns[resume - 2], Insn::ForIter(..)));
+        assert!(
+            guard < resume && resume < head,
+            "{kind}: resume in the original stream: {insns:?}"
+        );
+    }
+}
+
+#[test]
+fn pair_copy_declines_shapes_outside_the_guarded_unpack() {
+    for (kind, source) in [
+        (
+            "nested unpack",
+            "xs = [(1, 2)]\ntotal = 0\nfor i, (a, b) in enumerate(xs):\n    total += i + a + b\n",
+        ),
+        (
+            "branching body",
+            "total = 0\nk = 0\nv = 0\nfor k, v in enumerate([1, 2]):\n    if v == 2:\n        total += k\n",
+        ),
+        (
+            "three targets",
+            "xs = [(1, 2, 3)]\ntotal = 0\nfor a, b, c in xs:\n    total += a + b + c\n",
+        ),
+    ] {
+        let code = optimize(compile_fn(source));
+        assert!(
+            pair_copy(&code.insns).is_none(),
+            "{kind} must keep only the original loop: {:?}",
+            code.insns
+        );
+    }
+}
+
+#[test]
+fn deferred_copy_sync_publishes_the_copy_target() {
+    // `copy_target = copy_source` syncs from `copy_source` after copy
+    // propagation; a zero-trip exit must not publish that value under
+    // `copy_target`, so the stub republishes the target's own fast local.
+    let code = optimize(compile_fn(
+        "copy_source = 5\nfor i in range(3):\n    copy_target = copy_source\n",
+    ));
+    let insns = &code.insns;
+    let (main_sync, main_copy) = insns
+        .iter()
+        .enumerate()
+        .find_map(
+            |(pc, insn)| match (insn, pc.checked_sub(1).map(|p| &insns[p])) {
+                (Insn::SyncModuleGlobal(src, name), Some(Insn::Move(dst, copied)))
+                    if src == copied && dst != src =>
+                {
+                    Some(((*src, *name), *dst))
+                }
+                _ => None,
+            },
+        )
+        .expect("the original loop syncs the copy source");
+    let guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotIntRange(..)))
+        .expect("the range loop is versioned");
+    let stub_syncs: Vec<(Reg, u16)> = insns[fast_copy_head(insns, guard)..]
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::SyncModuleGlobal(reg, name) => Some((*reg, *name)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stub_syncs.contains(&(main_copy, main_sync.1)),
+        "the stub publishes the copy target's local: {insns:?}"
+    );
+    assert!(
+        !stub_syncs.contains(&main_sync),
+        "the stub never publishes the copy source under the target's name: {insns:?}"
+    );
+}
+
+#[test]
+fn stub_sync_sources_decline_an_untraceable_stale_unpack_source() {
+    // Unpack register 9 is synced without a preceding copy into a fast local:
+    // nothing proves what it holds on a zero-trip exit.
+    let syncs = [(9, 0)];
+    let insns = vec![
+        Insn::BinOpImm(9, 9, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(9, 0),
+        Insn::Jump(-3),
+    ];
+    assert_eq!(stub_sync_sources(&insns, 0, 2, 4, &syncs, &[9, 10]), None);
+    // A fast-local source is the binding's own register.
+    let insns = vec![
+        Insn::BinOpImm(1, 1, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(1, 0),
+        Insn::Jump(-3),
+    ];
+    assert_eq!(
+        stub_sync_sources(&insns, 0, 2, 4, &[(1, 0)], &[9, 10]),
+        Some(vec![(1, 0)])
+    );
+    // A traced scratch copy publishes its target.
+    let insns = vec![
+        Insn::Move(2, 9),
+        Insn::SyncModuleGlobal(9, 0),
+        Insn::Jump(-3),
+    ];
+    assert_eq!(
+        stub_sync_sources(&insns, 0, 2, 4, &syncs, &[9, 10]),
+        Some(vec![(2, 0)])
     );
 }

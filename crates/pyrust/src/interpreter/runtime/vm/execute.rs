@@ -484,6 +484,7 @@ impl Interpreter {
                 | Insn::JumpIfIterNotIntRange(..)
                 | Insn::JumpIfIterNotIntRangeExact(..)
                 | Insn::JumpIfIterNotIndexedSeq(..)
+                | Insn::JumpIfIterNotPairCursor(..)
                 | Insn::JumpIfNotBuiltinLen(..) => {
                     if let Some(offset) = Self::eval_entry_guard_jump(insn, code, &regs, &iters) {
                         pc = jump_pc!(offset);

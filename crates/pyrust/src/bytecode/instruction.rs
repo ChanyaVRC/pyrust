@@ -563,6 +563,19 @@ pub enum Insn {
     /// element *type* is a per-iteration fact, so the specialized copy pairs
     /// this entry guard with a `JumpIfNotInt` side exit on the loop variable.
     JumpIfIterNotIndexedSeq(u8, i32),
+    /// Jump when iterator slot `slot` does not currently hold a guarded native
+    /// *pair* cursor: `enumerate` over a built-in element or range iterator, a
+    /// non-strict two-source `zip` over unguarded element iterators, or an
+    /// unmutated plain `dict.items()` walk.
+    ///
+    /// The entry guard for an out-of-line `for a, b in …` copy (#3683): each
+    /// of these cursors steps without invoking any Python-visible protocol
+    /// and cannot raise while nothing mutates its source, and the copy's
+    /// `ForIter` stores the pair straight into the registers of the
+    /// `Unpack(base, dst, 2)` that follows it.  Element types are
+    /// per-iteration facts, proven by `JumpIfNotInt` side exits after the
+    /// unpack.
+    JumpIfIterNotPairCursor(u8, i32),
     /// Jump unless the iterator slot holds the canonical machine-int `range`
     /// cursor in *exactly* the state the descriptor guard describes — same
     /// `stop`, same `step`, and a cursor still parked at `start`.
