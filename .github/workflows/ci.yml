@@ -61,6 +61,16 @@ jobs:
             exit 1
           fi
 
+      # Every stdlib module is 100% native Rust (issue #3707): Python-source
+      # injection (`*_py.py` bodies) is gone and must not come back. The
+      # `injection_guard_tests` unit tests enforce the same rule in `cargo test`.
+      - name: Forbid Python-source injection files
+        run: |
+          if find crates/pyrust/src -name '*_py.py' | grep .; then
+            echo "::error::Found a *_py.py file under crates/pyrust/src/. Stdlib modules must be native Rust."
+            exit 1
+          fi
+
   unit_and_integration:
     runs-on: ${{ matrix.os }}
     strategy:

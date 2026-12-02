@@ -163,7 +163,7 @@ const DUNDER_ALIASES: [(&str, &str); 46] = [
     ("__ixor__", "ixor"),
 ];
 
-/// Module-load wiring (replaces the former `@inject` hook):
+/// Module-load wiring (native `post_load_init` hook):
 ///  * `index` is the interpreter's `PyNumber_Index` intrinsic;
 ///  * the dunder aliases are the same function objects as their plain names;
 ///  * CPython's functions live in the `_operator` accelerator that

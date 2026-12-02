@@ -422,7 +422,7 @@ pub(crate) fn prepare_module(_interp: &mut Interpreter, module: &Value) {
         .insert_attr("environ".to_string(), build_posix_environ_dict());
 }
 
-/// Post-cache wiring invoked from `builtin_modules/mod.rs::post_load_inject`.
+/// Post-cache wiring invoked from `builtin_modules/mod.rs::post_load_dispatch`.
 /// Mirrors shared OS exports from the cached `os` module without constructing
 /// a throwaway `os::module()` copy.
 pub(crate) fn post_load_init(

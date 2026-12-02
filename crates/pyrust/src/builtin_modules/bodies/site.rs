@@ -857,7 +857,7 @@ fn main_impl(interp: &mut Interpreter) -> Result<()> {
 }
 
 /// Native post-load hook for `site` (replaces module-body top-level statements
-/// in CPython's `Lib/site.py`, without any `@inject` or `site_py.py`).
+/// in CPython's `Lib/site.py`, without any Python-source injection).
 pub(crate) fn post_load_init(interp: &mut Interpreter, module: &Value) -> Result<()> {
     let sys_mod = interp.load_module("sys")?;
     let no_site = sys_flag(interp, "no_site")?;

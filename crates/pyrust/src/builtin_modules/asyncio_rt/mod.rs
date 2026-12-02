@@ -2,7 +2,7 @@
 //!
 //! All `asyncio` primitives, event loop, transports, protocols, streams,
 //! `Runner`, subprocesses, and submodules live 100% natively in Rust without
-//! any `@inject` or `*_py.py` files.
+//! any Python-source injection.
 
 pub(crate) mod awaitable;
 pub(crate) mod io_engine;

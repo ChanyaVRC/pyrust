@@ -2234,7 +2234,7 @@ fn iterator_receiver<'a>(
 
 // ── Module wiring ───────────────────────────────────────────────────────────
 
-/// Post-import wiring (replaces the former `@inject` hook): give the types
+/// Post-import wiring (native `post_load_init` hook): give the types
 /// their CPython identity, hide `arrayiterator`, add `ArrayType`, put the
 /// namespace in CPython's order and register `array` as a
 /// `collections.abc.MutableSequence`.

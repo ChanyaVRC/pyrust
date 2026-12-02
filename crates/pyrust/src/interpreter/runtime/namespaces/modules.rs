@@ -1291,17 +1291,14 @@ impl Interpreter {
                 if self.cold.runtime_config.verbose > 0 {
                     eprintln!("import '{name}' # builtin");
                 }
-                // Python-source post-load injection: every `@inject` module in
-                // `pyrust_builtin_modules!` (collections, asyncio, string,
-                // operator, typing, dataclasses, enum, json, …) exec's its
-                // `*_py.py` source onto the freshly imported module here.  Done
-                // *after* the module is in `module_cache` so each exec (which
-                // resolves builtins like `dict`/`tuple`/`property`) sees a
-                // consistent import state.  The macro-generated dispatcher keeps
-                // the per-module hook list in `mod.rs` — no edit to this site is
-                // needed when a new Python-source module is added.
+                // Native post-load wiring: the module's `post_load_init` hook
+                // runs here, *after* the module is in `module_cache`, so any
+                // lookups it performs see a consistent import state.  The
+                // macro-generated dispatcher keeps the per-module hook list in
+                // `builtin_modules/mod.rs` — no edit to this site is needed when
+                // a new module is added.
                 if let ValueKind::PyModule(m) = val.kind() {
-                    crate::builtin_modules::post_load_inject(name, self, m)?;
+                    crate::builtin_modules::post_load_dispatch(name, self, m)?;
                 }
                 // Parent-package identity fix-up: if a built-in module binds a
                 // submodule-shaped attr that is also a registered built-in

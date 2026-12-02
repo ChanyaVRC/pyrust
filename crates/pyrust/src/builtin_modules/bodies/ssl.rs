@@ -1,7 +1,7 @@
 // `ssl` module — 100% native-Rust Python 3.12 TLS/SSL wrapper built on
 // PyRust's expanded macro toolkit and pure-Rust `rustls` (issue #3252).
 //
-// ZERO OpenSSL C dependency, ZERO `@inject`, ZERO `*_py.py` files.
+// ZERO OpenSSL C dependency, no Python-source injection.
 //
 // Reference: <https://docs.python.org/3.12/library/ssl.html>
 

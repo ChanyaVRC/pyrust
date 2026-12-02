@@ -1,8 +1,19 @@
 # Native Rust Stdlib Module Macros Guide
 
 This document is the quick-reference for writing native-Rust Python 3.12 stdlib
-modules in `crates/pyrust/src/builtin_modules/bodies/*.rs` without `*_py.py`
-scripts or manual class/finalization boilerplate.
+modules in `crates/pyrust/src/builtin_modules/bodies/*.rs` without manual
+class/finalization boilerplate.
+
+**Every stdlib module in PyRust is 100% native Rust.**  A module is a
+`pyrust_module!` body (`bodies/<ident>.rs`), optionally with a native
+`post_load_init` hook and a native `native_doc` provider (see
+[section 6](#6-module-lifecycle-hooks)).  There is **no Python-source
+injection**: no `*_py.py` files, no embedded Python source (`include_str!` of
+Python, `exec_source` of a module body), and no `@inject` entries in
+`pyrust_builtin_modules!`.  The guard test
+`builtin_modules::no_python_source_injection` (and the `bypass-method-check`
+CI job) fail if any `*_py.py` file or the removed injection machinery
+reappears.
 
 ---
 
@@ -287,3 +298,24 @@ pyrust_module! {
     }
 }
 ```
+
+---
+
+## 6. Module Lifecycle Hooks
+
+Everything a module needs beyond its `pyrust_module!` declarations is plain
+Rust in the same body file:
+
+- `pub(crate) fn post_load_init(interp: &mut Interpreter, module: &Rc<RefCell<PyModule>>) -> Result<()>`
+  — optional; runs once right after the module is imported and cached
+  (re-export a sibling's names, build classes that need the live interpreter,
+  set `__all__`, bind generation-bound callables, ...).  Register it by adding
+  one `"<py.name>" => return <ident>::post_load_init(interp, module),` arm to
+  `post_load_dispatch` in `builtin_modules/mod.rs`.
+- `pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>>`
+  — optional; supplies `__doc__` for native callables.  Register it in
+  `native_callable_doc` in `builtin_modules/mod.rs`.
+
+`pyrust_builtin_modules!` entries are only `ident`, `"dotted.name" as ident`,
+and `@flat ident`, each with optional `#[cfg(...)]`.  Python source is never
+executed to build a module; port behaviour to Rust instead.

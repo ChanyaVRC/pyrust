@@ -434,14 +434,6 @@ fn cfg_gating_in_pyrust_builtin_modules_macro() {
         use crate::builtin_registry::BuiltinReg;
         use crate::value::Value;
 
-        #[allow(dead_code)]
-        fn publish_exec_dunder_all(
-            _: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,
-            _: &Value,
-        ) -> crate::error::Result<()> {
-            Ok(())
-        }
-
         macro_rules! test_mod_def {
             ($(#[cfg($($cfg:tt)*)])* $ident:ident) => {
                 $(#[cfg($($cfg)*)])*

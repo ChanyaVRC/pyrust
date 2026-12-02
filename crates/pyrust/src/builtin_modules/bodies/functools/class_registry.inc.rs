@@ -256,10 +256,10 @@ fn make_instance_with_class(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -
 
 /// Install per-import dynamic classes/factories and replace only the public
 /// factory functions with generation-bound native callables.
-pub(crate) fn inject_python_members(
+pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
-) -> Result<Option<Value>> {
+) -> Result<()> {
     let mut fallback = IndexMap::new();
     {
         let module = module.borrow();
@@ -343,5 +343,5 @@ pub(crate) fn inject_python_members(
     let mut module = module.borrow_mut();
     module.insert_attr("singledispatchmethod".to_string(), sdm);
     module.insert_attr("partialmethod".to_string(), pm);
-    Ok(None)
+    Ok(())
 }

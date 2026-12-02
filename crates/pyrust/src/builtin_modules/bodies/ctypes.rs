@@ -1,6 +1,6 @@
 // `ctypes` module — 100% native-Rust Python 3.12 foreign function interface (issue #3265).
 //
-// ZERO `libffi`, ZERO `@inject`, ZERO `*_py.py` files.
+// ZERO `libffi`, no Python-source injection.
 
 use std::cell::RefCell;
 use std::rc::Rc;
