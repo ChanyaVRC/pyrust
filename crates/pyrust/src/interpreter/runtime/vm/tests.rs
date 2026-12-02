@@ -799,8 +799,8 @@ mod vm_tests {
 
         let template = || {
             Rc::new(RefCell::new(pyrust_core::PyClass::new(
-                "len",
-                "len",
+                "abs",
+                "abs",
                 Some(crate::interpreter::object_class_singleton()),
                 indexmap::IndexMap::new(),
             )))
@@ -829,23 +829,19 @@ mod vm_tests {
             Interpreter::probe_builtin_vectorcall(
                 &code,
                 0,
-                &Value::builtin_function("len"),
-                &[Value::tuple(Vec::new())]
+                &Value::builtin_function("abs"),
+                &[Value::int(-1)]
             ),
             BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::Registry)
         ));
-        execute_call(
-            &code,
-            Value::builtin_function("len"),
-            vec![Value::tuple(Vec::new())],
-        )
-        .expect("a registry callable must replace a negative class key");
+        execute_call(&code, Value::builtin_function("abs"), vec![Value::int(-1)])
+            .expect("a registry callable must replace a negative class key");
         assert!(matches!(
             code.call_builtin_cache.borrow().get(0),
             Some(crate::interpreter::CallBuiltinCacheEntry::Cached(entry))
                 if matches!(
                     entry.key,
-                    crate::interpreter::formatting::CallBuiltinCacheKey::RegistryName("len")
+                    crate::interpreter::formatting::CallBuiltinCacheKey::RegistryName("abs")
                 )
         ));
     }
@@ -3244,5 +3240,118 @@ assert prof_out == [0, 1, 2, 0, 1, 2]
 "#;
         run_script_with_tracebacks(src, "<bound-builtin-call-cache>")
             .expect("bound builtin call site semantics must match CPython");
+    }
+
+    #[test]
+    fn direct_unary_len_call_bypasses_call_builtin_cache_for_exact_containers() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let code = call_code(1);
+        // Holding an exclusive borrow of `call_builtin_cache` proves that every
+        // exact builtin container takes the zero-dispatch shortcut without even
+        // probing the per-PC call cache (#3679).
+        let _exclusive_cache_borrow = code.call_builtin_cache.borrow_mut();
+
+        let dict = Value::dict(pyrust_core::PyDict::with_capacity_and_hasher(
+            2,
+            Default::default(),
+        ));
+        dict.dict_insert(pyrust_core::PyKey::str_from("a"), Value::int(1))
+            .expect("dict insert");
+        dict.dict_insert(pyrust_core::PyKey::str_from("b"), Value::int(2))
+            .expect("dict insert");
+
+        let mut set_items = pyrust_core::PySet::with_capacity_and_hasher(4, Default::default());
+        for i in 0..4 {
+            set_items.insert(pyrust_core::PyKey::Int(i));
+        }
+        let set = Value::set(set_items);
+
+        let mut fs_items = pyrust_core::PySet::with_capacity_and_hasher(2, Default::default());
+        fs_items.insert(pyrust_core::PyKey::Int(1));
+        fs_items.insert(pyrust_core::PyKey::Int(2));
+
+        let mut deque_class_attrs = indexmap::IndexMap::new();
+        deque_class_attrs.insert(
+            "__len__".to_string(),
+            Value::builtin_function(pyrust_builtins::deque_storage::DEQUE_LEN_BUILTIN_NAME),
+        );
+        let deque_class = Rc::new(RefCell::new(pyrust_core::PyClass::new(
+            "deque",
+            "deque",
+            Some(crate::interpreter::object_class_singleton()),
+            deque_class_attrs,
+        )));
+        let mut deque_attrs = pyrust_core::InstanceAttrs::new();
+        deque_attrs.insert_slot(
+            "_items",
+            pyrust_builtins::deque_storage::deque_storage(vec![
+                Value::int(10),
+                Value::int(20),
+                Value::int(30),
+                Value::int(40),
+                Value::int(50),
+                Value::int(60),
+            ]),
+        );
+        let deque_val = Value::py_instance(Rc::new(RefCell::new(pyrust_core::PyInstance {
+            class: deque_class,
+            attrs: deque_attrs,
+        })));
+
+        let cases: Vec<(Value, i64)> = vec![
+            (
+                Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]),
+                3,
+            ),
+            (Value::tuple(Vec::new()), 0),
+            (Value::tuple(vec![Value::int(1)]), 1),
+            (Value::tuple(vec![Value::int(1), Value::int(2)]), 2),
+            (
+                Value::tuple(vec![Value::int(1), Value::int(2), Value::int(3)]),
+                3,
+            ),
+            (
+                Value::tuple(vec![
+                    Value::int(1),
+                    Value::int(2),
+                    Value::int(3),
+                    Value::int(4),
+                    Value::int(5),
+                ]),
+                5,
+            ),
+            (Value::string("abc"), 3),
+            (Value::string("abcdefghij"), 10),
+            (Value::string("こんにちは世界"), 7),
+            (Value::bytes(b"hello".to_vec()), 5),
+            (dict, 2),
+            (set, 4),
+            (Value::range(0, 10, 2), 5),
+            (Value::range(10, 0, 1), 0),
+            (pyrust_builtins::bytearray::bytearray(b"abcdef".to_vec()), 6),
+            (pyrust_builtins::frozenset::frozenset(fs_items), 2),
+            (deque_val, 6),
+        ];
+
+        for (container, expected) in cases {
+            let result = execute_call(&code, Value::builtin_function("len"), vec![container])
+                .expect("zero-dispatch len() must succeed without touching call_builtin_cache");
+            assert_eq!(result.as_int(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn direct_unary_len_call_falls_back_on_overflow_and_non_containers() {
+        let code = call_code(1);
+        let overflow_range = Value::range(-(1_i64 << 62), 1_i64 << 62, 1);
+        let err = execute_call(&code, Value::builtin_function("len"), vec![overflow_range])
+            .expect_err("overflowing range length must fall back and raise OverflowError");
+        assert!(err.class_name_is("OverflowError"));
+
+        let err = execute_call(&code, Value::builtin_function("len"), vec![Value::int(42)])
+            .expect_err("len(int) must fall back and raise TypeError");
+        assert!(err.class_name_is("TypeError"));
     }
 }
