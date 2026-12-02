@@ -310,15 +310,15 @@ pub(super) fn format_dec(value: &Dec, spec: &mut Spec, ctx: &Ctx) -> Option<Stri
     }
     // special case: zeros with a positive exponent can't be represented in
     // fixed point; rescale them to 0e0.
-    if !d.truthy() && d.exp > 0 && matches!(kind, 'f' | 'F' | '%') {
+    if !d.is_nonzero() && d.exp > 0 && matches!(kind, 'f' | 'F' | '%') {
         d = rescale(&d, 0, rounding);
     }
-    let adjusted_sign = d.sign && !(!d.truthy() && spec.no_neg_0);
+    let adjusted_sign = d.sign && !(!d.is_nonzero() && spec.no_neg_0);
     // figure out placement of the decimal point
     let leftdigits = d.exp + d.len();
     let dotplace = match kind {
         'e' | 'E' => match spec.precision {
-            Some(precision) if !d.truthy() => 1 - precision,
+            Some(precision) if !d.is_nonzero() => 1 - precision,
             _ => 1,
         },
         'f' | 'F' | '%' => leftdigits,

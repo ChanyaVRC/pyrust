@@ -122,7 +122,7 @@ impl Dec {
     }
 
     /// `bool(self)`: true for special values and non-zero numbers.
-    pub(super) fn truthy(&self) -> bool {
+    pub(super) fn is_nonzero(&self) -> bool {
         !self.is_zero()
     }
 
@@ -173,7 +173,7 @@ impl Dec {
 
     /// `_iseven()` (for an integral value).
     pub(super) fn is_even(&self) -> bool {
-        if !self.truthy() || self.exp > 0 {
+        if !self.is_nonzero() || self.exp > 0 {
             return true;
         }
         let index = self.len() - 1 + self.exp;
@@ -194,13 +194,13 @@ impl Dec {
             return (a > b) as i32 - (a < b) as i32;
         }
         let sign_of = |negative: bool| if negative { -1 } else { 1 };
-        if !self.truthy() {
-            if !other.truthy() {
+        if !self.is_nonzero() {
+            if !other.is_nonzero() {
                 return 0;
             }
             return -sign_of(other.sign);
         }
-        if !other.truthy() {
+        if !other.is_nonzero() {
             return sign_of(self.sign);
         }
         if other.sign && !self.sign {
@@ -350,7 +350,7 @@ impl Dec {
     /// `as_integer_ratio()` for a finite number: a fraction in lowest terms
     /// with a positive denominator.
     pub(super) fn as_integer_ratio(&self) -> (BigInt, BigInt) {
-        if !self.truthy() {
+        if !self.is_nonzero() {
             return (BigInt::zero(), BigInt::one());
         }
         let mut n = self.coeff();

@@ -275,7 +275,7 @@ pub(super) fn exp(a: &Dec, ctx: &mut Ctx) -> Dec {
         return Dec::zero();
     }
     // exp(0) = 1
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return Dec::one();
     }
     // exp(Infinity) = Infinity
@@ -368,7 +368,7 @@ pub(super) fn ln(a: &Dec, ctx: &mut Ctx) -> Dec {
         return nan;
     }
     // ln(0.0) == -Infinity
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return Dec::inf(true);
     }
     // ln(Infinity) = Infinity
@@ -440,7 +440,7 @@ pub(super) fn log10(a: &Dec, ctx: &mut Ctx) -> Dec {
         return nan;
     }
     // log10(0.0) == -Infinity
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return Dec::inf(true);
     }
     // log10(Infinity) = Infinity
@@ -488,8 +488,8 @@ pub(super) fn power(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
         return nan;
     }
     // 0**0 = NaN (!), x**0 = 1 for nonzero x (including +/-Infinity)
-    if !b.truthy() {
-        if !a.truthy() {
+    if !b.is_nonzero() {
+        if !a.is_nonzero() {
             return invalid(ctx);
         }
         return Dec::one();
@@ -503,7 +503,7 @@ pub(super) fn power(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
             if !b.is_even() {
                 result_sign = true;
             }
-        } else if a.truthy() {
+        } else if a.is_nonzero() {
             // -ve**noninteger = NaN (-0**noninteger = 0**noninteger)
             return invalid(ctx);
         }
@@ -512,7 +512,7 @@ pub(super) fn power(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
         a = &negated;
     }
     // 0**(+ve or Inf)= 0; 0**(-ve or -Inf) = Infinity
-    if !a.truthy() {
+    if !a.is_nonzero() {
         if !b.sign {
             return Dec::finite(result_sign, "0", 0);
         }
@@ -730,10 +730,10 @@ pub(super) fn power_modulo(a: &Dec, b: &Dec, modulo: &Dec, ctx: &mut Ctx) -> Dec
     if !(a.is_integer() && b.is_integer() && modulo.is_integer()) {
         return invalid(ctx);
     }
-    if b.sign && b.truthy() {
+    if b.sign && b.is_nonzero() {
         return invalid(ctx);
     }
-    if !modulo.truthy() {
+    if !modulo.is_nonzero() {
         return invalid(ctx);
     }
     // additional restriction for decimal: the modulus must be less than
@@ -743,7 +743,7 @@ pub(super) fn power_modulo(a: &Dec, b: &Dec, modulo: &Dec, ctx: &mut Ctx) -> Dec
     }
     // define 0**0 == NaN, for consistency with two-argument pow (even
     // though it hurts!)
-    if !b.truthy() && !a.truthy() {
+    if !b.is_nonzero() && !a.is_nonzero() {
         return invalid(ctx);
     }
     // compute sign of result

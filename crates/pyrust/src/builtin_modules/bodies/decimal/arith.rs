@@ -242,7 +242,7 @@ pub(super) fn fix(d: &Dec, ctx: &mut Ctx) -> Dec {
     }
     let etiny = ctx.etiny();
     let etop = ctx.etop();
-    if !d.truthy() {
+    if !d.is_nonzero() {
         // A zero: only the exponent can need adjusting.
         let exp_max = if ctx.clamp { etop } else { ctx.emax };
         let new_exp = d.exp.max(etiny).min(exp_max);
@@ -306,7 +306,7 @@ pub(super) fn fix(d: &Dec, ctx: &mut Ctx) -> Dec {
             ctx.raise(INEXACT);
         }
         ctx.raise(ROUNDED);
-        if !ans.truthy() {
+        if !ans.is_nonzero() {
             // A subnormal result that rounds to zero.
             ctx.raise(CLAMPED);
         }
@@ -329,7 +329,7 @@ pub(super) fn rescale(d: &Dec, exp: i64, rounding: Rounding) -> Dec {
     if d.is_special() {
         return d.clone();
     }
-    if !d.truthy() {
+    if !d.is_nonzero() {
         return Dec::finite(d.sign, "0", exp);
     }
     if d.exp >= exp {
@@ -362,7 +362,7 @@ pub(super) fn rescale(d: &Dec, exp: i64, rounding: Rounding) -> Dec {
 /// `_round`: round a non-zero, non-special number to `places` significant
 /// figures (`places >= 1`).
 pub(super) fn round_places(d: &Dec, places: i64, rounding: Rounding) -> Dec {
-    if d.is_special() || !d.truthy() {
+    if d.is_special() || !d.is_nonzero() {
         return d.clone();
     }
     let ans = rescale(d, d.adjusted() + 1 - places, rounding);
@@ -380,7 +380,7 @@ pub(super) fn minus(a: &Dec, ctx: &mut Ctx) -> Dec {
     if let Some(nan) = check_nans(a, None, ctx) {
         return nan;
     }
-    let ans = if !a.truthy() && ctx.rounding != Rounding::Floor {
+    let ans = if !a.is_nonzero() && ctx.rounding != Rounding::Floor {
         // -Decimal('0') is Decimal('0'), not Decimal('-0'), except in
         // ROUND_FLOOR rounding mode.
         a.copy_abs()
@@ -395,7 +395,7 @@ pub(super) fn plus(a: &Dec, ctx: &mut Ctx) -> Dec {
     if let Some(nan) = check_nans(a, None, ctx) {
         return nan;
     }
-    let ans = if !a.truthy() && ctx.rounding != Rounding::Floor {
+    let ans = if !a.is_nonzero() && ctx.rounding != Rounding::Floor {
         a.copy_abs()
     } else {
         a.clone()
@@ -433,18 +433,18 @@ pub(super) fn add(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
     let mut exp = a.exp.min(b.exp);
     // If the answer is 0, the sign should be negative in ROUND_FLOOR.
     let negativezero = ctx.rounding == Rounding::Floor && a.sign != b.sign;
-    if !a.truthy() && !b.truthy() {
+    if !a.is_nonzero() && !b.is_nonzero() {
         let sign = (a.sign && b.sign) || negativezero;
         return fix(&Dec::finite(sign, "0", exp), ctx);
     }
-    if !a.truthy() {
+    if !a.is_nonzero() {
         exp = exp.max(b.exp.saturating_sub(ctx.prec).saturating_sub(1));
         if shift_too_big(ctx, b.exp - exp) {
             return Dec::nan();
         }
         return fix(&rescale(b, exp, ctx.rounding), ctx);
     }
-    if !b.truthy() {
+    if !b.is_nonzero() {
         exp = exp.max(a.exp.saturating_sub(ctx.prec).saturating_sub(1));
         if shift_too_big(ctx, a.exp - exp) {
             return Dec::nan();
@@ -542,13 +542,13 @@ pub(super) fn mul(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
             return nan;
         }
         if a.is_inf() {
-            if !b.truthy() {
+            if !b.is_nonzero() {
                 return invalid(ctx);
             }
             return Dec::inf(sign);
         }
         if b.is_inf() {
-            if !a.truthy() {
+            if !a.is_nonzero() {
                 return invalid(ctx);
             }
             return Dec::inf(sign);
@@ -556,7 +556,7 @@ pub(super) fn mul(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
     }
     let exp = a.exp + b.exp;
     // Special case for multiplying by zero.
-    if !a.truthy() || !b.truthy() {
+    if !a.is_nonzero() || !b.is_nonzero() {
         return fix(&Dec::finite(sign, "0", exp), ctx);
     }
     // Special case for multiplying by power of 10.
@@ -583,12 +583,12 @@ pub(super) fn fma(a: &Dec, b: &Dec, c: &Dec, ctx: &mut Ctx) -> Dec {
         } else if b.is_qnan() {
             b.clone()
         } else if a.is_inf() {
-            if !b.truthy() {
+            if !b.is_nonzero() {
                 return invalid(ctx);
             }
             Dec::inf(a.sign ^ b.sign)
         } else {
-            if !a.truthy() {
+            if !a.is_nonzero() {
                 return invalid(ctx);
             }
             Dec::inf(a.sign ^ b.sign)
@@ -641,15 +641,15 @@ pub(super) fn div(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
         }
     }
     // Special cases for zeroes.
-    if !b.truthy() {
-        if !a.truthy() {
+    if !b.is_nonzero() {
+        if !a.is_nonzero() {
             return invalid_condition(ctx, DIVISION_UNDEFINED);
         }
         ctx.raise(DIVISION_BY_ZERO);
         return Dec::inf(sign);
     }
     let (coeff, exp);
-    if !a.truthy() {
+    if !a.is_nonzero() {
         exp = a.exp - b.exp;
         coeff = BigInt::zero();
     } else {
@@ -699,7 +699,7 @@ fn divide(a: &Dec, b: &Dec, ctx: &mut Ctx) -> (Dec, Dec) {
     let sign = a.sign ^ b.sign;
     let ideal_exp = if b.is_inf() { a.exp } else { a.exp.min(b.exp) };
     let expdiff = a.adjusted() - b.adjusted();
-    if !a.truthy() || b.is_inf() || expdiff <= -2 {
+    if !a.is_nonzero() || b.is_inf() || expdiff <= -2 {
         return (
             Dec::finite(sign, "0", 0),
             rescale(a, ideal_exp, ctx.rounding),
@@ -736,8 +736,8 @@ pub(super) fn divmod(a: &Dec, b: &Dec, ctx: &mut Ctx) -> (Dec, Dec) {
         }
         return (Dec::inf(sign), invalid(ctx));
     }
-    if !b.truthy() {
-        if !a.truthy() {
+    if !b.is_nonzero() {
+        if !a.is_nonzero() {
             let nan = invalid_condition(ctx, DIVISION_UNDEFINED);
             return (nan.clone(), nan);
         }
@@ -761,8 +761,8 @@ pub(super) fn rem(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
     if a.is_inf() {
         return invalid(ctx);
     }
-    if !b.truthy() {
-        if a.truthy() {
+    if !b.is_nonzero() {
+        if a.is_nonzero() {
             return invalid(ctx);
         }
         return invalid_condition(ctx, DIVISION_UNDEFINED);
@@ -783,8 +783,8 @@ pub(super) fn floor_div(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
         }
         return Dec::inf(sign);
     }
-    if !b.truthy() {
-        if a.truthy() {
+    if !b.is_nonzero() {
+        if a.is_nonzero() {
             ctx.raise(DIVISION_BY_ZERO);
             return Dec::inf(sign);
         }
@@ -809,8 +809,8 @@ pub(super) fn remainder_near(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
         return invalid(ctx);
     }
     // other == 0 -> either InvalidOperation or DivisionUndefined
-    if !b.truthy() {
-        if a.truthy() {
+    if !b.is_nonzero() {
+        if a.is_nonzero() {
             return invalid(ctx);
         }
         return invalid_condition(ctx, DIVISION_UNDEFINED);
@@ -821,7 +821,7 @@ pub(super) fn remainder_near(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
     }
     // self = 0 -> remainder = self, with ideal exponent
     let ideal_exponent = a.exp.min(b.exp);
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return fix(&Dec::finite(a.sign, "0", ideal_exponent), ctx);
     }
     // catch most cases of large or small quotient
@@ -881,7 +881,7 @@ pub(super) fn quantize(a: &Dec, b: &Dec, rounding: Rounding, ctx: &mut Ctx) -> D
     if !(ctx.etiny() <= b.exp && b.exp <= ctx.emax) {
         return invalid(ctx);
     }
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return fix(&Dec::finite(a.sign, "0", b.exp), ctx);
     }
     let self_adjusted = a.adjusted();
@@ -899,7 +899,7 @@ pub(super) fn quantize(a: &Dec, b: &Dec, rounding: Rounding, ctx: &mut Ctx) -> D
         return invalid(ctx);
     }
     // raise appropriate flags
-    if ans.truthy() && ans.adjusted() < ctx.emin {
+    if ans.is_nonzero() && ans.adjusted() < ctx.emin {
         ctx.raise(SUBNORMAL);
     }
     if ans.exp > a.exp {
@@ -932,7 +932,7 @@ pub(super) fn to_integral_exact(a: &Dec, rounding: Rounding, ctx: &mut Ctx) -> D
     if a.exp >= 0 {
         return a.clone();
     }
-    if !a.truthy() {
+    if !a.is_nonzero() {
         return Dec::finite(a.sign, "0", 0);
     }
     let ans = rescale(a, 0, rounding);
@@ -966,7 +966,7 @@ pub(super) fn normalize(a: &Dec, ctx: &mut Ctx) -> Dec {
     if dup.is_inf() || dup.is_nan() {
         return dup;
     }
-    if !dup.truthy() {
+    if !dup.is_nonzero() {
         return Dec::finite(dup.sign, "0", 0);
     }
     let exp_max = if ctx.clamp { ctx.etop() } else { ctx.emax };
@@ -992,7 +992,7 @@ pub(super) fn sqrt(a: &Dec, ctx: &mut Ctx) -> Dec {
             return a.clone();
         }
     }
-    if !a.truthy() {
+    if !a.is_nonzero() {
         // exponent = self._exp // 2.  sqrt(-0) = -0
         return fix(&Dec::finite(a.sign, "0", a.exp.div_euclid(2)), ctx);
     }
@@ -1262,7 +1262,7 @@ pub(super) fn next_toward(a: &Dec, b: &Dec, ctx: &mut Ctx) -> Dec {
     } else if ans.is_finite() && ans.adjusted() < ctx.emin {
         ctx.raise(UNDERFLOW | SUBNORMAL | INEXACT | ROUNDED);
         // if precision == 1 then we don't raise Clamped for a result 0E-Etiny.
-        if !ans.truthy() {
+        if !ans.is_nonzero() {
             ctx.raise(CLAMPED);
         }
     }
@@ -1281,7 +1281,7 @@ pub(super) fn logb(a: &Dec, ctx: &mut Ctx) -> Dec {
         return Dec::inf(false);
     }
     // logb(0) = -Inf, DivisionByZero
-    if !a.truthy() {
+    if !a.is_nonzero() {
         ctx.raise(DIVISION_BY_ZERO);
         return Dec::inf(true);
     }
@@ -1432,7 +1432,7 @@ pub(super) fn logical_invert(a: &Dec, ctx: &mut Ctx) -> Dec {
 
 /// `is_normal`.
 pub(super) fn is_normal(a: &Dec, ctx: &Ctx) -> bool {
-    if a.is_special() || !a.truthy() {
+    if a.is_special() || !a.is_nonzero() {
         return false;
     }
     ctx.emin <= a.adjusted()
@@ -1440,7 +1440,7 @@ pub(super) fn is_normal(a: &Dec, ctx: &Ctx) -> bool {
 
 /// `is_subnormal`.
 pub(super) fn is_subnormal(a: &Dec, ctx: &Ctx) -> bool {
-    if a.is_special() || !a.truthy() {
+    if a.is_special() || !a.is_nonzero() {
         return false;
     }
     a.adjusted() < ctx.emin
