@@ -236,6 +236,25 @@ fn install_materialized_frame_cache(
 fn warns_natively(name: &str) -> bool {
     // Every builtin call reaches this check: one prefix test keeps the
     // `urllib.parse` deprecations (`split*`, `to_bytes`) off the common path.
+    // `re`'s module functions compile their pattern argument, and the parser
+    // warns (`FutureWarning`) about set syntax on behalf of the caller.
+    if let Some(rest) = name.strip_prefix("re.") {
+        return matches!(
+            rest,
+            "compile"
+                | "match"
+                | "fullmatch"
+                | "search"
+                | "sub"
+                | "subn"
+                | "split"
+                | "findall"
+                | "finditer"
+                | "template"
+                | "_compile"
+                | "Scanner.__init__"
+        );
+    }
     if let Some(rest) = name.strip_prefix("urllib.parse.") {
         return rest == "to_bytes"
             || matches!(

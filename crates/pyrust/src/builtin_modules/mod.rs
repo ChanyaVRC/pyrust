@@ -329,6 +329,7 @@ macro_rules! pyrust_builtin_modules {
                 "zipfile" => return zipfile::post_load_init(interp, module),
                 "tarfile" => return tarfile::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
+                "re" => return re_mod::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
                 "locale" => return locale::post_load_init(interp, module),
@@ -597,6 +598,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| zipfile::native_doc(registry_key))
         .or_else(|| tarfile::native_doc(registry_key))
         .or_else(|| tomllib::native_doc(registry_key))
+        .or_else(|| re_mod::native_doc(registry_key))
         .or_else(|| difflib::native_doc(registry_key))
         .or_else(|| gettext::native_doc(registry_key))
         .or_else(|| locale::native_doc(registry_key))
@@ -727,12 +729,13 @@ pyrust_builtin_modules! {
     // no Python-source injection.  The Rust ident is `enum_mod` because `enum`
     // is a keyword; its Python-level name is `enum`.
     "enum" as enum_mod,
-    // `re` (issue #2625): a pure-Python regex engine (`re_py.py`) — `compile`,
-    // `match` / `search` / `findall` / `sub` / `split`, the `Pattern` / `Match`
-    // objects, and the `error` exception — injected by the `@inject` post-load
-    // hook.  The Rust ident is `re_mod` because `re` is a keyword; its
-    // Python-level name is `re`.
-    "re" as re_mod @inject,
+    // `re` (issues #2625, #3664): `compile`, `match` / `search` / `findall` /
+    // `sub` / `split`, `Pattern` / `Match`, `RegexFlag`, `Scanner` and `error`,
+    // implemented 100% natively in Rust (`re_mod.rs` + `bodies/re/`: a port of
+    // `re/_parser.py` and a backtracking matcher with `_sre`'s semantics); no
+    // Python-source injection.  The Rust ident is `re_mod` because `re` is a
+    // keyword; its Python-level name is `re`.
+    "re" as re_mod,
     // `types` — the type objects for runtime objects without a built-in name
     // binding (`NoneType`, `FunctionType`, `MappingProxyType`, …).  100%
     // native Rust in `types.rs` (issue #3460): the type-object constants, the
