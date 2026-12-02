@@ -154,7 +154,9 @@ for pattern, string, flags in [
     ("(?x) a   b", "ab", 0), ("a#b\nc", "ac", re.X), ("a b", "ab", re.X | re.I),
 ]:
     show("%r on %r %d" % (pattern, string, flags), lambda: desc(re.search(pattern, string, flags)))
-print(desc(re.search(b"\\w+", b"ab\xe9c")), desc(re.search(b"\\w+", b"ab\xe9c", re.L)),
+# LOCALE is only exercised on ASCII: what a byte above 127 is depends on the
+# locale of the machine running CPython.
+print(desc(re.search(b"\\w+", b"ab\xe9c")), desc(re.search(b"\\w+", b"ab_1 c", re.L)),
       desc(re.search(b"AB", b"ab", re.I)), desc(re.search(b"\xe9", b"\xc9", re.I)),
       desc(re.search(b"[a-z]+", b"AbC", re.I | re.L)), desc(re.search(b"B", b"b", re.I | re.L)))
 
