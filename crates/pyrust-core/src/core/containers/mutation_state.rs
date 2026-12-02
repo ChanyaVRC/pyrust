@@ -146,6 +146,95 @@ impl CollectionMutationState {
                 reinserted == key && *inserted_at > version && *position >= entry_cursor
             })
     }
+
+    /// Register a lazy positional dict cursor at `version` so it can walk the
+    /// backing mapping directly without an eager O(n) key snapshot (#3673).
+    ///
+    /// If the backing mapping mutates while this watch is alive, the mutation
+    /// boundary captures the pre-mutation key order once for `version` so
+    /// same-size mutation recovery reconstructs exact `seen` history.
+    pub fn watch_pre_mutation_keys(&self, version: u64) -> PreMutationKeysWatch {
+        let mut watches = self.0.pre_mutation_key_watches.borrow_mut();
+        match watches.iter_mut().find(|entry| entry.version == version) {
+            Some(entry) => entry.watchers += 1,
+            None => watches.push(PreMutationKeyWatch {
+                version,
+                watchers: 1,
+                keys: None,
+            }),
+        }
+        self.0
+            .lazy_key_watches
+            .set(self.0.lazy_key_watches.get() + 1);
+        PreMutationKeysWatch {
+            state: Rc::clone(&self.0),
+            version,
+        }
+    }
+}
+
+struct PreMutationKeyWatch {
+    version: u64,
+    watchers: usize,
+    keys: Option<Rc<Vec<PyKey>>>,
+}
+
+/// RAII registration of a lazy positional dict cursor against its backing
+/// mapping's mutation generation (#3673).
+pub struct PreMutationKeysWatch {
+    state: Rc<CollectionMutationStateInner>,
+    version: u64,
+}
+
+impl PreMutationKeysWatch {
+    /// Return the pre-mutation key snapshot captured when `version` first
+    /// mutated, if any.
+    pub fn captured_keys(&self) -> Option<Rc<Vec<PyKey>>> {
+        self.state
+            .pre_mutation_key_watches
+            .borrow()
+            .iter()
+            .find(|entry| entry.version == self.version)
+            .and_then(|entry| entry.keys.as_ref().map(Rc::clone))
+    }
+}
+
+impl Clone for PreMutationKeysWatch {
+    fn clone(&self) -> Self {
+        let mut watches = self.state.pre_mutation_key_watches.borrow_mut();
+        if let Some(entry) = watches
+            .iter_mut()
+            .find(|entry| entry.version == self.version)
+        {
+            entry.watchers += 1;
+            self.state
+                .lazy_key_watches
+                .set(self.state.lazy_key_watches.get() + 1);
+        }
+        Self {
+            state: Rc::clone(&self.state),
+            version: self.version,
+        }
+    }
+}
+
+impl Drop for PreMutationKeysWatch {
+    fn drop(&mut self) {
+        let mut watches = self.state.pre_mutation_key_watches.borrow_mut();
+        if let Some(index) = watches
+            .iter()
+            .position(|entry| entry.version == self.version)
+        {
+            if watches[index].watchers > 1 {
+                watches[index].watchers -= 1;
+            } else {
+                watches.swap_remove(index);
+            }
+            self.state
+                .lazy_key_watches
+                .set(self.state.lazy_key_watches.get().saturating_sub(1));
+        }
+    }
 }
 
 struct DictIterationLayout {
@@ -261,6 +350,12 @@ struct CollectionMutationStateInner {
     /// Latest reinsertion generation and virtual compact-dict entry position.
     /// Its size is bounded by the number of terminal iterators.
     reinserted_keys: RefCell<Vec<(PyKey, u64, usize)>>,
+    /// Number of active lazy positional dict cursors registered for copy-on-
+    /// first-mutation key snapshotting (#3673). Zero when none are active.
+    lazy_key_watches: Cell<usize>,
+    /// Pre-mutation key orders captured lazily when a dict mutates while one
+    /// or more lazy positional cursors are observing its current version.
+    pre_mutation_key_watches: RefCell<Vec<PreMutationKeyWatch>>,
     /// CPython-compatible compact-entry accounting stored in plain `Cell`s so
     /// idle restarts and terminal-key watches avoid `RefCell` borrows (#2924).
     has_dict_layout: Cell<bool>,
@@ -461,6 +556,8 @@ fn collection_mutation_state(
         has_mutation_activity: Cell::new(false),
         pending_removed_keys: RefCell::new(Vec::new()),
         reinserted_keys: RefCell::new(Vec::new()),
+        lazy_key_watches: Cell::new(0),
+        pre_mutation_key_watches: RefCell::new(Vec::new()),
         has_dict_layout: Cell::new(dict_layout.is_some()),
         dict_layout_live_len: Cell::new(dict_layout.as_ref().map_or(0, |l| l.live_len)),
         dict_layout_entry_count: Cell::new(dict_layout.as_ref().map_or(0, |l| l.entry_count)),

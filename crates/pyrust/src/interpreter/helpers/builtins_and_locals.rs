@@ -128,8 +128,10 @@ pub(crate) fn builtin_class_doc(name: &str) -> Option<&'static str> {
 
 /// Borrowing counterpart of [`key_to_value`].
 ///
-/// Live dict/set walks hold their key order in a snapshot they keep; reading
-/// through it avoids copying the whole `PyKey` enum once per yielded item.
+/// Live dict/set walks hold their key order in a snapshot they keep or borrow
+/// the backing mapping directly; reading through it avoids copying the whole
+/// `PyKey` enum once per yielded item.
+#[inline]
 pub(crate) fn key_ref_to_value(key: &PyKey) -> Value {
     match key {
         PyKey::Int(v) => Value::int(*v),
@@ -139,8 +141,14 @@ pub(crate) fn key_ref_to_value(key: &PyKey) -> Value {
         PyKey::Ellipsis => Value::ellipsis(),
         PyKey::Float(v) => Value::float_from_bits(*v),
         PyKey::Object { value, .. } => value.clone(),
-        _ => key_to_value(key.clone()),
+        _ => key_ref_to_value_cold(key),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn key_ref_to_value_cold(key: &PyKey) -> Value {
+    key_to_value(key.clone())
 }
 
 pub(crate) fn key_to_value(key: PyKey) -> Value {

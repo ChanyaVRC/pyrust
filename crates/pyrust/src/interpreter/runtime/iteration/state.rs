@@ -204,8 +204,13 @@ pub(crate) struct LiveKeyCursor {
     /// Backing mapping resolved once, for containers whose backing identity
     /// cannot move. While the mutation generation is unchanged the insertion
     /// order is frozen, so `snapshot_pos` is also the live entry position and
-    /// values are read positionally instead of by key.
+    /// entries are read positionally instead of by key.
     pub(crate) backing: Option<pyrust_builtins::dict_views::DictRc>,
+    /// Lazy copy-on-first-mutation key-order watch for plain dict positional
+    /// walks (#3673). Avoids eager O(n) key snapshotting on non-mutating loops
+    /// while preserving exact `seen`-set reconstruction if a same-size mutation
+    /// occurs mid-iteration.
+    pub(crate) pre_mutation_watch: Option<pyrust_core::PreMutationKeysWatch>,
     /// Allocated only after a mutation generation changes, when restarting the
     /// index walk may otherwise yield an earlier key twice.
     ///
@@ -260,25 +265,40 @@ pub(crate) struct LiveKeyCursor {
 
 impl LiveKeyCursor {
     /// Construct a live dict cursor from an already-resolved plain `PyDict`
-    /// handle in a single `RefCell` borrow (#2924).
+    /// handle in a single `RefCell` borrow (#2924, #3673).
     ///
-    /// Keys-only walks (`kind == 0`) never read `backing` during steady-state
-    /// stepping, so we skip cloning `Rc<RefCell<PyDict>>` for them.
+    /// Small keys-only walks (`kind == 0 && len <= 64`) capture a recycled
+    /// `frozen_keys` buffer and skip cloning `backing`. All other plain-dict
+    /// walks (`kind 1 | 2` of any size, and `kind == 0` above the small-dict
+    /// threshold or with non-round-tripping keys) register a lazy copy-on-
+    /// mutation watch and step positionally from iteration 0 with zero upfront
+    /// key snapshotting.
     pub(crate) fn dict_from_rc(dict: &Rc<RefCell<pyrust_core::PyDict>>, kind: u8) -> Self {
-        let (len, frozen_keys, snapshot) = {
+        let (len, frozen_keys) = {
             let borrowed = dict.borrow();
             let len = borrowed.len();
-            let (frozen_keys, snapshot) = initial_dict_order_from_ref(&borrowed, kind);
-            (len, frozen_keys, snapshot)
+            let frozen_keys = (kind == 0)
+                .then(|| initial_dict_frozen_keys_from_ref(&borrowed))
+                .flatten();
+            (len, frozen_keys)
         };
         let mutation_state = pyrust_core::dict_iteration_mutation_state_with_len(dict, len);
         let observed_mutation = mutation_state.version();
+        let (backing, pre_mutation_watch) = if frozen_keys.is_none() {
+            (
+                Some(Rc::clone(dict)),
+                Some(mutation_state.watch_pre_mutation_keys(observed_mutation)),
+            )
+        } else {
+            (None, None)
+        };
         Self {
             yielded: Vec::new(),
-            snapshot,
+            snapshot: None,
             frozen_keys,
             snapshot_pos: 0,
-            backing: (kind != 0).then(|| Rc::clone(dict)),
+            backing,
+            pre_mutation_watch,
             seen: None,
             next_index: 0,
             last_key: None,
@@ -305,18 +325,31 @@ impl LiveKeyCursor {
         let observed_mutation = mutation_state.version();
         let dynamic_backing = container.as_py_instance_rc().is_some();
         let frozen_keys = initial_frozen_key_order(container, dynamic_backing, kind, len);
+        let backing = if frozen_keys.is_none() {
+            stable_cursor_backing(container, dynamic_backing)
+        } else {
+            None
+        };
+        let (pre_mutation_watch, snapshot) = if backing.is_some() {
+            (
+                Some(mutation_state.watch_pre_mutation_keys(observed_mutation)),
+                None,
+            )
+        } else {
+            (
+                None,
+                (frozen_keys.is_none())
+                    .then(|| initial_key_snapshot(container, dynamic_backing, len))
+                    .flatten(),
+            )
+        };
         Self {
             yielded: Vec::new(),
-            snapshot: (frozen_keys.is_none())
-                .then(|| initial_key_snapshot(container, dynamic_backing, len))
-                .flatten(),
+            snapshot,
             frozen_keys,
             snapshot_pos: 0,
-            backing: if kind == 0 {
-                None
-            } else {
-                stable_cursor_backing(container, dynamic_backing)
-            },
+            backing,
+            pre_mutation_watch,
             seen: None,
             next_index: 0,
             last_key: None,
@@ -352,6 +385,7 @@ impl LiveKeyCursor {
             frozen_keys,
             snapshot_pos: 0,
             backing: None,
+            pre_mutation_watch: None,
             seen: None,
             next_index: 0,
             last_key: None,
@@ -381,7 +415,10 @@ impl LiveKeyCursor {
         if let Some(seen) = &self.seen {
             return seen.len();
         }
-        if self.snapshot.is_some() || self.frozen_keys.is_some() {
+        if self.snapshot.is_some()
+            || self.frozen_keys.is_some()
+            || self.pre_mutation_watch.is_some()
+        {
             return self.snapshot_pos;
         }
         self.yielded.len()
@@ -403,6 +440,7 @@ impl LiveKeyCursor {
             release_frozen_key_buffer(frozen);
         }
         self.snapshot_pos = 0;
+        self.pre_mutation_watch = None;
         self.backing = None;
         self.seen = None;
         self.last_key = None;

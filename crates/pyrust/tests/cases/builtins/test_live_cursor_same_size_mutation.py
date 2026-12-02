@@ -350,3 +350,85 @@ for size in (4, 65, 100):
     mapping[10_000] = 10_000
     observed.extend(generator)
     print("generator", size, len(observed), observed[-1], len(set(observed)))
+
+
+# ── Tuple reuse non-aliasing and large view positional invariants (#3673) ────
+for size in (4, 65, 100):
+    mapping = {index: index * 2 for index in range(size)}
+    saved = []
+    for kv in mapping.items():
+        saved.append(kv)
+    print("items saved", size, saved == [(i, i * 2) for i in range(size)])
+
+    prev = None
+    distinct_ok = True
+    for kv in mapping.items():
+        if prev is not None and prev == kv:
+            distinct_ok = False
+        prev = kv
+    print("items prev", size, distinct_ok, prev)
+
+    total = 0
+    for kv in mapping.items():
+        total += kv[0] + kv[1]
+    print("items sum", size, total)
+
+    def yield_items(m):
+        for kv in m.items():
+            yield kv
+
+    print("items gen", size, list(yield_items(mapping)) == saved)
+
+    zip_saved = []
+    for pair in zip(range(size), range(size, 2 * size)):
+        zip_saved.append(pair)
+    print("zip saved", size, zip_saved == [(i, i + size) for i in range(size)])
+
+    # Live value updates on unvisited entries are observed by values()/items().
+    m_val = {i: i for i in range(size)}
+    seen_vals = []
+    for v in m_val.values():
+        seen_vals.append(v)
+        if v == 1:
+            m_val[size - 1] = -999
+    print("values live update", size, len(seen_vals), seen_vals[-1])
+
+    m_itm = {i: i for i in range(size)}
+    seen_itms = []
+    for k, v in m_itm.items():
+        seen_itms.append((k, v))
+        if k == 1:
+            m_itm[size - 1] = -888
+    print("items live update", size, len(seen_itms), seen_itms[-1])
+
+    # Terminal-key delete/reinsert vs unrelated net-zero mutation on views.
+    for view in ("keys", "values", "items"):
+        m_term = {i: i for i in range(size)}
+        it_term = iter(getattr(m_term, view)())
+        for _ in range(size):
+            next(it_term)
+        del m_term[size - 1]
+        m_term[size - 1] = -1
+        print("view terminal reinsert", view, size, steps(it_term, 2))
+
+        m_net = {i: i for i in range(size)}
+        it_net = iter(getattr(m_net, view)())
+        for _ in range(size):
+            next(it_net)
+        m_net[10_000] = 0
+        del m_net[10_000]
+        print("view terminal net-zero", view, size, steps(it_net, 2))
+
+    # Staggered mutations across two aliased view iterators.
+    m_stag = {i: i for i in range(size)}
+    it1 = iter(m_stag.items())
+    p1 = [next(it1) for _ in range(min(20, size - 2))]
+    del m_stag[size - 1]
+    m_stag[10_000] = 10_000
+    it2 = iter(m_stag.items())
+    p2 = [next(it2) for _ in range(2)]
+    del m_stag[size - 2]
+    m_stag[20_000] = 20_000
+    p1.extend(it1)
+    p2.extend(it2)
+    print("staggered items", size, len(p1), p1[-1], len(p2), p2[-1])

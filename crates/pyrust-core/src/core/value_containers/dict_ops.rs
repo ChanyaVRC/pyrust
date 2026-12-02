@@ -69,6 +69,9 @@ impl Value {
         }
 
         let mutation_state = active_collection_mutation_state(dict_container_key(rc));
+        if let Some(state) = &mutation_state {
+            capture_pre_mutation_dict_keys_rc(state, rc);
+        }
         let ((), module) = mutate_dict(rc, |dict| dict.move_index(from, to));
         notify_module_namespace_if(rc, module);
         if let Some(state) = mutation_state {
@@ -152,6 +155,7 @@ impl Value {
             }
         };
         if let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) {
+            capture_pre_mutation_dict_keys_rc(&mutation_state, rc);
             bump_active_collection_mutation_state(Some(mutation_state), None);
         }
         notify_module_namespace_if(rc, module);

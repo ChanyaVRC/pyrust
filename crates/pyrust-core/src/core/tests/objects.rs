@@ -1048,3 +1048,46 @@ fn instance_attrs_hinted_access_survives_index_build_and_dict_replacement() {
     // The stale inline entry must not be served from a hinted read.
     assert!(small.get_hinted("x", &hint).is_none());
 }
+
+#[test]
+fn store_tuple_pair_reuses_unique_slot_and_preserves_aliases() {
+    let payload_a = Value::list(vec![Value::int(1)]);
+    let payload_b = Value::list(vec![Value::int(2)]);
+
+    // Replacing a non-tuple value allocates a fresh SmallTuple2.
+    let mut slot = Value::none();
+    slot.store_tuple_pair(payload_a.clone(), payload_b.clone());
+    assert_eq!(slot.as_tuple().map(|items| items.len()), Some(2));
+    assert_eq!(payload_a.refcount(), 2);
+    assert_eq!(payload_b.refcount(), 2);
+    let first_id = slot.value_id();
+
+    // When `slot` is the sole owner, `store_tuple_pair` reuses its slot in place
+    // and drops the previous elements.
+    slot.store_tuple_pair(Value::int(10), Value::int(20));
+    assert_eq!(slot.value_id(), first_id);
+    assert_eq!(payload_a.refcount(), 1);
+    assert_eq!(payload_b.refcount(), 1);
+    assert_eq!(
+        slot.as_tuple()
+            .map(|items| (items[0].as_int(), items[1].as_int())),
+        Some((Some(10), Some(20)))
+    );
+
+    // When another handle aliases `slot`, `store_tuple_pair` allocates a fresh
+    // tuple so the alias observes its original pair unchanged.
+    let alias = slot.clone();
+    slot.store_tuple_pair(Value::int(30), Value::int(40));
+    assert_ne!(slot.value_id(), alias.value_id());
+    assert_eq!(
+        alias
+            .as_tuple()
+            .map(|items| (items[0].as_int(), items[1].as_int())),
+        Some((Some(10), Some(20)))
+    );
+    assert_eq!(
+        slot.as_tuple()
+            .map(|items| (items[0].as_int(), items[1].as_int())),
+        Some((Some(30), Some(40)))
+    );
+}

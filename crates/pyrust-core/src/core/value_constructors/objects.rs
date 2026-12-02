@@ -89,6 +89,48 @@ impl Value {
         })
     }
 
+    /// Overwrite `self` with the 2-tuple `(first, second)`, reusing the
+    /// existing `Opaque::SmallTuple2` slot in place when `self` is its sole
+    /// owner (`strong == 1 && weak == 1`).
+    ///
+    /// Mirrors CPython's `dictiter_iternextitem` / `zip_next` / `enum_next`
+    /// tuple reuse: when no other reference to the previous pair survives
+    /// across loop iterations (e.g., `for kv in d.items(): ...`), updating
+    /// `items` in place avoids `OpaqueSlot` pool traffic and `next_obj_id`
+    /// increments while dropping the replaced elements normally. Python permits
+    /// objects with non-overlapping lifetimes to share an `id()`.
+    #[inline]
+    pub fn store_tuple_pair(&mut self, first: Value, second: Value) {
+        if top16(self.0) == TAG_OPAQUE {
+            // SAFETY: `self` is a live `TAG_OPAQUE` value; `opaque_slot_ptr`
+            // returns its live `OpaqueSlot`.
+            let slot_ptr = unsafe { self.opaque_slot_ptr() };
+            // SAFETY: Single-threaded runtime; `strong == 1 && weak == 1`
+            // proves `self` is the sole handle to this `OpaqueSlot`, so
+            // mutating its `SmallTuple2` payload in place cannot alias any
+            // other reference.
+            let unique = unsafe { (*slot_ptr).strong.get() == 1 && (*slot_ptr).weak.get() == 1 };
+            if unique {
+                let opaque =
+                    unsafe { &mut *std::ptr::addr_of_mut!((*slot_ptr).value).cast::<Opaque>() };
+                if let Opaque::SmallTuple2 { items, .. } = opaque {
+                    let old_first = std::mem::replace(&mut items[0], first);
+                    let old_second = std::mem::replace(&mut items[1], second);
+                    drop(old_first);
+                    drop(old_second);
+                    return;
+                }
+            }
+        }
+        self.store_tuple_pair_alloc(first, second);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_tuple_pair_alloc(&mut self, first: Value, second: Value) {
+        *self = Value::tuple_pair(first, second);
+    }
+
     /// Build a 3-tuple from owned items without an intermediate `Vec`
     /// (same inline `SmallTuple3` representation as [`Value::tuple`]).
     #[inline]

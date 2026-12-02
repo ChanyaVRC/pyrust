@@ -122,9 +122,18 @@ fn key_round_trips_through_value(key: &PyKey) -> bool {
 /// Convert one key order into yielded form, refusing keys that cannot be
 /// converted back.
 fn push_frozen_key_order<'a>(
-    keys: impl Iterator<Item = &'a PyKey>,
+    mut keys: impl Iterator<Item = &'a PyKey>,
     order: &mut Vec<Value>,
 ) -> bool {
+    let Some(first) = keys.next() else {
+        return true;
+    };
+    if !key_round_trips_through_value(first) {
+        return false;
+    }
+    let (lower, _) = keys.size_hint();
+    order.reserve(lower + 1);
+    order.push(key_ref_to_value(first));
     for key in keys {
         if !key_round_trips_through_value(key) {
             return false;
@@ -176,6 +185,26 @@ pub(crate) fn initial_frozen_key_order(
     None
 }
 
+/// Capture a large key/set walk's order already converted to yielded form once
+/// the walk reaches the adaptive snapshot trigger (#3673).
+///
+/// Only called for non-dynamic, unmutated key/set cursors (`kind 0 | 3`).
+/// Buffers up to `SNAPSHOT_BUFFER_CAPACITY` reuse the per-thread pool; larger
+/// buffers allocate fresh capacity and are dropped on cursor release so they
+/// neither drain nor bloat the small-buffer pool.
+fn adaptive_frozen_key_order(container: &Value, len: usize) -> Option<Vec<Value>> {
+    let mut order = if len <= SNAPSHOT_BUFFER_CAPACITY {
+        FROZEN_KEY_BUFFERS.with(SnapshotBufferPool::take)
+    } else {
+        Vec::new()
+    };
+    if extend_frozen_key_order(container, &mut order) == Some(true) && order.len() == len {
+        return Some(order);
+    }
+    release_frozen_key_buffer(order);
+    None
+}
+
 /// Restore the `PyKey` snapshot representation from a frozen key order.
 ///
 /// Every path other than the steady-state stepper — a mutated order, the
@@ -186,7 +215,11 @@ fn deoptimize_frozen_key_order(cursor: &mut LiveKeyCursor) {
     let Some(frozen) = cursor.frozen_keys.take() else {
         return;
     };
-    let mut snapshot = take_key_snapshot_buffer();
+    let mut snapshot = if frozen.len() <= SNAPSHOT_BUFFER_CAPACITY {
+        take_key_snapshot_buffer()
+    } else {
+        Vec::with_capacity(frozen.len())
+    };
     snapshot.extend(frozen.iter().map(|value| {
         value
             .to_key()
@@ -269,31 +302,19 @@ pub(crate) fn advance_stable_snapshot_cursor(
     })
 }
 
-/// Build the initial frozen key order or key snapshot from an already-borrowed
-/// plain `PyDict` in a single `RefCell` borrow (#2924).
-pub(crate) fn initial_dict_order_from_ref(
-    dict: &pyrust_core::PyDict,
-    kind: u8,
-) -> (Option<Vec<Value>>, Option<Vec<PyKey>>) {
+/// Build the initial frozen key order from an already-borrowed small plain
+/// `PyDict` in a single `RefCell` borrow (#2924).
+pub(crate) fn initial_dict_frozen_keys_from_ref(dict: &pyrust_core::PyDict) -> Option<Vec<Value>> {
     let len = dict.len();
     if len > ADAPTIVE_KEY_SNAPSHOT_THRESHOLD {
-        return (None, None);
+        return None;
     }
-    if kind == 0 {
-        let mut order = FROZEN_KEY_BUFFERS.with(SnapshotBufferPool::take);
-        if push_frozen_key_order(dict.keys(), &mut order) && order.len() == len {
-            return (Some(order), None);
-        }
-        release_frozen_key_buffer(order);
+    let mut order = FROZEN_KEY_BUFFERS.with(SnapshotBufferPool::take);
+    if push_frozen_key_order(dict.keys(), &mut order) && order.len() == len {
+        return Some(order);
     }
-    let mut keys = take_key_snapshot_buffer();
-    keys.extend(dict.keys().cloned());
-    if keys.len() == len {
-        (None, Some(keys))
-    } else {
-        release_key_snapshot_buffer(keys);
-        (None, None)
-    }
+    release_frozen_key_buffer(order);
+    None
 }
 
 /// Outcome of the inline steady-state stepper for frozen key/set walks (#2924).
@@ -337,6 +358,75 @@ pub(crate) fn next_frozen_key_step(cursor: &mut LiveKeyCursor) -> FrozenKeyStep 
     // `pos + 1 == len`: terminal entry; delegate to the general path so it
     // installs the terminal-key reinsertion watch.
     FrozenKeyStep::Slow
+}
+
+/// Outcome of the inline steady-state positional stepper for unmutated plain
+/// dict key/value/item walks (`kind 0 | 1 | 2`) (#3673).
+pub(crate) enum PositionalDictStep {
+    Item(Value),
+    Pair(Value, Value),
+    Exhausted,
+    Slow,
+}
+
+/// Yield the next key, value, or `(key, value)` pair positionally from a plain
+/// dict backing while its mutation generation is unchanged (#3673).
+///
+/// Terminal-entry watch installation (`pos + 1 == recorded_len`), dynamic
+/// subclass backing, and any mutated generation decline with `Slow` and defer
+/// to the general state machine.
+#[inline(always)]
+pub(crate) fn next_positional_dict_step(cursor: &mut LiveKeyCursor) -> PositionalDictStep {
+    if cursor.dynamic_backing || (cursor.pre_mutation_watch.is_none() && cursor.snapshot.is_none())
+    {
+        return PositionalDictStep::Slow;
+    }
+    let Some(dict) = cursor.backing.as_ref() else {
+        return PositionalDictStep::Slow;
+    };
+    let Some(state) = cursor.mutation_state.as_ref() else {
+        return PositionalDictStep::Slow;
+    };
+    if state.version() != cursor.observed_mutation {
+        return PositionalDictStep::Slow;
+    }
+    let pos = cursor.snapshot_pos;
+    let len = cursor.recorded_len;
+    if pos + 1 < len {
+        let borrowed = dict.borrow();
+        let Some((key, value)) = borrowed.get_index(pos) else {
+            return PositionalDictStep::Slow;
+        };
+        match cursor.kind {
+            0 => {
+                let key_val = key_ref_to_value(key);
+                drop(borrowed);
+                cursor.snapshot_pos = pos + 1;
+                PositionalDictStep::Item(key_val)
+            }
+            1 => {
+                let value = value.clone();
+                drop(borrowed);
+                cursor.snapshot_pos = pos + 1;
+                PositionalDictStep::Item(value)
+            }
+            2 => {
+                let key_val = key_ref_to_value(key);
+                let value = value.clone();
+                drop(borrowed);
+                cursor.snapshot_pos = pos + 1;
+                PositionalDictStep::Pair(key_val, value)
+            }
+            _ => PositionalDictStep::Slow,
+        }
+    } else if pos == len {
+        cursor.release();
+        PositionalDictStep::Exhausted
+    } else {
+        // `pos + 1 == len`: terminal entry; delegate to the general path so it
+        // installs the terminal-key reinsertion watch.
+        PositionalDictStep::Slow
+    }
 }
 
 /// Finish a frozen key walk: its terminal entry, then exhaustion.
