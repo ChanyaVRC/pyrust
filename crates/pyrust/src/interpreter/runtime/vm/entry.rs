@@ -563,6 +563,16 @@ impl Interpreter {
                 st.tramp_base
             };
             while self.tramp_stack.len() > floor {
+                // A `for` loop's trampolined `__next__` raised `StopIteration`
+                // (#3682): the loop is over, nothing propagates.
+                if self
+                    .tramp_stack
+                    .last()
+                    .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
+                    && is_stop_iteration_error(&err)
+                {
+                    return UnwindOutcome::Continue(self.vm_for_iter_next_exhausted(err, st));
+                }
                 let saved = self.tramp_stack.pop().unwrap();
                 if let Some(key) = saved.memo_key.as_deref() {
                     self.cancel_memoized_call(key);

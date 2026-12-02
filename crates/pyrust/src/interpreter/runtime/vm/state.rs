@@ -464,8 +464,18 @@ const TRAMP_DST_CONSTRUCTOR: u32 = 1 << 31;
 /// `parked_iter_slots` is never [`NO_PARKED_ITER_SLOTS`].
 const TRAMP_DST_BINARY_DUNDER: u32 = 1 << 30;
 
+/// [`TrampFrame::dst`] flag of a frame running a user-class iterator's plain
+/// `__next__` for the `Insn::ForIter` just before its caller's resume pc
+/// (#3682). Its return stores the item like an ordinary call, and a
+/// `StopIteration` unwinding out of it ends the caller's loop instead of
+/// propagating: [`Interpreter::vm_unwind_error`] resumes the caller at the
+/// `ForIter`'s exit. Like a constructor frame, such a frame's
+/// `parked_iter_slots` is never [`NO_PARKED_ITER_SLOTS`].
+const TRAMP_DST_FOR_ITER_NEXT: u32 = 1 << 29;
+
 /// Every [`TrampFrame::dst`] flag that selects a special return.
-const TRAMP_DST_SPECIAL_RETURN: u32 = TRAMP_DST_CONSTRUCTOR | TRAMP_DST_BINARY_DUNDER;
+const TRAMP_DST_SPECIAL_RETURN: u32 =
+    TRAMP_DST_CONSTRUCTOR | TRAMP_DST_BINARY_DUNDER | TRAMP_DST_FOR_ITER_NEXT;
 
 /// The dispatch loop's frame-local `iters` / `iter_next_cache` pair, moved out
 /// wholesale (the buffers are never copied element-wise) while a trampolined
@@ -637,6 +647,11 @@ enum UnwindOutcome {
     /// A generator consumer, or the caller of an unwound trampolined frame
     /// (#3571), caught the error: resume the dispatch loop here.
     Resume(usize),
+    /// A `StopIteration` ended the `for` loop whose trampolined `__next__`
+    /// raised it (#3682): continue the restored frame at this loop exit.
+    /// Unlike [`Self::Resume`] no handler ran, so the frame keeps its own env
+    /// (it may be a trampolined callee from another module).
+    Continue(usize),
     /// The error escaped every active frame: return it from the VM.
     Escape(PyError),
 }

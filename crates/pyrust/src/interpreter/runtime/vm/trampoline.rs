@@ -715,7 +715,7 @@ impl Interpreter {
     /// `function(regs[lhs], regs[rhs])`, binding like a bound-method call.
     ///
     /// With `binary`, the frame carries [`TRAMP_DST_BINARY_DUNDER`] so its
-    /// return goes through [`Self::vm_tramp_binary_dunder_return`], which
+    /// return goes through [`Self::vm_tramp_dunder_return`], which
     /// hands a `NotImplemented` result back to the generic dispatch chain.
     /// A subscript frame is an ordinary frame: `__getitem__`'s result is the
     /// subscript's value whatever it is.
@@ -1592,9 +1592,9 @@ impl Interpreter {
         if self.tramp_stack.len() > st.tramp_base {
             // First, while nothing of the frame is live across the out-of-line
             // call: the loop-free path keeps just this test. A constructor
-            // frame (#3567) or binary-operator dunder frame (#3572) never
-            // carries `NO_PARKED_ITER_SLOTS`, so it also leaves here, for its
-            // own return.
+            // frame (#3567), binary-operator dunder frame (#3572) or `ForIter`
+            // `__next__` frame (#3682) never carries `NO_PARKED_ITER_SLOTS`,
+            // so it also leaves here, for its own return.
             if let Some(top) = self.tramp_stack.last()
                 && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
             {
@@ -1602,7 +1602,7 @@ impl Interpreter {
                     if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
                         self.vm_tramp_constructor_return(value, st);
                     } else {
-                        self.vm_tramp_binary_dunder_return(value, st);
+                        self.vm_tramp_dunder_return(value, st);
                     }
                     return None;
                 }
@@ -1640,18 +1640,11 @@ impl Interpreter {
         Some(value)
     }
 
-    /// Return from the binary-operator dunder frame on top of `tramp_stack`,
-    /// entered by [`Self::vm_tramp_try_user_dunder`] (#3572).
-    ///
-    /// Restores the caller exactly as [`Self::vm_tramp_return`] does. A
-    /// `NotImplemented` result is not the operator's value: the forward dunder
-    /// declined, so the caller's `BinOp` must continue with the reflected
-    /// dunder and the operator's fallback (or `TypeError`). Like a constructor
-    /// frame's error, that is handed to the dispatch loop's out-of-range-`pc`
-    /// branch ([`VM_PC_PENDING_BINARY_RESUME`], resume pc in
-    /// `cold.pending_binary_resume`), where the caller's frame state is live.
-    #[inline(never)]
-    fn vm_tramp_binary_dunder_return(&mut self, value: Value, st: &mut UnwindState) {
+    /// Pop the special-return frame on top of `tramp_stack` and restore its
+    /// caller exactly as [`Self::vm_tramp_return`] does, returning the frame's
+    /// flagged `dst`.
+    #[inline(always)]
+    fn vm_tramp_pop_special_frame(&mut self, st: &mut UnwindState) -> u32 {
         let saved = self.tramp_stack.pop().unwrap();
         if saved.parked_iter_slots != SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
             Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
@@ -1670,13 +1663,67 @@ impl Interpreter {
         }
         drop(detached_view);
         self.finish_pop_vm_frame_view();
-        if value.is_not_implemented() {
+        saved.dst
+    }
+
+    /// Return from the binary-operator dunder frame (#3572) or `ForIter`
+    /// `__next__` frame (#3682) on top of `tramp_stack`, entered by
+    /// [`Self::vm_tramp_try_user_dunder`] / `exec_for_iter_user`.
+    ///
+    /// Restores the caller exactly as [`Self::vm_tramp_return`] does and
+    /// stores the value into the frame's unflagged `dst`, except that a
+    /// binary dunder's `NotImplemented` is not the operator's value: the
+    /// forward dunder declined, so the caller's `BinOp` must continue with
+    /// the reflected dunder and the operator's fallback (or `TypeError`).
+    /// Like a constructor frame's error, that is handed to the dispatch
+    /// loop's out-of-range-`pc` branch ([`VM_PC_PENDING_BINARY_RESUME`],
+    /// resume pc in `cold.pending_binary_resume`), where the caller's frame
+    /// state is live.
+    #[inline(never)]
+    fn vm_tramp_dunder_return(&mut self, value: Value, st: &mut UnwindState) {
+        let dst = self.vm_tramp_pop_special_frame(st);
+        if dst & TRAMP_DST_BINARY_DUNDER != 0 && value.is_not_implemented() {
             debug_assert!(self.cold.pending_binary_resume.is_none());
             self.cold.pending_binary_resume = Some(*st.pc);
             *st.pc = VM_PC_PENDING_BINARY_RESUME;
             return;
         }
-        st.regs[(saved.dst & !TRAMP_DST_BINARY_DUNDER) as usize] = value;
+        st.regs[(dst & !TRAMP_DST_SPECIAL_RETURN) as usize] = value;
+    }
+
+    /// A `StopIteration` (or subclass) is unwinding out of the `ForIter`
+    /// `__next__` frame on top of `tramp_stack` (#3682): the iterator is
+    /// exhausted, which ends the caller's `for` loop rather than raising
+    /// (PEP 479 covers generator bodies only). Pops the frame like a return
+    /// and yields the loop's exit pc for [`UnwindOutcome::Continue`].
+    ///
+    /// The exception is dropped unseen, as the native `__next__` call's
+    /// would be, together with the traceback frames its unwind recorded so
+    /// far (a helper that raised it inside `__next__`), so they cannot leak
+    /// into the next unrelated exception, as a catching handler resets them.
+    #[cold]
+    #[inline(never)]
+    fn vm_for_iter_next_exhausted(&mut self, err: PyError, st: &mut UnwindState) -> usize {
+        drop(err);
+        pyrust_core::reset_captured_error_frames();
+        self.vm_tramp_pop_special_frame(st);
+        // SAFETY: `code_ptr` was just restored to the caller's live `FnCode`.
+        let code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
+        let exit = match code.insns.get((*st.pc).wrapping_sub(1)) {
+            Some(crate::bytecode::Insn::ForIter(_, _, offset)) => vm_jump_pc(*st.pc, *offset, code),
+            _ => Err(PyError::runtime(
+                "ForIter __next__ frame returned to a non-ForIter instruction".to_string(),
+            )),
+        };
+        match exit {
+            Ok(exit_pc) => exit_pc,
+            // Malformed bytecode only: raise at the caller's `ForIter`.
+            Err(error) => {
+                debug_assert!(self.cold.pending_caller_raise.is_none());
+                self.cold.pending_caller_raise = Some((error, *st.pc));
+                VM_PC_PENDING_RAISE
+            }
+        }
     }
 
     /// Return from the constructor frame on top of `tramp_stack`, entered by

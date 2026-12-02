@@ -99,6 +99,10 @@ impl Interpreter {
                             pc = __h;
                             continue 'vm;
                         }
+                        UnwindOutcome::Continue(__h) => {
+                            pc = __h;
+                            continue 'vm;
+                        }
                         UnwindOutcome::Escape(__err) => return Err(__err),
                     }
                 }};
@@ -115,7 +119,7 @@ impl Interpreter {
                                 &frame_base_env,
                                 &mut __st,
                             ) {
-                                UnwindOutcome::Resume(__h) => {
+                                UnwindOutcome::Resume(__h) | UnwindOutcome::Continue(__h) => {
                                     pc = __h;
                                     continue 'vm;
                                 }
@@ -255,7 +259,7 @@ impl Interpreter {
                     &mut exc_handlers,
                     exc_ctx_frame_base,
                 ) {
-                    UnwindOutcome::Resume(h) => {
+                    UnwindOutcome::Resume(h) | UnwindOutcome::Continue(h) => {
                         pc = h;
                         continue 'vm;
                     }
@@ -934,7 +938,7 @@ impl Interpreter {
                     iter_next_cache[*slot as usize] = None;
                 }
                 Insn::ForIter(dst, slot, offset) => {
-                    let mut gen_to_drive: Option<Rc<GeneratorCell>> = None;
+                    let mut to_enter: Option<ForIterFrame> = None;
                     match iters[*slot as usize].as_mut() {
                         Some(state) => {
                             match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
@@ -946,19 +950,17 @@ impl Interpreter {
                                     match vm_try!(self.exec_for_iter_user(state, cached)) {
                                         ForIterUserOutcome::Item(v) => regs[*dst as usize] = v,
                                         ForIterUserOutcome::Exhausted => pc = jump_pc!(*offset),
-                                        ForIterUserOutcome::DriveGenerator(s) => {
-                                            gen_to_drive = Some(s);
-                                        }
+                                        ForIterUserOutcome::Enter(frame) => to_enter = Some(frame),
                                     }
                                 }
                             }
                         }
                         None => pc = jump_pc!(*offset),
                     }
-                    if let Some(state_rc) = gen_to_drive {
+                    if let Some(frame) = to_enter {
                         let exit_pc = jump_pc!(*offset);
                         let mut st = unwind_state!();
-                        vm_try!(self.vm_enter_gen_drive(state_rc, *dst, exit_pc, &mut st));
+                        vm_try!(self.vm_enter_for_iter_frame(frame, *dst, *slot, exit_pc, &mut st));
                         continue 'vm;
                     }
                 }

@@ -440,6 +440,7 @@ mod execution {
     include!("runtime/vm.rs");
     include!("runtime/vm/tests.rs");
     include!("runtime/vm/user_dunder_tests.rs");
+    include!("runtime/vm/for_iter_next_tests.rs");
 }
 pub(crate) use execution::{
     AnextAwaitable, AsyncGenASend, CoroStep, GenDriveFrame, GeneratorFrame, RegsBuf, TrampFrame,
