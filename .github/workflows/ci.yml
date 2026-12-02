@@ -88,6 +88,17 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
+      # `cargo test` rebuilds the `pyrust` binary (dev-dependency feature
+      # unification) next to its unit-test harness, and each of those two
+      # rustc processes peaks at ~8.5 GB on Linux. Built in parallel they
+      # exhaust the 16 GB ubuntu runner, which then thrashes until it stops
+      # responding ("The hosted runner lost communication with the server").
+      # Build the test targets one at a time first; the test step below then
+      # only runs them.
+      - name: Build tests (serialized on Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --no-run --verbose --jobs 1
+
       - name: Run unit and integration tests
         run: cargo test --verbose
 
