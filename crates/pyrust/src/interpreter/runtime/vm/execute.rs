@@ -533,118 +533,124 @@ impl Interpreter {
                         vm_try!(owned);
                         unreachable!();
                     }
-                    let user_fn = match regs[*func_reg as usize].kind() {
-                        ValueKind::UserFunction(f) => Some(Rc::clone(f)),
-                        _ => None,
+                    enum CallFastCallee {
+                        User(Rc<pyrust_core::UserFunction>),
+                        Builtin(&'static str),
+                        Other,
+                    }
+                    let fast_callee = match regs[*func_reg as usize].kind() {
+                        ValueKind::UserFunction(f) => CallFastCallee::User(Rc::clone(f)),
+                        ValueKind::BuiltinFunction(name) => CallFastCallee::Builtin(name),
+                        _ => CallFastCallee::Other,
                     };
-                    if let Some(f) = user_fn {
-                        let f = tramp_finish!(self.vm_tramp_try_user_fn(
-                            *func_reg,
-                            *argc,
-                            f,
-                            &mut unwind_state!(),
-                        ));
-                        // `*args` / `**kwargs` callee (#3637): enter it on the
-                        // trampoline, else a `*args`-only one (#3422) binds
-                        // straight from the argument registers.
-                        if Self::has_variadic_param(&f) {
-                            tramp_finish!(self.vm_tramp_try_variadic(
+                    match fast_callee {
+                        CallFastCallee::User(f) => {
+                            let f = tramp_finish!(self.vm_tramp_try_user_fn(
                                 *func_reg,
-                                &f,
-                                None,
-                                *func_reg + 1,
                                 *argc,
+                                f,
                                 &mut unwind_state!(),
                             ));
-                        }
-                        if Self::is_varargs_positional_callee(&f) {
-                            regs[*func_reg as usize] =
-                                vm_try!(self.call_varargs_positional_from_regs(
-                                    &regs,
-                                    num_locals,
+                            // `*args` / `**kwargs` callee (#3637): enter it on the
+                            // trampoline, else a `*args`-only one (#3422) binds
+                            // straight from the argument registers.
+                            if Self::has_variadic_param(&f) {
+                                tramp_finish!(self.vm_tramp_try_variadic(
                                     *func_reg,
-                                    *argc,
                                     &f,
                                     None,
-                                    code,
-                                    pc - 1,
+                                    *func_reg + 1,
+                                    *argc,
+                                    &mut unwind_state!(),
                                 ));
-                            continue 'vm;
-                        }
-                        regs[*func_reg as usize] = vm_try!(self.call_positional_cached(
-                            &mut regs,
-                            num_locals,
-                            *func_reg,
-                            *argc,
-                            Value::user_function(f),
-                            code,
-                            pc - 1,
-                            PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
-                        ));
-                        continue 'vm;
-                    }
-                    // Canonical `next(g)` / `next(g, default)` (#3638): a
-                    // plain generator resumes on the generator trampoline.
-                    // Gated on the argument first so other calls (and other
-                    // iterators) pay one tag check.
-                    if (*argc == 1 || *argc == 2)
-                        && is_plain_generator_value(&regs[(*func_reg + 1) as usize])
-                        && matches!(
-                            regs[*func_reg as usize].kind(),
-                            ValueKind::BuiltinFunction("next")
-                        )
-                    {
-                        let mut st = unwind_state!();
-                        match vm_try!(self.vm_exec_next_call(*func_reg, *argc, &mut st)) {
-                            NextCallOutcome::Driving => continue 'vm,
-                            NextCallOutcome::Done(value) => {
-                                regs[*func_reg as usize] = value;
+                            }
+                            if Self::is_varargs_positional_callee(&f) {
+                                regs[*func_reg as usize] =
+                                    vm_try!(self.call_varargs_positional_from_regs(
+                                        &regs,
+                                        num_locals,
+                                        *func_reg,
+                                        *argc,
+                                        &f,
+                                        None,
+                                        code,
+                                        pc - 1,
+                                    ));
                                 continue 'vm;
                             }
-                            NextCallOutcome::Generic => {}
+                            regs[*func_reg as usize] = vm_try!(self.call_positional_cached(
+                                &mut regs,
+                                num_locals,
+                                *func_reg,
+                                *argc,
+                                Value::user_function(f),
+                                code,
+                                pc - 1,
+                                PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
+                            ));
+                            continue 'vm;
                         }
+                        CallFastCallee::Builtin(builtin_name) => {
+                            // Zero-dispatch fast path for canonical 1-arg
+                            // builtins (`len`, `id`) when `sys.setprofile` is
+                            // inactive (#2956 / #3679).
+                            if *argc == 1
+                                && self.vm_hooks_flags & VM_HOOK_PROFILE == 0
+                                && let Some(argument) = regs.get((*func_reg + 1) as usize)
+                                && let Some(result) =
+                                    Self::try_direct_unary_builtin_call(builtin_name, argument)
+                            {
+                                regs[*func_reg as usize] = result;
+                                continue 'vm;
+                            }
+                            // Canonical `next(g)` / `next(g, default)` (#3638):
+                            // a plain generator resumes on the generator
+                            // trampoline.
+                            if builtin_name == "next"
+                                && (*argc == 1 || *argc == 2)
+                                && is_plain_generator_value(&regs[(*func_reg + 1) as usize])
+                            {
+                                let mut st = unwind_state!();
+                                match vm_try!(self.vm_exec_next_call(*func_reg, *argc, &mut st)) {
+                                    NextCallOutcome::Driving => continue 'vm,
+                                    NextCallOutcome::Done(value) => {
+                                        regs[*func_reg as usize] = value;
+                                        continue 'vm;
+                                    }
+                                    NextCallOutcome::Generic => {}
+                                }
+                            }
+                        }
+                        CallFastCallee::Other => {}
                     }
                     let probe = {
                         let function = &regs[*func_reg as usize];
                         let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
-                        if profile_disabled
-                            && *argc == 1
-                            && let Some(argument) = regs.get((*func_reg + 1) as usize)
-                            && let Some(identity) =
-                                Self::try_identity_builtin_call(function, argument)
-                        {
-                            PlainCallProbe::Identity(identity)
-                        } else {
-                            let argument_base = (*func_reg + 1) as usize;
-                            let argument_end = argument_base + *argc as usize;
-                            match Self::probe_builtin_vectorcall(
-                                code,
-                                pc - 1,
-                                function,
-                                &(*regs)[argument_base..argument_end],
-                            ) {
-                                BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
-                                    PlainCallProbe::Fast(dispatch)
-                                }
-                                BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
-                                    PlainCallProbe::BoundMethod(handle)
-                                }
-                                cache_probe => PlainCallProbe::Slow {
-                                    function: function.clone(),
-                                    cache_probe: if profile_disabled {
-                                        cache_probe
-                                    } else {
-                                        BuiltinCallProbe::Uncacheable
-                                    },
-                                },
+                        let argument_base = (*func_reg + 1) as usize;
+                        let argument_end = argument_base + *argc as usize;
+                        match Self::probe_builtin_vectorcall(
+                            code,
+                            pc - 1,
+                            function,
+                            &(*regs)[argument_base..argument_end],
+                        ) {
+                            BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
+                                PlainCallProbe::Fast(dispatch)
                             }
+                            BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
+                                PlainCallProbe::BoundMethod(handle)
+                            }
+                            cache_probe => PlainCallProbe::Slow {
+                                function: function.clone(),
+                                cache_probe: if profile_disabled {
+                                    cache_probe
+                                } else {
+                                    BuiltinCallProbe::Uncacheable
+                                },
+                            },
                         }
                     };
                     let (func_val, cache_probe) = match probe {
-                        PlainCallProbe::Identity(identity) => {
-                            regs[*func_reg as usize] = identity;
-                            continue 'vm;
-                        }
                         PlainCallProbe::Fast(dispatch) => {
                             let base = (*func_reg + 1) as usize;
                             let res = dispatch(self, &(*regs)[base..(base + *argc as usize)]);

@@ -119,16 +119,75 @@ impl Interpreter {
         self.call_function_expanded(resolved, args)
     }
 
-    /// Preserve object identity for the VM's borrowed-register `id(x)` fast
-    /// path.
+    /// Direct zero-dispatch fast path for canonical 1-argument builtins at
+    /// plain `Insn::Call` sites when `sys.setprofile` is inactive.
     ///
-    /// This used to answer only for values with an *allocation* identity and
-    /// hand everything else to the registered builtin, which is how the two
-    /// paths came to disagree (#2956).  Both now read the one definition,
-    /// [`Value::object_id`], so the fast path is a pure short-cut rather than
-    /// a second implementation.
-    pub(super) fn try_identity_builtin_call(function: &Value, argument: &Value) -> Option<Value> {
-        matches!(function.kind(), ValueKind::BuiltinFunction("id")).then(|| argument.object_id())
+    /// - `len(x)` (#3679): returns `Value::int(n)` directly for exact built-in
+    ///   containers (`list`, `tuple`, `str`, `bytes`, `dict`, `set`, in-range
+    ///   `range`, safe `BuiltinObject` containers such as `bytearray`/
+    ///   `frozenset`/dict views, and exact `collections.deque` with its native
+    ///   `__len__` descriptor and backing storage).
+    /// - `id(x)` (#2956): reads the one canonical definition,
+    ///   [`Value::object_id`], so the fast path cannot disagree with the
+    ///   registered builtin.
+    ///
+    /// Returns `None` for any other builtin, uninitialized register slots,
+    /// `range` lengths overflowing `i64`, subclasses/custom `__len__`, or
+    /// non-container values so the caller falls through to canonical dispatch.
+    #[inline]
+    pub(super) fn try_direct_unary_builtin_call(
+        builtin_name: &'static str,
+        argument: &Value,
+    ) -> Option<Value> {
+        if argument.is_unset() {
+            return None;
+        }
+        match builtin_name {
+            "len" => Self::try_direct_builtin_len(argument),
+            "id" => Some(argument.object_id()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_direct_builtin_len(argument: &Value) -> Option<Value> {
+        // Check `list` first via its dedicated tag accessor so the hottest
+        // container shape avoids materialising a full `ValueKind`.
+        if let Some(length) = argument.list_len() {
+            return Some(Value::int(length as i64));
+        }
+        match argument.kind() {
+            ValueKind::Tuple(items) => Some(Value::int(items.len() as i64)),
+            ValueKind::Str(_) => Some(Value::int(argument.str_codepoint_len() as i64)),
+            ValueKind::Bytes(rc) => Some(Value::int(rc.len() as i64)),
+            ValueKind::Dict(items) => Some(Value::int(items.len() as i64)),
+            ValueKind::Set(items) => Some(Value::int(items.len() as i64)),
+            ValueKind::Range { start, stop, step } => {
+                i64::try_from(pyrust_core::range_len(start, stop, step))
+                    .ok()
+                    .map(Value::int)
+            }
+            ValueKind::BuiltinObject { ops, state }
+                if !pyrust_builtins::mapping_proxy::is_object_proxy_ops(ops)
+                    && !pyrust_builtins::memoryview::is_memoryview_ops(ops) =>
+            {
+                ops.len(state).map(|n| Value::int(n as i64))
+            }
+            ValueKind::PyInstance(inst) => Self::try_direct_deque_len(inst),
+            _ => None,
+        }
+    }
+
+    fn try_direct_deque_len(inst: &Rc<RefCell<pyrust_core::PyInstance>>) -> Option<Value> {
+        let borrowed = inst.borrow();
+        let class_borrowed = borrowed.class.borrow();
+        let method = class_borrowed.attrs.get("__len__")?;
+        if pyrust_builtins::deque_storage::is_len_builtin(method) {
+            pyrust_builtins::deque_storage::try_instance_len(&borrowed)
+                .map(|n| Value::int(n as i64))
+        } else {
+            None
+        }
     }
 
     /// Does [`Self::call_class_after_primitive_miss`] route `class` to a

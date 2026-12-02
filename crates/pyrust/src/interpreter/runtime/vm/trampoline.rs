@@ -4,7 +4,6 @@
 
 /// Result of the execution-free plain `Insn::Call` callee probe.
 enum PlainCallProbe {
-    Identity(Value),
     Fast(BuiltinVectorcallDispatch),
     BoundMethod(crate::interpreter::DirectBoundMethod),
     Slow {
