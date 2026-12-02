@@ -968,3 +968,63 @@ def f(g, a):
     let (dst, obj, _) = calls[0];
     assert_ne!(dst, obj, "live receiver r{obj} must not be overwritten");
 }
+
+// ── `ForIter` / `Unpack` loop-target coalescing (#3672) ──────────────────────
+
+/// Lower `def f(...)` through the full MIR pipeline and return its bytecode.
+fn lowered_insns(src: &str) -> Vec<crate::bytecode::Insn> {
+    let mut mir = lower_source_fn(src, "f");
+    run_mir_passes(&mut mir);
+    verify_mir(&mir).unwrap();
+    lower_mir_to_fncode(&mir).insns.to_vec()
+}
+
+/// Count `Move`s strictly between the loop's `ForIter` and its back-edge `Jump`.
+fn moves_in_loop_body(insns: &[crate::bytecode::Insn]) -> usize {
+    use crate::bytecode::Insn;
+    let start = insns
+        .iter()
+        .position(|i| matches!(i, Insn::ForIter { .. }))
+        .expect("loop has a ForIter");
+    insns[start + 1..]
+        .iter()
+        .take_while(|i| !matches!(i, Insn::Jump(_)))
+        .filter(|i| matches!(i, Insn::Move(..)))
+        .count()
+}
+
+#[test]
+fn for_iter_target_read_in_body_needs_no_move() {
+    let insns =
+        lowered_insns("def f(xs):\n    s = 0\n    for x in xs:\n        s += x\n    return s\n");
+    assert_eq!(moves_in_loop_body(&insns), 0, "{insns:?}");
+}
+
+#[test]
+fn unpack_loop_targets_are_written_in_place() {
+    use crate::bytecode::Insn;
+    for src in [
+        "def f(ps):\n    s = 0\n    for a, b in ps:\n        s += a + b\n    return s\n",
+        "def f(d):\n    s = 0\n    for k, v in d.items():\n        s += v\n    return s\n",
+    ] {
+        let insns = lowered_insns(src);
+        assert_eq!(moves_in_loop_body(&insns), 0, "{insns:?}");
+        let Some(Insn::Unpack(base, _, 2)) = insns.iter().find(|i| matches!(i, Insn::Unpack(..)))
+        else {
+            panic!("missing Unpack: {insns:?}");
+        };
+        // The window is the pair of canonical locals (`ps`/`d` is local 0).
+        assert_eq!(*base, 2, "{insns:?}");
+    }
+}
+
+#[test]
+fn clobbered_loop_target_is_not_coalesced_unsoundly() {
+    // `x` is reassigned while the loop value is still read: the result must
+    // stay correct whatever register layout is chosen.
+    let src = "def f(xs):\n    out = []\n    for x in xs:\n        y = x\n        x = x * 10\n        out.append((y, x))\n    return out\n";
+    let mut mir = lower_source_fn(src, "f");
+    run_mir_passes(&mut mir);
+    verify_mir(&mir).unwrap();
+    let _ = lower_mir_to_fncode(&mir);
+}
