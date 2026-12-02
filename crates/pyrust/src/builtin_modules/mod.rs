@@ -417,6 +417,7 @@ macro_rules! pyrust_builtin_modules {
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
                 "unittest" => return unittest::post_load_init(interp, module),
+                "doctest" => return doctest::post_load_init(interp, module),
                 "argparse" => return argparse::post_load_init(interp, module),
                 "_pickle" => return _pickle::post_load_init(interp, module),
                 "pickle" => return pickle::post_load_init(interp, module),
@@ -654,6 +655,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| argparse::native_doc(registry_key))
         .or_else(|| codecs::native_doc(registry_key))
         .or_else(|| unittest::native_doc(registry_key))
+        .or_else(|| doctest::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1182,13 +1184,18 @@ pyrust_builtin_modules! {
     // (`rusqlite::ffi`); no `@inject`.
     sqlite3,
     "sqlite3.dbapi2" as sqlite3_dbapi2,
-    // `unittest.mock` and `doctest` (issue #3222): Python 3.12 mocking/patching
-    // library (`Mock`, `MagicMock`, `AsyncMock`, `PropertyMock`, `patch`,
-    // `create_autospec`, `mock_open`, `seal`) and docstring example runner
-    // (`DocTestParser`, `DocTestFinder`, `DocTestRunner`, `OutputChecker`,
-    // `testmod`, `testfile`, `DocTestSuite`, `DocFileSuite`).
+    // `unittest.mock` (issue #3222): Python 3.12 mocking/patching library
+    // (`Mock`, `MagicMock`, `AsyncMock`, `PropertyMock`, `patch`,
+    // `create_autospec`, `mock_open`, `seal`).
     "unittest.mock" as unittest_mock @inject,
-    doctest @inject,
+    // `doctest` (issues #3222, #3706): 100% native Rust port of CPython 3.12.3
+    // `Lib/doctest.py` (`Example`, `DocTest`, `DocTestParser`, `DocTestFinder`,
+    // `DocTestRunner`, `OutputChecker`, `DebugRunner`, `DocTestFailure`,
+    // `UnexpectedException`, `TestResults`, `testmod`, `testfile`,
+    // `run_docstring_examples`, `DocTestSuite`, `DocFileSuite`, `DocTestCase`,
+    // `SkipDocTestCase`, `DocFileCase`, `script_from_examples`, `testsource`,
+    // `debug*`) in `doctest.rs` (+ `doctest/`), with no `@inject`.
+    doctest,
     // `timeit`, `opcode`, and `dis` (issue #3227): Python 3.12 benchmarking
     // (`Timer`, `timeit`, `repeat`, `main`; `timeit` is 100% native Rust in
     // `timeit.rs`, issue #3514, no Python injection), Python 3.12 bytecode opcode
