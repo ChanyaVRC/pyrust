@@ -30,24 +30,6 @@ pub(crate) mod ssl_engine;
 use crate::builtin_registry::{BuiltinReg, ModuleRegs};
 use crate::value::Value;
 
-/// Build a fresh exec namespace dict for a built-in module's Python body file,
-/// pre-seeded with `__name__` set to the module's name.
-///
-/// `inject_python_members` exec's a Python source (e.g. `doctest_py.py`) into a
-/// throwaway dict.  CPython's class machinery reads the global `__name__` to set
-/// `__module__` on classes defined in that source; without it every such class
-/// would report `__module__ == "__main__"` (issue #2801).  Seeding `__name__`
-/// here makes the classes report their module's name, etc.
-pub(crate) fn make_module_exec_ns(
-    module: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,
-) -> crate::error::Result<Value> {
-    use pyrust_core::PyKey;
-    let name = module.borrow().name.clone();
-    let ns = Value::dict(crate::value::PyDict::default());
-    ns.dict_insert(PyKey::str_from("__name__"), Value::string(&name))?;
-    Ok(ns)
-}
-
 /// Publish the `__all__` object created by an injected Python body, if any.
 ///
 /// The value itself is shared with the exec namespace so its type, item order,
@@ -418,6 +400,7 @@ macro_rules! pyrust_builtin_modules {
                 "logging.config" => return logging_config::post_load_init(interp, module),
                 "unittest" => return unittest::post_load_init(interp, module),
                 "doctest" => return doctest::post_load_init(interp, module),
+                "unittest.mock" => return unittest_mock::post_load_init(interp, module),
                 "argparse" => return argparse::post_load_init(interp, module),
                 "_pickle" => return _pickle::post_load_init(interp, module),
                 "pickle" => return pickle::post_load_init(interp, module),
@@ -654,6 +637,9 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| weakref::native_doc(registry_key))
         .or_else(|| argparse::native_doc(registry_key))
         .or_else(|| codecs::native_doc(registry_key))
+        // `unittest.mock` first: `unittest`'s provider claims every
+        // `unittest.*` key.
+        .or_else(|| unittest_mock::native_doc(registry_key))
         .or_else(|| unittest::native_doc(registry_key))
         .or_else(|| doctest::native_doc(registry_key))
 }
@@ -1184,10 +1170,12 @@ pyrust_builtin_modules! {
     // (`rusqlite::ffi`); no `@inject`.
     sqlite3,
     "sqlite3.dbapi2" as sqlite3_dbapi2,
-    // `unittest.mock` (issue #3222): Python 3.12 mocking/patching library
-    // (`Mock`, `MagicMock`, `AsyncMock`, `PropertyMock`, `patch`,
-    // `create_autospec`, `mock_open`, `seal`).
-    "unittest.mock" as unittest_mock @inject,
+    // `unittest.mock` (issues #3222, #3705): 100% native Rust port of
+    // CPython 3.12.3's mocking/patching library (`Mock`, `MagicMock`,
+    // `AsyncMock`, `PropertyMock`, `patch`, `create_autospec`, `mock_open`,
+    // `seal`) in `unittest_mock.rs` (+ `unittest_mock/`), wired by its
+    // `post_load_init` hook with no Python-source injection.
+    "unittest.mock" as unittest_mock,
     // `doctest` (issues #3222, #3706): 100% native Rust port of CPython 3.12.3
     // `Lib/doctest.py` (`Example`, `DocTest`, `DocTestParser`, `DocTestFinder`,
     // `DocTestRunner`, `OutputChecker`, `DebugRunner`, `DocTestFailure`,

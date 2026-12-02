@@ -10,7 +10,30 @@ impl Interpreter {
         name: &str,
     ) -> Result<Value> {
         if name == "__class__" {
-            return Ok(Value::py_class(Rc::clone(&instance.borrow().class)));
+            let class = Rc::clone(&instance.borrow().class);
+            // CPython resolves `__class__` through the type's MRO like any
+            // other attribute, so a class-level data descriptor (the
+            // `__class__` property of `unittest.mock.NonCallableMock`, which
+            // reports a mock's spec class) overrides `object.__class__`.
+            if let Some(descriptor) = lookup_class_attr(&class, "__class__")
+                && is_data_descriptor_with_get(&descriptor)
+            {
+                let result = call_descriptor_get(
+                    self,
+                    &descriptor,
+                    Value::py_instance(Rc::clone(&instance)),
+                    Value::py_class(Rc::clone(&class)),
+                    name,
+                );
+                if let Err(ref e) = result
+                    && e.class_name_is("AttributeError")
+                    && let Some(r) = self.try_invoke_getattr_hook(&class, &instance, name)
+                {
+                    return r;
+                }
+                return result;
+            }
+            return Ok(Value::py_class(class));
         }
         if name == "__dict__" {
             // Issue #2076: a class with `__slots__` (no `'__dict__'` slot, no

@@ -1422,9 +1422,9 @@ mod tests {
         );
         assert!(std::ptr::eq(math, module_row("math").regs));
 
-        // Not a module, a pure-Python module, and the flat `builtins`
+        // Not a module, a constants-only module, and the flat `builtins`
         // module (tier 1) have no registrations to resolve.
-        for name in ["not_a_module", "unittest.mock", "builtins", "math.sqrt", ""] {
+        for name in ["not_a_module", "errno", "builtins", "math.sqrt", ""] {
             assert!(module_regs(name).is_none(), "{name:?} must have no row");
         }
     }
