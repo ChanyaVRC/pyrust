@@ -410,6 +410,7 @@ macro_rules! pyrust_builtin_modules {
                 "encodings.punycode" => return encodings_punycode::post_load_init(interp, module),
                 "encodings.idna" => return encodings_idna::post_load_init(interp, module),
                 "_compression" => return _compression::post_load_init(interp, module),
+                "weakref" => return weakref::post_load_init(interp, module),
                 "logging" => return logging::post_load_init(interp, module),
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
@@ -636,6 +637,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| ast::native_doc(registry_key))
         .or_else(|| sqlite3::native_doc(registry_key))
         .or_else(|| logging::native_doc(registry_key))
+        .or_else(|| weakref::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1006,11 +1008,10 @@ pyrust_builtin_modules! {
     importlib,
     _frozen_importlib,
     _frozen_importlib_external,
-    // `weakref` (issue #3190): weak references (`ref`/`ReferenceType`),
-    // `proxy`/`ProxyType`/`CallableProxyType`/`ProxyTypes`, `getweakrefcount`,
-    // `getweakrefs`, `WeakMethod`, `WeakKeyDictionary`, `WeakValueDictionary`,
-    // `WeakSet`, and `finalize` backed by native weak handles in `weakref.rs`.
-    weakref @inject,
+    // `weakref` (issues #3190, #3663): 100% native weak references (`ref`/
+    // `ReferenceType`, `proxy`, `KeyedRef`, `WeakMethod`), `WeakSet`,
+    // `WeakKeyDictionary`, `WeakValueDictionary` and `finalize`.
+    weakref,
     // `unicodedata` (issues #3203, #3323): 100% native Rust Unicode 15.0.0
     // character database (`category`, `bidirectional`, `combining`,
     // `east_asian_width`, `mirrored`, `decomposition`, `decimal`, `digit`,
