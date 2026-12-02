@@ -289,7 +289,7 @@ fn transform_msg(msg: &str) -> String {
 /// A lexer failure as CPython's `tokenize` raises it: `TokenError(msg,
 /// (lineno, offset))` for a plain `SyntaxError`, the `IndentationError` /
 /// `TabError` itself otherwise.
-fn lex_error(lexer: &StatefulLexer, err: LexError) -> PyError {
+pub(super) fn lex_error(lexer: &StatefulLexer, err: LexError) -> PyError {
     let (class_name, msg, line, _col, text) = match err {
         LexError::TokenError { msg, line, col } => {
             if msg == "unterminated f-string literal" {

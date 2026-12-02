@@ -338,6 +338,7 @@ macro_rules! pyrust_builtin_modules {
                 "urllib.request" => return urllib_request::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
+                "inspect" => return inspect::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "threading" => return threading::post_load_init(interp, module),
                 "queue" => return queue::post_load_init(interp, module),
@@ -616,6 +617,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| urllib_request::native_doc(registry_key))
         .or_else(|| dis::native_doc(registry_key))
         .or_else(|| traceback::native_doc(registry_key))
+        .or_else(|| inspect::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
         .or_else(|| threading::native_doc(registry_key))
         .or_else(|| queue::native_doc(registry_key))
@@ -664,6 +666,7 @@ pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Val
         .or_else(|| email_message::native_attr(registry_key, name))
         .or_else(|| email_parser::native_attr(registry_key, name))
         .or_else(|| email::native_attr(registry_key, name))
+        .or_else(|| inspect::native_attr(registry_key, name))
 }
 
 pyrust_builtin_modules! {
@@ -846,11 +849,12 @@ pyrust_builtin_modules! {
     // `format_exception`, `format_exc`, `extract_tb`, `extract_stack`, …)
     // implemented 100% natively in Rust; no Python-source injection.
     traceback,
-    // `inspect` (issue #3152): live-object introspection predicates, PEP 362
-    // `Signature`/`Parameter`/`BoundArguments`, frame/stack/closure/generator
-    // inspection, and source/docstring helpers injected from `inspect_py.py`
-    // with a private native bytecode-name classifier in `inspect.rs`.
-    inspect @inject,
+    // `inspect` (issues #3152, #3696): live-object introspection predicates,
+    // PEP 362 `Signature`/`Parameter`/`BoundArguments`, frame/stack/closure/
+    // generator inspection, and source/docstring helpers implemented 100%
+    // natively in Rust in `inspect.rs` (+ `inspect/`); no Python-source
+    // injection.
+    inspect,
     // `numbers` (issues #3147, #3371): PEP 3141 numeric tower ABCs (`Number`,
     // `Complex`, `Real`, `Rational`, `Integral`) implemented 100% natively in
     // Rust; no Python-source injection.
