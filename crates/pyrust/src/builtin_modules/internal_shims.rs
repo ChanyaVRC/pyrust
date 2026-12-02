@@ -794,28 +794,6 @@ define_reexport_shims! {
         }
     },
 
-    _pickle {
-        init(interp, module) {
-            copy_selected_from(
-                interp,
-                "pickle",
-                &[
-                    "PickleBuffer",
-                    "PickleError",
-                    "Pickler",
-                    "PicklingError",
-                    "Unpickler",
-                    "UnpicklingError",
-                    "dump",
-                    "dumps",
-                    "load",
-                    "loads",
-                ],
-                module,
-            )
-        }
-    },
-
     _bisect {
         init(interp, module) {
             copy_selected_from(
@@ -1095,7 +1073,6 @@ register_shim_dispatch!(
     _stat,
     _csv,
     _json,
-    _pickle,
     _bisect,
     _heapq,
     _datetime,

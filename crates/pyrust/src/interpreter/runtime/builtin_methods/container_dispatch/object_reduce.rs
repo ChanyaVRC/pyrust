@@ -1,17 +1,18 @@
 // `object` protocol method execution (`__sizeof__`, `__dir__`, `__getstate__`,
 // `__reduce__`, `__reduce_ex__`) shared by bound, unbound, and container paths.
 
-/// The `__getnewargs__` a class between `class` and its built-in base defines
-/// (e.g. a `collections.namedtuple` class), searched along the base chain.
-fn own_getnewargs_below_builtin(class: &Rc<RefCell<PyClass>>) -> Option<Value> {
+/// The `name` hook (`__getnewargs__` / `__getnewargs_ex__`) a class between
+/// `class` and its built-in base defines (e.g. a `collections.namedtuple`
+/// class), searched along the base chain.
+fn own_attr_below_builtin(class: &Rc<RefCell<PyClass>>, name: &str) -> Option<Value> {
     let mut stack = vec![Rc::clone(class)];
     while let Some(current) = stack.pop() {
         if is_primitive_class(&current) || Rc::ptr_eq(&current, &object_class_singleton()) {
             continue;
         }
         let borrowed = current.borrow();
-        if let Some(getnewargs) = borrowed.attrs.get("__getnewargs__") {
-            return Some(getnewargs.clone());
+        if let Some(hook) = borrowed.attrs.get(name) {
+            return Some(hook.clone());
         }
         for extra in borrowed.extra_bases.iter().rev() {
             stack.push(Rc::clone(extra));
@@ -23,7 +24,110 @@ fn own_getnewargs_below_builtin(class: &Rc<RefCell<PyClass>>) -> Option<Value> {
     None
 }
 
+/// `PyDict_Check`: a `dict` or an instance of a `dict` subclass.
+fn is_dict_like(value: &Value) -> bool {
+    matches!(value.kind(), ValueKind::Dict(_))
+        || effective_builtin_receiver(value, &[])
+            .is_some_and(|backing| matches!(backing.kind(), ValueKind::Dict(_)))
+}
+
+/// The `__new__` arguments `_PyObject_GetNewArguments` finds for an object:
+/// `__getnewargs_ex__()` (positional args and a keyword dict) first, then
+/// `__getnewargs__()` (positional args only).
+struct NewArguments {
+    args: Vec<Value>,
+    kwargs: Option<Value>,
+}
+
 impl Interpreter {
+    /// `_PyObject_GetNewArguments`: call the class's `__getnewargs_ex__` or
+    /// `__getnewargs__` hook (defined below its built-in base), validating
+    /// the results with CPython 3.12's wording.  `None` when neither exists.
+    fn get_new_arguments(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        receiver: &Value,
+    ) -> Result<Option<NewArguments>> {
+        if let Some(getnewargs_ex) = own_attr_below_builtin(class, "__getnewargs_ex__") {
+            let newargs = invoke_class_method(self, getnewargs_ex, receiver.clone(), &[])?;
+            let pair = match newargs.kind() {
+                ValueKind::Tuple(items) => items.to_vec(),
+                _ => {
+                    return Err(pyrust_core::type_err!(
+                        "__getnewargs_ex__ should return a tuple, not '{}'",
+                        crate::interpreter::value_type_name_str(&newargs)
+                    ));
+                }
+            };
+            if pair.len() != 2 {
+                return Err(pyrust_core::value_err!(
+                    "__getnewargs_ex__ should return a tuple of length 2, not {}",
+                    pair.len()
+                ));
+            }
+            let args = match pair[0].kind() {
+                ValueKind::Tuple(items) => items.to_vec(),
+                _ => {
+                    return Err(pyrust_core::type_err!(
+                        "first item of the tuple returned by __getnewargs_ex__ must be a tuple, not '{}'",
+                        crate::interpreter::value_type_name_str(&pair[0])
+                    ));
+                }
+            };
+            if !is_dict_like(&pair[1]) {
+                return Err(pyrust_core::type_err!(
+                    "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{}'",
+                    crate::interpreter::value_type_name_str(&pair[1])
+                ));
+            }
+            return Ok(Some(NewArguments {
+                args,
+                kwargs: Some(pair[1].clone()),
+            }));
+        }
+        if let Some(getnewargs) = own_attr_below_builtin(class, "__getnewargs__") {
+            let args = self.call_getnewargs(getnewargs, receiver)?;
+            return Ok(Some(NewArguments { args, kwargs: None }));
+        }
+        Ok(None)
+    }
+
+    /// `reduce_newobj`'s `(copyreg.__newobj__, (cls, *args), ...)` or, with a
+    /// non-empty keyword dict, `(copyreg.__newobj_ex__, (cls, args, kwargs),
+    /// ...)`.
+    fn newobj_reduction(
+        &mut self,
+        cls_val: Value,
+        newargs: NewArguments,
+        tail: [Value; 3],
+    ) -> Result<Value> {
+        let has_kwargs = match &newargs.kwargs {
+            Some(kwargs) => self.truthy_value(kwargs)?,
+            None => false,
+        };
+        let [state, listitems, dictitems] = tail;
+        if has_kwargs {
+            let kwargs = newargs.kwargs.unwrap_or_else(Value::none);
+            return Ok(Value::tuple(vec![
+                Value::builtin_function("copyreg.__newobj_ex__"),
+                Value::tuple(vec![cls_val, Value::tuple(newargs.args), kwargs]),
+                state,
+                listitems,
+                dictitems,
+            ]));
+        }
+        let mut items = Vec::with_capacity(newargs.args.len() + 1);
+        items.push(cls_val);
+        items.extend(newargs.args);
+        Ok(Value::tuple(vec![
+            Value::builtin_function("copyreg.__newobj__"),
+            Value::tuple(items),
+            state,
+            listitems,
+            dictitems,
+        ]))
+    }
+
     /// `type(obj).__getnewargs__(obj)`, which must return a tuple.
     fn call_getnewargs(&mut self, getnewargs: Value, receiver: &Value) -> Result<Vec<Value>> {
         let args = invoke_class_method(self, getnewargs, receiver.clone(), &[])?;
@@ -34,6 +138,31 @@ impl Interpreter {
                 pyrust_core::builtin_type_name(&args)
             )),
         }
+    }
+
+    /// `copyreg._reduce_ex`'s `__slots__` guard: a class whose
+    /// `__getstate__` is still `object.__getstate__` and that has a truthy
+    /// `__slots__` cannot be pickled with protocol 0 or 1.
+    fn reject_slots_without_getstate(&mut self, class: &Rc<RefCell<PyClass>>) -> Result<()> {
+        let default_getstate = match lookup_class_attr(class, "__getstate__") {
+            None => true,
+            Some(getstate) => matches!(
+                getstate.kind(),
+                ValueKind::BuiltinFunction("object.__getstate__")
+            ),
+        };
+        if !default_getstate {
+            return Ok(());
+        }
+        let Some(slots) = lookup_class_attr(class, "__slots__") else {
+            return Ok(());
+        };
+        if self.truthy_value(&slots)? {
+            return Err(pyrust_core::type_err!(
+                "a class that defines __slots__ without defining __getstate__ cannot be pickled"
+            ));
+        }
+        Ok(())
     }
 
     /// Compute the result of an object-protocol method call (#2151 / #2946) on
@@ -171,6 +300,10 @@ impl Interpreter {
 
         // Built-in singletons & range.
         match receiver.kind() {
+            // Modules have no `__new__` arguments or state to rebuild from.
+            ValueKind::PyModule(_) => {
+                return Err(pyrust_core::type_err!("cannot pickle 'module' object"));
+            }
             ValueKind::Ellipsis => return Ok(Value::string("Ellipsis")),
             ValueKind::NotImplemented => return Ok(Value::string("NotImplemented")),
             ValueKind::Range { start, stop, step } => {
@@ -406,23 +539,21 @@ impl Interpreter {
                                 Value::none(),
                             ])),
                             _ => {
-                                // `reduce_newobj`: `(cls, *type(obj).__getnewargs__(obj))`;
-                                // the built-in types' own `__getnewargs__` is `(base(obj),)`.
-                                let newargs = match own_getnewargs_below_builtin(&class) {
-                                    Some(getnewargs) => {
-                                        let mut newargs = vec![cls_val];
-                                        newargs.extend(self.call_getnewargs(getnewargs, receiver)?);
-                                        newargs
-                                    }
-                                    None => vec![cls_val, backing.clone()],
+                                // `reduce_newobj`: `(cls, *type(obj).__getnewargs__(obj))`
+                                // (or `__newobj_ex__` for `__getnewargs_ex__`); the
+                                // built-in types' own `__getnewargs__` is `(base(obj),)`.
+                                let newargs = match self.get_new_arguments(&class, receiver)? {
+                                    Some(newargs) => newargs,
+                                    None => NewArguments {
+                                        args: vec![backing.clone()],
+                                        kwargs: None,
+                                    },
                                 };
-                                Ok(Value::tuple(vec![
-                                    newobj_fn(),
-                                    Value::tuple(newargs),
-                                    state,
-                                    Value::none(),
-                                    Value::none(),
-                                ]))
+                                self.newobj_reduction(
+                                    cls_val,
+                                    newargs,
+                                    [state, Value::none(), Value::none()],
+                                )
                             }
                         };
                     }
@@ -435,37 +566,42 @@ impl Interpreter {
                         ValueKind::List(items) => Value::list(items.iter().cloned().collect()),
                         _ => backing.clone(),
                     };
+                    self.reject_slots_without_getstate(&class)?;
                     let rec_args = Value::tuple(vec![cls_val, base_cls, base_state]);
-                    return Ok(if state.is_none() {
-                        Value::tuple(vec![reconstructor_fn(), rec_args])
-                    } else {
+                    return Ok(if self.truthy_value(&state)? {
                         Value::tuple(vec![reconstructor_fn(), rec_args, state])
+                    } else {
+                        Value::tuple(vec![reconstructor_fn(), rec_args])
                     });
                 }
 
                 // Plain user instance or `object()`.
                 if proto_v2_plus {
-                    let mut newargs = vec![cls_val];
-                    if let Some(getnewargs) = own_getnewargs_below_builtin(&class) {
-                        newargs.extend(self.call_getnewargs(getnewargs, receiver)?);
-                    }
-                    return Ok(Value::tuple(vec![
-                        newobj_fn(),
-                        Value::tuple(newargs),
-                        state,
-                        Value::none(),
-                        Value::none(),
-                    ]));
+                    let newargs =
+                        self.get_new_arguments(&class, receiver)?
+                            .unwrap_or(NewArguments {
+                                args: Vec::new(),
+                                kwargs: None,
+                            });
+                    return self.newobj_reduction(
+                        cls_val,
+                        newargs,
+                        [state, Value::none(), Value::none()],
+                    );
                 }
+                // `copyreg._reduce_ex(self, proto)` (protocols 0 and 1, and
+                // `object.__reduce__()`): slotted classes without their own
+                // `__getstate__` are rejected, and a falsy state is omitted.
+                self.reject_slots_without_getstate(&class)?;
                 let rec_args = Value::tuple(vec![
                     cls_val,
                     Value::py_class(object_class_singleton()),
                     Value::none(),
                 ]);
-                return Ok(if state.is_none() {
-                    Value::tuple(vec![reconstructor_fn(), rec_args])
-                } else {
+                return Ok(if self.truthy_value(&state)? {
                     Value::tuple(vec![reconstructor_fn(), rec_args, state])
+                } else {
+                    Value::tuple(vec![reconstructor_fn(), rec_args])
                 });
             }
             _ => {}
