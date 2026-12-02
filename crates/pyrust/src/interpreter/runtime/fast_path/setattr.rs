@@ -70,76 +70,84 @@ impl Interpreter {
                         handled = true;
                     }
                 }
+                // Two-class write site (#3674): pick the receiver class's shape
+                // and apply exactly the monomorphic write it mirrors.
+                Some(AttrCacheEntry::PolySetAttr(poly)) => {
+                    if let Some(inst_rc) = obj_val.as_py_instance_rc() {
+                        let shape = {
+                            let inst = inst_rc.borrow();
+                            poly.shape_for(Rc::as_ptr(&inst.class)).filter(|shape| {
+                                pyrust_core::class_cache_stamp_matches(
+                                    inst.class.borrow().mutation_version.get(),
+                                    shape.class_version,
+                                    shape.epoch,
+                                )
+                            })
+                        };
+                        match shape.map(|shape| &shape.storage) {
+                            Some(crate::bytecode::PolyAttrStorage::Dict(index_hint)) => {
+                                inst_rc.borrow_mut().attrs.insert_hinted(
+                                    name,
+                                    val_val.clone(),
+                                    index_hint,
+                                );
+                                handled = true;
+                            }
+                            Some(crate::bytecode::PolyAttrStorage::Slot(slot_id)) => {
+                                let old = inst_rc
+                                    .borrow_mut()
+                                    .attrs
+                                    .insert_member_slot(*slot_id, val_val.clone());
+                                drop(old);
+                                handled = true;
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         if !handled {
             self.assign_attr(obj_val.clone(), name, val_val)?;
-            // Fill / update the cache after the slow path.
+            // Fill / update the cache after the slow path.  A deoptimized site
+            // stays generic until its `Megamorphic` cooldown runs out (#3674).
+            if code
+                .attr_cache
+                .borrow()
+                .get(site_pc)
+                .is_some_and(|entry| entry.tick_skip_refill(|| attr_cache_receiver_id(&obj_val)))
+            {
+                return Ok(());
+            }
             let mut cache = code.attr_cache.borrow_mut();
-            let new_entry = match cache.get(site_pc) {
-                Some(AttrCacheEntry::Megamorphic) => None,
-                Some(AttrCacheEntry::SetInstanceAttr {
-                    class_ptr: existing_ptr,
-                    ..
-                }) => obj_val.as_py_instance_rc().map(|inst_rc| {
-                    let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                    if new_ptr != existing_ptr.as_ptr() {
-                        AttrCacheEntry::Megamorphic
-                    } else {
-                        AttrCacheEntry::Empty
+            let fresh = || -> Option<AttrCacheEntry> {
+                let (class, slot_id) = match write_attribute_cache_plan(&obj_val, name) {
+                    WriteAttributeCachePlan::Uncacheable => return None,
+                    WriteAttributeCachePlan::Instance(class) => (class, None),
+                    WriteAttributeCachePlan::Slot(class, slot_id) => (class, Some(slot_id)),
+                };
+                let (class_version, epoch) =
+                    pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+                let class_ptr = Rc::downgrade(&class);
+                Some(match slot_id {
+                    Some(slot_id) => {
+                        AttrCacheEntry::SetSlotAttr(Box::new(crate::bytecode::SlotAttrCacheEntry {
+                            class_ptr,
+                            class_version,
+                            epoch,
+                            slot_id,
+                        }))
                     }
-                }),
-                Some(AttrCacheEntry::SetSlotAttr(entry)) => {
-                    obj_val.as_py_instance_rc().map(|inst_rc| {
-                        let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                        if new_ptr != entry.class_ptr.as_ptr() {
-                            AttrCacheEntry::Megamorphic
-                        } else {
-                            AttrCacheEntry::Empty
-                        }
-                    })
-                }
-                None | Some(AttrCacheEntry::Empty) => {
-                    let (class, slot_id) = match write_attribute_cache_plan(&obj_val, name) {
-                        WriteAttributeCachePlan::Uncacheable => (None, None),
-                        WriteAttributeCachePlan::Instance(class) => (Some(class), None),
-                        WriteAttributeCachePlan::Slot(class, slot_id) => {
-                            (Some(class), Some(slot_id))
-                        }
-                    };
-                    if let Some(class) = class {
-                        let Some((class_version, epoch)) =
-                            pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())
-                        else {
-                            return Ok(());
-                        };
-                        let class_ptr = Rc::downgrade(&class);
-                        Some(match slot_id {
-                            Some(slot_id) => AttrCacheEntry::SetSlotAttr(Box::new(
-                                crate::bytecode::SlotAttrCacheEntry {
-                                    class_ptr,
-                                    class_version,
-                                    epoch,
-                                    slot_id,
-                                },
-                            )),
-                            None => AttrCacheEntry::SetInstanceAttr {
-                                class_ptr,
-                                class_version,
-                                epoch,
-                                index_hint: std::cell::Cell::new(0),
-                            },
-                        })
-                    } else {
-                        None
-                    }
-                }
-                // ClassAttr / InstanceAttr are GetAttr-only entries; a
-                // SetAttr site never produces them.
-                _ => None,
+                    None => AttrCacheEntry::SetInstanceAttr {
+                        class_ptr,
+                        class_version,
+                        epoch,
+                        index_hint: std::cell::Cell::new(0),
+                    },
+                })
             };
-            if let Some(entry) = new_entry {
+            if let Some(entry) = attr_site_transition(cache.get(site_pc), &obj_val, true, fresh) {
                 cache.set_or_init(
                     &code.insns,
                     site_pc,

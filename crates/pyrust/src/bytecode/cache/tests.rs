@@ -563,13 +563,13 @@ fn site_cache_and_sparse_pc_cache_allocate_zero_until_populated() {
         1,
         is_attr_cache_site,
         || AttrCacheEntry::Empty,
-        AttrCacheEntry::Megamorphic,
+        AttrCacheEntry::megamorphic(),
     );
     assert!(!site_cache.is_empty());
     assert!(site_cache.get(0).is_none());
     assert!(matches!(
         site_cache.get(1),
-        Some(AttrCacheEntry::Megamorphic)
+        Some(AttrCacheEntry::Megamorphic { .. })
     ));
     assert!(site_cache.get(2).is_none());
     assert!(matches!(site_cache.get(3), Some(AttrCacheEntry::Empty)));
@@ -1056,4 +1056,204 @@ assert b.mixed() == 1
         0,
         "an unexecuted site must pay 0 heap bytes for the cache"
     );
+}
+
+/// Attribute-cache entry kind at the single `GetAttr` / `SetAttr` site of the
+/// named module-level function (#3674).
+fn attr_site_kind(interp: &mut crate::interpreter::Interpreter, name: &str) -> &'static str {
+    let (_keepalive, code) = executed_function_code(interp, name);
+    // SAFETY: `_keepalive` holds the function (and so its `FnCode`) alive
+    // for the duration of this call.
+    let code = unsafe { &*code };
+    let pc = code
+        .insns
+        .iter()
+        .position(|insn| {
+            matches!(
+                insn,
+                crate::bytecode::Insn::GetAttr(..) | crate::bytecode::Insn::SetAttr(..)
+            )
+        })
+        .expect("function body must contain an attribute site");
+    match code.attr_cache.borrow().get(pc) {
+        None | Some(AttrCacheEntry::Empty) => "empty",
+        Some(AttrCacheEntry::InstanceAttr { .. }) => "instance",
+        Some(AttrCacheEntry::SetInstanceAttr { .. }) => "set-instance",
+        Some(AttrCacheEntry::PolyAttr(_)) => "poly",
+        Some(AttrCacheEntry::PolySetAttr(_)) => "poly-set",
+        Some(AttrCacheEntry::ClassAttr(_)) => "class",
+        Some(AttrCacheEntry::Megamorphic { .. }) => "megamorphic",
+        Some(other) => panic!("unexpected attr cache entry {other:?}"),
+    }
+}
+
+/// Issue #3674: a second live class grows instance-dict / slot sites to a
+/// two-class entry (load and store); a third deopts to `Megamorphic`; a long
+/// monomorphic phase afterwards re-specializes; and a dead cached class is
+/// replaced instead of deoptimizing the site.
+#[test]
+fn attr_sites_go_polymorphic_respecialize_and_refill_dead_classes() {
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+class A:
+    pass
+class B:
+    pass
+class C:
+    pass
+class S:
+    __slots__ = ("x",)
+
+def load2(o):
+    return o.x
+def load_slot_mix(o):
+    return o.x
+def load3(o):
+    return o.x
+def store2(o, v):
+    o.x = v
+def store3(o, v):
+    o.x = v
+def load_back(o):
+    return o.x
+def load_dead(o):
+    return o.x
+def store_dead(o, v):
+    o.x = v
+
+a, b, c, s = A(), B(), C(), S()
+for o in (a, b, c, s):
+    o.x = 1
+for _ in range(3):
+    for o in (a, b):
+        store2(o, 2)
+        assert load2(o) == 2
+    for o in (a, s):
+        assert load_slot_mix(o) in (1, 2)
+    for o in (a, b, c):
+        store3(o, 3)
+        assert load3(o) == 3
+for o in (a, b, c):
+    load_back(o)
+for _ in range(400):
+    assert load_back(a) == 3
+
+def make(v):
+    class Gone:
+        pass
+    g = Gone()
+    store_dead(g, v)
+    return load_dead(g)
+for v in range(4):
+    assert make(v) == v
+"#,
+            None,
+            None,
+        )
+        .expect("attr cache probe script must execute");
+
+    assert_eq!(attr_site_kind(&mut interp, "load2"), "poly");
+    assert_eq!(attr_site_kind(&mut interp, "load_slot_mix"), "poly");
+    assert_eq!(attr_site_kind(&mut interp, "store2"), "poly-set");
+    assert_eq!(attr_site_kind(&mut interp, "load3"), "megamorphic");
+    assert_eq!(attr_site_kind(&mut interp, "store3"), "megamorphic");
+    assert_eq!(
+        attr_site_kind(&mut interp, "load_back"),
+        "instance",
+        "a megamorphic site must re-specialize after its cooldown"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "load_dead"),
+        "instance",
+        "a dead cached class must be replaced, not deoptimized"
+    );
+    assert_eq!(attr_site_kind(&mut interp, "store_dead"), "set-instance");
+}
+
+/// Issue #3674: `Megamorphic` takes the slow path for exactly the cooldown,
+/// then re-specializes only after a full window of misses from at most two
+/// classes; a third class in the window restarts the cooldown without asking
+/// for a (plan-computing) refill.
+#[test]
+fn megamorphic_attr_entry_cooldown_and_respecialization_window() {
+    use super::attr::{ATTR_CACHE_RESPECIALIZE_COOLDOWN, ATTR_CACHE_RESPECIALIZE_WINDOW};
+    let never = || -> usize { panic!("receiver identity is only read inside the window") };
+    let entry = AttrCacheEntry::megamorphic();
+    let cool_down = |entry: &AttrCacheEntry| {
+        for _ in 0..ATTR_CACHE_RESPECIALIZE_COOLDOWN {
+            assert!(entry.tick_skip_refill(never));
+        }
+    };
+
+    // Two alternating classes fill the window: refill on its last miss.
+    cool_down(&entry);
+    for i in 0..ATTR_CACHE_RESPECIALIZE_WINDOW - 1 {
+        assert!(entry.tick_skip_refill(|| 0x100 + usize::from(i % 2) * 0x10));
+    }
+    assert!(!entry.tick_skip_refill(|| 0x110), "window passed: refill");
+
+    // A failed refill waits a full cooldown again; then a third class in
+    // the window keeps the site megamorphic and restarts the cooldown.
+    cool_down(&entry);
+    assert!(entry.tick_skip_refill(|| 0x100));
+    assert!(entry.tick_skip_refill(|| 0x110));
+    assert!(
+        entry.tick_skip_refill(|| 0x120),
+        "third class: stay megamorphic"
+    );
+    cool_down(&entry);
+
+    // A single class (a phase change) also passes the window.
+    for _ in 0..ATTR_CACHE_RESPECIALIZE_WINDOW - 1 {
+        assert!(entry.tick_skip_refill(|| 0x200));
+    }
+    assert!(!entry.tick_skip_refill(|| 0x200));
+
+    assert!(AttrCacheEntry::Uncacheable.tick_skip_refill(never));
+    assert!(!AttrCacheEntry::Empty.tick_skip_refill(never));
+}
+
+/// Issue #3674: the polymorphic payload is boxed, so the enum stays compact,
+/// and each shape keeps a weak (ABA-safe, cycle-free) class identity.
+#[test]
+fn poly_attr_entry_is_boxed_and_holds_classes_weakly() {
+    let first = Rc::new(RefCell::new(PyClass::new(
+        "First",
+        "First",
+        None,
+        IndexMap::new(),
+    )));
+    let second = Rc::new(RefCell::new(PyClass::new(
+        "Second",
+        "Second",
+        None,
+        IndexMap::new(),
+    )));
+    let mono = |class: &Rc<RefCell<PyClass>>| AttrCacheEntry::InstanceAttr {
+        class_ptr: Rc::downgrade(class),
+        class_version: 1,
+        epoch: 2,
+        index_hint: std::cell::Cell::new(0),
+    };
+    let entry = AttrCacheEntry::poly(
+        false,
+        mono(&first).poly_shape(false).unwrap(),
+        mono(&second).poly_shape(false).unwrap(),
+    );
+    assert!(mono(&first).poly_shape(true).is_none());
+    let AttrCacheEntry::PolyAttr(poly) = &entry else {
+        panic!("expected PolyAttr, got {entry:?}");
+    };
+    assert!(poly.shape_for(Rc::as_ptr(&first)).is_some());
+    assert!(poly.shape_for(Rc::as_ptr(&second)).is_some());
+    assert_eq!(Rc::strong_count(&first), 1);
+    let second_ptr = Rc::as_ptr(&second);
+    drop(second);
+    // The dead class's allocation stays reserved, so no new class can reuse
+    // its address and hit the stale shape.
+    assert_eq!(poly.shapes[1].class_ptr.strong_count(), 0);
+    assert_eq!(poly.shapes[1].class_ptr.as_ptr(), second_ptr);
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
 }

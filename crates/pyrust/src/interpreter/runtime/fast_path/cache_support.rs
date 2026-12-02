@@ -1,9 +1,145 @@
+/// Class identity and receiver kind of an attribute-cache receiver: the class
+/// of a `PyInstance`, or a `PyClass` itself.  `None` for every other value.
+#[inline]
+fn attr_cache_receiver(
+    obj_val: &Value,
+) -> Option<(
+    *const std::cell::RefCell<pyrust_core::PyClass>,
+    crate::bytecode::AttrCacheReceiver,
+)> {
+    use crate::bytecode::AttrCacheReceiver;
+    if let Some(inst_rc) = obj_val.as_py_instance_rc() {
+        Some((
+            Rc::as_ptr(&inst_rc.borrow().class),
+            AttrCacheReceiver::Instance,
+        ))
+    } else if let ValueKind::PyClass(class) = obj_val.kind() {
+        Some((Rc::as_ptr(class), AttrCacheReceiver::Class))
+    } else {
+        None
+    }
+}
+
+/// Non-zero identity of `obj_val`'s receiver class for the `Megamorphic`
+/// re-specialization window ([`crate::bytecode::AttrCacheEntry::tick_skip_refill`]).
+/// Every receiver that is neither an instance nor a class shares the id `1`.
+#[inline]
+fn attr_cache_receiver_id(obj_val: &Value) -> usize {
+    attr_cache_receiver(obj_val).map_or(1, |(class, _)| class as usize)
+}
+
+/// Shared miss policy for the `GetAttr` (`write == false`) and `SetAttr`
+/// (`write == true`) attribute caches (#3674).  Returns the entry to store at
+/// the site after a slow-path miss by `obj_val`, or `None` to leave it as is.
+/// `fresh` computes what a from-scratch fill would store for this receiver.
+///
+/// * `Empty`, or `Megamorphic` whose cooldown just ran out (the caller ticked
+///   it with `tick_skip_refill`): fill from scratch.
+/// * Monomorphic entry, same class: reset to `Empty` (stale stamp or a
+///   shadow/missing name), refilled on the next miss.
+/// * Monomorphic entry whose cached class is dead: that class can never be
+///   seen again, so refill for the new class now.
+/// * Monomorphic instance-dict / slot entry, live different class that also
+///   resolves to an instance-dict / slot access: 2-entry polymorphic entry.
+/// * Polymorphic entry: refresh the matching class's shape, or replace a dead
+///   class's shape; a third live class deopts.
+/// * Anything else deopts to `Megamorphic`.
+#[inline(always)]
+fn attr_site_transition(
+    existing: Option<&crate::bytecode::AttrCacheEntry>,
+    obj_val: &Value,
+    write: bool,
+    fresh: impl FnOnce() -> Option<crate::bytecode::AttrCacheEntry>,
+) -> Option<crate::bytecode::AttrCacheEntry> {
+    use crate::bytecode::{AttrCacheEntry, AttrCacheReceiver};
+    let entry = match existing {
+        None | Some(AttrCacheEntry::Empty | AttrCacheEntry::Megamorphic { .. }) => {
+            return fresh();
+        }
+        Some(AttrCacheEntry::Uncacheable) => return None,
+        Some(entry) => entry,
+    };
+    // An entry owned by the other kind of attribute site should never appear
+    // here; if it somehow does, drop it.
+    let foreign = if write {
+        !matches!(
+            entry,
+            AttrCacheEntry::SetInstanceAttr { .. }
+                | AttrCacheEntry::SetSlotAttr(_)
+                | AttrCacheEntry::PolySetAttr(_)
+        )
+    } else {
+        matches!(
+            entry,
+            AttrCacheEntry::SetInstanceAttr { .. }
+                | AttrCacheEntry::SetSlotAttr(_)
+                | AttrCacheEntry::PolySetAttr(_)
+        )
+    };
+    if foreign {
+        return Some(AttrCacheEntry::Empty);
+    }
+    let (class_ptr, receiver) = attr_cache_receiver(obj_val)?;
+    if write && receiver != AttrCacheReceiver::Instance {
+        // Class-object writes go through the metaclass path and never fill
+        // a write cache; leave the instance site as it is.
+        return None;
+    }
+    if let AttrCacheEntry::PolyAttr(poly) | AttrCacheEntry::PolySetAttr(poly) = entry {
+        if receiver != AttrCacheReceiver::Instance {
+            return Some(AttrCacheEntry::megamorphic());
+        }
+        let [a, b] = &poly.shapes;
+        let index = if a.class_ptr.as_ptr() == class_ptr {
+            0
+        } else if b.class_ptr.as_ptr() == class_ptr {
+            1
+        } else if a.class_ptr.strong_count() == 0 {
+            0
+        } else if b.class_ptr.strong_count() == 0 {
+            1
+        } else {
+            return Some(AttrCacheEntry::megamorphic());
+        };
+        let Some(shape) = fresh().and_then(|entry| entry.poly_shape(write)) else {
+            return Some(AttrCacheEntry::megamorphic());
+        };
+        if poly.shapes[index].same_resolution(&shape) {
+            return None;
+        }
+        let [mut a, mut b] = poly.shapes.clone();
+        if index == 0 {
+            a = shape;
+        } else {
+            b = shape;
+        }
+        return Some(AttrCacheEntry::poly(write, a, b));
+    }
+    let (cached, cached_receiver) = entry.mono_class()?;
+    if cached_receiver == receiver && cached.as_ptr() == class_ptr {
+        return Some(AttrCacheEntry::Empty);
+    }
+    if cached.strong_count() == 0 {
+        return fresh();
+    }
+    if receiver == AttrCacheReceiver::Instance
+        && let Some(old) = entry.poly_shape(write)
+    {
+        return Some(match fresh().and_then(|entry| entry.poly_shape(write)) {
+            Some(new) => AttrCacheEntry::poly(write, old, new),
+            None => AttrCacheEntry::megamorphic(),
+        });
+    }
+    Some(AttrCacheEntry::megamorphic())
+}
+
 /// Cache-fill for the `GetAttr` inline cache, called from `exec_get_attr`'s
 /// slow-path Miss arm. `#[inline(always)]` keeps cache maintenance adjacent to
 /// the hot opcode path (a `#[cold]` out-of-line split was measured to regress
-/// bound-method calls). Fills instance/class/native-classmethod shapes,
-/// deopts polymorphic or unsupported class-descriptor sites to `Megamorphic`,
-/// and resets stale same-class entries for revalidation.
+/// bound-method calls). Fills instance/class/native-classmethod shapes, grows
+/// instance-dict / slot sites to two classes, deopts other polymorphic or
+/// unsupported class-descriptor sites to `Megamorphic`, and resets stale
+/// same-class entries for revalidation (see [`attr_site_transition`]).
 #[inline(always)]
 fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, obj_val: &Value) {
     use crate::bytecode::{
@@ -11,215 +147,105 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
         TupleItemCacheEntry, is_attr_cache_site,
     };
     let site_pc = pc - 1;
-    // Once a site deopts, generic lookup is authoritative forever. Avoid
-    // recomputing descriptor policy after every successful slow-path read.
-    if matches!(
-        code.attr_cache.borrow().get(site_pc),
-        Some(AttrCacheEntry::Megamorphic | AttrCacheEntry::Uncacheable)
-    ) {
+    // While a site is deoptimized, generic lookup is authoritative. Avoid
+    // recomputing descriptor policy after every successful slow-path read
+    // until the `Megamorphic` cooldown runs out.
+    if code
+        .attr_cache
+        .borrow()
+        .get(site_pc)
+        .is_some_and(|entry| entry.tick_skip_refill(|| attr_cache_receiver_id(obj_val)))
+    {
         return;
     }
     let plan = read_attribute_cache_plan(obj_val, name);
     let mut cache = code.attr_cache.borrow_mut();
-    let new_entry = match cache.get(site_pc) {
-        Some(AttrCacheEntry::Megamorphic | AttrCacheEntry::Uncacheable) => return,
-        Some(AttrCacheEntry::ClassAttr(entry)) => {
-            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                if new_ptr != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::InstanceAttr {
-            class_ptr: existing_ptr,
-            ..
-        }) => {
-            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                if new_ptr != existing_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::SlotAttr(entry)) => {
-            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                if new_ptr != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::PropertyGet(entry)) => {
-            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                if new_ptr != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::TupleItem(entry)) => {
-            if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
-                if new_ptr != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::NativeClassMethod(entry)) => {
-            if let ValueKind::PyClass(class) = obj_val.kind() {
-                if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    AttrCacheEntry::Empty
-                }
-            } else if obj_val.as_py_instance_rc().is_some() {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::ClassObjAttr(entry)) => {
-            if let ValueKind::PyClass(class) = obj_val.kind() {
-                if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
-                    AttrCacheEntry::Megamorphic
-                } else {
-                    // Same class, stale stamp / metaclass / dead value: refill.
-                    AttrCacheEntry::Empty
-                }
-            } else if obj_val.as_py_instance_rc().is_some() {
-                AttrCacheEntry::Megamorphic
-            } else {
-                return;
-            }
-        }
-        Some(AttrCacheEntry::SetInstanceAttr { .. } | AttrCacheEntry::SetSlotAttr(_)) => {
-            // A SetAttr-only entry should never appear at a GetAttr site; if it
-            // somehow does, drop it.
-            AttrCacheEntry::Empty
-        }
-        None | Some(AttrCacheEntry::Empty) => {
-            if matches!(&plan, ReadAttributeCachePlan::Uncacheable)
-                && matches!(obj_val.kind(), ValueKind::PyClass(_))
-            {
-                // Ordinary Python descriptors on class objects remain fully
-                // dynamic. Deopt the bytecode site after its first
-                // classification so this policy does not add a second MRO
-                // lookup to every subsequent generic attribute read.
-                AttrCacheEntry::Megamorphic
-            } else if let ReadAttributeCachePlan::ClassObj(value) = plan {
-                let ValueKind::PyClass(class) = obj_val.kind() else {
-                    return;
-                };
-                let Some((class_version, epoch)) =
-                    pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())
-                else {
-                    return;
-                };
-                AttrCacheEntry::class_obj_attr(class, class_version, epoch, &value)
-            } else if let ReadAttributeCachePlan::NativeClassMethod(plan) = plan {
-                let ValueKind::PyClass(class) = obj_val.kind() else {
-                    return;
-                };
-                let Some((class_version, epoch)) =
-                    pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())
-                else {
-                    return;
-                };
-                AttrCacheEntry::NativeClassMethod(Box::new(NativeClassMethodCacheEntry {
+    let fresh = || -> Option<AttrCacheEntry> {
+        if matches!(&plan, ReadAttributeCachePlan::Uncacheable)
+            && matches!(obj_val.kind(), ValueKind::PyClass(_))
+        {
+            // Ordinary Python descriptors on class objects remain fully
+            // dynamic. Deopt the bytecode site after its first
+            // classification so this policy does not add a second MRO
+            // lookup to every subsequent generic attribute read.
+            Some(AttrCacheEntry::megamorphic())
+        } else if let ReadAttributeCachePlan::ClassObj(value) = plan {
+            let ValueKind::PyClass(class) = obj_val.kind() else {
+                return None;
+            };
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            Some(AttrCacheEntry::class_obj_attr(
+                class,
+                class_version,
+                epoch,
+                &value,
+            ))
+        } else if let ReadAttributeCachePlan::NativeClassMethod(plan) = plan {
+            let ValueKind::PyClass(class) = obj_val.kind() else {
+                return None;
+            };
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            Some(AttrCacheEntry::NativeClassMethod(Box::new(
+                NativeClassMethodCacheEntry {
                     class_ptr: Rc::downgrade(class),
                     class_version,
                     epoch,
                     plan,
-                }))
-            } else {
-                let Some(inst_rc) = obj_val.as_py_instance_rc() else {
-                    return;
-                };
-                let inst = inst_rc.borrow();
-                let class_ptr = Rc::downgrade(&inst.class);
-                let Some((class_version, epoch)) =
-                    pyrust_core::class_cache_stamp(inst.class.borrow().mutation_version.get())
-                else {
-                    return;
-                };
-                match plan {
-                    ReadAttributeCachePlan::Uncacheable => return,
-                    ReadAttributeCachePlan::Instance => AttrCacheEntry::InstanceAttr {
+                },
+            )))
+        } else {
+            let inst_rc = obj_val.as_py_instance_rc()?;
+            let inst = inst_rc.borrow();
+            let class_ptr = Rc::downgrade(&inst.class);
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(inst.class.borrow().mutation_version.get())?;
+            Some(match plan {
+                ReadAttributeCachePlan::Uncacheable => return None,
+                ReadAttributeCachePlan::Instance => AttrCacheEntry::InstanceAttr {
+                    class_ptr,
+                    class_version,
+                    epoch,
+                    index_hint: std::cell::Cell::new(0),
+                },
+                ReadAttributeCachePlan::Slot(slot_id) => {
+                    AttrCacheEntry::SlotAttr(Box::new(SlotAttrCacheEntry {
                         class_ptr,
                         class_version,
                         epoch,
-                        index_hint: std::cell::Cell::new(0),
-                    },
-                    ReadAttributeCachePlan::Slot(slot_id) => {
-                        AttrCacheEntry::SlotAttr(Box::new(SlotAttrCacheEntry {
-                            class_ptr,
-                            class_version,
-                            epoch,
-                            slot_id,
-                        }))
-                    }
-                    ReadAttributeCachePlan::Class(value) => {
-                        AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &value)
-                    }
-                    ReadAttributeCachePlan::Property(fget) => {
-                        match pyrust_core::WeakValueCache::new(&fget) {
-                            Some(fget) => {
-                                AttrCacheEntry::PropertyGet(Box::new(PropertyGetCacheEntry {
-                                    class_ptr,
-                                    class_version,
-                                    epoch,
-                                    fget,
-                                }))
-                            }
-                            None => return,
-                        }
-                    }
-                    ReadAttributeCachePlan::TupleItem(index) => {
-                        AttrCacheEntry::TupleItem(Box::new(TupleItemCacheEntry {
-                            class_ptr,
-                            class_version,
-                            epoch,
-                            index,
-                        }))
-                    }
-                    ReadAttributeCachePlan::NativeClassMethod(_)
-                    | ReadAttributeCachePlan::ClassObj(_) => {
-                        unreachable!("class-object plans handled before instance cache fill")
-                    }
+                        slot_id,
+                    }))
                 }
-            }
+                ReadAttributeCachePlan::Class(value) => {
+                    AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &value)
+                }
+                ReadAttributeCachePlan::Property(fget) => {
+                    let fget = pyrust_core::WeakValueCache::new(&fget)?;
+                    AttrCacheEntry::PropertyGet(Box::new(PropertyGetCacheEntry {
+                        class_ptr,
+                        class_version,
+                        epoch,
+                        fget,
+                    }))
+                }
+                ReadAttributeCachePlan::TupleItem(index) => {
+                    AttrCacheEntry::TupleItem(Box::new(TupleItemCacheEntry {
+                        class_ptr,
+                        class_version,
+                        epoch,
+                        index,
+                    }))
+                }
+                ReadAttributeCachePlan::NativeClassMethod(_)
+                | ReadAttributeCachePlan::ClassObj(_) => {
+                    unreachable!("class-object plans handled before instance cache fill")
+                }
+            })
         }
+    };
+    let Some(new_entry) = attr_site_transition(cache.get(site_pc), obj_val, false, fresh) else {
+        return;
     };
     cache.set_or_init(
         &code.insns,

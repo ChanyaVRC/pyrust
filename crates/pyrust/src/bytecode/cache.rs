@@ -10,9 +10,10 @@ mod super_method;
 mod user_dunder;
 
 pub use attr::AttrCacheEntry;
-pub(crate) use attr::class_metaclass_ptr;
+pub(crate) use attr::{AttrCacheReceiver, class_metaclass_ptr};
 pub use attr::{
-    NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
+    NativeClassMethodCacheEntry, PolyAttrStorage, PropertyGetCacheEntry, SlotAttrCacheEntry,
+    TupleItemCacheEntry,
 };
 pub(crate) use binop::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag};
 pub(crate) use builtin_method::{

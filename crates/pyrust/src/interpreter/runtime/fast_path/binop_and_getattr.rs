@@ -379,6 +379,34 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Two-class instance-dict / slot read (#3674): select the
+                // receiver class's shape and apply exactly the `InstanceAttr`
+                // / `SlotAttr` read it mirrors, under the same guards.
+                Some(AttrCacheEntry::PolyAttr(poly)) => {
+                    if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
+                        let inst = inst_rc.borrow();
+                        let shape = poly.shape_for(Rc::as_ptr(&inst.class)).filter(|shape| {
+                            pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                shape.class_version,
+                                shape.epoch,
+                            )
+                        });
+                        let value = match shape.map(|shape| &shape.storage) {
+                            Some(crate::bytecode::PolyAttrStorage::Dict(index_hint)) => code
+                                .names
+                                .get(name_idx as usize)
+                                .and_then(|n| inst.attrs.get_hinted(n, index_hint)),
+                            Some(crate::bytecode::PolyAttrStorage::Slot(slot_id)) => {
+                                inst.attrs.get_member_slot(*slot_id)
+                            }
+                            None => None,
+                        };
+                        value.map_or(AttrFastResult::Miss, |v| AttrFastResult::Hit(v.clone()))
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 // Plain `@property` read (#3382): `property` is a data
                 // descriptor, so it wins over the instance `__dict__` and the
                 // hit does not probe `inst.attrs`.  The class guards below are

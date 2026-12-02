@@ -14,16 +14,16 @@ mod instruction;
 
 pub use cache::{
     AttrCacheEntry, KW_SLOT_VARKW, KwCallCacheEntry, KwCallExArgsCache, KwCallExSimpleCache,
-    KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry, PropertyGetCacheEntry,
-    SlotAttrCacheEntry, TupleItemCacheEntry,
+    KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry, PolyAttrStorage,
+    PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
 };
 pub(crate) use cache::{
-    BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag, BuiltinMethodCacheEntry,
-    DefaultDictSubscriptHit, GlobalCacheEntry, GlobalStoreCacheEntry, NativeMethodCacheEntry,
-    SiteCache, SparsePcCache, SuperMethodProbe, SuperMethodSite, UserDunderCacheEntry,
-    UserDunderHit, UserDunderOperand, class_metaclass_ptr, global_cache_interest_mask,
-    is_attr_cache_site, is_builtin_method_cache_site, is_call_builtin_cache_site,
-    is_user_dunder_cache_site,
+    AttrCacheReceiver, BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag,
+    BuiltinMethodCacheEntry, DefaultDictSubscriptHit, GlobalCacheEntry, GlobalStoreCacheEntry,
+    NativeMethodCacheEntry, SiteCache, SparsePcCache, SuperMethodProbe, SuperMethodSite,
+    UserDunderCacheEntry, UserDunderHit, UserDunderOperand, class_metaclass_ptr,
+    global_cache_interest_mask, is_attr_cache_site, is_builtin_method_cache_site,
+    is_call_builtin_cache_site, is_user_dunder_cache_site,
 };
 pub use code::FnCode;
 pub(crate) use code::{

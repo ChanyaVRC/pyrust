@@ -1,7 +1,9 @@
 impl Interpreter {
     /// Fill or update the `CallMethod` inline cache after a slow-path dispatch.
-    /// Mirrors the `GetAttr` cache policy: a different class at this site goes
-    /// `Megamorphic`; a stale `ClassAttr` resets to `Empty` for a refill; an
+    /// Mirrors the `GetAttr` cache policy: a different live class at this site
+    /// goes `Megamorphic` (re-specialized after its cooldown), a dead cached
+    /// class is refilled for the new one (#3674), a stale `ClassAttr` resets
+    /// to `Empty` for a refill; an
     /// `Empty` slot caches the resolved unbound method when it is a cacheable
     /// Regular `UserFunction` / `BuiltinFunction`, or a native classmethod
     /// descriptor, approved by the attribute domain's typed cache plan.
@@ -17,30 +19,47 @@ impl Interpreter {
         // A deoptimized call site always uses generic lookup. In particular,
         // avoid re-running PyClass descriptor classification after an
         // ordinary Python classmethod/property has already been rejected.
-        if matches!(
-            code.attr_cache.borrow().get(call_site_pc),
-            Some(AttrCacheEntry::Megamorphic | AttrCacheEntry::Uncacheable)
-        ) {
+        if code
+            .attr_cache
+            .borrow()
+            .get(call_site_pc)
+            .is_some_and(|entry| entry.tick_skip_refill(|| attr_cache_receiver_id(obj_val)))
+        {
             return;
         }
         let plan = read_method_cache_plan(obj_val, method);
         let mut cache = code.attr_cache.borrow_mut();
-        let new_entry = match cache.get(call_site_pc) {
-            Some(AttrCacheEntry::Megamorphic | AttrCacheEntry::Uncacheable) => return,
+        // A different class at a site whose cached class is dead is a phase
+        // change, not polymorphism: that class can never be seen again.
+        let deopt_or_refill =
+            |class_ptr: &std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>| {
+                if class_ptr.strong_count() == 0 {
+                    None
+                } else {
+                    Some(AttrCacheEntry::megamorphic())
+                }
+            };
+        // An unpopulated site stays unallocated when the builtin method cache
+        // takes it over below.
+        let site_populated = !matches!(cache.get(call_site_pc), None | Some(AttrCacheEntry::Empty));
+        let existing = match cache.get(call_site_pc) {
+            Some(AttrCacheEntry::Uncacheable) => return,
+            // Cooldown just ran out (`tick_skip_refill` above): re-specialize.
+            Some(AttrCacheEntry::Megamorphic { .. }) => None,
             Some(AttrCacheEntry::ClassAttr(entry)) => {
                 if let Some(inst_rc) = obj_val.as_py_instance_rc() {
                     let new_ptr = Rc::as_ptr(&inst_rc.borrow().class);
                     if new_ptr != entry.class_ptr.as_ptr() {
                         // Different class at this call site — go megamorphic.
-                        AttrCacheEntry::Megamorphic
+                        deopt_or_refill(&entry.class_ptr)
                     } else {
                         // Same class but version changed (or instance shadow exists).
                         // Reset to Empty so the next slow-path execution refills
                         // with the current class version and updated method value.
-                        AttrCacheEntry::Empty
+                        Some(AttrCacheEntry::Empty)
                     }
                 } else if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                    AttrCacheEntry::Megamorphic
+                    deopt_or_refill(&entry.class_ptr)
                 } else {
                     return;
                 }
@@ -48,12 +67,12 @@ impl Interpreter {
             Some(AttrCacheEntry::NativeClassMethod(entry)) => {
                 if let ValueKind::PyClass(class) = obj_val.kind() {
                     if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
-                        AttrCacheEntry::Megamorphic
+                        deopt_or_refill(&entry.class_ptr)
                     } else {
-                        AttrCacheEntry::Empty
+                        Some(AttrCacheEntry::Empty)
                     }
                 } else if obj_val.as_py_instance_rc().is_some() {
-                    AttrCacheEntry::Megamorphic
+                    deopt_or_refill(&entry.class_ptr)
                 } else {
                     return;
                 }
@@ -61,7 +80,7 @@ impl Interpreter {
             Some(AttrCacheEntry::ClassObjAttr(entry)) => {
                 if let ValueKind::PyClass(class) = obj_val.kind() {
                     if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
-                        AttrCacheEntry::Megamorphic
+                        deopt_or_refill(&entry.class_ptr)
                     } else {
                         let borrowed = class.borrow();
                         let current = pyrust_core::class_cache_stamp_matches(
@@ -77,15 +96,33 @@ impl Interpreter {
                             // refilling on every slow-path call.
                             return;
                         }
-                        AttrCacheEntry::Empty
+                        Some(AttrCacheEntry::Empty)
                     }
                 } else if obj_val.as_py_instance_rc().is_some() {
-                    AttrCacheEntry::Megamorphic
+                    deopt_or_refill(&entry.class_ptr)
                 } else {
                     return;
                 }
             }
-            None | Some(AttrCacheEntry::Empty) => match plan {
+            None | Some(AttrCacheEntry::Empty) => None,
+            // InstanceAttr / SlotAttr / SetInstanceAttr / polymorphic data
+            // entries are GetAttr / SetAttr-only (#1912 / #2207 / #1998 /
+            // #3674).  A CallMethod site never produces them, but be
+            // defensive: drop to Empty so the next pass refills.
+            Some(
+                AttrCacheEntry::InstanceAttr { .. }
+                | AttrCacheEntry::SlotAttr(_)
+                | AttrCacheEntry::SetInstanceAttr { .. }
+                | AttrCacheEntry::SetSlotAttr(_)
+                | AttrCacheEntry::PropertyGet(_)
+                | AttrCacheEntry::TupleItem(_)
+                | AttrCacheEntry::PolyAttr(_)
+                | AttrCacheEntry::PolySetAttr(_),
+            ) => Some(AttrCacheEntry::Empty),
+        };
+        let new_entry = match existing {
+            Some(entry) => entry,
+            None => match plan {
                 ReadMethodCachePlan::ClassObjFunction(function) => {
                     let ValueKind::PyClass(class) = obj_val.kind() else {
                         return;
@@ -121,9 +158,18 @@ impl Interpreter {
                         // `resolve_method_cached` trampoline check exit
                         // immediately without borrowing the receiver or
                         // upgrading a non-trampolinable `BuiltinFunction`.
-                        return;
+                        if !site_populated {
+                            return;
+                        }
+                        AttrCacheEntry::Empty
+                    } else {
+                        AttrCacheEntry::class_attr(
+                            &inst.class,
+                            class_version,
+                            epoch,
+                            &unbound_value,
+                        )
                     }
-                    AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &unbound_value)
                 }
                 ReadMethodCachePlan::NativeClassMethod(plan) => {
                     let ValueKind::PyClass(class) = obj_val.kind() else {
@@ -143,23 +189,12 @@ impl Interpreter {
                 }
                 ReadMethodCachePlan::Uncacheable => {
                     if matches!(obj_val.kind(), ValueKind::PyClass(_)) {
-                        AttrCacheEntry::Megamorphic
+                        AttrCacheEntry::megamorphic()
                     } else {
                         AttrCacheEntry::Uncacheable
                     }
                 }
             },
-            // InstanceAttr / SlotAttr / SetInstanceAttr are GetAttr / SetAttr-only
-            // entries (#1912 / #2207 / #1998).  A CallMethod site never produces
-            // them, but be defensive: drop to Empty so the next pass refills.
-            Some(
-                AttrCacheEntry::InstanceAttr { .. }
-                | AttrCacheEntry::SlotAttr(_)
-                | AttrCacheEntry::SetInstanceAttr { .. }
-                | AttrCacheEntry::SetSlotAttr(_)
-                | AttrCacheEntry::PropertyGet(_)
-                | AttrCacheEntry::TupleItem(_),
-            ) => AttrCacheEntry::Empty,
         };
         cache.set_or_init(
             &code.insns,

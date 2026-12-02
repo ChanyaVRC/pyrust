@@ -24,9 +24,17 @@ use crate::value::Value;
 /// point back to the `FnCode` containing this cache, so retaining an ordinary
 /// `Value` here would form `function -> code -> cache -> function`.
 ///
-/// `Megamorphic` is set when two or more distinct class pointers are observed at
-/// the same call site.  Once megamorphic the slot is never re-filled — the slow
-/// path is cheaper than the overhead of re-checking on every execution.
+/// A site whose cached class is still alive but sees a different class first
+/// tries a bounded 2-entry polymorphic shape (`PolyAttr` / `PolySetAttr`, for
+/// instance-dict and `__slots__` reads/writes only); any other class mismatch,
+/// or a third live class, deopts to `Megamorphic` (#3674).  A cached class that
+/// has died (`Weak::strong_count() == 0`) can never be seen again, so its entry
+/// is refilled for the new class instead.  `Megamorphic` is not permanent: it
+/// takes the slow path for [`ATTR_CACHE_RESPECIALIZE_COOLDOWN`] misses and then
+/// re-specializes from scratch once a short window of misses shows at most two
+/// classes, like CPython 3.12's adaptive cooldown, so a
+/// site that only changed phase (a class re-created by every call of a
+/// factory function) recovers its fast path.
 ///
 /// Each entry retains a `Weak<RefCell<PyClass>>`, rather than only the address
 /// returned by `Rc::as_ptr`.  A call-site `FnCode` can outlive the class it
@@ -108,6 +116,79 @@ pub struct ClassObjAttrCacheEntry {
     /// The value `Cls.name` resolves to (a plain value or a `Regular`
     /// `UserFunction`), cache-safe weak handle.
     pub value: pyrust_core::WeakValueCache,
+}
+
+/// Slow-path misses a `Megamorphic` attribute site takes before it watches
+/// for a chance to re-specialize (#3674).  CPython 3.12 re-specializes a
+/// deoptimized instruction after 53 misses; a refill here recomputes the
+/// cache plan, so it is gated by [`ATTR_CACHE_RESPECIALIZE_WINDOW`] as well.
+pub(crate) const ATTR_CACHE_RESPECIALIZE_COOLDOWN: u16 = 128;
+
+/// Consecutive misses, after the cooldown, that must come from at most two
+/// receiver classes before a `Megamorphic` site re-specializes.  A truly
+/// megamorphic site fails this window with a few pointer compares instead of
+/// recomputing (and immediately discarding) cache plans.
+pub(crate) const ATTR_CACHE_RESPECIALIZE_WINDOW: u8 = 8;
+
+/// Where a [`PolyAttrShape`] reads or writes the attribute.
+#[derive(Clone)]
+pub enum PolyAttrStorage {
+    /// Instance `__dict__` entry, like `InstanceAttr` / `SetInstanceAttr`.
+    /// The hint is a verified guess, never trusted (#3565).
+    Dict(std::cell::Cell<u16>),
+    /// `__slots__` member cell, like `SlotAttr` / `SetSlotAttr`.
+    Slot(pyrust_core::MemberSlotId),
+}
+
+/// One receiver class of a polymorphic attribute site, guarded exactly like
+/// the monomorphic entry it was built from: weak class identity (ABA guard),
+/// `mutation_version`, and the global class epoch.
+#[derive(Clone)]
+pub struct PolyAttrShape {
+    pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    pub class_version: u64,
+    pub epoch: u64,
+    pub storage: PolyAttrStorage,
+}
+
+impl PolyAttrShape {
+    /// `true` when `other` caches the same resolution under the same stamp,
+    /// so replacing `self` with it would change nothing.
+    pub(crate) fn same_resolution(&self, other: &Self) -> bool {
+        self.class_ptr.ptr_eq(&other.class_ptr)
+            && self.class_version == other.class_version
+            && self.epoch == other.epoch
+            && match (&self.storage, &other.storage) {
+                (PolyAttrStorage::Dict(_), PolyAttrStorage::Dict(_)) => true,
+                (PolyAttrStorage::Slot(a), PolyAttrStorage::Slot(b)) => a == b,
+                _ => false,
+            }
+    }
+}
+
+/// Boxed payload for [`AttrCacheEntry::PolyAttr`] / [`AttrCacheEntry::PolySetAttr`]:
+/// two receiver classes with distinct class pointers (#3674).
+#[derive(Clone)]
+pub struct PolyAttrCacheEntry {
+    pub shapes: [PolyAttrShape; 2],
+}
+
+impl PolyAttrCacheEntry {
+    /// The shape cached for the class at `class`, if any.
+    #[inline(always)]
+    pub fn shape_for(
+        &self,
+        class: *const std::cell::RefCell<pyrust_core::PyClass>,
+    ) -> Option<&PolyAttrShape> {
+        let [a, b] = &self.shapes;
+        if a.class_ptr.as_ptr() == class {
+            Some(a)
+        } else if b.class_ptr.as_ptr() == class {
+            Some(b)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -229,11 +310,175 @@ pub enum AttrCacheEntry {
     /// class pointer + version + epoch + metaclass) returns the cached value,
     /// which is exactly what `get_attr_class` returns for such a name.
     ClassObjAttr(Box<ClassObjAttrCacheEntry>),
-    /// More than one class seen at this site — disable caching.
-    Megamorphic,
+    /// Two-class instance-dict / `__slots__` read cache (#3674).  Built when an
+    /// `InstanceAttr` / `SlotAttr` site sees a second, live class that also
+    /// resolves to an instance-dict or slot read.  A hit selects the shape for
+    /// the receiver's class pointer and applies the same guards and the same
+    /// read as the monomorphic entry it mirrors.
+    PolyAttr(Box<PolyAttrCacheEntry>),
+    /// Two-class instance-dict / `__slots__` write cache, the `SetAttr`
+    /// counterpart of [`Self::PolyAttr`] built from `SetInstanceAttr` /
+    /// `SetSlotAttr` entries.
+    PolySetAttr(Box<PolyAttrCacheEntry>),
+    /// Too many classes (or an unsupported shape change) seen at this site.
+    /// Every execution takes the slow path.  After `cooldown` further
+    /// slow-path misses the site watches the next misses (`watched` counts
+    /// them, `seen` holds up to two receiver class addresses, `0` = none);
+    /// if [`ATTR_CACHE_RESPECIALIZE_WINDOW`] of them come from at most two
+    /// classes it re-specializes from scratch, otherwise the cooldown restarts
+    /// (#3674).  The addresses only steer this heuristic; no hit trusts them.
+    Megamorphic {
+        cooldown: std::cell::Cell<u16>,
+        watched: std::cell::Cell<u8>,
+        seen: [std::cell::Cell<usize>; 2],
+    },
+}
+
+/// The receiver kind a monomorphic [`AttrCacheEntry`] was filled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrCacheReceiver {
+    Instance,
+    Class,
 }
 
 impl AttrCacheEntry {
+    /// A fresh `Megamorphic` entry with a full re-specialization cooldown.
+    #[inline]
+    pub(crate) fn megamorphic() -> Self {
+        Self::Megamorphic {
+            cooldown: std::cell::Cell::new(ATTR_CACHE_RESPECIALIZE_COOLDOWN),
+            watched: std::cell::Cell::new(0),
+            seen: [std::cell::Cell::new(0), std::cell::Cell::new(0)],
+        }
+    }
+
+    /// Called once per slow-path miss before any refill work.  Returns `true`
+    /// when the site must stay as it is: `Uncacheable` always, `Megamorphic`
+    /// until its cooldown has run out and a full re-specialization window has
+    /// seen at most two receiver classes.  `receiver` yields a non-zero
+    /// identity for the missing receiver's class and is only called while the
+    /// window is open.  On `false` the cooldown is re-armed, so an
+    /// unsuccessful refill waits another full cooldown.
+    #[inline]
+    pub(crate) fn tick_skip_refill(&self, receiver: impl FnOnce() -> usize) -> bool {
+        let Self::Megamorphic {
+            cooldown,
+            watched,
+            seen,
+        } = self
+        else {
+            return matches!(self, Self::Uncacheable);
+        };
+        let left = cooldown.get();
+        if left != 0 {
+            cooldown.set(left - 1);
+            return true;
+        }
+        let class = receiver();
+        let count = watched.get();
+        if count == 0 {
+            seen[0].set(class);
+            seen[1].set(0);
+        } else if class != seen[0].get() && class != seen[1].get() {
+            if seen[1].get() != 0 {
+                // A third class inside the window: still megamorphic.
+                watched.set(0);
+                cooldown.set(ATTR_CACHE_RESPECIALIZE_COOLDOWN);
+                return true;
+            }
+            seen[1].set(class);
+        }
+        if count + 1 < ATTR_CACHE_RESPECIALIZE_WINDOW {
+            watched.set(count + 1);
+            return true;
+        }
+        watched.set(0);
+        cooldown.set(ATTR_CACHE_RESPECIALIZE_COOLDOWN);
+        false
+    }
+
+    /// Weak class identity and receiver kind of a monomorphic entry.
+    pub(crate) fn mono_class(
+        &self,
+    ) -> Option<(
+        &std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+        AttrCacheReceiver,
+    )> {
+        use AttrCacheReceiver::{Class, Instance};
+        Some(match self {
+            Self::ClassAttr(entry) => (&entry.class_ptr, Instance),
+            Self::InstanceAttr { class_ptr, .. } | Self::SetInstanceAttr { class_ptr, .. } => {
+                (class_ptr, Instance)
+            }
+            Self::SlotAttr(entry) | Self::SetSlotAttr(entry) => (&entry.class_ptr, Instance),
+            Self::PropertyGet(entry) => (&entry.class_ptr, Instance),
+            Self::TupleItem(entry) => (&entry.class_ptr, Instance),
+            Self::NativeClassMethod(entry) => (&entry.class_ptr, Class),
+            Self::ClassObjAttr(entry) => (&entry.class_ptr, Class),
+            Self::Empty
+            | Self::Uncacheable
+            | Self::PolyAttr(_)
+            | Self::PolySetAttr(_)
+            | Self::Megamorphic { .. } => return None,
+        })
+    }
+
+    /// The polymorphic shape equivalent to this monomorphic instance-dict or
+    /// slot entry (read entries for `write == false`, write entries for
+    /// `write == true`); `None` for every other entry.
+    pub(crate) fn poly_shape(&self, write: bool) -> Option<PolyAttrShape> {
+        let (class_ptr, class_version, epoch, storage) = match (self, write) {
+            (
+                Self::InstanceAttr {
+                    class_ptr,
+                    class_version,
+                    epoch,
+                    index_hint,
+                },
+                false,
+            )
+            | (
+                Self::SetInstanceAttr {
+                    class_ptr,
+                    class_version,
+                    epoch,
+                    index_hint,
+                },
+                true,
+            ) => (
+                class_ptr,
+                *class_version,
+                *epoch,
+                PolyAttrStorage::Dict(index_hint.clone()),
+            ),
+            (Self::SlotAttr(entry), false) | (Self::SetSlotAttr(entry), true) => (
+                &entry.class_ptr,
+                entry.class_version,
+                entry.epoch,
+                PolyAttrStorage::Slot(entry.slot_id),
+            ),
+            _ => return None,
+        };
+        Some(PolyAttrShape {
+            class_ptr: class_ptr.clone(),
+            class_version,
+            epoch,
+            storage,
+        })
+    }
+
+    /// Two-class entry from two shapes of distinct classes.
+    pub(crate) fn poly(write: bool, first: PolyAttrShape, second: PolyAttrShape) -> Self {
+        let entry = Box::new(PolyAttrCacheEntry {
+            shapes: [first, second],
+        });
+        if write {
+            Self::PolySetAttr(entry)
+        } else {
+            Self::PolyAttr(entry)
+        }
+    }
+
     pub(crate) fn class_attr(
         class: &std::rc::Rc<std::cell::RefCell<pyrust_core::PyClass>>,
         class_version: u64,
@@ -373,7 +618,34 @@ impl std::fmt::Debug for AttrCacheEntry {
                     entry.epoch
                 )
             }
-            AttrCacheEntry::Megamorphic => write!(f, "Megamorphic"),
+            AttrCacheEntry::PolyAttr(entry) | AttrCacheEntry::PolySetAttr(entry) => {
+                let kind = if matches!(self, AttrCacheEntry::PolyAttr(_)) {
+                    "PolyAttr"
+                } else {
+                    "PolySetAttr"
+                };
+                let [a, b] = &entry.shapes;
+                write!(
+                    f,
+                    "{kind}([{:?}, v{}, e{}], [{:?}, v{}, e{}])",
+                    a.class_ptr.as_ptr(),
+                    a.class_version,
+                    a.epoch,
+                    b.class_ptr.as_ptr(),
+                    b.class_version,
+                    b.epoch
+                )
+            }
+            AttrCacheEntry::Megamorphic {
+                cooldown, watched, ..
+            } => {
+                write!(
+                    f,
+                    "Megamorphic(cooldown {}, watched {})",
+                    cooldown.get(),
+                    watched.get()
+                )
+            }
         }
     }
 }
