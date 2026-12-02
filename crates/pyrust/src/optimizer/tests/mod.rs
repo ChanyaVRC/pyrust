@@ -40,6 +40,7 @@ fn compile_script_with_linenos_for_test(src: &str, stmt_linenos: &[u32]) -> FnCo
 
 // ── pass_binop_const_fusion ───────────────────────────────────────────────
 
+mod backedge_threading;
 mod binding_safety;
 mod cleanup;
 mod concat_and_loop_inversion;

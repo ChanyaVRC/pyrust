@@ -55,6 +55,29 @@ fn find_int_loop_candidates(
     let mut candidates: Vec<IntLoopCandidate> = Vec::new();
     let mut h = 0usize;
 
+    // Conditional back-edges by loop head: the last conditional jump that
+    // returns to each index.  A head with no separate header test is a
+    // bottom-tested loop candidate.
+    let mut bottom_tested_backs: HashMap<usize, usize> = HashMap::new();
+    for (b, insn) in insns.iter().enumerate() {
+        if matches!(
+            insn,
+            Insn::CmpJumpIfFalse(..)
+                | Insn::CmpJumpIfTrue(..)
+                | Insn::CmpJumpIfFalseConst(..)
+                | Insn::CmpJumpIfTrueConst(..)
+                | Insn::JumpIfFalse(..)
+                | Insn::JumpIfTrue(..)
+        ) && let Some(off) = insn_jump_off(insn)
+            && off < 0
+        {
+            let target = b as i64 + 1 + i64::from(off);
+            if target >= 0 {
+                bottom_tested_backs.insert(target as usize, b);
+            }
+        }
+    }
+
     while h < n {
         // Header: forward conditional jump (inverted while), ForIter
         // (for-range), or the `len(seq)` call triple that precedes a
@@ -102,37 +125,68 @@ fn find_int_loop_candidates(
                     }
                 }
             }
-            _ => {
-                h += 1;
-                continue;
-            }
+            _ => match bottom_tested_backs.get(&h) {
+                Some(&b) if b > h => (IntLoopCandidateKind::BottomTested, h, b - h),
+                _ => {
+                    h += 1;
+                    continue;
+                }
+            },
         };
-        let back = hdr + k;
-        if back >= n || back - h > INT_LOOP_MAX_REGION {
-            h += 1;
-            continue;
-        }
+        let (mut kind, mut hdr, mut k) = (kind, hdr, k);
         // Back-edge: an inverted while re-checks its condition at the body
         // end (the shape produced by `pass_loop_inversion`); a for-range
         // returns to its ForIter, and a `len` header to its `LoadGlobal`, with
-        // an unconditional Jump.
-        let back_targets_body = match (&kind, &insns[back]) {
-            (
-                IntLoopCandidateKind::Inverted,
-                Insn::CmpJumpIfFalse(_, _, _, kb)
-                | Insn::CmpJumpIfTrue(_, _, _, kb)
-                | Insn::CmpJumpIfFalseConst(_, _, _, kb)
-                | Insn::CmpJumpIfTrueConst(_, _, _, kb)
-                | Insn::JumpIfFalse(_, kb)
-                | Insn::JumpIfTrue(_, kb),
-            ) => *kb == -(k as i32),
-            (IntLoopCandidateKind::ForIter { .. }, Insn::Jump(kb)) => *kb == -(k as i32 + 1),
-            (IntLoopCandidateKind::LenHeaderWhile { .. }, Insn::Jump(kb)) => {
-                (back as i64 + 1 + i64::from(*kb)) == h as i64
+        // an unconditional Jump.  A bottom-tested loop closes with a
+        // conditional jump straight back to its first instruction.
+        let back_targets_body = |kind: &IntLoopCandidateKind, hdr: usize, k: usize| {
+            let back = hdr + k;
+            match (kind, insns.get(back)) {
+                (
+                    IntLoopCandidateKind::Inverted,
+                    Some(
+                        Insn::CmpJumpIfFalse(_, _, _, kb)
+                        | Insn::CmpJumpIfTrue(_, _, _, kb)
+                        | Insn::CmpJumpIfFalseConst(_, _, _, kb)
+                        | Insn::CmpJumpIfTrueConst(_, _, _, kb)
+                        | Insn::JumpIfFalse(_, kb)
+                        | Insn::JumpIfTrue(_, kb),
+                    ),
+                ) => *kb == -(k as i32),
+                (
+                    IntLoopCandidateKind::BottomTested,
+                    Some(
+                        Insn::CmpJumpIfFalse(_, _, _, kb)
+                        | Insn::CmpJumpIfTrue(_, _, _, kb)
+                        | Insn::CmpJumpIfFalseConst(_, _, _, kb)
+                        | Insn::CmpJumpIfTrueConst(_, _, _, kb)
+                        | Insn::JumpIfFalse(_, kb)
+                        | Insn::JumpIfTrue(_, kb),
+                    ),
+                ) => *kb == -(k as i32 + 1),
+                (IntLoopCandidateKind::ForIter { .. }, Some(Insn::Jump(kb))) => {
+                    *kb == -(k as i32 + 1)
+                }
+                (IntLoopCandidateKind::LenHeaderWhile { .. }, Some(Insn::Jump(kb))) => {
+                    (back as i64 + 1 + i64::from(*kb)) == h as i64
+                }
+                _ => false,
             }
-            _ => false,
         };
-        if !back_targets_body {
+        // A head whose first instruction merely looks like a loop header (a
+        // forward conditional inside the body) may still close a
+        // bottom-tested loop.
+        if !back_targets_body(&kind, hdr, k)
+            && !matches!(kind, IntLoopCandidateKind::BottomTested)
+            && let Some(&b) = bottom_tested_backs.get(&h)
+            && b > h
+        {
+            kind = IntLoopCandidateKind::BottomTested;
+            hdr = h;
+            k = b - h;
+        }
+        let back = hdr + k;
+        if back >= n || back - h > INT_LOOP_MAX_REGION || !back_targets_body(&kind, hdr, k) {
             h += 1;
             continue;
         }
@@ -149,7 +203,9 @@ fn find_int_loop_candidates(
         let mut eligible = true;
         let len_seq = match kind {
             IntLoopCandidateKind::LenHeaderWhile { seq, .. } => Some(seq),
-            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::ForIter { .. } => None,
+            IntLoopCandidateKind::Inverted
+            | IntLoopCandidateKind::BottomTested
+            | IntLoopCandidateKind::ForIter { .. } => None,
         };
         let mut len_header_is_non_mutating = true;
         // Old indices of `GetItem`s the fast copy may run as the deopting
@@ -159,7 +215,17 @@ fn find_int_loop_candidates(
             // The ForIter header is not in the body whitelist; the runtime
             // iterator-slot guard owns its semantics.
             IntLoopCandidateKind::ForIter { .. } => h + 1,
-            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::LenHeaderWhile { .. } => hdr,
+            IntLoopCandidateKind::Inverted
+            | IntLoopCandidateKind::BottomTested
+            | IntLoopCandidateKind::LenHeaderWhile { .. } => hdr,
+        };
+        // The index whose conditional is the loop's entry test.  A bottom-tested
+        // loop has none: its first instruction is ordinary body code, so any
+        // branch there is interior control flow.
+        let header_test = if matches!(kind, IntLoopCandidateKind::BottomTested) {
+            usize::MAX
+        } else {
+            hdr
         };
         for i in walk_start..=back {
             let Some(policy) = classify_int_loop_region_insn(&insns[i]) else {
@@ -212,12 +278,12 @@ fn find_int_loop_candidates(
                     let continue_edge =
                         offset < 0 && (i as i64 + 1 + i64::from(offset)) == h as i64;
                     if !int_loop_cmp_op(&op)
-                        || (i != hdr && i != back && offset < 0 && !continue_edge)
+                        || (i != header_test && i != back && offset < 0 && !continue_edge)
                     {
                         eligible = false;
                         break;
                     }
-                    has_interior_control_flow |= i != hdr && i != back;
+                    has_interior_control_flow |= i != header_test && i != back;
                     guard(lhs, &mut guards);
                     guard(rhs, &mut guards);
                 }
@@ -231,22 +297,22 @@ fn find_int_loop_candidates(
                         offset < 0 && (i as i64 + 1 + i64::from(offset)) == h as i64;
                     if !int_loop_cmp_op(&op)
                         || !int_loop_const_is_int(consts, idx)
-                        || (i != hdr && i != back && offset < 0 && !continue_edge)
+                        || (i != header_test && i != back && offset < 0 && !continue_edge)
                     {
                         eligible = false;
                         break;
                     }
-                    has_interior_control_flow |= i != hdr && i != back;
+                    has_interior_control_flow |= i != header_test && i != back;
                     guard(lhs, &mut guards);
                 }
                 IntLoopRegionInsn::Truthiness { reg, offset } => {
                     let continue_edge =
                         offset < 0 && (i as i64 + 1 + i64::from(offset)) == h as i64;
-                    if i != hdr && i != back && offset < 0 && !continue_edge {
+                    if i != header_test && i != back && offset < 0 && !continue_edge {
                         eligible = false;
                         break;
                     }
-                    has_interior_control_flow |= i != hdr && i != back;
+                    has_interior_control_flow |= i != header_test && i != back;
                     guard(reg, &mut guards);
                 }
                 IntLoopRegionInsn::Jump { offset } => {
@@ -261,7 +327,7 @@ fn find_int_loop_candidates(
                         eligible = false;
                         break;
                     }
-                    has_interior_control_flow |= i != hdr && i != back;
+                    has_interior_control_flow |= i != header_test && i != back;
                 }
                 IntLoopRegionInsn::Subscript { dst, obj, idx } => {
                     // Admitted through a mid-loop side exit: the fast copy runs
@@ -478,7 +544,9 @@ fn find_int_loop_candidates(
             *num_regs += 1;
         }
         let mut variants = match kind {
-            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::LenHeaderWhile { .. } => {
+            IntLoopCandidateKind::Inverted
+            | IntLoopCandidateKind::BottomTested
+            | IntLoopCandidateKind::LenHeaderWhile { .. } => {
                 vec![IntLoopFastVariant::Plain]
             }
             IntLoopCandidateKind::ForIter { .. } if has_interior_control_flow => {
@@ -492,7 +560,9 @@ fn find_int_loop_candidates(
             IntLoopCandidateKind::ForIter { slot } => {
                 closed_form_for(insns, consts, names, reaching_const_reads, h, back, slot)
             }
-            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::LenHeaderWhile { .. } => None,
+            IntLoopCandidateKind::Inverted
+            | IntLoopCandidateKind::BottomTested
+            | IntLoopCandidateKind::LenHeaderWhile { .. } => None,
         };
         if closed_form.is_some() {
             variants.insert(0, IntLoopFastVariant::ClosedForm);

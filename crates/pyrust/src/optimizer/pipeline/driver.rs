@@ -79,6 +79,9 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     let insns = pass_cross_jump(insns, &pre_cj_linenos, &pre_cj_cols);
     let insns = pass_copy_prop(insns, &mut descs, num_locals);
     let insns = pass_dead_store_elim(insns, &descs, num_locals);
+    // Close `while True:` loops with a top or bottom `break` test with a single
+    // conditional back-edge so they match the inverted-loop shape (#3676).
+    let insns = pass_thread_loop_exit_backedges(insns);
     let insns = pass_loop_inversion(insns);
     let insns = pass_trivial_nop(insns);
     // Runs last among the shape passes: the guarded out-of-line loop copies it
