@@ -15,6 +15,62 @@ fn loop_advance_result(result: Result<Value>) -> LoopIteratorAdvance {
     }
 }
 
+/// Resolve `class.__next__` for a `for` loop's user-class iterator through
+/// the loop slot's one-entry cache, refilling it on a miss (first step, or a
+/// class mutated since: `It.__next__ = ...` bumps its version).
+#[inline]
+fn resolve_loop_next_method(
+    class: &Rc<RefCell<pyrust_core::PyClass>>,
+    cached_next: &mut Option<Box<IterNextCacheEntry>>,
+) -> Option<Value> {
+    let class_version = class.borrow().mutation_version.get();
+    if let Some(entry) = cached_next.as_deref()
+        && entry
+            .class
+            .upgrade()
+            .is_some_and(|cached| Rc::ptr_eq(&cached, class))
+        && pyrust_core::class_cache_stamp_matches(class_version, entry.class_version, entry.epoch)
+    {
+        return entry.method.clone();
+    }
+    let method = lookup_class_attr(class, "__next__");
+    *cached_next = pyrust_core::class_cache_stamp(class_version).map(|(class_version, epoch)| {
+        Box::new(IterNextCacheEntry {
+            class: Rc::downgrade(class),
+            class_version,
+            epoch,
+            method: method.clone(),
+        })
+    });
+    method
+}
+
+/// The plain Python function a `for` loop over the user-class instance
+/// `iterator` would call as `__next__(iterator)`, or `None` when the iterator
+/// is not a Python-class instance or its `__next__` is anything else (a
+/// classmethod / staticmethod, a builtin, any other callable, or missing).
+///
+/// Lets `Insn::ForIter` run that `__next__` as a trampolined frame (#3682)
+/// instead of a nested native VM entry; every `None` keeps the generic
+/// [`Interpreter::advance_loop_iterator`] dispatch, which consults the same
+/// cache.
+pub(crate) fn loop_iterator_plain_next(
+    iterator: &Value,
+    cached_next: &mut Option<Box<IterNextCacheEntry>>,
+) -> Option<Rc<pyrust_core::UserFunction>> {
+    let ValueKind::PyInstance(instance) = iterator.kind() else {
+        return None;
+    };
+    let class = Rc::clone(&instance.borrow().class);
+    let method = resolve_loop_next_method(&class, cached_next)?;
+    match method.kind() {
+        ValueKind::UserFunction(f) if f.kind == pyrust_core::UserFunctionKind::Regular => {
+            Some(Rc::clone(f))
+        }
+        _ => None,
+    }
+}
+
 impl Interpreter {
     /// Advance an iterator stored in `IterState::UserDefined`.
     ///
@@ -52,37 +108,7 @@ impl Interpreter {
             ValueKind::PyInstance(instance) => {
                 let instance = Rc::clone(instance);
                 let class = Rc::clone(&instance.borrow().class);
-                let class_version = class.borrow().mutation_version.get();
-                let method = match cached_next.as_deref() {
-                    Some(entry)
-                        if entry
-                            .class
-                            .upgrade()
-                            .is_some_and(|cached| Rc::ptr_eq(&cached, &class))
-                            && pyrust_core::class_cache_stamp_matches(
-                                class_version,
-                                entry.class_version,
-                                entry.epoch,
-                            ) =>
-                    {
-                        entry.method.clone()
-                    }
-                    _ => {
-                        let method = lookup_class_attr(&class, "__next__");
-                        *cached_next = pyrust_core::class_cache_stamp(class_version).map(
-                            |(class_version, epoch)| {
-                                Box::new(IterNextCacheEntry {
-                                    class: Rc::downgrade(&class),
-                                    class_version,
-                                    epoch,
-                                    method: method.clone(),
-                                })
-                            },
-                        );
-                        method
-                    }
-                };
-                match method {
+                match resolve_loop_next_method(&class, cached_next) {
                     Some(method) => loop_advance_result(invoke_class_method(
                         self,
                         method,

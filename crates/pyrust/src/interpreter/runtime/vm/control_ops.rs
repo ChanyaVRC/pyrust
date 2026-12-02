@@ -48,7 +48,28 @@ fn vm_cell_unbound_err(code: &crate::bytecode::FnCode, cell_idx: u16) -> PyError
 enum ForIterUserOutcome {
     Item(Value),
     Exhausted,
+    /// Step the loop by switching the dispatch loop into a new frame.
+    Enter(ForIterFrame),
+}
+
+/// Frame a `for` loop step switches the dispatch loop into.
+enum ForIterFrame {
+    /// The driven generator's own frame (#2253).
     DriveGenerator(Rc<GeneratorCell>),
+    /// This plain Python function, the `__next__` of the Python-class
+    /// iterator in the loop slot, called on the trampoline (#3682).
+    PlainNext(Rc<pyrust_core::UserFunction>),
+}
+
+/// A `for` loop's `__next__` raised `StopIteration`: the loop ends and the
+/// exception is dropped unseen, together with the traceback frames its unwind
+/// recorded through Python frames, which would otherwise leak into the next
+/// unrelated exception's traceback (#3682), as a catching handler resets them.
+#[cold]
+fn for_iter_exhausted(error: PyError) -> ForIterUserOutcome {
+    drop(error);
+    pyrust_core::reset_captured_error_frames();
+    ForIterUserOutcome::Exhausted
 }
 
 /// Outcome of advancing a `yield from` sub-iterator by one step.
@@ -60,6 +81,11 @@ enum YieldFromStep {
 impl Interpreter {
     /// Cold fallback for `Insn::ForIter` when the slot holds a user-defined
     /// iterator or drivable generator.
+    ///
+    /// A Python-class iterator whose `__next__` is a plain Python function is
+    /// handed back as [`ForIterFrame::PlainNext`] to run on the call
+    /// trampoline (#3682); everything else (and every step while tracing or
+    /// profiling) takes the generic dispatch here, as before.
     #[inline(never)]
     fn exec_for_iter_user(
         &mut self,
@@ -72,17 +98,33 @@ impl Interpreter {
         if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
             return match self.call_next(iterator, None) {
                 Ok(value) => Ok(ForIterUserOutcome::Item(value)),
-                Err(error) if is_stop_iteration_error(&error) => Ok(ForIterUserOutcome::Exhausted),
+                Err(error) if is_stop_iteration_error(&error) => Ok(for_iter_exhausted(error)),
                 Err(error) => Err(error),
             };
         }
+        if let Some(function) =
+            crate::interpreter::iteration::loop_iterator_plain_next(iterator, cached_next)
+        {
+            return Ok(ForIterUserOutcome::Enter(ForIterFrame::PlainNext(function)));
+        }
+        self.exec_for_iter_generic(iterator, cached_next)
+    }
+
+    /// Advance a `for` loop's user-defined iterator through the generic
+    /// `__next__` dispatch (a nested native call for a Python `__next__`).
+    #[inline(always)]
+    fn exec_for_iter_generic(
+        &mut self,
+        iterator: &Value,
+        cached_next: &mut Option<Box<crate::interpreter::iteration::IterNextCacheEntry>>,
+    ) -> Result<ForIterUserOutcome> {
         match self.advance_loop_iterator(iterator, cached_next) {
-            LoopIteratorAdvance::DriveGenerator(state) => {
-                Ok(ForIterUserOutcome::DriveGenerator(state))
-            }
+            LoopIteratorAdvance::DriveGenerator(state) => Ok(ForIterUserOutcome::Enter(
+                ForIterFrame::DriveGenerator(state),
+            )),
             LoopIteratorAdvance::Item(value) => Ok(ForIterUserOutcome::Item(value)),
             LoopIteratorAdvance::Error(error) if is_stop_iteration_error(&error) => {
-                Ok(ForIterUserOutcome::Exhausted)
+                Ok(for_iter_exhausted(error))
             }
             LoopIteratorAdvance::Error(error) => Err(error),
             LoopIteratorAdvance::NotIterator => Err(pyrust_core::type_err!(
@@ -90,6 +132,84 @@ impl Interpreter {
                 value_type_name_str(iterator),
             )),
         }
+    }
+
+    /// Switch the dispatch loop into the frame a `for` loop step needs:
+    /// the driven generator, or the trampolined `__next__`. Inlined into the
+    /// `ForIter` arm so it keeps a single frame-switch tail for both.
+    #[inline(always)]
+    fn vm_enter_for_iter_frame(
+        &mut self,
+        frame: ForIterFrame,
+        dst: crate::bytecode::Reg,
+        slot: u8,
+        exit_pc: usize,
+        st: &mut UnwindState,
+    ) -> Result<()> {
+        match frame {
+            ForIterFrame::DriveGenerator(state) => self.vm_enter_gen_drive(state, dst, exit_pc, st),
+            ForIterFrame::PlainNext(function) => {
+                self.exec_for_iter_plain_next(dst, slot, exit_pc, function, st)
+            }
+        }
+    }
+
+    /// Step the `for` loop whose `ForIter` (just before `*st.pc`, loop exit
+    /// at `exit_pc`) iterates over a Python-class instance in loop slot
+    /// `slot` whose `__next__` is the plain Python `function` (#3682).
+    ///
+    /// Runs `function(iterator)` on the call trampoline as a frame flagged
+    /// [`TRAMP_DST_FOR_ITER_NEXT`]: its return stores the item into `dst` and
+    /// continues into the loop body, and a `StopIteration` unwinding out of
+    /// it jumps to the loop exit (see [`Self::vm_unwind_error`]). A nested
+    /// native VM entry per step cost several times the loop body. When the
+    /// trampoline declines (a dynamic handler stack, a full arena, an
+    /// ineligible signature) the step runs through the generic dispatch, and
+    /// its item or exhaustion is applied here, so the caller only ever
+    /// continues the dispatch loop.
+    #[inline(never)]
+    fn exec_for_iter_plain_next(
+        &mut self,
+        dst: crate::bytecode::Reg,
+        slot: u8,
+        exit_pc: usize,
+        function: Rc<pyrust_core::UserFunction>,
+        st: &mut UnwindState,
+    ) -> Result<()> {
+        let slot = slot as usize;
+        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
+            unreachable!("only user iterators bypass the fast-state step");
+        };
+        debug_assert_eq!(dst & TRAMP_DST_SPECIAL_RETURN, 0);
+        let recv = iterator.clone();
+        match self.vm_tramp_try_method(dst | TRAMP_DST_FOR_ITER_NEXT, &function, recv, 0, 0, st)? {
+            TrampEnter::Entered => {
+                // Route a loop-free `__next__`'s return off the plain path
+                // too, so the flag is stripped from `dst`.
+                if let Some(frame) = self.tramp_stack.last_mut()
+                    && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
+                {
+                    frame.parked_iter_slots = SPECIAL_RETURN_NO_PARKED_ITER_SLOTS;
+                }
+                return Ok(());
+            }
+            TrampEnter::Fallback(()) => {}
+            // The recursion limit, raised at the `ForIter` as the native
+            // `__next__` call would have raised it.
+            TrampEnter::UnwindErr(error) | TrampEnter::VmErr(error) => return Err(error),
+        }
+        drop(function);
+        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
+            unreachable!("the trampoline declined without touching the slot");
+        };
+        match self.exec_for_iter_generic(iterator, &mut st.iter_next_cache[slot])? {
+            ForIterUserOutcome::Item(value) => st.regs[dst as usize] = value,
+            ForIterUserOutcome::Exhausted => *st.pc = exit_pc,
+            ForIterUserOutcome::Enter(_) => {
+                unreachable!("a Python-class instance is never a driven generator")
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
