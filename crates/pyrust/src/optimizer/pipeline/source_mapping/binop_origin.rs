@@ -104,7 +104,59 @@ fn build_binop_derived_origin(
     {
         binop_derived_origin.clear();
     }
+    adopt_origin_for_duplicated_back_edge_tests(origin_new_insns, &mut binop_derived_origin);
     binop_derived_origin
+}
+
+/// Operands of a comparison-fused jump, ignoring its branch sense and offset.
+fn cmp_jump_test_operands(insn: &Insn) -> Option<(u32, crate::ast::BinaryOp, bool, u32)> {
+    match *insn {
+        Insn::CmpJumpIfFalse(a, op, b, _) | Insn::CmpJumpIfTrue(a, op, b, _) => {
+            Some((a, op, false, b))
+        }
+        Insn::CmpJumpIfFalseConst(a, op, c, _) | Insn::CmpJumpIfTrueConst(a, op, c, _) => {
+            Some((a, op, true, u32::from(c)))
+        }
+        _ => None,
+    }
+}
+
+/// A rotated or inverted loop re-runs its header test at the back-edge: the
+/// duplicate has no old counterpart of its own, but it *is* the same source
+/// comparison as the header immediately before its loop-body target, so it
+/// inherits that header's origin (and therefore its line and caret span).
+/// Without this the duplicate would take the running line of the last body
+/// statement, misattributing a comparison that raises on a later iteration.
+fn adopt_origin_for_duplicated_back_edge_tests(
+    new_insns: &[Insn],
+    origin: &mut HashMap<usize, usize>,
+) {
+    if origin.is_empty() {
+        return;
+    }
+    for (i, insn) in new_insns.iter().enumerate() {
+        if origin.contains_key(&i) {
+            continue;
+        }
+        let Some(operands) = cmp_jump_test_operands(insn) else {
+            continue;
+        };
+        let Some(off) = insn_jump_off(insn).filter(|off| *off < 0) else {
+            continue;
+        };
+        let Some(header) = (i as i64 + i64::from(off))
+            .try_into()
+            .ok()
+            .filter(|h: &usize| *h < i)
+        else {
+            continue;
+        };
+        if cmp_jump_test_operands(&new_insns[header]) == Some(operands)
+            && let Some(&old_i) = origin.get(&header)
+        {
+            origin.insert(i, old_i);
+        }
+    }
 }
 
 fn build_old_binop_infos(old_insns: &[Insn], old_binop_positions: &[usize]) -> Vec<OldBinOpInfo> {

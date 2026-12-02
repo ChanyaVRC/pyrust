@@ -13,6 +13,8 @@
 //
 // Supported shapes:
 // - Inverted while loops (`CmpJump*` / `JumpIf*` header + matching back-edge).
+// - Bottom-tested loops (`while True: body; if c: break`): the body opens the
+//   region and a conditional back-edge returns to its first instruction.
 // - `for … in range(…)` (int-range cursor) and `for … in <list|tuple>`
 //   (indexed-seq cursor with per-iteration `JumpIfNotInt` side exits).
 // - Straight-line linear accumulations over constant `range(…)` folded into a
@@ -195,6 +197,12 @@ fn classify_int_loop_region_insn(insn: &Insn) -> Option<IntLoopRegionInsn> {
 enum IntLoopCandidateKind {
     /// Inverted while loop: conditional header, conditional back-edge.
     Inverted,
+    /// Bottom-tested loop with no separate header: the region opens with the
+    /// first body instruction and closes with a conditional back-edge to it
+    /// (`while True: body; if c: break` once its `break` test was threaded
+    /// into the back-edge).  Every iteration re-enters the head, so no exit
+    /// is a "first test" whose deferred syncs may be skipped.
+    BottomTested,
     /// `for … in <iterable>`: `ForIter` header, unconditional back-edge;
     /// the guard block additionally checks the iterator slot's kind.
     ForIter { slot: u8 },
@@ -277,7 +285,7 @@ impl IntLoopCandidate {
     /// of the per-register `JumpIfNotInt` chain.
     fn shape_guard_len(&self) -> usize {
         match self.kind {
-            IntLoopCandidateKind::Inverted => 0,
+            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::BottomTested => 0,
             IntLoopCandidateKind::ForIter { .. } => 1,
             // `LoadGlobal len` + value guard + native length read.
             IntLoopCandidateKind::LenHeaderWhile { .. } => 3,
