@@ -235,7 +235,7 @@ impl Interpreter {
         // CPython sets the class body's pre-injected `__module__` to the value
         // of the global `__name__` (the compiler emits `__module__ = __name__`).
         // Resolve it from the current module namespace so classes defined inside
-        // `@inject`-backed Python body files (e.g. `doctest_py.py`) report the
+        // dynamically exec'd Python source (e.g. `exec(code, ns)`) report the
         // correct module (`decimal`, …) rather than `__main__`
         // (issue #2801).  A top-level script's module env seeds `__name__` to
         // `"__main__"`, preserving the previous default there.

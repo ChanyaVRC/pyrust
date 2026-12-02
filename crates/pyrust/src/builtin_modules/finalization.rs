@@ -72,7 +72,7 @@ pub(crate) fn prepare_builtin_module(name: &str, interpreter: &mut Interpreter, 
     }
 }
 
-/// Deferred half of `post_load_inject`: run (at most once) the
+/// Deferred half of `post_load_dispatch`: run (at most once) the
 /// initialization step that hook left pending on a built-in module.
 ///
 /// `observed` names the attribute Python code is about to read, rebind or

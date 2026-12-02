@@ -2,7 +2,7 @@
 // transports/protocols, `Runner`, subprocesses, TLS, and task/sync/queue
 // primitives (issues #2281, #3154, #3254).
 //
-// ZERO `@inject`, ZERO `*_py.py` files.
+// No Python-source injection.
 //
 // Reference: <https://docs.python.org/3.12/library/asyncio.html>
 

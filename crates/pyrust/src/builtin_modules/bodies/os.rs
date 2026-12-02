@@ -65,7 +65,7 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     path_protocol::prepare_os_module(interp, module);
 }
 
-/// Post-cache wiring invoked from `builtin_modules/mod.rs::post_load_inject`.
+/// Post-cache wiring invoked from `builtin_modules/mod.rs::post_load_dispatch`.
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,

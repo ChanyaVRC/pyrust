@@ -85,9 +85,9 @@ fn no_python_source_is_injected() {
             );
         }
     }
-    assert!(!bodies.join(["dataclasses", "_py.py"].concat()).exists());
+    assert!(!bodies.join(["dataclasses", "_py", ".py"].concat()).exists());
     let registry = std::fs::read_to_string(bodies.join("../mod.rs")).expect("mod.rs");
-    assert!(!registry.contains(&["dataclasses", " @inject"].concat()));
+    assert!(!registry.contains(&["dataclasses", " @", "inject"].concat()));
 }
 
 #[test]

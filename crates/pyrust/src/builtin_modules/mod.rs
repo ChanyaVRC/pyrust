@@ -30,27 +30,6 @@ pub(crate) mod ssl_engine;
 use crate::builtin_registry::{BuiltinReg, ModuleRegs};
 use crate::value::Value;
 
-/// Publish the `__all__` object created by an injected Python body, if any.
-///
-/// The value itself is shared with the exec namespace so its type, item order,
-/// and identity are preserved.
-fn publish_exec_dunder_all(
-    module: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,
-    exec_ns: &Value,
-) -> crate::error::Result<()> {
-    use pyrust_core::PyKey;
-    let dict = exec_ns.as_dict().ok_or_else(|| {
-        crate::error::PyError::runtime("injected module exec namespace not a dict".into())
-    })?;
-    if let Some(all) = dict.get(&PyKey::str_from("__all__")) {
-        module
-            .borrow_mut()
-            .attrs
-            .insert("__all__".to_string(), all.clone());
-    }
-    Ok(())
-}
-
 /// Declares the set of built-in modules.
 ///
 /// Syntax:
@@ -83,7 +62,7 @@ fn publish_exec_dunder_all(
 /// [`pyrust_builtin_modules!`]. Expanding each entry independently keeps
 /// macro recursion depth O(1) regardless of how many built-in modules exist.
 macro_rules! pyrust_builtin_mod_def {
-    ($(#[cfg($($cfg:tt)*)])* @flat $ident:ident $(@inject)?) => {
+    ($(#[cfg($($cfg:tt)*)])* @flat $ident:ident) => {
         $(#[cfg($($cfg)*)])*
         pub mod $ident {
             pyrust_module_identity!(@flat stringify!($ident));
@@ -91,7 +70,7 @@ macro_rules! pyrust_builtin_mod_def {
             include!(concat!("bodies/", stringify!($ident), ".rs"));
         }
     };
-    ($(#[cfg($($cfg:tt)*)])* $py_name:literal as $ident:ident $(@inject)?) => {
+    ($(#[cfg($($cfg:tt)*)])* $py_name:literal as $ident:ident) => {
         $(#[cfg($($cfg)*)])*
         pub mod $ident {
             pyrust_module_identity!($py_name);
@@ -99,7 +78,7 @@ macro_rules! pyrust_builtin_mod_def {
             include!(concat!("bodies/", stringify!($ident), ".rs"));
         }
     };
-    ($(#[cfg($($cfg:tt)*)])* $ident:ident $(@inject)?) => {
+    ($(#[cfg($($cfg:tt)*)])* $ident:ident) => {
         $(#[cfg($($cfg)*)])*
         pub mod $ident {
             pyrust_module_identity!(stringify!($ident));
@@ -133,29 +112,15 @@ macro_rules! pyrust_builtin_mod_regs {
     };
 }
 
-/// Helper emitting one `post_load_inject` dispatch check for `@inject` modules.
-macro_rules! pyrust_builtin_mod_inject {
-    ($name:expr, $interp:expr, $module:expr, $py_name:expr, $ident:ident @inject) => {
-        if $name == $py_name {
-            let exec_ns = $ident::inject_python_members($interp, $module)?;
-            if let Some(exec_ns) = exec_ns {
-                publish_exec_dunder_all($module, &exec_ns)?;
-            }
-            return Ok(());
-        }
-    };
-    ($name:expr, $interp:expr, $module:expr, $py_name:expr, $ident:ident) => {};
-}
-
 macro_rules! pyrust_builtin_modules {
     (
         $(
             $(#[cfg($($cfg:tt)*)])*
-            $(@ $flat:ident)? $($py_name:literal as)? $ident:ident $(@ $inj:ident)?
+            $(@ $flat:ident)? $($py_name:literal as)? $ident:ident
         ),* $(,)?
     ) => {
         $(
-            pyrust_builtin_mod_def!($(#[cfg($($cfg)*)])* $(@$flat)? $($py_name as)? $ident $(@$inj)?);
+            pyrust_builtin_mod_def!($(#[cfg($($cfg)*)])* $(@$flat)? $($py_name as)? $ident);
         )*
 
         /// One row per module declared here: its Python-level name and its
@@ -255,13 +220,12 @@ macro_rules! pyrust_builtin_modules {
             false
         }
 
-        /// Post-import hook for Python-source modules.  For every `@inject`
-        /// entry this dispatches to that module's `inject_python_members`,
-        /// which exec's its `*_py.py` source onto the freshly imported
-        /// module.  Called once from `env.rs::load_module` immediately after
-        /// the module lands in `module_cache`, replacing the former chain of
-        /// per-module `if name == "X" { … }` blocks.
-        pub(crate) fn post_load_inject(
+        /// Post-import hook dispatcher.  Dispatches to the freshly imported
+        /// module's native `post_load_init` (every stdlib module is 100%
+        /// native Rust; no Python source is ever exec'd onto a module).
+        /// Called once from `env.rs::load_module` immediately after the
+        /// module lands in `module_cache`.
+        pub(crate) fn post_load_dispatch(
             name: &str,
             interp: &mut crate::interpreter::Interpreter,
             module: &std::rc::Rc<std::cell::RefCell<crate::value::PyModule>>,
@@ -286,6 +250,7 @@ macro_rules! pyrust_builtin_modules {
                 return warnings::post_load_init(interp);
             }
             match name {
+                "functools" => return functools::post_load_init(interp, module),
                 "os" => return os::post_load_init(interp, module),
                 "numbers" => return numbers::post_load_init(interp, module),
                 "collections" => return collections::post_load_init(interp, module),
@@ -542,18 +507,6 @@ macro_rules! pyrust_builtin_modules {
             if internal_shims::post_load_init(name, interp, module)? {
                 return Ok(());
             }
-            $(
-                $(#[cfg($($cfg)*)])*
-                {
-                    pyrust_builtin_mod_inject!(
-                        name,
-                        interp,
-                        module,
-                        pyrust_builtin_mod_name!($($py_name as)? $ident),
-                        $ident $(@$inj)?
-                    );
-                }
-            )*
             Ok(())
         }
     };
@@ -676,7 +629,7 @@ pyrust_builtin_modules! {
     os,
     // Generation-bound factory callables and dynamic helper classes are
     // installed after the fresh module enters this Interpreter's import cache.
-    functools @inject,
+    functools,
     // `operator` (issues #2514, #3364): 100% native Rust in `bodies/operator.rs`;
     // dunder aliases, `index` and `__module__` are wired by its
     // `prepare_module` hook, with no Python-source injection.
@@ -713,12 +666,11 @@ pyrust_builtin_modules! {
     warnings,
     // 100% native-Rust Python 3.12 `json` package (issues #2620, #3413): the
     // `JSONEncoder` / `JSONDecoder` / `JSONDecodeError` classes live in
-    // `json.encoder` / `json.decoder` and are re-exported by `post_load_init`
-    // (no `@inject`).
+    // `json.encoder` / `json.decoder` and are re-exported by `post_load_init`.
     json,
     // 100% native-Rust Python 3.12 `asyncio` (issues #2281, #3154, #3254):
     // event loop, streams, transports/protocols, TLS, Runner, subprocesses,
-    // and 26 `asyncio.*` submodules (no `@inject`).
+    // and 26 `asyncio.*` submodules.
     asyncio,
     // `abc` (issues #2612, #3293): native Rust `ABCMeta`, `ABC`,
     // `abstractmethod`, … — no Python source is compiled at import.
@@ -759,7 +711,7 @@ pyrust_builtin_modules! {
     _random,
     // `time` (issue #2787): native clock / sleep functions and the libc-backed
     // calendar conversions; `struct_time` is a native `pyrust_struct_seq!`
-    // type (issue #3307) — no `@inject` Python body.
+    // type (issue #3307) — no Python body.
     time,
     // `textwrap` (issues #2786, #3488): 100% native Rust in `textwrap.rs`
     // (+ `textwrap/`) — `TextWrapper`, `wrap`, `fill`, `shorten`, `dedent`,
@@ -794,7 +746,6 @@ pyrust_builtin_modules! {
     // `localcontext`, the `ROUND_*` constants and the `DecimalException`
     // hierarchy with the surface of CPython's C `_decimal`; `post_load_init`
     // builds `DecimalTuple`, the template contexts and the context variable.
-    // No `@inject`.
     decimal,
     // `fractions` (issues #2810, #3412): 100% native Rust in
     // `bodies/fractions.rs` — the `Fraction` rational-number class over
@@ -880,7 +831,7 @@ pyrust_builtin_modules! {
     // `argparse` (issues #3150, #3670): 100% native Rust port of CPython 3.12.3's
     // `Lib/argparse.py` (`ArgumentParser`, `Namespace`, `Action`,
     // `BooleanOptionalAction`, `FileType`, help formatters, groups, subparsers,
-    // …) in `argparse.rs` (+ `argparse/`), with no `@inject`.
+    // …) in `argparse.rs` (+ `argparse/`).
     argparse,
     // `urllib` (`urllib.parse`, `urllib.response`, `urllib.error`,
     // `urllib.request`) (issues #3149, #3223): RFC 3986 URL parsing/quoting,
@@ -909,14 +860,14 @@ pyrust_builtin_modules! {
     // `LoggerAdapter`, `LogRecord`, `Handler`/`StreamHandler`/`FileHandler`/
     // `NullHandler`/`lastResort`, `Formatter` (`%`, `{`, `$` styles)/
     // `BufferingFormatter`, `Filter`, `basicConfig`, and `captureWarnings`
-    // in `logging.rs` (+ `logging/`), with no `@inject`.
+    // in `logging.rs` (+ `logging/`).
     logging,
     // `unittest` (issues #3153, #3704): 100% native Rust port of CPython 3.12.3
     // `Lib/unittest/` (`TestCase`, `FunctionTestCase`, `IsolatedAsyncioTestCase`,
     // `BaseTestSuite`, `TestSuite`, `TestLoader`, `defaultTestLoader`,
     // `TestResult`, `TextTestResult`, `TextTestRunner`, `TestProgram` / `main`,
     // skipping/expectedFailure, cleanups, subTest, and `unittest.*` submodules)
-    // in `unittest.rs` (+ `unittest/`), with no `@inject`.
+    // in `unittest.rs` (+ `unittest/`).
     unittest,
     // `cmath` (issue #3185): native complex mathematical functions, constants,
     // and C99 Annex G branch-cut / special-value handling in `cmath.rs`.
@@ -978,14 +929,14 @@ pyrust_builtin_modules! {
     // `Lib/zipfile/` in `zipfile.rs` (+ `zipfile/`) — ZIP_STORED / ZIP_DEFLATED /
     // ZIP_BZIP2 / ZIP_LZMA, ZIP64, traditional PKWARE decryption, streaming
     // `ZipExtFile` / `_ZipWriteFile`, `ZipInfo`, `ZipFile`, `PyZipFile`,
-    // `CompleteDirs`, `FastLookup`, and `Path`. No `@inject`.
+    // `CompleteDirs`, `FastLookup`, and `Path`.
     zipfile,
     // `tarfile` (issues #3186, #3649): 100% native Rust port of CPython 3.12.3's
     // `Lib/tarfile.py` in `tarfile.rs` (+ `tarfile/`) — USTAR / GNU / PAX
     // headers, uncompressed/gz/bz2/xz archives, streaming `_Stream`,
     // `ExFileObject`, PEP 706 extraction filters, `TarInfo`, and `TarFile`;
     // `post_load_init` wires `ExFileObject`'s `io.BufferedIOBase` base,
-    // `TarFile` defaults, `open = TarFile.open`, and `ENCODING`. No `@inject`.
+    // `TarFile` defaults, `open = TarFile.open`, and `ENCODING`.
     tarfile,
     // `subprocess` (issues #3187, #3548): Python 3.12 subprocess management
     // (`Popen`, `CompletedProcess`, `run`, `call`, `check_call`,
@@ -998,14 +949,14 @@ pyrust_builtin_modules! {
     // CPython 3.12.3's `Lib/pickle.py` and `Modules/_pickle.c` (`Pickler`,
     // `Unpickler`, `dump`/`dumps`, `load`/`loads`, `PickleBuffer`, protocols
     // 0-5, byte-exact output); `pickle` re-exports `_pickle` in its
-    // `post_load_init`. No `@inject`.
+    // `post_load_init`.
     _pickle,
     pickle,
     // `importlib`, `importlib.machinery`, `importlib.util`, `importlib.abc`,
     // `importlib.resources` (`.abc`, `.readers`, `.simple`), `importlib.readers`,
     // `importlib.simple`, `importlib.metadata`, and `_frozen_importlib*`
     // (issues #3189, #3244, #3493, #3505). All of them are 100% native
-    // Rust (no `@inject`).
+    // Rust.
     "importlib.machinery" as importlib_machinery,
     "importlib.util" as importlib_util,
     "importlib.resources.abc" as importlib_resources_abc,
@@ -1031,14 +982,14 @@ pyrust_builtin_modules! {
     unicodedata,
     // `codecs` (issues #3203, #3695): 100% native Rust Python 3.12 codec
     // registry, error handlers, BOM constants, incremental/stream/recoder
-    // classes, and standard text + binary/text transform codecs (no `@inject`).
+    // classes, and standard text + binary/text transform codecs.
     codecs,
     // `token` (issues #3204, #3348): 100% native Rust token constants in
     // `token.rs`.  `tokenize` (issues #3204, #3479) is 100% native Rust in
     // `tokenize.rs` on top of the stateful PEP 701 lexer
     // (`tokenize/lexer.rs`); `ast` (issues #3204, #3648) is 100% native Rust in
     // `ast.rs` (+ `ast/`): full Python 3.12 AST parser, class hierarchy,
-    // visitors, literal_eval, and unparser (no `@inject`).
+    // visitors, literal_eval, and unparser.
     token,
     tokenize,
     ast,
@@ -1102,12 +1053,12 @@ pyrust_builtin_modules! {
     // native-Rust `email.*` submodules and `mailbox` (issue #3257).
     // `email.header` (issue #3618) is 100% native Rust in `email_header.rs`.
     // `email._policybase` and `email.policy` (issue #3619) are 100% native Rust
-    // in `email_policybase.rs` and `email_policy.rs` (no `@inject`).
+    // in `email_policybase.rs` and `email_policy.rs`.
     // `email.message` (issue #3620) is 100% native Rust in `email_message.rs`.
     // `email.parser` (issue #3621) is 100% native Rust in `email_parser.rs`.
-    // `email` package root (issue #3622) is 100% native Rust in `email.rs` (no `@inject`).
+    // `email` package root (issue #3622) is 100% native Rust in `email.rs`.
     // `email.utils` and `email._parseaddr` (issue #3610) are 100% native Rust
-    // in `email_utils.rs` and `email_parseaddr.rs` (no `@inject`).
+    // in `email_utils.rs` and `email_parseaddr.rs`.
     "email.errors" as email_errors,
     "email.base64mime" as email_base64mime,
     "email.quoprimime" as email_quoprimime,
@@ -1167,7 +1118,7 @@ pyrust_builtin_modules! {
     xml,
     // `sqlite3` and `sqlite3.dbapi2` (issues #3225, #3647): 100% native-Rust
     // Python 3.12 DB-API 2.0 SQLite interface backed by bundled SQLite
-    // (`rusqlite::ffi`); no `@inject`.
+    // (`rusqlite::ffi`).
     sqlite3,
     "sqlite3.dbapi2" as sqlite3_dbapi2,
     // `unittest.mock` (issues #3222, #3705): 100% native Rust port of
@@ -1182,7 +1133,7 @@ pyrust_builtin_modules! {
     // `UnexpectedException`, `TestResults`, `testmod`, `testfile`,
     // `run_docstring_examples`, `DocTestSuite`, `DocFileSuite`, `DocTestCase`,
     // `SkipDocTestCase`, `DocFileCase`, `script_from_examples`, `testsource`,
-    // `debug*`) in `doctest.rs` (+ `doctest/`), with no `@inject`.
+    // `debug*`) in `doctest.rs` (+ `doctest/`).
     doctest,
     // `timeit`, `opcode`, and `dis` (issue #3227): Python 3.12 benchmarking
     // (`Timer`, `timeit`, `repeat`, `main`; `timeit` is 100% native Rust in
@@ -1200,7 +1151,7 @@ pyrust_builtin_modules! {
     // interactive interpreter and readline-completion stdlib modules.  `cmd`
     // (issues #3228, #3477), `codeop` (issue #3515), `code` (issue #3516) and
     // `rlcompleter` (issue #3598) are 100% native Rust in `cmd.rs`, `codeop.rs`,
-    // `code.rs` and `rlcompleter.rs` (no `@inject`).
+    // `code.rs` and `rlcompleter.rs`.
     codeop,
     code,
     cmd,
@@ -1236,7 +1187,7 @@ pyrust_builtin_modules! {
     // `pkgutil`, `runpy`, and `sysconfig` (issue #3229): Python 3.12 package
     // discovery/resolution utilities, module/script runner, and
     // build/install-scheme configuration interface.  `sysconfig` (issue #3521)
-    // is 100% native Rust in `sysconfig.rs`, with no `@inject`; so is
+    // is 100% native Rust in `sysconfig.rs`; so is
     // `pkgutil` (issue #3596) in `pkgutil.rs` (+ `pkgutil/`) and `runpy` (issue
     // #3597) in `runpy.rs` (+ `runpy/`), whose
     // `post_load_init` binds the module globals.
@@ -1256,7 +1207,7 @@ pyrust_builtin_modules! {
     getopt,
     // `keyword`, `reprlib`, `sched`, `pickletools`, `optparse`, `this`, and
     // `antigravity` (issue #3248): 100% native-Rust Python 3.12 compact stdlib
-    // modules built with PyRust's expanded macro toolkit (no `@inject`).
+    // modules built with PyRust's expanded macro toolkit.
     keyword,
     reprlib,
     sched,
@@ -1277,7 +1228,7 @@ pyrust_builtin_modules! {
     // `bdb`, `pdb`, `_lsprof`, `cProfile`, `profile`, `pstats`, and `trace`
     // (issue #3247): 100% native-Rust Python 3.12 debugging, profiling, and
     // execution-tracing stdlib modules built on PyRust's live `sys.settrace` /
-    // `sys.setprofile` hooks and expanded macro toolkit (no `@inject`).
+    // `sys.setprofile` hooks and expanded macro toolkit.
     bdb,
     pdb,
     _lsprof,
@@ -1286,7 +1237,7 @@ pyrust_builtin_modules! {
     pstats,
     trace,
     // `gc`, `_tracemalloc`, `tracemalloc`, `faulthandler`, and `marshal`
-    // (issue #3246): 100% native-Rust Python 3.12 runtime modules (no `@inject`).
+    // (issue #3246): 100% native-Rust Python 3.12 runtime modules.
     gc,
     _tracemalloc,
     tracemalloc,
@@ -1304,20 +1255,20 @@ pyrust_builtin_modules! {
     _compression,
     _compat_pickle,
     // `ssl` and `_ssl` (issue #3252): 100% native-Rust Python 3.12 TLS/SSL
-    // modules backed by pure-Rust `rustls` (no OpenSSL, no `@inject`).
+    // modules backed by pure-Rust `rustls`.
     ssl,
     _ssl,
     _string,
     _strptime,
     // `pydoc_data`, `pydoc_data.topics`, and `pydoc` (issue #3255): 100%
     // native-Rust Python 3.12 documentation generator and help topic database
-    // built with PyRust's expanded macro toolkit (no `@inject`).
+    // built with PyRust's expanded macro toolkit.
     "pydoc_data.topics" as pydoc_data_topics,
     pydoc_data,
     pydoc,
     // `logging.handlers`, `logging.config`, `json.{scanner,decoder,encoder,tool}`,
     // and `sqlite3.dump` (issue #3251): 100% native-Rust Python 3.12 stdlib
-    // submodules built with PyRust's expanded macro toolkit (no `@inject`).
+    // submodules built with PyRust's expanded macro toolkit.
     "logging.handlers" as logging_handlers,
     "logging.config" as logging_config,
     "json.scanner" as json_scanner,
@@ -1327,7 +1278,7 @@ pyrust_builtin_modules! {
     "sqlite3.dump" as sqlite3_dump,
     // `_symtable`, `symtable`, `py_compile`, `compileall`, `zipimport`, `zipapp`,
     // `modulefinder`, `pyclbr`, and `tabnanny` (issue #3249): 100% native-Rust
-    // Python 3.12 compiler, packaging, and source-analysis modules (no `@inject`).
+    // Python 3.12 compiler, packaging, and source-analysis modules.
     _symtable,
     symtable,
     py_compile,
@@ -1340,7 +1291,7 @@ pyrust_builtin_modules! {
     // `wsgiref` (`.util`, `.headers`, `.handlers`, `.simple_server`,
     // `.validate`, `.types`) and `xmlrpc` (`.client`, `.server`) (issue #3256):
     // 100% native-Rust Python 3.12 web & RPC stdlib modules built with PyRust's
-    // expanded macro toolkit (no `@inject`).
+    // expanded macro toolkit.
     "wsgiref.util" as wsgiref_util,
     "wsgiref.headers" as wsgiref_headers,
     "wsgiref.handlers" as wsgiref_handlers,
@@ -1353,7 +1304,7 @@ pyrust_builtin_modules! {
     xmlrpc,
     // `dbm`, `dbm.dumb`, `shelve`, `plistlib`, and `wave` (issue #3259): 100%
     // native-Rust Python 3.12 persistence and binary format stdlib modules
-    // built with PyRust's expanded macro toolkit (no `@inject`).
+    // built with PyRust's expanded macro toolkit.
     "dbm.dumb" as dbm_dumb,
     dbm,
     shelve,
@@ -1382,7 +1333,7 @@ pyrust_builtin_modules! {
     syslog,
     // `ftplib`, `smtplib`, `poplib`, and `imaplib` (issue #3258): 100% native-Rust
     // Python 3.12 internet protocol client modules built over `socket` and `ssl`
-    // using PyRust's expanded macro toolkit (no `@inject`).
+    // using PyRust's expanded macro toolkit.
     ftplib,
     smtplib,
     poplib,
@@ -1413,7 +1364,7 @@ pyrust_builtin_modules! {
     "concurrent.futures" as concurrent_futures,
     concurrent,
     // `venv` and `ensurepip` (issue #3267): 100% native-Rust Python 3.12
-    // virtual environment creation and pip bootstrapping modules (no `@inject`).
+    // virtual environment creation and pip bootstrapping modules.
     venv,
     "ensurepip.__main__" as ensurepip_main,
     "ensurepip._uninstall" as ensurepip_uninstall,
@@ -1438,7 +1389,7 @@ pyrust_builtin_modules! {
     "curses.textpad" as curses_textpad,
     // `_multiprocessing` and `multiprocessing` package (issue #3264): 100%
     // native-Rust Python 3.12 process spawning/forking, IPC, queues, locks,
-    // shared memory, managers, pools, and `multiprocessing.dummy` (no `@inject`).
+    // shared memory, managers, pools, and `multiprocessing.dummy`.
     _multiprocessing,
     "multiprocessing.util" as multiprocessing_util,
     "multiprocessing.process" as multiprocessing_process,
@@ -1537,6 +1488,8 @@ fn builtin_load_count(name: &str) -> usize {
     BUILTIN_LOAD_COUNTS.with(|counts| counts.borrow().get(name).copied().unwrap_or(0))
 }
 
+#[cfg(test)]
+mod injection_guard_tests;
 #[cfg(test)]
 mod macro_tests;
 

@@ -1,5 +1,5 @@
 // `ast` module — 100% native-Rust Python 3.12.3 implementation (issues #3204,
-// #3648); there is no Python-source injection (`ast_py.py` removed).
+// #3648); there is no Python-source injection.
 //
 // Components:
 // - `ast/parser.rs` + `ast/literals.rs`: Full Python 3.12 recursive-descent

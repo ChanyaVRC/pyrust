@@ -1,8 +1,8 @@
-# Regression guard for issue #2629: the `@inject` post-load dispatcher in
-# `pyrust_builtin_modules!` must inject every Python-source module's members,
-# and the `collections` class-metadata fix-ups (`__module__` /
-# `__class_getitem__`) must survive the move into
-# `collections::inject_python_members`.
+# Regression guard for issue #2629 (reworked for #3707): the native post-load
+# dispatcher in `pyrust_builtin_modules!` must run every module's
+# `post_load_init` hook, and the `collections` class-metadata fix-ups
+# (`__module__` / `__class_getitem__`) must survive it.  `functools` wires its
+# generation-bound callables through the same hook.
 import abc
 import asyncio
 import collections
@@ -13,7 +13,7 @@ import operator
 import string
 import typing
 
-# Each @inject module exposes its Python-source members.
+# Each module's native post-load hook exposes its members.
 print(collections.Counter("aabbbc"))
 print(string.capwords("the quick brown fox"))
 print(operator.mul(6, 7))
@@ -54,7 +54,7 @@ async def _main():
 
 print(asyncio.run(_main()))
 
-# collections class-metadata fix-ups (moved into inject_python_members).
+# collections class-metadata fix-ups (applied by `collections::post_load_init`).
 for cls_name in ["Counter", "OrderedDict", "ChainMap", "UserDict", "UserList", "UserString"]:
     cls = getattr(collections, cls_name)
     print(cls_name, cls.__module__)
