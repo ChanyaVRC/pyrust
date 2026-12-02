@@ -415,6 +415,7 @@ macro_rules! pyrust_builtin_modules {
                 "logging" => return logging::post_load_init(interp, module),
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
+                "unittest" => return unittest::post_load_init(interp, module),
                 "argparse" => return argparse::post_load_init(interp, module),
                 "_pickle" => return _pickle::post_load_init(interp, module),
                 "pickle" => return pickle::post_load_init(interp, module),
@@ -651,6 +652,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| weakref::native_doc(registry_key))
         .or_else(|| argparse::native_doc(registry_key))
         .or_else(|| codecs::native_doc(registry_key))
+        .or_else(|| unittest::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -919,12 +921,13 @@ pyrust_builtin_modules! {
     // `BufferingFormatter`, `Filter`, `basicConfig`, and `captureWarnings`
     // in `logging.rs` (+ `logging/`), with no `@inject`.
     logging,
-    // `unittest` (issue #3153): Python 3.12 unit testing framework (`TestCase`,
-    // `FunctionTestCase`, `IsolatedAsyncioTestCase`, `TestSuite`, `TestLoader`,
-    // `TestResult`, `TextTestResult`, `TextTestRunner`, `TestProgram`/`main`,
+    // `unittest` (issues #3153, #3704): 100% native Rust port of CPython 3.12.3
+    // `Lib/unittest/` (`TestCase`, `FunctionTestCase`, `IsolatedAsyncioTestCase`,
+    // `BaseTestSuite`, `TestSuite`, `TestLoader`, `defaultTestLoader`,
+    // `TestResult`, `TextTestResult`, `TextTestRunner`, `TestProgram` / `main`,
     // skipping/expectedFailure, cleanups, subTest, and `unittest.*` submodules)
-    // injected from `unittest_py.py`.
-    unittest @inject,
+    // in `unittest.rs` (+ `unittest/`), with no `@inject`.
+    unittest,
     // `cmath` (issue #3185): native complex mathematical functions, constants,
     // and C99 Annex G branch-cut / special-value handling in `cmath.rs`.
     cmath,
