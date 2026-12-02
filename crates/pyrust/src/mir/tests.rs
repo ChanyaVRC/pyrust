@@ -1028,3 +1028,41 @@ fn clobbered_loop_target_is_not_coalesced_unsoundly() {
     verify_mir(&mir).unwrap();
     let _ = lower_mir_to_fncode(&mir);
 }
+
+// ── Multi-use loop-carried phi args and chained params (#3677) ───────────────
+
+fn total_moves(insns: &[crate::bytecode::Insn]) -> usize {
+    insns
+        .iter()
+        .filter(|i| matches!(i, crate::bytecode::Insn::Move(..)))
+        .count()
+}
+
+#[test]
+fn multi_use_loop_carried_phi_args_need_no_moves() {
+    for src in [
+        "def f(n):\n    i = 0\n    while True:\n        i += 1\n        if i >= n:\n            break\n    return i\n",
+        "def f(n):\n    i = 0\n    s = 0\n    while i < n:\n        i += 1\n        if i & 1:\n            continue\n        s += i\n    return s\n",
+        "def f(g):\n    s = 0\n    for row in g:\n        for v in row:\n            s += v\n    return s\n",
+        "def f(st):\n    c = 0\n    for ch in st:\n        if ch == 'a':\n            c += 1\n    return c\n",
+    ] {
+        let insns = lowered_insns(src);
+        assert_eq!(total_moves(&insns), 0, "{src}\n{insns:?}");
+    }
+}
+
+#[test]
+fn overwritten_phi_arg_stays_correct_3677() {
+    // The updated value is clobbered / deleted before the back edge, and the
+    // old value is read after the store: the layout must stay verifiable.
+    for src in [
+        "def f(n):\n    i = 0\n    while i < n:\n        old = i\n        i += 1\n        g(old, i)\n    return i\n",
+        "def f(n):\n    i = 0\n    while i < n:\n        i += 1\n        g(i)\n        i += 1\n    return i\n",
+        "def f(n):\n    i = 0\n    while i < n:\n        i += 1\n        if i == 2:\n            del i\n            i = 5\n    return i\n",
+    ] {
+        let mut mir = lower_source_fn(src, "f");
+        run_mir_passes(&mut mir);
+        verify_mir(&mir).unwrap();
+        let _ = lower_mir_to_fncode(&mir);
+    }
+}

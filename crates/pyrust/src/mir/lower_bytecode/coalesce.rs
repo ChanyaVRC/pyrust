@@ -221,14 +221,40 @@ pub(super) fn compute_coalescing(
     //    edge args) directly into canonical `R[r]` when every incoming edge
     //    already writes `StoreLocal { reg: r, val: arg }` and `r` is never
     //    clobbered while the param is live.
+    //
+    //    An incoming arg counts as stored to `r` when it is a `StoreLocal { reg: r }`
+    //    target, or when it is itself a block parameter of the same web that is
+    //    coalesced into `r` (chained params: nested loop headers and `if`/`else`
+    //    joins pass the outer param straight through). Such webs are cyclic
+    //    (`outer <-> inner`), so candidates are chosen optimistically and shrunk
+    //    to a fixpoint. An edge arg is then coalesced into `r` as well when it
+    //    is single-use-stored, or when its defining op is immediately followed
+    //    by `StoreLocal { reg: r }` and `R[r]` stays unclobbered while it is
+    //    live (the multi-use loop-carried `i += 1` shape).
     let mut stored_to_local: Vec<Option<Reg>> = vec![None; nvals];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; nvals];
+    let mut is_param: Vec<bool> = vec![false; nvals];
     for &bb_id in &dom.rpo {
-        for inst in &func.blocks[bb_id.0 as usize].instrs {
+        let bi = bb_id.0 as usize;
+        for &p in &func.blocks[bi].params {
+            is_param[p.0 as usize] = true;
+        }
+        for (ii, inst) in func.blocks[bi].instrs.iter().enumerate() {
             if let MirOp::StoreLocal { reg, val } = inst.op {
                 stored_to_local[val.0 as usize] = Some(reg);
             }
+            if let Some(d) = inst.def {
+                def_loc[d.0 as usize] = Some((bi, ii));
+            }
         }
     }
+
+    struct ParamCand {
+        param: Val,
+        reg: Reg,
+        args: SmallVec<[Val; 4]>,
+    }
+    let mut cands: Vec<ParamCand> = Vec::new();
     for &bb_id in &dom.rpo {
         let bi = bb_id.0 as usize;
         for (pi, &param) in func.blocks[bi].params.iter().enumerate() {
@@ -249,6 +275,9 @@ pub(super) fn compute_coalescing(
                             match (common_reg, stored_to_local[arg.0 as usize]) {
                                 (None, Some(r)) => common_reg = Some(r),
                                 (Some(prev), Some(r)) if prev == r => {}
+                                // A chained param is verified against the
+                                // other candidates below.
+                                (_, None) if is_param[arg.0 as usize] => {}
                                 _ => all_match = false,
                             }
                         }
@@ -264,14 +293,66 @@ pub(super) fn compute_coalescing(
                 continue;
             }
             if is_local_unclobbered_while_live(func, dom, liveness, param, r, bi, 0) {
-                val_to_reg[param.0 as usize] = r;
-                preassigned[param.0 as usize] = true;
-                for arg in edge_args {
-                    if !preassigned[arg.0 as usize] && liveness.use_count[arg.0 as usize] == 2 {
-                        val_to_reg[arg.0 as usize] = r;
-                        preassigned[arg.0 as usize] = true;
-                    }
-                }
+                cands.push(ParamCand {
+                    param,
+                    reg: r,
+                    args: edge_args,
+                });
+            }
+        }
+    }
+
+    // Shrink to a fixpoint: a chained-param arg must itself be a surviving
+    // candidate for the same register (otherwise the edge copy into `R[r]`
+    // would write a value that is not the current value of local `r`).
+    let mut cand_reg: Vec<Option<Reg>> = vec![None; nvals];
+    for c in &cands {
+        cand_reg[c.param.0 as usize] = Some(c.reg);
+    }
+    loop {
+        let mut changed = false;
+        cands.retain(|c| {
+            let ok = c.args.iter().all(|a| {
+                stored_to_local[a.0 as usize] == Some(c.reg)
+                    || (is_param[a.0 as usize] && cand_reg[a.0 as usize] == Some(c.reg))
+            });
+            if !ok {
+                cand_reg[c.param.0 as usize] = None;
+                changed = true;
+            }
+            ok
+        });
+        if !changed {
+            break;
+        }
+    }
+
+    for c in &cands {
+        val_to_reg[c.param.0 as usize] = c.reg;
+        preassigned[c.param.0 as usize] = true;
+    }
+    for c in &cands {
+        let r = c.reg;
+        for &arg in &c.args {
+            let ai = arg.0 as usize;
+            if preassigned[ai] || is_param[ai] {
+                continue;
+            }
+            let single_use = liveness.use_count[ai] == 2;
+            let stored_in_place = || {
+                let Some((bi, ii)) = def_loc[ai] else {
+                    return false;
+                };
+                let instrs = &func.blocks[bi].instrs;
+                matches!(
+                    instrs.get(ii + 1).map(|n| &n.op),
+                    Some(MirOp::StoreLocal { reg, val }) if *reg == r && *val == arg
+                ) && can_coalesce_op_into_reg(&instrs[ii].op)
+                    && is_local_unclobbered_while_live(func, dom, liveness, arg, r, bi, ii + 2)
+            };
+            if single_use || stored_in_place() {
+                val_to_reg[ai] = r;
+                preassigned[ai] = true;
             }
         }
     }
