@@ -285,12 +285,19 @@ fn warns_natively(name: &str) -> bool {
 }
 
 /// Native functions that read their caller's frame (`sys._getframe()` in the
-/// CPython source) when called with `f=None`: the frame must carry the
-/// calling line.
+/// CPython source) when called with `f=None`, or the running line of a frame
+/// passed to them (`inspect.getframeinfo(inspect.currentframe())`): the frame
+/// must carry the calling line.
 #[inline]
 fn reads_caller_frame(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("traceback.") {
         return matches!(rest, "extract_stack" | "format_stack" | "print_stack");
+    }
+    if let Some(rest) = name.strip_prefix("inspect.") {
+        return matches!(
+            rest,
+            "currentframe" | "stack" | "getframeinfo" | "getouterframes" | "getlineno"
+        );
     }
     if let Some(rest) = name.strip_prefix("logging.") {
         return matches!(
@@ -458,6 +465,32 @@ impl Interpreter {
                     .as_ref()
                     .is_some_and(|cached| values_are_identical(cached, frame))
             })
+    }
+
+    /// The running `(f_lineno, f_lasti)` of a frame object that is still
+    /// executing, as CPython's live frame attributes report them; `None` for
+    /// a frame that finished, a suspended generator's frame or a traceback
+    /// frame, whose stored values are already final.
+    ///
+    /// The innermost frame's line is the one the VM published for the call
+    /// that is running (see [`Self::publish_frame_line_for_builtin`]).
+    pub(crate) fn live_frame_position(&self, frame: &Value) -> Option<(i64, i64)> {
+        let view_index = self
+            .vm_frame_views
+            .iter()
+            .enumerate()
+            .rposition(|(view_index, _)| {
+                cached_frame_object(self, view_index)
+                    .as_ref()
+                    .is_some_and(|cached| values_are_identical(cached, frame))
+            })?;
+        let innermost = self.visible_view_index_for_depth(0) == Some(view_index);
+        let lineno = self.resolve_view_lineno(view_index, innermost, 0);
+        if lineno == 0 {
+            return None;
+        }
+        let lasti = self.resolve_view_lasti(view_index, innermost);
+        Some((lineno, lasti))
     }
 
     /// Resolve the live source line for `self.vm_frame_views[view_index]`.

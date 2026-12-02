@@ -308,6 +308,15 @@ fn token_info_exact_type(interp: &mut Interpreter, this: &Value) -> Result<Value
     Ok(ty)
 }
 
+/// A failure of the lexer behind `generate_tokens`, raised as
+/// `tokenize.generate_tokens` raises it (`TokenError` for a plain syntax
+/// error, the `IndentationError` / `TabError` itself otherwise).  Used by
+/// `inspect.getblock`, which drives the lexer line by line itself; the
+/// `tokenize` module must have been imported.
+pub(crate) fn lex_error_for(lexer: &lexer::StatefulLexer, err: lexer::LexError) -> PyError {
+    stream::lex_error(lexer, err)
+}
+
 // ---------------------------------------------------------------------------
 // Module wiring
 // ---------------------------------------------------------------------------
