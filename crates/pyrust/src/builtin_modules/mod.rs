@@ -414,6 +414,7 @@ macro_rules! pyrust_builtin_modules {
                 "logging" => return logging::post_load_init(interp, module),
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
+                "argparse" => return argparse::post_load_init(interp, module),
                 "json" => return json::post_load_init(interp, module),
                 "json.scanner" => return json_scanner::post_load_init(interp, module),
                 "json.decoder" => return json_decoder::post_load_init(interp, module),
@@ -641,6 +642,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| sqlite3::native_doc(registry_key))
         .or_else(|| logging::native_doc(registry_key))
         .or_else(|| weakref::native_doc(registry_key))
+        .or_else(|| argparse::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -873,11 +875,11 @@ pyrust_builtin_modules! {
     // and `TemporaryDirectory` implemented 100% natively in Rust
     // (`tempfile.rs`); no Python injection.
     tempfile,
-    // `argparse` (issue #3150): pure-Python command-line option and argument
-    // parser (`ArgumentParser`, `Namespace`, `Action`, `BooleanOptionalAction`,
-    // `FileType`, help formatters, groups, subparsers, …) injected from
-    // `argparse_py.py`.
-    argparse @inject,
+    // `argparse` (issues #3150, #3670): 100% native Rust port of CPython 3.12.3's
+    // `Lib/argparse.py` (`ArgumentParser`, `Namespace`, `Action`,
+    // `BooleanOptionalAction`, `FileType`, help formatters, groups, subparsers,
+    // …) in `argparse.rs` (+ `argparse/`), with no `@inject`.
+    argparse,
     // `urllib` (`urllib.parse`, `urllib.response`, `urllib.error`,
     // `urllib.request`) (issues #3149, #3223): RFC 3986 URL parsing/quoting,
     // response wrappers, exception hierarchy, and extensible URL opener
