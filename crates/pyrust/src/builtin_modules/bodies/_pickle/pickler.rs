@@ -1408,11 +1408,15 @@ impl Dumper {
         name: Option<Value>,
     ) -> Result<()> {
         let codecs_encode = self.codecs_encode(interp)?;
+        let is_default_encode_name = match &name {
+            None => true,
+            Some(n) => str_text(n).as_deref() == Some("encode"),
+        };
         let (module_name, global_name, parent_is_module, parent, lastname) =
-            if name.is_none() && obj.is_identical_to(&codecs_encode) {
-                // pyrust's `_codecs.encode` is a Python function whose
-                // `__module__` does not name `_codecs`; CPython's is the C
-                // builtin `_codecs.encode`.
+            if is_default_encode_name && obj.is_identical_to(&codecs_encode) {
+                // pyrust's `_codecs.encode` is re-exported from the native
+                // `codecs` module so its `__module__` is `"codecs"`; CPython's
+                // is the C builtin `_codecs.encode`.
                 let module_name = Value::string("_codecs");
                 let global_name = Value::string("encode");
                 (module_name, global_name.clone(), true, None, global_name)
