@@ -323,6 +323,7 @@ impl NativeIterFrame {
                 self.source,
                 NativeIterSource::Materialized(_)
                     | NativeIterSource::Indexed(_)
+                    | NativeIterSource::ReverseIndexed { .. }
                     | NativeIterSource::Bytes(_)
                     | NativeIterSource::Bytearray { .. }
                     | NativeIterSource::String { .. }
@@ -335,9 +336,9 @@ impl NativeIterFrame {
     ///
     /// Produces exactly what [`advance`](Self::advance) would for those
     /// sources, minus the guard, live-cursor, and fallible protocol arms that
-    /// classification ruled out. A live `Indexed` source is still read at the
-    /// current position, so a list mutated mid-iteration is observed by the
-    /// same index walk.
+    /// classification ruled out. Live `Indexed` and `ReverseIndexed` sources
+    /// are still read at the current position, so a list or bytearray mutated
+    /// mid-iteration is observed by the same index walk.
     #[inline]
     pub(crate) fn advance_element(&mut self) -> Option<Value> {
         debug_assert!(self.is_unguarded_element_source());
@@ -346,8 +347,11 @@ impl NativeIterFrame {
         }
         let pos = self.pos;
         let item = match &mut self.source {
-            NativeIterSource::Materialized(items) => items.get(pos).cloned(),
             NativeIterSource::Indexed(value) => indexed_sequence_item(value, pos),
+            NativeIterSource::ReverseIndexed { value, next_index } => {
+                reverse_indexed_item(value, next_index)
+            }
+            NativeIterSource::Materialized(items) => items.get(pos).cloned(),
             NativeIterSource::Bytes(value) => match value.kind() {
                 ValueKind::Bytes(bytes) => bytes.get(pos).map(|byte| Value::int(*byte as i64)),
                 _ => None,
@@ -458,37 +462,7 @@ impl NativeIterFrame {
                 _ => Ok(None),
             },
             NativeIterSource::ReverseIndexed { value, next_index } => {
-                let Some(index) = next_index.checked_sub(1) else {
-                    return Ok(None);
-                };
-                *next_index = index;
-                Ok(match value.kind() {
-                    ValueKind::List(items) => items.get(index).cloned(),
-                    ValueKind::Tuple(items) => items.get(index).cloned(),
-                    ValueKind::Bytes(bytes) => {
-                        bytes.get(index).map(|byte| Value::int(*byte as i64))
-                    }
-                    ValueKind::Str(_) => {
-                        let len = value.str_codepoint_len_for_index();
-                        if index >= len {
-                            None
-                        } else {
-                            let (start, end) = value.str_codepoint_byte_range(index);
-                            Some(value.string_slice(start, end))
-                        }
-                    }
-                    ValueKind::BuiltinObject { ops, state }
-                        if ops.canonical_class_tag()
-                            == Some(pyrust_core::CanonicalClassTag::Bytearray) =>
-                    {
-                        if ops.len(state).is_none_or(|len| index >= len) {
-                            None
-                        } else {
-                            Some(ops.get_item(state, &Value::int(index as i64))?)
-                        }
-                    }
-                    _ => None,
-                })
+                Ok(reverse_indexed_item(value, next_index))
             }
             NativeIterSource::ReverseDict(cursor) => {
                 Ok(advance_reverse_dict_cursor(cursor)?.map(|item| match item {
@@ -793,6 +767,49 @@ impl NativeIterFrame {
     }
 }
 
+/// Read the next descending item from a `ReverseIndexed` source without
+/// escaping a list/bytearray `RefCell` borrow.
+///
+/// The initial length is captured in `next_index` at construction; each step
+/// decrements `next_index` and reads the live container at that index, so
+/// element replacement is visible, later appends are ignored, and shrinking
+/// below `next_index` ends the walk (matching CPython's `listreviter_next` /
+/// `reversed_next`).
+#[inline]
+fn reverse_indexed_item(value: &Value, next_index: &mut usize) -> Option<Value> {
+    let index = next_index.checked_sub(1)?;
+    *next_index = index;
+    if let Some(items) = value.as_list() {
+        return items.get(index).cloned();
+    }
+    if let Some(items) = value.as_tuple() {
+        return items.get(index).cloned();
+    }
+    reverse_indexed_item_other(value, index)
+}
+
+#[cold]
+#[inline(never)]
+fn reverse_indexed_item_other(value: &Value, index: usize) -> Option<Value> {
+    match value.kind() {
+        ValueKind::Bytes(bytes) => bytes.get(index).map(|byte| Value::int(*byte as i64)),
+        ValueKind::Str(_) => {
+            let len = value.str_codepoint_len_for_index();
+            if index >= len {
+                None
+            } else {
+                let (start, end) = value.str_codepoint_byte_range(index);
+                Some(value.string_slice(start, end))
+            }
+        }
+        _ => pyrust_builtins::bytearray::as_bytearray_rc(value).and_then(|data| {
+            data.borrow()
+                .get(index)
+                .map(|byte| Value::int(*byte as i64))
+        }),
+    }
+}
+
 impl Interpreter {
     /// Invoke a class-owned protocol descriptor for a concrete native iterator.
     pub(crate) fn call_native_iterator_unbound(
@@ -901,5 +918,40 @@ mod bytearray_frame_tests {
         data.borrow_mut().push(100);
         assert!(frame.advance_element().is_none());
         assert!(matches!(frame.source, NativeIterSource::Exhausted { .. }));
+    }
+
+    #[test]
+    fn reverse_indexed_frame_is_an_unguarded_element_source() {
+        let list = Value::list(vec![Value::int(10), Value::int(20), Value::int(30)]);
+        let frame = NativeIterFrame::reverse_indexed(list, 3, "list_reverseiterator");
+        assert!(frame.guard.is_none());
+        assert!(frame.is_unguarded_element_source());
+    }
+
+    #[test]
+    fn reverse_indexed_element_walk_observes_live_mutation_then_latches() {
+        let list = Value::list(vec![
+            Value::int(10),
+            Value::int(20),
+            Value::int(30),
+            Value::int(40),
+        ]);
+        let mut frame = NativeIterFrame::reverse_indexed(list.clone(), 4, "list_reverseiterator");
+
+        // Append after construction is ignored; in-place replacement is observed.
+        list.list_push(Value::int(50)).expect("list push");
+        assert_eq!(frame.advance_element().and_then(|v| v.as_int()), Some(40));
+        list.list_with_mut(|items| items[2] = Value::int(300))
+            .expect("list");
+        assert_eq!(frame.advance_element().and_then(|v| v.as_int()), Some(300));
+
+        // Shrink below next_index (1) ends the walk and latches exhaustion.
+        list.list_with_mut(|items| items.truncate(1)).expect("list");
+        assert!(frame.advance_element().is_none());
+        assert!(matches!(frame.source, NativeIterSource::Exhausted { .. }));
+
+        // Growing back does not resurrect the exhausted reverse iterator.
+        list.list_push(Value::int(999)).expect("list push");
+        assert!(frame.advance_element().is_none());
     }
 }
