@@ -290,6 +290,18 @@ fn advance_loop_fast_state_slow(
                 advanced_item!(value)
             }
         }
+        IterState::NativeElementFrame(cell) => {
+            match crate::interpreter::iteration::advance_native_element_frame(cell) {
+                Some(value) => advanced_item!(value),
+                None => LoopFastOutcome::Exhausted,
+            }
+        }
+        IterState::RangeCell(cell) => {
+            match crate::interpreter::iteration::advance_range_cell(cell) {
+                Some(value) => advanced_item!(value),
+                None => LoopFastOutcome::Exhausted,
+            }
+        }
         IterState::EnumerateElements(cursor) => {
             match crate::interpreter::iteration::advance_enumerate_elements(cursor) {
                 Some((index, item)) => advanced_pair!(index, item),

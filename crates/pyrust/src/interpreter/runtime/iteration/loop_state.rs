@@ -155,6 +155,16 @@ pub(crate) enum IterState {
     },
     /// Iterator object produced by the generic Python iteration protocol.
     UserDefined(Value),
+    /// Shared unguarded [`NativeIterFrame`] cell (`iter(list)`, `iter(tuple)`,
+    /// `reversed(list)`, `reversed(tuple)`, `iter(str)`, `iter(bytes)`,
+    /// `iter(bytearray)`, etc.). The cursor position stays inside the Python
+    /// iterator object so aliased `next()`, `list()` after `break`, and
+    /// `__length_hint__` remain 100% consistent (#3675).
+    NativeElementFrame(Rc<GeneratorCell>),
+    /// Shared i64-backed [`RangeIter`] cell (`iter(range(...))`,
+    /// `reversed(range(...))`). The cursor stays inside the Python
+    /// `range_iterator` object (#3675).
+    RangeCell(Rc<GeneratorCell>),
     /// `enumerate(...)` over a built-in element iterator or a range cursor.
     /// The counter and the element position stay in the cells the enumerate
     /// object and its inner iterator own, so this is a cost specialization
@@ -260,22 +270,16 @@ impl Interpreter {
                     step,
                 })))
             }
-            IterKind::Generator => Ok(match enumerate_element_cursor(&source) {
-                Some(cursor) => IterState::EnumerateElements(cursor),
-                None => match zip_pair_cursor(&source) {
-                    Some(cursor) => IterState::ZipPair(cursor),
-                    None => IterState::UserDefined(source),
-                },
-            }),
+            IterKind::Generator => Ok(classify_generator_loop_cursor(source)),
             IterKind::IndexedValue => Ok(IterState::ValueIndexed {
                 value: source,
                 pos: 0,
             }),
             IterKind::Instance(instance) => self.make_instance_loop_state(source, instance),
             IterKind::Metaclass(class) => match resolve_metaclass_iter_slot(self, &class)? {
-                ResolvedIterSlot::Iterator(iterator) => {
-                    Ok(IterState::UserDefined(validate_iterator_result(iterator)?))
-                }
+                ResolvedIterSlot::Iterator(iterator) => Ok(classify_generator_loop_cursor(
+                    validate_iterator_result(iterator)?,
+                )),
                 ResolvedIterSlot::LookupFailed | ResolvedIterSlot::Missing => {
                     let getitem = metaclass_dunder_for_call(&class, "__getitem__").transpose()?;
                     match resolve_iter_fallback(&source, getitem)? {
@@ -311,7 +315,7 @@ impl Interpreter {
         {
             ResolvedIterSlot::Iterator(iterator) => {
                 let iterator = validate_iterator_result(iterator)?;
-                return Ok(IterState::UserDefined(iterator));
+                return Ok(classify_generator_loop_cursor(iterator));
             }
             ResolvedIterSlot::LookupFailed => {
                 let getitem = lookup_class_attr(&class, "__getitem__");
@@ -494,25 +498,70 @@ impl Interpreter {
     }
 }
 
-/// Classify `enumerate(sequence)` / `enumerate(range(...))` for the loop's
-/// inline pair step.
+/// Classify a `ValueKind::Generator` iterator for `ForIter` loop specialization
+/// in a single cell borrow (#3675).
 ///
-/// Succeeds whenever the inner iterator is an unguarded element walk over a
-/// list, tuple, snapshot, `bytes`, `bytearray`, or `str`, or the i64-backed
-/// range cursor — including a partly consumed one: the specialization retains
-/// both shared cells rather than moving their cursors, so there is nothing to
-/// prove about aliasing. Every other inner iterator — a generator, `map`, an
-/// arbitrary-precision `BigRangeIter`, a guarded dict/set cursor, a user
-/// iterator — keeps the generic adapter path, whose per-step protocol dispatch
-/// is exactly the observable behaviour.
-fn enumerate_element_cursor(source: &Value) -> Option<EnumerateElementCursor> {
-    let ValueKind::Generator(enumerate) = source.kind() else {
-        return None;
-    };
-    let inner = {
-        let borrow = enumerate.try_borrow().ok()?;
-        borrow.downcast_ref::<EnumerateIter>()?.source.clone()
-    };
+/// Real Python generators / coroutines / async generators carry a non-iterator
+/// `GeneratorKind` tag and return `IterState::UserDefined` immediately without
+/// borrowing the cell. Built-in iterator cells are classified once:
+/// - Unguarded [`NativeIterFrame`] element walks (forward/reverse list, tuple,
+///   snapshot, `bytes`, `bytearray`, `str`) -> `IterState::NativeElementFrame`
+/// - i64-backed [`RangeIter`] (`iter(range)`, `reversed(range)`) ->
+///   `IterState::RangeCell`
+/// - `enumerate(...)` over an unguarded element walk or `RangeIter` ->
+///   `IterState::EnumerateElements`
+/// - Non-strict 2-source `zip(...)` over unguarded element walks ->
+///   `IterState::ZipPair`
+///
+/// Every specialization retains the shared `Rc<GeneratorCell>` rather than
+/// copying its cursor out, so aliased `next()`, `list()` after `break`, and
+/// `__length_hint__` stay 100% consistent. Guarded dict/set/deque iterators,
+/// `map`, `filter`, `BigRangeIter`, provider iterators, and user iterators stay
+/// on `IterState::UserDefined`.
+fn classify_generator_loop_cursor(source: Value) -> IterState {
+    if let ValueKind::Generator(cell) = source.kind()
+        && cell.kind() == pyrust_core::GeneratorKind::Iterator
+        && let Ok(borrow) = cell.try_borrow()
+    {
+        if let Some(frame) = borrow.downcast_ref::<NativeIterFrame>() {
+            if frame.is_unguarded_element_source() {
+                let cell = Rc::clone(cell);
+                drop(borrow);
+                return IterState::NativeElementFrame(cell);
+            }
+        } else if borrow.is::<RangeIter>() {
+            let cell = Rc::clone(cell);
+            drop(borrow);
+            return IterState::RangeCell(cell);
+        } else if let Some(enumerate) = borrow.downcast_ref::<EnumerateIter>() {
+            let enumerate_cell = Rc::clone(cell);
+            let inner = enumerate.source.clone();
+            drop(borrow);
+            if let Some(cursor) = classify_enumerate_inner(enumerate_cell, &inner) {
+                return IterState::EnumerateElements(cursor);
+            }
+        } else if let Some(zip) = borrow.downcast_ref::<ZipIter>()
+            && !zip.strict
+            && let [first, second] = zip.sources.as_slice()
+        {
+            let zip_cell = Rc::clone(cell);
+            let first = first.clone();
+            let second = second.clone();
+            drop(borrow);
+            if let Some(cursor) = classify_zip_pair_sources(zip_cell, &first, &second) {
+                return IterState::ZipPair(cursor);
+            }
+        }
+    }
+    IterState::UserDefined(source)
+}
+
+/// Classify the inner source of `enumerate(...)` for the loop's inline pair
+/// step.
+fn classify_enumerate_inner(
+    enumerate: Rc<GeneratorCell>,
+    inner: &Value,
+) -> Option<EnumerateElementCursor> {
     let ValueKind::Generator(cell) = inner.kind() else {
         return None;
     };
@@ -527,34 +576,16 @@ fn enumerate_element_cursor(source: &Value) -> Option<EnumerateElementCursor> {
     } else {
         return None;
     };
-    Some(EnumerateElementCursor {
-        enumerate: Rc::clone(enumerate),
-        inner,
-    })
+    Some(EnumerateElementCursor { enumerate, inner })
 }
 
-/// Classify a non-strict `zip(a, b)` for the loop's inline pair step.
-///
-/// Succeeds when both sources are unguarded element walks (list, tuple,
-/// snapshot, `bytes`, `bytearray`, `str`), including partly consumed ones.
-/// `strict=True`, other arities, and every source that needs the generic
-/// protocol (generators, `map`, ranges, guarded dict/set cursors, user
-/// iterators) keep the `step_zip_iter` adapter path.
-fn zip_pair_cursor(source: &Value) -> Option<ZipPairCursor> {
-    let ValueKind::Generator(zip) = source.kind() else {
-        return None;
-    };
-    let (first, second) = {
-        let borrow = zip.try_borrow().ok()?;
-        let state = borrow.downcast_ref::<ZipIter>()?;
-        if state.strict {
-            return None;
-        }
-        let [first, second] = state.sources.as_slice() else {
-            return None;
-        };
-        (first.clone(), second.clone())
-    };
+/// Classify the two sources of a non-strict `zip(a, b)` for the loop's inline
+/// pair step.
+fn classify_zip_pair_sources(
+    zip: Rc<GeneratorCell>,
+    first: &Value,
+    second: &Value,
+) -> Option<ZipPairCursor> {
     let frame_cell = |source: &Value| -> Option<Rc<GeneratorCell>> {
         let ValueKind::Generator(cell) = source.kind() else {
             return None;
@@ -564,9 +595,9 @@ fn zip_pair_cursor(source: &Value) -> Option<ZipPairCursor> {
         frame.is_unguarded_element_source().then(|| Rc::clone(cell))
     };
     Some(ZipPairCursor {
-        zip: Rc::clone(zip),
-        first: frame_cell(&first)?,
-        second: frame_cell(&second)?,
+        zip,
+        first: frame_cell(first)?,
+        second: frame_cell(second)?,
     })
 }
 
@@ -601,5 +632,75 @@ pub(crate) fn live_dict_view_item(
             .ok_or_else(|| {
                 PyError::runtime("dictionary keys changed during iteration".to_string())
             }),
+    }
+}
+
+#[cfg(test)]
+mod loop_cursor_classification_tests {
+    use pyrust_core::{PyDict, Value};
+
+    use super::{
+        IterState, NativeIterFrame, RangeIter, classify_generator_loop_cursor,
+        make_reversed_range_iterator, make_reversed_sequence_iterator,
+    };
+
+    #[test]
+    fn native_element_and_range_iterators_classify_to_direct_cursors() {
+        let list = Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]);
+        let forward_list_iter = Value::generator(Box::new(NativeIterFrame::indexed(
+            list.clone(),
+            "list_iterator",
+        )));
+        assert!(matches!(
+            classify_generator_loop_cursor(forward_list_iter),
+            IterState::NativeElementFrame(_)
+        ));
+
+        let rev_list_iter = make_reversed_sequence_iterator(&list).expect("reversed list");
+        assert!(matches!(
+            classify_generator_loop_cursor(rev_list_iter),
+            IterState::NativeElementFrame(_)
+        ));
+
+        let range_iter = Value::generator(Box::new(RangeIter {
+            cur: 0,
+            stop: 10,
+            step: 1,
+        }));
+        assert!(matches!(
+            classify_generator_loop_cursor(range_iter),
+            IterState::RangeCell(_)
+        ));
+
+        let rev_range_iter =
+            make_reversed_range_iterator(&Value::range(0, 10, 1)).expect("reversed range");
+        assert!(matches!(
+            classify_generator_loop_cursor(rev_range_iter),
+            IterState::RangeCell(_)
+        ));
+    }
+
+    #[test]
+    fn guarded_dict_and_set_iterators_stay_user_defined() {
+        let dict = Value::dict(PyDict::default());
+        let dict_iter = Value::generator(Box::new(NativeIterFrame::live_keys(
+            dict.clone(),
+            0,
+            "dict_keyiterator",
+        )));
+        assert!(matches!(
+            classify_generator_loop_cursor(dict_iter),
+            IterState::UserDefined(_)
+        ));
+
+        let rev_dict_iter = Value::generator(Box::new(NativeIterFrame::reverse_dict(
+            dict,
+            0,
+            "dict_reversekeyiterator",
+        )));
+        assert!(matches!(
+            classify_generator_loop_cursor(rev_dict_iter),
+            IterState::UserDefined(_)
+        ));
     }
 }

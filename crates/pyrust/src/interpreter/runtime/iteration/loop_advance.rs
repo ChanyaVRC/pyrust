@@ -104,67 +104,97 @@ impl Interpreter {
         &mut self,
         state: &Rc<GeneratorCell>,
     ) -> Result<Value> {
-        // A real generator frame is checked first: every other arm below is a
-        // built-in adapter, so probing nine `is::<T>()` types before reaching
-        // the generator made each generator step (native resume, and any body
-        // the #2253 trampoline cannot carry) pay for all of them. The concrete
-        // states are mutually exclusive, so the order is semantics-preserving.
-        {
-            let mut borrowed = state.borrow_mut();
-            if let Some(frame) = borrowed.downcast_mut::<GeneratorFrame>() {
-                if frame.done {
-                    return Err(stop_iteration());
+        use std::any::TypeId;
+        // Single borrow + TypeId dispatch (#3675). Real generator frames use a
+        // non-iterator `GeneratorKind` tag, so built-in iterators skip the
+        // `GeneratorFrame` probe and real generators skip every built-in
+        // iterator probe.
+        let tid = {
+            let mut borrowed = state
+                .try_borrow_mut()
+                .map_err(|_| pyrust_core::value_err!("generator already executing"))?;
+            if state.kind() != pyrust_core::GeneratorKind::Iterator {
+                if let Some(frame) = borrowed.downcast_mut::<GeneratorFrame>() {
+                    if frame.done {
+                        return Err(stop_iteration());
+                    }
+                    return self.resume_generator(frame);
                 }
-                return self.resume_generator(frame);
+                if borrowed.is::<GenDriving>() {
+                    return Err(pyrust_core::value_err!("generator already executing"));
+                }
+            } else {
+                if let Some(native) = borrowed.downcast_mut::<NativeIterFrame>() {
+                    return native.advance().and_then(require_iterator_item);
+                }
+                if let Some(map_iter) = borrowed.downcast_mut::<MapIter>() {
+                    if map_iter.done {
+                        return Err(stop_iteration());
+                    }
+                    if let [source] = map_iter.sources.as_slice() {
+                        match advance_plain_source(source) {
+                            PlainStep::Item(item) => {
+                                let func = map_iter.func.clone();
+                                drop(borrowed);
+                                let arg = [ExpandedCallArg {
+                                    name: None,
+                                    value: item,
+                                }];
+                                return self.call_function_expanded(func, &arg);
+                            }
+                            PlainStep::Stop => {
+                                map_iter.done = true;
+                                return Err(stop_iteration());
+                            }
+                            PlainStep::NotPlain => {}
+                        }
+                    }
+                    drop(borrowed);
+                    return self.step_map_iter(state).and_then(require_iterator_item);
+                }
+                if let Some(range) = borrowed.downcast_mut::<RangeIter>() {
+                    return require_iterator_item(range.advance());
+                }
             }
-        }
-        if state.borrow().is::<AsyncGenASend>() {
-            return self.step_async_gen_asend(state, Value::none(), true);
-        }
-        if state.borrow().is::<AnextAwaitable>() {
-            return self.step_anext_awaitable_send(state, Value::none());
-        }
-        if state.borrow().is::<GetItemIter>() {
-            return self
-                .step_getitem_iter(state)
-                .and_then(require_iterator_item);
-        }
-        if state.borrow().is::<CallableIter>() {
-            return self
-                .step_callable_iter(state)
-                .and_then(require_iterator_item);
-        }
-        if state.borrow().is::<MapIter>() {
-            return self.step_map_iter(state).and_then(require_iterator_item);
-        }
-        if state.borrow().is::<FilterIter>() {
+            let any_ref: &dyn std::any::Any = &**borrowed;
+            any_ref.type_id()
+        };
+        if tid == TypeId::of::<FilterIter>() {
             return self.step_filter_iter(state).and_then(require_iterator_item);
         }
-        if state.borrow().is::<ProviderIterator>() {
-            return self
-                .step_provider_iterator(state)
-                .and_then(require_iterator_item);
-        }
-        if state.borrow().is::<EnumerateIter>() {
+        if tid == TypeId::of::<EnumerateIter>() {
             return self
                 .step_enumerate_iter(state)
                 .and_then(require_iterator_item);
         }
-        if state.borrow().is::<ZipIter>() {
+        if tid == TypeId::of::<ZipIter>() {
             return self.step_zip_iter(state).and_then(require_iterator_item);
         }
-        if state.borrow().is::<RangeIter>() {
-            return self.step_range_iter(state).and_then(require_iterator_item);
+        if tid == TypeId::of::<ProviderIterator>() {
+            return self
+                .step_provider_iterator(state)
+                .and_then(require_iterator_item);
         }
-        if state.borrow().is::<BigRangeIter>() {
+        if tid == TypeId::of::<GetItemIter>() {
+            return self
+                .step_getitem_iter(state)
+                .and_then(require_iterator_item);
+        }
+        if tid == TypeId::of::<CallableIter>() {
+            return self
+                .step_callable_iter(state)
+                .and_then(require_iterator_item);
+        }
+        if tid == TypeId::of::<BigRangeIter>() {
             return self
                 .step_bigrange_iter(state)
                 .and_then(require_iterator_item);
         }
-
-        let mut borrowed = state.borrow_mut();
-        if let Some(native) = borrowed.downcast_mut::<NativeIterFrame>() {
-            return native.advance().and_then(require_iterator_item);
+        if tid == TypeId::of::<AsyncGenASend>() {
+            return self.step_async_gen_asend(state, Value::none(), true);
+        }
+        if tid == TypeId::of::<AnextAwaitable>() {
+            return self.step_anext_awaitable_send(state, Value::none());
         }
         Err(PyError::runtime("invalid generator state".to_string()))
     }
@@ -172,6 +202,9 @@ impl Interpreter {
 
 #[inline]
 fn classify_generator_loop_state(state: &Rc<GeneratorCell>) -> Option<LoopIteratorAdvance> {
+    if state.kind() == pyrust_core::GeneratorKind::Iterator {
+        return None;
+    }
     match state.try_borrow() {
         Ok(borrowed) => {
             if let Some(frame) = borrowed.downcast_ref::<GeneratorFrame>() {

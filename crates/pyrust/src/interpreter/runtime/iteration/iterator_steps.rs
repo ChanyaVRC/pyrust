@@ -80,6 +80,27 @@ pub(crate) fn advance_enumerate_elements(
     Some((std::mem::replace(&mut state.counter, next), item))
 }
 
+/// Advance a classified unguarded [`NativeIterFrame`] cell directly in one
+/// borrow, keeping the shared cursor position inside the Python iterator
+/// object (#3675).
+#[inline]
+pub(crate) fn advance_native_element_frame(cell: &Rc<GeneratorCell>) -> Option<Value> {
+    cell.borrow_mut()
+        .downcast_mut::<NativeIterFrame>()
+        .expect("classified native element cursor keeps its frame type")
+        .advance_element()
+}
+
+/// Advance a classified [`RangeIter`] cell directly in one borrow, keeping the
+/// shared cursor position inside the Python `range_iterator` object (#3675).
+#[inline]
+pub(crate) fn advance_range_cell(cell: &Rc<GeneratorCell>) -> Option<Value> {
+    cell.borrow_mut()
+        .downcast_mut::<RangeIter>()
+        .expect("classified range cursor keeps its range type")
+        .advance()
+}
+
 impl RangeIter {
     /// Yield `cur` and move the cursor one step, or `None` once `stop` is
     /// reached.
@@ -148,9 +169,10 @@ enum PlainStep {
 }
 
 /// Advance `source` in place when it is an unguarded `NativeIterFrame` element
-/// cursor (a list/tuple index walk, `str`, `bytes`, `bytearray` or snapshot).
+/// cursor (a forward/reverse list/tuple index walk, `str`, `bytes`,
+/// `bytearray`, or snapshot) or an i64-backed `RangeIter`.
 ///
-/// This is exactly the transition `call_next` performs for such a frame —
+/// This is exactly the transition `call_next` performs for such a cursor —
 /// `advance_element` reads the live list length at the current position, so a
 /// list mutated mid-iteration is observed, and exhaustion latches — minus the
 /// cell `Rc` clone, the type-id dispatch and the `StopIteration` error value.
@@ -160,13 +182,20 @@ enum PlainStep {
 fn advance_plain_source(source: &Value) -> PlainStep {
     if let ValueKind::Generator(cell) = source.kind()
         && let Ok(mut borrow) = cell.try_borrow_mut()
-        && let Some(frame) = borrow.downcast_mut::<NativeIterFrame>()
-        && frame.is_unguarded_element_source()
     {
-        return match frame.advance_element() {
-            Some(item) => PlainStep::Item(item),
-            None => PlainStep::Stop,
-        };
+        if let Some(frame) = borrow.downcast_mut::<NativeIterFrame>() {
+            if frame.is_unguarded_element_source() {
+                return match frame.advance_element() {
+                    Some(item) => PlainStep::Item(item),
+                    None => PlainStep::Stop,
+                };
+            }
+        } else if let Some(range) = borrow.downcast_mut::<RangeIter>() {
+            return match range.advance() {
+                Some(item) => PlainStep::Item(item),
+                None => PlainStep::Stop,
+            };
+        }
     }
     PlainStep::NotPlain
 }
@@ -440,10 +469,11 @@ impl Interpreter {
             (s.func.clone(), s.source.clone())
         };
         loop {
-            // Advance the source by one element.
-            let item = match self.call_next(&iter_val, None) {
-                Ok(v) => v,
-                Err(e) if is_stop_iteration_error(&e) => {
+            // Advance the source by one element, stepping plain unguarded
+            // cursors in place without generic `call_next` dispatch.
+            let item = match advance_plain_source(&iter_val) {
+                PlainStep::Item(v) => v,
+                PlainStep::Stop => {
                     state_rc
                         .borrow_mut()
                         .downcast_mut::<FilterIter>()
@@ -451,7 +481,18 @@ impl Interpreter {
                         .done = true;
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                PlainStep::NotPlain => match self.call_next(&iter_val, None) {
+                    Ok(v) => v,
+                    Err(e) if is_stop_iteration_error(&e) => {
+                        state_rc
+                            .borrow_mut()
+                            .downcast_mut::<FilterIter>()
+                            .unwrap()
+                            .done = true;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             let keep = if let Some(func) = &func_opt {
                 let test = self.call_function_expanded(
