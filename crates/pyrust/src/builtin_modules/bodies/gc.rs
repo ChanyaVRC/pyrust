@@ -345,6 +345,9 @@ pyrust_module! {
         if pyrust_core::has_pending_finalizers() {
             _interp.run_pending_finalizers();
         }
+        // Close the `_IterationGuard`s of weak-container generators dropped
+        // mid-iteration, as CPython's generator finalisers do (#3663).
+        crate::builtin_modules::weakref::run_deferred_iteration_exits(_interp);
 
         {
             let mut state = _interp.features().gc_mut();

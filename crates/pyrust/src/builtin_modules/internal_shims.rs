@@ -362,43 +362,6 @@ pub mod _collections {
     }
 }
 
-pub mod _weakref {
-    use super::*;
-    pyrust_module_identity!("_weakref");
-
-    pyrust_module! {
-        fn _remove_dead_weakref(
-            #[positional_only] d: PyValueRef<'_>,
-            #[positional_only] key: PyValueRef<'_>,
-        ) -> Result<Value> {
-            if let Ok(pop_fn) = _interp.get_attr(d.0, "pop") {
-                let _ = call_positional(_interp, pop_fn, &[key.0.clone(), Value::none()]);
-            }
-            Ok(Value::none())
-        }
-    }
-
-    pub(crate) fn init_shim(
-        interp: &mut Interpreter,
-        module: &Rc<RefCell<PyModule>>,
-    ) -> Result<()> {
-        copy_selected_from(
-            interp,
-            "weakref",
-            &[
-                "ref",
-                "ReferenceType",
-                "proxy",
-                "ProxyType",
-                "CallableProxyType",
-                "getweakrefcount",
-                "getweakrefs",
-            ],
-            module,
-        )
-    }
-}
-
 pub mod _struct {
     use super::*;
     pyrust_module_identity!("_struct");
@@ -762,10 +725,38 @@ define_reexport_shims! {
         }
     },
 
-    _weakrefset {
+    // `_weakref`: the C types and helpers `weakref` is built from (#3663).
+    _weakref {
+        constants {
+            "__doc__" => Value::string("Weak-reference support module."),
+        }
         init(interp, module) {
-            copy_selected_from(interp, "weakref", &["WeakSet", "ref"], module)?;
-            copy_selected_from(interp, "types", &["GenericAlias"], module)
+            copy_selected_from(
+                interp,
+                "weakref",
+                &[
+                    "getweakrefcount",
+                    "getweakrefs",
+                    "_remove_dead_weakref",
+                    "ref",
+                    "ReferenceType",
+                    "proxy",
+                    "ProxyType",
+                    "CallableProxyType",
+                ],
+                module,
+            )
+        }
+    },
+
+    _weakrefset {
+        constants {
+            "__all__" => Value::list(vec![Value::string("WeakSet")]),
+        }
+        init(interp, module) {
+            copy_selected_from(interp, "weakref", &["ref"], module)?;
+            copy_selected_from(interp, "types", &["GenericAlias"], module)?;
+            copy_selected_from(interp, "weakref", &["_IterationGuard", "WeakSet"], module)
         }
     },
 
