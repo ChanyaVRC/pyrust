@@ -23,7 +23,8 @@ fn insn_jump_off(insn: &Insn) -> Option<i32> {
         | Insn::CmpJumpIfTrueConst(_, _, _, offset)
         | Insn::CountCmpJumpTrue(_, _, _, _, offset)
         | Insn::CountCmpJumpFalse(_, _, _, _, offset)
-        | Insn::ForIter(_, _, offset) => Some(*offset),
+        | Insn::ForIter(_, _, offset)
+        | Insn::ForIterBack(_, _, offset) => Some(*offset),
         Insn::CallInlineBinOp(_, skip) => Some(*skip),
         Insn::SetupExcept(offset)
         | Insn::MatchExcept(_, offset)
@@ -37,3 +38,4 @@ include!("control_flow/exception_table.rs");
 include!("control_flow/compaction.rs");
 include!("control_flow/string_concat.rs");
 include!("control_flow/cross_jumping.rs");
+include!("control_flow/for_loop_rotation.rs");

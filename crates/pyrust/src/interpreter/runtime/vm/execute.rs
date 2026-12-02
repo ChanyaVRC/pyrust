@@ -955,6 +955,29 @@ impl Interpreter {
                         continue 'vm;
                     }
                 }
+                Insn::ForIterBack(dst, slot, offset) => {
+                    // Rotated back-edge (#3680): re-enter the loop as if the
+                    // header `ForIter` at `body - 1` had run, so errors and
+                    // tracebacks see that pc; on exhaustion fall through to
+                    // the loop exit right after us.  Only the inline fast
+                    // iterator states are stepped here: a user iterator or
+                    // drivable generator re-dispatches the header itself
+                    // (the unrotated path), which keeps the cold user /
+                    // generator-drive machinery out of this arm.
+                    let exit_pc = pc;
+                    pc = jump_pc!(*offset);
+                    match iters[*slot as usize].as_mut() {
+                        Some(state) => {
+                            match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
+                                LoopFastOutcome::Advanced => {}
+                                LoopFastOutcome::Exhausted => pc = exit_pc,
+                                LoopFastOutcome::Error(error) => vm_try!(Err(error)),
+                                LoopFastOutcome::UserDefined => pc -= 1,
+                            }
+                        }
+                        None => pc = exit_pc,
+                    }
+                }
                 Insn::BuildDict(dst, base, n, key_kind_hint) => {
                     regs[*dst as usize] =
                         vm_try!(self.exec_build_dict(&regs, *base, *n, *key_kind_hint, num_locals));

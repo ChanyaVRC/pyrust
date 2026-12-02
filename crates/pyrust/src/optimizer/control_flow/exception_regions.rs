@@ -81,6 +81,7 @@ fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>
             | Insn::CountCmpJumpFalse(_, _, _, _, offset)
             | Insn::CallInlineBinOp(_, offset)
             | Insn::ForIter(_, _, offset)
+            | Insn::ForIterBack(_, _, offset)
             | Insn::MatchExcept(_, offset)
             | Insn::MatchExceptStar(_, offset) => {
                 propagate_to(jump_target(*offset), &current) && propagate_to(pc + 1, &current)

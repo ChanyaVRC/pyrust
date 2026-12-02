@@ -175,6 +175,7 @@ impl Compiler {
             | Insn::JumpIfFalse(_, off)
             | Insn::JumpIfTrue(_, off)
             | Insn::ForIter(_, _, off)
+            | Insn::ForIterBack(_, _, off)
             | Insn::SetupExcept(off)
             | Insn::MatchExcept(_, off)
             | Insn::MatchExceptStar(_, off)

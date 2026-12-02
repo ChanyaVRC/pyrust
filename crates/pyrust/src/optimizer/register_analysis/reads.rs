@@ -61,6 +61,7 @@ fn insn_reads_reg(insn: &Insn, descs: &[InsnDesc], r: u32) -> bool {
         | ReturnNone
         | RaiseReRaise
         | ForIter(..)
+        | ForIterBack(..)
         | DeleteModuleGlobal(..) => false,
 
         LoadClassName(_, local, _) => *local != crate::bytecode::NO_CLASS_LOCAL && r == *local,
@@ -267,6 +268,7 @@ fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | ReturnNone
         | RaiseReRaise
         | ForIter(..)
+        | ForIterBack(..)
         | DeleteModuleGlobal(..) => {}
 
         LoadClassName(_, local, _) => {

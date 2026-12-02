@@ -501,6 +501,7 @@ fn set_insn_jump_off(insn: &mut Insn, new_off: i32) {
         | CmpJumpIfFalseConst(_, _, _, k)
         | CmpJumpIfTrueConst(_, _, _, k)
         | ForIter(_, _, k)
+        | ForIterBack(_, _, k)
         | SetupExcept(k)
         | MatchExcept(_, k)
         | MatchExceptStar(_, k) => *k = new_off,

@@ -22,7 +22,8 @@ The passes are applied in the following order:
 | 12 | **Dead store elimination** | Removes writes to temporary registers (`>= num_locals`) whose stored value is overwritten before any use. Conservatively skips instructions followed by a back-edge (loop guard). |
 | 13 | **Copy propagation** | Eliminates `Move(dst, src)` instructions by substituting `src` for all reads of `dst` within the same basic block (forward dataflow). Kills aliases at jump targets and at writes. Never substitutes the receiver register in in-place mutation instructions (`ListAppend`, `DictUpdate`, etc.). |
 | 14 | **Trivial nop removal** | Removes instructions with no observable effect: `Jump(0)` (self-jump) and `Move(r, r)` (self-copy). These are typically produced as residue by earlier passes. |
-| 15 | **Constant pool compaction** | Removes unreferenced constants from the pool and renumbers all constant indices throughout the instruction list. |
+| 15 | **`for`-loop rotation** | Runs after the exception table and source tables are final. Rewrites each `for` loop's bottom `Jump` back to its `ForIter` header, in place, into `ForIterBack(dst, slot, ->body)`, which advances the iterator and jumps straight to the body start (falling through to the loop exit once exhausted), so each iteration dispatches one control instruction instead of two. The back-edge takes the header's line and caret span, and is only rotated when it shares the header's exception handler. In the VM it behaves exactly like the jump plus the header: errors, tracebacks and generator resumes are attributed to the header, and `sys.settrace` reports it as the backward jump onto the `for` line (#3680). |
+| 16 | **Constant pool compaction** | Removes unreferenced constants from the pool and renumbers all constant indices throughout the instruction list. |
 
 ## Guards
 

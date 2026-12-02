@@ -133,13 +133,18 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // `pass_compact_descs` and `pass_compact_consts` below are 1:1
     // order-preserving, so both tables computed against the pre-compaction
     // stream apply unchanged after them.
-    let (lineno_table, col_table) = remap_lineno_and_col_tables_with_source_prefix(
+    let (mut lineno_table, mut col_table) = remap_lineno_and_col_tables_with_source_prefix(
         &original_insns,
         &original_linenos,
         &original_cols,
         &insns,
         source_prefix_len,
     );
+    // Rotate `for` loops last (#3680): the 1:1 back-edge rewrite needs the
+    // final exception table and source tables, and no shape pass after this
+    // point models `ForIterBack`.
+    let mut insns = insns;
+    pass_rotate_for_loops(&mut insns, &exc_table, &mut lineno_table, &mut col_table);
     let (insns, mut descs) = pass_compact_descs(insns, descs);
     let (insns, mut consts) = pass_compact_consts(insns, &mut descs, consts);
     crate::bytecode::intern_const_pool(&mut consts);

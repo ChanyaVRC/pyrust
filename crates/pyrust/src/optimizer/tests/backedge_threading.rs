@@ -221,12 +221,6 @@ fn top_break_rotation_needs_a_body() {
 
 // ── end to end ──────────────────────────────────────────────────────────────
 
-fn has_backward_jump(insns: &[Insn]) -> bool {
-    insns
-        .iter()
-        .any(|insn| matches!(insn, Insn::Jump(k) if *k < 0))
-}
-
 fn count_where(insns: &[Insn], pred: impl Fn(&Insn) -> bool) -> usize {
     insns.iter().filter(|insn| pred(insn)).count()
 }
@@ -312,9 +306,14 @@ fn for_loop_with_a_trailing_break_keeps_its_range_back_edge() {
         "{:?}",
         optimized.insns
     );
+    // The unconditional back-edge survives until `pass_rotate_for_loops`
+    // turns it into the loop's bottom `ForIterBack` (#3680).
     assert!(
-        has_backward_jump(&optimized.insns),
-        "the ForIter loop keeps its back-edge `Jump`: {:?}",
+        optimized
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::ForIterBack(_, _, k) if *k < 0)),
+        "the ForIter loop keeps its back-edge, rotated to `ForIterBack`: {:?}",
         optimized.insns
     );
 }

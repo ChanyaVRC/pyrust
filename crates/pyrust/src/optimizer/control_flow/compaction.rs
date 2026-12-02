@@ -62,6 +62,7 @@ pub(crate) fn rewrite_offsets_with(
         CmpJumpIfFalseConst(r, op, c, k) => CmpJumpIfFalseConst(r, op, c, fix(k)),
         CmpJumpIfTrueConst(r, op, c, k) => CmpJumpIfTrueConst(r, op, c, fix(k)),
         ForIter(dst, slot, k) => ForIter(dst, slot, fix(k)),
+        ForIterBack(dst, slot, k) => ForIterBack(dst, slot, fix(k)),
         SetupExcept(k) => SetupExcept(fix(k)),
         MatchExcept(r, k) => MatchExcept(r, fix(k)),
         MatchExceptStar(desc, k) => MatchExceptStar(desc, fix(k)),
