@@ -463,6 +463,9 @@ macro_rules! pyrust_builtin_modules {
                 "xml.etree.ElementPath" => {
                     return xml_etree_elementpath::post_load_init(interp, module);
                 }
+                "xml.etree.ElementTree" => {
+                    return xml_etree_elementtree::post_load_init(interp, module);
+                }
                 "xml.etree.ElementInclude" => {
                     return xml_etree_elementinclude::post_load_init(interp, module);
                 }
@@ -1148,7 +1151,7 @@ pyrust_builtin_modules! {
     "xml.dom.pulldom" as xml_dom_pulldom,
     "xml.dom" as xml_dom,
     "xml.etree.ElementPath" as xml_etree_elementpath,
-    "xml.etree.ElementTree" as xml_etree_elementtree @inject,
+    "xml.etree.ElementTree" as xml_etree_elementtree,
     "xml.etree.ElementInclude" as xml_etree_elementinclude,
     "xml.etree.cElementTree" as xml_etree_celementtree,
     "xml.etree" as xml_etree,
