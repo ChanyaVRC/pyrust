@@ -14,6 +14,22 @@ pub(crate) type RegsBuf = smallvec::SmallVec<[Value; VM_REGS_INLINE]>;
 pub(crate) type ExcHandlersBuf = smallvec::SmallVec<[usize; 2]>;
 pub(crate) type HandledExcBuf = smallvec::SmallVec<[Value; 2]>;
 
+/// One handled-exception state of a frame, as recorded on
+/// `Interpreter::exc_saved_active`: pushed when a handler catches an
+/// exception (or by `PushExcContext`), popped when that `except` / `finally`
+/// region is left.
+#[derive(Clone)]
+pub(crate) struct ExcSavedState {
+    /// The `active_exception` to restore when this state is popped.
+    pub(crate) prev_active: Option<Value>,
+    /// The innermost handler of the frame (a handler pc, or
+    /// [`crate::bytecode::EXC_NO_HANDLER`]) covering the region this state is
+    /// live in.  An exception that leaves the region is caught by exactly that
+    /// handler, which then pops this state — the cleanup CPython runs before
+    /// an exception escapes an `except` body (#3713).
+    pub(crate) covering_handler: u32,
+}
+
 /// Cold exception, async-generator ownership, and frame-introspection state
 /// for a [`GeneratorFrame`] (issue #3162).
 ///
@@ -40,7 +56,7 @@ pub(crate) struct GenColdState {
     /// Parallel save-stack for `active_exception` across nested `except`
     /// blocks within this generator frame.  Split off at yield time
     /// (alongside `handled_exc_slice`) and re-extended on resume.
-    pub(crate) exc_saved_active_slice: Vec<Option<Value>>,
+    pub(crate) exc_saved_active_slice: Vec<ExcSavedState>,
     /// The one async-generator awaitable allowed to resume this frame while it
     /// is parked inside an inner `await`. `Some` remains occupied even after
     /// the weak pointer expires: CPython does not release running ownership
@@ -224,7 +240,7 @@ impl GeneratorFrame {
         ExcHandlersBuf,
         HandledExcBuf,
         Option<Value>,
-        Vec<Option<Value>>,
+        Vec<ExcSavedState>,
     ) {
         match self.cold.get_mut().as_deref_mut() {
             Some(cold) => (
@@ -250,7 +266,7 @@ impl GeneratorFrame {
         exc_handlers: ExcHandlersBuf,
         handled_exc_slice: HandledExcBuf,
         active_exception: Option<Value>,
-        exc_saved_active_slice: Vec<Option<Value>>,
+        exc_saved_active_slice: Vec<ExcSavedState>,
     ) {
         let is_empty = exc_handlers.is_empty()
             && handled_exc_slice.is_empty()
@@ -640,6 +656,7 @@ struct UnwindState<'a> {
     /// High-water floor in `Interpreter::gen_drive_stack` for this VM entry (#3159).
     gen_base: usize,
     exc_ctx_frame_base: usize,
+    exc_saved_active_frame_base: usize,
 }
 
 /// Result of [`Interpreter::vm_unwind_error`].
@@ -669,7 +686,7 @@ pub(crate) struct GenSaveState {
     pub(crate) active_exception: Option<Value>,
     /// Parallel save-stack slice for `exc_saved_active`, split off at yield
     /// time alongside `handled_exc_slice` and re-extended on resume.
-    pub(crate) exc_saved_active_slice: Vec<Option<Value>>,
+    pub(crate) exc_saved_active_slice: Vec<ExcSavedState>,
     /// Destination register of the `Yield` that produced this suspension.
     /// Carried here so `resume_generator_with_exc` can persist it onto
     /// `GeneratorFrame::yield_dst` for the subsequent send() call.

@@ -17,7 +17,7 @@ impl Interpreter {
         inject_exc: Option<PyError>,
         gen_handled_slice: HandledExcBuf,
         gen_active_exception: Option<Value>,
-        gen_exc_saved_active: Vec<Option<Value>>,
+        gen_exc_saved_active: Vec<ExcSavedState>,
     ) -> Result<FrameOutcome> {
         use crate::bytecode::Insn;
 
@@ -77,6 +77,7 @@ impl Interpreter {
                         tramp_base,
                         gen_base,
                         exc_ctx_frame_base,
+                        exc_saved_active_frame_base,
                     }
                 };
             }
@@ -258,6 +259,7 @@ impl Interpreter {
                     pc,
                     &mut exc_handlers,
                     exc_ctx_frame_base,
+                    exc_saved_active_frame_base,
                 ) {
                     UnwindOutcome::Resume(h) | UnwindOutcome::Continue(h) => {
                         pc = h;
@@ -1004,6 +1006,7 @@ impl Interpreter {
                     cells,
                     pc,
                     num_locals,
+                    &exc_handlers,
                     exc_ctx_frame_base,
                     exc_saved_active_frame_base,
                 )) {

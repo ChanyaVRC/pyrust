@@ -443,7 +443,8 @@ mod execution {
     include!("runtime/vm/for_iter_next_tests.rs");
 }
 pub(crate) use execution::{
-    AnextAwaitable, AsyncGenASend, CoroStep, GenDriveFrame, GeneratorFrame, RegsBuf, TrampFrame,
+    AnextAwaitable, AsyncGenASend, CoroStep, ExcSavedState, GenDriveFrame, GeneratorFrame, RegsBuf,
+    TrampFrame,
 };
 use execution::{GenDriving, vm_read};
 

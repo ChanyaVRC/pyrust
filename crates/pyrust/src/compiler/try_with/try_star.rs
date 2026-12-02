@@ -243,7 +243,7 @@ impl Compiler {
             self.emit(Insn::LoadExc(exc_tmp));
             self.free_temp(exc_tmp);
             let finally_stmts = finally_branch.unwrap();
-            self.compile_block_with_linenos(finally_stmts, finally_linenos);
+            self.compile_exception_path_finally(finally_stmts, finally_linenos);
             if self.failed {
                 return;
             }

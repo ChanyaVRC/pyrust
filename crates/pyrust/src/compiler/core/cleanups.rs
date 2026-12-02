@@ -34,11 +34,12 @@ impl Compiler {
     /// Emit cleanup instructions for a `raise` statement that exits an `except`
     /// handler body.  Unlike `emit_early_exit_cleanups` (which is for
     /// `break`/`continue`/`return`), `raise` does NOT emit `EndExcept` because
-    /// the raise instruction itself manages `handled_exc_stack`:
+    /// the VM leaves the handled-exception state itself:
     ///
-    /// - `RaiseReRaise` explicitly pops `handled_exc_stack` before propagating.
-    /// - `RaiseValue`/`RaiseFrom` don't pop, but `handle_vm_error` checks for
-    ///   a duplicate top-of-stack entry and removes it automatically.
+    /// - `RaiseReRaise` explicitly pops the handler's state before propagating.
+    /// - For `RaiseValue`/`RaiseFrom`, the handler that catches the exception
+    ///   pops the state of every `except` / `finally` region it leaves
+    ///   (`handle_vm_error`, #3713), and a frame exit drops the rest.
     ///
     /// So for `raise` we only delete the `as VAR` binding (PEP 3110) of every
     /// except-handler body the exception leaves, innermost first.  The walk

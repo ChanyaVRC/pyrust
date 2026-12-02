@@ -624,10 +624,10 @@ pub(crate) struct InterpreterColdState {
     /// callers stay legible and the HashMap detail stays local.
     pub(crate) exc_classes: ExcClasses,
     /// Stack of `(handled_exc_stack_len, exc_saved_active_len)` marks recorded
-    /// by `PushExcContext` and restored by `PopExcContext` (used for inlined
-    /// `finally` blocks and PEP 654 `except*` handler scopes).  While the
-    /// active exception sits at or below `saved_handled_len + 1`,
-    /// `handle_vm_error` must NOT dedup-pop the pushed context entry.
+    /// by `PushExcContext` and restored by `PopExcContext` (used for PEP 654
+    /// `except*` handler scopes).  `PopExcContext` truncates back to its mark,
+    /// so it stays correct after the handler-local catch already popped the
+    /// pushed state.
     pub(crate) push_exc_ctx_marks: Vec<(usize, usize)>,
     /// Epoch of the weakref / `__del__` dead-temporary safepoint, bumped each
     /// time it is switched on. A VM-loop activation that last ran at an older
@@ -843,19 +843,20 @@ pub struct Interpreter {
     /// `EndExcept`).  The stack lets us restore the outer context.
     handled_exc_stack: Vec<Value>,
     /// Parallel save-stack for `active_exception` across nested `except`
-    /// blocks.  One entry is pushed (recording the *previous*
-    /// `active_exception`) each time `handle_vm_error` dispatches an
-    /// exception to a handler, and one entry is popped on `EndExcept` (normal
-    /// exit) or `RaiseReRaise` (re-raise).  The popped value is restored to
-    /// `active_exception`, so the outer handler's exception is visible again
-    /// after an inner handler exits.
+    /// blocks.  Within a VM frame it moves in lockstep with the frame's
+    /// `handled_exc_stack` entries: one [`ExcSavedState`] (recording the
+    /// *previous* `active_exception`) is pushed each time `handle_vm_error`
+    /// dispatches an exception to a handler or `PushExcContext` runs, and one
+    /// is popped on `EndExcept` (normal exit), `RaiseReRaise` (re-raise) or
+    /// `PopExcContext`.  The popped value is restored to `active_exception`,
+    /// so the outer handler's exception is visible again after an inner
+    /// handler exits.
     ///
-    /// This mirrors CPython's per-frame `_PyErr_StackItem` chain.  Without
-    /// it, the dedup-pop inside `handle_vm_error` (which removes the outer
-    /// exception from `handled_exc_stack` when a new inner exception is
-    /// dispatched) means `EndExcept`'s `handled_exc_stack.last()` lookup
-    /// returns `None` instead of the outer exception.
-    exc_saved_active: Vec<Option<Value>>,
+    /// This mirrors CPython's per-frame `_PyErr_StackItem` chain.  An
+    /// exception escaping an `except` / `finally` region instead pops the
+    /// region's state when the frame's next handler catches it (see
+    /// [`ExcSavedState::covering_handler`]), or when it leaves the frame.
+    exc_saved_active: Vec<ExcSavedState>,
     /// Stack of active VM frame views (issue #389).  Pushed before each
     /// `run_bytecode` invocation and popped immediately afterwards by:
     ///   * `try_exec_vm_script_with_index` (kind = `Script`), and
