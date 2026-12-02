@@ -12,7 +12,10 @@ impl Value {
     pub fn is_int(&self) -> bool {
         top16(self.0) == TAG_INT
             || (top16(self.0) == TAG_OPAQUE
-                && matches!(unsafe { &*self.opaque_ptr() }, Opaque::PyBigInt(_)))
+                && matches!(
+                    unsafe { &*self.opaque_ptr() },
+                    Opaque::PyBigInt(_) | Opaque::PyInt64(_)
+                ))
     }
 
     pub fn is_float(&self) -> bool {
@@ -237,6 +240,9 @@ impl Value {
                 // using the Rc address for Python object identity
                 // (`b = a; a is b`) parity (#523).
                 Opaque::PyBigInt(rc) => Some(Rc::as_ptr(rc) as i64),
+                // Compact boxed i64 (#3681): clones share the opaque slot, so
+                // its address is the object identity.
+                Opaque::PyInt64(_) => Some(unsafe { self.opaque_slot_ptr() } as i64),
                 // Generator clones share the same Rc<RefCell<...>>; surface its
                 // pointer address so `id(g)` is non-zero and stable, and so
                 // `g is iter(g)` can be backed by ptr equality (#714).
@@ -295,6 +301,12 @@ impl Value {
             TAG_LIST => ObjectIdentity::Counter(unsafe { self.list_inner() }.obj_id),
             TAG_OPAQUE => match unsafe { &*self.opaque_ptr() } {
                 Opaque::PyBigInt(rc) => ObjectIdentity::allocation_from_ptr(Rc::as_ptr(rc)),
+                // Compact boxed i64 aliases share this refcounted opaque slot;
+                // separately computed equal values are distinct objects, as in
+                // CPython for ints outside the small-int cache (#3681).
+                Opaque::PyInt64(_) => {
+                    ObjectIdentity::allocation_from_ptr(unsafe { self.opaque_slot_ptr() })
+                }
                 Opaque::Dict(rc) => ObjectIdentity::allocation_from_ptr(Rc::as_ptr(rc)),
                 Opaque::Set(rc) => ObjectIdentity::Counter(rc.obj_id),
                 // Range aliases share this refcounted opaque slot; separately
@@ -421,6 +433,7 @@ impl Value {
                         Rc::strong_count(state).saturating_sub(1)
                     }
                     Opaque::Range { .. }
+                    | Opaque::PyInt64(_)
                     | Opaque::BoundMethod { .. }
                     | Opaque::ClassBoundMethod { .. }
                     | Opaque::SuperProxy { .. }

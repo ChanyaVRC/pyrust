@@ -3,7 +3,15 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub enum Opaque {
+    /// Arbitrary-precision int.  Only produced for values outside `i64`;
+    /// [`Value::bigint`] normalises anything narrower to `Value::int`.
     PyBigInt(Rc<BigInt>),
+    /// Compact boxed int for values outside the inline `i48` range that still
+    /// fit in `i64` (#3681).  A single pooled opaque slot — no `Rc` and no
+    /// digit `Vec` — so `s += i` past `2**47` stays on the i64 fast paths.
+    /// `Value::kind()` surfaces it as `ValueKind::Int`, exactly like the
+    /// `PyBigInt`-that-fits-`i64` case it replaces.
+    PyInt64(i64),
     Dict(Rc<RefCell<PyDict>>),
     /// Mutable `set` storage.  Shared via `Rc` so `Value::clone` produces an
     /// alias rather than a deep copy, matching Python's reference semantics.
@@ -222,6 +230,7 @@ impl Clone for Opaque {
     fn clone(&self) -> Self {
         match self {
             Opaque::PyBigInt(rc) => Opaque::PyBigInt(Rc::clone(rc)),
+            Opaque::PyInt64(n) => Opaque::PyInt64(*n),
             Opaque::Dict(rc) => Opaque::Dict(Rc::clone(rc)),
             // Sets share backing storage on clone; see `SetInner` and #305.
             Opaque::Set(rc) => Opaque::Set(Rc::clone(rc)),

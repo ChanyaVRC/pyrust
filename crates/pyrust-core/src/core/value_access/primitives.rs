@@ -118,7 +118,8 @@ impl Value {
 
     /// Fast inline `i48` int extraction (`TAG_INT` only, no opaque deref).
     ///
-    /// Returns `None` for out-of-`i48` ints stored in `Opaque::PyBigInt`,
+    /// Returns `None` for out-of-`i48` ints stored in `Opaque::PyInt64` /
+    /// `Opaque::PyBigInt`,
     /// `bool`, `float`, and all other variants so hot numeric loops can keep
     /// the common inline-int path branch-minimal and handle wider ints / bools
     /// on a cold branch.
