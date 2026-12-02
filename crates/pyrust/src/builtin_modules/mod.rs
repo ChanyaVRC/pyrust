@@ -476,6 +476,7 @@ macro_rules! pyrust_builtin_modules {
                 "xml.etree.cElementTree" => {
                     return xml_etree_celementtree::post_load_init(interp, module);
                 }
+                "codecs" => return codecs::post_load_init(interp, module),
                 "asyncio" => return asyncio::post_load_init(interp, module),
                 "ftplib" => return ftplib::post_load_init(interp, module),
                 "smtplib" => return smtplib::post_load_init(interp, module),
@@ -647,6 +648,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| logging::native_doc(registry_key))
         .or_else(|| weakref::native_doc(registry_key))
         .or_else(|| argparse::native_doc(registry_key))
+        .or_else(|| codecs::native_doc(registry_key))
 }
 
 /// Constant function attributes of native callables, looked up by registry
@@ -1030,10 +1032,10 @@ pyrust_builtin_modules! {
     // `numeric`, `name`, `lookup`, `normalize`, `is_normalized`,
     // `unidata_version`, native `UCD` class, `ucd_3_2_0`); no Python injection.
     unicodedata,
-    // `codecs` (issue #3203): Python 3.12 codec registry, error handlers,
-    // BOM constants, incremental/stream/recoder classes, and standard text +
-    // binary/text transform codecs.
-    codecs @inject,
+    // `codecs` (issues #3203, #3695): 100% native Rust Python 3.12 codec
+    // registry, error handlers, BOM constants, incremental/stream/recoder
+    // classes, and standard text + binary/text transform codecs (no `@inject`).
+    codecs,
     // `token` (issues #3204, #3348): 100% native Rust token constants in
     // `token.rs`.  `tokenize` (issues #3204, #3479) is 100% native Rust in
     // `tokenize.rs` on top of the stateful PEP 701 lexer

@@ -176,4 +176,7 @@ define_encoding_codec_submodules! {
     encodings_base64_codec => ("encodings.base64_codec", "base64"),
     encodings_rot_13 => ("encodings.rot_13", "rot-13"),
     encodings_zlib_codec => ("encodings.zlib_codec", "zlib"),
+    encodings_bz2_codec => ("encodings.bz2_codec", "bz2"),
+    encodings_quopri_codec => ("encodings.quopri_codec", "quopri"),
+    encodings_uu_codec => ("encodings.uu_codec", "uu"),
 }
