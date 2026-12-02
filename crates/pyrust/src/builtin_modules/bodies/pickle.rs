@@ -1,147 +1,305 @@
-// `pickle` module — body for the `pickle @inject` entry in
-// `pyrust_builtin_modules!` (issue #3188).
+// `pickle` module — 100% native Rust port of CPython 3.12.3's
+// `Lib/pickle.py` (issues #3188, #3671); no Python source is injected.
 //
-// Pure-Python implementation of CPython 3.12's `pickle` module (`pickle_py.py`),
-// wire-compatible with CPython 3.12 across protocols 0 through 5.
+// As in CPython, the module re-exports the accelerator: `Pickler`,
+// `Unpickler`, `dump(s)`, `load(s)`, the exceptions and `PickleBuffer` come
+// from the native `_pickle` module (`bodies/_pickle.rs`), and the
+// pure-Python names (`_Pickler`, `_Unpickler`, `_dump`, ...) alias them.
+// This file adds the module constants (every opcode, the protocol numbers,
+// `format_version`, `compatible_formats`, `bytes_types`, `__all__`), the
+// `copyreg` tables `pickle.py` imports, and the helper functions
+// `encode_long`, `decode_long`, `whichmodule` and `_getattribute`.
 //
-// Reference: <https://docs.python.org/3/library/pickle.html>
+// Reference: <https://docs.python.org/3.12/library/pickle.html>
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::error::{PyError, Result};
-use crate::interpreter::Interpreter;
-use crate::value::{PyKey, Value, ValueKind};
 use pyrust_derive::pyrust_module;
 
-/// Python-source definitions for the `pickle` module.
-const PICKLE_PY_SOURCE: &str = include_str!("pickle_py.py");
+use crate::builtin_modules::_pickle::opcodes::{DEFAULT_PROTOCOL, HIGHEST_PROTOCOL, NAMED};
+use crate::builtin_modules::_pickle::pickler::{
+    encode_long as encode_long_bytes, get_deep_attribute,
+};
+use crate::builtin_modules::_pickle::support::{call_kw, int_value, module_attr, repr, str_text};
+use crate::builtin_modules::json::args::{Sig, bind};
+use crate::error::{PyError, Result};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
 
-/// Public names exported from `PICKLE_PY_SOURCE` onto the `pickle` module.
-const PICKLE_PY_EXPORTS: &[&str] = &[
-    "__all__",
-    "format_version",
-    "compatible_formats",
-    "HIGHEST_PROTOCOL",
-    "DEFAULT_PROTOCOL",
-    "bytes_types",
-    "PickleError",
-    "PicklingError",
-    "UnpicklingError",
-    "PickleBuffer",
-    "Pickler",
-    "Unpickler",
-    "_Pickler",
-    "_Unpickler",
-    "dump",
-    "dumps",
-    "load",
-    "loads",
-    "_dump",
-    "_dumps",
-    "_load",
-    "_loads",
-    "encode_long",
-    "decode_long",
-    "whichmodule",
-    "ADDITEMS",
-    "APPEND",
-    "APPENDS",
-    "BINBYTES",
-    "BINBYTES8",
-    "BINFLOAT",
-    "BINGET",
-    "BININT",
-    "BININT1",
-    "BININT2",
-    "BINPERSID",
-    "BINPUT",
-    "BINSTRING",
-    "BINUNICODE",
-    "BINUNICODE8",
-    "BUILD",
-    "BYTEARRAY8",
-    "DICT",
-    "DUP",
-    "EMPTY_DICT",
-    "EMPTY_LIST",
-    "EMPTY_SET",
-    "EMPTY_TUPLE",
-    "EXT1",
-    "EXT2",
-    "EXT4",
-    "FALSE",
-    "FLOAT",
-    "FRAME",
-    "FROZENSET",
-    "GET",
-    "GLOBAL",
-    "INST",
-    "INT",
-    "LIST",
-    "LONG",
-    "LONG1",
-    "LONG4",
-    "LONG_BINGET",
-    "LONG_BINPUT",
-    "MARK",
-    "MEMOIZE",
-    "NEWFALSE",
-    "NEWOBJ",
-    "NEWOBJ_EX",
-    "NEWTRUE",
-    "NEXT_BUFFER",
-    "NONE",
-    "OBJ",
-    "PERSID",
-    "POP",
-    "POP_MARK",
-    "PROTO",
-    "PUT",
-    "READONLY_BUFFER",
-    "REDUCE",
-    "SETITEM",
-    "SETITEMS",
-    "SHORT_BINBYTES",
-    "SHORT_BINSTRING",
-    "SHORT_BINUNICODE",
-    "STACK_GLOBAL",
-    "STOP",
-    "STRING",
-    "TRUE",
-    "TUPLE",
-    "TUPLE1",
-    "TUPLE2",
-    "TUPLE3",
-    "UNICODE",
-];
-
-/// Execute `PICKLE_PY_SOURCE` once and copy its exported attributes onto the
-/// `pickle` module's attribute map.
-pub(crate) fn inject_python_members(
-    interp: &mut Interpreter,
-    module: &Rc<RefCell<crate::value::PyModule>>,
-) -> Result<Option<Value>> {
-    let ns = crate::builtin_modules::make_module_exec_ns(module)?;
-    interp.exec_source(PICKLE_PY_SOURCE, Some(ns.clone()), None)?;
-    let dict = ns
-        .as_dict()
-        .ok_or_else(|| PyError::runtime("pickle: exec namespace not a dict".into()))?;
-    for name in PICKLE_PY_EXPORTS {
-        if let Some(val) = dict.get(&PyKey::str_from(name)) {
-            if let ValueKind::PyClass(cls_rc) = val.kind() {
-                cls_rc
-                    .borrow_mut()
-                    .attrs
-                    .insert("__module__".to_string(), Value::string("pickle"));
-            }
-            module
-                .borrow_mut()
-                .attrs
-                .insert((*name).to_string(), val.clone());
-        }
-    }
-    Ok(Some(ns.clone()))
+/// `pickle.__all__`: the public API, then every all-caps name (sorted, as
+/// `dir()` lists them in `pickle.py`).
+fn dunder_all() -> Value {
+    let mut names: Vec<&str> = vec![
+        "PickleError",
+        "PicklingError",
+        "UnpicklingError",
+        "Pickler",
+        "Unpickler",
+        "dump",
+        "dumps",
+        "load",
+        "loads",
+        "PickleBuffer",
+    ];
+    let mut constants: Vec<&str> = NAMED.iter().map(|(name, _)| *name).collect();
+    constants.extend(["DEFAULT_PROTOCOL", "HIGHEST_PROTOCOL"]);
+    constants.sort_unstable();
+    names.extend(constants);
+    Value::list(names.into_iter().map(Value::string).collect())
 }
 
-pyrust_module! {}
+fn sig(qualname: &'static str, params: &'static [&'static str]) -> Sig {
+    Sig {
+        qualname,
+        params,
+        defaults: 0,
+        kwonly: &[],
+        var_kw: false,
+    }
+}
+
+/// `encode_long(x)`.
+fn encode_long_impl(args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&sig("encode_long", &["x"]), args)?;
+    let x = bound.take_or_none(0);
+    match int_value(&x) {
+        Some(n) => Ok(Value::bytes(encode_long_bytes(&n))),
+        None => Err(PyError::named(
+            "AttributeError",
+            format!(
+                "'{}' object has no attribute 'bit_length'",
+                crate::interpreter::value_type_name_str(&x)
+            ),
+        )),
+    }
+}
+
+/// `decode_long(data)`: `int.from_bytes(data, byteorder='little',
+/// signed=True)`.
+fn decode_long_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&sig("decode_long", &["data"]), args)?;
+    let data = bound.take_or_none(0);
+    if let ValueKind::Bytes(bytes) = data.kind() {
+        return Ok(crate::builtin_modules::_pickle::support::int_from_bigint(
+            num_bigint::BigInt::from_signed_bytes_le(bytes),
+        ));
+    }
+    let int = module_attr(interp, "builtins", "int")?;
+    let from_bytes = interp.get_attr(&int, "from_bytes")?;
+    call_kw(
+        interp,
+        &from_bytes,
+        &[data],
+        &[
+            ("byteorder".to_string(), Value::string("little")),
+            ("signed".to_string(), Value::bool_(true)),
+        ],
+    )
+}
+
+/// `_getattribute(obj, name)`: `(attribute, parent)` along a dotted name.
+fn getattribute_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&sig("_getattribute", &["obj", "name"]), args)?;
+    let (obj, name) = (bound.take_or_none(0), bound.take_or_none(1));
+    let (attr, parent) = getattribute(interp, &obj, &name)?;
+    Ok(Value::tuple(vec![attr, parent]))
+}
+
+fn getattribute(interp: &mut Interpreter, obj: &Value, name: &Value) -> Result<(Value, Value)> {
+    let Some(text) = str_text(name) else {
+        return Err(PyError::named(
+            "AttributeError",
+            format!(
+                "'{}' object has no attribute 'split'",
+                crate::interpreter::value_type_name_str(name)
+            ),
+        ));
+    };
+    let mut current = obj.clone();
+    let mut parent = Value::none();
+    for subpath in text.split('.') {
+        if subpath == "<locals>" {
+            let (name_repr, obj_repr) = (repr(interp, name)?, repr(interp, &current)?);
+            return Err(PyError::named(
+                "AttributeError",
+                format!("Can't get local attribute {name_repr} on {obj_repr}"),
+            ));
+        }
+        parent = current.clone();
+        match crate::builtin_modules::_pickle::support::lookup_attr(interp, &current, subpath)? {
+            Some(next) => current = next,
+            None => {
+                let (name_repr, obj_repr) = (repr(interp, name)?, repr(interp, &current)?);
+                return Err(PyError::named(
+                    "AttributeError",
+                    format!("Can't get attribute {name_repr} on {obj_repr}"),
+                ));
+            }
+        }
+    }
+    Ok((current, parent))
+}
+
+/// `whichmodule(obj, name)`.
+fn whichmodule_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&sig("whichmodule", &["obj", "name"]), args)?;
+    let (obj, name) = (bound.take_or_none(0), bound.take_or_none(1));
+    if let Some(module_name) =
+        crate::builtin_modules::_pickle::support::lookup_attr(interp, &obj, "__module__")?
+        && !module_name.is_none()
+    {
+        return Ok(module_name);
+    }
+    // `_getattribute` raises `AttributeError` for a non-`str` name or a
+    // `<locals>` path, which the loop swallows for every module.
+    let dotted: Vec<String> = match str_text(&name) {
+        Some(text) if !text.split('.').any(|part| part == "<locals>") => {
+            text.split('.').map(str::to_string).collect()
+        }
+        _ => return Ok(Value::string("__main__")),
+    };
+    let modules = module_attr(interp, "sys", "modules")?;
+    let entries = crate::builtin_modules::_pickle::support::dict_pairs(&modules);
+    for (module_name, module) in entries {
+        if matches!(module_name.as_str(), Some("__main__" | "__mp_main__")) || module.is_none() {
+            continue;
+        }
+        let dotted = &dotted;
+        if let Some((candidate, _)) = get_deep_attribute(interp, &module, dotted)?
+            && candidate.is_identical_to(&obj)
+        {
+            return Ok(module_name);
+        }
+    }
+    Ok(Value::string("__main__"))
+}
+
+/// The `__doc__` of a native `pickle` callable, by registry name.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    use crate::builtin_modules::_pickle::docs;
+    let name = registry_key.strip_prefix("pickle.")?;
+    Some(match name {
+        "encode_long" => Some(docs::ENCODE_LONG_DOC),
+        "decode_long" => Some(docs::DECODE_LONG_DOC),
+        "whichmodule" => Some("Find the module an object belong to."),
+        "_getattribute" => None,
+        _ => return None,
+    })
+}
+
+/// Fill in the module: re-export `_pickle`, add the constants and the
+/// `copyreg` tables, and give `vars(pickle)` `pickle.py`'s order.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let core = interp.load_module("_pickle")?;
+    let core_attr = |interp: &mut Interpreter, name: &str| interp.get_attr(&core, name);
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    for name in [
+        "dispatch_table",
+        "_extension_registry",
+        "_inverted_registry",
+        "_extension_cache",
+    ] {
+        entries.push((name.to_string(), module_attr(interp, "copyreg", name)?));
+    }
+    entries.push((
+        "maxsize".to_string(),
+        module_attr(interp, "sys", "maxsize")?,
+    ));
+    entries.push(("__all__".to_string(), dunder_all()));
+    entries.push((
+        "PickleBuffer".to_string(),
+        core_attr(interp, "PickleBuffer")?,
+    ));
+    entries.push(("_HAVE_PICKLE_BUFFER".to_string(), Value::bool_(true)));
+    let bytes_types = Value::tuple(vec![
+        module_attr(interp, "builtins", "bytes")?,
+        module_attr(interp, "builtins", "bytearray")?,
+    ]);
+    entries.push(("bytes_types".to_string(), bytes_types));
+    entries.push(("format_version".to_string(), Value::string("4.0")));
+    entries.push((
+        "compatible_formats".to_string(),
+        Value::list(
+            ["1.0", "1.1", "1.2", "1.3", "2.0", "3.0", "4.0", "5.0"]
+                .into_iter()
+                .map(Value::string)
+                .collect(),
+        ),
+    ));
+    entries.push(("HIGHEST_PROTOCOL".to_string(), Value::int(HIGHEST_PROTOCOL)));
+    entries.push(("DEFAULT_PROTOCOL".to_string(), Value::int(DEFAULT_PROTOCOL)));
+    for name in ["PickleError", "PicklingError", "UnpicklingError"] {
+        entries.push((name.to_string(), core_attr(interp, name)?));
+    }
+    for (name, op) in NAMED {
+        entries.push(((*name).to_string(), Value::bytes(op.to_vec())));
+    }
+    entries.push((
+        "_tuplesize2code".to_string(),
+        Value::list(
+            [b")".as_slice(), b"\x85", b"\x86", b"\x87"]
+                .into_iter()
+                .map(|op| Value::bytes(op.to_vec()))
+                .collect(),
+        ),
+    ));
+    let (pickler, unpickler) = (
+        core_attr(interp, "Pickler")?,
+        core_attr(interp, "Unpickler")?,
+    );
+    let (dump, dumps) = (core_attr(interp, "dump")?, core_attr(interp, "dumps")?);
+    let (load, loads) = (core_attr(interp, "load")?, core_attr(interp, "loads")?);
+    let mut m = module.borrow_mut();
+    for name in ["_getattribute", "whichmodule", "encode_long", "decode_long"] {
+        if let Some(value) = m.remove_attr(name) {
+            entries.push((name.to_string(), value));
+        }
+    }
+    for (name, value) in [
+        ("_Pickler", pickler.clone()),
+        ("_Unpickler", unpickler.clone()),
+        ("_dump", dump.clone()),
+        ("_dumps", dumps.clone()),
+        ("_load", load.clone()),
+        ("_loads", loads.clone()),
+        ("Pickler", pickler),
+        ("Unpickler", unpickler),
+        ("dump", dump),
+        ("dumps", dumps),
+        ("load", load),
+        ("loads", loads),
+    ] {
+        entries.push((name.to_string(), value));
+    }
+    for (name, value) in entries {
+        m.remove_attr(&name);
+        m.insert_attr(name, value);
+    }
+    Ok(())
+}
+
+pyrust_module! {
+    constants {
+        "__doc__" => Value::string(crate::builtin_modules::_pickle::docs::PICKLE_MODULE_DOC),
+    }
+
+    fn _getattribute(args) -> Result<Value> {
+        getattribute_impl(_interp, args)
+    }
+
+    fn whichmodule(args) -> Result<Value> {
+        whichmodule_impl(_interp, args)
+    }
+
+    fn encode_long(args) -> Result<Value> {
+        encode_long_impl(args)
+    }
+
+    fn decode_long(args) -> Result<Value> {
+        decode_long_impl(_interp, args)
+    }
+}

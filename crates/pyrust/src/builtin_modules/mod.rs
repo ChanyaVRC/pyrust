@@ -415,6 +415,8 @@ macro_rules! pyrust_builtin_modules {
                 "logging.handlers" => return logging_handlers::post_load_init(interp, module),
                 "logging.config" => return logging_config::post_load_init(interp, module),
                 "argparse" => return argparse::post_load_init(interp, module),
+                "_pickle" => return _pickle::post_load_init(interp, module),
+                "pickle" => return pickle::post_load_init(interp, module),
                 "json" => return json::post_load_init(interp, module),
                 "json.scanner" => return json_scanner::post_load_init(interp, module),
                 "json.decoder" => return json_decoder::post_load_init(interp, module),
@@ -638,6 +640,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| http_server::native_doc(registry_key))
         .or_else(|| ipaddress::native_doc(registry_key))
         .or_else(|| zoneinfo::native_doc(registry_key))
+        .or_else(|| _pickle::native_doc(registry_key))
+        .or_else(|| pickle::native_doc(registry_key))
         .or_else(|| ast::native_doc(registry_key))
         .or_else(|| sqlite3::native_doc(registry_key))
         .or_else(|| logging::native_doc(registry_key))
@@ -991,10 +995,13 @@ pyrust_builtin_modules! {
     // `TimeoutExpired`) implemented 100% natively in Rust over
     // `std::process::Command`; no Python-source injection.
     subprocess,
-    // `pickle` (issue #3188): pure-Python binary object serialization
-    // (`Pickler`, `Unpickler`, `dump`/`dumps`, `load`/`loads`, `PickleBuffer`,
-    // protocols 0-5) injected from `pickle_py.py`.
-    pickle @inject,
+    // `pickle` and `_pickle` (issues #3188, #3671): 100% native Rust port of
+    // CPython 3.12.3's `Lib/pickle.py` and `Modules/_pickle.c` (`Pickler`,
+    // `Unpickler`, `dump`/`dumps`, `load`/`loads`, `PickleBuffer`, protocols
+    // 0-5, byte-exact output); `pickle` re-exports `_pickle` in its
+    // `post_load_init`. No `@inject`.
+    _pickle,
+    pickle,
     // `importlib`, `importlib.machinery`, `importlib.util`, `importlib.abc`,
     // `importlib.resources` (`.abc`, `.readers`, `.simple`), `importlib.readers`,
     // `importlib.simple`, `importlib.metadata`, and `_frozen_importlib*`
