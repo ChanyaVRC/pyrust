@@ -63,6 +63,17 @@ impl DirectContainerMethod {
     pub(crate) fn receiver_matches(self, receiver: Option<&Value>) -> bool {
         BuiltinContainerKind::classify(receiver) == Some(self.kind)
     }
+
+    /// The Python method name this handle dispatches.
+    #[inline(always)]
+    pub(crate) const fn method_name(self) -> &'static str {
+        match self.route {
+            DirectContainerRoute::List(spec) => spec.method().name(),
+            DirectContainerRoute::Dict(spec) => spec.method().name(),
+            DirectContainerRoute::Set(spec) => spec.method().name(),
+            DirectContainerRoute::Str(method) => method.name(),
+        }
+    }
 }
 
 /// Non-reentrant direct execution tag for hot `collections.deque` instance
@@ -74,6 +85,18 @@ enum DirectDequeOp {
     AppendLeft,
     Pop,
     PopLeft,
+}
+
+impl DirectDequeOp {
+    #[inline(always)]
+    const fn method_name(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::AppendLeft => "appendleft",
+            Self::Pop => "pop",
+            Self::PopLeft => "popleft",
+        }
+    }
 }
 
 /// A native-class instance method (`collections.deque.append`,
@@ -138,6 +161,162 @@ fn is_interpreter_routed_builtin_method(name: &str) -> bool {
     )
 }
 
+/// Exact receiver kind for a direct zero-arg bound `__len__` call (`xs.__len__()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectLenKind {
+    List,
+    Tuple,
+    Dict,
+    Set,
+    Str,
+    Bytes,
+    Range,
+    Deque,
+}
+
+impl DirectLenKind {
+    #[inline]
+    fn classify(receiver: &Value) -> Option<Self> {
+        match receiver.kind() {
+            ValueKind::List(_) => Some(Self::List),
+            ValueKind::Tuple(_) => Some(Self::Tuple),
+            ValueKind::Dict(_) => Some(Self::Dict),
+            ValueKind::Set(_) => Some(Self::Set),
+            ValueKind::Str(_) => Some(Self::Str),
+            ValueKind::Bytes(_) => Some(Self::Bytes),
+            ValueKind::Range { .. } => Some(Self::Range),
+            ValueKind::PyInstance(_) if crate::interpreter::is_exact_deque_value(receiver) => {
+                Some(Self::Deque)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_len(self, receiver: &Value) -> Option<Value> {
+        let len = match (self, receiver.kind()) {
+            (Self::List, ValueKind::List(items)) => items.len() as i64,
+            (Self::Tuple, ValueKind::Tuple(items)) => items.len() as i64,
+            (Self::Dict, ValueKind::Dict(items)) => items.len() as i64,
+            (Self::Set, ValueKind::Set(items)) => items.len() as i64,
+            (Self::Str, ValueKind::Str(_)) => receiver.str_codepoint_len() as i64,
+            (Self::Bytes, ValueKind::Bytes(rc)) => rc.len() as i64,
+            (Self::Range, ValueKind::Range { start, stop, step }) => {
+                i64::try_from(crate::value::range_len(start, stop, step)).ok()?
+            }
+            (Self::Deque, ValueKind::PyInstance(inst)) => {
+                pyrust_builtins::deque_storage::try_instance_len(&inst.borrow())? as i64
+            }
+            _ => return None,
+        };
+        Some(Value::int(len))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DirectBoundMethodRoute {
+    Container(DirectContainerMethod),
+    Len(DirectLenKind),
+    Deque(DirectDequeOp),
+}
+
+/// Pre-resolved compact opaque dispatch handle for a bound built-in method
+/// called at an `Insn::Call` site (`ap = out.append; ap(x)`,
+/// `f = xs.__len__; f()`, `da = dq.append; da(x)`, issue #3678).
+///
+/// Subclass `PyInstance` receivers (other than exact `collections.deque`) and
+/// explicit descriptor bindings (`target_descriptor.is_some()`) decline to
+/// resolve and stay on the generic path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectBoundMethod(DirectBoundMethodRoute);
+
+impl DirectBoundMethod {
+    /// Whether `value` is a bound built-in method object (`BoundMethodOps`).
+    #[inline]
+    pub(crate) fn is_bound_builtin_method(value: &Value) -> bool {
+        pyrust_builtins::bound_method::is_bound_method(value)
+    }
+
+    /// Resolve a bound built-in method `Value` into a reusable direct handle.
+    pub(crate) fn resolve(function: &Value) -> Option<Self> {
+        pyrust_builtins::bound_method::with_bound_method(
+            function,
+            |method, receiver, target_descriptor| {
+                if target_descriptor.is_some() {
+                    return None;
+                }
+                if method == "__len__" {
+                    return DirectLenKind::classify(receiver)
+                        .map(|k| Self(DirectBoundMethodRoute::Len(k)));
+                }
+                if let Some(container) = DirectContainerMethod::resolve(receiver, method) {
+                    return Some(Self(DirectBoundMethodRoute::Container(container)));
+                }
+                if crate::interpreter::is_exact_deque_value(receiver) {
+                    let op = match method {
+                        "append" => DirectDequeOp::Append,
+                        "appendleft" => DirectDequeOp::AppendLeft,
+                        "pop" => DirectDequeOp::Pop,
+                        "popleft" => DirectDequeOp::PopLeft,
+                        _ => return None,
+                    };
+                    return Some(Self(DirectBoundMethodRoute::Deque(op)));
+                }
+                None
+            },
+        )
+        .flatten()
+    }
+
+    /// Whether a distinct bound-method `Value` at the same call site (e.g.
+    /// `for xs in lists: ap = xs.append; ap(x)`) targets the exact same method
+    /// and receiver kind as this cached handle.
+    #[inline]
+    pub(crate) fn matches_bound_method(self, function: &Value) -> bool {
+        pyrust_builtins::bound_method::with_bound_method(
+            function,
+            |method, receiver, target_descriptor| {
+                if target_descriptor.is_some() {
+                    return false;
+                }
+                match self.0 {
+                    DirectBoundMethodRoute::Container(handle) => {
+                        method == handle.method_name() && handle.receiver_matches(Some(receiver))
+                    }
+                    DirectBoundMethodRoute::Len(kind) => {
+                        method == "__len__" && DirectLenKind::classify(receiver) == Some(kind)
+                    }
+                    DirectBoundMethodRoute::Deque(op) => {
+                        method == op.method_name()
+                            && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                }
+            },
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// Pure non-reentrant `dict.get(key[, default])` lookup for exact dicts when
+/// the key cannot trigger user `__hash__` or `__eq__`.
+#[inline]
+fn try_pure_dict_get(receiver: &Value, key: &Value, default: Option<&Value>) -> Option<Value> {
+    let probe = pyrust_core::ValueKeyRef::try_new(key)?;
+    let dict = receiver.as_dict()?;
+    if !dict.may_have_dynamic_key()
+        || (!matches!(
+            key.kind(),
+            ValueKind::Tuple(_) | ValueKind::BuiltinObject { .. }
+        ) && !dict.may_have_object_key())
+    {
+        return Some(match dict.get(&probe) {
+            Some(v) => v.clone(),
+            None => default.cloned().unwrap_or_else(Value::none),
+        });
+    }
+    None
+}
+
 impl Interpreter {
     /// Execute a cached exact-container method with positional `pos`.
     ///
@@ -167,7 +346,8 @@ impl Interpreter {
 
     /// Allocation-free zero-argument form of [`Self::call_direct_container_method`]
     /// for hot non-reentrant container methods (`str.split()`, `str.rsplit()`,
-    /// #3634). Returns `Ok(None)` when the handle has no 0-arg fast body.
+    /// `list.pop()`, #3634, #3678). Returns `Ok(None)` when the handle has no
+    /// 0-arg fast body or needs slow-path error reporting.
     #[inline]
     pub(crate) fn try_call_direct_container_method_0arg(
         handle: DirectContainerMethod,
@@ -180,26 +360,50 @@ impl Interpreter {
             DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::RSplit) => {
                 Ok(Some(pyrust_builtins::string::rsplit_0arg(receiver)))
             }
+            DirectContainerRoute::List(spec)
+                if matches!(spec.method(), pyrust_builtins::list::Method::Pop) =>
+            {
+                Ok(receiver.list_with_mut(|items| items.pop()).flatten())
+            }
             _ => Ok(None),
         }
     }
 
-    /// Allocation-free borrowed single-argument form of
+    /// Single-dispatch allocation-free 1-arg form of
     /// [`Self::call_direct_container_method`] for hot non-reentrant container
-    /// methods that only inspect their argument (`str.join(list|tuple)`,
-    /// `str.split(sep)`, `str.rsplit(sep)`, #3634).
-    ///
-    /// Returns `Ok(Some(value))` when handled directly without cloning either
-    /// receiver or argument, `Ok(None)` when the handle/argument needs the
-    /// general interpreter path (e.g. generators, `str` subclasses, or mutating
-    /// methods), and `Err(err)` for canonical type/value errors.
-    #[inline]
-    pub(crate) fn try_call_direct_container_method_1arg_ref(
+    /// methods (`list.append(x)`, `dict.get(k)`, `set.add(int | str)`,
+    /// `str.join(list | tuple)`, `str.split(sep)`, `str.rsplit(sep)`).
+    #[inline(always)]
+    pub(crate) fn try_call_direct_container_method_1arg_direct(
         handle: DirectContainerMethod,
         receiver: &Value,
         arg: &Value,
     ) -> Result<Option<Value>> {
         match handle.route {
+            DirectContainerRoute::List(spec)
+                if matches!(spec.method(), pyrust_builtins::list::Method::Append) =>
+            {
+                receiver.list_push(arg.clone())?;
+                Ok(Some(Value::none()))
+            }
+            DirectContainerRoute::Dict(spec)
+                if matches!(spec.method(), pyrust_builtins::dict::Method::Get) =>
+            {
+                Ok(try_pure_dict_get(receiver, arg, None))
+            }
+            DirectContainerRoute::Set(spec)
+                if matches!(spec.method(), pyrust_builtins::set::Method::Add) =>
+            {
+                if let Some(i) = arg.as_int() {
+                    receiver.set_add(PyKey::Int(i))?;
+                    return Ok(Some(Value::none()));
+                }
+                if arg.is_str() {
+                    receiver.set_add(PyKey::Str(arg.clone()))?;
+                    return Ok(Some(Value::none()));
+                }
+                Ok(None)
+            }
             DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Join) => {
                 pyrust_builtins::string::try_join_exact_seq(receiver, arg)
             }
@@ -213,38 +417,22 @@ impl Interpreter {
         }
     }
 
-    /// Allocation-free single-argument form of
-    /// [`Self::call_direct_container_method`] for the hottest mutators
-    /// (`list.append(x)`, `set.add(int | str)`).  Returns `Err(arg)` when the
-    /// handle has no allocation-free body for this argument, handing the
-    /// argument back for the general path.
-    #[inline]
-    pub(crate) fn try_call_direct_container_method_1arg(
+    /// Allocation-free borrowed two-argument form of
+    /// [`Self::call_direct_container_method`] for `dict.get(key, default)`.
+    #[inline(always)]
+    pub(crate) fn try_call_direct_container_method_2arg_ref(
         handle: DirectContainerMethod,
         receiver: &Value,
-        arg: Value,
-    ) -> Result<std::result::Result<Value, Value>> {
+        arg0: &Value,
+        arg1: &Value,
+    ) -> Result<Option<Value>> {
         match handle.route {
-            DirectContainerRoute::List(spec)
-                if matches!(spec.method(), pyrust_builtins::list::Method::Append) =>
+            DirectContainerRoute::Dict(spec)
+                if matches!(spec.method(), pyrust_builtins::dict::Method::Get) =>
             {
-                receiver.list_push(arg)?;
-                Ok(Ok(Value::none()))
+                Ok(try_pure_dict_get(receiver, arg0, Some(arg1)))
             }
-            DirectContainerRoute::Set(spec)
-                if matches!(spec.method(), pyrust_builtins::set::Method::Add) =>
-            {
-                if let Some(i) = arg.as_int() {
-                    receiver.set_add(PyKey::Int(i))?;
-                    return Ok(Ok(Value::none()));
-                }
-                if arg.is_str() {
-                    receiver.set_add(PyKey::Str(arg))?;
-                    return Ok(Ok(Value::none()));
-                }
-                Ok(Err(arg))
-            }
-            _ => Ok(Err(arg)),
+            _ => Ok(None),
         }
     }
 
@@ -338,5 +526,146 @@ impl Interpreter {
         combined.clear();
         self.cold.invoke_arg_buf = combined;
         result
+    }
+
+    /// Single-borrow fast dispatch for hot non-reentrant bound built-in
+    /// methods at `Insn::Call` (`list.append`, `list.pop`, `dict.get`,
+    /// `set.add`, `str.split`/`rsplit`/`join`, `xs.__len__`, `deque.append`/
+    /// `appendleft`/`pop`/`popleft`, #3678).
+    #[inline(always)]
+    pub(crate) fn try_call_direct_bound_method_fast(
+        handle: DirectBoundMethod,
+        function: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        match pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
+            match (handle.0, args) {
+                (DirectBoundMethodRoute::Container(c), [arg]) if !arg.is_unset() => {
+                    Self::try_call_direct_container_method_1arg_direct(c, receiver, arg)
+                }
+                (DirectBoundMethodRoute::Len(kind), []) => Ok(kind.try_len(receiver)),
+                (DirectBoundMethodRoute::Container(c), []) => {
+                    Self::try_call_direct_container_method_0arg(c, receiver)
+                }
+                (DirectBoundMethodRoute::Container(c), [arg0, arg1])
+                    if !arg0.is_unset() && !arg1.is_unset() =>
+                {
+                    Self::try_call_direct_container_method_2arg_ref(c, receiver, arg0, arg1)
+                }
+                (DirectBoundMethodRoute::Deque(op), []) => {
+                    Self::try_call_direct_deque_op_0arg(op, receiver)
+                }
+                (DirectBoundMethodRoute::Deque(op), [arg]) if !arg.is_unset() => {
+                    Ok(Self::try_call_direct_deque_op_1arg(op, receiver, arg))
+                }
+                _ => Ok(None),
+            }
+        }) {
+            Some(result) => result,
+            None => Ok(None),
+        }
+    }
+
+    #[inline(always)]
+    fn try_call_direct_deque_op_0arg(op: DirectDequeOp, receiver: &Value) -> Result<Option<Value>> {
+        let left = match op {
+            DirectDequeOp::Pop => false,
+            DirectDequeOp::PopLeft => true,
+            DirectDequeOp::Append | DirectDequeOp::AppendLeft => return Ok(None),
+        };
+        let Some(inst_rc) = receiver.as_py_instance_rc() else {
+            return Ok(None);
+        };
+        let popped = {
+            let inst = inst_rc.borrow();
+            pyrust_builtins::deque_storage::try_pop_end(&inst, left)
+        };
+        match popped {
+            Some(Ok(value)) => Ok(Some(value)),
+            Some(Err(())) => Err(PyError::named(
+                "IndexError",
+                "pop from an empty deque".to_string(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(always)]
+    fn try_call_direct_deque_op_1arg(
+        op: DirectDequeOp,
+        receiver: &Value,
+        arg: &Value,
+    ) -> Option<Value> {
+        let left = match op {
+            DirectDequeOp::Append => false,
+            DirectDequeOp::AppendLeft => true,
+            DirectDequeOp::Pop | DirectDequeOp::PopLeft => return None,
+        };
+        let inst_rc = receiver.as_py_instance_rc()?;
+        let pushed = {
+            let inst = inst_rc.borrow();
+            pyrust_builtins::deque_storage::try_push_end(&inst, arg.clone(), left)
+        };
+        match pushed {
+            Ok(evicted) => {
+                drop(evicted);
+                Some(Value::none())
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// General fallback for a cached bound built-in method when the call may
+    /// re-enter Python or needs arity/overflow diagnostics. Drops the
+    /// `BoundMethodState` borrow before running user code.
+    pub(crate) fn call_direct_bound_method_slow(
+        &mut self,
+        handle: DirectBoundMethod,
+        function: &Value,
+        args: smallvec::SmallVec<[Value; 4]>,
+    ) -> Result<Value> {
+        match handle.0 {
+            DirectBoundMethodRoute::Container(c) => {
+                let Some(receiver) = pyrust_builtins::bound_method::clone_bound_receiver(function)
+                else {
+                    return self.call_direct_bound_method_generic(function, args);
+                };
+                self.call_direct_container_method(c, receiver, args)
+            }
+            DirectBoundMethodRoute::Len(_) | DirectBoundMethodRoute::Deque(_) => {
+                self.call_direct_bound_method_generic(function, args)
+            }
+        }
+    }
+
+    fn call_direct_bound_method_generic(
+        &mut self,
+        function: &Value,
+        args: smallvec::SmallVec<[Value; 4]>,
+    ) -> Result<Value> {
+        let expanded: Vec<ExpandedCallArg> = args
+            .into_iter()
+            .map(|value| ExpandedCallArg { name: None, value })
+            .collect();
+        self.call_function_expanded(function.clone(), &expanded)
+    }
+
+    /// Expanded-argument entry for `call_with_builtin_site_cache` (cold miss
+    /// fill, `CallMemo` bypass, `LoadSuperMethod` generic tail, unit tests).
+    pub(crate) fn call_direct_bound_method_expanded(
+        &mut self,
+        handle: DirectBoundMethod,
+        function: Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        if args.iter().any(|arg| arg.name.is_some()) {
+            return self.call_function_expanded(function, args);
+        }
+        let pos: smallvec::SmallVec<[Value; 4]> =
+            args.iter().map(|arg| arg.value.clone()).collect();
+        if let Some(result) = Self::try_call_direct_bound_method_fast(handle, &function, &pos)? {
+            return Ok(result);
+        }
+        self.call_direct_bound_method_slow(handle, &function, pos)
     }
 }

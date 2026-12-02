@@ -6,6 +6,7 @@
 enum PlainCallProbe {
     Identity(Value),
     Fast(BuiltinVectorcallDispatch),
+    BoundMethod(crate::interpreter::DirectBoundMethod),
     Slow {
         function: Value,
         cache_probe: BuiltinCallProbe,

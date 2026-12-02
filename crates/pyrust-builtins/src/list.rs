@@ -95,7 +95,7 @@ impl MethodSpec {
 }
 
 impl Method {
-    const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Iter => "__iter__",
             Self::Index => "index",

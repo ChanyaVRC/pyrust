@@ -34,6 +34,9 @@ pub(super) enum BuiltinCallCacheMiss {
     /// The first class observed at a still-empty site; the only miss that may
     /// install a plain-class construction plan (issue #3383).
     FirstClass,
+    /// A bound built-in method reached a site whose cached entry did not match
+    /// its object identity or method/receiver shape (issue #3678).
+    BoundMethod,
 }
 
 /// Execution-free result of the single call-site cache probe.
@@ -45,6 +48,9 @@ pub(super) enum BuiltinCallProbe {
     Uncacheable,
     Vector(BuiltinVectorcallDispatch),
     Expanded(crate::builtin_registry::BuiltinDispatchFn),
+    /// The callee is a bound built-in method matching this site's cached
+    /// direct dispatch handle (issue #3678).
+    BoundMethod(crate::interpreter::DirectBoundMethod),
     ClassAfterPrimitiveMiss,
     /// The callee is the plain class this site cached a construction plan
     /// for. The consumer validates the plan's stamp immediately before use.
@@ -292,6 +298,25 @@ impl Interpreter {
                     _ => BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::Class),
                 }
             }
+            ValueKind::BuiltinObject { state, .. } => {
+                let cache = code.call_builtin_cache.borrow();
+                match cache.get(call_site) {
+                    Some(CallBuiltinCacheEntry::BoundMethod(entry))
+                        if entry.state_ptr.as_ptr() == std::rc::Rc::as_ptr(state)
+                            || entry.handle.matches_bound_method(function) =>
+                    {
+                        BuiltinCallProbe::BoundMethod(entry.handle)
+                    }
+                    _ => {
+                        if crate::interpreter::DirectBoundMethod::is_bound_builtin_method(function)
+                        {
+                            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod)
+                        } else {
+                            BuiltinCallProbe::Uncacheable
+                        }
+                    }
+                }
+            }
             _ => BuiltinCallProbe::Uncacheable,
         }
     }
@@ -332,6 +357,13 @@ impl Interpreter {
                     self.call_function_expanded(function, arguments)
                 } else {
                     dispatch(self, arguments)
+                }
+            }
+            BuiltinCallProbe::BoundMethod(handle) => {
+                if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
+                    self.call_function_expanded(function, arguments)
+                } else {
+                    self.call_direct_bound_method_expanded(handle, function, arguments)
                 }
             }
             BuiltinCallProbe::ClassAfterPrimitiveMiss => {
@@ -482,7 +514,90 @@ impl Interpreter {
                 );
                 dispatch(self, arguments)
             }
+            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod) => {
+                if let Some(handle) = crate::interpreter::DirectBoundMethod::resolve(&function) {
+                    if let ValueKind::BuiltinObject { state, .. } = function.kind() {
+                        let state_ptr = std::rc::Rc::downgrade(state);
+                        if let Some(slot) = code.call_builtin_cache.borrow_mut().get_mut_or_init(
+                            &code.insns,
+                            call_site,
+                            crate::bytecode::is_call_builtin_cache_site,
+                            || CallBuiltinCacheEntry::Empty,
+                        ) {
+                            if let CallBuiltinCacheEntry::BoundMethod(existing) = slot {
+                                existing.state_ptr = state_ptr;
+                                existing.handle = handle;
+                            } else {
+                                *slot = CallBuiltinCacheEntry::BoundMethod(Box::new(
+                                    super::formatting::CallBoundMethodCacheEntry {
+                                        state_ptr,
+                                        handle,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
+                        return self.call_function_expanded(function, arguments);
+                    }
+                    return self.call_direct_bound_method_expanded(handle, function, arguments);
+                }
+                self.call_function_expanded(function, arguments)
+            }
         }
+    }
+
+    /// Warm per-site hit on a bound built-in method at `Insn::Call` (#3678).
+    /// Keeps hot 0/1/2-arg non-reentrant calls single-borrow and allocation-free,
+    /// out of line from the main VM loop body.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_bound_builtin_method_hit(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        handle: crate::interpreter::DirectBoundMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let args_base = (func_reg + 1) as usize;
+        let args_end = args_base + argc as usize;
+        let function = &regs[func_reg as usize];
+        if let Some(result) = Self::try_call_direct_bound_method_fast(
+            handle,
+            function,
+            &(**regs)[args_base..args_end],
+        )? {
+            return Ok(result);
+        }
+        let args = Self::read_call_method_args(regs, func_reg + 1, argc, num_locals)?;
+        self.exec_bound_builtin_method_slow(regs, function, args, handle, code, call_site_pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_bound_builtin_method_slow(
+        &mut self,
+        regs: &RegSlice,
+        function: &Value,
+        args: smallvec::SmallVec<[Value; 4]>,
+        handle: crate::interpreter::DirectBoundMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let cur_line = code.line_at(call_site_pc);
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.call_direct_bound_method_slow(handle, function, args);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]

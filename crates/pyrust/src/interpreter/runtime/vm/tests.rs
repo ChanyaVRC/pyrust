@@ -2893,4 +2893,356 @@ f()
             "inlined comprehension must preserve line and PEP 657 caret:\n{rendered3}"
         );
     }
+
+    #[test]
+    fn bound_builtin_method_call_site_populates_and_hits_cache() {
+        assert!(
+            std::mem::size_of::<crate::interpreter::DirectBoundMethod>() <= 8,
+            "DirectBoundMethod must stay <= 8 B (got {})",
+            std::mem::size_of::<crate::interpreter::DirectBoundMethod>()
+        );
+        assert!(
+            std::mem::size_of::<BuiltinCallProbe>() <= 16,
+            "BuiltinCallProbe must stay <= 16 B (got {})",
+            std::mem::size_of::<BuiltinCallProbe>()
+        );
+        assert!(
+            std::mem::size_of::<crate::interpreter::CallBuiltinCacheEntry>() <= 16,
+            "CallBuiltinCacheEntry must stay <= 16 B (got {})",
+            std::mem::size_of::<crate::interpreter::CallBuiltinCacheEntry>()
+        );
+        let xs = Value::list(vec![Value::int(1)]);
+        let ap1 = pyrust_builtins::bound_method::bound_method("append", xs.clone());
+        let code = call_code(1);
+
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&code, 0, &ap1, &[Value::int(2)]),
+            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod)
+        ));
+        let first = execute_call(&code, ap1.clone(), vec![Value::int(2)])
+            .expect("cold bound list.append call must succeed");
+        assert_eq!(first, Value::none());
+        assert!(matches!(
+            code.call_builtin_cache.borrow().get(0),
+            Some(crate::interpreter::CallBuiltinCacheEntry::BoundMethod(_))
+        ));
+
+        // Same bound method object hits by state_ptr identity.
+        let warm_same = Interpreter::probe_builtin_vectorcall(&code, 0, &ap1, &[Value::int(3)]);
+        assert!(matches!(warm_same, BuiltinCallProbe::BoundMethod(_)));
+        let res = execute_call_with_probe(&code, ap1.clone(), vec![Value::int(3)], warm_same)
+            .expect("warm bound list.append hit must succeed");
+        assert_eq!(res, Value::none());
+        assert_eq!(xs.list_with(|items| items.len()), Some(3));
+
+        // A second distinct list's bound `.append` hits by shape without missing.
+        let ys = Value::list(Vec::new());
+        let ap2 = pyrust_builtins::bound_method::bound_method("append", ys.clone());
+        let warm_other = Interpreter::probe_builtin_vectorcall(&code, 0, &ap2, &[Value::int(9)]);
+        assert!(matches!(warm_other, BuiltinCallProbe::BoundMethod(_)));
+        let res2 = execute_call_with_probe(&code, ap2, vec![Value::int(9)], warm_other)
+            .expect("shape-matched bound list.append hit must mutate second receiver");
+        assert_eq!(res2, Value::none());
+        assert_eq!(ys.list_with(|items| items.len()), Some(1));
+        assert_eq!(xs.list_with(|items| items.len()), Some(3));
+
+        // Bound `__len__` populates and hits the direct len handle.
+        let len_fn = pyrust_builtins::bound_method::bound_method("__len__", xs.clone());
+        let len_code = call_code(0);
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&len_code, 0, &len_fn, &[]),
+            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod)
+        ));
+        let len1 = execute_call(&len_code, len_fn.clone(), Vec::new())
+            .expect("cold bound list.__len__ call must succeed");
+        assert_eq!(len1, Value::int(3));
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&len_code, 0, &len_fn, &[]),
+            BuiltinCallProbe::BoundMethod(_)
+        ));
+
+        // Explicit descriptor bindings (`target_descriptor.is_some()`) stay uncached.
+        let desc_bound = pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "append",
+            xs.clone(),
+            "list.append",
+        );
+        let desc_code = call_code(1);
+        let res_desc = execute_call(&desc_code, desc_bound, vec![Value::int(4)])
+            .expect("explicit descriptor bound method must execute on generic path");
+        assert_eq!(res_desc, Value::none());
+        assert!(matches!(
+            desc_code.call_builtin_cache.borrow().get(0),
+            None | Some(crate::interpreter::CallBuiltinCacheEntry::Empty)
+        ));
+        assert_eq!(xs.list_with(|items| items.len()), Some(4));
+    }
+
+    #[test]
+    fn bound_builtin_method_call_sites_preserve_cpython_semantics() {
+        let src = r#"
+from collections import deque
+import sys
+
+# 1. Hoisted exact-container and deque bound methods + receiver identity on rebind.
+orig = []
+ap = orig.append
+orig = []
+for i in range(5):
+    ap(i)
+assert orig == [], f"rebound variable must not be mutated: {orig}"
+assert ap.__self__ == [0, 1, 2, 3, 4]
+
+pop = ap.__self__.pop
+assert pop() == 4
+assert pop() == 3
+assert pop(0) == 0
+assert ap.__self__ == [1, 2]
+assert pop() == 2
+assert pop() == 1
+try:
+    pop()
+    assert False, "expected IndexError on empty list.pop()"
+except IndexError as e:
+    assert "pop from empty list" in str(e)
+
+# dict.get (1-arg, 2-arg, dynamic __eq__/__hash__ key)
+class CustomKey:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return hash(self.v)
+    def __eq__(self, other):
+        if isinstance(other, CustomKey):
+            return self.v == other.v
+        return self.v == other
+
+d = {1: "one", "a": 10}
+g = d.get
+for _ in range(5):
+    assert g(1) == "one"
+    assert g(2) is None
+    assert g(2, "missing") == "missing"
+    assert g("a", 0) == 10
+d2 = {CustomKey(7): "seven"}
+g2 = d2.get
+for _ in range(3):
+    assert g2(CustomKey(7)) == "seven"
+    assert g2(7) == "seven"
+    assert g2(8, "no") == "no"
+
+# set.add (int, str, tuple)
+s = set()
+sa = s.add
+for i in range(4):
+    sa(i)
+    sa(f"k{i}")
+    sa((i, i + 1))
+assert len(s) == 12 and 3 in s and "k2" in s and (1, 2) in s
+
+# str.split / str.join
+text = "a,b,c"
+sp = text.split
+for _ in range(4):
+    assert sp(",") == ["a", "b", "c"]
+ws = "  x  y  "
+wsp = ws.split
+for _ in range(4):
+    assert wsp() == ["x", "y"]
+jn = "-".join
+for _ in range(4):
+    assert jn(["a", "b"]) == "a-b"
+    assert jn(("c", "d")) == "c-d"
+    assert jn(ch for ch in "ef") == "e-f"
+
+# __len__ across all cached exact types
+dq = deque([10, 20, 30])
+for obj, expected in [
+    ([1, 2, 3], 3),
+    ((1, 2), 2),
+    ({"a": 1, "b": 2, "c": 3, "d": 4}, 4),
+    ({1, 2, 3}, 3),
+    ("héllo", 5),
+    (b"abcd", 4),
+    (range(10), 10),
+    (dq, 3),
+]:
+    f = obj.__len__
+    for _ in range(4):
+        assert f() == expected, f"wrong __len__ for {obj!r}"
+
+# deque.append / appendleft / pop / popleft including maxlen eviction & empty IndexError
+dq2 = deque(maxlen=3)
+da = dq2.append
+dal = dq2.appendleft
+dp = dq2.pop
+dpl = dq2.popleft
+for i in range(5):
+    da(i)
+assert list(dq2) == [2, 3, 4]
+dal(99)
+assert list(dq2) == [99, 2, 3]
+assert dpl() == 99
+assert dp() == 3
+assert dpl() == 2
+try:
+    dpl()
+    assert False, "expected IndexError on empty deque.popleft()"
+except IndexError as e:
+    assert str(e) == "pop from an empty deque"
+
+# 2. Subclass receivers (overridden & inherited) keep subclass behavior.
+class SubListOver(list):
+    def append(self, x):
+        super().append(x * 10)
+    def __len__(self):
+        return 777
+
+class SubListInh(list):
+    pass
+
+class SubDequeOver(deque):
+    def append(self, x):
+        super().append(x + 100)
+
+class SubDequeInh(deque):
+    pass
+
+slo = SubListOver()
+ap_slo = slo.append
+len_slo = slo.__len__
+for i in range(3):
+    ap_slo(i)
+    assert len_slo() == 777
+assert list(slo) == [0, 10, 20]
+
+sli = SubListInh()
+ap_sli = sli.append
+len_sli = sli.__len__
+for i in range(3):
+    ap_sli(i)
+assert list(sli) == [0, 1, 2]
+assert len_sli() == 3
+
+sdo = SubDequeOver()
+da_sdo = sdo.append
+for i in range(3):
+    da_sdo(i)
+assert list(sdo) == [100, 101, 102]
+
+sdi = SubDequeInh()
+da_sdi = sdi.append
+dpl_sdi = sdi.popleft
+for i in range(3):
+    da_sdi(i)
+assert dpl_sdi() == 0
+assert list(sdi) == [1, 2]
+
+# 3. Polymorphic call site switching across bound methods, Python functions, builtins, classes.
+def poly_call(fn, x):
+    return fn(x)
+
+p_list = []
+p_set = set()
+p_dq = deque()
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+assert poly_call(p_list.append, 1) is None
+assert poly_call(p_list.append, 2) is None
+assert poly_call(p_set.add, 3) is None
+assert poly_call(p_dq.append, 4) is None
+assert poly_call(lambda z: z + 5, 6) == 11
+assert poly_call(len, [1, 2, 3]) == 3
+assert poly_call(Box, 9).v == 9
+assert poly_call(p_list.append, 5) is None
+assert p_list == [1, 2, 5] and p_set == {3} and list(p_dq) == [4]
+
+# 4. Exact arity error parity (matching uncached / CallMethod and CPython TypeErrors).
+def capture_err(thunk):
+    try:
+        thunk()
+    except Exception as e:
+        return (type(e).__name__, str(e))
+    assert False, "expected exception"
+
+def warm_then_err(fn, good_args, bad_args, expected_type, expected_substr):
+    for _ in range(3):
+        fn(*good_args)
+    if len(bad_args) == 0:
+        got = capture_err(lambda: fn())
+    elif len(bad_args) == 1:
+        got = capture_err(lambda: fn(bad_args[0]))
+    elif len(bad_args) == 2:
+        got = capture_err(lambda: fn(bad_args[0], bad_args[1]))
+    else:
+        got = capture_err(lambda: fn(bad_args[0], bad_args[1], bad_args[2]))
+    assert got[0] == expected_type, f"got {got!r}, expected type {expected_type!r}"
+    assert expected_substr in got[1], f"got {got!r}, expected substring {expected_substr!r}"
+    return got
+
+t_list = []
+t_dict = {1: 2}
+t_set = set()
+t_dq = deque([1, 2, 3, 4])
+
+warm_then_err(t_list.append, (1,), (1, 2), "TypeError", "list.append() takes exactly one argument (2 given)")
+warm_then_err(t_list.__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err((1, 2).__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err(t_dict.__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err(t_set.__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err("ab".__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err(b"ab".__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err(range(3).__len__, (), (1,), "TypeError", "expected 0 arguments, got 1")
+warm_then_err(t_dq.append, (1,), (), "TypeError", "append() takes")
+warm_then_err(t_dq.append, (1,), (1, 2), "TypeError", "append() takes")
+warm_then_err(t_dq.popleft, (), (1,), "TypeError", "popleft() takes no arguments")
+warm_then_err(t_dict.get, (1,), (1, 2, 3), "TypeError", "get expected at most 2 arguments, got 3")
+warm_then_err(t_set.add, (1,), (1, 2), "TypeError", "set.add() takes exactly one argument (2 given)")
+
+# Arity errors on warmed bound methods must match direct CallMethod byte-for-byte.
+ap0 = t_list.append
+for i in range(3):
+    ap0(i)
+assert capture_err(lambda: ap0()) == capture_err(lambda: t_list.append())
+assert capture_err(lambda: ap0(1, 2)) == capture_err(lambda: t_list.append(1, 2))
+g0 = t_dict.get
+for _ in range(3):
+    g0(1)
+assert capture_err(lambda: g0()) == capture_err(lambda: t_dict.get())
+assert capture_err(lambda: g0(1, 2, 3)) == capture_err(lambda: t_dict.get(1, 2, 3))
+sa0 = t_set.add
+for i in range(3):
+    sa0(i)
+assert capture_err(lambda: sa0()) == capture_err(lambda: t_set.add())
+assert capture_err(lambda: sa0(1, 2)) == capture_err(lambda: t_set.add(1, 2))
+da0 = t_dq.append
+for i in range(3):
+    da0(i)
+assert capture_err(lambda: da0()) == capture_err(lambda: t_dq.append())
+assert capture_err(lambda: da0(1, 2)) == capture_err(lambda: t_dq.append(1, 2))
+dpl0 = t_dq.popleft
+dpl0()
+assert capture_err(lambda: dpl0(1)) == capture_err(lambda: t_dq.popleft(1))
+
+# 5. Profiling hook active does not break warmed bound builtin method call sites.
+prof_out = []
+prof_ap = prof_out.append
+def run_prof(n):
+    for i in range(n):
+        prof_ap(i)
+
+run_prof(3)
+events = []
+sys.setprofile(lambda frame, event, arg: events.append(event))
+try:
+    run_prof(3)
+finally:
+    sys.setprofile(None)
+assert prof_out == [0, 1, 2, 0, 1, 2]
+"#;
+        run_script_with_tracebacks(src, "<bound-builtin-call-cache>")
+            .expect("bound builtin call site semantics must match CPython");
+    }
 }

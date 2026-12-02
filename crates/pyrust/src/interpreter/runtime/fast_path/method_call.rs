@@ -352,15 +352,9 @@ impl Interpreter {
         nargs: u8,
         handle: crate::interpreter::DirectContainerMethod,
     ) -> Result<Value> {
-        if nargs == 0 {
-            if let Some(result) =
-                Self::try_call_direct_container_method_0arg(handle, &regs[obj as usize])?
-            {
-                return Ok(result);
-            }
-        } else if nargs == 1 {
+        if nargs == 1 {
             if let Some(arg_ref) = regs[args_base as usize].as_some()
-                && let Some(result) = Self::try_call_direct_container_method_1arg_ref(
+                && let Some(result) = Self::try_call_direct_container_method_1arg_direct(
                     handle,
                     &regs[obj as usize],
                     arg_ref,
@@ -368,18 +362,23 @@ impl Interpreter {
             {
                 return Ok(result);
             }
-            let arg = vm_read(regs, args_base, num_locals)?;
-            return match Self::try_call_direct_container_method_1arg(
+        } else if nargs == 0 {
+            if let Some(result) =
+                Self::try_call_direct_container_method_0arg(handle, &regs[obj as usize])?
+            {
+                return Ok(result);
+            }
+        } else if nargs == 2
+            && let Some(arg0) = regs[args_base as usize].as_some()
+            && let Some(arg1) = regs[(args_base + 1) as usize].as_some()
+            && let Some(result) = Self::try_call_direct_container_method_2arg_ref(
                 handle,
                 &regs[obj as usize],
-                arg,
-            )? {
-                Ok(result) => Ok(result),
-                Err(arg) => {
-                    let receiver = regs[obj as usize].clone();
-                    self.call_direct_container_method(handle, receiver, smallvec::smallvec![arg])
-                }
-            };
+                arg0,
+                arg1,
+            )?
+        {
+            return Ok(result);
         }
         let receiver = regs[obj as usize].clone();
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;

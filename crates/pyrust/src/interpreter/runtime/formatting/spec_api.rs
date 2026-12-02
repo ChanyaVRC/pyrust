@@ -149,6 +149,16 @@ pub(crate) struct CallBuiltinCachedEntry {
     pub(crate) fast: Option<(crate::builtin_registry::BuiltinFastDispatchFn, u8, u8)>,
 }
 
+/// Boxed payload for [`CallBuiltinCacheEntry::BoundMethod`] so the enum stays
+/// at 16 bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct CallBoundMethodCacheEntry {
+    /// Weak identity of the `BuiltinObject`'s `state` Rc (`BoundMethodState`),
+    /// preventing ABA reuse without extending the receiver's lifetime.
+    pub(crate) state_ptr: std::rc::Weak<std::cell::RefCell<Box<dyn std::any::Any>>>,
+    pub(crate) handle: crate::interpreter::DirectBoundMethod,
+}
+
 /// Per-call-site inline cache for a registered built-in callee, so hot calls
 /// such as `len(x)`, `math.sqrt(x)`, and `zip(a, b)` skip generic call routing
 /// and the registry binary search on every iteration. Cacheability follows
@@ -159,6 +169,9 @@ pub(crate) struct CallBuiltinCachedEntry {
 pub(crate) enum CallBuiltinCacheEntry {
     Empty,
     Cached(Box<CallBuiltinCachedEntry>),
+    /// Bound built-in method (`ap = out.append; ap(x)`, `f = xs.__len__; f()`,
+    /// `da = dq.append; da(x)`, issue #3678).
+    BoundMethod(Box<CallBoundMethodCacheEntry>),
     /// Exact class identity already proved absent from
     /// `PRIMITIVE_CLASS_DISPATCH`. A warm hit skips only that identity-map
     /// lookup and still enters the shared typing/adapter/generic-class tail.

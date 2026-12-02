@@ -626,6 +626,9 @@ impl Interpreter {
                                 BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
                                     PlainCallProbe::Fast(dispatch)
                                 }
+                                BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
+                                    PlainCallProbe::BoundMethod(handle)
+                                }
                                 cache_probe => PlainCallProbe::Slow {
                                     function: function.clone(),
                                     cache_probe: if profile_disabled {
@@ -645,6 +648,19 @@ impl Interpreter {
                         PlainCallProbe::Fast(dispatch) => {
                             let base = (*func_reg + 1) as usize;
                             let res = dispatch(self, &(*regs)[base..(base + *argc as usize)]);
+                            regs[*func_reg as usize] = vm_try!(res);
+                            continue 'vm;
+                        }
+                        PlainCallProbe::BoundMethod(handle) => {
+                            let res = self.exec_bound_builtin_method_hit(
+                                &regs,
+                                num_locals,
+                                *func_reg,
+                                *argc,
+                                handle,
+                                code,
+                                pc - 1,
+                            );
                             regs[*func_reg as usize] = vm_try!(res);
                             continue 'vm;
                         }
