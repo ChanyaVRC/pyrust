@@ -420,7 +420,7 @@ impl NativeIterFrame {
                 let item = advance_live_key_cursor(container, cursor)?;
                 Ok(item.map(|item| match item {
                     LiveDictViewItem::Item(value) => value,
-                    LiveDictViewItem::Pair(key, value) => Value::tuple(vec![key, value]),
+                    LiveDictViewItem::Pair(key, value) => Value::tuple_pair(key, value),
                 }))
             }
             NativeIterSource::InstanceDict {
@@ -718,25 +718,59 @@ impl NativeIterFrame {
             self.latch_exhausted();
             return Ok(None);
         }
-        if let NativeIterSource::LiveKeys { container, cursor } = &mut self.source
-            && cursor.snapshot.is_some()
-        {
-            match advance_stable_snapshot_cursor(container, cursor)? {
-                StableSnapshotAdvance::Item(item) => {
-                    self.pos += 1;
-                    return Ok(Some(match item {
-                        LiveDictViewItem::Item(value) => value,
-                        LiveDictViewItem::Pair(key, value) => Value::tuple(vec![key, value]),
-                    }));
+        if let NativeIterSource::LiveKeys { container, cursor } = &mut self.source {
+            if cursor.frozen_keys.is_some() {
+                match next_frozen_key_step(cursor) {
+                    FrozenKeyStep::Item(value) => {
+                        self.pos += 1;
+                        return Ok(Some(value));
+                    }
+                    FrozenKeyStep::Exhausted => {
+                        self.exhausted = true;
+                        self.source = NativeIterSource::Exhausted {
+                            copy_kind: self.source.exhausted_copy_kind(),
+                        };
+                        return Ok(None);
+                    }
+                    FrozenKeyStep::Slow => {}
                 }
-                StableSnapshotAdvance::Exhausted => {
-                    self.exhausted = true;
-                    self.source = NativeIterSource::Exhausted {
-                        copy_kind: self.source.exhausted_copy_kind(),
-                    };
-                    return Ok(None);
+            } else if cursor.pre_mutation_watch.is_some() {
+                match next_positional_dict_step(cursor) {
+                    PositionalDictStep::Item(value) => {
+                        self.pos += 1;
+                        return Ok(Some(value));
+                    }
+                    PositionalDictStep::Pair(key, value) => {
+                        self.pos += 1;
+                        return Ok(Some(Value::tuple_pair(key, value)));
+                    }
+                    PositionalDictStep::Exhausted => {
+                        self.exhausted = true;
+                        self.source = NativeIterSource::Exhausted {
+                            copy_kind: self.source.exhausted_copy_kind(),
+                        };
+                        return Ok(None);
+                    }
+                    PositionalDictStep::Slow => {}
                 }
-                StableSnapshotAdvance::Changed => {}
+            } else if cursor.snapshot.is_some() {
+                match advance_stable_snapshot_cursor(container, cursor)? {
+                    StableSnapshotAdvance::Item(item) => {
+                        self.pos += 1;
+                        return Ok(Some(match item {
+                            LiveDictViewItem::Item(value) => value,
+                            LiveDictViewItem::Pair(key, value) => Value::tuple_pair(key, value),
+                        }));
+                    }
+                    StableSnapshotAdvance::Exhausted => {
+                        self.exhausted = true;
+                        self.source = NativeIterSource::Exhausted {
+                            copy_kind: self.source.exhausted_copy_kind(),
+                        };
+                        return Ok(None);
+                    }
+                    StableSnapshotAdvance::Changed => {}
+                }
             }
         }
         // Most guarded iterators report structural mutation before touching a

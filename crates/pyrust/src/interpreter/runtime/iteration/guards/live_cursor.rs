@@ -48,12 +48,6 @@ fn emit_live_key_item(
     Ok(item)
 }
 
-/// One entry read from a backing mapping whose order is currently frozen.
-enum PositionalEntry {
-    Value(Value),
-    Pair(PyKey, Value),
-}
-
 #[inline(always)]
 fn advance_snapshot_key_cursor(
     container: &Value,
@@ -63,40 +57,34 @@ fn advance_snapshot_key_cursor(
     // An unchanged mutation generation freezes insertion order, so the
     // snapshot position is also the live entry position. Value and item walks
     // therefore read the entry itself rather than hashing the snapshot key
-    // back into the mapping on every step. Key and set walks already have the
-    // key in the snapshot and need no borrow at all.
-    let positional = cursor.backing.as_ref().and_then(|dict| match cursor.kind {
-        1 => Some(pyrust_builtins::dict_views::value_at(dict, pos).map(PositionalEntry::Value)),
-        2 => Some(
-            pyrust_builtins::dict_views::entry_at(dict, pos)
-                .map(|(key, value)| PositionalEntry::Pair(key, value)),
-        ),
-        _ => None,
-    });
-    if let Some(entry) = positional {
-        let Some(entry) = entry else {
+    // back into the mapping on every step, converting keys in place without
+    // cloning `PyKey` except when installing the terminal-key watch. Key and
+    // set walks already have the key in the snapshot and need no borrow at all.
+    if let Some(dict) = cursor.backing.as_ref()
+        && matches!(cursor.kind, 0..=2)
+    {
+        let is_terminal = cursor.remaining.is_some()
+            && pos + 1 == cursor.recorded_len
+            && !cursor.watching_terminal_key;
+        let entry = {
+            let borrowed = dict.borrow();
+            borrowed.get_index(pos).map(|(key, value)| {
+                let terminal_key = is_terminal.then(|| key.clone());
+                let item = match cursor.kind {
+                    0 => LiveDictViewItem::Item(key_ref_to_value(key)),
+                    1 => LiveDictViewItem::Item(value.clone()),
+                    _ => LiveDictViewItem::Pair(key_ref_to_value(key), value.clone()),
+                };
+                (item, terminal_key)
+            })
+        };
+        let Some((item, terminal_key)) = entry else {
             cursor.release();
             return Ok(None);
         };
         cursor.snapshot_pos = pos + 1;
-        if cursor.remaining.is_some()
-            && cursor.snapshot_pos == cursor.recorded_len
-            && !cursor.watching_terminal_key
-        {
-            let key = match &entry {
-                PositionalEntry::Pair(key, _) => Some(key.clone()),
-                PositionalEntry::Value(_) => cursor
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.get(pos))
-                    .cloned(),
-            };
-            watch_terminal_key(cursor, key, pos);
-        }
-        return Ok(Some(match entry {
-            PositionalEntry::Value(value) => LiveDictViewItem::Item(value),
-            PositionalEntry::Pair(key, value) => LiveDictViewItem::Pair(key_to_value(key), value),
-        }));
+        watch_terminal_key(cursor, terminal_key, pos);
+        return Ok(Some(item));
     }
 
     // The key order is already in hand: read it in place instead of copying
@@ -226,14 +214,28 @@ pub(crate) fn advance_live_key_cursor(
         deoptimize_frozen_key_order(cursor);
     }
 
-    if !mutated && cursor.snapshot.is_some() {
+    if !mutated && (cursor.snapshot.is_some() || cursor.pre_mutation_watch.is_some()) {
         return advance_snapshot_key_cursor(container, cursor);
     }
 
     if mutated {
         if cursor.seen.is_none() {
             let mut seen = pyrust_core::PySet::default();
-            if let Some(snapshot) = cursor.snapshot.take() {
+            if let Some(watch) = cursor.pre_mutation_watch.take() {
+                cursor.next_index = cursor.snapshot_pos;
+                if cursor.remaining.is_some() {
+                    cursor.remaining =
+                        Some(cursor.recorded_len.saturating_sub(cursor.snapshot_pos));
+                }
+                if let Some(snapshot) = watch.captured_keys() {
+                    if cursor.snapshot_pos != 0 {
+                        cursor.last_index = cursor.snapshot_pos - 1;
+                        cursor.last_key = snapshot.get(cursor.last_index).cloned();
+                    }
+                    seen.extend(snapshot.iter().take(cursor.snapshot_pos).cloned());
+                }
+                cursor.snapshot_pos = 0;
+            } else if let Some(snapshot) = cursor.snapshot.take() {
                 // The compact snapshot path deliberately advances only
                 // `snapshot_pos`. Reconstruct the general live-walk counters
                 // once, on the first actual mutation, instead of writing them
@@ -270,25 +272,48 @@ pub(crate) fn advance_live_key_cursor(
     }
 
     // Preserve O(1) creation and early-break behavior, then switch long,
-    // mutation-free walks to one compact key snapshot. The yielded prefix
+    // mutation-free walks to one compact key order. The yielded prefix
     // lives in the first `snapshot_pos` entries, so mutation recovery still
     // has exact seen-key history without retaining a second O(n) buffer.
     if cursor.seen.is_none()
         && cursor.snapshot.is_none()
+        && cursor.frozen_keys.is_none()
         && cursor.yielded.len() >= adaptive_snapshot_trigger(cursor.recorded_len)
-        && let Some(snapshot) = live_collection_keys(container)
     {
         let yielded = cursor.yielded.len();
-        if snapshot.len() >= yielded && snapshot[..yielded] == cursor.yielded {
+        // For non-dynamic key/set walks (`kind 0 | 3`), `seen.is_none()` with
+        // an unchanged mutation generation proves the backing order is frozen
+        // and `cursor.yielded` is its exact prefix. Capture `frozen_keys` so
+        // `next_frozen_key_step` serves every remaining step inline (#3673);
+        // non-round-tripping keys fall back to the `Vec<PyKey>` snapshot below.
+        if !cursor.dynamic_backing
+            && (cursor.kind == 0 || cursor.kind == 3)
+            && let Some(frozen) = adaptive_frozen_key_order(container, cursor.recorded_len)
+        {
+            debug_assert!(
+                frozen.len() >= yielded
+                    && frozen[..yielded]
+                        .iter()
+                        .zip(cursor.yielded.iter())
+                        .all(|(val, key)| val.to_key().as_ref() == Some(key))
+            );
             cursor.snapshot_pos = yielded;
             cursor.yielded = Vec::new();
-            cursor.snapshot = Some(snapshot);
-        } else {
-            let mut seen = pyrust_core::PySet::default();
-            seen.extend(cursor.yielded.drain(..));
-            cursor.seen = Some(Box::new(seen));
-            cursor.next_index = 0;
-            cursor.structurally_changed = true;
+            cursor.frozen_keys = Some(frozen);
+            return Ok(advance_frozen_key_cursor(cursor));
+        }
+        if let Some(snapshot) = live_collection_keys(container) {
+            if snapshot.len() >= yielded && snapshot[..yielded] == cursor.yielded {
+                cursor.snapshot_pos = yielded;
+                cursor.yielded = Vec::new();
+                cursor.snapshot = Some(snapshot);
+            } else {
+                let mut seen = pyrust_core::PySet::default();
+                seen.extend(cursor.yielded.drain(..));
+                cursor.seen = Some(Box::new(seen));
+                cursor.next_index = 0;
+                cursor.structurally_changed = true;
+            }
         }
     }
 
@@ -347,13 +372,17 @@ mod live_key_cursor_tests {
     }
 
     #[test]
-    fn long_cursor_adapts_to_one_snapshot_and_releases_it() {
+    fn long_dict_cursor_walks_positionally_without_eager_snapshot_and_releases() {
         let mut items = PyDict::default();
         for value in 0..100 {
             items.insert(PyKey::Int(value), Value::int(value));
         }
         let container = Value::dict(items);
         let mut cursor = LiveKeyCursor::dict(&container, 0, 100);
+
+        assert!(cursor.pre_mutation_watch.is_some());
+        assert!(cursor.snapshot.is_none());
+        assert!(cursor.frozen_keys.is_none());
 
         for _ in 0..65 {
             assert!(
@@ -363,6 +392,69 @@ mod live_key_cursor_tests {
             );
         }
         assert!(cursor.yielded.is_empty());
+        assert!(cursor.snapshot.is_none());
+        assert!(cursor.frozen_keys.is_none());
+        assert_eq!(cursor.snapshot_pos, 65);
+
+        while advance_live_key_cursor(&container, &mut cursor)
+            .unwrap()
+            .is_some()
+        {}
+        assert!(cursor.pre_mutation_watch.is_none());
+        assert!(cursor.mutation_state.is_none());
+    }
+
+    #[test]
+    fn long_set_cursor_adapts_to_frozen_keys_and_releases_it() {
+        let mut items = pyrust_core::PySet::default();
+        for value in 0..100 {
+            items.insert(PyKey::Int(value));
+        }
+        let container = Value::set(items);
+        let mut cursor = LiveKeyCursor::set(&container);
+
+        for _ in 0..65 {
+            assert!(
+                advance_live_key_cursor(&container, &mut cursor)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(cursor.yielded.is_empty());
+        assert_eq!(cursor.frozen_keys.as_ref().map(Vec::len), Some(100));
+        assert!(cursor.snapshot.is_none());
+        assert_eq!(cursor.snapshot_pos, 65);
+
+        while advance_live_key_cursor(&container, &mut cursor)
+            .unwrap()
+            .is_some()
+        {}
+        assert!(cursor.frozen_keys.is_none());
+        assert!(cursor.snapshot.is_none());
+        assert!(cursor.mutation_state.is_none());
+    }
+
+    #[test]
+    fn long_tuple_key_set_cursor_falls_back_to_key_snapshot() {
+        let mut items = pyrust_core::PySet::default();
+        for value in 0..100 {
+            items.insert(PyKey::Tuple(Box::from([
+                PyKey::Int(value),
+                PyKey::Int(value),
+            ])));
+        }
+        let container = Value::set(items);
+        let mut cursor = LiveKeyCursor::set(&container);
+
+        for _ in 0..65 {
+            assert!(
+                advance_live_key_cursor(&container, &mut cursor)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(cursor.yielded.is_empty());
+        assert!(cursor.frozen_keys.is_none());
         assert_eq!(cursor.snapshot.as_ref().map(Vec::len), Some(100));
         assert_eq!(cursor.snapshot_pos, 65);
 
@@ -371,6 +463,86 @@ mod live_key_cursor_tests {
             .is_some()
         {}
         assert!(cursor.snapshot.is_none());
+        assert!(cursor.mutation_state.is_none());
+    }
+
+    #[test]
+    fn positional_dict_cursor_recovers_exact_seen_history_on_same_size_mutation() {
+        let mut items = PyDict::default();
+        for value in 0..100 {
+            items.insert(PyKey::Int(value), Value::int(value * 10));
+        }
+        let container = Value::dict(items);
+        let mut cursor = LiveKeyCursor::dict(&container, 2, 100);
+
+        for expected in 0..20 {
+            match super::next_positional_dict_step(&mut cursor) {
+                super::PositionalDictStep::Pair(k, v) => {
+                    assert_eq!(k.as_int(), Some(expected));
+                    assert_eq!(v.as_int(), Some(expected * 10));
+                }
+                _ => panic!("expected Pair at {expected}"),
+            }
+        }
+        // Same-size mutation replacing an unvisited key triggers lazy snapshot capture.
+        container.dict_shift_remove(&PyKey::Int(99)).unwrap();
+        container
+            .dict_insert(PyKey::Int(10_000), Value::int(100_000))
+            .unwrap();
+
+        assert!(matches!(
+            super::next_positional_dict_step(&mut cursor),
+            super::PositionalDictStep::Slow
+        ));
+        let mut rest = Vec::new();
+        while let Some(super::LiveDictViewItem::Pair(k, v)) =
+            advance_live_key_cursor(&container, &mut cursor).unwrap()
+        {
+            rest.push((k.as_int().unwrap(), v.as_int().unwrap()));
+        }
+        assert_eq!(rest.len(), 80);
+        assert_eq!(rest[0], (20, 200));
+        assert_eq!(rest[78], (98, 980));
+        assert_eq!(rest[79], (10_000, 100_000));
+        assert!(cursor.pre_mutation_watch.is_none());
+        assert!(cursor.exhausted);
+    }
+
+    #[test]
+    fn positional_dict_step_yields_and_defers_terminal_entry() {
+        let mut items = PyDict::default();
+        for value in 0..4 {
+            items.insert(PyKey::Int(value), Value::int(value * 10));
+        }
+        let container = Value::dict(items);
+        let mut cursor = LiveKeyCursor::dict(&container, 2, 4);
+
+        for expected in 0..3 {
+            match super::next_positional_dict_step(&mut cursor) {
+                super::PositionalDictStep::Pair(k, v) => {
+                    assert_eq!(k.as_int(), Some(expected));
+                    assert_eq!(v.as_int(), Some(expected * 10));
+                }
+                _ => panic!("expected Pair at index {expected}"),
+            }
+        }
+        assert!(matches!(
+            super::next_positional_dict_step(&mut cursor),
+            super::PositionalDictStep::Slow
+        ));
+        match advance_live_key_cursor(&container, &mut cursor).unwrap() {
+            Some(super::LiveDictViewItem::Pair(k, v)) => {
+                assert_eq!(k.as_int(), Some(3));
+                assert_eq!(v.as_int(), Some(30));
+            }
+            _ => panic!("expected terminal Pair at index 3"),
+        }
+        assert!(cursor.watching_terminal_key);
+        assert!(matches!(
+            super::next_positional_dict_step(&mut cursor),
+            super::PositionalDictStep::Exhausted
+        ));
+        assert!(cursor.exhausted);
         assert!(cursor.mutation_state.is_none());
     }
 }

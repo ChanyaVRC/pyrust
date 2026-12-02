@@ -12,15 +12,48 @@ struct TrackedDictMutationProbe {
     watched_presence: Vec<(PyKey, bool)>,
 }
 
+#[inline]
+fn capture_pre_mutation_dict_keys(state: &CollectionMutationStateInner, dict: &PyDict) {
+    if state.lazy_key_watches.get() == 0 {
+        return;
+    }
+    capture_pre_mutation_dict_keys_slow(state, dict);
+}
+
+#[inline]
+fn capture_pre_mutation_dict_keys_rc(
+    state: &CollectionMutationStateInner,
+    dict: &Rc<RefCell<PyDict>>,
+) {
+    if state.lazy_key_watches.get() == 0 {
+        return;
+    }
+    capture_pre_mutation_dict_keys_slow(state, &dict.borrow());
+}
+
+#[cold]
+#[inline(never)]
+fn capture_pre_mutation_dict_keys_slow(state: &CollectionMutationStateInner, dict: &PyDict) {
+    let current_version = state.version.get();
+    let mut watches = state.pre_mutation_key_watches.borrow_mut();
+    if let Some(entry) = watches
+        .iter_mut()
+        .find(|entry| entry.version == current_version && entry.keys.is_none())
+    {
+        entry.keys = Some(Rc::new(dict.keys().cloned().collect()));
+    }
+}
+
 fn begin_tracked_dict_mutation(
     state: &Option<Rc<CollectionMutationStateInner>>,
     dict: &Rc<RefCell<PyDict>>,
 ) -> Option<TrackedDictMutationProbe> {
     let state = state.as_ref()?;
+    let dict = dict.borrow();
+    capture_pre_mutation_dict_keys(state, &dict);
     if !state.has_dict_layout.get() {
         return None;
     }
-    let dict = dict.borrow();
     let watched_presence = if state.has_watchers.get() {
         state
             .removal_watchers

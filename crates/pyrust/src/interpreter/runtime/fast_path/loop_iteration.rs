@@ -64,16 +64,36 @@ pub(super) fn advance_loop_fast_state(
         }
         IterState::LiveKeysGuarded(guarded) => {
             let inner = guarded.state_mut();
-            match crate::interpreter::iteration::next_frozen_key_step(&mut inner.cursor) {
-                crate::interpreter::iteration::FrozenKeyStep::Item(value) => {
-                    regs[dst as usize] = value;
-                    LoopFastOutcome::Advanced
+            let cursor = &mut inner.cursor;
+            if cursor.frozen_keys.is_some() {
+                match crate::interpreter::iteration::next_frozen_key_step(cursor) {
+                    crate::interpreter::iteration::FrozenKeyStep::Item(value) => {
+                        regs[dst as usize] = value;
+                        LoopFastOutcome::Advanced
+                    }
+                    crate::interpreter::iteration::FrozenKeyStep::Exhausted => {
+                        LoopFastOutcome::Exhausted
+                    }
+                    crate::interpreter::iteration::FrozenKeyStep::Slow => {
+                        advance_loop_fast_state_slow(state, code, regs, pc, dst)
+                    }
                 }
-                crate::interpreter::iteration::FrozenKeyStep::Exhausted => {
-                    LoopFastOutcome::Exhausted
-                }
-                crate::interpreter::iteration::FrozenKeyStep::Slow => {
-                    advance_loop_fast_state_slow(state, code, regs, pc, dst)
+            } else {
+                match crate::interpreter::iteration::next_positional_dict_step(cursor) {
+                    crate::interpreter::iteration::PositionalDictStep::Item(value) => {
+                        regs[dst as usize] = value;
+                        LoopFastOutcome::Advanced
+                    }
+                    crate::interpreter::iteration::PositionalDictStep::Pair(first, second) => {
+                        store_loop_pair(code, regs, pc, dst, first, second);
+                        LoopFastOutcome::Advanced
+                    }
+                    crate::interpreter::iteration::PositionalDictStep::Exhausted => {
+                        LoopFastOutcome::Exhausted
+                    }
+                    crate::interpreter::iteration::PositionalDictStep::Slow => {
+                        advance_loop_fast_state_slow(state, code, regs, pc, dst)
+                    }
                 }
             }
         }
@@ -326,6 +346,6 @@ pub(super) fn store_loop_pair(
         regs[base + 1] = second;
         *pc += 1;
     } else {
-        regs[dst as usize] = Value::tuple_pair(first, second);
+        regs[dst as usize].store_tuple_pair(first, second);
     }
 }
