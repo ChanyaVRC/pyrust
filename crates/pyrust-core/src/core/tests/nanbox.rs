@@ -316,3 +316,61 @@ fn as_str_on_str_value_still_works() {
     assert_eq!(Value::string("hello").as_str(), Some("hello"));
     assert_eq!(Value::none().as_str(), None);
 }
+
+// ── Compact boxed i64 (#3681) ────────────────────────────────────────────────
+
+fn is_compact_boxed_i64(v: &Value) -> bool {
+    super::top16(v.0) == super::TAG_OPAQUE
+        && matches!(unsafe { &*v.opaque_ptr() }, super::Opaque::PyInt64(_))
+}
+
+#[test]
+fn int_storage_tiers_split_at_i48_and_i64_boundaries() {
+    const MAX_I48: i64 = (1 << 47) - 1;
+    const MIN_I48: i64 = -(1 << 47);
+    for n in [0, 1, -1, MAX_I48, MIN_I48] {
+        let v = Value::int(n);
+        assert_eq!(v.as_inline_int(), Some(n), "{n} must stay inline");
+        assert!(!is_compact_boxed_i64(&v));
+    }
+    for n in [MAX_I48 + 1, MIN_I48 - 1, 1 << 50, i64::MAX, i64::MIN] {
+        let v = Value::int(n);
+        assert!(is_compact_boxed_i64(&v), "{n} must use the compact box");
+        assert_eq!(v.as_inline_int(), None);
+        assert_eq!(v.as_int(), Some(n));
+        assert!(v.is_int());
+        assert!(matches!(v.kind(), ValueKind::Int(k) if k == n));
+        assert_eq!(v.to_key(), Some(PyKey::Int(n)));
+    }
+}
+
+#[test]
+fn bigint_constructor_normalises_values_that_fit_i64() {
+    use num_bigint::BigInt;
+    assert_eq!(Value::bigint(BigInt::from(7)).as_inline_int(), Some(7));
+    let boxed = Value::bigint(BigInt::from(i64::MAX));
+    assert!(is_compact_boxed_i64(&boxed));
+    assert_eq!(boxed.as_int(), Some(i64::MAX));
+    let big = BigInt::from(i64::MAX) + BigInt::from(1);
+    let v = Value::bigint(big.clone());
+    assert!(!is_compact_boxed_i64(&v));
+    assert_eq!(v.as_int(), None);
+    assert!(v.is_int());
+    assert!(matches!(v.kind(), ValueKind::BigInt(b) if *b == big));
+    assert_eq!(Value::uint(u64::MAX).as_int(), None);
+}
+
+#[test]
+fn compact_boxed_i64_identity_follows_the_shared_slot() {
+    let a = Value::int(1 << 50);
+    let alias = a.clone();
+    let other = Value::int(1 << 50);
+    assert!(a.is_identical_to(&alias));
+    assert!(!a.is_identical_to(&other));
+    assert_eq!(a.value_id(), alias.value_id());
+    assert_ne!(a.value_id(), other.value_id());
+    assert_eq!(a.refcount(), 2);
+    drop(alias);
+    assert_eq!(a.refcount(), 1);
+    assert_eq!(a.to_key(), other.to_key());
+}

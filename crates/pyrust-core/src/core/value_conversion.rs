@@ -8,13 +8,11 @@ impl Value {
         );
         match top16(self.0) {
             TAG_INT => Some(self.as_int_raw()),
-            TAG_OPAQUE => {
-                if let Opaque::PyBigInt(rc) = unsafe { &*self.opaque_ptr() } {
-                    rc.to_i64()
-                } else {
-                    None
-                }
-            }
+            TAG_OPAQUE => match unsafe { &*self.opaque_ptr() } {
+                Opaque::PyInt64(n) => Some(*n),
+                Opaque::PyBigInt(rc) => rc.to_i64(),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -58,6 +56,7 @@ impl Value {
                 ValueKind::List(inner.items.borrow())
             }
             TAG_OPAQUE => match unsafe { &*self.opaque_ptr() } {
+                Opaque::PyInt64(n) => ValueKind::Int(*n),
                 Opaque::PyBigInt(rc) => {
                     if let Some(n) = rc.to_i64() {
                         ValueKind::Int(n)

@@ -174,7 +174,7 @@ impl WeakValueCache {
                 }
                 // Identity-free immutable scalars with no reference-bearing
                 // payload may be cloned directly.
-                Opaque::Range { .. } | Opaque::Complex(..) => {
+                Opaque::Range { .. } | Opaque::PyInt64(_) | Opaque::Complex(..) => {
                     Some(Self(Kind::Owned(value.clone())))
                 }
                 Opaque::SmallTuple1 { .. }

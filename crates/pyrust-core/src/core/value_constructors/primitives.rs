@@ -71,8 +71,16 @@ impl Value {
         if (MIN_I48..=MAX_I48).contains(&n) {
             Value::from_bits(TAG_INT_BITS | (n as u64 & PAYLOAD_MASK))
         } else {
-            Value::opaque(Opaque::PyBigInt(Rc::new(BigInt::from(n))))
+            Value::int64_boxed(n)
         }
+    }
+
+    /// Out-of-line slow half of [`Value::int`]: box an `i64` outside the
+    /// inline `i48` range into one pooled opaque slot (#3681).
+    #[cold]
+    #[inline(never)]
+    fn int64_boxed(n: i64) -> Self {
+        Value::opaque(Opaque::PyInt64(n))
     }
 
     /// Box an *unsigned* 64-bit integer as a Python `int`.
@@ -87,8 +95,15 @@ impl Value {
         }
     }
 
+    /// Box an arbitrary-precision int.  Values that fit in `i64` are
+    /// normalised through [`Value::int`] (inline `i48` or the compact
+    /// `Opaque::PyInt64`), so `Opaque::PyBigInt` only ever holds values
+    /// outside `i64` (#3681).
     pub fn bigint(n: BigInt) -> Self {
-        Value::opaque(Opaque::PyBigInt(Rc::new(n)))
+        match n.to_i64() {
+            Some(small) => Value::int(small),
+            None => Value::opaque(Opaque::PyBigInt(Rc::new(n))),
+        }
     }
 
     /// Box an `f64`.
