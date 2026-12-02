@@ -33,7 +33,7 @@ use crate::value::Value;
 /// Build a fresh exec namespace dict for a built-in module's Python body file,
 /// pre-seeded with `__name__` set to the module's name.
 ///
-/// `inject_python_members` exec's a Python source (e.g. `decimal_py.py`) into a
+/// `inject_python_members` exec's a Python source (e.g. `doctest_py.py`) into a
 /// throwaway dict.  CPython's class machinery reads the global `__name__` to set
 /// `__module__` on classes defined in that source; without it every such class
 /// would report `__module__ == "__main__"` (issue #2801).  Seeding `__name__`
@@ -369,6 +369,7 @@ macro_rules! pyrust_builtin_modules {
                 "sqlite3" => return sqlite3::post_load_init(interp, module),
                 "sqlite3.dbapi2" => return sqlite3_dbapi2::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
+                "decimal" => return decimal::post_load_init(interp, module),
                 "datetime" => return datetime::post_load_init(interp, module),
                 "zoneinfo" => return zoneinfo::post_load_init(interp, module),
                 "email._parseaddr" => return email_parseaddr::post_load_init(interp, module),
@@ -800,12 +801,13 @@ pyrust_builtin_modules! {
     // dialect type and registry, `field_size_limit`, the `Dialect` family,
     // `DictReader` / `DictWriter` and `Sniffer` — implemented 100% natively.
     csv,
-    // `decimal` (issue #2806): a port of CPython 3.12's pure-Python
-    // `_pydecimal.py` (`decimal_py.py`) — `Decimal`, `Context`,
-    // `getcontext` / `setcontext` / `localcontext`, the `ROUND_*` constants,
-    // and the `DecimalException` hierarchy — injected by the `@inject`
-    // post-load hook.  The native body is empty.
-    decimal @inject,
+    // `decimal` (issues #2806, #3697): 100% native Rust in `bodies/decimal.rs`
+    // (+ `decimal/`) — `Decimal`, `Context`, `getcontext` / `setcontext` /
+    // `localcontext`, the `ROUND_*` constants and the `DecimalException`
+    // hierarchy with the surface of CPython's C `_decimal`; `post_load_init`
+    // builds `DecimalTuple`, the template contexts and the context variable.
+    // No `@inject`.
+    decimal,
     // `fractions` (issues #2810, #3412): 100% native Rust in
     // `bodies/fractions.rs` — the `Fraction` rational-number class over
     // `BigInt` numerator/denominator; `post_load_init` makes it a

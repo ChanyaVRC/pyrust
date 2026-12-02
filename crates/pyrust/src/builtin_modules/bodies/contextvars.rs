@@ -1204,3 +1204,25 @@ fn new_instance_unchecked(class: &Rc<RefCell<PyClass>>) -> Value {
         attrs: InstanceAttrs::new(),
     })))
 }
+
+// ── Native access for other built-in modules ─────────────────────────────────
+
+/// The value of the `ContextVar` `var` in the current context, or `None`
+/// when it is unset there (the variable's own default is not consulted).
+/// Used by `decimal`, whose current arithmetic context is a context
+/// variable; the `contextvars` module must have been imported.
+pub(crate) fn native_var_get(var: &Value) -> Result<Option<Value>> {
+    let context = current_context()?;
+    context_lookup(&context, identity(var))
+}
+
+/// Bind the `ContextVar` `var` to `value` in the current context without
+/// creating a `Token`.
+pub(crate) fn native_var_set(var: &Value, value: Value) -> Result<()> {
+    let context = current_context()?;
+    let key = identity(var);
+    with_native_state::<ContextState, _>(&context, CONTEXT_TP, |state| {
+        state.data.borrow_mut().insert(key, (var.clone(), value));
+        Ok(())
+    })
+}

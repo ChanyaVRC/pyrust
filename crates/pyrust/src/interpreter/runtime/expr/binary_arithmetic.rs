@@ -76,7 +76,7 @@ impl Interpreter {
                     }
                     // Non-bytes LHS with bytearray/BASub RHS: mirror CPython's
                     // per-type error messages using the original RHS type name.
-                    let rt = value_type_name_str(&right);
+                    let rt = pyrust_core::error_type_name(&right);
                     let err_msg = match lhs_coerced.kind() {
                         ValueKind::Str(_) | ValueKind::List(_) | ValueKind::Tuple(_) => {
                             let lt = value_type_name_str(&lhs_coerced);
@@ -148,8 +148,10 @@ impl Interpreter {
                 // sequence type whose concat slot ran); RHS name comes from
                 // the original operand so subclass names are preserved
                 // (e.g. `not "MyInt"`).
+                // (e.g. `not "MyInt"`); a C type shows its `tp_name`
+                // (`not "decimal.Decimal"`).
                 let lt = value_type_name_str(&l);
-                let rt = value_type_name_str(&right);
+                let rt = pyrust_core::error_type_name(&right);
                 Err(pyrust_core::type_err!(
                     "can only concatenate {lt} (not \"{rt}\") to {lt}"
                 ))
