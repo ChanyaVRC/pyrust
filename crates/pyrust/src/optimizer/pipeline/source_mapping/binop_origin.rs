@@ -65,6 +65,12 @@ fn is_cmp_jump_insn(insn: &Insn) -> bool {
 /// legitimately duplicate from one source comparison.  Any other surplus means
 /// the streams are not a 1:1 rewrite of each other and the whole map is
 /// abandoned (a missing anchor beats a wrong one, #2426).
+///
+/// A duplicated back-edge test never takes part in the pairing: it would
+/// otherwise claim the next old comparison with the same operator (e.g. an
+/// `assert x == y` after a `while True: if n == 0: break` loop, #3723) and
+/// shift that statement's line onto the loop test.  It inherits its header's
+/// origin afterwards instead.
 fn build_binop_derived_origin(
     old_insns: &[Insn],
     origin_new_insns: &[Insn],
@@ -77,6 +83,7 @@ fn build_binop_derived_origin(
     let new_derived: Vec<(usize, crate::ast::BinaryOp)> = origin_new_insns
         .iter()
         .enumerate()
+        .filter(|&(i, _)| duplicated_back_edge_header(origin_new_insns, i).is_none())
         .filter_map(|(i, insn)| binop_derived_op(insn).map(|op| (i, op)))
         .collect();
     let mut binop_derived_origin: HashMap<usize, usize> = HashMap::new();
@@ -121,6 +128,17 @@ fn cmp_jump_test_operands(insn: &Insn) -> Option<(u32, crate::ast::BinaryOp, boo
     }
 }
 
+/// The header test duplicated by the backward comparison jump at `i`: the
+/// same comparison sitting immediately before the jump's loop-body target.
+/// Loop inversion and the top-break rotation re-run a loop's header test at
+/// its back-edge this way.
+fn duplicated_back_edge_header(new_insns: &[Insn], i: usize) -> Option<usize> {
+    let operands = cmp_jump_test_operands(&new_insns[i])?;
+    let off = insn_jump_off(&new_insns[i]).filter(|off| *off < 0)?;
+    let header: usize = (i as i64 + i64::from(off)).try_into().ok()?;
+    (header < i && cmp_jump_test_operands(&new_insns[header]) == Some(operands)).then_some(header)
+}
+
 /// A rotated or inverted loop re-runs its header test at the back-edge: the
 /// duplicate has no old counterpart of its own, but it *is* the same source
 /// comparison as the header immediately before its loop-body target, so it
@@ -134,24 +152,11 @@ fn adopt_origin_for_duplicated_back_edge_tests(
     if origin.is_empty() {
         return;
     }
-    for (i, insn) in new_insns.iter().enumerate() {
+    for i in 0..new_insns.len() {
         if origin.contains_key(&i) {
             continue;
         }
-        let Some(operands) = cmp_jump_test_operands(insn) else {
-            continue;
-        };
-        let Some(off) = insn_jump_off(insn).filter(|off| *off < 0) else {
-            continue;
-        };
-        let Some(header) = (i as i64 + i64::from(off))
-            .try_into()
-            .ok()
-            .filter(|h: &usize| *h < i)
-        else {
-            continue;
-        };
-        if cmp_jump_test_operands(&new_insns[header]) == Some(operands)
+        if let Some(header) = duplicated_back_edge_header(new_insns, i)
             && let Some(&old_i) = origin.get(&header)
         {
             origin.insert(i, old_i);

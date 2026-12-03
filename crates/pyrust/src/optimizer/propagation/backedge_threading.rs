@@ -56,6 +56,17 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// is dropped once nothing reaches it (e.g. `if c: <multi-insn exit block>`
 /// at the end of the body).
 ///
+/// When the exit is laid out after the loop instead (the MIR loop-aware
+/// layout, #3723), the test skips over the back-edge:
+///
+/// ```text
+/// [i]   CmpJumpIf*(c, +1)      ; leave the loop when breaking
+/// [i+1] Jump(→ L)
+/// [i+2] X
+/// ```
+/// becomes `[i] CmpJumpIf*'(c, → L); [i+1] X` — the opposite sense loops
+/// back directly — provided nothing else jumps to the dropped `Jump`.
+///
 /// ## Top break (`while True: if c: break; body`)
 ///
 /// ```text
@@ -162,14 +173,11 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
             retargeted.push(t);
         }
     }
-    if retargeted.is_empty() {
-        return insns;
-    }
     // Drop each `Jump` that nothing reaches any more: no remaining branch
     // targets it and the instruction before it never falls through.
     let incoming = incoming_counts(&out);
     let mut keep = vec![true; n];
-    for t in retargeted {
+    for &t in &retargeted {
         let prev_falls_through = t > 0
             && !matches!(
                 insns[t - 1],
@@ -178,6 +186,36 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
         if incoming[t] == 0 && !prev_falls_through && t > 0 {
             keep[t] = false;
         }
+    }
+    // A comparison that skips exactly over the back-edge `Jump` loops back
+    // itself with the opposite sense; the `Jump` it no longer falls into goes.
+    let mut inverted = false;
+    for i in 0..n.saturating_sub(2) {
+        if insn_jump_off(&out[i]) != Some(1) || !is_cmp_cond_jump(&out[i]) {
+            continue;
+        }
+        let Insn::Jump(kb) = out[i + 1] else {
+            continue;
+        };
+        let target = i as i64 + 2 + i64::from(kb);
+        if kb >= 0 || target < 0 || target as usize >= i {
+            continue;
+        }
+        let l = target as usize;
+        if incoming[i + 1] != 0
+            || stacks[i].is_none()
+            || stacks[i] != stacks[i + 1]
+            || stacks[i] != stacks[l]
+            || loop_opens_with_exit_header(&insns, l, i, i + 1)
+        {
+            continue;
+        }
+        out[i] = invert_cmp_cond_jump(&out[i], (l as i64 - i as i64 - 1) as i32);
+        keep[i + 1] = false;
+        inverted = true;
+    }
+    if retargeted.is_empty() && !inverted {
+        return insns;
     }
     compact(out, &keep)
 }
