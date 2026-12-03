@@ -169,7 +169,7 @@ impl DictReplaySequence {
         self.visit_in_order(self.root, &mut visit);
     }
 
-    fn matches_entries(&self, entries: &IndexMap<PyKey, Value, PyHasher>) -> bool {
+    fn matches_entries(&self, entries: &IndexMap<PyKey, Value, PyKeyHasher>) -> bool {
         let mut entries = entries.keys();
         let mut matches = true;
         self.for_each(|replay| {
@@ -351,7 +351,7 @@ impl DictMutationJournal {
     #[inline(never)]
     fn materialize(
         &self,
-        entries: &IndexMap<PyKey, Value, PyHasher>,
+        entries: &IndexMap<PyKey, Value, PyKeyHasher>,
         initial_table_size: usize,
         initial_unicode_only: bool,
         current_unicode_only: bool,

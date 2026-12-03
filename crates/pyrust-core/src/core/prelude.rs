@@ -1,11 +1,14 @@
-/// Build-hasher used by the `dict` and `set` backing stores.
+/// Build-hasher for interpreter-internal maps keyed by names, pointers and
+/// other non-`PyKey` data (module namespaces, class tables, ...).
 ///
-/// An interpreter's internal dicts carry no DoS-resistance requirement (CPython
+/// An interpreter's internal maps carry no DoS-resistance requirement (CPython
 /// itself uses a fast, non-cryptographic hash), so the stdlib's SipHash default
-/// is pure overhead on every insert/lookup/set-op.  `FxBuildHasher`
-/// (`rustc_hash`) replaces it with a fast multiply-xor hash.  This only changes
-/// bucket placement — `IndexMap`/`IndexSet` keep their insertion-ordered Vec, so
-/// dict/set iteration order is unaffected.  `PyKey`'s `Hash` impl is unchanged.
+/// is pure overhead on every insert/lookup.  `FxBuildHasher` (`rustc_hash`)
+/// replaces it with a fast multiply-xor hash.  This only changes bucket
+/// placement — `IndexMap`/`IndexSet` keep their insertion-ordered Vec, so
+/// iteration order is unaffected.  The `dict` and `set` backing stores use
+/// [`PyKeyHasher`] instead, which matches this hasher for every non-integer
+/// key but keeps runs of integer keys in neighbouring buckets (#3721).
 pub type PyHasher = FxBuildHasher;
 
 const POISONED_OBJECT_KEY_COUNT: usize = usize::MAX;
@@ -27,8 +30,10 @@ include!("prelude/set.rs");
 /// `swap_remove`, to keep the surviving entries in order — exactly like
 /// `dict.__delitem__`.
 ///
-/// Hashed with `PyHasher` for the same reason `PyDict` is: a module namespace is
-/// interpreter-internal, so SipHash buys nothing here. The hasher only decides
+/// Hashed with `PyHasher` rather than SipHash for the same reason `PyDict` uses
+/// a fast hasher: a module namespace is interpreter-internal, so SipHash buys
+/// nothing here, and its `String` keys gain nothing from `PyKeyHasher`'s
+/// integer-key placement. The hasher only decides
 /// bucket placement — the insertion-ordered entry vector, and therefore
 /// iteration order, is unaffected.
 pub type ModuleAttrs = IndexMap<String, Value, PyHasher>;

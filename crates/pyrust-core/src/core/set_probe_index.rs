@@ -418,7 +418,7 @@ impl SetMutationJournal {
 
     fn materialize_tail_removals(
         &self,
-        entries: &IndexSet<PyKey, PyHasher>,
+        entries: &IndexSet<PyKey, PyKeyHasher>,
         initial_table_size: usize,
     ) -> PySetProbeSnapshot {
         let live_len = entries.len();
@@ -449,7 +449,7 @@ impl SetMutationJournal {
 
     fn materialize(
         &self,
-        entries: &IndexSet<PyKey, PyHasher>,
+        entries: &IndexSet<PyKey, PyKeyHasher>,
         initial_table_size: usize,
     ) -> PySetProbeSnapshot {
         if self.has_only_tail_removals(entries.len()) {

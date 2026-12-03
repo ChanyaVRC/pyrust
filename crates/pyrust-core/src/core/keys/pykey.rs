@@ -232,7 +232,7 @@ impl PyKey {
             }
             PyKey::FrozenSet(key) => {
                 4u8.hash(state);
-                key.py_hash().hash(state);
+                (key.py_hash() as u64).hash(state);
             }
             PyKey::Tuple(items) => {
                 5u8.hash(state);
@@ -272,9 +272,9 @@ impl Eq for PyKey {}
 impl Hash for PyKey {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // NOTE: `Bool(b)` and integer-valued `Float`/`BigInt`/`Complex` share
-        // tag 0 + the `i64` payload with `Int` so equal numeric keys collide
-        // in the same bucket (Hash + Eq contract).
+        // NOTE: `Bool(b)` and integer-valued `Float`/`BigInt`/`Complex` all
+        // feed the same `hash_i64_key` write as `Int` so equal numeric keys
+        // collide in the same bucket (Hash + Eq contract).
         match self {
             PyKey::Int(v) => hash_i64_key(*v, state),
             PyKey::Str(s) => {

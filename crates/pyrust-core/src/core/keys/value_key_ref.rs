@@ -90,7 +90,7 @@ impl<'a> ValueKeyRef<'a> {
                 });
                 debug_assert!(matched, "ValueKeyRef only accepts frozenset BuiltinObjects");
                 4u8.hash(state);
-                py_hash.hash(state);
+                (py_hash as u64).hash(state);
             }
             ValueKind::Int(_) | ValueKind::Str(_) => unreachable!(),
             _ => unreachable!("ValueKeyRef invariant violated"),

@@ -107,7 +107,7 @@ impl DictPythonHashIndex {
     }
 
     fn from_entries(
-        entries: &IndexMap<PyKey, Value, PyHasher>,
+        entries: &IndexMap<PyKey, Value, PyKeyHasher>,
         initial_table_size: usize,
         initial_unicode_only: bool,
         current_unicode_only: bool,

@@ -150,12 +150,18 @@ fn py_hash_complex(re: f64, im: f64) -> i64 {
     if result == -1 { -2 } else { result }
 }
 
-/// Feed an `i64` (used by `Int`, `Bool`, and in-range `Float`/`BigInt` keys)
-/// into the `IndexMap`/`IndexSet` bucket hasher.
+/// Feed an integer-valued key into the `IndexMap`/`IndexSet` bucket hasher.
+///
+/// This is the single choke point for every key whose value is an integer
+/// that fits in an `i64`: `Int`, `Bool`, integer-valued `Float`, in-range
+/// `BigInt`, and real-valued `Complex` with an integral real part.  Equal
+/// numeric keys (`1 == 1.0 == True == 1+0j`) therefore feed the identical
+/// single `write_i64` call, which is also the only `write_i64` any key hash
+/// performs: [`PyKeyHashState`] treats it as the integer channel and places
+/// the key with [`int_key_bucket_hash`].  Other hashers see a plain `i64`.
 #[inline]
 fn hash_i64_key<H: Hasher>(value: i64, state: &mut H) {
-    0u8.hash(state);
-    value.hash(state);
+    state.write_i64(value);
 }
 
 /// Feed a `BigInt` into the `IndexMap`/`IndexSet` bucket hasher, unifying with
@@ -166,7 +172,159 @@ fn hash_bigint_key<H: Hasher>(n: &BigInt, state: &mut H) {
         hash_i64_key(i, state);
     } else {
         1u8.hash(state);
-        pykey_hash_bigint(n).hash(state);
+        (pykey_hash_bigint(n) as u64).hash(state);
+    }
+}
+
+/// log2 of the run of consecutive integers that [`int_key_bucket_hash`] keeps
+/// in consecutive buckets.
+///
+/// Eight keys fill one 64-byte line of hashbrown's index slots.  Longer runs
+/// improve locality further but make two neighbouring runs overlap more
+/// often, which costs extra probes while small and medium tables grow.
+const INT_KEY_BLOCK_BITS: u32 = 3;
+
+/// Multiplier of the block-number mix: `rustc-hash` 2's `FxHasher` constant,
+/// so a block number is spread exactly like Fx spreads a lone integer.
+const INT_KEY_MIX: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Left rotation `rustc-hash` 2 applies in `FxHasher::finish`, moving the
+/// best-mixed product bits down to where hashbrown reads its bucket index.
+const INT_KEY_FX_ROTATE: u32 = 26;
+
+/// The top 7 hash bits, which hashbrown stores as a bucket's control tag.
+const INT_KEY_TAG_BITS: u64 = 0x7f << 57;
+
+/// Locality-preserving bucket hash for an integer key (#3721).
+///
+/// hashbrown (behind `IndexMap`/`IndexSet`) takes the bucket index from the
+/// low bits of the hash and its 7-bit control tag (`h2`) from the top 7 bits.
+/// Hashing each integer independently scatters `0, 1, 2, ...` over the whole
+/// table, so every operation on a large int-keyed dict or set misses cache
+/// and TLB; CPython avoids that because `hash(int)` is the identity.  Here,
+/// with `B = INT_KEY_BLOCK_BITS`, `y = x >> B` is the key's block number:
+///
+/// - each block starts at the Fx spread of `y` (`y * INT_KEY_MIX`, rotated
+///   like `FxHasher::finish`), and its `2^B` keys occupy the consecutive
+///   buckets from there.  A dense or sequential key range therefore touches a
+///   new region of the table once per block instead of once per key, and
+///   consecutive blocks follow Fx's multiplicative (Weyl) sequence, which
+///   spaces them evenly, so neighbouring runs rarely overlap;
+/// - keys whose low `B` bits are all equal (strides of `2^B` or more) are
+///   spread exactly like Fx spreads their block numbers;
+/// - `y` is first XORed with `y >> 32`.  That leaves `y < 2^32` untouched, but
+///   moves bits down for keys with many trailing zero bits (`i << 50` makes a
+///   plain multiplicative hash collapse onto a few buckets).  For `i << k` the
+///   two copies never overlap, so the block positions still advance by a
+///   constant stride that hardware prefetchers follow;
+/// - the `h2` tag XORs `x`'s low `B` bits into the top bits, so the members of
+///   one run get distinct tags and a probe does not compare against its
+///   neighbours, and also mixes in the product's top bits.  Keys that are
+///   neighbours in a Weyl sequence differ by structured amounts in the bits
+///   just below the bucket bits, so tags taken from there alone repeat inside
+///   a probe window for strided keys such as `i << 20`.
+///
+/// Bucket placement is unobservable from Python: iteration order comes from
+/// the insertion-ordered entry vector, and CPython's set/dict probe-order
+/// emulation keeps its own `py_hash_pykey` journals.
+#[inline(always)]
+const fn int_key_bucket_hash(value: i64) -> u64 {
+    const B: u32 = INT_KEY_BLOCK_BITS;
+    let x = value as u64;
+    let block = x >> B;
+    let mixed = (block ^ (block >> 32)).wrapping_mul(INT_KEY_MIX);
+    let start = mixed.rotate_left(INT_KEY_FX_ROTATE + B);
+    let placed = start.wrapping_add(x & ((1 << B) - 1));
+    placed ^ (x << (64 - B)) ^ (mixed & INT_KEY_TAG_BITS)
+}
+
+/// `BuildHasher` for the `PyDict` and `PySet` backing stores (#3721).
+///
+/// Integer keys get the block-local [`int_key_bucket_hash`]; every other key
+/// (strings, tuples, floats, bytes, objects, ...) is hashed exactly as
+/// [`PyHasher`] (`FxBuildHasher`) hashes it.  Like `PyHasher`, it only decides
+/// bucket placement and carries no DoS-resistance requirement.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PyKeyHasher;
+
+impl std::hash::BuildHasher for PyKeyHasher {
+    type Hasher = PyKeyHashState;
+
+    #[inline]
+    fn build_hasher(&self) -> PyKeyHashState {
+        PyKeyHashState {
+            fx: rustc_hash::FxHasher::default(),
+            pending_int: 0,
+        }
+    }
+}
+
+/// Hasher state built by [`PyKeyHasher`].
+///
+/// `write_i64` is the integer channel (see [`hash_i64_key`]): it parks the
+/// value's [`int_key_bucket_hash`] in `pending_int` and first flushes any
+/// previously parked value into the Fx stream, so the position of an int
+/// inside a tuple key still matters.  All other writes go straight to an
+/// inner `FxHasher`, and `finish` XORs the two halves.
+///
+/// - A lone int key never touches the Fx stream (flushing the initial zero
+///   leaves the zero Fx state unchanged, and `FxHasher::finish(0) == 0`), so
+///   its hash is exactly `int_key_bucket_hash(value)`.
+/// - A key without ints leaves `pending_int == 0`, so its hash is exactly the
+///   `FxHasher` hash.
+/// - A tuple ending in an int XORs a fixed prefix hash with that int's
+///   block-local hash, which keeps runs of the last element local too.
+#[derive(Clone)]
+pub struct PyKeyHashState {
+    fx: rustc_hash::FxHasher,
+    pending_int: u64,
+}
+
+impl Hasher for PyKeyHashState {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.fx.write(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.fx.write_u8(i);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.fx.write_u16(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.fx.write_u32(i);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.fx.write_u64(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.fx.write_u128(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.fx.write_usize(i);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.fx.write_u64(self.pending_int);
+        self.pending_int = int_key_bucket_hash(value);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.fx.finish() ^ self.pending_int
     }
 }
 
@@ -176,8 +334,8 @@ fn hash_bigint_key<H: Hasher>(n: &BigInt, state: &mut H) {
 /// Shared by `PyKey::Float`, `ValueKeyRef` float, and real-valued `Complex`
 /// hashing: equal numeric keys must produce identical hasher input.
 ///
-/// - Integer-valued and within `i64`: tag 0 + the `i64`, identical to
-///   `PyKey::Int` / `PyKey::Bool`.
+/// - Integer-valued and within `i64`: the [`hash_i64_key`] integer channel,
+///   identical to `PyKey::Int` / `PyKey::Bool`.
 /// - Integer-valued beyond `i64`: tag 1 + Mersenne-prime reduction, identical
 ///   to the `PyKey::BigInt` out-of-range arm (so `1e20` and `10**20` collide).
 /// - Fractional or non-finite: tag 1 + the raw bits.
@@ -193,7 +351,7 @@ fn hash_float_bits<H: Hasher>(bits: u64, state: &mut H) {
         && f.fract() == 0.0
         && let Some(big) = BigInt::from_f64(f)
     {
-        pykey_hash_bigint(&big).hash(state);
+        (pykey_hash_bigint(&big) as u64).hash(state);
         return;
     }
     bits.hash(state);
