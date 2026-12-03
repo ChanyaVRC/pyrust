@@ -300,17 +300,15 @@ impl Compiler {
 
     fn compile_named_expr(&mut self, target: &Symbol, value: &Expr) -> Reg {
         let val_reg = self.compile_expr(value);
+        // Share the ordinary name-store path: at module scope a fast-local
+        // write must be followed by `SyncModuleGlobal`, or an exposed module
+        // namespace (`globals()`, `sys.modules[__name__]`, an `exec` dict) and
+        // every later `LoadGlobal` of the name keep the old value.  Module
+        // registers >= 64 are never tracked in `def_set`, so their reads are
+        // always such `LoadGlobal`s (#3715).
+        self.compile_store_name(target, val_reg);
         if let Some(reg) = self.local_reg(target) {
-            if val_reg != reg {
-                self.emit(Insn::Move(reg, val_reg));
-            }
-            self.maybe_record_class_store(reg);
             self.mark_def(reg);
-        } else if let Some(cell_idx) = self.resolve_cell_slot_for_write(target) {
-            self.emit(Insn::StoreCell(cell_idx, val_reg));
-        } else {
-            let name_idx = self.intern_name(target);
-            self.emit(Insn::StoreGlobal(name_idx, val_reg));
         }
         val_reg
     }
