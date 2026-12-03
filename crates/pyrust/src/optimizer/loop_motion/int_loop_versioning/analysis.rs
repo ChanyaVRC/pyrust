@@ -600,7 +600,123 @@ fn find_int_loop_candidates(
         } else {
             None
         };
-        let has_fusion = counted_latch.is_some();
+        // Continue-path fusion (#3725): interior `BinOpImm`/`BinOpConst` +
+        // optional `SyncModuleGlobal`s + `Jump -> h` threaded through the loop
+        // header's comparison into `CountCmpJump{True,False} -> body` +
+        // `Jump -> exit`.
+        let mut continue_latches: Vec<IntLoopContinueLatch> = Vec::new();
+        if matches!(
+            kind,
+            IntLoopCandidateKind::Inverted | IntLoopCandidateKind::LenHeaderWhile { .. }
+        ) && let Some(exit_target) = int_loop_target(hdr, &insns[hdr])
+            && exit_target > back
+        {
+            for jump_pc in (hdr + 1)..back {
+                let Insn::Jump(off) = insns[jump_pc] else {
+                    continue;
+                };
+                if off >= 0 || (jump_pc as i64 + 1 + i64::from(off)) != h as i64 {
+                    continue;
+                }
+                let mut prev_non_sync = None;
+                for i in (hdr + 1..jump_pc).rev() {
+                    if !matches!(insns[i], Insn::SyncModuleGlobal(..)) {
+                        prev_non_sync = Some(i);
+                        break;
+                    }
+                }
+                let Some(step_pc) = prev_non_sync else {
+                    continue;
+                };
+                if continue_latches
+                    .last()
+                    .is_some_and(|prev| step_pc <= prev.jump_pc)
+                {
+                    continue;
+                }
+                let has_continue_interior_landing = insns[h..=back]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rel, region_insn)| int_loop_target(h + rel, region_insn))
+                    .any(|t| t > step_pc && t <= jump_pc);
+                if has_continue_interior_landing {
+                    continue;
+                }
+                let Some((var, imm)) = int_loop_latch_step(&insns[step_pc], consts) else {
+                    continue;
+                };
+                let matched = match kind {
+                    IntLoopCandidateKind::Inverted => match insns[hdr] {
+                        Insn::CmpJumpIfFalse(a, op, b, _) | Insn::CmpJumpIfTrue(a, op, b, _) => {
+                            let oriented = if a == var {
+                                Some((op, b))
+                            } else if b == var {
+                                flip_int_cmp_op(op).map(|flipped| (flipped, a))
+                            } else {
+                                None
+                            };
+                            oriented.map(|(op, stop)| {
+                                (op, stop, matches!(insns[hdr], Insn::CmpJumpIfFalse(..)))
+                            })
+                        }
+                        Insn::CmpJumpIfFalseConst(a, op, cidx, _)
+                        | Insn::CmpJumpIfTrueConst(a, op, cidx, _)
+                            if a == var =>
+                        {
+                            let stop_reg = match const_fuse {
+                                Some((tmp, existing_cidx)) if existing_cidx == cidx => Some(tmp),
+                                None if *num_regs < MAX_FRAME_REGS => {
+                                    let tmp = *num_regs as Reg;
+                                    const_fuse = Some((tmp, cidx));
+                                    Some(tmp)
+                                }
+                                _ => None,
+                            };
+                            stop_reg.map(|stop| {
+                                (
+                                    op,
+                                    stop,
+                                    matches!(insns[hdr], Insn::CmpJumpIfFalseConst(..)),
+                                )
+                            })
+                        }
+                        _ => None,
+                    },
+                    IntLoopCandidateKind::LenHeaderWhile { callee, seq, .. } if var != seq => {
+                        match insns[hdr] {
+                            Insn::CmpJumpIfFalse(a, op, b, _)
+                            | Insn::CmpJumpIfTrue(a, op, b, _) => {
+                                let latched_op = if a == var && b == callee {
+                                    Some(op)
+                                } else if b == var && a == callee {
+                                    flip_int_cmp_op(op)
+                                } else {
+                                    None
+                                };
+                                latched_op.map(|op| {
+                                    (op, callee, matches!(insns[hdr], Insn::CmpJumpIfFalse(..)))
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((op, stop, jump_when_true)) = matched {
+                    continue_latches.push(IntLoopContinueLatch {
+                        step_pc,
+                        jump_pc,
+                        var,
+                        op,
+                        stop,
+                        imm,
+                        jump_when_true,
+                        exit_target,
+                    });
+                }
+            }
+        }
+        let has_fusion = counted_latch.is_some() || !continue_latches.is_empty();
         if syncs.is_empty() && !has_fusion {
             h += 1;
             continue;
@@ -666,6 +782,7 @@ fn find_int_loop_candidates(
             variants,
             closed_form,
             counted_latch,
+            continue_latches,
         });
         h = back + 1;
     }

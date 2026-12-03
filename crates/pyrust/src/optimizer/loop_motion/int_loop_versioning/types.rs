@@ -286,6 +286,24 @@ struct IntLoopCountedLatch {
     orig_off: i32,
 }
 
+/// An interior `continue` counter update (`BinOpImm`/`BinOpConst` + optional
+/// `SyncModuleGlobal`s + `Jump -> head`) threaded through the loop header's
+/// comparison into `CountCmpJump{True,False} -> body` + `Jump -> exit`.
+struct IntLoopContinueLatch {
+    /// Old index of the `BinOpImm`/`BinOpConst` update the fusion consumes.
+    step_pc: usize,
+    /// Old index of the `Jump -> head` that closes the `continue` path.
+    jump_pc: usize,
+    var: Reg,
+    op: BinaryOp,
+    stop: Reg,
+    imm: i16,
+    /// Whether the fused latch jumps to the loop body on a true comparison.
+    jump_when_true: bool,
+    /// Original target of the header's loop-exit branch.
+    exit_target: usize,
+}
+
 struct IntLoopCandidate {
     kind: IntLoopCandidateKind,
     head: usize,
@@ -309,6 +327,10 @@ struct IntLoopCandidate {
     /// Present when the back-edge counter update fuses with the loop's
     /// comparison into `CountCmpJump{True,False}`.
     counted_latch: Option<IntLoopCountedLatch>,
+    /// Interior `continue` paths whose counter updates fuse with the loop's
+    /// header comparison into `CountCmpJump{True,False}` + `Jump -> exit`,
+    /// sorted by ascending `step_pc` (disjoint `[step_pc..=jump_pc]` ranges).
+    continue_latches: Vec<IntLoopContinueLatch>,
 }
 
 impl IntLoopCandidate {

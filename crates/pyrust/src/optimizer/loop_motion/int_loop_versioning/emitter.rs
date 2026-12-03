@@ -211,6 +211,7 @@ fn emit_int_loop_fast_copies(
             }
         } else {
             let mut pending: Vec<(Reg, usize)> = Vec::new();
+            let mut continue_idx = 0usize;
             let mut i = cand.head;
             while i <= cand.back {
                 let entry_pos = fast.len();
@@ -223,6 +224,42 @@ fn emit_int_loop_fast_copies(
                 fast_index[i - cand.head] = entry_pos;
                 match &insns[i] {
                     _ if i < cand.header() => {}
+                    _ if cand
+                        .continue_latches
+                        .get(continue_idx)
+                        .is_some_and(|latch| latch.step_pc == i) =>
+                    {
+                        let latch = &cand.continue_latches[continue_idx];
+                        continue_idx += 1;
+                        let body_target = cand.header() + 1;
+                        let body_orig_off = (body_target as i64 - latch.step_pc as i64 - 1) as i32;
+                        let fused_insn = if latch.jump_when_true {
+                            Insn::CountCmpJumpTrue(
+                                latch.var,
+                                latch.op,
+                                latch.stop,
+                                latch.imm,
+                                body_orig_off,
+                            )
+                        } else {
+                            Insn::CountCmpJumpFalse(
+                                latch.var,
+                                latch.op,
+                                latch.stop,
+                                latch.imm,
+                                body_orig_off,
+                            )
+                        };
+                        fast.push(IntLoopFastEntry::Copied(latch.step_pc, fused_insn));
+                        let exit_orig_off =
+                            (latch.exit_target as i64 - latch.jump_pc as i64 - 1) as i32;
+                        fast.push(IntLoopFastEntry::Copied(
+                            latch.jump_pc,
+                            Insn::Jump(exit_orig_off),
+                        ));
+                        i = latch.jump_pc + 1;
+                        continue;
+                    }
                     _ if cand
                         .counted_latch
                         .as_ref()
@@ -290,6 +327,11 @@ fn emit_int_loop_fast_copies(
             debug_assert!(
                 pending.is_empty(),
                 "a side exit must precede a later instruction in the region"
+            );
+            debug_assert_eq!(
+                continue_idx,
+                cand.continue_latches.len(),
+                "every continue latch must be emitted in the fast copy"
             );
         }
 
