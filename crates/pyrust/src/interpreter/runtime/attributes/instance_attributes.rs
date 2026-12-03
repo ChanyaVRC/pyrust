@@ -407,6 +407,7 @@ impl Interpreter {
         if let Some(policy) = exception_slot {
             let value = policy.prepare_assignment(self, value)?;
             instance.borrow_mut().attrs.insert_slot(name, value);
+            policy.finish_assignment(&instance);
             return Ok(());
         }
         // Issue #1957: `obj.__class__ = NewType` re-types the instance rather

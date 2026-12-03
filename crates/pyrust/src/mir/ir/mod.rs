@@ -420,6 +420,7 @@ pub struct MirFn {
     pub is_coroutine: bool,
     pub is_class_method: bool,
     pub is_function_scope: bool,
+    pub is_nested: bool,
     pub is_inlined_comp: bool,
     pub comp_enclosing_locals: Option<Rc<HashSet<Symbol>>>,
 }
@@ -500,6 +501,7 @@ impl MirFn {
             is_coroutine: false,
             is_class_method: false,
             is_function_scope: true,
+            is_nested: false,
             is_inlined_comp: false,
             comp_enclosing_locals: None,
         }

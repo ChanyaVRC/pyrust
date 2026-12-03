@@ -60,6 +60,7 @@ impl Compiler {
             qualname_prefix: String::new(),
             outer_locals: SmallVec::new(),
             is_function_scope: false,
+            is_nested: false,
             is_async_function: false,
             is_async_generator_fn: false,
             is_syntax_error: false,

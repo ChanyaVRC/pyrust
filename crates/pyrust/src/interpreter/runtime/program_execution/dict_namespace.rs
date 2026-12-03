@@ -258,7 +258,7 @@ impl Interpreter {
     /// Build an `EnvRef` pre-seeded with key/value pairs from the given
     /// globals dict (and locals dict, if provided).  The resulting env has
     /// no parent so the compile code treats it as module scope.
-    fn build_dict_env(
+    pub(super) fn build_dict_env(
         &mut self,
         globals_dict: Value,
         locals_dict: Option<&Value>,

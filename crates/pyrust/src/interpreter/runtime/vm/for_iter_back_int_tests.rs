@@ -65,6 +65,7 @@ mod for_iter_back_int_tests {
             is_coroutine: false,
             is_class_method: false,
             is_function_scope: false,
+            is_nested: false,
             is_inlined_comp: false,
             comp_enclosing_locals: None,
             attr_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),

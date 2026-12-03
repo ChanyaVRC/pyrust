@@ -713,6 +713,110 @@ fn class_bound_any(wrapped: Value, class: Rc<RefCell<PyClass>>) -> Value {
     Value::builtin_object(CLASS_BOUND_ANY_OPS, state)
 }
 
+// ─── bound method with an arbitrary receiver ─────────────────────────────────
+
+/// A `method` object whose `__self__` has no specialised `ValueKind` method
+/// representation: `f.__get__(1)`, `types.MethodType(f, "s")`, or a non-
+/// function callable bound with `types.MethodType(len, obj)`.  Instances and
+/// classes bound to Python functions keep using `BoundMethod` /
+/// `ClassBoundMethod`.
+pub struct BoundMethodAnyState {
+    pub func: Value,
+    pub receiver: Value,
+}
+
+pub struct BoundMethodAnyOps;
+pub const BOUND_METHOD_ANY_OPS: &BoundMethodAnyOps = &BoundMethodAnyOps;
+pub const BOUND_METHOD_ANY_TYPE_NAME: &str = "method";
+
+fn bound_method_any_parts(state: &BuiltinState) -> Option<(Value, Value)> {
+    let borrow = state.try_borrow().ok()?;
+    let bound = borrow.downcast_ref::<BoundMethodAnyState>()?;
+    Some((bound.func.clone(), bound.receiver.clone()))
+}
+
+impl BuiltinTypeOps for BoundMethodAnyOps {
+    fn type_name(&self) -> &'static str {
+        BOUND_METHOD_ANY_TYPE_NAME
+    }
+
+    // The interpreter renders `<bound method qualname of repr(self)>` (the
+    // receiver repr may run Python code); this is only the context-free
+    // fallback.
+    fn repr(&self, _state: &BuiltinState) -> String {
+        "<bound method>".to_string()
+    }
+
+    fn truthy(&self, _state: &BuiltinState) -> bool {
+        true
+    }
+
+    /// CPython 3.12 `method_richcompare`: same `__self__` object and equal
+    /// `__func__`.
+    fn eq(&self, state: &BuiltinState, other: &Value) -> bool {
+        let ValueKind::BuiltinObject {
+            ops,
+            state: other_state,
+        } = other.kind()
+        else {
+            return false;
+        };
+        if !builtin_ops_is::<BoundMethodAnyOps>(ops) {
+            return false;
+        }
+        if Rc::ptr_eq(state, other_state) {
+            return true;
+        }
+        let (Some((func, receiver)), Some((other_func, other_receiver))) = (
+            bound_method_any_parts(state),
+            bound_method_any_parts(other_state),
+        ) else {
+            return false;
+        };
+        crate::bound_method::same_receiver_identity(&receiver, &other_receiver)
+            && func == other_func
+    }
+
+    /// `method_hash`: receiver identity mixed with the function's identity.
+    fn hash(&self, state: &BuiltinState) -> Option<u64> {
+        let (func, receiver) = bound_method_any_parts(state)?;
+        let h = (receiver.value_id().unwrap_or(0) as u64) ^ (func.value_id().unwrap_or(0) as u64);
+        Some(if h == u64::MAX { u64::MAX - 1 } else { h })
+    }
+
+    fn to_key(&self, state: &BuiltinState) -> Option<pyrust_core::PyKey> {
+        let hash = self.hash(state)?;
+        let value = Value::builtin_object_shared(BOUND_METHOD_ANY_OPS, state.clone());
+        Some(pyrust_core::PyKey::Object { hash, value })
+    }
+
+    fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
+        let (func, receiver) = bound_method_any_parts(state)?;
+        match name {
+            "__func__" => Some(func),
+            "__self__" => Some(receiver),
+            _ => None,
+        }
+    }
+}
+
+/// Construct a `method` bound to an arbitrary receiver.
+pub fn bound_method_any(func: Value, receiver: Value) -> Value {
+    let state: Box<dyn Any> = Box::new(BoundMethodAnyState { func, receiver });
+    Value::builtin_object(BOUND_METHOD_ANY_OPS, state)
+}
+
+/// Extract `(__func__, __self__)` from a [`bound_method_any`] value.
+pub fn as_bound_method_any(value: &Value) -> Option<(Value, Value)> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<BoundMethodAnyOps>(ops) {
+        return None;
+    }
+    bound_method_any_parts(state)
+}
+
 /// Extract the callable and bound class from an arbitrary classmethod result.
 pub fn as_class_bound_any(value: &Value) -> Option<(Value, Rc<RefCell<PyClass>>)> {
     let ValueKind::BuiltinObject { ops, state } = value.kind() else {

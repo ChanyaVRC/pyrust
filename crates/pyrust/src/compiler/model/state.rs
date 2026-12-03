@@ -203,6 +203,11 @@ struct Compiler {
     /// Used to determine whether `self.local_index` counts as an enclosing
     /// function scope for `nonlocal` validation in child compilers.
     is_function_scope: bool,
+    /// True when this scope is lexically enclosed by a function scope (or a
+    /// PEP 695 type-parameter scope), directly or through class bodies —
+    /// CPython's `CO_NESTED` (`ste_nested`).  False for module code and for
+    /// top-level defs, lambdas, genexps, and the methods of top-level classes.
+    is_nested: bool,
     /// True when this Compiler is producing the body of an `async def` function.
     /// Used to distinguish `'await' outside async function` (inside a non-async
     /// `def`) from `'await' outside function` (at module or class scope).

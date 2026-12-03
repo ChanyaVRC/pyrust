@@ -64,6 +64,7 @@ pub fn lower_fncode_to_mir(code: &FnCode) -> MirFn {
         is_coroutine: code.is_coroutine,
         is_class_method: code.is_class_method,
         is_function_scope: code.is_function_scope,
+        is_nested: code.is_nested,
         is_inlined_comp: code.is_inlined_comp,
         comp_enclosing_locals: code.comp_enclosing_locals.clone(),
     };

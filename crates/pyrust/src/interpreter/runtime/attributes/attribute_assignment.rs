@@ -387,6 +387,7 @@ impl Interpreter {
         if let Some(policy) = exception_slot {
             let value = policy.prepare_assignment(self, value)?;
             instance.borrow_mut().attrs.insert_slot(name, value);
+            policy.finish_assignment(instance);
             return Ok(());
         }
         // Issue #1957: `obj.__class__ = NewType` re-types the instance
@@ -720,6 +721,26 @@ impl Interpreter {
             }
             "__globals__" | "__closure__" => {
                 Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+            }
+            // PEP 695 `func_set_type_params`: any tuple (subclasses included);
+            // the value lives outside `f.__dict__`.
+            "__type_params__" if func.kind == UserFunctionKind::Regular => {
+                let is_tuple = match value.kind() {
+                    ValueKind::Tuple(_) => true,
+                    ValueKind::PyInstance(instance) => class_is_subclass_of(
+                        &instance.borrow().class,
+                        &canonical_class_by_tag(pyrust_core::CanonicalClassTag::Tuple),
+                    ),
+                    _ => false,
+                };
+                if is_tuple {
+                    func.set_type_params(value);
+                    Ok(())
+                } else {
+                    Err(pyrust_core::type_err!(
+                        "__type_params__ must be set to a tuple"
+                    ))
+                }
             }
             "__func__"
                 if matches!(

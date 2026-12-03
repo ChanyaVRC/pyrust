@@ -120,6 +120,7 @@ impl Compiler {
             is_coroutine,
             is_class_method: self.is_class_method,
             is_function_scope: self.is_function_scope,
+            is_nested: self.is_nested,
             is_inlined_comp: self.is_inlined_comp,
             comp_enclosing_locals: self.comp_enclosing_locals.clone(),
             attr_cache: RefCell::new(crate::bytecode::SiteCache::new()),

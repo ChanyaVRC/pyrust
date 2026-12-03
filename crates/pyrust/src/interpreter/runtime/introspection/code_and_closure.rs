@@ -9,6 +9,88 @@
 
 use pyrust_builtins::{code as code_obj, frame as frame_obj, traceback as tb_obj};
 
+/// `code.__eq__` body comparison for two opaque `raw_code` handles: the
+/// instruction streams and, recursively, every nested function body (CPython
+/// compares bytecode and the nested code objects in `co_consts`).
+pub(crate) fn fncode_body_eq(a: &dyn std::any::Any, b: &dyn std::any::Any) -> bool {
+    fn same(a: &crate::bytecode::FnCode, b: &crate::bytecode::FnCode) -> bool {
+        a.insns == b.insns
+            && a.names == b.names
+            && a.fn_protos.len() == b.fn_protos.len()
+            && a.fn_protos.iter().zip(b.fn_protos.iter()).all(|(p, q)| {
+                p.name == q.name && (Rc::ptr_eq(&p.code, &q.code) || same(&p.code, &q.code))
+            })
+    }
+    match (
+        a.downcast_ref::<crate::bytecode::FnCode>(),
+        b.downcast_ref::<crate::bytecode::FnCode>(),
+    ) {
+        (Some(a), Some(b)) => std::ptr::eq(a, b) || same(a, b),
+        _ => false,
+    }
+}
+
+/// The calling layout `types.FunctionType(code, globals, ...)` rebuilds a
+/// function from: parameters without defaults (CPython takes defaults only
+/// from `argdefs`), local-slot tables, and the docstring.  Closure cells,
+/// namespace, annotations, and every per-object override are left out, and a
+/// detached root environment keeps the template from pinning the defining
+/// module alive through a cached code object.
+fn function_template(function: &UserFunction) -> Rc<UserFunction> {
+    Rc::new(function_from_layout(
+        function,
+        crate::value::Environment::new(None),
+        smallvec::SmallVec::new(),
+        function.precompiled_code.clone(),
+    ))
+}
+
+/// A fresh `Regular` function sharing `layout`'s calling convention and
+/// compiled body, bound to `env` and `closure_cells`.  Defaults, annotations,
+/// `__dict__`, `__module__`, and name overrides start empty.
+fn function_from_layout(
+    layout: &UserFunction,
+    env: EnvRef,
+    closure_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]>,
+    precompiled_code: Option<Rc<dyn std::any::Any>>,
+) -> UserFunction {
+    let function = layout;
+    UserFunction {
+        id: crate::value::next_fn_id(),
+        kind: UserFunctionKind::Regular,
+        name: Rc::clone(&function.name),
+        qualname: Rc::clone(&function.qualname),
+        name_overrides: RefCell::new(None),
+        module: RefCell::new(Value::unset()),
+        doc: RefCell::new(function.doc.borrow().clone()),
+        attrs: RefCell::new(None),
+        annotations: RefCell::new(Value::unset()),
+        defaults_override: RefCell::new(None),
+        params: function
+            .params
+            .iter()
+            .map(|param| pyrust_core::UserFunctionParam {
+                default: None,
+                ..param.clone()
+            })
+            .collect(),
+        param_binds: Rc::clone(&function.param_binds),
+        memo_positional_parameter_count: function.memo_positional_parameter_count,
+        trampoline_arity: function.trampoline_arity,
+        self_bind: function.self_bind,
+        local_names: Rc::clone(&function.local_names),
+        local_index: Rc::clone(&function.local_index),
+        global_names: Rc::clone(&function.global_names),
+        nonlocal_names: Rc::clone(&function.nonlocal_names),
+        env,
+        closure_cells,
+        is_memo_pure: false,
+        iterable_coroutine: std::cell::Cell::new(false),
+        precompiled_code,
+        wrapped_func: None,
+    }
+}
+
 /// Derive CPython-style `(start, end, lineno)` line-table entries and per-
 /// instruction `(lineno, end_lineno, col_offset, end_col_offset)` position
 /// entries from a compiled [`crate::bytecode::FnCode`].
@@ -82,6 +164,10 @@ impl Interpreter {
     /// `co_consts`, `co_names`) in addition to `co_name`/`co_argcount`/
     /// `co_varnames`.
     pub(crate) fn build_code_object(&self, function: &UserFunction) -> Value {
+        // `types.FunctionType(code, ...)` keeps the exact object it was given.
+        if let Some(code) = function.code_object_override() {
+            return code;
+        }
         let fncode = function
             .precompiled_code
             .as_ref()
@@ -228,6 +314,12 @@ impl Interpreter {
                 (false, true) => flags |= code_obj::CO_GENERATOR,
                 (false, false) => {}
             }
+            // CPython 3.12 sets `CO_NESTED` on code defined inside a function
+            // scope (and no longer sets `CO_NOFREE`), so a module-level
+            // `lambda: 1` is 3 while the same lambda inside a def is 19.
+            if fncode.is_nested {
+                flags |= code_obj::CO_NESTED;
+            }
             // co_firstlineno: the `def`/`lambda` line recorded by the compiler
             // (NOT the first body statement, which may be one or more lines
             // below for a multi-line signature; issue #2185).
@@ -301,6 +393,10 @@ impl Interpreter {
             exec_meta: None,
         }
         .build();
+        code_obj::install_raw_code_body_eq(fncode_body_eq);
+        if fncode.is_some() {
+            code_obj::set_function_template(&code, function_template(function));
+        }
         if cacheable && let Some(fc) = fncode.as_ref() {
             *fc.cached_code_object.borrow_mut() = pyrust_core::WeakValueCache::new(&code);
         }
@@ -359,6 +455,9 @@ impl Interpreter {
     /// free variable (in `co_freevars` order), or `None` for a function with no
     /// free variables (issues #2106 / #452).
     pub(crate) fn build_closure(&self, function: &UserFunction) -> Value {
+        if let Some(closure) = function.closure_override() {
+            return closure;
+        }
         let cells: Vec<Value> = self
             .closure_free_var_cells(function)
             .into_iter()
@@ -370,4 +469,351 @@ impl Interpreter {
             Value::tuple(cells)
         }
     }
+}
+
+/// Clinic-style binding of `function(code, globals, name=None, argdefs=None,
+/// closure=None)` (CPython 3.12 `func_new`), with `_PyArg_UnpackKeywords`'s
+/// exact error messages.
+fn bind_function_new_args(args: &[ExpandedCallArg]) -> Result<[Option<Value>; 5]> {
+    const KEYWORDS: [&str; 5] = ["code", "globals", "name", "argdefs", "closure"];
+    const REQUIRED: usize = 2;
+    let nargs = args.iter().filter(|arg| arg.name.is_none()).count();
+    let mut nkwargs = args.len() - nargs;
+    if args.len() > KEYWORDS.len() {
+        return Err(pyrust_core::type_err!(
+            "function() takes at most {} {}arguments ({} given)",
+            KEYWORDS.len(),
+            if nargs == 0 { "keyword " } else { "" },
+            args.len()
+        ));
+    }
+    let keyword = |name: &str| {
+        args.iter()
+            .find(|arg| arg.name.as_deref() == Some(name))
+            .map(|arg| arg.value.clone())
+    };
+    let mut bound: [Option<Value>; 5] = Default::default();
+    for (slot, arg) in bound
+        .iter_mut()
+        .zip(args.iter().filter(|arg| arg.name.is_none()))
+    {
+        *slot = Some(arg.value.clone());
+    }
+    for (index, name) in KEYWORDS.iter().enumerate().skip(nargs) {
+        let current = if nkwargs > 0 { keyword(name) } else { None };
+        if let Some(value) = current {
+            bound[index] = Some(value);
+            nkwargs -= 1;
+        } else if index < REQUIRED {
+            return Err(pyrust_core::type_err!(
+                "function() missing required argument '{name}' (pos {})",
+                index + 1
+            ));
+        }
+    }
+    if nkwargs > 0 {
+        for (index, name) in KEYWORDS.iter().enumerate().take(nargs) {
+            if keyword(name).is_some() {
+                return Err(pyrust_core::type_err!(
+                    "argument for function() given by name ('{name}') and position ({})",
+                    index + 1
+                ));
+            }
+        }
+        if let Some(unexpected) = args
+            .iter()
+            .filter_map(|arg| arg.name.as_deref())
+            .find(|name| !KEYWORDS.contains(name))
+        {
+            return Err(pyrust_core::type_err!(
+                "'{unexpected}' is an invalid keyword argument for function()"
+            ));
+        }
+    }
+    Ok(bound)
+}
+
+/// `_PyArg_BadArgument`'s spelling of the received type: `None` for `None`,
+/// otherwise the type name.
+fn clinic_type_name(value: &Value) -> std::borrow::Cow<'static, str> {
+    if value.is_none() {
+        std::borrow::Cow::Borrowed("None")
+    } else {
+        value_type_name_str(value)
+    }
+}
+
+/// `value` as a plain tuple's items when it is a `tuple` or a tuple-subclass
+/// instance (`PyTuple_Check`).
+fn tuple_check_items(value: &Value) -> Option<Vec<Value>> {
+    let backing;
+    let tuple = if matches!(value.kind(), ValueKind::Tuple(_)) {
+        value
+    } else {
+        backing = builtin_data_backing(value)?;
+        &backing
+    };
+    match tuple.kind() {
+        ValueKind::Tuple(items) => Some(items.to_vec()),
+        _ => None,
+    }
+}
+
+impl Interpreter {
+    /// `types.FunctionType(code, globals, name=None, argdefs=None,
+    /// closure=None)` — CPython 3.12 `func_new`.
+    ///
+    /// The new function shares the code object's compiled body and calling
+    /// layout (recorded when the code object was read from a function), runs
+    /// with `globals` as its explicit global namespace, takes positional
+    /// defaults only from `argdefs`, and binds `closure` cells to
+    /// `co_freevars`.
+    pub(crate) fn construct_function_from_code(
+        &mut self,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        let [code, globals, name, argdefs, closure] = bind_function_new_args(args)?;
+        let (Some(code), Some(globals)) = (code, globals) else {
+            unreachable!("required arguments are bound");
+        };
+        let name = name.unwrap_or_else(Value::none);
+        let argdefs = argdefs.unwrap_or_else(Value::none);
+        let closure = closure.unwrap_or_else(Value::none);
+        if !code_obj::is_code(&code) {
+            return Err(pyrust_core::type_err!(
+                "function() argument 'code' must be code, not {}",
+                clinic_type_name(&code)
+            ));
+        }
+        let globals_dict = if globals.as_dict().is_some() {
+            globals.clone()
+        } else {
+            match builtin_data_backing(&globals) {
+                Some(backing) if backing.as_dict().is_some() => backing,
+                _ => {
+                    return Err(pyrust_core::type_err!(
+                        "function() argument 'globals' must be dict, not {}",
+                        clinic_type_name(&globals)
+                    ));
+                }
+            }
+        };
+        let name_override = if name.is_none() {
+            None
+        } else if let Some(text) = name.as_str() {
+            Some(text.to_string())
+        } else if let Some(text) = builtin_data_backing(&name)
+            .as_ref()
+            .and_then(|backing| backing.as_str().map(str::to_string))
+        {
+            Some(text)
+        } else {
+            return Err(pyrust_core::type_err!(
+                "arg 3 (name) must be None or string"
+            ));
+        };
+        let defaults = if argdefs.is_none() {
+            None
+        } else if let Some(items) = tuple_check_items(&argdefs) {
+            Some(Value::tuple(items))
+        } else {
+            return Err(pyrust_core::type_err!(
+                "arg 4 (defaults) must be None or tuple"
+            ));
+        };
+        let (co_name, co_qualname, freevars) = code_obj::with_code_state_ref(&code, |state| {
+            let freevars = match state.freevars.kind() {
+                ValueKind::Tuple(items) => items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            (state.name.clone(), state.qualname.clone(), freevars)
+        })
+        .expect("checked code object");
+        let closure_items = if closure.is_none() {
+            if !freevars.is_empty() {
+                return Err(pyrust_core::type_err!("arg 5 (closure) must be tuple"));
+            }
+            Vec::new()
+        } else if let Some(items) = tuple_check_items(&closure) {
+            items
+        } else {
+            return Err(pyrust_core::type_err!(
+                "arg 5 (closure) must be None or tuple"
+            ));
+        };
+        if closure_items.len() != freevars.len() {
+            return Err(pyrust_core::py_err!(
+                "ValueError",
+                "{co_name} requires closure of length {}, not {}",
+                freevars.len(),
+                closure_items.len()
+            ));
+        }
+        let mut cells = Vec::with_capacity(closure_items.len());
+        for item in &closure_items {
+            let Some(slot) = pyrust_builtins::cell::cell_slot(item) else {
+                return Err(pyrust_core::type_err!(
+                    "arg 5 (closure) expected cell, found {}",
+                    value_type_name_str(item)
+                ));
+            };
+            cells.push(slot);
+        }
+        let Some(template) = code_obj::function_template(&code) else {
+            return Err(pyrust_core::type_err!(
+                "types.FunctionType() is not supported for code objects that \
+                 were not taken from a function in pyrust"
+            ));
+        };
+        let precompiled_code =
+            code_obj::with_raw_code(&code, Rc::clone).or_else(|| template.precompiled_code.clone());
+        // Closure cells follow the compiled body's free-variable slot order;
+        // the caller supplied them in `co_freevars` order.
+        let closure_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]> = match precompiled_code
+            .as_ref()
+            .and_then(|rc| Rc::clone(rc).downcast::<crate::bytecode::FnCode>().ok())
+        {
+            Some(fncode) => fncode
+                .free_var_slots()
+                .iter()
+                .enumerate()
+                .map(|(index, meta)| {
+                    freevars
+                        .iter()
+                        .position(|name| name == meta.name.as_str())
+                        .or_else(|| (index < cells.len()).then_some(index))
+                        .map_or_else(pyrust_core::CellSlot::new_empty, |pos| cells[pos].clone())
+                })
+                .collect(),
+            None => cells.into_iter().collect(),
+        };
+
+        let env = self.build_dict_env(globals_dict.clone(), None)?;
+        self.register_explicit_global_namespace(&env, globals_dict.clone(), None);
+        let module = globals_dict
+            .dict_with(|dict| dict.get(&StrKey("__name__")).cloned())
+            .flatten()
+            .unwrap_or_else(Value::none);
+
+        let function = function_from_layout(&template, env, closure_cells, precompiled_code);
+        *function.module.borrow_mut() = module;
+        if co_name != *function.name {
+            function.set_user_name(co_name);
+        }
+        if co_qualname != *function.qualname {
+            function.set_user_qualname(co_qualname);
+        }
+        if let Some(name) = name_override {
+            function.set_user_name(name);
+        }
+        if let Some(defaults) = defaults {
+            function.set_defaults_override(defaults);
+        }
+        function.set_code_object_override(code);
+        if !closure.is_none() {
+            function.set_closure_override(closure);
+        }
+        Ok(Value::user_function(Rc::new(function)))
+    }
+
+    /// `types.MethodType(function, instance)` — CPython 3.12 `method_new`.
+    pub(crate) fn construct_method_object(&mut self, args: &[ExpandedCallArg]) -> Result<Value> {
+        if args.iter().any(|arg| arg.name.is_some()) {
+            return Err(pyrust_core::type_err!(
+                "method() takes no keyword arguments"
+            ));
+        }
+        let [function, instance] = args else {
+            return Err(pyrust_core::type_err!(
+                "method expected 2 arguments, got {}",
+                args.len()
+            ));
+        };
+        if !method_target_is_callable(&function.value) {
+            return Err(pyrust_core::type_err!("first argument must be callable"));
+        }
+        if instance.value.is_none() {
+            return Err(pyrust_core::type_err!("instance must not be None"));
+        }
+        Ok(bind_method_object(
+            function.value.clone(),
+            instance.value.clone(),
+        ))
+    }
+
+    /// Call `function.__get__(instance, owner=None, /)` — CPython's
+    /// `wrap_descr_get` + `func_descr_get`.
+    pub(crate) fn call_function_descr_get(
+        &mut self,
+        function: Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        if args.iter().any(|arg| arg.name.is_some()) {
+            return Err(pyrust_core::type_err!(
+                "wrapper __get__() takes no keyword arguments"
+            ));
+        }
+        match args.len() {
+            0 => {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            1 | 2 => {}
+            n => {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {n}"
+                ));
+            }
+        }
+        let instance = &args[0].value;
+        let owner_missing = args.get(1).is_none_or(|owner| owner.value.is_none());
+        if instance.is_none() {
+            if owner_missing {
+                return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+            }
+            return Ok(function);
+        }
+        Ok(bind_method_object(function, instance.clone()))
+    }
+}
+
+/// `PyCallable_Check` for `types.MethodType`'s first argument (the same
+/// inventory `callable()` consults).
+fn method_target_is_callable(value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::UserFunction(function) => function.kind != UserFunctionKind::ClassMethod,
+        ValueKind::BuiltinFunction(_)
+        | ValueKind::BoundMethod { .. }
+        | ValueKind::ClassBoundMethod { .. }
+        | ValueKind::PyClass(_) => true,
+        ValueKind::BuiltinObject { .. } => is_builtin_callable_adapter(value),
+        ValueKind::PyInstance(instance) => {
+            let class = Rc::clone(&instance.borrow().class);
+            lookup_class_attr(&class, "__call__").is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `PyMethod_New(function, instance)`: the bound `method` object, using the
+/// interpreter's specialised bound-method representations where they apply.
+fn bind_method_object(function: Value, instance: Value) -> Value {
+    if let ValueKind::UserFunction(user) = function.kind()
+        && user.kind == UserFunctionKind::Regular
+    {
+        match instance.kind() {
+            ValueKind::PyInstance(receiver) => {
+                return Value::bound_method(Rc::clone(user), Rc::clone(receiver));
+            }
+            ValueKind::PyClass(class) => {
+                return Value::class_bound_method(Rc::clone(user), Rc::clone(class));
+            }
+            _ => {}
+        }
+    }
+    pyrust_builtins::classmethod::bound_method_any(function, instance)
 }

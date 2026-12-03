@@ -91,7 +91,9 @@ pub(crate) fn value_class(value: &Value) -> Value {
             if pyrust_builtins::super_bound_builtin::as_super_bound_builtin(value).is_some() {
                 return type_token_value("builtin_function_or_method");
             }
-            if pyrust_builtins::classmethod::as_class_bound_any(value).is_some() {
+            if pyrust_builtins::classmethod::as_class_bound_any(value).is_some()
+                || pyrust_builtins::classmethod::as_bound_method_any(value).is_some()
+            {
                 return Value::py_class(method_type_singleton());
             }
             if pyrust_builtins::bound_method::is_method_wrapper(value) {

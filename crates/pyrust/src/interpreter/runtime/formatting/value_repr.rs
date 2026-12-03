@@ -407,6 +407,31 @@ pub(crate) fn render_value_repr(interp: &mut crate::Interpreter, value: &Value) 
             let class_repr = render_value_repr(interp, &class_val)?;
             Ok(format!("<bound method {qualname} of {class_repr}>"))
         }
+        // `method_repr` for a method bound to an arbitrary receiver
+        // (`f.__get__(1)`, `types.MethodType(len, obj)`).
+        ValueKind::BuiltinObject { .. }
+            if pyrust_builtins::classmethod::as_bound_method_any(value).is_some() =>
+        {
+            let (func, receiver) = pyrust_builtins::classmethod::as_bound_method_any(value)
+                .expect("guard checked bound method");
+            let mut funcname = None;
+            for attr in ["__qualname__", "__name__"] {
+                match interp.get_attr(&func, attr) {
+                    Ok(name) => {
+                        funcname = Some(name);
+                        break;
+                    }
+                    Err(error) if error.class_name_is("AttributeError") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let funcname = funcname
+                .as_ref()
+                .and_then(|name| name.as_str().map(str::to_string))
+                .unwrap_or_else(|| "?".to_string());
+            let receiver_repr = render_value_repr(interp, &receiver)?;
+            Ok(format!("<bound method {funcname} of {receiver_repr}>"))
+        }
         // Issue #2771: `repr(cls)` dispatches `type(cls).__repr__(cls)` when the
         // class's metaclass defines a user `__repr__`.  `dispatch_metaclass_repr_str`
         // returns `None` for an ordinary class (metatype is the built-in `type`),

@@ -295,6 +295,7 @@ impl Compiler {
             sub.outer_locals.push(Rc::clone(&self.local_index));
         }
         sub.is_function_scope = true;
+        sub.is_nested = self.is_nested || self.is_function_scope;
         sub.future_annotations = self.future_annotations;
         sub.optimize = self.optimize;
         sub.is_async_function = cfg.is_async;

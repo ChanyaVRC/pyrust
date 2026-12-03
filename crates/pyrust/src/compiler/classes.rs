@@ -161,6 +161,9 @@ impl Compiler {
         if self.is_function_scope {
             sub.outer_locals.push(Rc::clone(&self.local_index));
         }
+        // `CO_NESTED` propagates through class bodies: methods of a class
+        // defined in a function (or of a PEP 695 generic class) are nested.
+        sub.is_nested = self.is_nested || self.is_function_scope || !type_param_names.is_empty();
         // Propagate PEP 563 lazy-annotation and optimization level to the class body compiler.
         sub.future_annotations = self.future_annotations;
         sub.optimize = self.optimize;
