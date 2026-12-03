@@ -365,6 +365,101 @@ while i < stop(i):
 }
 
 #[test]
+fn module_scope_walrus_publishes_its_binding_before_the_call() {
+    // #3715: a walrus is a module-scope store like any other. Without the
+    // sync an exposed namespace and every `LoadGlobal` of the name (always
+    // used for module registers >= 64) kept the previous value.
+    let code = compile_source(
+        r#"x = 0
+res = f(x := g())
+[i for i in range(3) if (cx := i) >= 0]
+"#,
+    );
+    let name_index = |wanted: &str| {
+        code.names
+            .iter()
+            .position(|name| name == wanted)
+            .unwrap_or_else(|| panic!("{wanted} name")) as u16
+    };
+    let syncs_of = |wanted: u16| -> Vec<usize> {
+        code.insns
+            .iter()
+            .enumerate()
+            .filter(|(_, insn)| {
+                matches!(insn, Insn::SyncModuleGlobal(_, name_idx) if *name_idx == wanted)
+            })
+            .map(|(pc, _)| pc)
+            .collect()
+    };
+
+    let x_syncs = syncs_of(name_index("x"));
+    assert_eq!(
+        x_syncs.len(),
+        2,
+        "both `x = 0` and `x := g()` must publish module x"
+    );
+    let call_pc = code
+        .insns
+        .iter()
+        .enumerate()
+        .skip(x_syncs[0] + 1)
+        .find(|(_, insn)| matches!(insn, Insn::Call(..) | Insn::CallMemo(..)))
+        .map(|(pc, _)| pc)
+        .expect("call to g");
+    let f_call_pc = code
+        .insns
+        .iter()
+        .enumerate()
+        .skip(call_pc + 1)
+        .find(|(_, insn)| matches!(insn, Insn::Call(..) | Insn::CallMemo(..)))
+        .map(|(pc, _)| pc)
+        .expect("call to f");
+    assert!(
+        call_pc < x_syncs[1] && x_syncs[1] < f_call_pc,
+        "the walrus must publish x after g() returns and before f() is entered"
+    );
+    // A comprehension's walrus target stays env-promoted at module scope
+    // (PEP 709 inlining keeps STORE_GLOBAL semantics for it), so either a
+    // `StoreGlobal` or a register store plus `SyncModuleGlobal` publishes it.
+    let cx = name_index("cx");
+    assert!(
+        code.insns.iter().any(|insn| matches!(
+            insn,
+            Insn::SyncModuleGlobal(_, name_idx) | Insn::StoreGlobal(name_idx, _)
+                if *name_idx == cx
+        )),
+        "a walrus in a module-scope comprehension must publish the module name"
+    );
+    assert!(
+        code.names.iter().all(|name| name != "i") || syncs_of(name_index("i")).is_empty(),
+        "the inlined comprehension's own target stays private"
+    );
+}
+
+#[test]
+fn function_scope_walrus_stays_a_plain_register_store() {
+    let code = compile_source(
+        r#"def outer():
+    res = f(x := g())
+    return res, x
+"#,
+    );
+    let outer = code
+        .fn_protos
+        .iter()
+        .find(|proto| proto.name.as_ref() == "outer")
+        .expect("outer code");
+    assert!(
+        outer
+            .code
+            .insns
+            .iter()
+            .all(|insn| !matches!(insn, Insn::SyncModuleGlobal(..) | Insn::StoreGlobal(..))),
+        "a function-local walrus must not touch the module namespace"
+    );
+}
+
+#[test]
 fn analysis_helpers_keep_explicit_source_ownership() {
     use std::path::Path;
 
