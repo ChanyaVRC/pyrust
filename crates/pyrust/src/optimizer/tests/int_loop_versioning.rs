@@ -12,6 +12,7 @@ fn jump_target(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::JumpIfIterNotIntRange(_, offset)
         | Insn::JumpIfIterNotIndexedSeq(_, offset)
         | Insn::JumpIfIterNotPairCursor(_, offset)
+        | Insn::JumpIfIterNotEnumerate(_, offset)
         | Insn::JumpIfIterNotIntRangeExact(_, offset)
         | Insn::JumpIfNotBuiltinLen(_, offset)
         | Insn::LenSeqOrExit(_, _, offset)
@@ -822,6 +823,7 @@ fn a_subscript_clobbering_its_own_operand_is_not_versioned() {
 fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     let subscript = Insn::GetItemSeqIntOrExit(4, 5, 6, 0);
     let iter_guard = Insn::JumpIfIterNotIndexedSeq(0, 0);
+    let enum_guard = Insn::JumpIfIterNotEnumerate(0, 0);
     let length = Insn::LenSeqOrExit(7, 8, 0);
     let len_guard = Insn::JumpIfNotBuiltinLen(9, 0);
 
@@ -829,6 +831,7 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     assert!(insn_reads_reg(&subscript, &[], 6));
     assert!(!insn_reads_reg(&subscript, &[], 4));
     assert!(!insn_reads_reg(&iter_guard, &[], 0));
+    assert!(!insn_reads_reg(&enum_guard, &[], 0));
     assert!(insn_reads_reg(&length, &[], 8));
     assert!(!insn_reads_reg(&length, &[], 7));
     assert!(insn_reads_reg(&len_guard, &[], 9));
@@ -848,22 +851,24 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     // Removing old pc 3 shifts every forward target by one instruction.
     let compacted = compact(
         vec![
-            Insn::JumpIfIterNotIndexedSeq(0, 4),
+            Insn::JumpIfIterNotIndexedSeq(0, 5),
+            Insn::JumpIfIterNotEnumerate(0, 4),
             Insn::GetItemSeqIntOrExit(1, 2, 3, 3),
             Insn::JumpIfNotBuiltinLen(4, 2),
             Insn::LoadNone(5),
             Insn::LenSeqOrExit(6, 7, 1),
             Insn::ReturnNone,
         ],
-        &[true, true, true, false, true, true],
+        &[true, true, true, true, false, true, true],
     );
-    assert!(matches!(compacted[0], Insn::JumpIfIterNotIndexedSeq(0, 3)));
+    assert!(matches!(compacted[0], Insn::JumpIfIterNotIndexedSeq(0, 4)));
+    assert!(matches!(compacted[1], Insn::JumpIfIterNotEnumerate(0, 3)));
     assert!(matches!(
-        compacted[1],
+        compacted[2],
         Insn::GetItemSeqIntOrExit(1, 2, 3, 2)
     ));
-    assert!(matches!(compacted[2], Insn::JumpIfNotBuiltinLen(4, 1)));
-    assert!(matches!(compacted[3], Insn::LenSeqOrExit(6, 7, 1)));
+    assert!(matches!(compacted[3], Insn::JumpIfNotBuiltinLen(4, 1)));
+    assert!(matches!(compacted[4], Insn::LenSeqOrExit(6, 7, 1)));
 }
 
 #[test]
@@ -889,6 +894,7 @@ fn every_guarded_opcode_this_pass_emits_is_classified_late_stage() {
         Insn::JumpIfIterNotIntRange(0, 1),
         Insn::JumpIfIterNotIndexedSeq(0, 1),
         Insn::JumpIfIterNotPairCursor(0, 1),
+        Insn::JumpIfIterNotEnumerate(0, 1),
         Insn::JumpIfIterNotIntRangeExact(0, 1),
         Insn::GetItemSeqIntOrExit(0, 1, 2, 1),
         Insn::JumpIfNotBuiltinLen(0, 1),
@@ -1342,6 +1348,7 @@ fn closed_form_guard_leads_the_chain_without_displacing_the_ordinary_copies() {
                     | Insn::JumpIfIterNotIntRange(..)
                     | Insn::JumpIfIterNotIndexedSeq(..)
                     | Insn::JumpIfIterNotPairCursor(..)
+                    | Insn::JumpIfIterNotEnumerate(..)
             )
             .then_some(pc)
         })
@@ -2086,6 +2093,14 @@ fn pair_copy(insns: &[Insn]) -> Option<(usize, usize)> {
     Some((guard, fast_copy_head(insns, guard)))
 }
 
+/// The out-of-line copy behind the enumerate-cursor guard, as `(guard_pc, head)`.
+fn enumerate_copy(insns: &[Insn]) -> Option<(usize, usize)> {
+    let guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotEnumerate(..)))?;
+    Some((guard, fast_copy_head(insns, guard)))
+}
+
 #[test]
 fn pair_loops_get_a_guarded_copy_with_unpack_side_exits() {
     for (kind, source) in [
@@ -2104,8 +2119,14 @@ fn pair_loops_get_a_guarded_copy_with_unpack_side_exits() {
     ] {
         let code = optimize(compile_fn(source));
         let insns = &code.insns;
-        let (guard, head) =
+        let (enum_guard, enum_head) = enumerate_copy(insns)
+            .unwrap_or_else(|| panic!("{kind} must get an enumerate copy: {insns:?}"));
+        let (pair_guard, pair_head) =
             pair_copy(insns).unwrap_or_else(|| panic!("{kind} must get a pair copy: {insns:?}"));
+        assert!(
+            enum_guard < pair_guard,
+            "{kind}: enumerate guard precedes general pair guard: {insns:?}"
+        );
         assert!(
             !insns.iter().any(|insn| matches!(
                 insn,
@@ -2115,65 +2136,274 @@ fn pair_loops_get_a_guarded_copy_with_unpack_side_exits() {
             )),
             "{kind}: a pair loop never takes a single-element copy: {insns:?}"
         );
-        let Insn::ForIter(dst, slot, _) = insns[head] else {
-            panic!("{kind}: the copy opens with its ForIter: {insns:?}");
-        };
-        assert!(matches!(insns[guard], Insn::JumpIfIterNotPairCursor(s, _) if s == slot));
-        // The unpack stays adjacent to the ForIter so the cursor fills its
-        // registers directly.
-        let Insn::Unpack(base, src, 2) = insns[head + 1] else {
-            panic!("{kind}: the unpack follows the copy's ForIter: {insns:?}");
-        };
-        assert_eq!(src, dst);
-        let side_exits: Vec<Reg> = insns[head + 2..]
-            .iter()
-            .map_while(|insn| match insn {
-                Insn::JumpIfNotInt(reg, _) => Some(*reg),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            side_exits,
-            vec![base, base + 1],
-            "{kind}: both elements are per-iteration int facts: {insns:?}"
-        );
-        // The copy defers every module sync to its exit stubs.
-        let back = (head..insns.len())
-            .find(|&pc| {
-                jump_target(pc, &insns[pc]) == Some(head)
-                    || matches!(insns[pc], Insn::ForIterBack(..))
-            })
-            .expect("the copy closes its loop");
-        assert!(
-            insns[head..=back]
-                .iter()
-                .all(|insn| !matches!(insn, Insn::SyncModuleGlobal(..))),
-            "{kind}: the copy body publishes nothing: {insns:?}"
-        );
 
-        // A side exit flushes the syncs from the fast locals — never from the
-        // stale unpack scratch registers — and resumes the original loop right
-        // after its unpack, since the shared cursor already advanced.
-        let (syncs, resume) = stub_at(
-            insns,
-            jump_target(head + 2, &insns[head + 2]).expect("the side exit jumps to its stub"),
-        );
-        assert_eq!(
-            syncs.len(),
-            3,
-            "{kind}: k, v and the accumulator: {insns:?}"
-        );
-        assert!(
-            syncs.iter().all(|&(reg, _)| reg < code.num_locals),
-            "{kind}: stubs publish fast locals, not unpack scratch: {insns:?}"
-        );
-        assert!(matches!(insns[resume - 1], Insn::Unpack(b, _, 2) if b == base));
-        assert!(matches!(insns[resume - 2], Insn::ForIter(..)));
-        assert!(
-            guard < resume && resume < head,
-            "{kind}: resume in the original stream: {insns:?}"
-        );
+        for (label, guard, head, expected_guards) in [
+            ("enumerate", enum_guard, enum_head, 1usize),
+            ("pair", pair_guard, pair_head, 2usize),
+        ] {
+            let Insn::ForIter(dst, slot, _) = insns[head] else {
+                panic!("{kind}/{label}: the copy opens with its ForIter: {insns:?}");
+            };
+            if label == "enumerate" {
+                assert!(matches!(insns[guard], Insn::JumpIfIterNotEnumerate(s, _) if s == slot));
+            } else {
+                assert!(matches!(insns[guard], Insn::JumpIfIterNotPairCursor(s, _) if s == slot));
+            }
+            // The unpack stays adjacent to the ForIter and writes straight into
+            // the two consecutive fast-local registers (k, v) with all dead
+            // MOVEs removed (#3727).
+            let Insn::Unpack(base, src, 2) = insns[head + 1] else {
+                panic!("{kind}/{label}: the unpack follows the copy's ForIter: {insns:?}");
+            };
+            assert_eq!(src, dst);
+            assert!(
+                base + 1 < code.num_locals,
+                "{kind}/{label}: direct unpack targets fast locals (base={base}, num_locals={}): {insns:?}",
+                code.num_locals
+            );
+            let side_exits: Vec<Reg> = insns[head + 2..]
+                .iter()
+                .map_while(|insn| match insn {
+                    Insn::JumpIfNotInt(reg, _) => Some(*reg),
+                    _ => None,
+                })
+                .collect();
+            let expected = if expected_guards == 1 {
+                vec![base + 1]
+            } else {
+                vec![base, base + 1]
+            };
+            assert_eq!(
+                side_exits, expected,
+                "{kind}/{label}: expected per-iteration int guards {expected:?}: {insns:?}"
+            );
+            // The copy defers every module sync and omits all dead MOVEs.
+            let back = (head..insns.len())
+                .find(|&pc| {
+                    jump_target(pc, &insns[pc]) == Some(head)
+                        || matches!(insns[pc], Insn::ForIterBack(..))
+                })
+                .expect("the copy closes its loop");
+            assert!(
+                insns[head..=back]
+                    .iter()
+                    .all(|insn| !matches!(insn, Insn::SyncModuleGlobal(..) | Insn::Move(..))),
+                "{kind}/{label}: the copy body publishes nothing and drops all prefix MOVEs: {insns:?}"
+            );
+
+            // A side exit flushes the syncs from the fast locals — never from
+            // stale unpack scratch registers — and resumes the original loop
+            // after its prefix moves/syncs (right at the arithmetic body).
+            let (syncs, resume) = stub_at(
+                insns,
+                jump_target(head + 2, &insns[head + 2]).expect("the side exit jumps to its stub"),
+            );
+            assert_eq!(
+                syncs.len(),
+                3,
+                "{kind}/{label}: k, v and the accumulator: {insns:?}"
+            );
+            assert!(
+                syncs.iter().all(|&(reg, _)| reg < code.num_locals),
+                "{kind}/{label}: stubs publish fast locals, not unpack scratch: {insns:?}"
+            );
+            assert!(
+                matches!(insns[resume], Insn::BinOp(..)),
+                "{kind}/{label}: side exit resumes at body arithmetic after prefix moves/syncs (pc={resume}, insn={:?}): {insns:?}",
+                insns[resume]
+            );
+            assert!(
+                guard < resume && resume < head,
+                "{kind}/{label}: resume in the original stream: {insns:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn pair_copy_non_consecutive_locals_falls_back_cleanly() {
+    // Declaring `v` before `k` gives non-consecutive fast locals (`r_v < r_k`),
+    // so direct `Unpack` into fast locals cannot apply; dead temp MOVEs and the
+    // enumerate counter guard are still eliminated, and side exits still resume
+    // right after the original `Unpack`.
+    let code = optimize(compile_fn(
+        "xs = [1]\ntotal = 0\nv = 0\nk = 0\nfor k, v in enumerate(xs):\n    total += k + v\n",
+    ));
+    let insns = &code.insns;
+    let (enum_guard, enum_head) =
+        enumerate_copy(insns).expect("non-consecutive locals still get an enumerate copy");
+    let (_, pair_head) = pair_copy(insns).expect("non-consecutive locals still get a pair copy");
+
+    let Insn::Unpack(base, _, 2) = insns[enum_head + 1] else {
+        panic!("expected Unpack after ForIter: {insns:?}");
+    };
+    assert!(
+        base >= code.num_locals,
+        "non-consecutive locals must keep scratch unpack base: {insns:?}"
+    );
+    // Enumerate copy still omits counter guard (only guards `base + 1`).
+    let enum_side_exits: Vec<Reg> = insns[enum_head + 2..]
+        .iter()
+        .map_while(|insn| match insn {
+            Insn::JumpIfNotInt(reg, _) => Some(*reg),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(enum_side_exits, vec![base + 1], "{insns:?}");
+    // Pair copy guards both scratch registers.
+    let pair_side_exits: Vec<Reg> = insns[pair_head + 2..]
+        .iter()
+        .map_while(|insn| match insn {
+            Insn::JumpIfNotInt(reg, _) => Some(*reg),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pair_side_exits, vec![base, base + 1], "{insns:?}");
+    // No dead temp MOVEs remain (only the two fast-local MOVEs).
+    let back = (enum_head..insns.len())
+        .find(|&pc| matches!(insns[pc], Insn::ForIterBack(..)))
+        .expect("rotated back-edge");
+    let move_dsts: Vec<Reg> = insns[enum_head..=back]
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::Move(dst, _) => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        move_dsts.iter().all(|&dst| dst < code.num_locals),
+        "dead temp MOVEs must be dropped even when unpack stays on scratch: {move_dsts:?}"
+    );
+    // Side exit resumes right after original Unpack so the original MOVEs run.
+    let (syncs, resume) = stub_at(
+        insns,
+        jump_target(enum_head + 2, &insns[enum_head + 2]).expect("side exit stub"),
+    );
+    assert!(syncs.iter().all(|&(reg, _)| reg < code.num_locals));
+    assert!(matches!(insns[resume - 1], Insn::Unpack(b, _, 2) if b == base));
+    assert!(enum_guard < resume && resume < enum_head);
+}
+
+#[test]
+fn pair_copy_unused_element_skips_redundant_guards() {
+    // Only `k` is consumed as an int -> enumerate copy needs ZERO per-iteration
+    // `JumpIfNotInt`s, pair copy needs only 1 (on `k`).
+    let code_k = optimize(compile_fn(
+        "xs = ['a', 'b']\ntotal = 0\nfor k, v in enumerate(xs):\n    total += k\n",
+    ));
+    let (_, enum_head) = enumerate_copy(&code_k.insns).expect("enumerate copy");
+    let (_, pair_head) = pair_copy(&code_k.insns).expect("pair copy");
+    let Insn::Unpack(ebase, _, 2) = code_k.insns[enum_head + 1] else {
+        panic!("expected direct unpack: {:?}", code_k.insns);
+    };
+    assert!(ebase + 1 < code_k.num_locals);
+    assert!(
+        !matches!(code_k.insns[enum_head + 2], Insn::JumpIfNotInt(..)),
+        "enumerate copy using only counter needs zero per-iteration guards: {:?}",
+        code_k.insns
+    );
+    assert!(
+        matches!(code_k.insns[pair_head + 2], Insn::JumpIfNotInt(r, _) if r == ebase),
+        "pair copy using only first element guards only first element: {:?}",
+        code_k.insns
+    );
+    assert!(
+        !matches!(code_k.insns[pair_head + 3], Insn::JumpIfNotInt(..)),
+        "pair copy must not guard unused second element: {:?}",
+        code_k.insns
+    );
+
+    // Only `v` is consumed as an int -> no separate enumerate copy needed; single
+    // PairCursor copy guards only `v`.
+    let code_v = optimize(compile_fn(
+        "xs = [1, 2]\ntotal = 0\nfor k, v in enumerate(xs):\n    total += v\n",
+    ));
+    assert!(
+        enumerate_copy(&code_v.insns).is_none(),
+        "no separate enumerate copy when first element is unused: {:?}",
+        code_v.insns
+    );
+    let (_, pair_head) = pair_copy(&code_v.insns).expect("pair copy");
+    let Insn::Unpack(pbase, _, 2) = code_v.insns[pair_head + 1] else {
+        panic!("expected direct unpack: {:?}", code_v.insns);
+    };
+    assert!(pbase + 1 < code_v.num_locals);
+    assert!(
+        matches!(code_v.insns[pair_head + 2], Insn::JumpIfNotInt(r, _) if r == pbase + 1),
+        "pair copy using only second element guards only second element: {:?}",
+        code_v.insns
+    );
+    assert!(!matches!(
+        code_v.insns[pair_head + 3],
+        Insn::JumpIfNotInt(..)
+    ));
+}
+
+#[test]
+fn pair_copy_declines_direct_unpack_when_scratch_is_read_after_prefix() {
+    // Hand-crafted loop where the body reads unpack scratch `r8` after the
+    // fast-local moves: direct unpack must decline and keep `Unpack(8, ..)`.
+    let input = vec![
+        Insn::ForIter(4, 0, 9),
+        Insn::Unpack(8, 4, 2),
+        Insn::Move(2, 8),
+        Insn::SyncModuleGlobal(8, 0),
+        Insn::Move(3, 9),
+        Insn::SyncModuleGlobal(9, 1),
+        Insn::BinOp(4, 8, BinaryOp::Add, 3),
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 4),
+        Insn::SyncModuleGlobal(1, 2),
+        Insn::Jump(-10),
+        Insn::ReturnNone,
+    ];
+    let mut descs = Vec::new();
+    let mut consts = Vec::new();
+    let mut num_regs = 10;
+    let res = pass_int_loop_version(input, &mut descs, &mut consts, &[], 4, &mut num_regs);
+    let (_, enum_head) = enumerate_copy(&res.insns).expect("enumerate copy");
+    assert!(
+        matches!(res.insns[enum_head + 1], Insn::Unpack(8, 4, 2)),
+        "body read of scratch r8 must keep original unpack base: {:?}",
+        res.insns
+    );
+}
+
+#[test]
+fn pair_copy_direct_unpacks_when_post_loop_code_reuses_temp_regs() {
+    // Post-loop expressions (arithmetic / print) reuse the same temporary
+    // registers the loop's dead MOVEs and scratch Unpack touched, overwriting
+    // them with `BinOp` / `LoadConst` / `Move` before any read. Direct unpack
+    // and dead-MOVE elimination must still apply.
+    let source = "\
+a = 1
+b = 2
+xs = [i for i in range(10)]
+total = 0
+for k, v in enumerate(xs):
+    total += k + v
+c = (b - a) * 10
+d = (total - c) * 10
+print('%d %d' % (c, d))
+";
+    let code = optimize(compile_fn(source));
+    let insns = &code.insns;
+    let (_, enum_head) = enumerate_copy(insns).expect("enumerate copy");
+    let Insn::Unpack(base, _, 2) = insns[enum_head + 1] else {
+        panic!("expected Unpack after ForIter: {insns:?}");
+    };
+    assert!(
+        base + 1 < code.num_locals,
+        "direct unpack must succeed when post-loop BinOps overwrite reused temps: {insns:?}"
+    );
+    let back = (enum_head..insns.len())
+        .find(|&pc| matches!(insns[pc], Insn::ForIterBack(..)))
+        .expect("rotated back-edge");
+    assert!(
+        insns[enum_head..=back]
+            .iter()
+            .all(|insn| !matches!(insn, Insn::Move(..) | Insn::SyncModuleGlobal(..))),
+        "copy body must drop all dead MOVEs and syncs: {insns:?}"
+    );
 }
 
 #[test]

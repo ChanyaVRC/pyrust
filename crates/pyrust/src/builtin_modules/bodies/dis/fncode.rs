@@ -164,6 +164,7 @@ pub(super) fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::JumpIfIterNotIntRange(_, k)
         | Insn::JumpIfIterNotIndexedSeq(_, k)
         | Insn::JumpIfIterNotPairCursor(_, k)
+        | Insn::JumpIfIterNotEnumerate(_, k)
         | Insn::JumpIfIterNotIntRangeExact(_, k)
         | Insn::JumpIfNotBuiltinLen(_, k)
         | Insn::LenSeqOrExit(_, _, k)
@@ -638,6 +639,16 @@ pub(super) fn decode_insn(
             DecodedInsn {
                 opname: "JUMP_IF_ITER_NOT_PAIR_CURSOR",
                 opcode: 113,
+                arg: Some(i64::from(*off)),
+                argval: Value::int(t),
+                argrepr: format!("iter#{slot} -> to {t}"),
+            }
+        }
+        Insn::JumpIfIterNotEnumerate(slot, off) => {
+            let (t, _) = target(i64::from(*off));
+            DecodedInsn {
+                opname: "JUMP_IF_ITER_NOT_ENUMERATE",
+                opcode: 114,
                 arg: Some(i64::from(*off)),
                 argval: Value::int(t),
                 argrepr: format!("iter#{slot} -> to {t}"),

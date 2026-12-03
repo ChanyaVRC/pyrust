@@ -500,6 +500,7 @@ impl Interpreter {
                 | Insn::JumpIfIterNotIntRangeExact(..)
                 | Insn::JumpIfIterNotIndexedSeq(..)
                 | Insn::JumpIfIterNotPairCursor(..)
+                | Insn::JumpIfIterNotEnumerate(..)
                 | Insn::JumpIfNotBuiltinLen(..) => {
                     if let Some(offset) = Self::eval_entry_guard_jump(
                         insn,

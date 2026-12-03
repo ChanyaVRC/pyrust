@@ -186,6 +186,7 @@ macro_rules! dispatch_insn_operands {
             | JumpIfIterNotIntRange(..)
             | JumpIfIterNotIndexedSeq(..)
             | JumpIfIterNotPairCursor(..)
+            | JumpIfIterNotEnumerate(..)
             | JumpIfIterNotIntRangeExact(..)
             | GetItemSeqIntOrExit(..)
             | JumpIfNotBuiltinLen(..)

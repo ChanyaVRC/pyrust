@@ -255,16 +255,34 @@ enum IntLoopFastVariant {
     /// `for a, b in <enumerate|zip|dict.items()>`: a guarded native pair
     /// cursor fills the `Unpack` registers directly; the copy guards each
     /// element register the body reads as an int with a `JumpIfNotInt` side
-    /// exit right after the unpack (#3683).
+    /// exit right after the unpack (#3683, #3727).
     PairCursor,
+    /// `for i, x in enumerate(…)`: guarded by `JumpIfIterNotEnumerate` so the
+    /// first unpacked element is proven to be an exact `int` counter and omits
+    /// its per-iteration `JumpIfNotInt` side exit (#3727).
+    EnumerateCursor,
 }
 
 /// A `for a, b in …` loop whose `ForIter` is immediately followed by
 /// `Unpack(base, dst, 2)`.
 struct IntLoopPairUnpack {
-    /// The unpack registers the body consumes as ints, in register order: the
-    /// copy guards each with a per-iteration side exit after the unpack.
-    int_elements: Vec<Reg>,
+    /// Target base register of the rewritten `Unpack` in the fast copy: either
+    /// the original scratch `base` or the first of two consecutive fast locals
+    /// (`local_0`, `local_0 + 1`) when unpacking straight into fast locals.
+    fast_base: Reg,
+    /// First original instruction after the prefix of eliminated moves/syncs.
+    /// Side exits from per-iteration `JumpIfNotInt` resume here (`head + 2`
+    /// when not direct-unpacking; the first body instruction after the prefix
+    /// when direct-unpacking).
+    side_exit_resume: usize,
+    /// Whether element 0 (`fast_base`) is consumed as an int by the fast copy.
+    first_needs_int: bool,
+    /// Whether element 1 (`fast_base + 1`) is consumed as an int by the fast
+    /// copy.
+    second_needs_int: bool,
+    /// Old indices of dead temp `Move` instructions inside
+    /// `side_exit_resume..back` that the fast copy omits.
+    dead_moves: Vec<usize>,
 }
 
 /// A back-edge counter update fused into the loop's comparison jump as
@@ -508,6 +526,7 @@ fn replace_jump_offset(insn: Insn, off: i32) -> Insn {
         JumpIfIterNotIntRange(s2, _) => JumpIfIterNotIntRange(s2, off),
         JumpIfIterNotIndexedSeq(s2, _) => JumpIfIterNotIndexedSeq(s2, off),
         JumpIfIterNotPairCursor(s2, _) => JumpIfIterNotPairCursor(s2, off),
+        JumpIfIterNotEnumerate(s2, _) => JumpIfIterNotEnumerate(s2, off),
         JumpIfIterNotIntRangeExact(guard, _) => JumpIfIterNotIntRangeExact(guard, off),
         GetItemSeqIntOrExit(dst, obj, idx, _) => GetItemSeqIntOrExit(
             dst,

@@ -376,21 +376,17 @@ fn find_int_loop_candidates(
         {
             guards.retain(|g| g != dst);
         }
-        // The unpack registers are refilled on every iteration, so the int
-        // facts the body needs about them are per-iteration side exits rather
-        // than entry guards.  Interior control flow is declined, exactly as for
-        // the indexed-sequence copy's element side exit.
-        let pair = pair_base.map(|base| {
+        // Snapshot the registers read by int-guarded region instructions
+        // before stripping pair scratch regs and dead-on-entry locals so pair
+        // direct-unpack analysis knows which fast locals need per-iteration
+        // `JumpIfNotInt` side exits.
+        let body_int_reads = pair_base.map(|_| guards.clone());
+        if let Some(base) = pair_base {
             let elements = [base, base + 1];
-            let int_elements: Vec<Reg> = elements
-                .into_iter()
-                .filter(|r| guards.contains(r))
-                .collect();
             guards.retain(|g| !elements.contains(g));
-            IntLoopPairUnpack { int_elements }
-        });
-        if pair.is_some() && has_interior_control_flow {
-            eligible = false;
+            if has_interior_control_flow {
+                eligible = false;
+            }
         }
         if let IntLoopCandidateKind::LenHeaderWhile { callee, .. } = kind {
             let touches = |i: usize, r: Reg| {
@@ -505,6 +501,24 @@ fn find_int_loop_candidates(
             h += 1;
             continue;
         };
+        let pair = pair_base.map(|orig_base| {
+            let Insn::ForIter(for_dst, _, _) = insns[h] else {
+                unreachable!("pair_base is only set for ForIter headers");
+            };
+            analyze_pair_unpack(
+                insns,
+                descs,
+                num_locals,
+                h,
+                back,
+                for_dst,
+                orig_base,
+                body_int_reads
+                    .as_deref()
+                    .expect("pair_base captured body_int_reads"),
+                &syncs,
+            )
+        });
 
         // Fusion opportunity: the last non-sync instruction before `back` is a
         // self-updating `Add`/`Sub` immediate/constant step paired with a
@@ -749,15 +763,15 @@ fn find_int_loop_candidates(
             | IntLoopCandidateKind::LenHeaderWhile { .. } => {
                 vec![IntLoopFastVariant::Plain]
             }
-            IntLoopCandidateKind::ForIter { .. } if pair.is_some() => {
-                vec![IntLoopFastVariant::PairCursor]
-            }
-            IntLoopCandidateKind::ForIter { .. } if has_interior_control_flow => {
-                vec![IntLoopFastVariant::IntRange]
-            }
-            IntLoopCandidateKind::ForIter { .. } => {
-                vec![IntLoopFastVariant::IntRange, IntLoopFastVariant::IndexedSeq]
-            }
+            IntLoopCandidateKind::ForIter { .. } => match &pair {
+                Some(p) if p.first_needs_int => vec![
+                    IntLoopFastVariant::EnumerateCursor,
+                    IntLoopFastVariant::PairCursor,
+                ],
+                Some(_) => vec![IntLoopFastVariant::PairCursor],
+                None if has_interior_control_flow => vec![IntLoopFastVariant::IntRange],
+                None => vec![IntLoopFastVariant::IntRange, IntLoopFastVariant::IndexedSeq],
+            },
         };
         let closed_form = match kind {
             IntLoopCandidateKind::ForIter { .. } if pair.is_some() => None,
@@ -850,4 +864,187 @@ fn stub_sync_sources(
             .all(|&(other, other_name)| other != reg || other_name == name_idx)
     });
     unique.then_some(rewritten)
+}
+
+/// Returns `true` when register `r` is never read along any control-flow path
+/// starting at `start` (or any exception handler in `insns`) before being
+/// unconditionally overwritten or leaving the function.
+fn reg_dead_from(insns: &[Insn], descs: &[InsnDesc], start: usize, r: Reg) -> bool {
+    let n = insns.len();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<usize> = Vec::with_capacity(8);
+    if start < n {
+        stack.push(start);
+    }
+    // Conservatively include every exception-handler entry in the function so
+    // an exception raised after `start` cannot observe `r` in a handler.
+    for (pc, insn) in insns.iter().enumerate() {
+        if let Insn::SetupExcept(_) = insn
+            && let Some(handler) = int_loop_target(pc, insn)
+            && handler < n
+        {
+            stack.push(handler);
+        }
+    }
+    while let Some(mut pc) = stack.pop() {
+        while pc < n && !visited[pc] {
+            visited[pc] = true;
+            let insn = &insns[pc];
+            if insn_reads_reg(insn, descs, r) {
+                return false;
+            }
+            // Any fallthrough-unconditional write kills `r` along the normal
+            // path (raising paths jump to exception handlers, all of which are
+            // already seeded in `stack` above, and `ForIter`/`ForIterBack` are
+            // excluded because they skip the write on exhaustion).
+            let kills = match *insn {
+                Insn::ForIter(..) | Insn::ForIterBack(..) => false,
+                Insn::LoadConst(dst, _) | Insn::LoadNone(dst) | Insn::Move(dst, _) => dst == r,
+                Insn::Unpack(base, _, count) => r >= base && r < base.saturating_add(count),
+                _ => writable_dst(insn, descs) == Some(r),
+            };
+            if kills {
+                break;
+            }
+            if let Some(target) = int_loop_target(pc, insn)
+                && target < n
+                && !visited[target]
+            {
+                stack.push(target);
+            }
+            if matches!(insn, Insn::Jump(..)) || is_terminator(insn) {
+                break;
+            }
+            pc += 1;
+        }
+    }
+    true
+}
+
+/// Plan direct fast-local unpack and dead-`Move` elimination for a versioned
+/// `for a, b in …` pair loop (#3727).
+///
+/// When `Unpack(orig_base, for_dst, 2)` is immediately followed by a prefix of
+/// `Move(local_0, orig_base)`, `Move(local_1, orig_base + 1)` (with consecutive
+/// fast locals `local_1 == local_0 + 1`), dead temp `Move`s, and deferred
+/// `SyncModuleGlobal`s — and neither scratch register is read after the prefix
+/// or live at loop exit — the fast copy rewrites `Unpack` to target
+/// `(local_0, local_1)` directly and drops the prefix.  Side exits from
+/// per-iteration `JumpIfNotInt` still publish the fast locals via the stub and
+/// resume at `prefix_end` (after the original prefix moves/syncs).
+#[allow(clippy::too_many_arguments)]
+fn analyze_pair_unpack(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    num_locals: u32,
+    h: usize,
+    back: usize,
+    for_dst: Reg,
+    orig_base: Reg,
+    body_int_reads: &[Reg],
+    syncs: &[(Reg, u16)],
+) -> IntLoopPairUnpack {
+    let mut local_0: Option<Reg> = None;
+    let mut local_1: Option<Reg> = None;
+    let mut prefix_dead_temps: Vec<Reg> = Vec::new();
+    let mut prefix_syncs: Vec<(Reg, u16)> = Vec::new();
+    let mut prefix_end = h + 2;
+    while prefix_end < back {
+        match insns[prefix_end] {
+            Insn::Move(dst, src) if src == orig_base => {
+                if dst < num_locals {
+                    if local_0.is_some() {
+                        break;
+                    }
+                    local_0 = Some(dst);
+                } else if dst != orig_base && dst != orig_base + 1 && dst != for_dst {
+                    prefix_dead_temps.push(dst);
+                } else {
+                    break;
+                }
+            }
+            Insn::Move(dst, src) if src == orig_base + 1 => {
+                if dst < num_locals {
+                    if local_1.is_some() {
+                        break;
+                    }
+                    local_1 = Some(dst);
+                } else if dst != orig_base && dst != orig_base + 1 && dst != for_dst {
+                    prefix_dead_temps.push(dst);
+                } else {
+                    break;
+                }
+            }
+            Insn::SyncModuleGlobal(r, name_idx) => {
+                prefix_syncs.push((r, name_idx));
+            }
+            _ => break,
+        }
+        prefix_end += 1;
+    }
+
+    let direct_target = if orig_base >= num_locals
+        && let (Some(l0), Some(l1)) = (local_0, local_1)
+        && l1 == l0 + 1
+        && l0 != for_dst
+        && l1 != for_dst
+    {
+        let scratch_unused_in_body = (prefix_end..=back).all(|j| {
+            !insn_reads_reg(&insns[j], descs, orig_base)
+                && !insn_reads_reg(&insns[j], descs, orig_base + 1)
+        });
+        let scratch_dead_on_exit = reg_dead_from(insns, descs, back + 1, orig_base)
+            && reg_dead_from(insns, descs, back + 1, orig_base + 1);
+        let temps_dead = prefix_dead_temps.iter().all(|&t| {
+            (h..=back).all(|j| !insn_reads_reg(&insns[j], descs, t))
+                && reg_dead_from(insns, descs, back + 1, t)
+        });
+        let prefix_syncs_covered = prefix_syncs.iter().all(|&(r, name_idx)| {
+            if r == orig_base || r == l0 {
+                syncs.contains(&(l0, name_idx))
+            } else if r == orig_base + 1 || r == l1 {
+                syncs.contains(&(l1, name_idx))
+            } else {
+                false
+            }
+        });
+        (scratch_unused_in_body && scratch_dead_on_exit && temps_dead && prefix_syncs_covered)
+            .then_some(l0)
+    } else {
+        None
+    };
+
+    let (fast_base, side_exit_resume, first_needs_int, second_needs_int) = match direct_target {
+        Some(l0) => (
+            l0,
+            prefix_end,
+            body_int_reads.contains(&l0),
+            body_int_reads.contains(&(l0 + 1)),
+        ),
+        None => (
+            orig_base,
+            h + 2,
+            body_int_reads.contains(&orig_base),
+            body_int_reads.contains(&(orig_base + 1)),
+        ),
+    };
+
+    let dead_moves: Vec<usize> = (side_exit_resume..back)
+        .filter(|&i| {
+            let Insn::Move(dst, _) = insns[i] else {
+                return false;
+            };
+            dst >= num_locals
+                && (h..=back).all(|j| !insn_reads_reg(&insns[j], descs, dst))
+                && reg_dead_from(insns, descs, back + 1, dst)
+        })
+        .collect();
+
+    IntLoopPairUnpack {
+        fast_base,
+        side_exit_resume,
+        first_needs_int,
+        second_needs_int,
+        dead_moves,
+    }
 }

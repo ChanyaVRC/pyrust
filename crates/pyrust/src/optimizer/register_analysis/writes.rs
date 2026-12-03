@@ -176,6 +176,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | JumpIfIterNotIntRange(..)
         | JumpIfIterNotIndexedSeq(..)
         | JumpIfIterNotPairCursor(..)
+        | JumpIfIterNotEnumerate(..)
         | JumpIfIterNotIntRangeExact(..)
         | JumpIfFalse(..)
         | JumpIfTrue(..)

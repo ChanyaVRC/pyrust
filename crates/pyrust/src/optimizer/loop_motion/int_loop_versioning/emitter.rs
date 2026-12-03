@@ -92,6 +92,9 @@ fn emit_int_loop_guards_and_main(
                             IntLoopFastVariant::PairCursor => {
                                 Insn::JumpIfIterNotPairCursor(slot, fail_off)
                             }
+                            IntLoopFastVariant::EnumerateCursor => {
+                                Insn::JumpIfIterNotEnumerate(slot, fail_off)
+                            }
                             IntLoopFastVariant::ClosedForm => {
                                 let closed_form = cand
                                     .closed_form
@@ -298,20 +301,42 @@ fn emit_int_loop_fast_copies(
                         fast.push(IntLoopFastEntry::Copied(i, insns[i].clone()));
                         pending.push((*dst, cand.head + 1));
                     }
-                    // The pair cursor filled both unpack registers; guard the
-                    // elements the body reads as ints before any of it runs.
-                    // The side exit resumes the original loop after its
-                    // unpack, since the shared cursor already advanced.
-                    Insn::Unpack(..)
-                        if i == cand.head + 1 && variant == IntLoopFastVariant::PairCursor =>
+                    // The pair cursor filled both unpack registers; rewrite
+                    // `Unpack` directly into the fast locals when proven safe
+                    // (#3727) and guard only the elements the body reads as
+                    // ints (omitting the counter guard for `EnumerateCursor`).
+                    // The side exit publishes the fast locals via the stub and
+                    // resumes the original loop at `pair.side_exit_resume`.
+                    Insn::Unpack(_, src, 2)
+                        if i == cand.head + 1
+                            && matches!(
+                                variant,
+                                IntLoopFastVariant::PairCursor
+                                    | IntLoopFastVariant::EnumerateCursor
+                            ) =>
                     {
                         let pair = cand
                             .pair
                             .as_ref()
-                            .expect("a PairCursor variant carries its unpack");
-                        fast.push(IntLoopFastEntry::Copied(i, insns[i].clone()));
-                        pending.extend(pair.int_elements.iter().map(|&r| (r, cand.head + 2)));
+                            .expect("a pair variant carries its unpack");
+                        fast.push(IntLoopFastEntry::Copied(
+                            i,
+                            Insn::Unpack(pair.fast_base, *src, 2),
+                        ));
+                        if pair.first_needs_int && variant != IntLoopFastVariant::EnumerateCursor {
+                            pending.push((pair.fast_base, pair.side_exit_resume));
+                        }
+                        if pair.second_needs_int {
+                            pending.push((pair.fast_base + 1, pair.side_exit_resume));
+                        }
+                        i = pair.side_exit_resume;
+                        continue;
                     }
+                    Insn::Move(..)
+                        if cand
+                            .pair
+                            .as_ref()
+                            .is_some_and(|pair| pair.dead_moves.contains(&i)) => {}
                     Insn::GetItem(dst, obj, idx) => {
                         fast.push(IntLoopFastEntry::SideExit(
                             i,
