@@ -408,6 +408,24 @@ impl Interpreter {
             return self.call_generator_method(receiver, method, std::mem::take(pos));
         }
 
+        // Issue #3754: the sequence, range, set/dict, callable, enumerate,
+        // zip, map and filter iterators carry their own reduction (and, for
+        // the cursors, state) descriptors; they must win over the generic
+        // object-protocol interception below.
+        if matches!(method, "__reduce__" | "__reduce_ex__" | "__setstate__")
+            && builtin_iterator_pickle_surface(&receiver).is_some_and(|surface| {
+                method != "__setstate__" || surface == IteratorPickleSurface::ReduceAndSetstate
+            })
+        {
+            if has_kw {
+                return Err(pyrust_core::type_err!(
+                    "{}.{method}() takes no keyword arguments",
+                    full_type_name_str(&receiver)
+                ));
+            }
+            return self.call_generator_method(receiver, method, std::mem::take(pos));
+        }
+
         // These methods are inherited from object, but the concrete iterator
         // still uses GeneratorCell storage. Route them through its typed
         // surface before the legacy built-in-data shortcut can ignore tails.

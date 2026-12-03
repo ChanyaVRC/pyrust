@@ -473,6 +473,25 @@ pyrust_core::gil_local! {
                         let qualified = registered_builtin_method_name(name, method);
                         attrs.insert(method.to_string(), Value::builtin_function(qualified));
                     }
+                } else if matches!(
+                    kind,
+                    BuiltinTypeClass::Enumerate
+                        | BuiltinTypeClass::Map
+                        | BuiltinTypeClass::Filter
+                        | BuiltinTypeClass::Zip
+                ) {
+                    // Issue #3754: CPython reduces these through their own
+                    // `__reduce__` (and `zip` also takes `__setstate__`), so a
+                    // Python subclass pickles as itself.
+                    let methods: &[&str] = if kind == BuiltinTypeClass::Zip {
+                        &["__reduce__", "__setstate__"]
+                    } else {
+                        &["__reduce__"]
+                    };
+                    for method in methods {
+                        let qualified = registered_builtin_method_name(name, method);
+                        attrs.insert(method.to_string(), Value::builtin_function(qualified));
+                    }
                 }
             }
             let mut class = PyClass::new(name, name, Some(Rc::clone(&obj)), attrs);

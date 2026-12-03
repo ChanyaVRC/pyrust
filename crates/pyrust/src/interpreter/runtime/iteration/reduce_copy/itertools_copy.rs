@@ -52,6 +52,10 @@ pub(crate) fn copy_iterator_object(value: &Value, deep: bool) -> Result<Iterator
         if matches!(frame.copy_policy, NativeIterCopyPolicy::Generator) {
             return Ok(IteratorCopy::Unpicklable("generator"));
         }
+        // CPython's `memory_iterator` has no reduction at all.
+        if frame.type_name == MEMORY_ITERATOR {
+            return Ok(IteratorCopy::Unpicklable(MEMORY_ITERATOR));
+        }
         if let NativeIterSource::Bytearray { carrier, .. } = &frame.source {
             return Ok(IteratorCopy::BytearrayReduction {
                 carrier: carrier.clone(),

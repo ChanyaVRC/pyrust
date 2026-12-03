@@ -200,6 +200,9 @@ impl Interpreter {
                 if is_getitem_iterator(&receiver) {
                     return getitem_iterator_reduce(&receiver);
                 }
+                if let Some(reduction) = builtin_iterator_pickle_reduce(&receiver)? {
+                    return Ok(reduction);
+                }
                 let kind = native_iterator_class(&receiver).ok_or_else(|| {
                     PyError::attribute_error(
                         format!(
@@ -230,9 +233,15 @@ impl Interpreter {
                     return Err(pyrust_core::type_err!("cannot pickle '{noun}' object"));
                 }
                 if args.len() != 1 {
+                    // These iterators inherit `__reduce_ex__` from `object`, so
+                    // CPython names `object` in the arity error.
+                    let owner = if builtin_iterator_pickle_surface(&receiver).is_some() {
+                        std::borrow::Cow::Borrowed("object")
+                    } else {
+                        full_type_name_str(&receiver)
+                    };
                     return Err(pyrust_core::type_err!(
-                        "{}.__reduce_ex__() takes exactly one argument ({} given)",
-                        full_type_name_str(&receiver),
+                        "{owner}.__reduce_ex__() takes exactly one argument ({} given)",
                         args.len()
                     ));
                 }
@@ -252,6 +261,9 @@ impl Interpreter {
                 }
                 if is_getitem_iterator(&receiver) {
                     return getitem_iterator_reduce(&receiver);
+                }
+                if let Some(reduction) = builtin_iterator_pickle_reduce(&receiver)? {
+                    return Ok(reduction);
                 }
                 let kind = native_iterator_class(&receiver).ok_or_else(|| {
                     PyError::attribute_error(
@@ -279,24 +291,7 @@ impl Interpreter {
                         args.len()
                     ));
                 }
-                let raw = &args[0];
-                let normalized = if matches!(
-                    raw.kind(),
-                    ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
-                ) {
-                    raw.clone()
-                } else {
-                    effective_builtin_receiver(raw, &[])
-                        .filter(|value| {
-                            matches!(
-                                value.kind(),
-                                ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
-                            )
-                        })
-                        .ok_or_else(|| pyrust_core::type_err!("an integer is required"))?
-                };
-                let position = self
-                    .value_to_isize(&normalized, "Python int too large to convert to C ssize_t")?;
+                let position = setstate_ssize_index(self, &args[0])?;
                 if is_reversed_iterator(&receiver) {
                     reversed_iterator_setstate(self, &receiver, position)
                 } else if is_getitem_iterator(&receiver) {
@@ -304,6 +299,22 @@ impl Interpreter {
                 } else {
                     native_bytearray_iterator_setstate(&receiver, position.max(0) as usize)
                 }
+            }
+            "__setstate__"
+                if matches!(
+                    builtin_iterator_pickle_surface(&receiver),
+                    Some(IteratorPickleSurface::ReduceAndSetstate)
+                ) =>
+            {
+                if args.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "{}.__setstate__() takes exactly one argument ({} given)",
+                        full_type_name_str(&receiver),
+                        args.len()
+                    ));
+                }
+                builtin_iterator_pickle_setstate(self, &receiver, &args[0])?;
+                Ok(Value::none())
             }
             "__getattribute__"
                 if native_class.is_some()

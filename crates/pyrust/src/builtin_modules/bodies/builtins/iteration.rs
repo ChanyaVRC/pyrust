@@ -28,11 +28,12 @@ fn builtin_iterator_backing(
         .split_first()
         .filter(|(receiver_arg, _)| receiver_arg.name.is_none())
     else {
-        if matches!(kind, BuiltinTypeClass::Reversed)
-            && matches!(method, "__length_hint__" | "__reduce__" | "__setstate__")
+        if matches!(method, "__length_hint__" | "__reduce__" | "__setstate__")
+            && (matches!(kind, BuiltinTypeClass::Reversed) || method != "__length_hint__")
         {
             return Err(pyrust_core::type_err!(
-                "unbound method reversed.{method}() needs an argument"
+                "unbound method {}.{method}() needs an argument",
+                kind.class_name()
             ));
         }
         return Err(pyrust_core::type_err!(
@@ -85,14 +86,18 @@ fn builtin_iterator_backing(
         ));
     }
     if rest.len() != expected_args {
-        if matches!(kind, BuiltinTypeClass::Reversed) {
+        if matches!(kind, BuiltinTypeClass::Reversed)
+            || matches!(method, "__reduce__" | "__setstate__")
+        {
             return Err(match method {
                 "__length_hint__" | "__reduce__" => pyrust_core::type_err!(
-                    "reversed.{method}() takes no arguments ({} given)",
+                    "{}.{method}() takes no arguments ({} given)",
+                    kind.class_name(),
                     rest.len()
                 ),
                 "__setstate__" => pyrust_core::type_err!(
-                    "reversed.__setstate__() takes exactly one argument ({} given)",
+                    "{}.__setstate__() takes exactly one argument ({} given)",
+                    kind.class_name(),
                     rest.len()
                 ),
                 "__getattribute__" => {
@@ -109,6 +114,28 @@ fn builtin_iterator_backing(
         ));
     }
     Ok((receiver, backing))
+}
+
+/// `__reduce__` of an `enumerate` / `map` / `filter` / `zip` object, reached
+/// through the class descriptor so a Python subclass reduces to itself, as
+/// CPython's `Py_TYPE(self)` does (#3754).
+fn builtin_iterator_reduce_method(
+    args: &[ExpandedCallArg],
+    kind: BuiltinTypeClass,
+) -> Result<Value> {
+    let (receiver, backing) = builtin_iterator_backing(args, kind, "__reduce__", 0)?;
+    let reduction = crate::interpreter::builtin_iterator_pickle_reduce(&backing)?
+        .ok_or_else(|| PyError::runtime(format!("{} lost its state", kind.class_name())))?;
+    let ValueKind::PyInstance(instance) = receiver.kind() else {
+        return Ok(reduction);
+    };
+    let class = Rc::clone(&instance.borrow().class);
+    let ValueKind::Tuple(items) = reduction.kind() else {
+        return Ok(reduction);
+    };
+    let mut items: Vec<Value> = items.to_vec();
+    items[0] = Value::py_class(class);
+    Ok(Value::tuple(items))
 }
 
 fn builtin_iterator_iter(args: &[ExpandedCallArg], kind: BuiltinTypeClass) -> Result<Value> {
@@ -195,6 +222,27 @@ pyrust_module! {
         builtin_iterator_next(_interp, args, BuiltinTypeClass::Zip)
     }
 
+    #[py_name = "zip.__reduce__"]
+    fn zip_reduce(args) -> Result<Value> {
+        builtin_iterator_reduce_method(args, BuiltinTypeClass::Zip)
+    }
+
+    #[py_name = "zip.__setstate__"]
+    fn zip_setstate(args) -> Result<Value> {
+        let (_, backing) = builtin_iterator_backing(
+            args,
+            BuiltinTypeClass::Zip,
+            "__setstate__",
+            1,
+        )?;
+        crate::interpreter::builtin_iterator_pickle_setstate(
+            _interp,
+            &backing,
+            &args[1].value,
+        )?;
+        Ok(Value::none())
+    }
+
     #[py_name = "map.__new__"]
     fn map_new(args) -> Result<Value> {
         builtin_type_new(_interp, args, BuiltinTypeClass::Map)
@@ -208,6 +256,11 @@ pyrust_module! {
     #[py_name = "map.__next__"]
     fn map_next(args) -> Result<Value> {
         builtin_iterator_next(_interp, args, BuiltinTypeClass::Map)
+    }
+
+    #[py_name = "map.__reduce__"]
+    fn map_reduce(args) -> Result<Value> {
+        builtin_iterator_reduce_method(args, BuiltinTypeClass::Map)
     }
 
     #[py_name = "filter.__new__"]
@@ -225,6 +278,11 @@ pyrust_module! {
         builtin_iterator_next(_interp, args, BuiltinTypeClass::Filter)
     }
 
+    #[py_name = "filter.__reduce__"]
+    fn filter_reduce(args) -> Result<Value> {
+        builtin_iterator_reduce_method(args, BuiltinTypeClass::Filter)
+    }
+
     #[py_name = "enumerate.__new__"]
     fn enumerate_new(args) -> Result<Value> {
         builtin_type_new(_interp, args, BuiltinTypeClass::Enumerate)
@@ -238,6 +296,11 @@ pyrust_module! {
     #[py_name = "enumerate.__next__"]
     fn enumerate_next(args) -> Result<Value> {
         builtin_iterator_next(_interp, args, BuiltinTypeClass::Enumerate)
+    }
+
+    #[py_name = "enumerate.__reduce__"]
+    fn enumerate_reduce(args) -> Result<Value> {
+        builtin_iterator_reduce_method(args, BuiltinTypeClass::Enumerate)
     }
 
     #[py_name = "reversed.__new__"]
