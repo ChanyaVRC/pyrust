@@ -53,4 +53,5 @@ pub(crate) enum IteratorCopy {
 
 include!("reduce_copy/legacy_iterators.rs");
 include!("reduce_copy/builtin_iterators.rs");
+include!("reduce_copy/pickle_surface.rs");
 include!("reduce_copy/itertools_copy.rs");

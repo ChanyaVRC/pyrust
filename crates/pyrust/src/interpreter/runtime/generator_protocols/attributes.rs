@@ -198,6 +198,26 @@ impl Interpreter {
                         target.clone(),
                     ));
                 }
+                // Issue #3754: the built-in iterators CPython can reduce
+                // expose `__reduce__`/`__reduce_ex__`, and the sequence and
+                // range cursors (plus `zip`) also `__setstate__`.
+                "__reduce__" | "__reduce_ex__"
+                    if builtin_iterator_pickle_surface(target).is_some() =>
+                {
+                    return Ok(pyrust_builtins::bound_method::bound_method(
+                        name.to_string(),
+                        target.clone(),
+                    ));
+                }
+                "__setstate__"
+                    if builtin_iterator_pickle_surface(target)
+                        == Some(IteratorPickleSurface::ReduceAndSetstate) =>
+                {
+                    return Ok(pyrust_builtins::bound_method::bound_method(
+                        name.to_string(),
+                        target.clone(),
+                    ));
+                }
                 "send" | "close" | "throw" if is_asend || is_provider_generator => {
                     return Ok(pyrust_builtins::bound_method::bound_method(
                         name.to_string(),
