@@ -167,9 +167,14 @@ impl Compiler {
     }
 
     fn patch_jump(&mut self, idx: usize) {
-        let target = self.insns.len() as i32;
+        self.patch_jump_to(idx, self.insns.len());
+    }
+
+    /// Point the already-emitted jump at `idx` to `target`, which may precede
+    /// it (e.g. a loop's `continue` target).
+    fn patch_jump_to(&mut self, idx: usize, target: usize) {
         let after_jump = idx as i32 + 1;
-        let offset = target - after_jump;
+        let offset = target as i32 - after_jump;
         match &mut self.insns[idx] {
             Insn::Jump(off)
             | Insn::JumpIfFalse(_, off)

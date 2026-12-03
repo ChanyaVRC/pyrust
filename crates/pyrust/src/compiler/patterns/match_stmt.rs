@@ -16,10 +16,7 @@ impl Compiler {
             }
             // If there's a guard, test it.
             if let Some(guard_expr) = &arm.guard {
-                let g = self.compile_expr(guard_expr);
-                let jmp = self.emit(Insn::JumpIfFalse(g, 0));
-                self.free_temp(g);
-                next_arm_patches.push(jmp);
+                self.compile_jump_if(guard_expr, false, &mut next_arm_patches);
             }
             // Arm body
             self.compile_block_with_linenos(&arm.body, &arm.body_linenos);

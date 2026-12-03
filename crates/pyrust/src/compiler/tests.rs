@@ -1400,3 +1400,99 @@ fn collection_comprehensions_inline_unless_a_nested_scope_needs_a_frame() {
     let names = nested_proto_names("async def f(xs):\n    return [x async for x in xs]\n");
     assert!(names.iter().any(|name| name == "<listcomp>"), "{names:?}");
 }
+
+#[test]
+fn branch_context_boolops_emit_one_truth_test_per_operand() {
+    // #3730: `and`/`or`/`not` in a branch context lower straight into
+    // conditional jumps (CPython's `compiler_jump_if`): one test per operand,
+    // no operand copied into a merged result register, `not` folded into the
+    // branch sense.
+    let function = |source: &str| (*compile_source(source).fn_protos[0].code).clone();
+    let count =
+        |code: &FnCode, pred: fn(&Insn) -> bool| code.insns.iter().filter(|i| pred(i)).count();
+
+    for (source, false_jumps, true_jumps) in [
+        (
+            "def f(a, b, c):\n    if a and b and c:\n        return 1\n",
+            3,
+            0,
+        ),
+        (
+            "def f(a, b, c):\n    if a or b or c:\n        return 1\n",
+            1,
+            2,
+        ),
+        (
+            "def f(a, b):\n    if not (a or b):\n        return 1\n",
+            0,
+            2,
+        ),
+        ("def f(a, b):\n    assert a and not b\n", 2, 0),
+        ("def f(a, b):\n    return 1 if a or b else 2\n", 1, 1),
+    ] {
+        let code = function(source);
+        assert_eq!(
+            count(&code, |i| matches!(i, Insn::JumpIfFalse(..))),
+            false_jumps,
+            "{source}: {:?}",
+            code.insns
+        );
+        assert_eq!(
+            count(&code, |i| matches!(i, Insn::JumpIfTrue(..))),
+            true_jumps,
+            "{source}: {:?}",
+            code.insns
+        );
+        assert_eq!(
+            count(&code, |i| matches!(i, Insn::Move(..) | Insn::UnaryOp(..))),
+            0,
+            "{source}: no merged value or negation may be materialized: {:?}",
+            code.insns
+        );
+    }
+}
+
+#[test]
+fn compound_while_condition_is_retested_at_the_loop_bottom() {
+    // #3730: like CPython's `compiler_while`, a condition that branches more
+    // than once is re-tested after the body and jumps back to the body start;
+    // a single-test condition keeps the plain back-edge `Jump` that loop
+    // inversion later rewrites.
+    let compound = (*compile_source(
+        "def f(xs, n):\n    i = 0\n    while i < n and xs[i] >= 0:\n        i += 1\n    return i\n",
+    )
+    .fn_protos[0]
+        .code)
+        .clone();
+    assert!(
+        !compound
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Jump(off) if *off < 0)),
+        "no unconditional back-edge: {:?}",
+        compound.insns
+    );
+    assert!(
+        compound
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::JumpIfTrue(_, off) if *off < 0)),
+        "the bottom test must jump back into the body: {:?}",
+        compound.insns
+    );
+
+    let single = (*compile_source(
+        "def f(xs, n):\n    i = 0\n    while i < n:\n        i += 1\n    return i\n",
+    )
+    .fn_protos[0]
+        .code)
+        .clone();
+    assert!(
+        single
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Jump(off) if *off < 0)),
+        "a single test keeps its back-edge Jump: {:?}",
+        single.insns
+    );
+}

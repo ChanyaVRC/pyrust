@@ -546,6 +546,61 @@ pub(super) fn compute_coalescing(
         preassigned[di] = true;
     }
 
+    // 3c. The step-3 in-place rule for values that are not phi edge args: a
+    //     multi-use value whose defining op is immediately followed by
+    //     `StoreLocal { reg: r, val }` is written straight into `R[r]` when
+    //     `R[r]` stays unclobbered while it is live.  This is the shape of a
+    //     local without a loop phi (e.g. a parameter) updated in a rotated
+    //     `while` loop whose bottom test re-reads it (#3730); without it the
+    //     update lands in a temp and needs a `Move` into `R[r]`.  No other
+    //     value placed in `R[r]` may be live across the definition (its last
+    //     use may be the defining op itself, which reads before it writes).
+    let mut local_reg_vals: Vec<SmallVec<[usize; 4]>> =
+        vec![SmallVec::new(); liveness.local_write_positions.len()];
+    for (vi, &placed) in preassigned.iter().enumerate() {
+        if let Some(vals) = placed
+            .then(|| local_reg_vals.get_mut(val_to_reg[vi] as usize))
+            .flatten()
+        {
+            vals.push(vi);
+        }
+    }
+    for &bb_id in &dom.rpo {
+        let bi = bb_id.0 as usize;
+        let instrs = &func.blocks[bi].instrs;
+        for (ii, pair) in instrs.windows(2).enumerate() {
+            let Some(def) = pair[0].def else {
+                continue;
+            };
+            let di = def.0 as usize;
+            let MirOp::StoreLocal { reg: r, val } = pair[1].op else {
+                continue;
+            };
+            if val != def
+                || preassigned[di]
+                || is_param[di]
+                || liveness.use_count[di] < 2
+                || (r as usize) >= local_reg_vals.len()
+                || !can_coalesce_op_into_reg(&pair[0].op)
+                || !is_local_unclobbered_while_live(func, dom, liveness, def, r, bi, ii + 2)
+            {
+                continue;
+            }
+            let def_pos = liveness.block_start[bi] + 1 + ii;
+            let live_across_def = local_reg_vals[r as usize].iter().any(|&vi| {
+                liveness.start_pos[vi] != usize::MAX
+                    && liveness.start_pos[vi] < def_pos
+                    && liveness.end_pos[vi] > def_pos
+            });
+            if live_across_def {
+                continue;
+            }
+            val_to_reg[di] = r;
+            preassigned[di] = true;
+            local_reg_vals[r as usize].push(di);
+        }
+    }
+
     // 4. Record a result-reuse preference when the callee (`Call`) or the
     //    receiver (`CallMethod` / `CallMethodKw`, read before the result is
     //    written) dies right at the call. Writing the result over that dead

@@ -1093,6 +1093,23 @@ fn temp_phi_short_circuit_and_ternary_loops_need_no_moves_3720() {
     }
 }
 
+// ── Multi-use stored values written in place (#3730) ────────────────────────
+
+#[test]
+fn stored_multi_use_value_is_written_into_its_local_3730() {
+    // A rotated compound `while` re-reads a parameter (no loop phi) updated in
+    // the body, so the update has more uses than its `StoreLocal`: it must
+    // still be written straight into the parameter's register.
+    for src in [
+        "def f(n, m):\n    while n > 0 and n != m:\n        n -= 2\n    return n\n",
+        "def f(xs, i, n):\n    while i < n and xs[i]:\n        i += 1\n    return i\n",
+        "def f(a, b):\n    a = a * b\n    return a + a\n",
+    ] {
+        let insns = lowered_insns(src);
+        assert_eq!(total_moves(&insns), 0, "{src}\n{insns:?}");
+    }
+}
+
 #[test]
 fn temp_phi_live_operand_after_merge_is_not_clobbered_3720() {
     use crate::bytecode::Insn;

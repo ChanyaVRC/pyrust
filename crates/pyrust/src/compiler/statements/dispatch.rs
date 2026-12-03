@@ -173,9 +173,10 @@ impl Compiler {
                 if self.optimize >= 1 {
                     return;
                 }
-                let cond = self.compile_expr(test);
-                let skip = self.emit(Insn::JumpIfTrue(cond, 0));
-                self.free_temp(cond);
+                // `and`/`or`/`not` lower straight into the pass jumps (#3730).
+                let mut skip = Vec::new();
+                self.compile_jump_if(test, true, &mut skip);
+                let after_test = self.def_set;
                 if let Some(msg_expr) = msg {
                     let msg_reg = self.compile_expr(msg_expr);
                     self.emit(Insn::RaiseAssert(msg_reg));
@@ -183,7 +184,11 @@ impl Compiler {
                 } else {
                     self.emit(Insn::RaiseAssert(NO_ASSERT_MSG));
                 }
-                self.patch_jump(skip);
+                // The message only runs on the raising path.
+                self.def_set = after_test;
+                for jmp in skip {
+                    self.patch_jump(jmp);
+                }
             }
             Stmt::If {
                 branches,
