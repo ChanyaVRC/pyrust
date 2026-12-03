@@ -265,7 +265,8 @@ pub(crate) struct LiveKeyCursor {
 
 impl LiveKeyCursor {
     /// Construct a live dict cursor from an already-resolved plain `PyDict`
-    /// handle in a single `RefCell` borrow (#2924, #3673).
+    /// handle in a single `RefCell` borrow (#2924, #3673), attaching through
+    /// the dict's registration memo rather than the registry (#3731).
     ///
     /// Small keys-only walks (`kind == 0 && len <= 64`) capture a recycled
     /// `frozen_keys` buffer and skip cloning `backing`. All other plain-dict
@@ -274,15 +275,16 @@ impl LiveKeyCursor {
     /// mutation watch and step positionally from iteration 0 with zero upfront
     /// key snapshotting.
     pub(crate) fn dict_from_rc(dict: &Rc<RefCell<pyrust_core::PyDict>>, kind: u8) -> Self {
-        let (len, frozen_keys) = {
+        let (len, frozen_keys, mutation_state) = {
             let borrowed = dict.borrow();
             let len = borrowed.len();
             let frozen_keys = (kind == 0)
                 .then(|| initial_dict_frozen_keys_from_ref(&borrowed))
                 .flatten();
-            (len, frozen_keys)
+            let mutation_state =
+                pyrust_core::dict_iteration_mutation_state_borrowed(dict, &borrowed);
+            (len, frozen_keys, mutation_state)
         };
-        let mutation_state = pyrust_core::dict_iteration_mutation_state_with_len(dict, len);
         let observed_mutation = mutation_state.version();
         let (backing, pre_mutation_watch) = if frozen_keys.is_none() {
             (
@@ -361,6 +363,41 @@ impl LiveKeyCursor {
             dynamic_backing,
             remaining: Some(len),
             kind,
+            keys_changed: false,
+            size_changed: false,
+            watching_terminal_key: false,
+            terminal_entry_cursor: 0,
+            structurally_changed: false,
+            exhausted: false,
+        }
+    }
+
+    /// Construct a live cursor over a plain `set` whose length and frozen key
+    /// order were already captured under one `RefCell` borrow, attaching
+    /// through the set's registration memo (#3731).
+    pub(crate) fn plain_set(container: &Value, len: usize, frozen_keys: Vec<Value>) -> Self {
+        let mutation_state = container
+            .set_iteration_mutation_state()
+            .expect("plain set cursor requires mutation state");
+        let observed_mutation = mutation_state.version();
+        Self {
+            yielded: Vec::new(),
+            snapshot: None,
+            frozen_keys: Some(frozen_keys),
+            snapshot_pos: 0,
+            backing: None,
+            pre_mutation_watch: None,
+            seen: None,
+            next_index: 0,
+            last_key: None,
+            last_index: 0,
+            mutation_state: Some(mutation_state),
+            observed_mutation,
+            recorded_len: len,
+            size_change_message: "Set changed size during iteration",
+            dynamic_backing: false,
+            remaining: None,
+            kind: 3,
             keys_changed: false,
             size_changed: false,
             watching_terminal_key: false,

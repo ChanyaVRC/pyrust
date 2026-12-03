@@ -76,7 +76,11 @@ pub(crate) fn take_live_keys_guarded_box(
 }
 
 pub(crate) fn release_live_keys_guarded_box(mut boxed: Box<LiveKeysGuardedState>) {
-    boxed.cursor.release();
+    // A walk that ran to its end already released its storage and its
+    // mutation registration; only an abandoned walk still holds them.
+    if !boxed.cursor.exhausted {
+        boxed.cursor.release();
+    }
     boxed.container = Value::none();
     LIVE_KEYS_GUARDED_BOXES.with(|pool| {
         let mut slots = pool.borrow_mut();
@@ -90,12 +94,18 @@ fn take_key_snapshot_buffer() -> Vec<PyKey> {
     KEY_SNAPSHOT_BUFFERS.with(SnapshotBufferPool::take)
 }
 
+// An unallocated buffer has nothing to recycle, so these skip the
+// thread-local pool entirely; empty walks release one on every loop exit.
 pub(crate) fn release_key_snapshot_buffer(buffer: Vec<PyKey>) {
-    KEY_SNAPSHOT_BUFFERS.with(|pool| pool.release(buffer));
+    if buffer.capacity() != 0 {
+        KEY_SNAPSHOT_BUFFERS.with(|pool| pool.release(buffer));
+    }
 }
 
 pub(crate) fn release_frozen_key_buffer(buffer: Vec<Value>) {
-    FROZEN_KEY_BUFFERS.with(|pool| pool.release(buffer));
+    if buffer.capacity() != 0 {
+        FROZEN_KEY_BUFFERS.with(|pool| pool.release(buffer));
+    }
 }
 
 /// Whether `key` is reproduced exactly by converting it to a `Value` and back.
@@ -302,19 +312,35 @@ pub(crate) fn advance_stable_snapshot_cursor(
     })
 }
 
-/// Build the initial frozen key order from an already-borrowed small plain
-/// `PyDict` in a single `RefCell` borrow (#2924).
-pub(crate) fn initial_dict_frozen_keys_from_ref(dict: &pyrust_core::PyDict) -> Option<Vec<Value>> {
-    let len = dict.len();
+/// Build the initial frozen key order of a small plain dict or set from its
+/// already-borrowed key sequence, in a single `RefCell` borrow (#2924).
+fn initial_frozen_keys_from_ref<'a>(
+    len: usize,
+    keys: impl Iterator<Item = &'a PyKey>,
+) -> Option<Vec<Value>> {
+    if len == 0 {
+        // An empty order needs no storage: skip the pool round trip (#3731).
+        return Some(Vec::new());
+    }
     if len > ADAPTIVE_KEY_SNAPSHOT_THRESHOLD {
         return None;
     }
     let mut order = FROZEN_KEY_BUFFERS.with(SnapshotBufferPool::take);
-    if push_frozen_key_order(dict.keys(), &mut order) && order.len() == len {
+    if push_frozen_key_order(keys, &mut order) && order.len() == len {
         return Some(order);
     }
     release_frozen_key_buffer(order);
     None
+}
+
+/// [`initial_frozen_keys_from_ref`] for a plain `PyDict`.
+pub(crate) fn initial_dict_frozen_keys_from_ref(dict: &pyrust_core::PyDict) -> Option<Vec<Value>> {
+    initial_frozen_keys_from_ref(dict.len(), dict.keys())
+}
+
+/// [`initial_frozen_keys_from_ref`] for a plain `PySet`.
+pub(crate) fn initial_set_frozen_keys_from_ref(set: &pyrust_core::PySet) -> Option<Vec<Value>> {
+    initial_frozen_keys_from_ref(set.len(), set.iter())
 }
 
 /// Outcome of the inline steady-state stepper for frozen key/set walks (#2924).

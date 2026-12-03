@@ -4,7 +4,7 @@ fn collection_mutation_state_is_shared_and_unobserved_after_last_iterator() {
     let first = dict.dict_iteration_mutation_state().unwrap();
     let second = dict.dict_iteration_mutation_state().unwrap();
     assert!(first.same_backing(&second));
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 1));
+    assert_eq!(observed_collection_count(), 1);
     COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
 
     dict.dict_insert(PyKey::str_from("key"), Value::int(1))
@@ -13,12 +13,12 @@ fn collection_mutation_state_is_shared_and_unobserved_after_last_iterator() {
     assert_eq!(second.version(), 1);
 
     drop(first);
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 1));
+    assert_eq!(observed_collection_count(), 1);
     drop(second);
     // The registration is retained for the next iterator over the same
     // backing store, but it is no longer observed: writes must stop paying
     // for generation tracking exactly as they did when it was dropped.
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 0));
+    assert_eq!(observed_collection_count(), 0);
     COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
 
     dict.dict_insert(PyKey::str_from("unobserved"), Value::int(2))
@@ -26,7 +26,7 @@ fn collection_mutation_state_is_shared_and_unobserved_after_last_iterator() {
 
     let reused = dict.dict_iteration_mutation_state().unwrap();
     assert_eq!(reused.version(), 1);
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 1));
+    assert_eq!(observed_collection_count(), 1);
     COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
 
     dict.dict_insert(PyKey::str_from("observed"), Value::int(3))
@@ -51,7 +51,7 @@ fn retained_collection_mutation_state_restarts_with_fresh_dict_layout() {
 
     let initial = retained_dict.dict_iteration_mutation_state().unwrap();
     drop(initial);
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 0));
+    assert_eq!(observed_collection_count(), 0);
     COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
 
     retained_dict
@@ -99,7 +99,7 @@ fn retained_collection_mutation_state_restarts_with_fresh_dict_layout() {
     drop(restarted);
     drop(concurrent);
     drop(fresh);
-    ACTIVE_COLLECTION_MUTATION_STATES.with(|active| assert_eq!(active.get(), 0));
+    assert_eq!(observed_collection_count(), 0);
 }
 
 #[test]
@@ -688,4 +688,211 @@ fn dict_store_pure_key_reports_live_iterator_mutations() {
     let before = state.version();
     assert!(other.dict_store_pure_key(&Value::int(1), &Value::int(1)));
     assert_eq!(state.version(), before);
+}
+
+/// Whether `memo` currently names a registration (dead or alive).
+fn memo_is_set(memo: &super::MutationStateMemo) -> bool {
+    let weak = memo.0.take();
+    let set = weak.is_some();
+    memo.0.set(weak);
+    set
+}
+
+#[test]
+fn dict_registration_memo_reuses_the_registry_entry() {
+    let dict = Value::dict(PyDict::default());
+    let rc = dict.get_dict_rc().unwrap();
+    assert!(!memo_is_set(&rc.borrow().mutation_state_memo));
+
+    let first = dict.dict_iteration_mutation_state().unwrap();
+    assert!(memo_is_set(&rc.borrow().mutation_state_memo));
+    drop(first);
+    assert_eq!(observed_collection_count(), 0);
+
+    // A memo hit attaches to the very registration the registry holds, keeps
+    // the registry at one entry, and restarts it exactly like a registry hit.
+    dict.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
+    let second = dict.dict_iteration_mutation_state().unwrap();
+    let third = dict.dict_iteration_mutation_state().unwrap();
+    assert!(second.same_backing(&third));
+    assert_eq!(observed_collection_count(), 1);
+    COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
+    let registered = COLLECTION_MUTATION_STATES.with(|states| {
+        states
+            .borrow()
+            .values()
+            .next()
+            .and_then(std::rc::Weak::upgrade)
+            .unwrap()
+    });
+    assert!(Rc::ptr_eq(&registered, &second.0));
+    drop(registered);
+
+    let before = second.version();
+    dict.dict_insert(PyKey::Int(2), Value::int(2)).unwrap();
+    assert_eq!(second.version(), before.wrapping_add(1));
+    drop(second);
+    drop(third);
+    assert_eq!(observed_collection_count(), 0);
+}
+
+#[test]
+fn dict_registration_memo_is_not_copied_by_clone() {
+    let mut items = PyDict::default();
+    items.insert(PyKey::Int(1), Value::int(1));
+    let original = Value::dict(items);
+    let state = original.dict_iteration_mutation_state().unwrap();
+
+    let copied_items = original.get_dict_rc().unwrap().borrow().clone();
+    assert!(!memo_is_set(&copied_items.mutation_state_memo));
+    let copy = Value::dict(copied_items);
+    let copy_state = copy.dict_iteration_mutation_state().unwrap();
+    assert!(!state.same_backing(&copy_state));
+
+    // Each registration observes only its own backing store.
+    let before = state.version();
+    let copy_before = copy_state.version();
+    copy.dict_insert(PyKey::Int(2), Value::int(2)).unwrap();
+    assert_eq!(state.version(), before);
+    assert_eq!(copy_state.version(), copy_before.wrapping_add(1));
+    original.dict_insert(PyKey::Int(3), Value::int(3)).unwrap();
+    assert_eq!(state.version(), before.wrapping_add(1));
+    assert_eq!(copy_state.version(), copy_before.wrapping_add(1));
+}
+
+#[test]
+fn dict_registration_memo_revalidates_a_moved_dict_value() {
+    let source = Value::dict(PyDict::default());
+    let source_rc = Rc::clone(source.get_dict_rc().unwrap());
+    let source_state = source.dict_iteration_mutation_state().unwrap();
+
+    // Moving the `PyDict` value carries its memo into another backing store;
+    // that store must register on its own rather than adopt the source's
+    // registration.
+    let moved = std::mem::take(&mut *source_rc.borrow_mut());
+    assert!(memo_is_set(&moved.mutation_state_memo));
+    let destination = Value::dict(moved);
+    let destination_state = destination.dict_iteration_mutation_state().unwrap();
+    assert!(!source_state.same_backing(&destination_state));
+
+    let before = source_state.version();
+    destination
+        .dict_insert(PyKey::Int(1), Value::int(1))
+        .unwrap();
+    assert_eq!(source_state.version(), before);
+    source.dict_insert(PyKey::Int(1), Value::int(1)).unwrap();
+    assert_eq!(source_state.version(), before.wrapping_add(1));
+
+    // The source store found its live registration through the registry and
+    // attaches to it again.
+    let again = source.dict_iteration_mutation_state().unwrap();
+    assert!(again.same_backing(&source_state));
+}
+
+#[test]
+fn dropped_registration_clears_its_memo() {
+    let dict = Value::dict(PyDict::default());
+    let set = Value::set(PySet::default());
+    drop(dict.dict_iteration_mutation_state().unwrap());
+    drop(set.set_iteration_mutation_state().unwrap());
+    assert!(memo_is_set(
+        &dict.get_dict_rc().unwrap().borrow().mutation_state_memo
+    ));
+
+    // Rotating enough other registrations through the retained slots evicts
+    // both; each dropped registration releases the memo that named it, so a
+    // weak handle never pins a dead registration's allocation.
+    let others: Vec<Value> = (0..2 * super::IDLE_MUTATION_STATE_SLOTS)
+        .map(|_| Value::dict(PyDict::default()))
+        .collect();
+    for other in &others {
+        drop(other.dict_iteration_mutation_state().unwrap());
+    }
+    assert!(!memo_is_set(
+        &dict.get_dict_rc().unwrap().borrow().mutation_state_memo
+    ));
+    assert!(!memo_is_set(&set.set_rc().unwrap().mutation_state_memo));
+
+    // Re-registering starts a fresh generation, as before the memo existed.
+    let state = dict.dict_iteration_mutation_state().unwrap();
+    assert_eq!(state.version(), 0);
+    assert!(memo_is_set(
+        &dict.get_dict_rc().unwrap().borrow().mutation_state_memo
+    ));
+}
+
+#[test]
+fn set_registration_memo_reuses_the_registry_entry() {
+    let set = Value::set(PySet::default());
+    let first = set.set_iteration_mutation_state().unwrap();
+    assert!(memo_is_set(&set.set_rc().unwrap().mutation_state_memo));
+    drop(first);
+    assert_eq!(observed_collection_count(), 0);
+
+    set.set_add(PyKey::Int(1)).unwrap();
+    let second = set.set_iteration_mutation_state().unwrap();
+    let third = set.set_iteration_mutation_state().unwrap();
+    assert!(second.same_backing(&third));
+    assert_eq!(observed_collection_count(), 1);
+    COLLECTION_MUTATION_STATES.with(|states| assert_eq!(states.borrow().len(), 1));
+
+    let before = second.version();
+    set.set_add(PyKey::Int(2)).unwrap();
+    assert_eq!(second.version(), before.wrapping_add(1));
+}
+
+#[test]
+fn recycled_dict_body_starts_without_a_memo() {
+    let mut body = PyDict::default();
+    body.mutation_state_memo.remember(&{
+        let dict = Value::dict(PyDict::default());
+        let state = dict.dict_iteration_mutation_state().unwrap();
+        Rc::clone(&state.0)
+    });
+    assert!(memo_is_set(&body.mutation_state_memo));
+    assert!(body.reset_for_recycle());
+    assert!(!memo_is_set(&body.mutation_state_memo));
+}
+
+#[test]
+fn memo_attached_nested_registrations_observe_every_mutation_kind() {
+    let dict = Value::dict((0..4).map(|i| (PyKey::Int(i), Value::int(i))).collect());
+    // Warm the memo, then attach two nested observers through it.
+    drop(dict.dict_iteration_mutation_state().unwrap());
+    let outer = dict.dict_iteration_mutation_state().unwrap();
+    let inner = dict.dict_iteration_mutation_state().unwrap();
+    assert!(outer.same_backing(&inner));
+
+    let mut expected = outer.version();
+    let mut check = |label: &str| {
+        expected = expected.wrapping_add(1);
+        assert_eq!(outer.version(), expected, "{label}");
+        assert_eq!(inner.version(), expected, "{label}");
+    };
+    dict.dict_insert(PyKey::Int(10), Value::int(10)).unwrap();
+    check("add");
+    dict.dict_shift_remove(&PyKey::Int(10)).unwrap();
+    check("delete");
+    dict.dict_shift_remove(&PyKey::Int(3)).unwrap();
+    check("pop");
+    dict.dict_extend(vec![(PyKey::Int(20), Value::int(20))])
+        .unwrap();
+    check("update");
+    dict.dict_clear().unwrap();
+    check("clear");
+
+    // Releasing one nested observer keeps the other tracking.
+    drop(inner);
+    assert_eq!(observed_collection_count(), 1);
+    dict.dict_insert(PyKey::Int(30), Value::int(30)).unwrap();
+    assert_eq!(outer.version(), expected.wrapping_add(1));
+    drop(outer);
+    assert_eq!(observed_collection_count(), 0);
+
+    // Unobserved writes do not advance the retained registration; the next
+    // memo hit resumes from where the last observer left it.
+    let before = expected.wrapping_add(1);
+    dict.dict_insert(PyKey::Int(31), Value::int(31)).unwrap();
+    let again = dict.dict_iteration_mutation_state().unwrap();
+    assert_eq!(again.version(), before);
 }

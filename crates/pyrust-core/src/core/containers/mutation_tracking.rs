@@ -208,10 +208,7 @@ fn bump_collection_mutation_state_slow(key: MutableContainerKey) {
 
 #[inline]
 fn bump_collection_mutation_state(key: MutableContainerKey) {
-    if ACTIVE_COLLECTION_MUTATION_STATES
-        .try_with(|active| active.get() == 0)
-        .unwrap_or(true)
-    {
+    if observed_collection_states().is_none_or(|active| active.get() == 0) {
         return;
     }
     bump_collection_mutation_state_slow(key);
@@ -231,33 +228,4 @@ fn set_container_key(set: &SetInner) -> MutableContainerKey {
         kind: MutableContainerKind::Set,
         ptr: std::ptr::from_ref(set) as usize,
     }
-}
-
-/// Register an active iterator against a dict backing store.
-pub fn dict_iteration_mutation_state(dict: &Rc<RefCell<PyDict>>) -> CollectionMutationState {
-    dict_iteration_mutation_state_with_len(dict, dict.borrow().len())
-}
-
-/// Register an active iterator against a dict backing store whose length was
-/// already read under the caller's borrow, avoiding a redundant `RefCell`
-/// borrow and `Weak::upgrade` on retained-registration hits (#2924).
-pub fn dict_iteration_mutation_state_with_len(
-    dict: &Rc<RefCell<PyDict>>,
-    len: usize,
-) -> CollectionMutationState {
-    let key = dict_container_key(dict);
-    let registered = COLLECTION_MUTATION_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&key)
-            .and_then(Weak::upgrade)
-            .filter(|state| state.target.matches_dict(dict))
-    });
-    if let Some(state) = registered {
-        if state.observers.get() == 0 {
-            restart_idle_mutation_state_with_len(&state, Some(len));
-        }
-        return CollectionMutationState::attach(state);
-    }
-    collection_mutation_state(key, MutableContainerTarget::Dict(Rc::downgrade(dict)))
 }

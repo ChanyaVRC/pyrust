@@ -214,6 +214,7 @@ impl Value {
         Value::opaque(Opaque::Set(Rc::new(SetInner {
             items: RefCell::new(s),
             obj_id: next_obj_id(),
+            mutation_state_memo: MutationStateMemo::default(),
         })))
     }
 

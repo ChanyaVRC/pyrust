@@ -24,10 +24,10 @@ impl Drop for CollectionMutationState {
     fn drop(&mut self) {
         let remaining = self.0.observers.get().saturating_sub(1);
         self.0.observers.set(remaining);
-        if remaining == 0 {
-            let _ = ACTIVE_COLLECTION_MUTATION_STATES.try_with(|active| {
-                active.set(active.get().saturating_sub(1));
-            });
+        if remaining == 0
+            && let Some(active) = observed_collection_states()
+        {
+            active.set(active.get().saturating_sub(1));
         }
     }
 }
@@ -35,14 +35,28 @@ impl Drop for CollectionMutationState {
 impl CollectionMutationState {
     /// Take an observing handle, enabling generation tracking for the backing
     /// store while at least one handle is alive.
+    #[inline]
     fn attach(inner: Rc<CollectionMutationStateInner>) -> Self {
         let observers = inner.observers.get();
         inner.observers.set(observers + 1);
         if observers == 0 {
-            ACTIVE_COLLECTION_MUTATION_STATES
-                .with(|active| active.set(active.get().saturating_add(1)));
+            let active = &crate::active_tls().active_collection_mutation_states;
+            active.set(active.get().saturating_add(1));
         }
         Self(inner)
+    }
+
+    /// Take an observing handle on an existing registration for a new
+    /// iterator, restarting a retained-but-unobserved one first.
+    #[inline]
+    fn attach_for_iteration(
+        inner: Rc<CollectionMutationStateInner>,
+        dict_len: Option<usize>,
+    ) -> Self {
+        if inner.observers.get() == 0 {
+            restart_idle_mutation_state_with_len(&inner, dict_len);
+        }
+        Self::attach(inner)
     }
 
     #[inline]
@@ -371,6 +385,25 @@ struct CollectionMutationStateInner {
 
 impl Drop for CollectionMutationStateInner {
     fn drop(&mut self) {
+        // Release the backing store's memo so a dead registration's allocation
+        // is not pinned for the rest of the container's life (#3731). A store
+        // that is being torn down, or is mutably borrowed right now, keeps a
+        // stale weak entry; that only delays freeing it, because every memo
+        // read revalidates by upgrading.
+        match &self.target {
+            MutableContainerTarget::Dict(dict) => {
+                if let Some(backing) = dict.upgrade()
+                    && let Ok(borrowed) = backing.try_borrow()
+                {
+                    borrowed.mutation_state_memo.forget(self);
+                }
+            }
+            MutableContainerTarget::Set(set) => {
+                if let Some(backing) = set.upgrade() {
+                    backing.mutation_state_memo.forget(self);
+                }
+            }
+        }
         let _ = COLLECTION_MUTATION_STATES.try_with(|states| {
             let mut states = states.borrow_mut();
             let points_to_self = states
@@ -395,17 +428,71 @@ enum MutableContainerTarget {
 }
 
 impl MutableContainerTarget {
-    fn matches(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Dict(left), Self::Dict(right)) => Weak::ptr_eq(left, right),
-            (Self::Set(left), Self::Set(right)) => Weak::ptr_eq(left, right),
-            _ => false,
-        }
-    }
-
     #[inline]
     fn matches_dict(&self, dict: &Rc<RefCell<PyDict>>) -> bool {
         matches!(self, Self::Dict(left) if std::ptr::eq(left.as_ptr(), Rc::as_ptr(dict)))
+    }
+
+    #[inline]
+    fn matches_set(&self, set: &Rc<SetInner>) -> bool {
+        matches!(self, Self::Set(left) if std::ptr::eq(left.as_ptr(), Rc::as_ptr(set)))
+    }
+}
+
+/// A backing store's weak memo of its own mutation-state registration.
+///
+/// Entering a loop over a dict or set otherwise finds its registration through
+/// the address-keyed registry: a GIL-local slot lookup, a hash probe and a
+/// `Weak::upgrade` on every `for k in d` (#3731). The memo turns a repeat entry
+/// into one upgrade plus a pointer compare.
+///
+/// The registry stays the source of truth — mutation helpers only consult the
+/// registry — so the memo is purely a lookup accelerator:
+/// - every read revalidates by upgrading and comparing the registration's
+///   target with the store being entered, so a memo carried along with a
+///   moved `PyDict` value never attaches to the wrong store;
+/// - it is never copied by `Clone`, so a copied dict registers independently;
+/// - a registration clears the memo pointing at it when it is dropped, so the
+///   weak handle does not keep a dead registration's allocation alive.
+#[derive(Default)]
+pub struct MutationStateMemo(Cell<Option<Weak<CollectionMutationStateInner>>>);
+
+impl MutationStateMemo {
+    /// The memoised registration, if it is still alive.
+    #[inline(always)]
+    fn upgrade(&self) -> Option<Rc<CollectionMutationStateInner>> {
+        let weak = self.0.take();
+        let state = weak.as_ref().and_then(Weak::upgrade);
+        self.0.set(weak);
+        state
+    }
+
+    #[inline]
+    fn remember(&self, state: &Rc<CollectionMutationStateInner>) {
+        drop(self.0.replace(Some(Rc::downgrade(state))));
+    }
+
+    /// Drop the memo if it names `state`.
+    fn forget(&self, state: &CollectionMutationStateInner) {
+        let weak = self.0.take();
+        if weak
+            .as_ref()
+            .is_some_and(|weak| !std::ptr::eq(weak.as_ptr(), state))
+        {
+            self.0.set(weak);
+        }
+    }
+
+    /// Drop any memo, e.g. when a recycled backing store is reinitialised.
+    #[inline]
+    pub(crate) fn clear(&self) {
+        drop(self.0.take());
+    }
+}
+
+impl fmt::Debug for MutationStateMemo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MutationStateMemo")
     }
 }
 
@@ -417,8 +504,9 @@ struct MutableContainerKey {
 
 // Thread-local justification:
 // (a) Why `thread_local!`: Holds `!Send` `Rc`/`Weak<CollectionMutationStateInner>`
-//     entries and a non-atomic `Cell<usize>` fast-path gate keyed by
-//     thread-confined container addresses.
+//     entries keyed by thread-confined container addresses. (The non-atomic
+//     fast-path gate lives in the hot TLS block; see
+//     [`observed_collection_states`].)
 // (b) Multi-interpreter / multi-threaded impact: Multiple interpreters on one
 //     thread share the address-keyed registry safely (distinct containers have
 //     distinct addresses; idle cache holds weak targets only); separate threads
@@ -430,12 +518,6 @@ crate::gil_local! {
     static COLLECTION_MUTATION_STATES:
         RefCell<HashMap<MutableContainerKey, Weak<CollectionMutationStateInner>, FxBuildHasher>> =
         RefCell::new(HashMap::default());
-    /// Cheap per-GIL-group gate for the mutation-state registry.
-    ///
-    /// Values and their backing stores are serialized by the owning GIL, so a
-    /// process-wide counter made an iterator on one thread force unrelated
-    /// dict/set writes on every other thread through a TLS HashMap probe.
-    static ACTIVE_COLLECTION_MUTATION_STATES: Cell<usize> = const { Cell::new(0) };
     /// Recently registered states kept alive after their last observer left.
     ///
     /// Registration is the dominant cost of entering a loop over a small
@@ -447,6 +529,28 @@ crate::gil_local! {
     static IDLE_COLLECTION_MUTATION_STATES:
         RefCell<Vec<Rc<CollectionMutationStateInner>>> = const { RefCell::new(Vec::new()) };
     static IDLE_MUTATION_STATE_CURSOR: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Cheap per-GIL-group gate for the mutation-state registry: how many backing
+/// stores currently have at least one observing handle.
+///
+/// Values and their backing stores are serialized by the owning GIL, so a
+/// process-wide counter made an iterator on one thread force unrelated
+/// dict/set writes on every other thread through a registry probe. The count
+/// lives at a fixed offset of the hot TLS block rather than in a `gil_local!`
+/// slot, so every loop entry, loop exit and gated container write reads it
+/// with one pointer load instead of a slot lookup and type check (#3731).
+///
+/// `None` only while OS thread-local storage is being torn down.
+#[inline(always)]
+fn observed_collection_states() -> Option<&'static Cell<usize>> {
+    crate::try_active_tls().map(|tls| &tls.active_collection_mutation_states)
+}
+
+/// Observed-registration count, for tests pinning the registry gate.
+#[cfg(test)]
+fn observed_collection_count() -> usize {
+    observed_collection_states().map_or(0, Cell::get)
 }
 
 /// How many released registrations stay resident for reuse.
@@ -513,38 +617,27 @@ fn restart_idle_mutation_state_with_len(
     set_dict_layout_cells(state, dict_len.map(DictIterationLayout::for_len));
 }
 
-fn restart_idle_mutation_state(
-    state: &CollectionMutationStateInner,
-    target: &MutableContainerTarget,
-) {
-    restart_idle_mutation_state_with_len(state, dict_target_len(target));
-}
-
-fn dict_target_len(target: &MutableContainerTarget) -> Option<usize> {
-    match target {
-        MutableContainerTarget::Dict(dict) => dict.upgrade().map(|dict| dict.borrow().len()),
-        MutableContainerTarget::Set(_) => None,
-    }
-}
-
-fn collection_mutation_state(
+/// Look up a live registration for `key` in the registry.
+fn registered_mutation_state(
     key: MutableContainerKey,
-    target: MutableContainerTarget,
-) -> CollectionMutationState {
-    let registered = COLLECTION_MUTATION_STATES.with(|states| {
+    matches_target: impl FnOnce(&MutableContainerTarget) -> bool,
+) -> Option<Rc<CollectionMutationStateInner>> {
+    COLLECTION_MUTATION_STATES.with(|states| {
         states
             .borrow()
             .get(&key)
             .and_then(Weak::upgrade)
-            .filter(|state| state.target.matches(&target))
-    });
-    if let Some(state) = registered {
-        if state.observers.get() == 0 {
-            restart_idle_mutation_state(&state, &target);
-        }
-        return CollectionMutationState::attach(state);
-    }
-    let dict_len = dict_target_len(&target);
+            .filter(|state| matches_target(&state.target))
+    })
+}
+
+/// Create, publish and retain a fresh registration. `dict_len` is the dict's
+/// current length for a dict target and `None` for a set target.
+fn new_mutation_state(
+    key: MutableContainerKey,
+    target: MutableContainerTarget,
+    dict_len: Option<usize>,
+) -> Rc<CollectionMutationStateInner> {
     let dict_layout = dict_len.map(DictIterationLayout::for_len);
     let state = Rc::new(CollectionMutationStateInner {
         version: Cell::new(0),
@@ -575,17 +668,91 @@ fn collection_mutation_state(
     // Evicting a retained registration drops it, which re-enters the registry;
     // publish first so no registry borrow is live at that point.
     retain_idle_mutation_state(&state);
-    CollectionMutationState::attach(state)
+    state
+}
+
+/// Register an active iterator against a dict backing store.
+pub fn dict_iteration_mutation_state(dict: &Rc<RefCell<PyDict>>) -> CollectionMutationState {
+    dict_iteration_mutation_state_borrowed(dict, &dict.borrow())
+}
+
+/// Register an active iterator against a dict backing store the caller has
+/// already borrowed, so loop entry reads the length, the registration memo
+/// and the key order under one `RefCell` borrow (#2924, #3731).
+#[inline]
+pub fn dict_iteration_mutation_state_borrowed(
+    dict: &Rc<RefCell<PyDict>>,
+    borrowed: &PyDict,
+) -> CollectionMutationState {
+    let len = borrowed.len();
+    if let Some(state) = borrowed.mutation_state_memo.upgrade()
+        && state.target.matches_dict(dict)
+    {
+        return CollectionMutationState::attach_for_iteration(state, Some(len));
+    }
+    register_dict_iteration_mutation_state(dict, borrowed, len)
+}
+
+/// Memo miss: consult the registry, registering the dict if needed, and
+/// remember the result on the dict.
+#[inline(never)]
+fn register_dict_iteration_mutation_state(
+    dict: &Rc<RefCell<PyDict>>,
+    borrowed: &PyDict,
+    len: usize,
+) -> CollectionMutationState {
+    let key = dict_container_key(dict);
+    match registered_mutation_state(key, |target| target.matches_dict(dict)) {
+        Some(state) => {
+            borrowed.mutation_state_memo.remember(&state);
+            CollectionMutationState::attach_for_iteration(state, Some(len))
+        }
+        None => {
+            let state = new_mutation_state(
+                key,
+                MutableContainerTarget::Dict(Rc::downgrade(dict)),
+                Some(len),
+            );
+            borrowed.mutation_state_memo.remember(&state);
+            CollectionMutationState::attach(state)
+        }
+    }
+}
+
+/// Register an active iterator against a set backing store.
+#[inline]
+fn set_iteration_mutation_state(set: &Rc<SetInner>) -> CollectionMutationState {
+    if let Some(state) = set.mutation_state_memo.upgrade()
+        && state.target.matches_set(set)
+    {
+        return CollectionMutationState::attach_for_iteration(state, None);
+    }
+    register_set_iteration_mutation_state(set)
+}
+
+/// Memo miss for [`set_iteration_mutation_state`].
+#[inline(never)]
+fn register_set_iteration_mutation_state(set: &Rc<SetInner>) -> CollectionMutationState {
+    let key = set_container_key(set);
+    match registered_mutation_state(key, |target| target.matches_set(set)) {
+        Some(state) => {
+            set.mutation_state_memo.remember(&state);
+            CollectionMutationState::attach_for_iteration(state, None)
+        }
+        None => {
+            let state =
+                new_mutation_state(key, MutableContainerTarget::Set(Rc::downgrade(set)), None);
+            set.mutation_state_memo.remember(&state);
+            CollectionMutationState::attach(state)
+        }
+    }
 }
 
 #[inline(always)]
 fn active_collection_mutation_state(
     key: MutableContainerKey,
 ) -> Option<Rc<CollectionMutationStateInner>> {
-    if ACTIVE_COLLECTION_MUTATION_STATES
-        .try_with(|active| active.get() == 0)
-        .unwrap_or(true)
-    {
+    if observed_collection_states().is_none_or(|active| active.get() == 0) {
         return None;
     }
     // A retained-but-unobserved registration must behave exactly like one that
