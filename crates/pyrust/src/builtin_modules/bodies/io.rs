@@ -7,6 +7,8 @@
 // - `_pos`    (int)         — current read/write cursor (byte offset for
 //                            bytes; character offset for text).
 // - `_closed` (bool)        — True once `close()` has been called.
+// - `_nl`, `_seen` (StringIO only) — the `newline` mode and the line endings
+//                            observed so far (feeds the `newlines` property).
 //
 // This file is the thin Python-registration facade. Concrete stream methods,
 // shared stream-state helpers, buffer policies, and ABC injection live in
@@ -194,6 +196,65 @@ pyrust_module! {
             let _ = _interp;
             stream_repr(args, FN_NAME, "_io.StringIO")
         }
+
+        fn __getstate__(args) -> Result<Value> {
+            string_io::getstate(_interp, args, FN_NAME)
+        }
+
+        fn __setstate__(args) -> Result<Value> {
+            string_io::setstate(_interp, args, FN_NAME)
+        }
+
+        fn __reduce_ex__(args) -> Result<Value> {
+            string_io::reduce_ex(_interp, args, FN_NAME)
+        }
+
+        // `newlines` / `line_buffering` are `_io.StringIO` getsets;
+        // `encoding` / `errors` come from `_io._TextIOBase`. All are read-only.
+
+        #[getter("newlines")]
+        fn get_newlines(args) -> Result<Value> {
+            let _ = _interp;
+            string_io::get_newlines(args, "newlines")
+        }
+
+        #[setter("newlines")]
+        fn set_newlines(_args) -> Result<Value> {
+            string_io::not_writable("newlines", "_io.StringIO")
+        }
+
+        #[getter("line_buffering")]
+        fn get_line_buffering(args) -> Result<Value> {
+            let _ = _interp;
+            string_io::get_line_buffering(args, "line_buffering")
+        }
+
+        #[setter("line_buffering")]
+        fn set_line_buffering(_args) -> Result<Value> {
+            string_io::not_writable("line_buffering", "_io.StringIO")
+        }
+
+        #[getter("encoding")]
+        fn get_encoding(args) -> Result<Value> {
+            let _ = _interp;
+            string_io::get_none_attribute(args, "encoding")
+        }
+
+        #[setter("encoding")]
+        fn set_encoding(_args) -> Result<Value> {
+            string_io::not_writable("encoding", "_io._TextIOBase")
+        }
+
+        #[getter("errors")]
+        fn get_errors(args) -> Result<Value> {
+            let _ = _interp;
+            string_io::get_none_attribute(args, "errors")
+        }
+
+        #[setter("errors")]
+        fn set_errors(_args) -> Result<Value> {
+            string_io::not_writable("errors", "_io._TextIOBase")
+        }
     }
 
     class BytesIO : "BufferedIOBase" {
@@ -268,6 +329,10 @@ pyrust_module! {
 
         fn readinto(args) -> Result<Value> {
             bytes_io::readinto(_interp, args, FN_NAME)
+        }
+
+        fn readinto1(args) -> Result<Value> {
+            bytes_io::readinto1(_interp, args, FN_NAME)
         }
 
         fn read1(args) -> Result<Value> {

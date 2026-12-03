@@ -1,68 +1,116 @@
 //! `io.StringIO` method entry points (argument validation + delegation to
 //! `string_buffer`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{Value, ValueKind};
+use crate::value::{PyBigInt, PyInstance, PyToPrimitive, Value, ValueKind};
 
 use super::open_helpers::{
-    expect_self, open_self, open_self_dot, parse_optional_size, parse_seek_args,
-    parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
+    closed_error, expect_self, is_closed, open_self, open_self_dot, parse_optional_size,
+    parse_seek_args, parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
 };
-use super::string_buffer;
+use super::string_buffer::{self, Newline};
 
-pub(super) fn init(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    let inst = expect_self(args, fn_name)?;
-    let user = &args[1..];
-    // Accept at most 2 user args: initial_value and newline.
-    if user.len() > 2 {
+/// The text of a `str` (or `str` subclass) value.
+fn str_text(value: &Value) -> Option<String> {
+    match value.kind() {
+        ValueKind::Str(text) => Some(text.to_string()),
+        _ => crate::interpreter::builtin_data_backing(value)
+            .and_then(|backing| backing.as_str().map(str::to_owned)),
+    }
+}
+
+/// `initial_value`: `str` or `None` (an empty buffer).
+fn parse_initial(value: &Value) -> Result<String> {
+    if value.is_none() {
+        return Ok(String::new());
+    }
+    str_text(value).ok_or_else(|| {
+        PyError::named(
+            "TypeError",
+            format!(
+                "initial_value must be str or None, not {}",
+                pyrust_core::builtin_type_name(value)
+            ),
+        )
+    })
+}
+
+/// `newline`: `None` or one of `""`, `"\n"`, `"\r"`, `"\r\n"`.
+fn parse_newline(value: &Value) -> Result<Newline> {
+    if value.is_none() {
+        return Ok(Newline::Universal);
+    }
+    let Some(text) = str_text(value) else {
         return Err(PyError::named(
             "TypeError",
             format!(
-                "{fn_name}() takes at most 2 arguments ({} given)",
+                "newline must be str or None, not {}",
+                pyrust_core::builtin_type_name(value)
+            ),
+        ));
+    };
+    Newline::from_text(&text).ok_or_else(|| {
+        PyError::named(
+            "ValueError",
+            format!("illegal newline value: {}", Value::string(text).repr_raw()),
+        )
+    })
+}
+
+/// Bind `StringIO(initial_value='', newline='\n')` (C-style errors).
+fn parse_init_args(user: &[ExpandedCallArg]) -> Result<(String, Newline)> {
+    const NAMES: [&str; 2] = ["initial_value", "newline"];
+    if user.len() > NAMES.len() {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "StringIO() takes at most 2 arguments ({} given)",
                 user.len()
             ),
         ));
     }
-    let initial = match user.first() {
-        Some(a) => match a.value.kind() {
-            ValueKind::Str(s) => s.to_string(),
-            // `StringIO(None)` is an empty buffer, as in CPython.
-            ValueKind::None => String::new(),
-            // A `str` subclass contributes its text.
-            _ => match crate::interpreter::builtin_data_backing(&a.value) {
-                Some(backing) if backing.as_str().is_some() => {
-                    backing.as_str().unwrap_or_default().to_owned()
-                }
-                _ => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "initial_value must be str or None, not {}",
-                            pyrust_core::builtin_type_name(&a.value)
-                        ),
-                    ));
-                }
-            },
-        },
+    let mut slots: [Option<&Value>; 2] = [None, None];
+    for (positional, arg) in user.iter().filter(|a| a.name.is_none()).enumerate() {
+        slots[positional] = Some(&arg.value);
+    }
+    for arg in user.iter().filter(|a| a.name.is_some()) {
+        let name = arg.name.as_deref().unwrap_or_default();
+        let Some(index) = NAMES.iter().position(|n| *n == name) else {
+            return Err(PyError::named(
+                "TypeError",
+                format!("'{name}' is an invalid keyword argument for StringIO()"),
+            ));
+        };
+        if slots[index].is_some() {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "argument for StringIO() given by name ('{name}') and position ({})",
+                    index + 1
+                ),
+            ));
+        }
+        slots[index] = Some(&arg.value);
+    }
+    let newline = match slots[1] {
+        Some(value) => parse_newline(value)?,
+        None => Newline::Lf,
+    };
+    let initial = match slots[0] {
+        Some(value) => parse_initial(value)?,
         None => String::new(),
     };
-    // newline must be None or str (value is accepted-and-ignored).
-    if let Some(nl) = user.get(1) {
-        match nl.value.kind() {
-            ValueKind::None | ValueKind::Str(_) => {}
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "{fn_name}() newline must be str or None, not {}",
-                        pyrust_core::builtin_type_name(&nl.value)
-                    ),
-                ));
-            }
-        }
-    }
-    string_buffer::initialize(&inst, &initial);
+    Ok((initial, newline))
+}
+
+pub(super) fn init(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    let (initial, newline) = parse_init_args(&args[1..])?;
+    string_buffer::initialize(&inst, &initial, newline)?;
     Ok(Value::none())
 }
 
@@ -82,11 +130,36 @@ pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
     )?))
 }
 
+/// `readlines(hint=-1)`: `None` or `hint <= 0` reads everything. A non-integer
+/// hint reports CPython's `_Py_convert_optional_to_ssize_t` wording.
+fn parse_hint(user: &[ExpandedCallArg]) -> Result<i64> {
+    let Some(arg) = user.first() else {
+        return Ok(0);
+    };
+    match arg.value.kind() {
+        ValueKind::None => Ok(0),
+        ValueKind::Int(n) => Ok(n),
+        ValueKind::Bool(b) => Ok(i64::from(b)),
+        ValueKind::BigInt(_) => Err(PyError::named(
+            "OverflowError",
+            "cannot fit 'int' into an index-sized integer".to_string(),
+        )),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "argument should be integer or None, not '{}'",
+                pyrust_core::builtin_type_name(&arg.value)
+            ),
+        )),
+    }
+}
+
 /// CPython's StringIO.readlines closed-file error carries the trailing period.
 pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self_dot(args, fn_name)?;
-    user_at_most_one(args, fn_name)?;
-    let lines = string_buffer::read_lines(&inst, fn_name)?
+    let user = user_at_most_one(args, fn_name)?;
+    let hint = parse_hint(user)?;
+    let lines = string_buffer::read_lines(&inst, hint, fn_name)?
         .into_iter()
         .map(Value::string)
         .collect();
@@ -173,4 +246,203 @@ pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
         Some(line) => Ok(Value::string(line)),
         None => Err(PyError::named("StopIteration", String::new())),
     }
+}
+
+// ── Attributes ───────────────────────────────────────────────────────────────
+
+fn uninitialized() -> PyError {
+    PyError::named(
+        "ValueError",
+        "I/O operation on uninitialized object".to_string(),
+    )
+}
+
+/// Resolve `self` for a getset that CPython guards with
+/// `CHECK_INITIALIZED` + `CHECK_CLOSED`.
+fn open_initialized(args: &[ExpandedCallArg], fn_name: &str) -> Result<Rc<RefCell<PyInstance>>> {
+    let inst = expect_self(args, fn_name)?;
+    if !string_buffer::is_initialized(&inst) {
+        return Err(uninitialized());
+    }
+    if is_closed(&inst) {
+        return Err(closed_error());
+    }
+    Ok(inst)
+}
+
+/// `StringIO.newlines`: the line endings seen so far (`None`, a `str`, or a
+/// tuple in `('\r', '\n', '\r\n')` order); always `None` unless the stream
+/// was created with `newline=None` or `newline=''`.
+pub(super) fn get_newlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let inst = open_initialized(args, fn_name)?;
+    Ok(string_buffer::newlines(&inst))
+}
+
+/// `StringIO.line_buffering`: always `False`.
+pub(super) fn get_line_buffering(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    open_initialized(args, fn_name)?;
+    Ok(Value::bool_(false))
+}
+
+/// `StringIO.encoding` / `StringIO.errors` (inherited from `_TextIOBase`):
+/// always `None`, even on a closed stream.
+pub(super) fn get_none_attribute(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let _ = expect_self(args, fn_name)?;
+    Ok(Value::none())
+}
+
+/// Assignment to a read-only getset of `owner`.
+pub(super) fn not_writable(attribute: &str, owner: &str) -> Result<Value> {
+    Err(PyError::named(
+        "AttributeError",
+        format!("attribute '{attribute}' of '{owner}' objects is not writable"),
+    ))
+}
+
+// ── Pickling ─────────────────────────────────────────────────────────────────
+
+/// `StringIO.__getstate__`: `(value, newline, position, instance_dict_or_None)`.
+pub(super) fn getstate(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = open_initialized(args, fn_name)?;
+    require_no_args(args, fn_name)?;
+    let value = string_buffer::contents(&inst, fn_name)?;
+    let position = super::get_pos(&inst);
+    let this = Value::py_instance(Rc::clone(&inst));
+    let dict = interp.get_attr(&this, "__dict__")?;
+    let len = crate::builtin_modules::asyncio_rt::call_method(interp, &dict, "__len__", &[])?;
+    let dict = if matches!(len.kind(), ValueKind::Int(0)) {
+        Value::none()
+    } else {
+        crate::builtin_modules::asyncio_rt::call_method(interp, &dict, "copy", &[])?
+    };
+    Ok(Value::tuple(vec![
+        Value::string(value),
+        string_buffer::newline_state(&inst),
+        Value::int(position),
+        dict,
+    ]))
+}
+
+/// `StringIO.__setstate__(state)`: the inverse of [`getstate`].
+pub(super) fn setstate(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    // Unlike `__getstate__`, only the closed check applies: unpickling calls
+    // this on an object that `__new__` created without running `__init__`.
+    let inst = open_self(args, fn_name)?;
+    require_one_arg(args, fn_name)?;
+    let state = &args[1].value;
+    let items = match state.kind() {
+        ValueKind::Tuple(items) if items.len() >= 4 => items.to_vec(),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "_io.StringIO.__setstate__ argument should be 4-tuple, got {}",
+                    pyrust_core::builtin_type_name(state)
+                ),
+            ));
+        }
+    };
+    // `__init__(initvalue, newline)` validates the first two items first.
+    let newline = parse_newline(&items[1])?;
+    let initial = parse_initial(&items[0])?;
+    string_buffer::restore(&inst, &initial, newline)?;
+
+    let position = match items[2].kind() {
+        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        ValueKind::BigInt(n) => {
+            if n < &PyBigInt::from(0) {
+                return Err(PyError::named(
+                    "ValueError",
+                    "position value cannot be negative".to_string(),
+                ));
+            }
+            n.to_i64().ok_or_else(|| {
+                PyError::named(
+                    "OverflowError",
+                    "Python int too large to convert to C ssize_t".to_string(),
+                )
+            })?
+        }
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "third item of state must be an integer, got {}",
+                    pyrust_core::builtin_type_name(&items[2])
+                ),
+            ));
+        }
+    };
+    if position < 0 {
+        return Err(PyError::named(
+            "ValueError",
+            "position value cannot be negative".to_string(),
+        ));
+    }
+    super::set_pos(&inst, position);
+
+    let extra = &items[3];
+    if !extra.is_none() {
+        if !extra.is_dict() {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "fourth item of state should be a dict, got a {}",
+                    pyrust_core::builtin_type_name(extra)
+                ),
+            ));
+        }
+        let this = Value::py_instance(Rc::clone(&inst));
+        let dict = interp.get_attr(&this, "__dict__")?;
+        crate::builtin_modules::asyncio_rt::call_method(
+            interp,
+            &dict,
+            "update",
+            std::slice::from_ref(extra),
+        )?;
+    }
+    Ok(Value::none())
+}
+
+/// `StringIO.__reduce_ex__(protocol)`: `object.__reduce_ex__` from protocol 2
+/// on (the state travels through `__getstate__` / `__setstate__`); the
+/// `copyreg._reduce_ex` fallback of protocols 0 and 1 rejects this static C
+/// type.
+pub(super) fn reduce_ex(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    require_one_arg(args, fn_name)?;
+    let protocol = match args[1].value.kind() {
+        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                "'protocol' must be an integer".to_string(),
+            ));
+        }
+    };
+    let this = Value::py_instance(inst);
+    if protocol < 2 {
+        let class = interp.get_attr(&this, "__class__")?;
+        let name = interp.get_attr(&class, "__name__")?;
+        let name = name.as_str().unwrap_or("StringIO");
+        return Err(PyError::named(
+            "TypeError",
+            format!("cannot pickle '{name}' object"),
+        ));
+    }
+    interp.eval_object_reduce(&this, i32::try_from(protocol).ok())
 }

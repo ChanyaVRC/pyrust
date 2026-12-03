@@ -110,26 +110,37 @@ pub(super) fn read_line(
     Ok(result)
 }
 
-pub(super) fn read_lines(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Vec<Vec<u8>>> {
+/// `readlines(hint)`: whole lines, stopping once the bytes read so far reach
+/// `hint` (the line that reaches it is kept). `hint <= 0` reads every
+/// remaining line. Unlike `StringIO` (`IOBase.readlines`), the bound is
+/// inclusive: `readlines(2)` on `b"a\nb\n"` returns just `[b"a\n"]`.
+pub(super) fn read_lines(
+    inst: &Rc<RefCell<PyInstance>>,
+    hint: i64,
+    fn_name: &str,
+) -> Result<Vec<Vec<u8>>> {
     let buffer = contents(inst, fn_name)?;
     let total = buffer.len();
     let position = get_pos(inst);
     let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
     let remaining = &buffer[start..];
-    if position <= total as i64 {
-        set_pos(inst, total as i64);
-    }
 
     let mut lines = Vec::new();
-    let mut current_start = 0;
-    for (index, byte) in remaining.iter().enumerate() {
-        if *byte == b'\n' {
-            lines.push(remaining[current_start..=index].to_vec());
-            current_start = index + 1;
+    let mut consumed = 0usize;
+    while consumed < remaining.len() {
+        let rest = &remaining[consumed..];
+        let line_len = rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(rest.len(), |index| index + 1);
+        lines.push(rest[..line_len].to_vec());
+        consumed += line_len;
+        if hint > 0 && i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
+            break;
         }
     }
-    if current_start < remaining.len() {
-        lines.push(remaining[current_start..].to_vec());
+    if position <= total as i64 {
+        set_pos(inst, (start + consumed) as i64);
     }
     Ok(lines)
 }
