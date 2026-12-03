@@ -800,6 +800,17 @@ pub enum Insn {
     /// to the header `ForIter`; a user-defined iterator or drivable generator
     /// is not stepped here but re-dispatches the header (pc = header).
     ForIterBack(Reg, u8, i32),
+    /// `ForIterBack` fused with the body-start int side exit (#3726), produced
+    /// only by the late `pass_rotate_for_loops` for a header pair
+    /// `h: ForIter(dst, slot, ->exit); h+1: JumpIfNotInt(dst, ->side_exit)`
+    /// (the int-loop versioning pass's `IndexedSeq` / dict-key fast copy).
+    /// Behaves exactly like `ForIterBack(dst, slot, offset)` followed by that
+    /// `JumpIfNotInt`: when the advanced element in R[dst] passes the int
+    /// guard and no trace/profile hook is armed, it resumes at body start + 1,
+    /// skipping the guard it already proved; otherwise it lands on the guard
+    /// itself (body start = pc + offset), which then side-exits with the
+    /// element already stored in R[dst] — the unfused state, bit for bit.
+    ForIterBackInt(Reg, u8, i32),
     /// error if R[reg] is uninitialised: "cannot access local variable '<name>' ..."
     CheckLocal(Reg, u16),
     /// raise AssertionError(R[msg]), or AssertionError() when `msg == NO_ASSERT_MSG`.

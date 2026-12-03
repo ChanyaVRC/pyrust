@@ -443,7 +443,9 @@ fn insn_reg_access(
                 RegAccess::None
             }
         }
-        Insn::ForIter(dst, _, _) | Insn::ForIterBack(dst, _, _) => {
+        Insn::ForIter(dst, _, _)
+        | Insn::ForIterBack(dst, _, _)
+        | Insn::ForIterBackInt(dst, _, _) => {
             if *dst == target {
                 // Only writes on the non-exhausted branch.
                 RegAccess::MayWrite
@@ -488,9 +490,10 @@ fn insn_reg_access(
 /// itself), exactly as before the rotation and as in CPython.
 fn rotated_for_header_pc(code: &crate::bytecode::FnCode, pc: usize) -> Option<usize> {
     match code.insns.get(pc) {
-        Some(crate::bytecode::Insn::ForIterBack(_, _, off)) => {
-            usize::try_from(pc as i64 + i64::from(*off)).ok()
-        }
+        Some(
+            crate::bytecode::Insn::ForIterBack(_, _, off)
+            | crate::bytecode::Insn::ForIterBackInt(_, _, off),
+        ) => usize::try_from(pc as i64 + i64::from(*off)).ok(),
         _ => None,
     }
 }
@@ -564,6 +567,15 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
             push(next);
             if let Some(t) = jump_target(i32::from(*off)) {
                 push(t);
+            }
+        }
+        // The fused back-edge lands on its body-start int guard or, for an
+        // int element, one past it (#3726).
+        Insn::ForIterBackInt(_, _, off) => {
+            push(next);
+            if let Some(t) = jump_target(*off) {
+                push(t);
+                push(t + 1);
             }
         }
         _ => push(next),
@@ -666,6 +678,7 @@ fn iter_slot_liveness(
             Insn::GetIter(slot, _) => defs[pc] |= bit(*slot),
             Insn::ForIter(_, slot, _)
             | Insn::ForIterBack(_, slot, _)
+            | Insn::ForIterBackInt(_, slot, _)
             | Insn::JumpIfIterNotIntRange(slot, _)
             | Insn::JumpIfIterNotIndexedSeq(slot, _)
             | Insn::JumpIfIterNotPairCursor(slot, _)

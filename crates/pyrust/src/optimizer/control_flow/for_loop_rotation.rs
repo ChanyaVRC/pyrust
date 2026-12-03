@@ -35,6 +35,18 @@
 ///   queries see the `for` line, as for the header.  `sys.settrace` reports a
 ///   `ForIterBack` step at its header pc (`line_trace_pc` in the VM hooks), so
 ///   line events are unchanged by the rotation.
+///
+/// A header whose body starts with an int side exit on the loop variable,
+///
+/// ```text
+/// h:   ForIter(dst, slot, ->exit)
+/// h+1: JumpIfNotInt(dst, ->side_exit)
+/// ```
+///
+/// (the int-loop versioning pass's `IndexedSeq` / dict-key fast copy), closes
+/// with the fused `ForIterBackInt(dst, slot, ->h+1)` instead (#3726): an int
+/// element resumes at `h + 2` without dispatching the guard, anything else
+/// lands on the guard exactly as `ForIterBack` would.
 fn pass_rotate_for_loops(
     insns: &mut [Insn],
     exc_table: &[u32],
@@ -69,8 +81,16 @@ fn pass_rotate_for_loops(
         if !exc_table.is_empty() && exc_table.get(h) != exc_table.get(b) {
             continue;
         }
-        // Body start is `h + 1`: offset = (h + 1) - (b + 1).
-        insns[b] = Insn::ForIterBack(dst, slot, off + 1);
+        // Body start is `h + 1`: offset = (h + 1) - (b + 1).  A guard there
+        // lies strictly inside the body (`insns[b]` is the `Jump`), so the
+        // fused skip target `h + 2` is a body pc too.
+        let body_starts_with_int_guard =
+            matches!(insns[h + 1], Insn::JumpIfNotInt(reg, _) if reg == dst);
+        insns[b] = if body_starts_with_int_guard {
+            Insn::ForIterBackInt(dst, slot, off + 1)
+        } else {
+            Insn::ForIterBack(dst, slot, off + 1)
+        };
         if let (Some(&line), true) = (lineno_table.get(h), b < lineno_table.len()) {
             lineno_table[b] = line;
         }

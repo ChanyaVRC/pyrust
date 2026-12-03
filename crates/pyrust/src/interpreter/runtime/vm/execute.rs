@@ -1006,6 +1006,38 @@ impl Interpreter {
                         None => pc = exit_pc,
                     }
                 }
+                Insn::ForIterBackInt(dst, slot, offset) => {
+                    // `ForIterBack` fused with the body-start `JumpIfNotInt`
+                    // side exit (#3726).  An element that passes the guard
+                    // (with no trace/profile hook armed, under which the guard
+                    // always exits) resumes past it; anything else lands on
+                    // the guard itself, which then side-exits exactly as in
+                    // the unfused `ForIterBack` + `JumpIfNotInt` sequence.
+                    let exit_pc = pc;
+                    pc = jump_pc!(*offset);
+                    debug_assert!(
+                        matches!(code.insns.get(pc), Some(Insn::JumpIfNotInt(r, _)) if r == dst),
+                        "ForIterBackInt must loop onto its body-start int guard"
+                    );
+                    match iters[*slot as usize].as_mut() {
+                        Some(state) => {
+                            match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
+                                LoopFastOutcome::Advanced => {
+                                    if value_passes_int_guard(&regs[*dst as usize])
+                                        && self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE)
+                                            == 0
+                                    {
+                                        pc += 1;
+                                    }
+                                }
+                                LoopFastOutcome::Exhausted => pc = exit_pc,
+                                LoopFastOutcome::Error(error) => vm_try!(Err(error)),
+                                LoopFastOutcome::UserDefined => pc -= 1,
+                            }
+                        }
+                        None => pc = exit_pc,
+                    }
+                }
                 Insn::BuildDict(dst, base, n, key_kind_hint) => {
                     regs[*dst as usize] =
                         vm_try!(self.exec_build_dict(&regs, *base, *n, *key_kind_hint, num_locals));

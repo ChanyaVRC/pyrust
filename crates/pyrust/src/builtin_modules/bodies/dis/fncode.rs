@@ -85,6 +85,16 @@ pub(super) fn decode(fncode: &FnCode, repr: &mut dyn FnMut(&Value) -> String) ->
         .map(|pc| pc as i64 * 2)
         .collect();
     targets.extend(handlers.iter().map(|h| h.target));
+    // A fused `ForIterBackInt` also resumes one past its guard target (#3726).
+    targets.extend(
+        fncode
+            .insns
+            .iter()
+            .enumerate()
+            .filter(|(_, insn)| matches!(insn, Insn::ForIterBackInt(..)))
+            .filter_map(|(pc, insn)| jump_target_pc(pc, insn))
+            .map(|guard| (guard as i64 + 1) * 2),
+    );
     let rows = fncode
         .insns
         .iter()
@@ -172,6 +182,7 @@ pub(super) fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::CallInlineBinOp(_, k)
         | Insn::ForIter(_, _, k)
         | Insn::ForIterBack(_, _, k)
+        | Insn::ForIterBackInt(_, _, k)
         | Insn::SetupExcept(k)
         | Insn::MatchExcept(_, k)
         | Insn::MatchExceptStar(_, k) => i64::from(*k),
@@ -949,6 +960,16 @@ pub(super) fn decode_insn(
                 arg: Some(i64::from(*off)),
                 argval: Value::int(t),
                 argrepr: format!("iter#{slot} -> r{dst}, loop to {t}"),
+            }
+        }
+        Insn::ForIterBackInt(dst, slot, off) => {
+            let (t, _) = target(i64::from(*off));
+            DecodedInsn {
+                opname: "FOR_ITER_BACK_INT",
+                opcode: 116,
+                arg: Some(i64::from(*off)),
+                argval: Value::int(t),
+                argrepr: format!("iter#{slot} -> r{dst}, loop to {t}, int to {}", t + 2),
             }
         }
         Insn::CheckLocal(reg, idx) => {

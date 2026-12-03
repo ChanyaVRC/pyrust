@@ -919,7 +919,7 @@ fn reg_dead_from(insns: &[Insn], descs: &[InsnDesc], start: usize, r: Reg) -> bo
             // already seeded in `stack` above, and `ForIter`/`ForIterBack` are
             // excluded because they skip the write on exhaustion).
             let kills = match *insn {
-                Insn::ForIter(..) | Insn::ForIterBack(..) => false,
+                Insn::ForIter(..) | Insn::ForIterBack(..) | Insn::ForIterBackInt(..) => false,
                 Insn::LoadConst(dst, _) | Insn::LoadNone(dst) | Insn::Move(dst, _) => dst == r,
                 Insn::Unpack(base, _, count) => r >= base && r < base.saturating_add(count),
                 _ => writable_dst(insn, descs) == Some(r),
