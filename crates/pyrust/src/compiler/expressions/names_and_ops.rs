@@ -122,7 +122,11 @@ impl Compiler {
             self.emit(Insn::JumpIfFalse(dst, 0))
         };
         let saved = self.next_temp;
+        // `right` may be skipped, so a walrus binding inside it is not
+        // definitely bound afterwards.
+        let after_left = self.def_set;
         self.compile_expr_into(right, dst);
+        self.def_set = after_left;
         self.next_temp = saved;
         self.patch_jump(jmp);
         dst

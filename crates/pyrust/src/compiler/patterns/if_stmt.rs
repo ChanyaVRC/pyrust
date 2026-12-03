@@ -30,19 +30,17 @@ impl Compiler {
             && fold_constant(cond).is_none()
             && self.except_cleanups.len() <= self.loops[self.loops.len() - 1].cleanup_depth
         {
-            let cond_reg = self.compile_expr(cond);
-            let jmp = self.emit_cond_jump(cond_reg, true);
-            self.free_temp(cond_reg);
+            let mut jmps = Vec::new();
+            self.compile_jump_if(cond, true, &mut jmps);
             let last = self.loops.len() - 1;
             match only {
-                Stmt::Break(_) => self.loops[last].break_patches.push(jmp),
+                Stmt::Break(_) => self.loops[last].break_patches.extend(jmps),
                 Stmt::Continue(_) => {
                     let target = self.loops[last]
                         .continue_target
                         .expect("guarded by peephole eligibility");
-                    let offset = target as i32 - (jmp as i32 + 1);
-                    if let Insn::JumpIfTrue(_, off) = &mut self.insns[jmp] {
-                        *off = offset;
+                    for jmp in jmps {
+                        self.patch_jump_to(jmp, target);
                     }
                 }
                 _ => unreachable!(),
@@ -140,9 +138,9 @@ impl Compiler {
                     continue;
                 }
             }
-            let cond_reg = self.compile_expr(cond);
-            let jmp_false = self.emit_cond_jump(cond_reg, false);
-            self.free_temp(cond_reg);
+            // `and`/`or`/`not` lower straight into the skip jumps (#3730).
+            let mut jmps_false = Vec::new();
+            self.compile_jump_if(cond, false, &mut jmps_false);
             self.compile_block_with_linenos(body, body_lns);
             if self.failed {
                 return;
@@ -153,7 +151,9 @@ impl Compiler {
                 let jmp_end = self.emit(Insn::Jump(0));
                 end_patches.push(jmp_end);
             }
-            self.patch_jump(jmp_false);
+            for jmp in jmps_false {
+                self.patch_jump(jmp);
+            }
         }
         if let Some(else_stmts) = else_branch {
             self.compile_block_with_linenos(else_stmts, else_linenos);

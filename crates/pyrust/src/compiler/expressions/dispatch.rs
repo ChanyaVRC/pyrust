@@ -135,18 +135,25 @@ impl Compiler {
             Expr::Set(items) => self.compile_set_literal(items),
             Expr::Dict(items) => self.compile_dict_literal(items),
             Expr::Ternary { cond, then, else_ } => {
-                let cond_reg = self.compile_expr(cond);
-                let jmp_false = self.emit(Insn::JumpIfFalse(cond_reg, 0));
-                self.free_temp(cond_reg);
+                let mut jmp_false = Vec::new();
+                self.compile_jump_if(cond, false, &mut jmp_false);
+                let after_cond = self.def_set;
                 let dst = self.alloc_temp();
                 let saved = self.next_temp;
                 self.compile_expr_into(then, dst);
                 self.next_temp = saved;
+                let then_def_set = self.def_set;
                 let jmp_end = self.emit(Insn::Jump(0));
-                self.patch_jump(jmp_false);
+                for idx in jmp_false {
+                    self.patch_jump(idx);
+                }
+                // Only one arm runs: a name is definitely bound afterwards
+                // only when both arms bind it.
+                self.def_set = after_cond;
                 let saved = self.next_temp;
                 self.compile_expr_into(else_, dst);
                 self.next_temp = saved;
+                self.def_set &= then_def_set;
                 self.patch_jump(jmp_end);
                 dst
             }

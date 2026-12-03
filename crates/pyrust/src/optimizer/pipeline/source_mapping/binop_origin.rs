@@ -70,7 +70,9 @@ fn is_cmp_jump_insn(insn: &Insn) -> bool {
 /// otherwise claim the next old comparison with the same operator (e.g. an
 /// `assert x == y` after a `while True: if n == 0: break` loop, #3723) and
 /// shift that statement's line onto the loop test.  It inherits its header's
-/// origin afterwards instead.
+/// origin afterwards instead.  A loop the compiler already rotated (a
+/// compound `while` test re-run at the bottom, #3730) carries that back-edge
+/// test in the old stream too, so it is left out on both sides.
 fn build_binop_derived_origin(
     old_insns: &[Insn],
     origin_new_insns: &[Insn],
@@ -78,6 +80,7 @@ fn build_binop_derived_origin(
     let old_derived: Vec<(usize, crate::ast::BinaryOp)> = old_insns
         .iter()
         .enumerate()
+        .filter(|&(i, _)| !old_duplicated_back_edge_test(old_insns, i))
         .filter_map(|(i, insn)| binop_derived_op(insn).map(|op| (i, op)))
         .collect();
     let new_derived: Vec<(usize, crate::ast::BinaryOp)> = origin_new_insns
@@ -137,6 +140,52 @@ fn duplicated_back_edge_header(new_insns: &[Insn], i: usize) -> Option<usize> {
     let off = insn_jump_off(&new_insns[i]).filter(|off| *off < 0)?;
     let header: usize = (i as i64 + i64::from(off)).try_into().ok()?;
     (header < i && cmp_jump_test_operands(&new_insns[header]) == Some(operands)).then_some(header)
+}
+
+/// Comparison operands and result register of an unfused `BinOp` /
+/// `BinOpConst` test (the shape comparison-jump fusion later rewrites).
+fn unfused_test_operands(insn: &Insn) -> Option<(u32, (u32, crate::ast::BinaryOp, bool, u32))> {
+    match *insn {
+        Insn::BinOp(dst, a, op, b) => Some((dst, (a, op, false, b))),
+        Insn::BinOpConst(dst, a, op, c, false) => Some((dst, (a, op, true, u32::from(c)))),
+        _ => None,
+    }
+}
+
+/// Offset of a conditional jump that tests `reg`.
+fn cond_jump_offset_on(insn: &Insn, reg: u32) -> Option<i32> {
+    match *insn {
+        Insn::JumpIfFalse(r, off) | Insn::JumpIfTrue(r, off) if r == reg => Some(off),
+        _ => None,
+    }
+}
+
+/// [`duplicated_back_edge_header`] for the old stream, where the test may not
+/// be fused yet: `test; JumpIf*(back)` whose loop-body target directly follows
+/// the same `test; JumpIf*` pair.  Only the compiler emits such a test before
+/// the bytecode passes run (it rotates compound `while` conditions, #3730).
+fn old_duplicated_back_edge_test(old_insns: &[Insn], p: usize) -> bool {
+    if duplicated_back_edge_header(old_insns, p).is_some() {
+        return true;
+    }
+    let Some((dst, operands)) = unfused_test_operands(&old_insns[p]) else {
+        return false;
+    };
+    let Some(off) = old_insns
+        .get(p + 1)
+        .and_then(|jump| cond_jump_offset_on(jump, dst))
+        .filter(|off| *off < 0)
+    else {
+        return false;
+    };
+    let Ok(target) = usize::try_from(p as i64 + 2 + i64::from(off)) else {
+        return false;
+    };
+    target >= 2
+        && target - 2 < p
+        && unfused_test_operands(&old_insns[target - 2]).is_some_and(|(header_dst, header)| {
+            header == operands && cond_jump_offset_on(&old_insns[target - 1], header_dst).is_some()
+        })
 }
 
 /// A rotated or inverted loop re-runs its header test at the back-edge: the

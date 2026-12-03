@@ -42,6 +42,7 @@ fn compile_script_with_linenos_for_test(src: &str, stmt_linenos: &[u32]) -> FnCo
 
 mod backedge_threading;
 mod binding_safety;
+mod branch_boolops;
 mod cleanup;
 mod concat_and_loop_inversion;
 mod constant_folding;

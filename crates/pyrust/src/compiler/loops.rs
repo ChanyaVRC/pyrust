@@ -39,15 +39,15 @@ impl Compiler {
         // syntactically unchanged expression can still dispatch __bool__,
         // comparison, or arithmetic protocols on each iteration, and those
         // calls may mutate shared namespaces or expose their call count.
-        let (loop_start, exit_jmp) = if is_infinite {
-            (self.pc(), None)
-        } else {
-            let start = self.pc();
-            let cond_reg = self.compile_expr(cond);
-            let jmp = self.emit_cond_jump(cond_reg, false);
-            self.free_temp(cond_reg);
-            (start, Some(jmp))
-        };
+        // `and`/`or`/`not` lower straight into the exit jumps (#3730).
+        let header_lineno = self.current_lineno;
+        let pre_cond_def_set = self.def_set;
+        let loop_start = self.pc();
+        let mut exit_jmps = Vec::new();
+        if !is_infinite {
+            self.compile_jump_if(cond, false, &mut exit_jmps);
+        }
+        let body_start = self.pc();
 
         self.loops.push(LoopCtx {
             break_patches: SmallVec::new(),
@@ -57,14 +57,32 @@ impl Compiler {
         });
         let saved = self.def_set;
         self.compile_block_with_linenos(body, body_linenos);
+        let body_end_def_set = self.def_set;
         self.def_set = saved;
         if self.failed {
             return;
         }
-        let back_from = self.pc() as i32 + 1;
-        let back_offset = loop_start as i32 - back_from;
-        self.emit(Insn::Jump(back_offset));
-        if let Some(jmp) = exit_jmp {
+        if !is_infinite && jump_if_tests_more_than_once(cond) {
+            // A condition that branches more than once is re-tested at the
+            // bottom, jumping back to the body start like CPython's
+            // `compiler_while`.  The single back-edge then never lands in the
+            // middle of the condition, so the loop closes without an extra
+            // `Jump` and `sys.settrace` sees CPython's line events.  `continue`
+            // still re-enters through the top test.
+            self.set_lineno(header_lineno);
+            self.def_set = pre_cond_def_set & body_end_def_set;
+            let mut again = Vec::new();
+            self.compile_jump_if(cond, true, &mut again);
+            for jmp in again {
+                self.patch_jump_to(jmp, body_start);
+            }
+            self.def_set = saved;
+        } else {
+            let back_from = self.pc() as i32 + 1;
+            let back_offset = loop_start as i32 - back_from;
+            self.emit(Insn::Jump(back_offset));
+        }
+        for jmp in exit_jmps {
             self.patch_jump(jmp);
         }
         let ctx = self.loops.pop().unwrap();
