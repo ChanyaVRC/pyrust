@@ -23,7 +23,9 @@ impl<'a> ValueKeyRef<'a> {
     /// non-dynamic hashable value.
     #[inline]
     pub fn try_new(value: &'a Value) -> Option<Self> {
-        Self::is_pure_key(value, 0).then_some(Self(value))
+        // `int` and `str`, the common keys, are always pure: answer them from
+        // the NaN-box tag without decoding a `ValueKind`.
+        (value.is_int() || value.is_str() || Self::is_pure_key(value, 0)).then_some(Self(value))
     }
 
     #[inline]

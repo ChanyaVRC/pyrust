@@ -559,6 +559,9 @@ fn dict_store_pure_key_replaces_in_place_and_inserts_new_keys() {
     assert!(dict.dict_store_pure_key(&Value::string("fresh"), &Value::int(30)));
     let tuple_key = Value::tuple(vec![Value::int(1), Value::string("t")]);
     assert!(dict.dict_store_pure_key(&tuple_key, &Value::int(40)));
+    // An equal tuple built separately updates that entry in place.
+    let equal_tuple = Value::tuple(vec![Value::int(1), Value::string("t")]);
+    assert!(dict.dict_store_pure_key(&equal_tuple, &Value::int(41)));
     assert!(dict.dict_store_pure_key(&Value::none(), &Value::int(50)));
 
     let entries = dict
@@ -575,7 +578,7 @@ fn dict_store_pure_key_replaces_in_place_and_inserts_new_keys() {
             (PyKey::Int(1), Some(12)),
             (PyKey::str_from("name"), Some(21)),
             (PyKey::str_from("fresh"), Some(30)),
-            (tuple_key.to_key().unwrap(), Some(40)),
+            (tuple_key.to_key().unwrap(), Some(41)),
             (PyKey::None, Some(50)),
         ]
     );

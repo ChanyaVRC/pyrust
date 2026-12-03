@@ -173,7 +173,9 @@ impl Value {
     /// No stored key then is, or nests, a `PyKey::Object`, so native key
     /// equality is Python equality: the replace-or-insert decision, CPython's
     /// unicode-to-general table preparation and the store share one mutable
-    /// borrow, and an existing key is updated without building a `PyKey`.
+    /// borrow. An `int`, `str` or other unboxed scalar key is stored with a
+    /// single table probe; an existing boxed key (tuple, frozenset, big int,
+    /// bytes, complex) is updated without building a `PyKey`.
     /// Observers are notified exactly as [`Self::dict_replace_existing`] and
     /// [`Self::dict_insert`] notify them: live-iterator mutation state, the
     /// escaped native-module namespace token, and namespace-alias mirrors of
@@ -210,14 +212,24 @@ impl Value {
                 return self.dict_store_pure_key_tracked(rc, key, value);
             }
             dict.prepare_python_insert_is_str(key_is_str);
-            let replaced = match dict.get_mut(&probe) {
-                Some(slot) => Some(std::mem::replace(slot, value.clone())),
-                None => {
-                    let owned = key
-                        .to_key()
-                        .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
-                    dict.insert_primitive_prepared(owned, value.clone());
-                    None
+            let replaced = if let Some(owned) = cheap_owned_key(key, key_is_str) {
+                // Owning the key costs at most a refcount bump, so one
+                // `insert_full` probe both inserts a new key and updates an
+                // equal stored one (which keeps its key object and position),
+                // as `dict[int] = v` always did.
+                dict.insert_primitive_prepared(owned, value.clone())
+            } else {
+                // A boxed key (a tuple or frozenset `PyKey` allocates): update
+                // in place when present and build the `PyKey` only on a miss.
+                match dict.get_mut(&probe) {
+                    Some(slot) => Some(std::mem::replace(slot, value.clone())),
+                    None => {
+                        let owned = key
+                            .to_key()
+                            .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+                        dict.insert_primitive_prepared(owned, value.clone());
+                        None
+                    }
                 }
             };
             (replaced, dict.is_module_namespace())
@@ -438,6 +450,26 @@ fn mutate_dict<R>(rc: &Rc<RefCell<PyDict>>, f: impl FnOnce(&mut PyDict) -> R) ->
     let result = f(&mut dict);
     let module = dict.is_module_namespace();
     (result, module)
+}
+
+/// The owned `PyKey` of a key accepted by [`ValueKeyRef::try_new`] when
+/// building it costs at most a refcount bump: `int` and `str` straight from
+/// the NaN-box tag (what `Value::to_key` returns for them), other unboxed
+/// scalars through `to_key`. `None` for boxed keys (tuple, frozenset, big
+/// int, bytes, complex), which are updated in place and converted only on a
+/// miss.
+#[inline(always)]
+fn cheap_owned_key(key: &Value, key_is_str: bool) -> Option<PyKey> {
+    if let Some(int) = key.as_int() {
+        return Some(PyKey::Int(int));
+    }
+    if key_is_str {
+        return Some(PyKey::Str(key.clone()));
+    }
+    if key.may_hold_references() {
+        return None;
+    }
+    key.to_key()
 }
 
 /// Advance the owning module's mutation token after a mutation of an escaped
