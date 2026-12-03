@@ -493,7 +493,13 @@ impl Interpreter {
                 | Insn::JumpIfIterNotIndexedSeq(..)
                 | Insn::JumpIfIterNotPairCursor(..)
                 | Insn::JumpIfNotBuiltinLen(..) => {
-                    if let Some(offset) = Self::eval_entry_guard_jump(insn, code, &regs, &iters) {
+                    if let Some(offset) = Self::eval_entry_guard_jump(
+                        insn,
+                        code,
+                        &regs,
+                        &iters,
+                        self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0,
+                    ) {
                         pc = jump_pc!(offset);
                     }
                 }

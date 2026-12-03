@@ -784,14 +784,31 @@ impl Interpreter {
 
     /// Evaluate loop-entry guard opcodes (`JumpIfNotInt`, `JumpIfIterNot*`,
     /// `JumpIfNotBuiltinLen`), returning `Some(offset)` when the guard fails.
+    ///
+    /// While `sys.settrace` / `sys.setprofile` is active (`bypass_for_hooks`),
+    /// always divert to the original in-place loop so per-statement line
+    /// events, `f_globals` syncs, and builtin `len()` profile hooks remain
+    /// exact — matching `CallInlineBinOp`'s hook guard.
     #[inline(always)]
     fn eval_entry_guard_jump(
         insn: &crate::bytecode::Insn,
         code: &crate::bytecode::FnCode,
         regs: &RegSlice,
         iters: &ItersBuf,
+        bypass_for_hooks: bool,
     ) -> Option<i32> {
         use crate::bytecode::Insn;
+        if bypass_for_hooks {
+            return match insn {
+                Insn::JumpIfNotInt(_, offset)
+                | Insn::JumpIfIterNotIntRange(_, offset)
+                | Insn::JumpIfIterNotIntRangeExact(_, offset)
+                | Insn::JumpIfIterNotIndexedSeq(_, offset)
+                | Insn::JumpIfIterNotPairCursor(_, offset)
+                | Insn::JumpIfNotBuiltinLen(_, offset) => Some(*offset),
+                _ => None,
+            };
+        }
         match insn {
             Insn::JumpIfNotInt(reg, offset) => {
                 let value = &regs[*reg as usize];

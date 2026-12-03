@@ -535,7 +535,8 @@ pub enum Insn {
     /// Fused counted-loop back-edge: R[var] = R[var] + imm, then jump when
     /// `R[var] op R[stop]` is true.
     ///
-    /// Exact semantics of the `BinOpImm(var, var, Add, imm, true)` +
+    /// Exact semantics of the `BinOpImm(var, var, Add, imm, true)` (or
+    /// normalized `Sub` with negated immediate) +
     /// `CmpJumpIfTrue(var, op, stop, off)` pair it replaces, including
     /// int→BigInt overflow promotion; the VM arm delegates to the same
     /// helpers those two instructions use.

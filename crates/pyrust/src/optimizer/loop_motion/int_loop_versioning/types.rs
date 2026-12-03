@@ -267,16 +267,23 @@ struct IntLoopPairUnpack {
     int_elements: Vec<Reg>,
 }
 
-/// The latch of a `len`-header copy: the counter increment the copy folds
-/// into the comparison against the guarded entry length.
-struct IntLoopLenLatch {
-    /// Old index of the `BinOpImm(v, v, Add, imm)` the fusion consumes.
-    add: usize,
+/// A back-edge counter update fused into the loop's comparison jump as
+/// `CountCmpJump{True,False}`.
+///
+/// Covers inverted/bottom-tested loops (`BinOpImm`/`BinOpConst` + `CmpJump*`)
+/// as well as `len`-header loops (`BinOpImm`/`BinOpConst` + rotated header
+/// comparison against the guarded entry length).
+struct IntLoopCountedLatch {
+    /// Old index of the `BinOpImm`/`BinOpConst` update the fusion consumes.
+    step_pc: usize,
     var: Reg,
     op: BinaryOp,
+    stop: Reg,
     imm: i16,
     /// Whether the fused latch jumps back on a true comparison.
     jump_when_true: bool,
+    /// Jump offset in the original stream (recomputed during fast-copy emission).
+    orig_off: i32,
 }
 
 struct IntLoopCandidate {
@@ -299,8 +306,9 @@ struct IntLoopCandidate {
     /// Present when the body folds to a closed form; drives the
     /// `IntLoopFastVariant::ClosedForm` copy at the head of the guard chain.
     closed_form: Option<ClosedForm>,
-    /// Present when a `len` header's copy fuses its increment and comparison.
-    len_latch: Option<IntLoopLenLatch>,
+    /// Present when the back-edge counter update fuses with the loop's
+    /// comparison into `CountCmpJump{True,False}`.
+    counted_latch: Option<IntLoopCountedLatch>,
 }
 
 impl IntLoopCandidate {
@@ -388,6 +396,52 @@ fn int_loop_cmp_op(op: &BinaryOp) -> bool {
         op,
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
     )
+}
+
+/// Signed additive delta for a self-updating `BinOpImm(v, v, Add|Sub, imm)` or
+/// `BinOpConst(v, v, Add|Sub, cidx)` counter step when the delta fits in `i16`.
+///
+/// Rejects `Sub` of `i16::MIN` (whose negation `+32768` overflows `i16`).
+#[inline]
+fn int_loop_latch_step(insn: &Insn, consts: &[Value]) -> Option<(Reg, i16)> {
+    match *insn {
+        Insn::BinOpImm(dst, src, op, imm, _) if dst == src => {
+            let step = match op {
+                BinaryOp::Add => Some(imm),
+                BinaryOp::Sub => imm.checked_neg(),
+                _ => None,
+            }?;
+            Some((dst, step))
+        }
+        Insn::BinOpConst(dst, src, op, cidx, _) if dst == src => {
+            let raw = consts
+                .get(cidx as usize)
+                .filter(|v| !v.is_unset())
+                .and_then(Value::as_int)?;
+            let step_i64 = match op {
+                BinaryOp::Add => Some(raw),
+                BinaryOp::Sub => raw.checked_neg(),
+                _ => None,
+            }?;
+            let step = i16::try_from(step_i64).ok()?;
+            Some((dst, step))
+        }
+        _ => None,
+    }
+}
+
+/// Swap operand order of an exact-int comparison (`lhs op rhs` == `rhs flipped lhs`).
+#[inline]
+fn flip_int_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Eq => Some(BinaryOp::Eq),
+        BinaryOp::Ne => Some(BinaryOp::Ne),
+        BinaryOp::Lt => Some(BinaryOp::Gt),
+        BinaryOp::Le => Some(BinaryOp::Ge),
+        BinaryOp::Gt => Some(BinaryOp::Lt),
+        BinaryOp::Ge => Some(BinaryOp::Le),
+        _ => None,
+    }
 }
 
 /// Int-family-closed operations that cannot raise on int operands.

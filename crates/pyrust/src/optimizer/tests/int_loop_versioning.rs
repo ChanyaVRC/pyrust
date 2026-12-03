@@ -2277,3 +2277,173 @@ fn stub_sync_sources_decline_an_untraceable_stale_unpack_source() {
         Some(vec![(2, 0)])
     );
 }
+
+#[test]
+fn sub_and_eq_latch_fuses_in_module_and_function_scope() {
+    // Module scope (`test_while_true.py` shape):
+    //   n = 100; acc = 0
+    //   while True:
+    //       if n == 0: break
+    //       acc += n
+    //       n -= 1
+    //   assert acc == 5050
+    let module_code = optimize(compile_fn(
+        "\
+n = 100
+acc = 0
+while True:
+    if n == 0:
+        break
+    acc += n
+    n -= 1
+assert acc == 5050
+",
+    ));
+    assert!(
+        module_code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::CountCmpJumpFalse(_, BinaryOp::Eq, _, -1, _))),
+        "module-scope top-break decrement loop must fuse into CountCmpJumpFalse(Eq, -1): {:?}",
+        module_code.insns
+    );
+
+    // Function scope: `while True: if n == 0: break`, `while n > 0`, `while n != 0`,
+    // `while limit < n` (reversed operands), and non-augmented `n = n - 1`.
+    type InsnPred = fn(&Insn) -> bool;
+    let fn_cases: &[(&str, InsnPred)] = &[
+        (
+            "def f(n):\n    acc = 0\n    while True:\n        if n == 0:\n            break\n        acc += n\n        n -= 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpFalse(_, BinaryOp::Eq, _, -1, _)),
+        ),
+        (
+            "def f(n):\n    acc = 0\n    while n > 0:\n        acc += n\n        n -= 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Gt, _, -1, _)),
+        ),
+        (
+            "def f(n):\n    acc = 0\n    while n != 0:\n        acc += n\n        n -= 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Ne, _, -1, _)),
+        ),
+        (
+            "def f(n, limit):\n    acc = 0\n    while limit < n:\n        acc += n\n        n -= 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Gt, _, -1, _)),
+        ),
+        (
+            "def f(n):\n    acc = 0\n    while n > 0:\n        acc += n\n        n = n - 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Gt, _, -1, _)),
+        ),
+        (
+            "def f(n):\n    acc = 0\n    while n < 10:\n        acc += n\n        n -= -1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+        (
+            "def f(xs):\n    i = 0\n    acc = 0\n    while len(xs) > i:\n        acc += xs[i]\n        i += 1\n    return acc\n",
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+    ];
+
+    for (src, pred) in fn_cases {
+        let code = optimize(compile_fn(src));
+        let fn_code = &code.fn_protos[0].code;
+        assert!(
+            fn_code.insns.iter().any(pred),
+            "function-scope loop must emit fused CountCmpJump for:\n{src}\ninsns={:?}",
+            fn_code.insns
+        );
+    }
+}
+
+#[test]
+fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
+    // `Sub(i16::MIN)` cannot negate `-32768` into an `i16`, so fusion must
+    // decline cleanly and leave `num_regs` untouched.
+    let input = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Lt, 0, 2),
+        Insn::BinOpImm(0, 0, BinaryOp::Sub, i16::MIN, true),
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Lt, 0, -2),
+    ];
+    let mut constants = vec![Value::int(100_000)];
+    let mut num_regs = 2;
+    let mut descs = Vec::new();
+    let result = pass_int_loop_version(
+        input.clone(),
+        &mut descs,
+        &mut constants,
+        &[],
+        0,
+        &mut num_regs,
+    );
+    assert_eq!(num_regs, 2);
+    assert_eq!(result.insns, input);
+    assert!(!result.insns.iter().any(|insn| matches!(
+        insn,
+        Insn::CountCmpJumpTrue(..) | Insn::CountCmpJumpFalse(..)
+    )));
+
+    // Same for `BinOpConst(Sub, -32768)` (`+32768` overflows `i16`), whereas
+    // `BinOpConst(Sub, 32768)` fits `-32768 == i16::MIN` and fuses.
+    let reject_const = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Lt, 0, 2),
+        Insn::BinOpConst(0, 0, BinaryOp::Sub, 1, false),
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Lt, 0, -2),
+    ];
+    let mut constants_reject = vec![Value::int(100_000), Value::int(-32_768)];
+    let mut regs_reject = 2;
+    let mut descs_reject = Vec::new();
+    let res_reject = pass_int_loop_version(
+        reject_const.clone(),
+        &mut descs_reject,
+        &mut constants_reject,
+        &[],
+        0,
+        &mut regs_reject,
+    );
+    assert_eq!(regs_reject, 2);
+    assert_eq!(res_reject.insns, reject_const);
+
+    let accept_const = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Gt, 0, 2),
+        Insn::BinOpConst(0, 0, BinaryOp::Sub, 1, false),
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Gt, 0, -2),
+    ];
+    let mut constants_accept = vec![Value::int(0), Value::int(32_768)];
+    let mut regs_accept = 2;
+    let mut descs_accept = Vec::new();
+    let res_accept = pass_int_loop_version(
+        accept_const,
+        &mut descs_accept,
+        &mut constants_accept,
+        &[],
+        0,
+        &mut regs_accept,
+    );
+    assert_eq!(regs_accept, 3);
+    assert!(
+        res_accept.insns.iter().any(|insn| matches!(
+            insn,
+            Insn::CountCmpJumpTrue(0, BinaryOp::Gt, 2, i16::MIN, _)
+        )),
+        "BinOpConst(Sub, 32768) should fuse with i16::MIN step: {:?}",
+        res_accept.insns
+    );
+}
+
+#[test]
+fn bottom_tested_sub_and_eq_latch_fuses_with_exact_target() {
+    let input = vec![
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 0),
+        Insn::BinOpImm(0, 0, BinaryOp::Sub, 1, true),
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Eq, 0, -3),
+        Insn::Return(1),
+    ];
+    let output = version(input, &[Value::int(0)]);
+    let latch_pc = output
+        .iter()
+        .position(|insn| matches!(insn, Insn::CountCmpJumpFalse(0, BinaryOp::Eq, _, -1, _)))
+        .expect("bottom-tested Sub + Eq latch must fuse");
+    assert_eq!(
+        jump_target(latch_pc, &output[latch_pc]),
+        Some(latch_pc - 1),
+        "fused bottom-tested latch must target body top: {output:?}"
+    );
+}
