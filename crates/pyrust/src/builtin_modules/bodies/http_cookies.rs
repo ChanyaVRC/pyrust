@@ -1148,9 +1148,8 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
             .attrs
             .insert("__doc__".to_string(), Value::none());
     }
-    let object_ne = primitive("object")
-        .ok()
-        .and_then(|object| interp.get_attr(&object, "__ne__").ok());
+    let object = Value::py_class(crate::interpreter::object_class_singleton());
+    let object_ne = interp.get_attr(&object, "__ne__").ok();
     for class_name in ["Morsel", "BaseCookie"] {
         let class = module_rc.borrow().attrs.get(class_name).cloned();
         let Some(class) = class else { continue };

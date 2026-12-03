@@ -424,6 +424,103 @@ impl Interpreter {
     /// before the platform comparison budget is exhausted. Legacy set/view
     /// paths retain `eq_in_progress` below.
     pub(crate) fn values_user_eq(&mut self, a: &Value, b: &Value) -> Result<bool> {
+        self.values_user_eq_inner(a, b, false)
+    }
+
+    /// [`Self::values_user_eq`] for a caller (`eval_binary`) that has already
+    /// run the `__eq__` / reflected-`__eq__` chain and seen only
+    /// `NotImplemented`: the instance-dispatch step is not repeated, so a
+    /// user `__eq__` returning `NotImplemented` runs once per comparison.
+    pub(crate) fn values_user_eq_after_dunder(&mut self, a: &Value, b: &Value) -> Result<bool> {
+        self.values_user_eq_inner(a, b, true)
+    }
+
+    /// CPython's `do_richcompare` for `==` / `!=` when both operands are
+    /// builtin containers of compatible types (`dict`, `list`, `tuple`,
+    /// `set`/`frozenset`, `bytes`/`bytearray`) and at least one of them is an
+    /// instance of a subclass.
+    ///
+    /// The native `tp_richcompare` of the builtin is not a class attribute in
+    /// pyrust, so the generic dunder chain cannot see it.  This models the
+    /// full order explicitly: a proper subtype on the right goes first, then
+    /// the left operand, each side using either the subclass's own method or
+    /// the inherited native comparison of the backing containers.  The native
+    /// comparison never answers `NotImplemented` for a compatible pair, so a
+    /// subclass method that does (`Morsel.__eq__` vs a plain `dict`) falls
+    /// back to the builtin's comparison of the other side.  When both
+    /// methods decline, equality falls back to identity.
+    ///
+    /// Returns `None` when the pair is not a compatible container pair (the
+    /// caller continues with the generic chain).  `forward_done` marks the
+    /// left operand's own method as already run and declined (user-dunder
+    /// inline cache hit).  `==` yields the slot's own result object; `!=` is
+    /// the inherited native `__ne__` unless the subclass defines `__ne__`.
+    pub(crate) fn container_richcompare(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        ne: bool,
+        forward_done: bool,
+    ) -> Option<Result<Value>> {
+        let done = if forward_done {
+            DeclinedSlots::Left
+        } else {
+            DeclinedSlots::None
+        };
+        self.container_richcompare_with(a, b, ne, done, false)
+    }
+
+    fn container_richcompare_with(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        ne: bool,
+        done: DeclinedSlots,
+        comparison_callback: bool,
+    ) -> Option<Result<Value>> {
+        let slot = if ne { "__ne__" } else { "__eq__" };
+        let a_side = container_eq_side(a, slot)?;
+        let b_side = container_eq_side(b, slot)?;
+        if a_side.instance_class.is_none() && b_side.instance_class.is_none() {
+            // Two plain containers compare natively in `values_user_eq`.
+            return None;
+        }
+        let b_first = b_side.is_proper_subtype_of(&a_side);
+        let order = if b_first {
+            [
+                (b, &b_side, a, &a_side, false),
+                (a, &a_side, b, &b_side, true),
+            ]
+        } else {
+            [
+                (a, &a_side, b, &b_side, true),
+                (b, &b_side, a, &a_side, false),
+            ]
+        };
+        for (owner, owner_side, other, other_side, is_left) in order {
+            if owner_side.native {
+                if !owner_side.kind.accepts(other_side.kind) {
+                    // The inherited native slot answers `NotImplemented`.
+                    continue;
+                }
+                let result = self.values_user_eq(&owner_side.backing, &other_side.backing);
+                return Some(result.map(|equal| Value::bool_(equal != ne)));
+            }
+            if done == DeclinedSlots::Both || (done == DeclinedSlots::Left && is_left) {
+                continue;
+            }
+            if let Some(result) = self.call_comparison_slot(owner, other, slot, comparison_callback)
+            {
+                match result {
+                    Ok(value) if matches!(value.kind(), ValueKind::NotImplemented) => {}
+                    other_result => return Some(other_result),
+                }
+            }
+        }
+        Some(Ok(Value::bool_(values_are_identical(a, b) != ne)))
+    }
+
+    fn values_user_eq_inner(&mut self, a: &Value, b: &Value, dunder_done: bool) -> Result<bool> {
         // Key lookup accepts an identical generator / coroutine / async
         // generator / iterator without invoking equality. Distinct hash
         // collisions must continue to reflected user `__eq__` after the
@@ -736,17 +833,31 @@ impl Interpreter {
         // `[1,2,3] == [1,2,3]` path.  Coerce the container backing(s) and
         // recurse so the List/Tuple/Dict/Set/Frozenset arms above run; a user
         // `__eq__` override is excluded by `coerce_subclass_backing`.
+        //
+        // A pair of compatible containers goes through the full
+        // `do_richcompare` order instead (issue #3751): a subclass `__eq__`
+        // that answers `NotImplemented` falls back to the other side's native
+        // container comparison rather than to `False`.
+        let declined = if dunder_done {
+            DeclinedSlots::Both
+        } else {
+            DeclinedSlots::None
+        };
+        if let Some(result) = self.container_richcompare_with(a, b, false, declined, true) {
+            return self.truthy_value(&result?);
+        }
         let a_cont = coerce_container_backing_for_eq(a);
         let b_cont = coerce_container_backing_for_eq(b);
         if a_cont.is_some() || b_cont.is_some() {
             let a_c = a_cont.unwrap_or_else(|| a.clone());
             let b_c = b_cont.unwrap_or_else(|| b.clone());
-            return self.values_user_eq(&a_c, &b_c);
+            return self.values_user_eq_inner(&a_c, &b_c, dunder_done);
         }
 
         // PyInstance (either side) — dispatch `__eq__`/reflected
         // `__eq__`.  This is the original `values_user_eq` body.
-        if let Some(r) = self.try_comparison_dunder_binary(a, b, "__eq__", "__eq__") {
+        if !dunder_done && let Some(r) = self.try_comparison_dunder_binary(a, b, "__eq__", "__eq__")
+        {
             let result = r?;
             return self.truthy_value(&result);
         }

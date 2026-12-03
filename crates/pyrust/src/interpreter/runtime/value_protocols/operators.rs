@@ -100,6 +100,30 @@ impl Interpreter {
         self.try_dunder_binary_inner(left, right, method, rmethod, true, false)
     }
 
+    /// Run `owner`'s own `method` comparison slot (e.g. `__eq__`) against
+    /// `other`.  `None` when `owner` is not an instance or has no such slot;
+    /// the slot's result may be `NotImplemented`.  One step of CPython's
+    /// `do_richcompare`, for callers that order the sides themselves.
+    pub(super) fn call_comparison_slot(
+        &mut self,
+        owner: &Value,
+        other: &Value,
+        method: &str,
+        comparison_callback: bool,
+    ) -> Option<Result<Value>> {
+        let ValueKind::PyInstance(inst) = owner.kind() else {
+            return None;
+        };
+        if method == "__ne__" {
+            // `__ne__ = object.__ne__` (or none of its own) negates the
+            // owner's `__eq__`; a user `__ne__` is dispatched directly.
+            return self.pyinstance_ne_step(owner, other);
+        }
+        let class = Rc::clone(&inst.borrow().class);
+        let slot = lookup_class_attr(&class, method)?;
+        self.dispatch_binary_slot(slot, owner, inst, other, comparison_callback)
+    }
+
     fn try_dunder_binary_inner(
         &mut self,
         left: &Value,

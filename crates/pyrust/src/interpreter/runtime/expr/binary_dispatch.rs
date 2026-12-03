@@ -200,6 +200,15 @@ impl Interpreter {
                 // reflected `__eq__` such as `OrderedDict.__eq__` to run).
                 let left = pyrust_builtins::mapping_proxy::proxied_value(&left).unwrap_or(left);
                 let right = pyrust_builtins::mapping_proxy::proxied_value(&right).unwrap_or(right);
+                // Issue #3751: builtin containers and their subclasses compare
+                // through CPython's full `do_richcompare` order, where a
+                // subclass `__eq__` answering `NotImplemented` falls back to
+                // the other side's native comparison.
+                if (left.as_py_instance_rc().is_some() || right.as_py_instance_rc().is_some())
+                    && let Some(r) = self.container_richcompare(&left, &right, false, skip_forward)
+                {
+                    return r;
+                }
                 if let Some(r) =
                     self.try_dunder_binary_from(&left, &right, "__eq__", "__eq__", skip_forward)
                 {
@@ -209,14 +218,25 @@ impl Interpreter {
                 // `Rc::ptr_eq` on `PyInstance` elements, missing user
                 // `__eq__`.  Route through `values_user_eq` so list /
                 // tuple / dict / set element comparison dispatches
-                // `__eq__` recursively (issue #436).
-                Ok(Value::bool_(self.values_user_eq(&left, &right)?))
+                // `__eq__` recursively (issue #436).  The instance `__eq__`
+                // chain above already ran and declined, so it is not repeated.
+                Ok(Value::bool_(
+                    self.values_user_eq_after_dunder(&left, &right)?,
+                ))
             }
             BinaryOp::Ne => {
                 // Issue #2936 / #3019: as for `Eq`, any `mappingproxy` compares
                 // as the mapping it proxies.
                 let left = pyrust_builtins::mapping_proxy::proxied_value(&left).unwrap_or(left);
                 let right = pyrust_builtins::mapping_proxy::proxied_value(&right).unwrap_or(right);
+                // Issue #3751: a builtin container subclass inherits the
+                // native `__ne__` (not `not __eq__`) unless it defines its own
+                // `__ne__`; run the full `do_richcompare(Py_NE)` order.
+                if (left.as_py_instance_rc().is_some() || right.as_py_instance_rc().is_some())
+                    && let Some(r) = self.container_richcompare(&left, &right, true, skip_forward)
+                {
+                    return r;
+                }
                 // CPython's `slot_tp_richcompare` derives `__ne__` as the logical
                 // negation of `__eq__` whenever a class does not define its own
                 // `__ne__` (issue #2645).  pyrust resolves the inherited
@@ -276,7 +296,9 @@ impl Interpreter {
                     let result = r?;
                     return Ok(Value::bool_(!self.truthy_value(&result)?));
                 }
-                Ok(Value::bool_(!self.values_user_eq(&left, &right)?))
+                Ok(Value::bool_(
+                    !self.values_user_eq_after_dunder(&left, &right)?,
+                ))
             }
             BinaryOp::Lt => {
                 // Issue #3019: delegate ordering one mappingproxy layer at a
