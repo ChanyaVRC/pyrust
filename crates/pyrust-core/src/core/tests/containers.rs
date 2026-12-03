@@ -542,3 +542,150 @@ fn set_cross_representation_metadata_tracks_mutations() {
     // ...but a primitive probe must still be compared against its Objects.
     assert!(objects.probe_may_cross_representation(&PyKey::Int(1)));
 }
+
+#[test]
+fn dict_store_pure_key_replaces_in_place_and_inserts_new_keys() {
+    let mut items = PyDict::default();
+    items.insert(PyKey::Int(1), Value::int(10));
+    items.insert(PyKey::str_from("name"), Value::int(20));
+    let dict = Value::dict(items);
+
+    // `d[True] = v` updates the existing `1` entry and keeps its key object.
+    assert!(dict.dict_store_pure_key(&Value::bool_(true), &Value::int(11)));
+    // `d[1.0] = v` likewise reaches the int key through numeric equality.
+    assert!(dict.dict_store_pure_key(&Value::float(1.0), &Value::int(12)));
+    assert!(dict.dict_store_pure_key(&Value::string("name"), &Value::int(21)));
+    // New scalar and aggregate keys are appended in insertion order.
+    assert!(dict.dict_store_pure_key(&Value::string("fresh"), &Value::int(30)));
+    let tuple_key = Value::tuple(vec![Value::int(1), Value::string("t")]);
+    assert!(dict.dict_store_pure_key(&tuple_key, &Value::int(40)));
+    // An equal tuple built separately updates that entry in place.
+    let equal_tuple = Value::tuple(vec![Value::int(1), Value::string("t")]);
+    assert!(dict.dict_store_pure_key(&equal_tuple, &Value::int(41)));
+    assert!(dict.dict_store_pure_key(&Value::none(), &Value::int(50)));
+
+    let entries = dict
+        .dict_with(|items| {
+            items
+                .iter()
+                .map(|(key, value)| (key.clone(), value.as_int()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(
+        entries,
+        vec![
+            (PyKey::Int(1), Some(12)),
+            (PyKey::str_from("name"), Some(21)),
+            (PyKey::str_from("fresh"), Some(30)),
+            (tuple_key.to_key().unwrap(), Some(41)),
+            (PyKey::None, Some(50)),
+        ]
+    );
+    assert!(matches!(
+        dict.dict_with(|items| items.get_index(0).map(|(key, _)| key.clone())),
+        Some(Some(PyKey::Int(1)))
+    ));
+
+    // Shapes the fast store does not own leave every receiver untouched.
+    let list = Value::list(vec![Value::int(0)]);
+    assert!(!list.dict_store_pure_key(&Value::int(0), &Value::int(1)));
+    let unhashable = Value::list(Vec::new());
+    assert!(!dict.dict_store_pure_key(&unhashable, &Value::int(1)));
+    let class = Rc::new(RefCell::new(PyClass::new("K", "K", None, IndexMap::new())));
+    assert!(!dict.dict_store_pure_key(&plain_instance(class), &Value::int(1)));
+    assert_eq!(dict.dict_len(), Some(5));
+}
+
+#[test]
+fn dict_store_pure_key_declines_dicts_with_dynamic_keys() {
+    let class = Rc::new(RefCell::new(PyClass::new("K", "K", None, IndexMap::new())));
+    let object = PyKey::Object {
+        hash: 1,
+        value: plain_instance(Rc::clone(&class)),
+    };
+    let nested = PyKey::Tuple(
+        vec![PyKey::Object {
+            hash: 2,
+            value: plain_instance(Rc::clone(&class)),
+        }]
+        .into_boxed_slice(),
+    );
+    for dynamic in [object, nested] {
+        let mut items = PyDict::default();
+        items.insert(PyKey::Int(7), Value::int(70));
+        items.insert(dynamic.clone(), Value::int(80));
+        let dict = Value::dict(items);
+        // An Object (or a tuple nesting one) may be Python-equal to the
+        // probe, so even a native hit must take the `__eq__` path.
+        assert!(!dict.dict_store_pure_key(&Value::int(7), &Value::int(71)));
+        assert!(!dict.dict_store_pure_key(&Value::int(1), &Value::int(1)));
+        assert_eq!(dict.dict_len(), Some(2));
+        assert_eq!(
+            dict.dict_with(|items| items.get(&PyKey::Int(7)).and_then(Value::as_int)),
+            Some(Some(70))
+        );
+
+        // Once the dynamic key is gone the dict is homogeneous again.
+        dict.dict_shift_remove(&dynamic).unwrap();
+        assert!(dict.dict_store_pure_key(&Value::int(7), &Value::int(72)));
+        assert_eq!(
+            dict.dict_with(|items| items.get(&PyKey::Int(7)).and_then(Value::as_int)),
+            Some(Some(72))
+        );
+    }
+}
+
+#[test]
+fn dict_store_pure_key_reports_live_iterator_mutations() {
+    let mut items = PyDict::default();
+    for value in 0..6 {
+        items.insert(PyKey::Int(value), Value::int(value));
+    }
+    let dict = Value::dict(items);
+    let state = dict.dict_iteration_mutation_state().unwrap();
+
+    // A value-only replacement advances the version but not the entry order.
+    let before = state.version();
+    let order = state.entry_order_version();
+    assert!(dict.dict_store_pure_key(&Value::int(3), &Value::int(30)));
+    assert_eq!(state.version(), before.wrapping_add(1));
+    assert_eq!(state.entry_order_version(), order);
+
+    // An insertion is a structural change the iterator must observe.
+    let before = state.version();
+    assert!(dict.dict_store_pure_key(&Value::int(6), &Value::int(60)));
+    assert_eq!(state.version(), before.wrapping_add(1));
+    assert_eq!(state.entry_order_version(), order.wrapping_add(1));
+
+    // Remove-then-reinsert through the fast store models the compact-layout
+    // reinsertion exactly as `dict_insert` does, at every resize boundary.
+    for len in [1, 5, 6, 10, 11, 21, 22] {
+        let reinsertion_seen = |fast: bool| {
+            let mut items = PyDict::default();
+            for value in 0..len {
+                items.insert(PyKey::Int(value), Value::int(value));
+            }
+            let final_key = PyKey::Int(len - 1);
+            let dict = Value::dict(items);
+            let state = dict.dict_iteration_mutation_state().unwrap();
+            let cursor = state.watch_key_reinsertion(&final_key);
+            let before = state.version();
+            dict.dict_shift_remove(&final_key).unwrap();
+            if fast {
+                assert!(dict.dict_store_pure_key(&Value::int(len - 1), &Value::none()));
+            } else {
+                dict.dict_insert(final_key.clone(), Value::none()).unwrap();
+            }
+            assert_eq!(state.version(), before.wrapping_add(2), "len={len}");
+            state.key_reinserted_at_or_after_since(&final_key, before, cursor)
+        };
+        assert_eq!(reinsertion_seen(true), reinsertion_seen(false), "len={len}");
+    }
+
+    // A dict nobody iterates is unaffected by the other dict's watch.
+    let other = Value::dict(PyDict::default());
+    let before = state.version();
+    assert!(other.dict_store_pure_key(&Value::int(1), &Value::int(1)));
+    assert_eq!(state.version(), before);
+}

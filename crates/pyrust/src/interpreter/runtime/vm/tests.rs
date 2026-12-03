@@ -1,9 +1,11 @@
 #[cfg(test)]
 mod vm_tests {
-    use super::{BuiltinCallProbe, PositionalCallCacheProbe, RegSlice, Value};
+    use super::{
+        BuiltinCallProbe, PositionalCallCacheProbe, RegSlice, Value, try_exact_dict_get_item,
+    };
     use crate::bytecode::{FnCode, Insn};
     use crate::interpreter::Interpreter;
-    use crate::interpreter::fast_path::BuiltinCallCacheMiss;
+    use crate::interpreter::fast_path::{BuiltinCallCacheMiss, try_exact_dict_set_item};
 
     fn empty_code(insns: Vec<Insn>) -> FnCode {
         FnCode {
@@ -3353,5 +3355,83 @@ assert prof_out == [0, 1, 2, 0, 1, 2]
         let err = execute_call(&code, Value::builtin_function("len"), vec![Value::int(42)])
             .expect_err("len(int) must fall back and raise TypeError");
         assert!(err.class_name_is("TypeError"));
+    }
+
+    /// The exact-dict `GetItem` / `SetItem` probes (#3722) answer only when no
+    /// Python code can be involved, and decline every other register shape
+    /// without touching it.
+    #[test]
+    fn exact_dict_item_probes_decline_shapes_needing_python_semantics() {
+        use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyKey};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut items = PyDict::default();
+        items.insert(PyKey::Int(1), Value::string("one"));
+        items.insert(PyKey::str_from("name"), Value::int(2));
+        let dict = Value::dict(items);
+        let unset = Value::unset();
+
+        let hit = try_exact_dict_get_item(&dict, &Value::bool_(true));
+        assert_eq!(hit.as_ref().and_then(Value::as_str), Some("one"));
+        let hit = try_exact_dict_get_item(&dict, &Value::string("name"));
+        assert_eq!(hit.and_then(|v| v.as_int()), Some(2));
+        // A miss is left to the generic path, which raises KeyError(key).
+        assert!(try_exact_dict_get_item(&dict, &Value::int(3)).is_none());
+        assert!(try_exact_dict_get_item(&dict, &unset).is_none());
+        assert!(try_exact_dict_get_item(&unset, &Value::int(1)).is_none());
+        let list = Value::list(vec![Value::int(0)]);
+        assert!(try_exact_dict_get_item(&list, &Value::int(0)).is_none());
+        // Unhashable keys raise through the generic path.
+        assert!(try_exact_dict_get_item(&dict, &Value::list(Vec::new())).is_none());
+
+        assert!(try_exact_dict_set_item(
+            &dict,
+            &Value::int(5),
+            &Value::int(50)
+        ));
+        assert!(!try_exact_dict_set_item(&dict, &Value::int(6), &unset));
+        assert!(!try_exact_dict_set_item(&dict, &unset, &Value::int(6)));
+        assert!(!try_exact_dict_set_item(
+            &list,
+            &Value::int(0),
+            &Value::int(6)
+        ));
+        assert_eq!(dict.dict_len(), Some(3));
+
+        // An Object key may be Python-equal to any primitive probe, so even a
+        // native hit must go through `__eq__`.
+        let class = Rc::new(RefCell::new(PyClass::new(
+            "K",
+            "K",
+            None,
+            Default::default(),
+        )));
+        let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+            class,
+            attrs: InstanceAttrs::new(),
+        })));
+        let mut items = PyDict::default();
+        items.insert(PyKey::Int(1), Value::int(10));
+        items.insert(
+            PyKey::Object {
+                hash: 1,
+                value: instance.clone(),
+            },
+            Value::int(20),
+        );
+        let mixed = Value::dict(items);
+        assert!(try_exact_dict_get_item(&mixed, &Value::int(1)).is_none());
+        assert!(!try_exact_dict_set_item(
+            &mixed,
+            &Value::int(1),
+            &Value::int(11)
+        ));
+        assert!(try_exact_dict_get_item(&dict, &instance).is_none());
+        assert!(!try_exact_dict_set_item(&dict, &instance, &Value::int(1)));
+        assert_eq!(
+            mixed.dict_with(|d| d.get(&PyKey::Int(1)).and_then(Value::as_int)),
+            Some(Some(10))
+        );
     }
 }

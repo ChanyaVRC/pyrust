@@ -214,7 +214,10 @@ mod collection_keys {
     include!("runtime/collection_keys.rs");
 }
 pub(crate) use collection_keys::hash_value_with_interp;
-use collection_keys::{key_contains_object, value_needs_slow_hash};
+use collection_keys::{
+    exact_dict_pure_key_probe, exact_set_pure_key_contains, key_contains_object,
+    value_needs_slow_hash,
+};
 
 mod collection_ops {
     use super::{
@@ -239,8 +242,9 @@ mod fast_path {
         ReadAttributeCachePlan, ReadMethodCachePlan, RegSlice, Result, StrKey, UserFunction, Value,
         ValueKind, WriteAttributeCachePlan, active_live_class_namespace, bind_builtin_attribute,
         bind_cached_native_class_method, comp_read_is_free, defaultdict_setitem_cache_plan,
-        float_divmod, indexed_sequence_item, invoke_class_method, live_collection_len,
-        live_dict_view_item, operator_dunder_cache_plan, ordered_mapping_guard_outcome, py_mod_i64,
+        exact_dict_pure_key_probe, exact_set_pure_key_contains, float_divmod,
+        indexed_sequence_item, invoke_class_method, live_collection_len, live_dict_view_item,
+        operator_dunder_cache_plan, ordered_mapping_guard_outcome, py_mod_i64,
         read_attribute_cache_plan, read_method_cache_plan, resolve_zero_arg_super,
         super_plain_method, unbound_binding_error, value_from_bigint, write_attribute_cache_plan,
     };
@@ -254,7 +258,9 @@ mod expressions {
         intersection_scan_order, is_mapping_proxy, set_binary_op, set_has_object_key,
         set_items_from_value, set_subset_cmp, set_subtract_in_place,
     };
-    use super::fast_path::{try_exec_defaultdict_setitem_cached, try_tagged_int_unary};
+    use super::fast_path::{
+        try_exact_dict_set_item, try_exec_defaultdict_setitem_cached, try_tagged_int_unary,
+    };
     use super::{
         BinaryOp, ExpandedCallArg, Interpreter, IterFallback, PyBigInt, PyDict, PyError, PyKey,
         PySet, PyToPrimitive, Rc, RegSlice, ResolvedIterSlot, Result, UnaryOp, Value, ValueKind,
@@ -425,8 +431,9 @@ mod execution {
         iter_slot_is_indexed_sequence, iter_slot_is_int_range, iter_slot_is_int_range_exact,
         iter_slot_is_pair_cursor, kw_call_user_target, list_reserve_hint,
         probe_subscript_instance_cache, try_builtin_sequence_len, try_constant_compare_fast,
-        try_indexed_sequence_int_element, try_inline_leaf_binop, try_integer_compare_fast,
-        try_scalar_truthiness_fast, try_tagged_int_unary, value_is_builtin_len,
+        try_exact_dict_get_item, try_indexed_sequence_int_element, try_inline_leaf_binop,
+        try_integer_compare_fast, try_scalar_truthiness_fast, try_tagged_int_unary,
+        value_is_builtin_len,
     };
     use super::{
         CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCallDrive, GeneratorCell,

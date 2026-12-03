@@ -167,6 +167,120 @@ impl Value {
         Ok(Ok(old))
     }
 
+    /// `dict[key] = value` for a key accepted by [`ValueKeyRef::try_new`]
+    /// into a dict whose key table holds no dynamic key (#3722).
+    ///
+    /// No stored key then is, or nests, a `PyKey::Object`, so native key
+    /// equality is Python equality: the replace-or-insert decision, CPython's
+    /// unicode-to-general table preparation and the store share one mutable
+    /// borrow. An `int`, `str` or other unboxed scalar key is stored with a
+    /// single table probe; an existing boxed key (tuple, frozenset, big int,
+    /// bytes, complex) is updated without building a `PyKey`.
+    /// Observers are notified exactly as [`Self::dict_replace_existing`] and
+    /// [`Self::dict_insert`] notify them: live-iterator mutation state, the
+    /// escaped native-module namespace token, and namespace-alias mirrors of
+    /// a string key. A replaced value is dropped after the borrow ends.
+    ///
+    /// `key` and `value` may be borrowed straight from interpreter registers:
+    /// neither is read through that borrow once an observer that can rewrite
+    /// registers (a namespace-alias mirror) has run.
+    ///
+    /// Returns `false`, having changed nothing, when `self` is not a dict, the
+    /// key is not pure, the dict may hold a dynamic key (poisoned metadata
+    /// included), or the dict is already borrowed. The caller then takes its
+    /// Python-equality path.
+    #[inline]
+    pub fn dict_store_pure_key(&self, key: &Value, value: &Value) -> bool {
+        let Some(rc) = self.dict_rc() else {
+            return false;
+        };
+        let Some(probe) = ValueKeyRef::try_new(key) else {
+            return false;
+        };
+        let key_is_str = key.is_str();
+        let (replaced, module) = {
+            let Ok(mut dict) = rc.try_borrow_mut() else {
+                return false;
+            };
+            // The table counter first: a declined store must not also pay the
+            // mutation-registry lookup that the caller's generic insert repeats.
+            if dict.may_have_dynamic_key() {
+                return false;
+            }
+            if active_collection_mutation_state(dict_container_key(rc)).is_some() {
+                drop(dict);
+                return self.dict_store_pure_key_tracked(rc, key, value);
+            }
+            dict.prepare_python_insert_is_str(key_is_str);
+            let replaced = if let Some(owned) = cheap_owned_key(key, key_is_str) {
+                // Owning the key costs at most a refcount bump, so one
+                // `insert_full` probe both inserts a new key and updates an
+                // equal stored one (which keeps its key object and position),
+                // as `dict[int] = v` always did.
+                dict.insert_primitive_prepared(owned, value.clone())
+            } else {
+                // A boxed key (a tuple or frozenset `PyKey` allocates): update
+                // in place when present and build the `PyKey` only on a miss.
+                match dict.get_mut(&probe) {
+                    Some(slot) => Some(std::mem::replace(slot, value.clone())),
+                    None => {
+                        let owned = key
+                            .to_key()
+                            .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+                        dict.insert_primitive_prepared(owned, value.clone());
+                        None
+                    }
+                }
+            };
+            (replaced, dict.is_module_namespace())
+        };
+        drop(replaced);
+        notify_module_namespace_if(rc, module);
+        if key_is_str && crate::environment::namespace_alias_tracking_active() {
+            // The alias mirror writes interpreter registers, which may hold
+            // `key` itself, and a short string's bytes live inside its Value:
+            // name the key from an owned copy.
+            let key = key.clone();
+            if let Some(name) = key.as_str() {
+                crate::environment::notify_namespace_dict_key_mutation(rc, name);
+            }
+        }
+        true
+    }
+
+    /// [`Self::dict_store_pure_key`] while a live iterator or watch observes
+    /// this dict: the replace and insert halves keep their own tracked
+    /// mutation bookkeeping.
+    #[cold]
+    #[inline(never)]
+    fn dict_store_pure_key_tracked(
+        &self,
+        rc: &Rc<RefCell<PyDict>>,
+        key: &Value,
+        value: &Value,
+    ) -> bool {
+        match rc.try_borrow() {
+            Ok(dict) if !dict.may_have_dynamic_key() => {}
+            _ => return false,
+        }
+        // Owned for the same register-aliasing reason as the untracked
+        // namespace notification above.
+        let key = key.clone();
+        let Some(probe) = ValueKeyRef::try_new(&key) else {
+            return false;
+        };
+        match self.dict_replace_existing(&probe, key.is_str(), key.as_str(), value.clone()) {
+            Ok(Ok(_replaced)) => true,
+            Ok(Err(value)) => {
+                let owned = key
+                    .to_key()
+                    .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+                self.dict_insert(owned, value).is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
     /// `dict.shift_remove(key)`.
     pub fn dict_shift_remove(&self, key: &PyKey) -> Result<Option<Value>> {
         let rc = self.dict_rc().ok_or_else(|| {
@@ -336,6 +450,26 @@ fn mutate_dict<R>(rc: &Rc<RefCell<PyDict>>, f: impl FnOnce(&mut PyDict) -> R) ->
     let result = f(&mut dict);
     let module = dict.is_module_namespace();
     (result, module)
+}
+
+/// The owned `PyKey` of a key accepted by [`ValueKeyRef::try_new`] when
+/// building it costs at most a refcount bump: `int` and `str` straight from
+/// the NaN-box tag (what `Value::to_key` returns for them), other unboxed
+/// scalars through `to_key`. `None` for boxed keys (tuple, frozenset, big
+/// int, bytes, complex), which are updated in place and converted only on a
+/// miss.
+#[inline(always)]
+fn cheap_owned_key(key: &Value, key_is_str: bool) -> Option<PyKey> {
+    if let Some(int) = key.as_int() {
+        return Some(PyKey::Int(int));
+    }
+    if key_is_str {
+        return Some(PyKey::Str(key.clone()));
+    }
+    if key.may_hold_references() {
+        return None;
+    }
+    key.to_key()
 }
 
 /// Advance the owning module's mutation token after a mutation of an escaped

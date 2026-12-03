@@ -411,6 +411,14 @@ impl Interpreter {
                     );
                 }
                 Insn::GetItem(dst, obj, idx) => {
+                    // Exact dict with a key whose lookup cannot run Python
+                    // code (#3722): probe the registers in place.
+                    if let Some(val) =
+                        try_exact_dict_get_item(&regs[*obj as usize], &regs[*idx as usize])
+                    {
+                        regs[*dst as usize] = val;
+                        continue 'vm;
+                    }
                     if regs[*obj as usize]
                         .as_some()
                         .is_some_and(|v| v.as_py_instance_rc().is_some())

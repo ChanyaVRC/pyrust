@@ -125,6 +125,56 @@ fn pure_value_probe_may_cross_representation(set: &PySet, key: &Value) -> bool {
     ) || set.may_have_object_key()
 }
 
+/// Whether the native table answers a lookup of `key`, a value accepted by
+/// `ValueKeyRef::try_new`, exactly as Python would: the dict holds no dynamic
+/// key, or `key` is a scalar (which can only cross to a top-level Object) and
+/// no Object key is live.
+#[inline(always)]
+fn pure_value_dict_probe_is_exact(dict: &PyDict, key: &Value) -> bool {
+    !dict.may_have_dynamic_key()
+        || (!matches!(
+            key.kind(),
+            ValueKind::Tuple(_) | ValueKind::BuiltinObject { .. }
+        ) && !dict.may_have_object_key())
+}
+
+/// `receiver[key]` / `key in receiver` for an exact `dict` receiver, answered
+/// by one native probe under one borrow, without cloning the receiver or
+/// building a `PyKey` (#3722).
+///
+/// Applies when `key` is a pure value (`ValueKeyRef::try_new`) and
+/// [`pure_value_dict_probe_is_exact`] holds; `found` then sees the stored
+/// value or the definitive miss. `None` (not a dict, a key whose `__hash__` /
+/// `__eq__` is Python code, or a dict that may hold an equal key of another
+/// representation) sends the caller to [`Interpreter::dict_lookup_value`].
+#[inline(always)]
+pub(crate) fn exact_dict_pure_key_probe<R>(
+    receiver: &Value,
+    key: &Value,
+    found: impl FnOnce(Option<&Value>) -> R,
+) -> Option<R> {
+    let dict = receiver.get_dict_rc()?.try_borrow().ok()?;
+    let probe = pyrust_core::ValueKeyRef::try_new(key)?;
+    if !pure_value_dict_probe_is_exact(&dict, key) {
+        return None;
+    }
+    Some(found(dict.get(&probe)))
+}
+
+/// `key in receiver` for an exact `set` receiver under the same conditions as
+/// [`Interpreter::set_lookup_value`]'s native answer (#3722): a hit, or a miss
+/// that no entry of another representation can turn into a Python-equal hit.
+/// `None` sends the caller to the Python-equality lookup.
+#[inline(always)]
+pub(crate) fn exact_set_pure_key_contains(receiver: &Value, key: &Value) -> Option<bool> {
+    let set = receiver.as_set()?;
+    let probe = pyrust_core::ValueKeyRef::try_new(key)?;
+    if set.contains(&probe) {
+        return Some(true);
+    }
+    (!pure_value_probe_may_cross_representation(&set, key)).then_some(false)
+}
+
 impl Interpreter {
     /// Look up a key in a dict using Python hash/equality semantics.
     ///
@@ -292,12 +342,7 @@ impl Interpreter {
                 let dict = receiver
                     .as_dict()
                     .ok_or_else(|| PyError::runtime("internal: expected dict".to_string()))?;
-                if !dict.may_have_dynamic_key()
-                    || (!matches!(
-                        key.kind(),
-                        ValueKind::Tuple(_) | ValueKind::BuiltinObject { .. }
-                    ) && !dict.may_have_object_key())
-                {
+                if pure_value_dict_probe_is_exact(&dict, key) {
                     return Ok(dict.get_full(&probe).map(|(idx, _, v)| (idx, v.clone())));
                 }
             }

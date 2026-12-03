@@ -451,6 +451,12 @@ fn every_exposed_native_module_namespace_mutation_advances_its_token() {
             .is_ok()
     );
     expect_bump("an unreported (owner) in-place replacement");
+    assert!(namespace.dict_store_pure_key(&Value::string("abs"), &Value::int(19)));
+    expect_bump("the VM's single-borrow d['abs'] = v replacement");
+    assert!(namespace.dict_store_pure_key(&Value::string("newer"), &Value::int(20)));
+    expect_bump("the VM's single-borrow insertion of a new name");
+    assert!(namespace.dict_store_pure_key(&Value::int(9), &Value::int(21)));
+    expect_bump("the VM's single-borrow insertion of a non-string key");
     namespace
         .dict_shift_remove(&PyKey::str_from("fresh"))
         .unwrap();
