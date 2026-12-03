@@ -374,3 +374,139 @@ fn compact_boxed_i64_identity_follows_the_shared_slot() {
     assert_eq!(a.refcount(), 1);
     assert_eq!(a.to_key(), other.to_key());
 }
+
+// ── In-place PyInt64 slot reuse (#3728) ─────────────────────────────────────
+
+#[test]
+fn set_int_reuses_unique_pyint64_slot_without_allocating() {
+    let mut v = Value::int(1 << 50);
+    assert!(is_compact_boxed_i64(&v));
+    let original_id = v.value_id();
+    let allocs_before = crate::pool::pool_opaque_alloc_count();
+
+    for next in [
+        (1 << 50) + 1,
+        (1 << 50) + 123_456_789,
+        -(1 << 55),
+        (1 << 47),
+        -(1 << 47) - 1,
+        i64::MAX,
+        i64::MIN,
+    ] {
+        v.set_int(next);
+        assert!(is_compact_boxed_i64(&v));
+        assert_eq!(v.as_int(), Some(next));
+        assert_eq!(v.value_id(), original_id, "must reuse the same slot");
+        assert_eq!(v.refcount(), 1);
+    }
+
+    assert_eq!(
+        crate::pool::pool_opaque_alloc_count(),
+        allocs_before,
+        "reusing a uniquely owned PyInt64 slot must allocate 0 OpaqueSlots"
+    );
+}
+
+#[test]
+fn set_int_never_mutates_aliased_pyint64() {
+    let mut a = Value::int(1 << 50);
+    let alias = a.clone();
+    assert_eq!(a.refcount(), 2);
+
+    a.set_int((1 << 50) + 1);
+    assert_eq!(alias.as_int(), Some(1 << 50));
+    assert_eq!(a.as_int(), Some((1 << 50) + 1));
+    assert!(!a.is_identical_to(&alias));
+    assert_eq!(a.refcount(), 1);
+    assert_eq!(alias.refcount(), 1);
+
+    // Once `a` owns its fresh slot uniquely, subsequent writes reuse it without
+    // touching `alias`.
+    let fresh_id = a.value_id();
+    let allocs_before = crate::pool::pool_opaque_alloc_count();
+    a.set_int((1 << 50) + 2);
+    assert_eq!(a.as_int(), Some((1 << 50) + 2));
+    assert_eq!(alias.as_int(), Some(1 << 50));
+    assert_eq!(a.value_id(), fresh_id);
+    assert_eq!(crate::pool::pool_opaque_alloc_count(), allocs_before);
+}
+
+#[test]
+fn set_int_respects_weak_value_cache_and_weak_opaque_slot() {
+    // WeakValueCache stores PyInt64 as Kind::Owned(value.clone()), bumping
+    // strong count to 2 so `set_int` must allocate rather than corrupt the cache.
+    let mut cached = Value::int(1 << 51);
+    let cache = super::WeakValueCache::new(&cached).expect("PyInt64 is cacheable");
+    assert_eq!(cached.refcount(), 2);
+    cached.set_int((1 << 51) + 99);
+    assert_eq!(
+        cache.upgrade().and_then(|v| v.as_int()),
+        Some(1 << 51),
+        "WeakValueCache entry must not be mutated"
+    );
+    assert_eq!(cached.as_int(), Some((1 << 51) + 99));
+
+    // Even if a WeakOpaqueSlot ever exists with strong == 1 && weak == 2,
+    // `set_int` must NOT reuse the slot in place so the weak handle observes
+    // death rather than a mutated value.
+    let mut weak_target = Value::int(1 << 52);
+    let weak_slot =
+        super::WeakOpaqueSlot::downgrade(&weak_target).expect("opaque slot is downgradeable");
+    assert_eq!(weak_target.refcount(), 1);
+    weak_target.set_int((1 << 52) + 77);
+    assert!(
+        weak_slot.upgrade().is_none(),
+        "old slot with active weak handle must be dropped, not mutated in place"
+    );
+    assert_eq!(weak_target.as_int(), Some((1 << 52) + 77));
+}
+
+#[test]
+fn set_int_handles_all_tier_and_type_transitions() {
+    use num_bigint::BigInt;
+    const MAX_I48: i64 = (1 << 47) - 1;
+    const MIN_I48: i64 = -(1 << 47);
+
+    // unset -> PyInt64 and unset -> inline i48
+    let mut from_unset_boxed = Value::unset();
+    from_unset_boxed.set_int(MAX_I48 + 1);
+    assert!(is_compact_boxed_i64(&from_unset_boxed));
+    assert_eq!(from_unset_boxed.as_int(), Some(MAX_I48 + 1));
+
+    let mut from_unset_inline = Value::unset();
+    from_unset_inline.set_int(42);
+    assert_eq!(from_unset_inline.as_inline_int(), Some(42));
+
+    // inline i48 -> PyInt64 -> inline i48 (both positive and negative edges)
+    let mut v = Value::int(MAX_I48);
+    assert_eq!(v.as_inline_int(), Some(MAX_I48));
+    v.set_int(MAX_I48 + 1);
+    assert!(is_compact_boxed_i64(&v));
+    assert_eq!(v.as_int(), Some(MAX_I48 + 1));
+    v.set_int(MAX_I48);
+    assert_eq!(v.as_inline_int(), Some(MAX_I48));
+    assert!(!is_compact_boxed_i64(&v));
+
+    v.set_int(MIN_I48 - 1);
+    assert!(is_compact_boxed_i64(&v));
+    assert_eq!(v.as_int(), Some(MIN_I48 - 1));
+    v.set_int(MIN_I48);
+    assert_eq!(v.as_inline_int(), Some(MIN_I48));
+    assert!(!is_compact_boxed_i64(&v));
+
+    // Non-PyInt64 opaque (BigInt, Dict) and heap str -> PyInt64
+    let mut from_bigint = Value::bigint(BigInt::from(i64::MAX) + BigInt::from(10));
+    from_bigint.set_int(1 << 53);
+    assert!(is_compact_boxed_i64(&from_bigint));
+    assert_eq!(from_bigint.as_int(), Some(1 << 53));
+
+    let mut from_dict = Value::dict(super::PyDict::default());
+    from_dict.set_int(-(1 << 53));
+    assert!(is_compact_boxed_i64(&from_dict));
+    assert_eq!(from_dict.as_int(), Some(-(1 << 53)));
+
+    let mut from_str = Value::string("a heap-allocated string longer than inline SSO");
+    from_str.set_int(1 << 54);
+    assert!(is_compact_boxed_i64(&from_str));
+    assert_eq!(from_str.as_int(), Some(1 << 54));
+}

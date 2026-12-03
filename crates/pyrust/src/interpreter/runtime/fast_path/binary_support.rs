@@ -54,9 +54,8 @@ impl Interpreter {
     ) -> Result<()> {
         if let (Some(left), Some(right)) =
             (regs[lhs as usize].as_int(), regs[rhs as usize].as_int())
-            && let Some(result) = int_int_fast(left, right, op)
+            && try_store_int_int_fast(&mut regs[dst as usize], left, right, op)
         {
-            regs[dst as usize] = result;
             return Ok(());
         }
         if let Some(result) = num_binop_fast(&regs[lhs as usize], &regs[rhs as usize], op) {
@@ -94,9 +93,8 @@ impl Interpreter {
         num_locals: crate::bytecode::Reg,
     ) -> Result<()> {
         if let (Some(left), Some(right)) = (regs[lhs as usize].as_int(), constant.as_int())
-            && let Some(result) = int_int_fast(left, right, op)
+            && try_store_int_int_fast(&mut regs[dst as usize], left, right, op)
         {
-            regs[dst as usize] = result;
             return Ok(());
         }
         if let Some(result) = num_binop_fast(&regs[lhs as usize], constant, op) {
@@ -137,9 +135,8 @@ impl Interpreter {
     ) -> Result<()> {
         let right_int = immediate as i64;
         if let Some(left) = regs[lhs as usize].as_int()
-            && let Some(result) = int_int_fast(left, right_int, op)
+            && try_store_int_int_fast(&mut regs[dst as usize], left, right_int, op)
         {
-            regs[dst as usize] = result;
             return Ok(());
         }
 
@@ -224,30 +221,35 @@ impl Interpreter {
     }
 }
 
+enum IntFastResult {
+    Int(i64),
+    Value(Value),
+}
+
 #[inline(always)]
-fn int_int_fast(a: i64, b: i64, op: BinaryOp) -> Option<Value> {
+fn int_int_fast_raw(a: i64, b: i64, op: BinaryOp) -> Option<IntFastResult> {
     match op {
-        BinaryOp::Add => a.checked_add(b).map(Value::int),
-        BinaryOp::Sub => a.checked_sub(b).map(Value::int),
-        BinaryOp::Mul => a.checked_mul(b).map(Value::int),
+        BinaryOp::Add => a.checked_add(b).map(IntFastResult::Int),
+        BinaryOp::Sub => a.checked_sub(b).map(IntFastResult::Int),
+        BinaryOp::Mul => a.checked_mul(b).map(IntFastResult::Int),
         // `%` / `//`: `None` on `b == 0` (ZeroDivisionError) and on the sole
         // `i64::MIN // -1` overflow — eval_binary handles those. Every other
         // case matches `nb_mod` / `nb_floordiv`'s int-int arm exactly.
-        BinaryOp::Mod => (b != 0).then(|| Value::int(py_mod_i64(a, b))),
+        BinaryOp::Mod => (b != 0).then(|| IntFastResult::Int(py_mod_i64(a, b))),
         BinaryOp::FloorDiv => (b != 0)
             .then(|| py_mod_i64(a, b))
             .and_then(|m| a.checked_sub(m)?.checked_div(b))
-            .map(Value::int),
+            .map(IntFastResult::Int),
         // `/` → float. Inline only when both operands are exactly f64-representable
         // (`|n| < 2^53`): IEEE division is then correctly rounded and byte-exact
         // with CPython. `b == 0` and larger magnitudes fall through to `nb_div`
         // for the ZeroDivisionError / exact bigint divider (#1923), matching its
         // int-int fast branch exactly.
         BinaryOp::Div => (b != 0 && a.unsigned_abs() < (1 << 53) && b.unsigned_abs() < (1 << 53))
-            .then(|| Value::float(a as f64 / b as f64)),
-        BinaryOp::BitAnd => Some(Value::int(a & b)),
-        BinaryOp::BitOr => Some(Value::int(a | b)),
-        BinaryOp::BitXor => Some(Value::int(a ^ b)),
+            .then(|| IntFastResult::Value(Value::float(a as f64 / b as f64))),
+        BinaryOp::BitAnd => Some(IntFastResult::Int(a & b)),
+        BinaryOp::BitOr => Some(IntFastResult::Int(a | b)),
+        BinaryOp::BitXor => Some(IntFastResult::Int(a ^ b)),
         BinaryOp::LShift => {
             if b < 0 {
                 // Negative shift → ValueError; fall through to eval_binary.
@@ -262,7 +264,7 @@ fn int_int_fast(a: i64, b: i64, op: BinaryOp) -> Option<Value> {
                 // value no significant bits were lost and the result fits i64.
                 let r = a.wrapping_shl(n);
                 if r.wrapping_shr(n) == a {
-                    Some(Value::int(r))
+                    Some(IntFastResult::Int(r))
                 } else {
                     // Overflow: fall through for BigInt promotion.
                     None
@@ -276,18 +278,41 @@ fn int_int_fast(a: i64, b: i64, op: BinaryOp) -> Option<Value> {
             } else if b >= 64 {
                 // Saturate to sign bit (0 for non-negative, -1 for negative).
                 // This is safe to handle here without BigInt.
-                Some(Value::int(if a < 0 { -1 } else { 0 }))
+                Some(IntFastResult::Int(if a < 0 { -1 } else { 0 }))
             } else {
-                Some(Value::int(a >> b))
+                Some(IntFastResult::Int(a >> b))
             }
         }
-        BinaryOp::Eq => Some(Value::bool_(a == b)),
-        BinaryOp::Ne => Some(Value::bool_(a != b)),
-        BinaryOp::Lt => Some(Value::bool_(a < b)),
-        BinaryOp::Le => Some(Value::bool_(a <= b)),
-        BinaryOp::Gt => Some(Value::bool_(a > b)),
-        BinaryOp::Ge => Some(Value::bool_(a >= b)),
+        BinaryOp::Eq => Some(IntFastResult::Value(Value::bool_(a == b))),
+        BinaryOp::Ne => Some(IntFastResult::Value(Value::bool_(a != b))),
+        BinaryOp::Lt => Some(IntFastResult::Value(Value::bool_(a < b))),
+        BinaryOp::Le => Some(IntFastResult::Value(Value::bool_(a <= b))),
+        BinaryOp::Gt => Some(IntFastResult::Value(Value::bool_(a > b))),
+        BinaryOp::Ge => Some(IntFastResult::Value(Value::bool_(a >= b))),
         _ => None,
+    }
+}
+
+#[inline(always)]
+fn int_int_fast(a: i64, b: i64, op: BinaryOp) -> Option<Value> {
+    match int_int_fast_raw(a, b, op)? {
+        IntFastResult::Int(n) => Some(Value::int(n)),
+        IntFastResult::Value(v) => Some(v),
+    }
+}
+
+#[inline(always)]
+fn try_store_int_int_fast(dst: &mut Value, a: i64, b: i64, op: BinaryOp) -> bool {
+    match int_int_fast_raw(a, b, op) {
+        Some(IntFastResult::Int(n)) => {
+            dst.set_int(n);
+            true
+        }
+        Some(IntFastResult::Value(v)) => {
+            *dst = v;
+            true
+        }
+        None => false,
     }
 }
 
