@@ -496,6 +496,7 @@ impl Interpreter {
                     cmp_jump!(*var, *op, *stop, false, *offset);
                 }
                 Insn::JumpIfNotInt(..)
+                | Insn::JumpIfNotSeq(..)
                 | Insn::JumpIfIterNotIntRange(..)
                 | Insn::JumpIfIterNotIntRangeExact(..)
                 | Insn::JumpIfIterNotIndexedSeq(..)

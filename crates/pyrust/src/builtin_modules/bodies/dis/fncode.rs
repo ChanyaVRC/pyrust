@@ -159,6 +159,7 @@ pub(super) fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::CmpJumpIfFalseConst(_, _, _, k)
         | Insn::CmpJumpIfTrueConst(_, _, _, k)
         | Insn::JumpIfNotInt(_, k)
+        | Insn::JumpIfNotSeq(_, k)
         | Insn::CountCmpJumpTrue(_, _, _, _, k)
         | Insn::CountCmpJumpFalse(_, _, _, _, k)
         | Insn::JumpIfIterNotIntRange(_, k)
@@ -589,6 +590,16 @@ pub(super) fn decode_insn(
             DecodedInsn {
                 opname: "JUMP_IF_NOT_INT",
                 opcode: 38,
+                arg: Some(i64::from(*off)),
+                argval: Value::int(t),
+                argrepr: format!("r{reg} -> to {t}"),
+            }
+        }
+        Insn::JumpIfNotSeq(reg, off) => {
+            let (t, _) = target(i64::from(*off));
+            DecodedInsn {
+                opname: "JUMP_IF_NOT_SEQ",
+                opcode: 115,
                 arg: Some(i64::from(*off)),
                 argval: Value::int(t),
                 argrepr: format!("r{reg} -> to {t}"),

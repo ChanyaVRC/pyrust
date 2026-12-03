@@ -185,6 +185,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | CmpJumpIfFalseConst(..)
         | CmpJumpIfTrueConst(..)
         | JumpIfNotInt(..)
+        | JumpIfNotSeq(..)
         | JumpIfNotBuiltinLen(..)
         | Return(..)
         | ReturnNone

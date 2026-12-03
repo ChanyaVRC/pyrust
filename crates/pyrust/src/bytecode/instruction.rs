@@ -532,6 +532,15 @@ pub enum Insn {
     /// original in-place loop unchanged, so the guard never changes Python
     /// semantics.
     JumpIfNotInt(Reg, i32),
+    /// Jump when R[reg] is not an exact built-in `list` or `tuple`.
+    ///
+    /// Emitted only by the optimizer's int-loop versioning pass as the entry
+    /// guard for an out-of-line loop copy that rewrites `GetItem` to
+    /// `GetItemSeqIntOrExit`: checking the invariant subscript base once at
+    /// loop entry prevents `dict`s, custom mappings, `bytes`/`str`, and
+    /// `list`/`tuple` subclasses with custom `__getitem__` from entering the
+    /// fast copy and side-exiting on every iteration (#3729).
+    JumpIfNotSeq(Reg, i32),
     /// Fused counted-loop back-edge: R[var] = R[var] + imm, then jump when
     /// `R[var] op R[stop]` is true.
     ///

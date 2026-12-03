@@ -14,6 +14,7 @@ fn insn_is_back_edge(insn: &Insn) -> bool {
         | Insn::CmpJumpIfFalseConst(_, _, _, k)
         | Insn::CmpJumpIfTrueConst(_, _, _, k)
         | Insn::JumpIfNotInt(_, k)
+        | Insn::JumpIfNotSeq(_, k)
         | Insn::JumpIfIterNotIntRange(_, k)
         | Insn::JumpIfIterNotIndexedSeq(_, k)
         | Insn::JumpIfIterNotPairCursor(_, k)

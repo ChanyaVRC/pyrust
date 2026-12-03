@@ -24,7 +24,8 @@
 //   closed-form copy guarded by `JumpIfIterNotIntRangeExact`.
 // - `while i < len(seq):` headers guarded by `JumpIfNotBuiltinLen` +
 //   `LenSeqOrExit` with `CountCmpJump*` latch fusion.
-// - Canonical sequence subscripts lowered to `GetItemSeqIntOrExit` side exits.
+// - Canonical sequence subscripts lowered to `GetItemSeqIntOrExit` side exits
+//   with `JumpIfNotSeq` entry guards on invariant base registers (#3729).
 
 const INT_LOOP_MAX_REGION: usize = 48;
 const INT_LOOP_MAX_GUARDS: usize = 8;
@@ -327,6 +328,12 @@ struct IntLoopCandidate {
     head: usize,
     back: usize,
     guards: Vec<Reg>,
+    /// Invariant subscript base registers guarded once at loop entry with
+    /// `JumpIfNotSeq` ahead of the variant chain so non-sequence containers
+    /// (dicts, custom mappings, sequence subclasses) divert directly to the
+    /// unversioned loop without per-iteration `GetItemSeqIntOrExit` side exits
+    /// (#3729).
+    seq_guards: Vec<Reg>,
     /// Deferred syncs the exit stubs publish, in first-write order.  A sync
     /// the region reads from a scratch copy source is published from the fast
     /// local it was copied into (see `stub_sync_sources`).
@@ -352,11 +359,15 @@ struct IntLoopCandidate {
 }
 
 impl IntLoopCandidate {
+    /// Instructions each variant's guard chain contributes (after any shared
+    /// sequence-base guards).
+    fn per_variant_guard_len(&self) -> usize {
+        self.shape_guard_len() + self.guards.len() + usize::from(self.const_fuse.is_some()) + 1
+    }
+
     /// Instructions the guard block contributes ahead of the original head.
     fn guard_block_len(&self) -> usize {
-        let per_variant =
-            self.shape_guard_len() + self.guards.len() + usize::from(self.const_fuse.is_some()) + 1;
-        self.variants.len() * per_variant
+        self.seq_guards.len() + self.variants.len() * self.per_variant_guard_len()
     }
 
     /// Guard-block instructions the candidate's *shape* contributes, ahead
@@ -523,6 +534,7 @@ fn replace_jump_offset(insn: Insn, off: i32) -> Insn {
         JumpIfFalse(r, _) => JumpIfFalse(r, off),
         JumpIfTrue(r, _) => JumpIfTrue(r, off),
         JumpIfNotInt(r, _) => JumpIfNotInt(r, off),
+        JumpIfNotSeq(r, _) => JumpIfNotSeq(r, off),
         JumpIfIterNotIntRange(s2, _) => JumpIfIterNotIntRange(s2, off),
         JumpIfIterNotIndexedSeq(s2, _) => JumpIfIterNotIndexedSeq(s2, off),
         JumpIfIterNotPairCursor(s2, _) => JumpIfIterNotPairCursor(s2, off),

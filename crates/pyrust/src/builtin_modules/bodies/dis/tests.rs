@@ -256,3 +256,29 @@ fn raw_bytecode_offsets_follow_inline_caches() {
     let opargs = super::bytecode::all_opargs(&mut interp, &value).expect("unpack");
     assert_eq!(opargs, vec![(116, Some(1)), (114, Some(0)), (83, None)]);
 }
+
+#[test]
+fn dis_renders_jump_if_not_seq_entry_guard() {
+    run(r#"
+import dis
+
+src = (
+    "d = {0: 1, 1: 2}\n"
+    "total = 0\n"
+    "for i in range(2):\n"
+    "    total += d[i]\n"
+)
+code = compile(src, "<seq_guard>", "exec")
+ins = list(dis.get_instructions(code))
+by_off = {i.offset: i for i in ins}
+seq_guards = [i for i in ins if i.opname == "JUMP_IF_NOT_SEQ"]
+assert len(seq_guards) == 1, [i.opname for i in ins]
+g = seq_guards[0]
+assert g.argval in by_off, (g, sorted(by_off))
+assert by_off[g.argval].is_jump_target, by_off[g.argval]
+assert by_off[g.argval].opname == "FOR_ITER", by_off[g.argval]
+assert "-> to " in g.argrepr, g.argrepr
+range_guards = [i for i in ins if i.opname == "JUMP_IF_ITER_NOT_INT_RANGE"]
+assert len(range_guards) == 1 and g.offset < range_guards[0].offset, (g, range_guards)
+"#);
+}

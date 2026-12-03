@@ -67,6 +67,7 @@ pub(crate) fn rewrite_offsets_with(
         MatchExcept(r, k) => MatchExcept(r, fix(k)),
         MatchExceptStar(desc, k) => MatchExceptStar(desc, fix(k)),
         JumpIfNotInt(r, k) => JumpIfNotInt(r, fix(k)),
+        JumpIfNotSeq(r, k) => JumpIfNotSeq(r, fix(k)),
         JumpIfIterNotIntRange(s, k) => JumpIfIterNotIntRange(s, fix(k)),
         JumpIfIterNotIndexedSeq(s, k) => JumpIfIterNotIndexedSeq(s, fix(k)),
         JumpIfIterNotPairCursor(s, k) => JumpIfIterNotPairCursor(s, fix(k)),

@@ -183,6 +183,7 @@ macro_rules! dispatch_insn_operands {
             | SyncModuleGlobal(..)
             // Late-stage guard opcodes never enter MIR.
             | JumpIfNotInt(..)
+            | JumpIfNotSeq(..)
             | JumpIfIterNotIntRange(..)
             | JumpIfIterNotIndexedSeq(..)
             | JumpIfIterNotPairCursor(..)
