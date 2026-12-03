@@ -7,9 +7,10 @@ pub(super) fn try_scalar_truthiness_fast(value: &Value) -> Option<bool> {
 
 /// Truth value of the fused `left <op> right` for a `CmpJumpIf*` test, when it
 /// is decidable without protocol dispatch: int-int comparison / bitwise /
-/// arithmetic (see `int_cmp`), or float / mixed int-float `+ - * %`, whose
-/// result is truth-tested as `!= 0.0`.  Everything else (including any
-/// operand pair that could raise) returns `None` for the slow path.
+/// arithmetic (see `int_cmp`), float / mixed int-float `+ - * %`, whose
+/// result is truth-tested as `!= 0.0`, or `in` / `not in` an exact dict or
+/// set.  Everything else (including any operand pair that could raise)
+/// returns `None` for the slow path.
 #[inline]
 pub(super) fn try_integer_compare_fast(left: &Value, right: &Value, op: BinaryOp) -> Option<bool> {
     if let Some(a) = left.as_int()
@@ -17,19 +18,26 @@ pub(super) fn try_integer_compare_fast(left: &Value, right: &Value, op: BinaryOp
     {
         return int_cmp(a, b, op);
     }
-    try_float_arith_truthiness(left, right, op)
+    try_non_int_compare_fast(left, right, op)
 }
 
-/// Float / mixed-numeric arithmetic result's truthiness for the fused jump.
-/// `bool(float)` is `x != 0.0` (NaN is truthy, `-0.0` falsy), and the produced
-/// value is a plain float, so no user code can run.
+/// Fused-jump tests past the int-int case that still run no Python code:
+/// membership in an exact dict or set (#3722), and the truthiness of a float /
+/// mixed-numeric arithmetic result (`bool(float)` is `x != 0.0`: NaN is
+/// truthy, `-0.0` falsy; the produced value is a plain float).
 #[inline(never)]
-fn try_float_arith_truthiness(left: &Value, right: &Value, op: BinaryOp) -> Option<bool> {
+fn try_non_int_compare_fast(left: &Value, right: &Value, op: BinaryOp) -> Option<bool> {
     if left.is_unset() || right.is_unset() {
         return None;
     }
-    let result = num_binop_fast(left, right, op)?;
-    result.is_float().then(|| result.as_float_raw() != 0.0)
+    match op {
+        BinaryOp::In => try_exact_membership(left, right),
+        BinaryOp::NotIn => try_exact_membership(left, right).map(|found| !found),
+        _ => {
+            let result = num_binop_fast(left, right, op)?;
+            result.is_float().then(|| result.as_float_raw() != 0.0)
+        }
+    }
 }
 
 #[inline]

@@ -283,21 +283,34 @@ impl Interpreter {
         idx: crate::bytecode::Reg,
         val: crate::bytecode::Reg,
     ) -> Result<()> {
-        if let Some(raw_i) = regs[idx as usize].as_int() {
-            if let Some(len) = regs[obj as usize].list_len() {
-                let j = if raw_i < 0 { raw_i + len as i64 } else { raw_i };
-                if j >= 0 && (j as usize) < len {
-                    let v = regs[val as usize].clone();
-                    regs[obj as usize].list_with_mut(|items| {
-                        items[j as usize] = v;
-                    });
-                } else {
-                    return Err(pyrust_core::index_err!(
-                        "list assignment index out of range"
-                    ));
-                }
-                return Ok(());
+        let int_key = regs[idx as usize].as_int();
+        if let Some(raw_i) = int_key
+            && let Some(len) = regs[obj as usize].list_len()
+        {
+            let j = if raw_i < 0 { raw_i + len as i64 } else { raw_i };
+            if j >= 0 && (j as usize) < len {
+                let v = regs[val as usize].clone();
+                regs[obj as usize].list_with_mut(|items| {
+                    items[j as usize] = v;
+                });
+            } else {
+                return Err(pyrust_core::index_err!(
+                    "list assignment index out of range"
+                ));
             }
+            return Ok(());
+        }
+        // Exact dict with a key whose store cannot run Python code (#3722):
+        // one borrow, no register clones.  Tested after the list store so
+        // `list[i] = v` pays nothing for it.
+        if try_exact_dict_set_item(
+            &regs[obj as usize],
+            &regs[idx as usize],
+            &regs[val as usize],
+        ) {
+            return Ok(());
+        }
+        if let Some(raw_i) = int_key {
             // Fast path for `dict[int] = val` (#2924): skips `value_to_pykey`,
             // `ValueKind` dispatch, and cloning the dict `Rc` when no object
             // key hash candidate forces user `__eq__`.

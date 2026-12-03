@@ -29,6 +29,62 @@ pub(super) fn list_reserve_hint(src: &Value) -> usize {
     }
 }
 
+/// `GetItem` on an exact `dict` whose lookup cannot run Python code (#3722):
+/// a pure key (no user `__hash__`/`__eq__`, no nested object) and no stored
+/// key of another representation that could compare equal to it.
+///
+/// Reads both registers in place: the receiver is neither cloned nor
+/// re-decoded, and the key probes the table without building a `PyKey`.
+/// Returns the stored value on a hit. A miss, an unset register, a dict
+/// subclass (a `PyInstance`), or a key needing Python equality returns
+/// `None`, and the generic subscript path owns the `KeyError` (raised with
+/// the original key object), `__missing__`, and the diagnostics.
+///
+/// Every other receiver (list, tuple, instance, unset) is rejected by one
+/// inline tag test (`is_dict` is false for an unset slot) before any call.
+#[inline(always)]
+pub(super) fn try_exact_dict_get_item(receiver: &Value, key: &Value) -> Option<Value> {
+    if !receiver.is_dict() || key.is_unset() {
+        return None;
+    }
+    exact_dict_pure_key_probe(receiver, key, |hit| hit.cloned()).flatten()
+}
+
+/// `SetItem` on an exact `dict` whose store cannot run Python code (#3722):
+/// see [`Value::dict_store_pure_key`]. Returns `false`, having changed
+/// nothing, for every other shape so the generic store path runs.
+///
+/// Only the receiver tag test is inline; the store itself stays out of line
+/// so the set-item entry keeps its generic shape for every other receiver.
+#[inline(always)]
+pub(super) fn try_exact_dict_set_item(receiver: &Value, key: &Value, value: &Value) -> bool {
+    receiver.is_dict() && store_exact_dict_item(receiver, key, value)
+}
+
+#[inline(never)]
+fn store_exact_dict_item(receiver: &Value, key: &Value, value: &Value) -> bool {
+    !key.is_unset() && !value.is_unset() && receiver.dict_store_pure_key(key, value)
+}
+
+/// `item in container` for an exact `dict` or `set` container answered by
+/// one native probe (#3722). `None` for every other container (including
+/// subclasses, which may override `__contains__`), for an item whose
+/// `__hash__`/`__eq__` is Python code, and for a container that may hold a
+/// Python-equal key of another representation.
+#[inline(always)]
+pub(super) fn try_exact_membership(item: &Value, container: &Value) -> Option<bool> {
+    if item.is_unset() {
+        return None;
+    }
+    if container.is_dict() {
+        return exact_dict_pure_key_probe(container, item, |hit| hit.is_some());
+    }
+    if container.is_set() {
+        return exact_set_pure_key_contains(container, item);
+    }
+    None
+}
+
 /// Upper bound on the entries a `BuildDictReserve` pre-allocates (~4M entries).
 ///
 /// A dict comprehension over a huge lazy source (`range(10**12)`) may raise

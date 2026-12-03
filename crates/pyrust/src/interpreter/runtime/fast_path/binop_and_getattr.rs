@@ -101,6 +101,15 @@ impl Interpreter {
         num_locals: crate::bytecode::Reg,
     ) -> Result<Option<Rc<UserFunction>>> {
         use crate::bytecode::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry};
+        // `item in d` / `item in s` on an exact dict or set (#3722): one
+        // native probe, no operand clones. The site's cache state is left
+        // as is, since membership never specializes.
+        if let BinaryOp::In | BinaryOp::NotIn = op
+            && let Some(found) = try_exact_membership(&regs[lhs as usize], &regs[rhs as usize])
+        {
+            regs[dst as usize] = Value::bool_(found == matches!(op, BinaryOp::In));
+            return Ok(None);
+        }
         // User-class operator dunder cache (#3572): a hit is handed back to
         // the dispatch loop, which runs it on the call trampoline.
         if regs[lhs as usize]
