@@ -56,8 +56,9 @@ fn emit_int_loop_guards_and_main(
                 ci += 1;
             }
             placement[i] = i + shift;
-            // Jumps to a versioned head divert through its guard block; the
-            // guard-fail edges below jump to `placement[head]` directly.
+            // External jumps to a versioned head divert through its guard block;
+            // guard-fail edges and internal slow-loop back-edges jump to
+            // `placement[head]` directly (#3732).
             jump_target[i] = guard_start.unwrap_or(i + shift);
         }
     }
@@ -145,7 +146,21 @@ fn emit_int_loop_guards_and_main(
                 guard_jump_patches.push(patches);
                 ci += 1;
             }
-            let remapped = rewrite_offsets_with(insn.clone(), i, &placement, &jump_target);
+            // Internal back-edges and `continue`s inside the unversioned loop
+            // (`head..=back`) targeting their own `head` bypass the entry guard
+            // block so a permanently failing guard is not re-executed on every
+            // iteration — and so `pass_rotate_for_loops` can rotate the slow
+            // `ForIter` back-edge into `ForIterBack` (#3732).  External entries
+            // and jumps to a *different* candidate's head still route through
+            // `jump_target`.
+            let remapped = if ci > 0
+                && i <= candidates[ci - 1].back
+                && int_loop_target(i, insn) == Some(candidates[ci - 1].head)
+            {
+                rewrite_offsets_with(insn.clone(), i, &placement, &placement)
+            } else {
+                rewrite_offsets_with(insn.clone(), i, &placement, &jump_target)
+            };
             if int_loop_target(i, insn) == Some(n) {
                 past_end_patches.push(out.len());
             }

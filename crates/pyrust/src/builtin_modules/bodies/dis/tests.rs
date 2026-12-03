@@ -282,3 +282,31 @@ range_guards = [i for i in ins if i.opname == "JUMP_IF_ITER_NOT_INT_RANGE"]
 assert len(range_guards) == 1 and g.offset < range_guards[0].offset, (g, range_guards)
 "#);
 }
+
+#[test]
+fn dis_shows_unversioned_fallback_backedge_bypasses_guard_chain() {
+    run(r#"
+import dis
+
+src = (
+    "xs = [1.0, 2.0, 3.0]\n"
+    "total = 0.0\n"
+    "for x in xs:\n"
+    "    total += x\n"
+)
+code = compile(src, "<no_rerun_guards>", "exec")
+ins = list(dis.get_instructions(code))
+by_off = {i.offset: i for i in ins}
+range_guard = next(i for i in ins if i.opname == "JUMP_IF_ITER_NOT_INT_RANGE")
+# First FOR_ITER after the guard chain is the unversioned fallback loop header.
+slow_for = next(i for i in ins if i.offset > range_guard.offset and i.opname == "FOR_ITER")
+slow_exit_off = slow_for.argval
+# The fallback loop closes with FOR_ITER_BACK targeting slow_for.offset + 2,
+# never jumping back to range_guard.offset.
+slow_back = by_off[slow_exit_off - 2]
+assert slow_back.opname == "FOR_ITER_BACK", (slow_for, slow_back, ins)
+assert slow_back.argval == slow_for.offset + 2, (slow_for, slow_back)
+assert slow_back.argval > range_guard.offset, (range_guard, slow_back)
+assert not range_guard.is_jump_target, (range_guard, ins)
+"#);
+}

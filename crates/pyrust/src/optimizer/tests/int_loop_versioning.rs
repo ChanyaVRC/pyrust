@@ -24,6 +24,7 @@ fn jump_target(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::CountCmpJumpTrue(_, _, _, _, offset)
         | Insn::CountCmpJumpFalse(_, _, _, _, offset)
         | Insn::ForIter(_, _, offset)
+        | Insn::ForIterBack(_, _, offset)
         | Insn::SetupExcept(offset)
         | Insn::MatchExcept(_, offset)
         | Insn::MatchExceptStar(_, offset)
@@ -3177,5 +3178,289 @@ fn len_header_and_while_subscript_loops_emit_jump_if_not_seq() {
         seq_pc < len_pc,
         "JumpIfNotSeq must run before LenSeqOrExit so bytes/dict bail immediately: {:?}",
         len_code.insns
+    );
+}
+
+#[test]
+fn unversioned_for_loop_backedge_bypasses_guard_chain_and_rotates() {
+    // Raw versioning pass: the unversioned `ForIter` loop's back-edge must
+    // jump directly to `placement[head]` (`ForIter`), not back to `0`
+    // (the entry guard chain) (#3732).
+    let input = vec![
+        Insn::ForIter(0, 0, 4),
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 0),
+        Insn::SyncModuleGlobal(1, 1),
+        Insn::Jump(-5),
+        Insn::ReturnNone,
+    ];
+    let res = versioned(input, &[]);
+    let main = &res.insns[..res.source_prefix_len];
+    let slow_for_pc = main
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(..)))
+        .expect("main stream must retain the unversioned ForIter");
+    assert!(
+        slow_for_pc > 0,
+        "entry guard block must precede the unversioned ForIter: {main:?}"
+    );
+    let slow_back_pc = slow_for_pc + 4;
+    assert_eq!(
+        jump_target(slow_back_pc, &main[slow_back_pc]),
+        Some(slow_for_pc),
+        "slow ForIter back-edge must jump directly to ForIter, bypassing guards: {main:?}"
+    );
+
+    // Full optimization pipeline (including `pass_rotate_for_loops`): once the
+    // back-edge targets `ForIter`, the unversioned fallback loop rotates to
+    // `ForIterBack` and never re-enters the guard chain.
+    let code = optimize(compile_fn(
+        "xs = [1.0, 2.0, 3.0]\ntotal = 0.0\nfor x in xs:\n    total += x\n",
+    ));
+    let insns = &code.insns;
+    let first_guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotIntRange(..)))
+        .expect("module float sum loop must still emit versioning guards");
+    let slow_for = insns[first_guard..]
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(..)))
+        .map(|rel| first_guard + rel)
+        .expect("unversioned ForIter must follow the guard chain");
+    let slow_exit = jump_target(slow_for, &insns[slow_for]).expect("slow ForIter exit");
+    let slow_back = slow_exit - 1;
+    assert!(
+        matches!(insns[slow_back], Insn::ForIterBack(_, _, _)),
+        "unversioned fallback back-edge must rotate to ForIterBack (pc={slow_back}): {insns:?}"
+    );
+    assert_eq!(
+        jump_target(slow_back, &insns[slow_back]),
+        Some(slow_for + 1),
+        "rotated fallback ForIterBack must jump to slow body start, not guard chain: {insns:?}"
+    );
+}
+
+#[test]
+fn unversioned_for_continue_and_dict_subscript_bypass_guard_chain() {
+    // Module-scope `for` loop with `continue`: neither the `continue` edge nor
+    // the back-edge may jump back into the guard block (#3732).  Pre-bind `x`
+    // so sync-deferral accepts the branching body.
+    let cont_code = optimize(compile_fn(
+        "xs = [0.0, 1.0, 2.0]\nx = 0\ntotal = 0.0\nfor x in xs:\n    if x == 0:\n        continue\n    total += x\n",
+    ));
+    let insns = &cont_code.insns;
+    let first_guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotIntRange(..)))
+        .expect("branching for loop must emit range entry guard");
+    let slow_for = insns[first_guard..]
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(..)))
+        .map(|rel| first_guard + rel)
+        .expect("unversioned ForIter must follow guard block");
+    let slow_exit = jump_target(slow_for, &insns[slow_for]).expect("slow ForIter exit");
+    for pc in slow_for..slow_exit {
+        if let Some(target) = jump_target(pc, &insns[pc]) {
+            assert!(
+                target >= slow_for,
+                "slow-loop pc {pc} ({:?}) must not re-enter guard block [{}..{}): target={target}, insns={insns:?}",
+                insns[pc],
+                first_guard,
+                slow_for
+            );
+        }
+    }
+    assert!(
+        matches!(insns[slow_exit - 1], Insn::ForIterBack(..)),
+        "slow loop back-edge with continue must still rotate to ForIterBack: {insns:?}"
+    );
+
+    // Module-scope dict subscript loop (#3729 + #3732): failing `JumpIfNotSeq`
+    // enters the slow `ForIter` once, and its rotated `ForIterBack` never
+    // re-executes `JumpIfNotSeq`.
+    let dict_code = optimize(compile_fn(
+        "d = {0: 1, 1: 2, 2: 3}\ntotal = 0\nfor i in range(3):\n    total += d[i]\n",
+    ));
+    let dinsns = &dict_code.insns;
+    let seq_guard = dinsns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfNotSeq(..)))
+        .expect("dict subscript loop must emit JumpIfNotSeq");
+    let slow_for = jump_target(seq_guard, &dinsns[seq_guard]).expect("JumpIfNotSeq fail target");
+    assert!(matches!(dinsns[slow_for], Insn::ForIter(..)));
+    let slow_exit = jump_target(slow_for, &dinsns[slow_for]).expect("slow ForIter exit");
+    let slow_back = slow_exit - 1;
+    assert!(
+        matches!(dinsns[slow_back], Insn::ForIterBack(..)),
+        "dict-subscript fallback loop must rotate to ForIterBack: {dinsns:?}"
+    );
+    assert_eq!(
+        jump_target(slow_back, &dinsns[slow_back]),
+        Some(slow_for + 1),
+        "dict-subscript fallback ForIterBack must bypass JumpIfNotSeq: {dinsns:?}"
+    );
+}
+
+#[test]
+fn unversioned_bottom_tested_len_header_and_inverted_continue_bypass_guard_chain() {
+    // 1. Bottom-tested loop (`while True: body; if c: break`): slow conditional
+    // back-edge must target `placement[head]`, not the entry guard block.
+    let bt_input = vec![
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 0),
+        Insn::SyncModuleGlobal(1, 0),
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(0, 1),
+        Insn::CmpJumpIfFalse(0, BinaryOp::Eq, 2, -5),
+        Insn::ReturnNone,
+    ];
+    let bt_res = versioned(bt_input, &[]);
+    let bt_main = &bt_res.insns[..bt_res.source_prefix_len];
+    let bt_slow_head = bt_main
+        .iter()
+        .position(|insn| matches!(insn, Insn::BinOpInPlace(..)))
+        .expect("slow bottom-tested head");
+    assert!(
+        bt_slow_head > 0,
+        "entry guards must precede slow head: {bt_main:?}"
+    );
+    let bt_slow_back = bt_slow_head + 4;
+    assert_eq!(
+        jump_target(bt_slow_back, &bt_main[bt_slow_back]),
+        Some(bt_slow_head),
+        "bottom-tested slow back-edge must bypass entry guards: {bt_main:?}"
+    );
+
+    // 2. `while i < len(xs):` (`LenHeaderWhile`): slow back-edge must jump to
+    // the original `LoadGlobal len`, not back into the hoisted `JumpIfNotSeq` /
+    // `JumpIfNotInt` / `JumpIfNotBuiltinLen` / `LenSeqOrExit` guard chain.
+    let len_code = optimize(compile_fn(
+        "xs = [1.0, 2.0, 3.0]\ni = 0\ntotal = 0.0\nwhile i < len(xs):\n    total += xs[i]\n    i += 1\n",
+    ));
+    let linsns = &len_code.insns;
+    let len_guard_pc = linsns
+        .iter()
+        .position(|insn| matches!(insn, Insn::LenSeqOrExit(..)))
+        .expect("len-header loop must emit LenSeqOrExit guard");
+    let slow_head =
+        jump_target(len_guard_pc, &linsns[len_guard_pc]).expect("LenSeqOrExit fail target");
+    assert!(
+        matches!(linsns[slow_head], Insn::LoadGlobal(..)),
+        "LenSeqOrExit must deopt to slow LoadGlobal len: {linsns:?}"
+    );
+    let slow_cmp = slow_head + INT_LOOP_LEN_HEADER_TRIPLE;
+    let slow_exit = jump_target(slow_cmp, &linsns[slow_cmp]).expect("slow header exit");
+    let slow_back = slow_exit - 1;
+    assert_eq!(
+        jump_target(slow_back, &linsns[slow_back]),
+        Some(slow_head),
+        "len-header slow back-edge must jump directly to slow LoadGlobal len: {linsns:?}"
+    );
+
+    // 3. Inverted `while` loop with `continue`: slow `continue` must target
+    // `placement[head]` (the slow header test), not the entry guard block.
+    // Pre-bind `r0` ahead of the loop so sync-deferral accepts interior control flow.
+    let inv_input = vec![
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::CmpJumpIfFalse(0, BinaryOp::Lt, 1, 7),
+        Insn::CmpJumpIfFalse(0, BinaryOp::Eq, 2, 3),
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::Jump(-5),
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::CmpJumpIfTrue(0, BinaryOp::Lt, 1, -7),
+        Insn::ReturnNone,
+    ];
+    let inv_res = versioned(inv_input, &[]);
+    let inv_main = &inv_res.insns[..inv_res.source_prefix_len];
+    let inv_slow_head = inv_main
+        .iter()
+        .position(|insn| matches!(insn, Insn::CmpJumpIfFalse(0, BinaryOp::Lt, 1, _)))
+        .expect("slow inverted header");
+    assert!(
+        inv_slow_head > 1,
+        "entry guards must precede slow header after pre-binding sync: {inv_main:?}"
+    );
+    let inv_slow_continue = inv_slow_head + 4;
+    assert_eq!(
+        jump_target(inv_slow_continue, &inv_main[inv_slow_continue]),
+        Some(inv_slow_head),
+        "inverted slow continue must jump to slow header, bypassing guards: {inv_main:?}"
+    );
+}
+
+#[test]
+fn external_entries_and_adjacent_candidates_still_route_through_guard_blocks() {
+    // Layout:
+    //   0: JumpIfFalse(r9 -> 2)         (external jump into candidate 1 head)
+    //   1: LoadConst(r1, 0)
+    //   2..=6: Candidate 1 (`ForIter` loop, exits to candidate 2 head at pc 7)
+    //   7..=11: Candidate 2 (`ForIter` loop, exits to pc 12)
+    //  12: JumpIfTrue(r9 -> 2)          (outer-loop back-edge to candidate 1 head)
+    //  13: ReturnNone
+    let input = vec![
+        Insn::JumpIfFalse(9, 1),
+        Insn::LoadConst(1, 0),
+        Insn::ForIter(0, 0, 4),
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 0),
+        Insn::SyncModuleGlobal(1, 1),
+        Insn::Jump(-5),
+        Insn::ForIter(2, 1, 4),
+        Insn::SyncModuleGlobal(2, 2),
+        Insn::BinOpInPlace(3, 3, BinaryOp::Add, 2),
+        Insn::SyncModuleGlobal(3, 3),
+        Insn::Jump(-5),
+        Insn::JumpIfTrue(9, -11),
+        Insn::ReturnNone,
+    ];
+    let res = versioned(input, &[Value::int(0)]);
+    let main = &res.insns[..res.source_prefix_len];
+
+    // Candidate 1's guard block starts immediately after pc 1, i.e., at pc 2.
+    let cand1_guard_start = 2;
+    assert!(
+        matches!(main[cand1_guard_start], Insn::JumpIfIterNotIntRange(0, _)),
+        "cand1 guard block must start at pc 2: {main:?}"
+    );
+    let cand1_slow_for = main[cand1_guard_start..]
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(0, 0, _)))
+        .map(|rel| cand1_guard_start + rel)
+        .expect("cand1 slow ForIter");
+    let cand1_slow_back = cand1_slow_for + 4;
+    let cand2_guard_start = cand1_slow_back + 1;
+    assert!(
+        matches!(main[cand2_guard_start], Insn::JumpIfIterNotIntRange(1, _)),
+        "cand2 guard block must start right after cand1: {main:?}"
+    );
+    let cand2_slow_for = main[cand2_guard_start..]
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(2, 1, _)))
+        .map(|rel| cand2_guard_start + rel)
+        .expect("cand2 slow ForIter");
+    let cand2_slow_back = cand2_slow_for + 4;
+    let outer_back = cand2_slow_back + 1;
+
+    // External forward jump enters candidate 1 through its guard block.
+    assert_eq!(jump_target(0, &main[0]), Some(cand1_guard_start));
+    // Outer-loop backward jump re-enters candidate 1 through its guard block.
+    assert_eq!(
+        jump_target(outer_back, &main[outer_back]),
+        Some(cand1_guard_start)
+    );
+    // Candidate 1's exit into adjacent Candidate 2 enters through Candidate 2's guard block.
+    assert_eq!(
+        jump_target(cand1_slow_for, &main[cand1_slow_for]),
+        Some(cand2_guard_start)
+    );
+    // Both candidates' internal back-edges bypass their own guard blocks.
+    assert_eq!(
+        jump_target(cand1_slow_back, &main[cand1_slow_back]),
+        Some(cand1_slow_for)
+    );
+    assert_eq!(
+        jump_target(cand2_slow_back, &main[cand2_slow_back]),
+        Some(cand2_slow_for)
     );
 }
