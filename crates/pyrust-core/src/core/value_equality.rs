@@ -38,6 +38,9 @@ impl PartialEq for Value {
             (ValueKind::Str(a), ValueKind::Str(b)) => a == b,
             (ValueKind::None, ValueKind::None) => true,
             (ValueKind::Ellipsis, ValueKind::Ellipsis) => true,
+            // `NotImplemented == NotImplemented`: `object.__eq__` answers by
+            // identity and the sentinel is a singleton.
+            (ValueKind::NotImplemented, ValueKind::NotImplemented) => true,
             // `Ref<T>` doesn't impl `==` directly — deref to compare the
             // underlying containers.  `*a == *b` calls Vec/IndexMap/IndexSet's
             // `PartialEq`, which is what we want.

@@ -450,6 +450,7 @@ fn key_to_value(k: PyKey) -> Value {
         PyKey::Bool(b) => Value::bool_(b),
         PyKey::None => Value::none(),
         PyKey::Ellipsis => Value::ellipsis(),
+        PyKey::NotImplemented => Value::not_implemented(),
         PyKey::FrozenSet(key) => crate::frozenset::frozenset_key(key),
         PyKey::Tuple(items) => Value::tuple(items.into_iter().map(key_to_value).collect()),
         PyKey::Bytes(rc) => Value::bytes((*rc).clone()),

@@ -232,12 +232,12 @@ mod container_protocols {
 mod object_basics {
     use super::{
         ExpandedCallArg, FN_PREFIX, InstanceAttrs, MODULE_NAME, PyError, Rc, Result, Value,
-        ValueKind, class_has_native_builtin_type_ancestor, dir_names,
-        find_immutable_primitive_base, find_mutable_primitive_base, find_scalar_primitive_base,
-        full_type_name_str, getitem_iterator_reduce, hash_value_with_interp, is_getitem_iterator,
-        is_reversed_iterator, lookup_class_attr, native_iterator_class, native_iterator_reduce,
-        reject_keyword_args_expanded, render_value_repr, reversed_iterator_reduce,
-        value_type_name_str,
+        ValueKind, dir_names, find_immutable_primitive_base, find_mutable_primitive_base,
+        find_scalar_primitive_base, full_type_name_str, getitem_iterator_reduce,
+        hash_value_with_interp, is_getitem_iterator, is_reversed_iterator, lookup_class_attr,
+        native_iterator_class, native_iterator_reduce, object_new_type_name,
+        object_new_unsafe_static_base, reject_keyword_args_expanded, render_value_repr,
+        reversed_iterator_reduce, value_type_name_str,
     };
     include!("builtins/object_basics.rs");
 }

@@ -25,6 +25,7 @@ impl Interpreter {
         if attrs.contains_key("__del__") {
             self.arm_finalizers();
         }
+        make_class_check_slots_layout(&attrs, base.as_ref(), &extra_bases)?;
         let slots = make_class_extract_slots(&mut attrs)?;
         let class = Rc::new(RefCell::new(PyClass {
             extra_bases: extra_bases.clone(),
@@ -152,6 +153,36 @@ fn make_class_finalize_attrs(
         .entry("__weakref__".to_string())
         .or_insert_with(Value::none);
     Ok(qualname)
+}
+
+/// CPython's `type_new` refuses a non-empty `__slots__` for a subtype of a
+/// variable-size built-in (`int`, `bytes`, `tuple`, `type`).  The check counts
+/// the raw `__slots__` entries (a lone string is one entry, `__dict__` and
+/// `__weakref__` included) before any slot name is validated.
+fn make_class_check_slots_layout(
+    attrs: &IndexMap<String, Value>,
+    base: Option<&Rc<RefCell<PyClass>>>,
+    extra_bases: &[Rc<RefCell<PyClass>>],
+) -> Result<()> {
+    let Some(slots_val) = attrs.get("__slots__") else {
+        return Ok(());
+    };
+    let declared = match slots_val.kind() {
+        ValueKind::Str(_) => 1,
+        ValueKind::Tuple(items) => items.len(),
+        ValueKind::List(items) => items.len(),
+        ValueKind::Dict(items) => items.len(),
+        _ => 0,
+    };
+    if declared == 0 {
+        return Ok(());
+    }
+    if let Some(base_name) = crate::interpreter::variable_size_slots_base_name(base, extra_bases) {
+        return Err(pyrust_core::type_err!(
+            "nonempty __slots__ not supported for subtype of '{base_name}'"
+        ));
+    }
+    Ok(())
 }
 
 /// Extract the declared `__slots__` names (string / tuple / list of strings)

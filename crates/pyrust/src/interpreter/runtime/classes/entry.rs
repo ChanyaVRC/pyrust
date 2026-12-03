@@ -314,6 +314,7 @@ impl Interpreter {
             return Ok(class);
         }
 
+        make_class_check_slots_layout(&attrs, base.as_ref(), &extra_bases_vec)?;
         let slots = make_class_extract_slots(&mut attrs)?;
         let class = Rc::new(RefCell::new(PyClass {
             extra_bases: extra_bases_vec.clone(),

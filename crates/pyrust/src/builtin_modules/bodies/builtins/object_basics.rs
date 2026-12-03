@@ -521,12 +521,12 @@ pyrust_module! {
         // PyInstance through object.__new__ would create an object that passes
         // the class test but has no state for its native slots. CPython rejects
         // the same unsafe allocator bypass, including for exact `slice`.
-        if class_has_native_builtin_type_ancestor(&class_rc) {
-            let class_name = class_rc.borrow().name.clone();
+        if let Some(static_base) = object_new_unsafe_static_base(&class_rc) {
+            let class_name = object_new_type_name(&class_rc);
             return Err(PyError::named(
                 "TypeError",
                 format!(
-                    "object.__new__({class_name}) is not safe, use {class_name}.__new__()"
+                    "object.__new__({class_name}) is not safe, use {static_base}.__new__()"
                 ),
             ));
         }

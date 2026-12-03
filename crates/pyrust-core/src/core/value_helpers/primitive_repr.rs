@@ -106,6 +106,7 @@ pub fn key_repr(key: &PyKey) -> String {
         }
         PyKey::None => "None".to_string(),
         PyKey::Ellipsis => "Ellipsis".to_string(),
+        PyKey::NotImplemented => "NotImplemented".to_string(),
         PyKey::FrozenSet(key) => {
             if key.items().is_empty() {
                 "frozenset()".to_string()

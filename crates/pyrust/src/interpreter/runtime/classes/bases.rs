@@ -146,6 +146,16 @@ impl Interpreter {
             }
             classes.push(cls);
         }
+        // CPython's `type_new` rejects a base listed twice before any layout
+        // or MRO work (`duplicate base class A`).
+        for (index, class) in classes.iter().enumerate() {
+            if classes[..index].iter().any(|seen| Rc::ptr_eq(seen, class)) {
+                return Err(pyrust_core::type_err!(
+                    "duplicate base class {}",
+                    class.borrow().name
+                ));
+            }
+        }
         // CPython's `best_base` layout check (issue #1677 for C types,
         // issue #2109 for user `__slots__`): two bases whose instance layouts
         // (solid bases) are unrelated cannot be combined.

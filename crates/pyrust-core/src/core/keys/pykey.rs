@@ -70,6 +70,8 @@ pub enum PyKey {
     Bool(bool),
     None,
     Ellipsis,
+    /// The `NotImplemented` singleton (hashable by identity, like `Ellipsis`).
+    NotImplemented,
     /// Hashable frozenset key. Shares the immutable backing set and its cached
     /// order-independent hash across value→key conversions and probes.
     FrozenSet(Rc<FrozenSetKey>),
@@ -195,6 +197,7 @@ impl PyKey {
             }
             (PyKey::None, PyKey::None) => true,
             (PyKey::Ellipsis, PyKey::Ellipsis) => true,
+            (PyKey::NotImplemented, PyKey::NotImplemented) => true,
             (PyKey::FrozenSet(a), PyKey::FrozenSet(b)) => {
                 Rc::ptr_eq(a, b) || a.items() == b.items()
             }
@@ -229,6 +232,9 @@ impl PyKey {
             }
             PyKey::Ellipsis => {
                 (py_hash_ellipsis() as u64).hash(state);
+            }
+            PyKey::NotImplemented => {
+                (py_hash_not_implemented() as u64).hash(state);
             }
             PyKey::FrozenSet(key) => {
                 4u8.hash(state);

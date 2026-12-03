@@ -465,6 +465,7 @@ pub fn py_hash_pykey(key: &PyKey) -> i64 {
         PyKey::Str(s) => fnv1a_bytes(s.as_str().unwrap_or("").as_bytes()) as i64,
         PyKey::None => py_hash_none(),
         PyKey::Ellipsis => py_hash_ellipsis(),
+        PyKey::NotImplemented => py_hash_not_implemented(),
         PyKey::Tuple(items) => {
             // CPython 3.12 xxHash-based tuplehash (Python 3.8+ algorithm).
             const PRIME1: u64 = 11400714785074694791;

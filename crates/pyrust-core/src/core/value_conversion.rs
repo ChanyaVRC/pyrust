@@ -424,6 +424,7 @@ impl Value {
             ValueKind::Bool(v) => Some(PyKey::Bool(v)),
             ValueKind::None => Some(PyKey::None),
             ValueKind::Ellipsis => Some(PyKey::Ellipsis),
+            ValueKind::NotImplemented => Some(PyKey::NotImplemented),
             ValueKind::Bytes(rc) => Some(PyKey::Bytes(Rc::clone(rc))),
             // Every complex maps to `PyKey::Complex`, including a zero imaginary
             // part.  Collapsing `1+0j` to `PyKey::Float(1.0)` used to lose the

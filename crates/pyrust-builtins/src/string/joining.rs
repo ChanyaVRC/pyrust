@@ -11,6 +11,7 @@ fn pykey_type_name(k: &PyKey) -> std::borrow::Cow<'static, str> {
         PyKey::Str(_) => std::borrow::Cow::Borrowed("str"),
         PyKey::None => std::borrow::Cow::Borrowed("NoneType"),
         PyKey::Ellipsis => std::borrow::Cow::Borrowed("ellipsis"),
+        PyKey::NotImplemented => std::borrow::Cow::Borrowed("NotImplementedType"),
         PyKey::FrozenSet(_) => std::borrow::Cow::Borrowed("frozenset"),
         PyKey::Tuple(_) => std::borrow::Cow::Borrowed("tuple"),
         PyKey::Bytes(_) => std::borrow::Cow::Borrowed("bytes"),
