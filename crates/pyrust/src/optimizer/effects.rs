@@ -57,6 +57,7 @@ fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
     matches!(
         insn,
         JumpIfNotInt(..)
+            | JumpIfNotSeq(..)
             | JumpIfIterNotIntRange(..)
             | JumpIfIterNotIndexedSeq(..)
             | JumpIfIterNotPairCursor(..)
@@ -164,6 +165,7 @@ fn is_control_flow(insn: &Insn) -> bool {
         insn,
         Jump(..)
             | JumpIfNotInt(..)
+            | JumpIfNotSeq(..)
             | JumpIfIterNotIntRange(..)
             | JumpIfIterNotIndexedSeq(..)
             | JumpIfIterNotPairCursor(..)

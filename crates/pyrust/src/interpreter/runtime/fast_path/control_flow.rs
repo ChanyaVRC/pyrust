@@ -195,6 +195,17 @@ pub(super) fn try_indexed_sequence_int_element(sequence: &Value, index: &Value) 
     (!element.is_unset() && element.as_int().is_some()).then_some(element)
 }
 
+/// Whether `value` is an exact built-in `list` or `tuple` — the entry guard for
+/// a versioned loop copy that rewrites `GetItem` to `GetItemSeqIntOrExit` (#3729).
+///
+/// Tag-only check with no `RefCell` borrow: unset slots, `dict`, `str`, `bytes`,
+/// and `list`/`tuple` subclasses (`PyInstance`) all return `false` and divert to
+/// the original unversioned loop.
+#[inline(always)]
+pub(super) fn value_is_exact_seq(value: &Value) -> bool {
+    !value.is_unset() && (value.is_list() || value.is_tuple())
+}
+
 /// Whether `value` is the built-in `len` — the entry guard for a loop copy that
 /// reads a sequence length natively instead of calling it.
 ///

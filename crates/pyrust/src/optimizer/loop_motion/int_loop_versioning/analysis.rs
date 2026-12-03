@@ -211,6 +211,7 @@ fn find_int_loop_candidates(
 
         // Eligibility walk.
         let mut guards: Vec<Reg> = Vec::new();
+        let mut seq_guards: Vec<Reg> = Vec::new();
         let mut syncs: Vec<(Reg, u16)> = Vec::new();
         let mut has_interior_control_flow = false;
         let guard = |r: Reg, guards: &mut Vec<Reg>| {
@@ -401,17 +402,31 @@ fn find_int_loop_candidates(
             guards.retain(|g| *g != callee);
         }
         for &si in &subscripts {
-            let Insn::GetItem(dst, _, _) = &insns[si] else {
+            let Insn::GetItem(dst, obj, _) = insns[si] else {
                 unreachable!("only GetItem sites are recorded as subscripts");
             };
             if insns[h..si]
                 .iter()
-                .any(|insn| insn_reads_reg(insn, descs, *dst))
+                .any(|insn| insn_reads_reg(insn, descs, dst))
             {
                 eligible = false;
                 break;
             }
-            guards.retain(|g| g != dst);
+            // Entry-guarding the subscript base with `JumpIfNotSeq(obj)` is
+            // valid only when `obj` is invariant across the loop region (#3729):
+            // reject if the header (`ForIter`) or any body instruction writes it.
+            let header_writes_obj = matches!(kind, IntLoopCandidateKind::ForIter { .. })
+                && int_loop_writes_reg(&insns[h], obj);
+            let region_writes_obj =
+                (walk_start..=back).any(|j| int_loop_writes_reg(&insns[j], obj));
+            if header_writes_obj || region_writes_obj {
+                eligible = false;
+                break;
+            }
+            if !seq_guards.contains(&obj) {
+                seq_guards.push(obj);
+            }
+            guards.retain(|g| *g != dst);
         }
         if has_interior_control_flow && !subscripts.is_empty() {
             eligible = false;
@@ -443,6 +458,11 @@ fn find_int_loop_candidates(
             false
         };
         guards.retain(|g| !entry_state_is_dead(*g));
+        // A register cannot be both an exact `int` and an exact `list`/`tuple`,
+        // so decline candidates that would require contradictory entry guards.
+        if seq_guards.iter().any(|r| guards.contains(r)) {
+            eligible = false;
+        }
 
         // Sync-deferral soundness checks: preserve insertion order and ensure
         // every deferred sync source still holds its published value at exit.
@@ -485,7 +505,7 @@ fn find_int_loop_candidates(
         };
         if !eligible
             || !len_header_is_non_mutating
-            || guards.len() > INT_LOOP_MAX_GUARDS
+            || guards.len() + seq_guards.len() > INT_LOOP_MAX_GUARDS
             || (!syncs.is_empty()
                 && (!sync_sources_republish_exactly()
                     || (has_interior_control_flow
@@ -790,6 +810,7 @@ fn find_int_loop_candidates(
             head: h,
             back,
             guards,
+            seq_guards,
             syncs,
             pair,
             const_fuse,

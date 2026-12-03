@@ -9,6 +9,7 @@ fn jump_target(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::JumpIfFalse(_, offset)
         | Insn::JumpIfTrue(_, offset)
         | Insn::JumpIfNotInt(_, offset)
+        | Insn::JumpIfNotSeq(_, offset)
         | Insn::JumpIfIterNotIntRange(_, offset)
         | Insn::JumpIfIterNotIndexedSeq(_, offset)
         | Insn::JumpIfIterNotPairCursor(_, offset)
@@ -822,6 +823,7 @@ fn a_subscript_clobbering_its_own_operand_is_not_versioned() {
 #[test]
 fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     let subscript = Insn::GetItemSeqIntOrExit(4, 5, 6, 0);
+    let seq_guard = Insn::JumpIfNotSeq(10, 0);
     let iter_guard = Insn::JumpIfIterNotIndexedSeq(0, 0);
     let enum_guard = Insn::JumpIfIterNotEnumerate(0, 0);
     let length = Insn::LenSeqOrExit(7, 8, 0);
@@ -830,6 +832,8 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     assert!(insn_reads_reg(&subscript, &[], 5));
     assert!(insn_reads_reg(&subscript, &[], 6));
     assert!(!insn_reads_reg(&subscript, &[], 4));
+    assert!(insn_reads_reg(&seq_guard, &[], 10));
+    assert!(!insn_reads_reg(&seq_guard, &[], 9));
     assert!(!insn_reads_reg(&iter_guard, &[], 0));
     assert!(!insn_reads_reg(&enum_guard, &[], 0));
     assert!(insn_reads_reg(&length, &[], 8));
@@ -838,6 +842,12 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
     let mut writes = HashSet::new();
     collect_writes(&subscript, &[], &mut writes);
     assert_eq!(writes, HashSet::from([4]));
+    let mut writes = HashSet::new();
+    collect_writes(&seq_guard, &[], &mut writes);
+    assert!(
+        writes.is_empty(),
+        "a sequence guard writes nothing: {writes:?}"
+    );
     let mut writes = HashSet::new();
     collect_writes(&length, &[], &mut writes);
     assert_eq!(writes, HashSet::from([7]));
@@ -848,9 +858,10 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
         "a value guard writes nothing: {writes:?}"
     );
 
-    // Removing old pc 3 shifts every forward target by one instruction.
+    // Removing old pc 5 shifts every forward target by one instruction.
     let compacted = compact(
         vec![
+            Insn::JumpIfNotSeq(10, 6),
             Insn::JumpIfIterNotIndexedSeq(0, 5),
             Insn::JumpIfIterNotEnumerate(0, 4),
             Insn::GetItemSeqIntOrExit(1, 2, 3, 3),
@@ -859,16 +870,17 @@ fn side_exit_opcodes_participate_in_register_analysis_and_compaction() {
             Insn::LenSeqOrExit(6, 7, 1),
             Insn::ReturnNone,
         ],
-        &[true, true, true, true, false, true, true],
+        &[true, true, true, true, true, false, true, true],
     );
-    assert!(matches!(compacted[0], Insn::JumpIfIterNotIndexedSeq(0, 4)));
-    assert!(matches!(compacted[1], Insn::JumpIfIterNotEnumerate(0, 3)));
+    assert!(matches!(compacted[0], Insn::JumpIfNotSeq(10, 5)));
+    assert!(matches!(compacted[1], Insn::JumpIfIterNotIndexedSeq(0, 4)));
+    assert!(matches!(compacted[2], Insn::JumpIfIterNotEnumerate(0, 3)));
     assert!(matches!(
-        compacted[2],
+        compacted[3],
         Insn::GetItemSeqIntOrExit(1, 2, 3, 2)
     ));
-    assert!(matches!(compacted[3], Insn::JumpIfNotBuiltinLen(4, 1)));
-    assert!(matches!(compacted[4], Insn::LenSeqOrExit(6, 7, 1)));
+    assert!(matches!(compacted[4], Insn::JumpIfNotBuiltinLen(4, 1)));
+    assert!(matches!(compacted[5], Insn::LenSeqOrExit(6, 7, 1)));
 }
 
 #[test]
@@ -891,6 +903,7 @@ fn every_guarded_opcode_this_pass_emits_is_classified_late_stage() {
     // register-rewriting pass whose wildcard kill-set arms cannot model it.
     for insn in [
         Insn::JumpIfNotInt(0, 1),
+        Insn::JumpIfNotSeq(0, 1),
         Insn::JumpIfIterNotIntRange(0, 1),
         Insn::JumpIfIterNotIndexedSeq(0, 1),
         Insn::JumpIfIterNotPairCursor(0, 1),
@@ -2954,5 +2967,215 @@ def f(n):
         )),
         "continue crossing a try/except boundary must not fuse: {:?}",
         try_in_loop_fn.insns
+    );
+}
+
+#[test]
+fn subscript_loop_emits_entry_jump_if_not_seq_guard_ahead_of_variants() {
+    // Module-scope `for i in range(n): total += d[i]` must check the subscript
+    // base once at entry with `JumpIfNotSeq` ahead of the variant chain so
+    // non-sequence containers (dicts, custom mappings, subclasses) jump
+    // straight to the unversioned `ForIter` without side-exit ping-pong (#3729).
+    let code = optimize(compile_fn(
+        "d = {0: 1, 1: 2, 2: 3}\ntotal = 0\nfor i in range(3):\n    total += d[i]\n",
+    ));
+    let insns = &code.insns;
+
+    let fast_sub = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::GetItemSeqIntOrExit(..)))
+        .expect("fast copy must emit GetItemSeqIntOrExit");
+    let Insn::GetItemSeqIntOrExit(_, obj, _, _) = insns[fast_sub] else {
+        unreachable!()
+    };
+
+    let seq_guards: Vec<(usize, Reg)> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, insn)| match *insn {
+            Insn::JumpIfNotSeq(reg, _) => Some((pc, reg)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seq_guards.len(),
+        1,
+        "shared JumpIfNotSeq must be emitted once ahead of all variants: {insns:?}"
+    );
+    let (seq_pc, guarded_reg) = seq_guards[0];
+    assert_eq!(
+        guarded_reg, obj,
+        "JumpIfNotSeq must guard the subscript base register: {insns:?}"
+    );
+
+    let range_guard = insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfIterNotIntRange(..)))
+        .expect("range variant guard must follow JumpIfNotSeq");
+    assert!(
+        seq_pc < range_guard,
+        "JumpIfNotSeq must precede the per-variant guard chain so dicts bail in one check: {insns:?}"
+    );
+
+    let fail_target =
+        jump_target(seq_pc, &insns[seq_pc]).expect("JumpIfNotSeq must have a valid fail target");
+    assert!(
+        matches!(insns[fail_target], Insn::ForIter(..)),
+        "failing JumpIfNotSeq must jump directly to the original ForIter: target={fail_target} {insns:?}"
+    );
+}
+
+#[test]
+fn subscript_loop_deduplicates_and_guards_multiple_bases() {
+    let code = optimize(compile_fn(
+        "a = [1, 2, 3]\nb = (4, 5, 6)\ntotal = 0\nfor i in range(3):\n    total += a[i] + b[i]\n",
+    ));
+    let insns = &code.insns;
+
+    let seq_regs: Vec<Reg> = insns
+        .iter()
+        .filter_map(|insn| match *insn {
+            Insn::JumpIfNotSeq(reg, _) => Some(reg),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seq_regs.len(),
+        2,
+        "two distinct subscript bases must yield two JumpIfNotSeq guards: {insns:?}"
+    );
+    assert_ne!(
+        seq_regs[0], seq_regs[1],
+        "each distinct base must be guarded once: {seq_regs:?}"
+    );
+
+    // Repeated subscripts on the same base register (`r0`) alongside a second
+    // base (`r1`) must emit only two deduplicated `JumpIfNotSeq` guards.
+    let repeated = version(
+        vec![
+            Insn::ForIter(3, 0, 8),
+            Insn::GetItem(4, 0, 3),
+            Insn::GetItem(5, 1, 3),
+            Insn::GetItem(6, 0, 3),
+            Insn::BinOp(7, 4, BinaryOp::Add, 5),
+            Insn::BinOp(8, 7, BinaryOp::Add, 6),
+            Insn::BinOpInPlace(2, 2, BinaryOp::Add, 8),
+            Insn::SyncModuleGlobal(2, 0),
+            Insn::Jump(-9),
+        ],
+        &[],
+    );
+    let dedup_regs: Vec<Reg> = repeated
+        .iter()
+        .filter_map(|insn| match *insn {
+            Insn::JumpIfNotSeq(reg, _) => Some(reg),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dedup_regs,
+        vec![0, 1],
+        "repeated subscript bases must be deduplicated in discovery order: {repeated:?}"
+    );
+}
+
+#[test]
+fn insn_size_unchanged_with_jump_if_not_seq() {
+    assert_eq!(
+        std::mem::size_of::<Insn>(),
+        16,
+        "Insn must stay within the 16-byte enum size budget"
+    );
+}
+
+#[test]
+fn subscript_loop_declines_when_base_register_is_written_in_region() {
+    // Rebinding the subscript base inside the loop body must reject versioning
+    // so `JumpIfNotSeq` never guards a non-invariant register (#3729).
+    let body_rebind = vec![
+        Insn::CmpJumpIfFalse(0, BinaryOp::Lt, 1, 5),
+        Insn::GetItem(3, 2, 0),
+        Insn::Move(2, 4),
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::SyncModuleGlobal(0, 0),
+        Insn::CmpJumpIfTrue(0, BinaryOp::Lt, 1, -5),
+    ];
+    assert_eq!(
+        version(body_rebind.clone(), &[]),
+        body_rebind,
+        "writing the subscript base in the loop body must decline versioning"
+    );
+
+    // A `ForIter` whose loop variable IS the subscript base (`for row in rows:
+    // total += row[0]`) writes the base on every header step and must decline.
+    let for_header_rebind = vec![
+        Insn::ForIter(2, 0, 5),
+        Insn::GetItem(3, 2, 0),
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 3),
+        Insn::SyncModuleGlobal(1, 0),
+        Insn::Jump(-5),
+    ];
+    assert_eq!(
+        version(for_header_rebind.clone(), &[]),
+        for_header_rebind,
+        "ForIter writing the subscript base must decline versioning"
+    );
+
+    // Contradictory int + sequence requirement on the same entry register
+    // (`total += x + x[i]`) can never pass both guards and must decline.
+    let contradictory = vec![
+        Insn::ForIter(0, 0, 5),
+        Insn::GetItem(3, 2, 0),
+        Insn::BinOp(4, 2, BinaryOp::Add, 3),
+        Insn::BinOpInPlace(1, 1, BinaryOp::Add, 4),
+        Insn::SyncModuleGlobal(1, 0),
+        Insn::Jump(-6),
+    ];
+    assert_eq!(
+        version(contradictory.clone(), &[]),
+        contradictory,
+        "requiring both JumpIfNotInt and JumpIfNotSeq on the same register must decline"
+    );
+}
+
+#[test]
+fn len_header_and_while_subscript_loops_emit_jump_if_not_seq() {
+    let while_code = optimize(compile_fn(
+        "d = [1, 2, 3]\nn = 3\ni = 0\ntotal = 0\nwhile i < n:\n    total += d[i]\n    i += 1\n",
+    ));
+    assert!(
+        while_code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::JumpIfNotSeq(..))),
+        "inverted while loop with subscript must emit JumpIfNotSeq: {:?}",
+        while_code.insns
+    );
+    assert!(
+        while_code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::GetItemSeqIntOrExit(..))),
+        "inverted while loop with subscript must still emit GetItemSeqIntOrExit: {:?}",
+        while_code.insns
+    );
+
+    let len_code = optimize(compile_fn(
+        "xs = [1, 2, 3]\ni = 0\ntotal = 0\nwhile i < len(xs):\n    total += xs[i]\n    i += 1\n",
+    ));
+    let seq_pc = len_code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::JumpIfNotSeq(..)))
+        .expect("len-header loop with subscript must emit JumpIfNotSeq");
+    let len_pc = len_code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::LenSeqOrExit(..)))
+        .expect("len-header loop must still hoist LenSeqOrExit");
+    assert!(
+        seq_pc < len_pc,
+        "JumpIfNotSeq must run before LenSeqOrExit so bytes/dict bail immediately: {:?}",
+        len_code.insns
     );
 }

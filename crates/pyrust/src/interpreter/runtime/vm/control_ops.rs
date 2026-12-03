@@ -782,8 +782,9 @@ impl Interpreter {
         }
     }
 
-    /// Evaluate loop-entry guard opcodes (`JumpIfNotInt`, `JumpIfIterNot*`,
-    /// `JumpIfNotBuiltinLen`), returning `Some(offset)` when the guard fails.
+    /// Evaluate loop-entry guard opcodes (`JumpIfNotInt`, `JumpIfNotSeq`,
+    /// `JumpIfIterNot*`, `JumpIfNotBuiltinLen`), returning `Some(offset)` when
+    /// the guard fails.
     ///
     /// While `sys.settrace` / `sys.setprofile` is active (`bypass_for_hooks`),
     /// always divert to the original in-place loop so per-statement line
@@ -801,6 +802,7 @@ impl Interpreter {
         if bypass_for_hooks {
             return match insn {
                 Insn::JumpIfNotInt(_, offset)
+                | Insn::JumpIfNotSeq(_, offset)
                 | Insn::JumpIfIterNotIntRange(_, offset)
                 | Insn::JumpIfIterNotIntRangeExact(_, offset)
                 | Insn::JumpIfIterNotIndexedSeq(_, offset)
@@ -814,6 +816,9 @@ impl Interpreter {
             Insn::JumpIfNotInt(reg, offset) => {
                 let value = &regs[*reg as usize];
                 (value.is_unset() || value.as_int().is_none()).then_some(*offset)
+            }
+            Insn::JumpIfNotSeq(reg, offset) => {
+                (!value_is_exact_seq(&regs[*reg as usize])).then_some(*offset)
             }
             Insn::JumpIfIterNotIntRange(slot, offset) => {
                 (!iter_slot_is_int_range(iters[*slot as usize].as_ref())).then_some(*offset)

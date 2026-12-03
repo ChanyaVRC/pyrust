@@ -11,6 +11,7 @@ fn insn_jump_off(insn: &Insn) -> Option<i32> {
         Insn::JumpIfFalse(_, offset)
         | Insn::JumpIfTrue(_, offset)
         | Insn::JumpIfNotInt(_, offset)
+        | Insn::JumpIfNotSeq(_, offset)
         | Insn::JumpIfIterNotIntRange(_, offset)
         | Insn::JumpIfIterNotIndexedSeq(_, offset)
         | Insn::JumpIfIterNotPairCursor(_, offset)

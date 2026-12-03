@@ -71,7 +71,12 @@ fn emit_int_loop_guards_and_main(
         for (i, insn) in insns.iter().enumerate() {
             if ci < candidates.len() && candidates[ci].head == i {
                 let cand = &candidates[ci];
-                let per_variant = cand.guard_block_len() / cand.variants.len();
+                for &seq in &cand.seq_guards {
+                    let gpos = out.len();
+                    let fail_off = placement[i] as i64 - gpos as i64 - 1;
+                    out.push(Insn::JumpIfNotSeq(seq, fail_off as i32));
+                }
+                let per_variant = cand.per_variant_guard_len();
                 let mut patches = Vec::with_capacity(cand.variants.len());
                 for (vi, variant) in cand.variants.iter().enumerate() {
                     let block_end = out.len() + per_variant;
