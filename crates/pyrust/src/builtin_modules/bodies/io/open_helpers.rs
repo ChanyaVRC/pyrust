@@ -120,7 +120,7 @@ pub(super) fn user_at_most_one<'a>(
 /// negative, or omitted means "no limit"; bool/int give the limit.
 pub(super) fn parse_optional_size(
     user: &[ExpandedCallArg],
-    fn_name: &str,
+    _fn_name: &str,
 ) -> Result<Option<usize>> {
     match user.first().map(|a| a.value.kind()) {
         None | Some(ValueKind::None) => Ok(None),
@@ -133,7 +133,10 @@ pub(super) fn parse_optional_size(
         Some(ValueKind::Bool(b)) => Ok(Some(b as usize)),
         _ => Err(PyError::named(
             "TypeError",
-            format!("{fn_name}() size must be an integer"),
+            format!(
+                "argument should be integer or None, not '{}'",
+                pyrust_core::builtin_type_name(&user[0].value)
+            ),
         )),
     }
 }

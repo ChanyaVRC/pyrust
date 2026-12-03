@@ -1,14 +1,17 @@
 //! `io.BytesIO` method entry points (argument validation + delegation to
 //! `bytes_buffer`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::Value;
+use crate::value::{PyInstance, Value, ValueKind};
 
 use super::bytes_buffer;
 use super::open_helpers::{
-    expect_self, open_self_dot, parse_optional_size, parse_seek_args, parse_truncate_arg,
-    require_no_args, require_one_arg, user_at_most_one,
+    closed_error_dot, expect_self, is_closed, open_self_dot, parse_optional_size, parse_seek_args,
+    parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
 };
 
 pub(super) fn init(
@@ -62,10 +65,47 @@ pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
     )?))
 }
 
+/// `BytesIO.readlines(hint=-1)`: `None` or `hint <= 0` reads everything.
+/// CPython accepts only real ints here (no `__index__`).
+fn parse_hint(args: &[ExpandedCallArg]) -> Result<i64> {
+    if args.iter().skip(1).any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            "BytesIO.readlines() takes no keyword arguments".to_string(),
+        ));
+    }
+    let user = &args[1..];
+    if user.len() > 1 {
+        return Err(PyError::named(
+            "TypeError",
+            format!("readlines expected at most 1 argument, got {}", user.len()),
+        ));
+    }
+    let Some(arg) = user.first() else {
+        return Ok(0);
+    };
+    match arg.value.kind() {
+        ValueKind::None => Ok(0),
+        ValueKind::Int(n) => Ok(n),
+        ValueKind::Bool(b) => Ok(i64::from(b)),
+        ValueKind::BigInt(_) => Err(PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C ssize_t".to_string(),
+        )),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "integer argument expected, got '{}'",
+                pyrust_core::builtin_type_name(&arg.value)
+            ),
+        )),
+    }
+}
+
 pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self_dot(args, fn_name)?;
-    user_at_most_one(args, fn_name)?;
-    let lines = bytes_buffer::read_lines(&inst, fn_name)?
+    let hint = parse_hint(args)?;
+    let lines = bytes_buffer::read_lines(&inst, hint, fn_name)?
         .into_iter()
         .map(Value::bytes)
         .collect();
@@ -168,28 +208,77 @@ pub(super) fn readinto(
     args: &[ExpandedCallArg],
     fn_name: &str,
 ) -> Result<Value> {
-    let inst = open_self_dot(args, fn_name)?;
+    let inst = expect_self(args, fn_name)?;
     require_one_arg(args, fn_name)?;
-    let target =
-        crate::interpreter::acquire_writable_buffer(interp, &args[1].value).map_err(|e| {
-            if e.class_name_is("TypeError")
-                && e.to_string().contains("read-write bytes-like object")
-            {
-                PyError::named(
-                    "TypeError",
-                    format!(
-                        "readinto() argument must be read-write bytes-like object, not {}",
-                        pyrust_core::builtin_type_name(&args[1].value)
-                    ),
-                )
+    readinto_buffer(interp, &inst, &args[1].value, fn_name, "readinto")
+}
+
+/// `BytesIO.readinto1(buffer)`: inherited from `_BufferedIOBase`, which
+/// validates the argument list and the buffer before `read1` rejects a closed
+/// stream. A `BytesIO` has no underlying raw stream, so it behaves exactly
+/// like `readinto`.
+pub(super) fn readinto1(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    if args.iter().skip(1).any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            "_BufferedIOBase.readinto1() takes no keyword arguments".to_string(),
+        ));
+    }
+    if args.len() != 2 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "_BufferedIOBase.readinto1() takes exactly one argument ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
+    readinto_buffer(interp, &inst, &args[1].value, fn_name, "readinto1")
+}
+
+fn readinto_buffer(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<PyInstance>>,
+    buffer: &Value,
+    fn_name: &str,
+    method: &str,
+) -> Result<Value> {
+    let target = crate::interpreter::acquire_writable_buffer(interp, buffer).map_err(|e| {
+        // A read-only or non-contiguous `memoryview` is reported like any
+        // other object that is not a writable contiguous buffer.
+        let not_writable = (e.class_name_is("TypeError")
+            && e.to_string().contains("read-write bytes-like object"))
+            || pyrust_builtins::memoryview::is_memoryview(buffer)
+                && (e.class_name_is("TypeError") || e.class_name_is("BufferError"));
+        if not_writable {
+            let type_name: std::borrow::Cow<'static, str> = if buffer.is_none() {
+                "None".into()
             } else {
-                e
-            }
-        })?;
+                pyrust_core::builtin_type_name(buffer)
+            };
+            PyError::named(
+                "TypeError",
+                format!(
+                    "{method}() argument must be read-write bytes-like object, not {type_name}"
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
+    if is_closed(inst) {
+        let _ = target.release(interp);
+        return Err(closed_error_dot());
+    }
     let read_res = {
         let mut dst = target.data.borrow_mut();
         bytes_buffer::read_into(
-            &inst,
+            inst,
             &mut dst[target.offset..target.offset + target.len],
             fn_name,
         )
