@@ -23,20 +23,33 @@ pub(super) fn allocate_ssa_registers(func: &MirFn, dom: &DominatorTree) -> RegAl
     let liveness = compute_liveness_and_intervals(func, dom);
     let mut plan = compute_coalescing(func, dom, &liveness);
 
-    // Linear-scan allocation over all non-preassigned `[start, end]` intervals.
-    let mut intervals: Vec<(usize, usize, Val)> = Vec::new();
+    // Linear-scan allocation over all non-preassigned `[start, end]` intervals
+    // (treating each coalesced temporary phi web as a single merged interval).
+    let has_webs = !plan.temp_webs.is_empty();
+    let mut intervals: Vec<(usize, usize, Val, u32)> = Vec::new();
     for vi in 0..nvals {
-        if liveness.start_pos[vi] != usize::MAX && !plan.preassigned[vi] {
-            intervals.push((liveness.start_pos[vi], liveness.end_pos[vi], Val(vi as u32)));
+        if liveness.start_pos[vi] != usize::MAX
+            && !plan.preassigned[vi]
+            && (!has_webs || plan.temp_web_of[vi] == u32::MAX)
+        {
+            intervals.push((
+                liveness.start_pos[vi],
+                liveness.end_pos[vi],
+                Val(vi as u32),
+                u32::MAX,
+            ));
         }
     }
-    intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v.0));
+    for (wi, web) in plan.temp_webs.iter().enumerate() {
+        intervals.push((web.start, web.end, web.first_val, wi as u32));
+    }
+    intervals.sort_unstable_by_key(|&(s, e, v, _)| (s, e, v.0));
 
     let mut active: Vec<(usize, Reg)> = Vec::new(); // (end, reg)
     let mut free_regs: Vec<Reg> = Vec::new();
     let mut next_reg: Reg = func.num_locals;
 
-    for (s, e, v) in intervals {
+    for (s, e, v, web_idx) in intervals {
         // Expire intervals that ended strictly before `s`.
         let mut i = 0;
         while i < active.len() {
@@ -75,7 +88,13 @@ pub(super) fn allocate_ssa_registers(func: &MirFn, dom: &DominatorTree) -> RegAl
             next_reg += 1;
             r
         };
-        plan.val_to_reg[v.0 as usize] = reg;
+        if web_idx == u32::MAX {
+            plan.val_to_reg[v.0 as usize] = reg;
+        } else {
+            for &member in &plan.temp_webs[web_idx as usize].members {
+                plan.val_to_reg[member.0 as usize] = reg;
+            }
+        }
         active.push((e, reg));
     }
 

@@ -1,20 +1,38 @@
 //! Zero-copy register coalescing heuristics for canonical locals, `ForIter`
-//! loop variables, named-local phi parameters, and `Call` callee-slot reuse.
+//! loop variables, named-local and anonymous temporary phi parameters, and
+//! `Call` callee-slot reuse.
 
 use smallvec::SmallVec;
 
 use crate::bytecode::{Insn, Reg};
 
-use crate::mir::ir::{MirFn, MirOp, Terminator, Val};
+use crate::mir::ir::{BlockId, MirFn, MirOp, Terminator, Val};
 use crate::mir::verify::DominatorTree;
 
 use super::liveness::{LivenessInfo, mir_op_may_invalidate_locals};
+
+/// A coalesced web of non-preassigned temporary SSA values (typically a
+/// short-circuit `and`/`or` or conditional-expression merge param and its
+/// incoming edge arguments) whose linear live intervals are pairwise strictly
+/// disjoint and therefore safely share one temporary register across
+/// `[start, end]`.
+pub(super) struct TempWeb {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) first_val: Val,
+    pub(super) members: SmallVec<[Val; 4]>,
+}
 
 /// Pre-assigned register hints computed before linear-scan allocation.
 pub(super) struct CoalescePlan {
     pub(super) val_to_reg: Vec<Reg>,
     pub(super) preassigned: Vec<bool>,
     pub(super) call_reused_base: Vec<Option<Val>>,
+    /// Merged temporary phi webs (empty when no multi-value web was formed).
+    pub(super) temp_webs: Vec<TempWeb>,
+    /// Index into `temp_webs` for each SSA [`Val`], or `u32::MAX` for singletons
+    /// (empty when `temp_webs` is empty).
+    pub(super) temp_web_of: Vec<u32>,
 }
 
 #[inline]
@@ -357,6 +375,177 @@ pub(super) fn compute_coalescing(
         }
     }
 
+    // 3b. Coalesce `StoreLocal`-headed merge parameters (such as `x = a if c else b`
+    //     or nested ternaries) directly into canonical `R[r]` when:
+    //     - `bb.instrs.first()` is `StoreLocal { reg: r, val: param }`,
+    //     - `R[r]` stays unclobbered while `param` is live (or `param` has a sole use),
+    //     - no other value in `live_in[bb]` is preassigned to `r`, and
+    //     - every reachable incoming edge is an unconditional `Terminator::Jump`
+    //       (or already carries a value preassigned to `r`), so preassigning
+    //       `param` never introduces a forward critical-edge trampoline.
+    //     Chained empty-`Jump` merge params inherit `r`, and a `Jump`-final
+    //     single-use edge arg whose op can write directly into `r` coalesces
+    //     into `r` as well when no other value live-out of `pred` occupies `r`.
+    let mut store_param_reg: Vec<Option<Reg>> = vec![None; nvals];
+    let has_only_jump_or_matching_edges =
+        |bb_id: BlockId, pi: usize, param: Val, r: Reg, pre: &[bool], v2r: &[Reg]| {
+            let mut ok = true;
+            for &pred in &func.blocks[bb_id.0 as usize].preds {
+                let pred_bi = pred.0 as usize;
+                if dom.rpo_index[pred_bi] == usize::MAX {
+                    continue;
+                }
+                let is_jump = matches!(func.blocks[pred_bi].term, Terminator::Jump { .. });
+                func.blocks[pred_bi].term.for_each_edge(|target, args| {
+                    if target == bb_id
+                        && let Some(&arg) = args.get(pi)
+                        && arg != param
+                        && !is_jump
+                        && !(pre[arg.0 as usize] && v2r[arg.0 as usize] == r)
+                    {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        };
+
+    for &bb_id in &dom.rpo {
+        let bi = bb_id.0 as usize;
+        let block = &func.blocks[bi];
+        let Some(first_inst) = block.instrs.first() else {
+            continue;
+        };
+        let MirOp::StoreLocal { reg: r, val } = first_inst.op else {
+            continue;
+        };
+        if (r as usize) >= liveness.local_write_positions.len()
+            || preassigned[val.0 as usize]
+            || !is_param[val.0 as usize]
+        {
+            continue;
+        }
+        let Some(pi) = block.params.iter().position(|&p| p == val) else {
+            continue;
+        };
+        let unclobbered = liveness.use_count[val.0 as usize] == 1
+            || is_local_unclobbered_while_live(func, dom, liveness, val, r, bi, 1);
+        if !unclobbered {
+            continue;
+        }
+        if liveness.live_in[bi]
+            .iter()
+            .any(|&v| v != val && preassigned[v.0 as usize] && val_to_reg[v.0 as usize] == r)
+        {
+            continue;
+        }
+        if has_only_jump_or_matching_edges(bb_id, pi, val, r, &preassigned, &val_to_reg) {
+            val_to_reg[val.0 as usize] = r;
+            preassigned[val.0 as usize] = true;
+            store_param_reg[val.0 as usize] = Some(r);
+        }
+    }
+
+    // Propagate `StoreLocal`-headed params backward through empty `Jump` merge
+    // blocks (e.g. nested ternary expressions).
+    loop {
+        let mut changed = false;
+        for &bb_id in &dom.rpo {
+            let bi = bb_id.0 as usize;
+            let block = &func.blocks[bi];
+            if !block.instrs.is_empty() {
+                continue;
+            }
+            let Terminator::Jump { target, args } = &block.term else {
+                continue;
+            };
+            let ti = target.0 as usize;
+            if dom.rpo_index[ti] == usize::MAX {
+                continue;
+            }
+            for (pi, &param) in block.params.iter().enumerate() {
+                let vi = param.0 as usize;
+                if preassigned[vi] || liveness.use_count[vi] != 1 {
+                    continue;
+                }
+                let Some(t_pi) = args.iter().position(|&a| a == param) else {
+                    continue;
+                };
+                let Some(&target_param) = func.blocks[ti].params.get(t_pi) else {
+                    continue;
+                };
+                let Some(r) = store_param_reg[target_param.0 as usize] else {
+                    continue;
+                };
+                let live_conflict = liveness.live_in[bi]
+                    .iter()
+                    .chain(liveness.live_out[bi].iter())
+                    .any(|&v| {
+                        v != param && preassigned[v.0 as usize] && val_to_reg[v.0 as usize] == r
+                    });
+                if live_conflict {
+                    continue;
+                }
+                if has_only_jump_or_matching_edges(bb_id, pi, param, r, &preassigned, &val_to_reg) {
+                    val_to_reg[vi] = r;
+                    preassigned[vi] = true;
+                    store_param_reg[vi] = Some(r);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Coalesce `Jump`-final single-use edge args directly into their
+    // `StoreLocal`-headed target param's canonical local register.
+    for &pred_id in &dom.rpo {
+        let pred_bi = pred_id.0 as usize;
+        let pred_block = &func.blocks[pred_bi];
+        let Terminator::Jump { target, args } = &pred_block.term else {
+            continue;
+        };
+        let ti = target.0 as usize;
+        if dom.rpo_index[ti] == usize::MAX {
+            continue;
+        }
+        let Some(last_inst) = pred_block.instrs.last() else {
+            continue;
+        };
+        let Some(def) = last_inst.def else {
+            continue;
+        };
+        let di = def.0 as usize;
+        if preassigned[di]
+            || liveness.use_count[di] != 1
+            || !can_coalesce_op_into_reg(&last_inst.op)
+        {
+            continue;
+        }
+        let Some(pi) = args.iter().position(|&a| a == def) else {
+            continue;
+        };
+        let Some(&target_param) = func.blocks[ti].params.get(pi) else {
+            continue;
+        };
+        let Some(r) = store_param_reg[target_param.0 as usize] else {
+            continue;
+        };
+        if liveness.live_out[pred_bi]
+            .iter()
+            .any(|&v| v != def && preassigned[v.0 as usize] && val_to_reg[v.0 as usize] == r)
+        {
+            continue;
+        }
+        val_to_reg[di] = r;
+        preassigned[di] = true;
+    }
+
     // 4. Record a result-reuse preference when the callee (`Call`) or the
     //    receiver (`CallMethod` / `CallMethodKw`, read before the result is
     //    written) dies right at the call. Writing the result over that dead
@@ -390,11 +579,160 @@ pub(super) fn compute_coalescing(
         }
     }
 
+    // 5. Coalesce anonymous temporary block parameters (e.g. short-circuit
+    //    `and`/`or` merge phis inside `while j >= 0 and arr[j] > key:` and
+    //    non-stored conditional expressions) with their non-preassigned incoming
+    //    edge arguments into shared temporary phi webs (#3720).
+    //
+    //    Two webs merge only when every pair of members has strictly disjoint
+    //    RPO linear live intervals (`end_pos[u] < start_pos[v]` or vice versa),
+    //    which guarantees zero register interference across all reachable CFG
+    //    paths (including exception regions) and matches linear scan's own
+    //    register-reuse invariant. We also preserve `#3318` call-receiver reuse
+    //    by never merging a `call_reused_base` result unless it remains the
+    //    earliest-starting value in its web.
+    let (temp_webs, temp_web_of) =
+        compute_temp_phi_webs(func, dom, liveness, &preassigned, &call_reused_base);
+
     CoalescePlan {
         val_to_reg,
         preassigned,
         call_reused_base,
+        temp_webs,
+        temp_web_of,
     }
+}
+
+/// Group non-preassigned temporary phi parameters and their incoming edge args
+/// into interference-free [`TempWeb`]s via union-find with strict pairwise
+/// linear-interval disjointness.
+fn compute_temp_phi_webs(
+    func: &MirFn,
+    dom: &DominatorTree,
+    liveness: &LivenessInfo,
+    preassigned: &[bool],
+    call_reused_base: &[Option<Val>],
+) -> (Vec<TempWeb>, Vec<u32>) {
+    let mut phi_edges: Vec<(Val, Val)> = Vec::new();
+    for &pred_id in &dom.rpo {
+        func.blocks[pred_id.0 as usize]
+            .term
+            .for_each_edge(|target, args| {
+                let ti = target.0 as usize;
+                if dom.rpo_index[ti] == usize::MAX {
+                    return;
+                }
+                for (&param, &arg) in func.blocks[ti].params.iter().zip(args.iter()) {
+                    let pi = param.0 as usize;
+                    let ai = arg.0 as usize;
+                    if param != arg
+                        && !preassigned[pi]
+                        && !preassigned[ai]
+                        && liveness.start_pos[pi] != usize::MAX
+                        && liveness.start_pos[ai] != usize::MAX
+                    {
+                        phi_edges.push((param, arg));
+                    }
+                }
+            });
+    }
+    if phi_edges.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let nvals = func.next_val as usize;
+    let mut parent: Vec<usize> = (0..nvals).collect();
+    let mut members: Vec<SmallVec<[Val; 4]>> = vec![SmallVec::new(); nvals];
+    let mut web_start: Vec<usize> = liveness.start_pos.clone();
+    let mut web_end: Vec<usize> = liveness.end_pos.clone();
+
+    for &(p, a) in &phi_edges {
+        for v in [p, a] {
+            let vi = v.0 as usize;
+            if members[vi].is_empty() {
+                members[vi].push(v);
+            }
+        }
+    }
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    let mut any_merged = false;
+    for (param, arg) in phi_edges {
+        let rp = find(&mut parent, param.0 as usize);
+        let ra = find(&mut parent, arg.0 as usize);
+        if rp == ra {
+            continue;
+        }
+        let disjoint = members[rp].iter().all(|&u| {
+            let us = liveness.start_pos[u.0 as usize];
+            let ue = liveness.end_pos[u.0 as usize];
+            members[ra].iter().all(|&v| {
+                let vs = liveness.start_pos[v.0 as usize];
+                let ve = liveness.end_pos[v.0 as usize];
+                ue < vs || ve < us
+            })
+        });
+        if !disjoint {
+            continue;
+        }
+        let merged_start = web_start[rp].min(web_start[ra]);
+        let preserves_call_reuse = members[rp].iter().chain(members[ra].iter()).all(|&v| {
+            let vi = v.0 as usize;
+            call_reused_base[vi].is_none() || liveness.start_pos[vi] == merged_start
+        });
+        if !preserves_call_reuse {
+            continue;
+        }
+        let merged_end = web_end[rp].max(web_end[ra]);
+        let (keep, drop) = if members[rp].len() >= members[ra].len() {
+            (rp, ra)
+        } else {
+            (ra, rp)
+        };
+        let moved = std::mem::take(&mut members[drop]);
+        members[keep].extend(moved);
+        parent[drop] = keep;
+        web_start[keep] = merged_start;
+        web_end[keep] = merged_end;
+        any_merged = true;
+    }
+
+    if !any_merged {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut temp_webs: Vec<TempWeb> = Vec::new();
+    let mut temp_web_of: Vec<u32> = vec![u32::MAX; nvals];
+    for (root, group) in members.into_iter().enumerate() {
+        if group.len() < 2 {
+            continue;
+        }
+        let start = web_start[root];
+        let end = web_end[root];
+        let first_val = *group
+            .iter()
+            .min_by_key(|&&v| (liveness.start_pos[v.0 as usize], v.0))
+            .expect("non-empty temp web");
+        let wi = temp_webs.len() as u32;
+        for &v in &group {
+            temp_web_of[v.0 as usize] = wi;
+        }
+        temp_webs.push(TempWeb {
+            start,
+            end,
+            first_val,
+            members: group,
+        });
+    }
+
+    (temp_webs, temp_web_of)
 }
 
 /// True when `op` can write directly into a target canonical local register
