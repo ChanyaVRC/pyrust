@@ -825,4 +825,94 @@ fn licm_not_applied_when_body_mutates_via_alias() {
     assert_eq!(interpreter.lookup_name("n").unwrap(), Some(Value::int(3)));
 }
 
+#[test]
+fn pyint64_inplace_reuses_unique_slot_and_protects_aliases() {
+    // Issue #3728: unique PyInt64 registers reuse their slab in place across
+    // BinOpInPlace, BinOpImm, BinOpConst, and CountCmpJump, while aliased
+    // values and constant-pool entries are never mutated.
+    let src = "\
+def check_acc_reuse(start_acc, n, dummy):
+    acc = start_acc + 1
+    acc_id0 = id(acc)
+    # Reuse the same call-arg register with a non-constant variable so `acc`
+    # returns to refcount == 1 before entering the loop.
+    _ = id(dummy)
+    i = 0
+    while i < n:
+        acc += i
+        i += 1
+    acc_id1 = id(acc)
+    return acc_id0 == acc_id1, acc
+
+def check_counter_reuse(start_c, limit, dummy):
+    c = start_c + 1
+    c_id0 = id(c)
+    _ = id(dummy)
+    acc = 0
+    while c < limit:
+        acc += 1
+        c += 1
+    c_id1 = id(c)
+    return c_id0 == c_id1, c, acc
+
+def check_imm_and_const_reuse(start, n, dummy):
+    k = start + 1
+    k_id0 = id(k)
+    _ = id(dummy)
+    i = 0
+    while i < n:
+        k += 3
+        k += 100000
+        i += 1
+    k_id1 = id(k)
+    return k_id0 == k_id1, k
+
+def check_alias_safety(base):
+    x = base + 1
+    y = x
+    x += 1
+    return y == base + 1, x == base + 2, id(x) != id(y)
+
+def const_pool_call(k):
+    v = 1125899906842624
+    v += k
+    return v
+
+acc_reused, acc_val = check_acc_reuse(1 << 50, 200, 0)
+cnt_reused, cnt_val, cnt_acc = check_counter_reuse((1 << 47) + 9, (1 << 47) + 50, 0)
+imm_reused, imm_val = check_imm_and_const_reuse(1 << 50, 50, 0)
+alias_ok1, alias_ok2, alias_ok3 = check_alias_safety(1 << 50)
+c1 = const_pool_call(1)
+c2 = const_pool_call(2)
+flags = (
+    acc_reused,
+    acc_val == (1 << 50) + 1 + (200 * 199 // 2),
+    cnt_reused,
+    cnt_val == (1 << 47) + 50,
+    cnt_acc == 40,
+    imm_reused,
+    imm_val == (1 << 50) + 1 + 50 * 100003,
+    alias_ok1,
+    alias_ok2,
+    alias_ok3,
+)
+";
+    let interpreter = run_program(src);
+    let flags = interpreter.lookup_name("flags").unwrap().unwrap();
+    let ValueKind::Tuple(items) = flags.kind() else {
+        panic!("expected tuple of flags");
+    };
+    for (idx, item) in items.iter().enumerate() {
+        assert!(item.as_bool(), "pyint64_inplace flag[{idx}] must be True");
+    }
+    assert_eq!(
+        interpreter.lookup_name("c1").unwrap(),
+        Some(Value::int((1 << 50) + 1))
+    );
+    assert_eq!(
+        interpreter.lookup_name("c2").unwrap(),
+        Some(Value::int((1 << 50) + 2))
+    );
+}
+
 // ── Register-VM specific tests ──────────────────────────────────────────

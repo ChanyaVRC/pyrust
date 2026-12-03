@@ -83,6 +83,50 @@ impl Value {
         Value::opaque(Opaque::PyInt64(n))
     }
 
+    /// Overwrite `self` with the Python `int` `n`, reusing `self`'s existing
+    /// `Opaque::PyInt64` slot in place when `n` requires the boxed tier and
+    /// `self` is uniquely owned (`strong == 1 && weak == 1`) (#3728).
+    #[inline(always)]
+    pub fn set_int(&mut self, n: i64) {
+        const MAX_I48: i64 = (1 << 47) - 1;
+        const MIN_I48: i64 = -(1 << 47);
+        if (MIN_I48..=MAX_I48).contains(&n) {
+            *self = Value::from_bits(TAG_INT_BITS | (n as u64 & PAYLOAD_MASK));
+        } else {
+            self.set_int64_boxed(n);
+        }
+    }
+
+    /// Out-of-line slow half of [`Value::set_int`]: store an `i64` outside the
+    /// inline `i48` range, overwriting a uniquely owned `Opaque::PyInt64`
+    /// payload in place instead of allocating and freeing a pooled slab
+    /// (#3728).
+    #[cold]
+    #[inline(never)]
+    fn set_int64_boxed(&mut self, n: i64) {
+        if top16(self.0) == TAG_OPAQUE {
+            let slot_ptr = unsafe { self.opaque_slot_ptr() };
+            // SAFETY: `top16(self.0) == TAG_OPAQUE` guarantees `slot_ptr`
+            // points to a live `OpaqueSlot`. `Value` is `!Send + !Sync`, and
+            // `strong == 1 && weak == 1` guarantees `self` is the sole strong
+            // owner with only the implicit weak reference (no variable alias,
+            // constant-pool entry, container element, `WeakValueCache` strong
+            // or weak handle, or `WeakOpaqueSlot`), so mutating the `Copy`
+            // `i64` payload of `Opaque::PyInt64` in place is sound and
+            // unobservable.
+            unsafe {
+                if (*slot_ptr).strong.get() == 1 && (*slot_ptr).weak.get() == 1 {
+                    let opaque = &mut *std::ptr::addr_of_mut!((*slot_ptr).value).cast::<Opaque>();
+                    if let Opaque::PyInt64(payload) = opaque {
+                        *payload = n;
+                        return;
+                    }
+                }
+            }
+        }
+        *self = Value::int64_boxed(n);
+    }
+
     /// Box an *unsigned* 64-bit integer as a Python `int`.
     ///
     /// [`Value::int`] takes an `i64`, so anything above `i64::MAX` would wrap

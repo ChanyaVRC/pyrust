@@ -193,9 +193,8 @@ impl Interpreter {
         // for int–int ops, so the savings are real.  This check runs
         // unconditionally (no cache overhead) so int-int loops pay nothing.
         if let (Some(a), Some(b)) = (regs[lhs as usize].as_int(), regs[rhs as usize].as_int())
-            && let Some(result) = int_int_fast(a, b, op)
+            && try_store_int_int_fast(&mut regs[dst as usize], a, b, op)
         {
-            regs[dst as usize] = result;
             return Ok(None);
         }
         // Adaptive inline cache for float / str specialisation.  Consulted after
