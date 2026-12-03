@@ -108,6 +108,57 @@ pub(crate) fn coerce_bytes_subclass_arg(v: Value) -> Value {
     }
 }
 
+/// `bytes`/`bytearray` methods whose bytes-like parameters are `Py_buffer`
+/// ("y*") arguments in CPython and therefore accept any buffer exporter.
+/// Parameters with narrower contracts (`hex(sep)`, `center`/`ljust`/`rjust`
+/// fill, `decode`) are deliberately excluded.
+fn method_takes_buffer_args(method: &str) -> bool {
+    matches!(
+        method,
+        "startswith"
+            | "endswith"
+            | "find"
+            | "rfind"
+            | "index"
+            | "rindex"
+            | "count"
+            | "replace"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "removeprefix"
+            | "removesuffix"
+            | "split"
+            | "rsplit"
+            | "partition"
+            | "rpartition"
+            | "translate"
+            | "extend"
+    )
+}
+
+/// Snapshot a `memoryview` / `array.array` argument as a plain `Bytes` value
+/// (`PyObject_GetBuffer(PyBUF_SIMPLE)`).  A released or non-contiguous view,
+/// or any other value, is returned untouched so the method's own argument
+/// check reports it.  PEP 688 exporters need the interpreter and are handled
+/// where one is available (`str(buf, enc)`, `join`).
+fn coerce_buffer_exporter_arg(v: Value) -> Value {
+    let snapshot = match v.kind() {
+        ValueKind::BuiltinObject { .. } if pyrust_builtins::memoryview::is_memoryview(&v) => {
+            pyrust_builtins::memoryview::to_simple_buffer_bytes(&v).ok()
+        }
+        ValueKind::PyInstance(_) => crate::builtin_modules::array::buffer_snapshot(&v),
+        _ => None,
+    };
+    snapshot.map(Value::bytes).unwrap_or(v)
+}
+
+/// [`coerce_bytes_subclass_arg`] plus buffer exporters, for a buffer-taking
+/// method argument.
+fn coerce_bytes_buffer_arg(v: Value) -> Value {
+    coerce_buffer_exporter_arg(coerce_bytes_subclass_arg(v))
+}
+
 /// Coerce a `startswith`/`endswith` first argument, which may be either a
 /// single prefix/suffix or a *tuple* of them.  A tuple has each element coerced
 /// (and is rebuilt); any other value is coerced directly via `coerce` (a no-op
@@ -166,12 +217,17 @@ pub(crate) fn coerce_bytes_subclass_method_args(method: &str, mut args: Vec<Valu
         return args;
     }
     let tuple_arg0 = matches!(method, "startswith" | "endswith");
+    let coerce: fn(Value) -> Value = if method_takes_buffer_args(method) {
+        coerce_bytes_buffer_arg
+    } else {
+        coerce_bytes_subclass_arg
+    };
     for (i, a) in args.iter_mut().enumerate() {
         let taken = std::mem::replace(a, Value::none());
         *a = if tuple_arg0 && i == 0 {
-            coerce_prefix_arg(taken, coerce_bytes_subclass_arg)
+            coerce_prefix_arg(taken, coerce)
         } else {
-            coerce_bytes_subclass_arg(taken)
+            coerce(taken)
         };
     }
     args
@@ -182,6 +238,7 @@ pub(crate) fn coerce_bytes_subclass_method_args(method: &str, mut args: Vec<Valu
 /// Returns `None` for the common map containing only exact primitive values,
 /// allowing callers to keep borrowing the original map without allocation.
 pub(crate) fn coerce_bytes_subclass_method_kwargs(
+    method: &str,
     kw: &pyrust_core::PyDict,
 ) -> Option<pyrust_core::PyDict> {
     if !kw.values().any(|value| {
@@ -192,9 +249,14 @@ pub(crate) fn coerce_bytes_subclass_method_kwargs(
     }) {
         return None;
     }
+    let coerce: fn(Value) -> Value = if method_takes_buffer_args(method) {
+        coerce_bytes_buffer_arg
+    } else {
+        coerce_bytes_subclass_arg
+    };
     Some(
         kw.iter()
-            .map(|(key, value)| (key.clone(), coerce_bytes_subclass_arg(value.clone())))
+            .map(|(key, value)| (key.clone(), coerce(value.clone())))
             .collect(),
     )
 }
@@ -237,7 +299,7 @@ pub(crate) fn call_bytes_method_coerced_prevalidated(
     // `translate(delete=...)` use the same bytes-like coercion as their
     // positional slots. Allocate a replacement map only for the uncommon
     // subclass/bytearray value; exact-bytes kwargs retain the borrowed map.
-    let coerced_kw = coerce_bytes_subclass_method_kwargs(kw);
+    let coerced_kw = coerce_bytes_subclass_method_kwargs(method, kw);
     let kw = coerced_kw.as_ref().unwrap_or(kw);
     let result = pyrust_builtins::bytes::call_prevalidated(method, receiver, &coerced, kw)?;
     if let Some(sep) = orig_sep
@@ -301,7 +363,10 @@ pub(crate) fn coerce_str_subclass_join_iterable(iterable: Value) -> Value {
 /// Coerce the elements of a `bytes.join` iterable so bytes-subclass / bytearray
 /// items join by their bytes value (#1928).  Mirror of
 /// [`coerce_str_subclass_join_iterable`].
-pub(crate) fn coerce_bytes_subclass_join_iterable(iterable: Value) -> Value {
+pub(crate) fn coerce_bytes_subclass_join_iterable(
+    interp: &mut Interpreter,
+    iterable: Value,
+) -> Value {
     let snapshot: Option<Vec<Value>> = match iterable.kind() {
         ValueKind::List(items) => Some(items.iter().cloned().collect()),
         ValueKind::Tuple(items) => Some(items.to_vec()),
@@ -310,18 +375,42 @@ pub(crate) fn coerce_bytes_subclass_join_iterable(iterable: Value) -> Value {
     let Some(items) = snapshot else {
         return iterable;
     };
-    let needs = items.iter().any(|v| match v.kind() {
-        ValueKind::PyInstance(inst) => matches!(
-            inst.borrow().attrs.builtin_data().map(|b| b.kind()),
-            Some(ValueKind::Bytes(_))
-        ),
-        ValueKind::BuiltinObject { ops, .. } => {
-            ops.canonical_class_tag() == Some(pyrust_core::CanonicalClassTag::Bytearray)
-        }
-        _ => false,
+    // Any non-`Bytes` object may be a buffer exporter (bytearray, memoryview,
+    // array, a `bytes` subclass, a PEP 688 class); `str`/`int`/... items fall
+    // through `coerce_bytes_join_item` untouched and are rejected by
+    // the join itself with the indexed `sequence item` error.
+    let needs = items.iter().any(|v| {
+        matches!(
+            v.kind(),
+            ValueKind::PyInstance(_) | ValueKind::BuiltinObject { .. }
+        )
     });
     if !needs {
         return iterable;
     }
-    Value::list(items.into_iter().map(coerce_bytes_subclass_arg).collect())
+    Value::list(
+        items
+            .into_iter()
+            .map(|item| coerce_bytes_join_item(interp, item))
+            .collect(),
+    )
+}
+
+/// Resolve one `bytes.join` / `bytearray.join` item to a plain `Bytes` value
+/// with `PyObject_GetBuffer(item, PyBUF_SIMPLE)` semantics (`bytes` and
+/// `bytearray` subclasses, `memoryview`, `array.array`, `mmap`, PEP 688
+/// exporters).  An item whose export fails — released or non-contiguous view,
+/// raising `__buffer__`, or not a buffer at all — is returned unchanged so the
+/// join reports CPython's `sequence item <i>: expected a bytes-like object`.
+pub(crate) fn coerce_bytes_join_item(interp: &mut Interpreter, item: Value) -> Value {
+    if !matches!(
+        item.kind(),
+        ValueKind::PyInstance(_) | ValueKind::BuiltinObject { .. }
+    ) {
+        return item;
+    }
+    match crate::interpreter::try_extract_simple_buffer_bytes(interp, &item) {
+        Ok(Some(bytes)) => Value::bytes(bytes),
+        _ => item,
+    }
 }

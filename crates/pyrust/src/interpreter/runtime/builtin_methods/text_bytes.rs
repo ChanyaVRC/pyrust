@@ -306,11 +306,17 @@ impl Interpreter {
         let needs_collect = !matches!(iterable.kind(), ValueKind::List(_) | ValueKind::Tuple(_));
         let iterable = if needs_collect {
             let items = collect_join_iterable(self, &iterable)?;
-            Value::list(items.into_iter().map(coerce_bytes_subclass_arg).collect())
+            Value::list(
+                items
+                    .into_iter()
+                    .map(|item| coerce_bytes_join_item(self, item))
+                    .collect(),
+            )
         } else {
-            // List/Tuple fast path may hold bytes-subclass / bytearray items;
-            // CPython joins them by their bytes value (#1928).
-            coerce_bytes_subclass_join_iterable(iterable)
+            // List/Tuple fast path may hold bytes-subclass / bytearray /
+            // buffer-exporter items; CPython joins them by their bytes value
+            // (#1928, #3741).
+            coerce_bytes_subclass_join_iterable(self, iterable)
         };
         pyrust_builtins::bytes::call_prevalidated(
             "join",

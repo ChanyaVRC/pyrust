@@ -246,7 +246,7 @@ impl Interpreter {
         }
         let empty_kw = PyDict::default();
         let coerced_kw = if bytearray && !splitlines {
-            coerce_bytes_subclass_method_kwargs(kw)
+            coerce_bytes_subclass_method_kwargs(method, kw)
         } else {
             None
         };

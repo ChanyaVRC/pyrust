@@ -54,24 +54,8 @@ pyrust_module! {
         }
 
         // str(object, encoding[, errors]) — bytes-to-string decoding form.
-        let bytes = match object.kind() {
-            ValueKind::Bytes(rc) => rc.as_slice().to_vec(),
-            ValueKind::Str(_) => {
-                return Err(PyError::named(
-                    "TypeError",
-                    "decoding str is not supported".to_string(),
-                ));
-            }
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "decoding to str: need a bytes-like object, {} found",
-                        pyrust_core::builtin_type_name(object)
-                    ),
-                ));
-            }
-        };
+        // The `encoding` / `errors` converters run before the object is
+        // inspected (CPython's argument clinic), so a bad name type wins.
         let encoding = match encoding {
             Some(e) => match e.kind() {
                 ValueKind::Str(s) => s.to_owned(),
@@ -101,6 +85,32 @@ pyrust_module! {
                 }
             },
             None => "strict".to_owned(),
+        };
+        // PyUnicode_FromEncodedObject: `str` (and subclasses) are rejected;
+        // anything else must export a simple contiguous buffer
+        // (`PyObject_GetBuffer(PyBUF_SIMPLE)`), and every export failure
+        // (released / non-contiguous view, raising `__buffer__`, not a buffer
+        // at all) is reported with the same `TypeError`.
+        let bytes = match object.kind() {
+            ValueKind::Bytes(rc) => rc.as_slice().to_vec(),
+            _ if crate::interpreter::is_str_or_str_subclass(object) => {
+                return Err(PyError::named(
+                    "TypeError",
+                    "decoding str is not supported".to_string(),
+                ));
+            }
+            _ => match crate::interpreter::try_extract_simple_buffer_bytes(_interp, object) {
+                Ok(Some(bytes)) => bytes,
+                _ => {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "decoding to str: need a bytes-like object, {} found",
+                            pyrust_core::builtin_type_name(object)
+                        ),
+                    ));
+                }
+            },
         };
         pyrust_builtins::bytes::decode_bytes(&bytes, &encoding, &errors)
     }

@@ -30,7 +30,7 @@ pub(crate) use value_protocols::{
     lookup_value_special_method, normalize_complex_slot_result, normalize_float_slot_result,
     normalize_int_slot_result, release_memoryview_with_interp, slot_is_callable,
     slot_is_descriptor, slot_is_dispatchable, slot_supports_descriptor_get,
-    try_extract_buffer_bytes,
+    try_extract_buffer_bytes, try_extract_simple_buffer_bytes,
 };
 use value_protocols::{
     OperatorCachePlan, OperatorDunderPlan, coerce_operand_backing, defaultdict_setitem_cache_plan,
@@ -169,7 +169,7 @@ mod builtin_methods {
         call_bytes_method_coerced_prevalidated, call_module_init, call_module_repr,
         canonical_class_by_tag, class_descriptor_display_name, class_direct_subclasses,
         class_is_subclass_of, class_mro_items, class_suppresses_instance_dict,
-        coerce_bytes_subclass_arg, coerce_bytes_subclass_join_iterable,
+        coerce_bytes_join_item, coerce_bytes_subclass_arg, coerce_bytes_subclass_join_iterable,
         coerce_bytes_subclass_method_args, coerce_bytes_subclass_method_kwargs,
         coerce_str_subclass_arg, coerce_str_subclass_join_iterable,
         coerce_str_subclass_method_args, coerce_subclass_backing, dict_view_class_by_name,

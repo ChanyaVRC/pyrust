@@ -163,12 +163,18 @@ impl Interpreter {
         let needs_collect = !matches!(args[0].kind(), ValueKind::List(_) | ValueKind::Tuple(_));
         if needs_collect {
             let items = collect_join_iterable(self, &args[0])?;
-            args[0] = Value::list(items.into_iter().map(coerce_bytes_subclass_arg).collect());
+            args[0] = Value::list(
+                items
+                    .into_iter()
+                    .map(|item| coerce_bytes_join_item(self, item))
+                    .collect(),
+            );
         } else {
-            // List/Tuple fast path may hold bytes-subclass / bytearray items;
-            // CPython joins them by their bytes value (#1928).
-            args[0] =
-                coerce_bytes_subclass_join_iterable(std::mem::replace(&mut args[0], Value::none()));
+            // List/Tuple fast path may hold bytes-subclass / bytearray /
+            // buffer-exporter items; CPython joins them by their bytes value
+            // (#1928, #3741).
+            let iterable = std::mem::replace(&mut args[0], Value::none());
+            args[0] = coerce_bytes_subclass_join_iterable(self, iterable);
         }
         Ok(args)
     }

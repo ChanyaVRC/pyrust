@@ -393,7 +393,7 @@ impl Interpreter {
                     let coerced_kw = if splitlines {
                         None
                     } else {
-                        coerce_bytes_subclass_method_kwargs(kw)
+                        coerce_bytes_subclass_method_kwargs(method, kw)
                     };
                     let kw = if splitlines {
                         &empty_kw
