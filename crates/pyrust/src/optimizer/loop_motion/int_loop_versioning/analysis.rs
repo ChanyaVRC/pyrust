@@ -506,8 +506,9 @@ fn find_int_loop_candidates(
             continue;
         };
 
-        // Fusion opportunity: the last two non-sync insns forming a
-        // BinOpImm(v,v,Add,imm) + CmpJump(v, …) back-edge pair.
+        // Fusion opportunity: the last non-sync instruction before `back` is a
+        // self-updating `Add`/`Sub` immediate/constant step paired with a
+        // comparison back-edge (or a `len`-header comparison).
         let mut prev_non_sync = None;
         for i in (h..back).rev() {
             if !matches!(insns[i], Insn::SyncModuleGlobal(..)) {
@@ -522,50 +523,84 @@ fn find_int_loop_candidates(
                 .filter_map(|(rel, region_insn)| int_loop_target(h + rel, region_insn))
                 .any(|t| t > p && t <= back)
         });
-        let has_reg_fusion = prev_non_sync.is_some_and(|p| {
-            matches!(
-                (&insns[p], &insns[back]),
-                (
-                    Insn::BinOpImm(d, s, BinaryOp::Add, _, _),
-                    Insn::CmpJumpIfTrue(a, _, _, _) | Insn::CmpJumpIfFalse(a, _, _, _),
-                ) if d == s && a == d
-            )
-        }) && !has_fusion_interior_landing;
-        let const_fuse = if !has_reg_fusion
-            && let Some(p) = prev_non_sync
-            && let Insn::BinOpImm(d, s, BinaryOp::Add, _, _) = &insns[p]
-            && d == s
-            && let Insn::CmpJumpIfTrueConst(a, _, cidx, _)
-            | Insn::CmpJumpIfFalseConst(a, _, cidx, _) = &insns[back]
-            && a == d
-            && !has_fusion_interior_landing
-            && *num_regs < MAX_FRAME_REGS
+        let mut const_fuse: Option<(Reg, u16)> = None;
+        let counted_latch = if !has_fusion_interior_landing
+            && let Some(step_pc) = prev_non_sync
+            && let Some((var, imm)) = int_loop_latch_step(&insns[step_pc], consts)
         {
-            Some((*num_regs as Reg, *cidx))
+            match kind {
+                IntLoopCandidateKind::Inverted | IntLoopCandidateKind::BottomTested => {
+                    match insns[back] {
+                        Insn::CmpJumpIfTrue(a, op, b, off)
+                        | Insn::CmpJumpIfFalse(a, op, b, off) => {
+                            let oriented = if a == var {
+                                Some((op, b))
+                            } else if b == var {
+                                flip_int_cmp_op(op).map(|flipped| (flipped, a))
+                            } else {
+                                None
+                            };
+                            oriented.map(|(op, stop)| IntLoopCountedLatch {
+                                step_pc,
+                                var,
+                                op,
+                                stop,
+                                imm,
+                                jump_when_true: matches!(insns[back], Insn::CmpJumpIfTrue(..)),
+                                orig_off: off,
+                            })
+                        }
+                        Insn::CmpJumpIfTrueConst(a, op, cidx, off)
+                        | Insn::CmpJumpIfFalseConst(a, op, cidx, off)
+                            if a == var && *num_regs < MAX_FRAME_REGS =>
+                        {
+                            let tmp = *num_regs as Reg;
+                            const_fuse = Some((tmp, cidx));
+                            Some(IntLoopCountedLatch {
+                                step_pc,
+                                var,
+                                op,
+                                stop: tmp,
+                                imm,
+                                jump_when_true: matches!(insns[back], Insn::CmpJumpIfTrueConst(..)),
+                                orig_off: off,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                IntLoopCandidateKind::LenHeaderWhile { callee, seq, .. }
+                    if step_pc > hdr && var != seq =>
+                {
+                    match insns[hdr] {
+                        Insn::CmpJumpIfFalse(a, op, b, _) | Insn::CmpJumpIfTrue(a, op, b, _) => {
+                            let latched_op = if a == var && b == callee {
+                                Some(op)
+                            } else if b == var && a == callee {
+                                flip_int_cmp_op(op)
+                            } else {
+                                None
+                            };
+                            latched_op.map(|op| IntLoopCountedLatch {
+                                step_pc,
+                                var,
+                                op,
+                                stop: callee,
+                                imm,
+                                jump_when_true: matches!(insns[hdr], Insn::CmpJumpIfFalse(..)),
+                                orig_off: (hdr as i64 - back as i64) as i32,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                IntLoopCandidateKind::ForIter { .. }
+                | IntLoopCandidateKind::LenHeaderWhile { .. } => None,
+            }
         } else {
             None
         };
-        let len_latch = if let IntLoopCandidateKind::LenHeaderWhile { callee, seq, .. } = kind
-            && let Some(add) = prev_non_sync
-            && let Insn::BinOpImm(dst, src, BinaryOp::Add, imm, _) = insns[add]
-            && dst == src
-            && dst != seq
-            && let Insn::CmpJumpIfFalse(a, op, b, _) | Insn::CmpJumpIfTrue(a, op, b, _) = insns[hdr]
-            && a == dst
-            && b == callee
-            && !has_fusion_interior_landing
-        {
-            Some(IntLoopLenLatch {
-                add,
-                var: dst,
-                op,
-                imm,
-                jump_when_true: matches!(insns[hdr], Insn::CmpJumpIfFalse(..)),
-            })
-        } else {
-            None
-        };
-        let has_fusion = has_reg_fusion || const_fuse.is_some() || len_latch.is_some();
+        let has_fusion = counted_latch.is_some();
         if syncs.is_empty() && !has_fusion {
             h += 1;
             continue;
@@ -630,7 +665,7 @@ fn find_int_loop_candidates(
             const_fuse,
             variants,
             closed_form,
-            len_latch,
+            counted_latch,
         });
         h = back + 1;
     }

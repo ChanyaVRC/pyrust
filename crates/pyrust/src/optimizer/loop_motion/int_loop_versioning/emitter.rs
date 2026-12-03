@@ -223,38 +223,34 @@ fn emit_int_loop_fast_copies(
                 fast_index[i - cand.head] = entry_pos;
                 match &insns[i] {
                     _ if i < cand.header() => {}
-                    Insn::BinOpImm(..)
-                        if cand.len_latch.as_ref().is_some_and(|latch| latch.add == i) =>
+                    _ if cand
+                        .counted_latch
+                        .as_ref()
+                        .is_some_and(|latch| latch.step_pc == i) =>
                     {
                         let latch = cand
-                            .len_latch
+                            .counted_latch
                             .as_ref()
                             .expect("the arm guard proved the latch is present");
-                        let IntLoopCandidateKind::LenHeaderWhile { callee, .. } = cand.kind else {
-                            unreachable!("only a len header carries this latch");
+                        let fused_insn = if latch.jump_when_true {
+                            Insn::CountCmpJumpTrue(
+                                latch.var,
+                                latch.op,
+                                latch.stop,
+                                latch.imm,
+                                latch.orig_off,
+                            )
+                        } else {
+                            Insn::CountCmpJumpFalse(
+                                latch.var,
+                                latch.op,
+                                latch.stop,
+                                latch.imm,
+                                latch.orig_off,
+                            )
                         };
-                        let to_body_top = (cand.header() as i64 - cand.back as i64) as i32;
                         fast_index[cand.back - cand.head] = fast.len();
-                        fast.push(IntLoopFastEntry::Copied(
-                            cand.back,
-                            if latch.jump_when_true {
-                                Insn::CountCmpJumpTrue(
-                                    latch.var,
-                                    latch.op,
-                                    callee,
-                                    latch.imm,
-                                    to_body_top,
-                                )
-                            } else {
-                                Insn::CountCmpJumpFalse(
-                                    latch.var,
-                                    latch.op,
-                                    callee,
-                                    latch.imm,
-                                    to_body_top,
-                                )
-                            },
-                        ));
+                        fast.push(IntLoopFastEntry::Copied(cand.back, fused_insn));
                         i = cand.back + 1;
                         continue;
                     }
@@ -284,51 +280,6 @@ fn emit_int_loop_fast_copies(
                             i,
                             Insn::GetItemSeqIntOrExit(*dst, *obj, *idx, 0),
                         ));
-                    }
-                    Insn::BinOpImm(d, s, BinaryOp::Add, imm, _) if d == s && i < cand.back => {
-                        let mut j = i + 1;
-                        while j < cand.back && matches!(insns[j], Insn::SyncModuleGlobal(..)) {
-                            j += 1;
-                        }
-                        let interior_landing = insns[cand.head..=cand.back]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(rel, region_insn)| {
-                                int_loop_target(cand.head + rel, region_insn)
-                            })
-                            .any(|t| t > i && t <= cand.back);
-                        let fused = if j == cand.back && !interior_landing {
-                            match &insns[cand.back] {
-                                Insn::CmpJumpIfTrue(a, op, b, off) if a == d => {
-                                    Some(Insn::CountCmpJumpTrue(*d, *op, *b, *imm, *off))
-                                }
-                                Insn::CmpJumpIfFalse(a, op, b, off) if a == d => {
-                                    Some(Insn::CountCmpJumpFalse(*d, *op, *b, *imm, *off))
-                                }
-                                Insn::CmpJumpIfTrueConst(a, op, _, off)
-                                    if a == d && cand.const_fuse.is_some() =>
-                                {
-                                    let (tmp, _) = cand.const_fuse.unwrap();
-                                    Some(Insn::CountCmpJumpTrue(*d, *op, tmp, *imm, *off))
-                                }
-                                Insn::CmpJumpIfFalseConst(a, op, _, off)
-                                    if a == d && cand.const_fuse.is_some() =>
-                                {
-                                    let (tmp, _) = cand.const_fuse.unwrap();
-                                    Some(Insn::CountCmpJumpFalse(*d, *op, tmp, *imm, *off))
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(fused_insn) = fused {
-                            fast_index[cand.back - cand.head] = fast.len();
-                            fast.push(IntLoopFastEntry::Copied(cand.back, fused_insn));
-                            i = cand.back + 1;
-                            continue;
-                        }
-                        fast.push(IntLoopFastEntry::Copied(i, insns[i].clone()));
                     }
                     _ => {
                         fast.push(IntLoopFastEntry::Copied(i, insns[i].clone()));
