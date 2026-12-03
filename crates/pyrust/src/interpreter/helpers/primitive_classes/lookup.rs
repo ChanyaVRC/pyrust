@@ -73,6 +73,7 @@ pub(crate) fn is_untagged_builtin_type_class(class: &Rc<RefCell<PyClass>>) -> bo
         || BUILTIN_TYPE_CLASSES.with(|classes| classes.iter().any(|entry| ptr == Rc::as_ptr(entry)))
         || DictViewClass::from_class(class).is_some()
         || NativeIteratorClass::from_class(class) == Some(NativeIteratorClass::Bytearray)
+        || is_opaque_builtin_type_class(class)
 }
 
 /// Look up the per-primitive `PyClass` singleton for one of the migrated

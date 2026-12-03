@@ -898,6 +898,11 @@ fn build_primitive_class_dispatch() -> std::cell::RefCell<PrimitiveClassDispatch
             }
         }
     });
+    // Issue #3753: opaque runtime type classes (`builtin_function_or_method`,
+    // `generator`, `types.UnionType`, …) built before this table.
+    for_each_materialized_opaque_type(|class, dispatch| {
+        cell.borrow_mut().insert(Rc::as_ptr(class), dispatch);
+    });
     DEQUE_ITERATOR_CLASSES.with(|deque| {
         if let Some(classes) = deque.get() {
             for (kind, class) in NativeIteratorClass::DEQUE.iter().zip(classes) {

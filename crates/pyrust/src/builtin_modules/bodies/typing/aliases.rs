@@ -775,38 +775,54 @@ pub(super) fn typevar_init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
             ));
         }
     };
-    let name_val = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
-        PyError::named(
-            "TypeError",
-            "TypeVar() requires at least 1 argument (the name)".to_string(),
-        )
-    })?;
-    let Some(name_str) = name_val.as_str().map(str::to_string) else {
-        return Err(PyError::named(
-            "TypeError",
-            "TypeVar() name must be a string".to_string(),
+    // Argument Clinic parsing of `typevar.__new__(name, *constraints,
+    // bound=None, covariant=False, contravariant=False,
+    // infer_variance=False)`, with CPython 3.12's error wording.
+    let mut positional = args[1..].iter().filter(|a| a.name.is_none());
+    let mut name_val = positional.next().map(|a| a.value.clone());
+    let constraints: Vec<Value> = positional.map(|a| a.value.clone()).collect();
+    let mut bound = Value::none();
+    let mut flags: [Option<Value>; 3] = [None, None, None];
+    for arg in args[1..].iter().filter(|a| a.name.is_some()) {
+        let keyword = arg.name.as_deref().unwrap_or_default();
+        match keyword {
+            // Clinic's vararg unpacker reports a positional `name` repeated
+            // by keyword without naming it.
+            "name" if name_val.is_some() => {
+                return Err(pyrust_core::type_err!(
+                    "invalid keyword argument for typevar()"
+                ));
+            }
+            "name" => name_val = Some(arg.value.clone()),
+            "bound" => bound = arg.value.clone(),
+            "covariant" => flags[0] = Some(arg.value.clone()),
+            "contravariant" => flags[1] = Some(arg.value.clone()),
+            "infer_variance" => flags[2] = Some(arg.value.clone()),
+            _ => {
+                return Err(pyrust_core::type_err!(
+                    "'{keyword}' is an invalid keyword argument for typevar()"
+                ));
+            }
+        }
+    }
+    let Some(name_val) = name_val else {
+        return Err(pyrust_core::type_err!(
+            "typevar() missing required argument 'name' (pos 1)"
         ));
     };
-    // Positional constraints (`TypeVar('T', int, str)`).
-    let constraints: Vec<Value> = args[2..]
-        .iter()
-        .filter(|a| a.name.is_none())
-        .map(|a| a.value.clone())
-        .collect();
-    let bound = args
-        .iter()
-        .find(|a| a.name.as_deref() == Some("bound"))
-        .map(|a| a.value.clone())
-        .unwrap_or_else(Value::none);
-    let mut kw_flag = |name: &str| -> Result<bool> {
-        match args.iter().find(|a| a.name.as_deref() == Some(name)) {
-            Some(arg) => interp.truthy_value(&arg.value),
-            None => Ok(false),
-        }
+    let Some(name_str) = name_val.as_str().map(str::to_string) else {
+        let actual = crate::interpreter::error_type_name_str(&name_val);
+        return Err(pyrust_core::type_err!(
+            "typevar() argument 'name' must be str, not {actual}"
+        ));
     };
-    let covariant = kw_flag("covariant")?;
-    let contravariant = kw_flag("contravariant")?;
-    let infer_variance = kw_flag("infer_variance")?;
+    let mut truthy_flags = [false; 3];
+    for (flag, value) in truthy_flags.iter_mut().zip(&flags) {
+        if let Some(value) = value {
+            *flag = interp.truthy_value(value)?;
+        }
+    }
+    let [covariant, contravariant, infer_variance] = truthy_flags;
     if covariant && contravariant {
         return Err(PyError::named(
             "ValueError",
@@ -817,6 +833,20 @@ pub(super) fn typevar_init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
         return Err(PyError::named(
             "ValueError",
             "Variance cannot be specified with infer_variance.".to_string(),
+        ));
+    }
+    // `bound = type_check(bound, "Bound must be a type.")` (constraints are
+    // stored unchecked).
+    let bound_given = !bound.is_none();
+    if bound_given {
+        bound = super::special_aliases::type_check(interp, bound, "Bound must be a type.")?;
+    }
+    if constraints.len() == 1 {
+        return Err(pyrust_core::type_err!("A single constraint is not allowed"));
+    }
+    if !constraints.is_empty() && bound_given {
+        return Err(pyrust_core::type_err!(
+            "Constraints cannot be combined with bound=..."
         ));
     }
     // CPython records the *caller's* module on the TypeVar instance.
@@ -922,9 +952,34 @@ fn build_special_form_class(name: &'static str, reg_name: &'static str) -> Rc<Re
         Value::builtin_function(reg_name),
     );
     attrs.insert("__module__".to_string(), Value::string("typing"));
+    // `Union`, `Optional`, `ClassVar`, `Final` and `Literal` are
+    // `_SpecialForm` instances in CPython, whose `__call__` refuses
+    // instantiation (`Callable` / `Type` are generic aliases instead).
+    if matches!(
+        name,
+        "Union" | "Optional" | "ClassVar" | "Final" | "Literal"
+    ) {
+        attrs.insert(
+            "__new__".to_string(),
+            Value::builtin_function("typing._SpecialFormClass.__new__"),
+        );
+    }
     let mut pyclass = PyClass::new(name, name, None, attrs);
     pyclass.override_repr = Some(format!("typing.{name}").into_boxed_str());
     Rc::new(RefCell::new(pyclass))
+}
+
+/// `typing.Union()`: CPython's `_SpecialForm.__call__` refuses to
+/// instantiate a special form.
+pub(super) fn special_form_class_new(
+    _interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let name = match args.first().map(|arg| arg.value.kind()) {
+        Some(ValueKind::PyClass(class)) => class.borrow().name.clone(),
+        _ => "Union".to_string(),
+    };
+    Err(pyrust_core::type_err!("Cannot instantiate typing.{name}"))
 }
 
 fn current_special_form_class(name: &str) -> Option<Rc<RefCell<PyClass>>> {

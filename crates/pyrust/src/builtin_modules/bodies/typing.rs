@@ -85,6 +85,7 @@ mod tests;
 pub(crate) use aliases::legacy_alias_delegate;
 pub(crate) use generation::{is_protocol_marker_class, is_protocol_subclass};
 pub(crate) use members::post_load_init;
+pub(crate) use special_aliases::union_substituted_members;
 
 enum MappingProxySubscriptPolicy {
     Accept,
@@ -314,6 +315,11 @@ pyrust_module! {
     #[py_name = "_optional_cgi"]
     fn optional_class_getitem(args) -> Result<Value> { aliases::special_form_class_getitem(_interp, "Optional", args) }
 
+    /// `_SpecialForm.__call__` for the special forms PyRust models as
+    /// classes: `typing.Union()` raises "Cannot instantiate typing.Union".
+    #[py_name = "_SpecialFormClass.__new__"]
+    fn special_form_class_new(args) -> Result<Value> { aliases::special_form_class_new(_interp, args) }
+
     #[method_descriptor]
     #[py_name = "_union_cgi"]
     fn union_class_getitem(args) -> Result<Value> { aliases::special_form_class_getitem(_interp, "Union", args) }
@@ -490,6 +496,27 @@ pyrust_module! {
             let _ = _interp;
             Ok(forms::is_unpacked_typevartuple(self_val.0))
         }
+    }
+
+    // ── _UnionGenericAlias ───────────────────────────────────────────────────
+    //
+    // `type(Union[int, str])`.  Union aliases are native `GenericAlias`
+    // values, so these bodies take that receiver rather than a `PyInstance`;
+    // `post_load_init` makes the class a `_GenericAlias` subclass and
+    // registers it as the type the runtime reports for union aliases.
+
+    class _UnionGenericAlias {
+        fn copy_with(args) -> Result<Value> { special_aliases::union_alias_copy_with(_interp, args) }
+        fn __getitem__(args) -> Result<Value> { special_aliases::union_alias_getitem(_interp, args) }
+        fn __eq__(args) -> Result<Value> { special_aliases::union_alias_eq(_interp, args) }
+        fn __hash__(args) -> Result<Value> { special_aliases::union_alias_hash(_interp, args) }
+        fn __repr__(args) -> Result<Value> { special_aliases::union_alias_repr(_interp, args) }
+        fn __reduce__(args) -> Result<Value> { special_aliases::union_alias_reduce(_interp, args) }
+        fn __or__(args) -> Result<Value> { special_aliases::union_alias_or(_interp, args, false) }
+        fn __ror__(args) -> Result<Value> { special_aliases::union_alias_or(_interp, args, true) }
+        fn __mro_entries__(args) -> Result<Value> { special_aliases::union_alias_mro_entries(_interp, args) }
+        fn __instancecheck__(args) -> Result<Value> { special_aliases::union_alias_check(_interp, args, true) }
+        fn __subclasscheck__(args) -> Result<Value> { special_aliases::union_alias_check(_interp, args, false) }
     }
 
     class _ConcatenateGenericAlias {

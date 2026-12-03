@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::error::Result;
 use crate::interpreter::{
     Interpreter, class_hash_inherits_builtin_none, function_type_singleton, lookup_class_attr,
-    method_type_singleton, type_class_singleton,
+    method_type_singleton, opaque_type_token, type_class_singleton,
 };
 use crate::value::{Value, ValueKind};
 
@@ -101,6 +101,11 @@ fn builtin_class_has_method(class: &ClassRc, method: &str) -> bool {
     }
     if is(type_class_singleton()) {
         return matches!(method, "__call__" | "__hash__");
+    }
+    // The opaque runtime types (`generator`, `builtin_function_or_method`,
+    // `types.UnionType`, …) share the slot tables of their legacy tokens.
+    if let Some(token) = opaque_type_token(class) {
+        return token_has_method(token, method);
     }
     false
 }
