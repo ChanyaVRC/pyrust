@@ -23,7 +23,10 @@ use super::state::{
 };
 use super::transcendental;
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter, coerce_subclass_backing};
+use crate::interpreter::{
+    ExpandedCallArg, Interpreter, coerce_subclass_backing, effective_builtin_receiver,
+    lookup_class_attr_owner,
+};
 use crate::value::{PyDict, Value, ValueKind};
 
 pub(super) const ROUNDING_ERROR: &str = "valid values for rounding are:\n  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,\n   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,\n   ROUND_05UP]";
@@ -455,6 +458,90 @@ pub(super) fn pow_op(
         None => transcendental::power(&a, &b, ctx),
     })?;
     new_decimal(result)
+}
+
+/// The `ternary_op` slot walk of `pow(v, w, z)` (`z` not `None`) for the
+/// operand types that reach `Decimal`'s C `nb_power`: the slots of `v`, `w`
+/// and `z` are tried in that order and the first result other than
+/// `NotImplemented` wins.
+///
+/// * `Decimal` (or a subclass not overriding `__pow__` / `__rpow__`) takes
+///   the call only when all three operands are `Decimal` or `int`, and
+///   computes `power_modulo`.
+/// * `float` raises its "3rd argument not allowed" `TypeError`.
+/// * Everything else (`int`, Python classes, whose `slot_nb_power` only
+///   calls the first operand's `__pow__`) answers `NotImplemented`.
+///
+/// Returns `None` when no operand carries the `Decimal` slot, leaving the
+/// ordinary integer / user-class handling to the caller.
+pub(super) fn ternary_pow(
+    interp: &mut Interpreter,
+    v: &Value,
+    w: &Value,
+    z: &Value,
+) -> Option<Result<Value>> {
+    #[derive(PartialEq)]
+    enum Slot {
+        Decimal,
+        Float,
+        Other,
+    }
+    let slot_of = |value: &Value| match value.kind() {
+        ValueKind::Float(_) => Slot::Float,
+        ValueKind::PyInstance(instance) => {
+            let class = Rc::clone(&instance.borrow().class);
+            let overridden = ["__pow__", "__rpow__"].iter().any(|name| {
+                lookup_class_attr_owner(&class, name).is_some_and(|owner| !is_decimal_class(&owner))
+            });
+            if overridden {
+                Slot::Other
+            } else if dec_of(value).is_some() {
+                Slot::Decimal
+            } else if matches!(
+                effective_builtin_receiver(value, &[])
+                    .map(|b| matches!(b.kind(), ValueKind::Float(_))),
+                Some(true)
+            ) {
+                Slot::Float
+            } else {
+                Slot::Other
+            }
+        }
+        _ => Slot::Other,
+    };
+    let operands = [v, w, z];
+    let slots = operands.map(slot_of);
+    if !slots.contains(&Slot::Decimal) {
+        return None;
+    }
+    for slot in &slots {
+        match slot {
+            Slot::Float => {
+                return Some(Err(type_error(
+                    "pow() 3rd argument not allowed unless all arguments are integers",
+                )));
+            }
+            Slot::Decimal => {
+                if let (Some(a), Some(b), Some(m)) =
+                    (convert_operand(v), convert_operand(w), convert_operand(z))
+                {
+                    let result = current_cell().and_then(|cell| {
+                        run(interp, &cell, |ctx| {
+                            transcendental::power_modulo(&a, &b, &m, ctx)
+                        })
+                    });
+                    return Some(result.and_then(new_decimal));
+                }
+            }
+            Slot::Other => {}
+        }
+    }
+    Some(Err(type_error(format!(
+        "unsupported operand type(s) for ** or pow(): '{}', '{}', '{}'",
+        type_name(v),
+        type_name(w),
+        type_name(z),
+    ))))
 }
 
 /// A unary slot (`__neg__`, `__pos__`, `__abs__`).

@@ -328,7 +328,7 @@ impl Interpreter {
             return single_byte_or_err(&data);
         }
         // Integer (or __index__): must be in range(256).
-        let coerced = self.coerce_printf_int_arg(arg)?;
+        let coerced = self.coerce_printf_int_arg(arg, 'c')?;
         match coerced.kind() {
             ValueKind::Int(n) if (0..=255).contains(&n) => Ok(n as u8),
             ValueKind::Bool(b) => Ok(b as u8),

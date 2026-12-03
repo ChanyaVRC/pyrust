@@ -324,7 +324,21 @@ pyrust_module! {
                         Err(e) => return Err(e),
                         _ => {}
                     }
+                } else if lookup_class_attr(&class, "__rpow__").is_some() {
+                    // `slot_nb_power` is installed by `__rpow__` alone, and a
+                    // ternary call then looks `__pow__` up unconditionally.
+                    return Err(PyError::named("AttributeError", "__pow__".to_string()));
                 }
+            }
+
+            // `ternary_op`: `Decimal`'s C `nb_power` slot answers for any of
+            // the three operands (`pow(2, Decimal(3), 5)`,
+            // `pow(2, 3, Decimal(5))`).  Python classes only ever see
+            // `base.__pow__`, handled above.
+            if let Some(result) =
+                crate::builtin_modules::decimal::ternary_pow(_interp, base_val, exp_val, mod_val)
+            {
+                return result;
             }
 
             // Normalize builtin subclasses (e.g. `int` subclasses in any of

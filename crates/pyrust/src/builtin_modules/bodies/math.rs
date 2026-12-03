@@ -97,11 +97,11 @@ pyrust_module! {
     }
 
     fn log2(args) -> Result<Value> {
-        unary_checked(_interp, FN_NAME, args, f64::log2)
+        floating::log_unary(_interp, FN_NAME, args, f64::log2)
     }
 
     fn log10(args) -> Result<Value> {
-        unary_checked(_interp, FN_NAME, args, f64::log10)
+        floating::log_unary(_interp, FN_NAME, args, f64::log10)
     }
 
     fn isnan(args) -> Result<Value> {

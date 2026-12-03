@@ -6,10 +6,11 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{
     ConsumerIterator, ExpandedCallArg, Interpreter, reject_keyword_args_expanded, value_to_float,
 };
-use crate::value::{PyToPrimitive, Value, ValueKind};
+use crate::value::{PyBigInt, PyBigIntSign, PyToPrimitive, Value, ValueKind};
 
 use super::coercion::{
-    math_arg_to_float, single_float, two_floats, value_to_exp_int, value_to_steps_int,
+    math_arg_to_float, math_integral_exact, single_float, two_floats, value_to_exp_int,
+    value_to_steps_int,
 };
 use super::float_algorithms::{
     check_math_overflow, check_math_result, frexp_f64, ieee_remainder, ldexp_f64, nextafter_f64,
@@ -82,18 +83,24 @@ pub(super) fn log(
     args: &[ExpandedCallArg],
 ) -> Result<Value> {
     reject_keyword_args_expanded(fn_name, args)?;
-    if args.is_empty() || args.len() > 2 {
+    // Argument Clinic's `PyArg_UnpackTuple(args, "log", 1, 2, ...)` wording.
+    if args.is_empty() {
         return Err(PyError::named(
             "TypeError",
-            format!("{fn_name}() takes one or two arguments"),
+            "log expected at least 1 argument, got 0".to_string(),
         ));
     }
-    let x = math_arg_to_float(interp, &args[0].value)?;
+    if args.len() > 2 {
+        return Err(PyError::named(
+            "TypeError",
+            format!("log expected at most 2 arguments, got {}", args.len()),
+        ));
+    }
+    // `math_log_impl`: `loghelper(x)` completes (domain errors included)
+    // before `loghelper(base)` runs, then a float true division.
+    let ln_x = loghelper(interp, &args[0].value, f64::ln)?;
     if args.len() == 2 {
-        let base = math_arg_to_float(interp, &args[1].value)?;
-        // Check x before base so log(0, 1) -> ValueError (not ZeroDivisionError).
-        let ln_x = check_math_result(x, x.ln())?;
-        let ln_base = check_math_result(base, base.ln())?;
+        let ln_base = loghelper(interp, &args[1].value, f64::ln)?;
         if ln_base == 0.0 {
             return Err(PyError::named(
                 "ZeroDivisionError",
@@ -102,7 +109,86 @@ pub(super) fn log(
         }
         Ok(Value::float(ln_x / ln_base))
     } else {
-        Ok(Value::float(check_math_result(x, x.ln())?))
+        Ok(Value::float(ln_x))
+    }
+}
+
+/// `math.log2` / `math.log10`: `loghelper(arg, func)` over exactly one
+/// positional argument.
+pub(super) fn log_unary(
+    interp: &mut Interpreter,
+    fn_name: &str,
+    args: &[ExpandedCallArg],
+    func: fn(f64) -> f64,
+) -> Result<Value> {
+    reject_keyword_args_expanded(fn_name, args)?;
+    if args.len() != 1 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "{fn_name}() takes exactly one argument ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    Ok(Value::float(loghelper(interp, &args[0].value, func)?))
+}
+
+/// CPython `loghelper`: an `int` (subclasses included) is handled exactly,
+/// so an integer too large for a `double` still has a logarithm; any other
+/// argument goes through the float conversion and `math_1`'s error mapping.
+fn loghelper(interp: &mut Interpreter, arg: &Value, func: fn(f64) -> f64) -> Result<f64> {
+    let Some(int) = math_integral_exact(arg) else {
+        let x = math_arg_to_float(interp, arg)?;
+        return check_math_result(x, func(x));
+    };
+    let domain_error = || PyError::named("ValueError", "math domain error".to_string());
+    match int.kind() {
+        ValueKind::Int(n) if n > 0 => Ok(func(n as f64)),
+        ValueKind::BigInt(b) if b.sign() == PyBigIntSign::Plus => {
+            let (mantissa, exponent) = bigint_frexp(b);
+            if exponent <= 1024 {
+                // Representable as a double: the plain conversion path.
+                Ok(func(ldexp_f64(mantissa, exponent as i32)))
+            } else {
+                // The conversion overflows, but the value is
+                // `mantissa * 2**exponent`, so `log ~= log(mantissa) +
+                // log(2) * exponent`.
+                Ok(func(mantissa) + func(2.0) * exponent as f64)
+            }
+        }
+        _ => Err(domain_error()),
+    }
+}
+
+/// CPython `_PyLong_Frexp` for a positive integer: `(m, e)` with
+/// `0.5 <= m < 1` and `a ~= m * 2**e`, the mantissa rounded half-even to 53
+/// bits.
+fn bigint_frexp(a: &PyBigInt) -> (f64, i64) {
+    const MANT_DIG: u64 = 53;
+    let bits = a.bits();
+    let (mantissa, exponent) = if bits <= MANT_DIG {
+        let value = a.to_u64().unwrap_or(0);
+        (value << (MANT_DIG - bits), bits as i64)
+    } else {
+        let shift = bits - MANT_DIG;
+        // The top 54 bits: the 53 kept ones plus the rounding (half) bit.
+        let top = (a >> (shift - 1)).to_u64().unwrap_or(0);
+        let mut kept = top >> 1;
+        let half = top & 1 == 1;
+        // Any set bit below the half bit makes the tail more than half.
+        let sticky = a.trailing_zeros().is_some_and(|zeros| zeros < shift - 1);
+        if half && (sticky || kept & 1 == 1) {
+            kept += 1;
+        }
+        (kept, bits as i64)
+    };
+    // `mantissa` is in `[2**52, 2**53]`, so the scaling below is exact.
+    let x = mantissa as f64 / (1u64 << MANT_DIG) as f64;
+    if x == 1.0 {
+        (0.5, exponent + 1)
+    } else {
+        (x, exponent)
     }
 }
 

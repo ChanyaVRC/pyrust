@@ -123,6 +123,17 @@ fn module_class(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<Rc<RefCell
     }
 }
 
+/// `pow(v, w, z)` through `Decimal`'s ternary `nb_power` slot (the builtin
+/// `pow` calls this once a modulus is given); see [`api::ternary_pow`].
+pub(crate) fn ternary_pow(
+    interp: &mut Interpreter,
+    v: &Value,
+    w: &Value,
+    z: &Value,
+) -> Option<Result<Value>> {
+    api::ternary_pow(interp, v, w, z)
+}
+
 /// Post-import hook: give the classes their C type identity, build
 /// `DecimalTuple`, the template contexts and the context variable, register
 /// `Decimal` as a `numbers.Number` and restore CPython's namespace order.

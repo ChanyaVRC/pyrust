@@ -7,7 +7,36 @@ impl Interpreter {
     /// Non-`PyInstance` values are returned unchanged; `str_printf_to_int` will
     /// handle them (or raise `TypeError`) as before.  This mirrors CPython's
     /// `PyNumber_Index` pre-coercion that happens before `formatlong`.
-    fn coerce_printf_int_arg(&mut self, val: Value) -> Result<Value> {
+    ///
+    /// `%d` / `%i` / `%u` follow CPython's `mainformatlong`, which converts
+    /// through `PyNumber_Long` (`__int__`, then `__index__`) so `Decimal`,
+    /// `Fraction` and any `__int__` object are accepted; `%o` / `%x` / `%X`
+    /// (and `%c`) use `PyNumber_Index` only.  A `TypeError` raised by the
+    /// conversion becomes the caller's "format: a real number / an integer
+    /// is required" message; any other exception (`Decimal('NaN')`'s
+    /// `ValueError`, an infinity's `OverflowError`) propagates.
+    fn coerce_printf_int_arg(&mut self, val: Value, conv: char) -> Result<Value> {
+        fn is_type_error(err: &PyError) -> bool {
+            match err.kind() {
+                pyrust_core::PyErrorKind::Named(cls, _) => cls.as_ref() == "TypeError",
+                pyrust_core::PyErrorKind::Class(cls, _) => {
+                    crate::interpreter::class_is_builtin_exception_subclass(cls, "TypeError")
+                }
+                pyrust_core::PyErrorKind::Raised(exc) => match exc.kind() {
+                    ValueKind::PyInstance(inst) => {
+                        crate::interpreter::class_is_builtin_exception_subclass(
+                            &inst.borrow().class,
+                            "TypeError",
+                        )
+                    }
+                    ValueKind::PyClass(cls) => {
+                        crate::interpreter::class_is_builtin_exception_subclass(cls, "TypeError")
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
         // Use a tag enum so the borrow from val.kind() ends before we move val.
         enum Tag {
             Instance(Rc<RefCell<PyInstance>>),
@@ -21,36 +50,41 @@ impl Interpreter {
             Tag::Other => return Ok(val),
             Tag::Instance(rc) => rc,
         };
-        // Int subclass: extract the backing primitive (Int or BigInt).
+        let int_slot = matches!(conv, 'd' | 'i' | 'u');
+        // Int subclass: extract the backing primitive (Int or BigInt); a float
+        // subclass is truncated by `%d` like a float.
         if let Some(backing) = builtin_data_backing(&val)
-            && matches!(
+            && (matches!(
                 backing.kind(),
                 ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
-            )
+            ) || (int_slot && matches!(backing.kind(), ValueKind::Float(_))))
         {
             return Ok(backing);
         }
-        // Non-int-subclass: look for __index__.
         let class = Rc::clone(&inst_rc.borrow().class);
-        let Some(method_val) = lookup_class_attr(&class, "__index__") else {
-            // No backing and no __index__: return original; str_printf_to_int
-            // will produce the correct TypeError.
+        // CPython: if the conversion raises `TypeError` or returns a non-int,
+        // the printf format code falls back to its standard error ("a real
+        // number is required, not Foo").  Returning `val` unchanged makes
+        // `str_printf_to_int` produce that message.
+        let slot = if int_slot { "__int__" } else { "__index__" };
+        let mut method = lookup_class_attr(&class, slot);
+        if method.is_none() && int_slot {
+            // `PyNumber_Long`: `nb_int`, then `nb_index`.
+            method = lookup_class_attr(&class, "__index__");
+        }
+        let Some(method_val) = method else {
             return Ok(val);
         };
-        let result = invoke_class_method(
+        match invoke_class_method(
             self,
             method_val,
             Value::py_instance(Rc::clone(&inst_rc)),
             &[],
-        )?;
-        // CPython: if __index__ returns non-int, the printf format code falls
-        // back to its standard error ("a real number is required, not Foo").
-        // Return val unchanged so str_printf_to_int produces the right message.
-        let is_int = matches!(
-            result.kind(),
-            ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
-        );
-        if is_int { Ok(result) } else { Ok(val) }
+        ) {
+            Ok(result) => Ok(crate::interpreter::normalize_int_slot_result(&result).unwrap_or(val)),
+            Err(err) if is_type_error(&err) => Ok(val),
+            Err(err) => Err(err),
+        }
     }
 
     /// Coerce a Python user object to `f64` for float printf format codes
@@ -93,6 +127,28 @@ impl Interpreter {
         // will produce the correct TypeError.
         Ok(val)
     }
+    /// The `f64` for a `%e` / `%f` / `%g` argument.  CPython's bytes
+    /// formatter (`formatfloat`) turns *any* failure of `PyFloat_AsDouble`
+    /// into "float argument required, not X"; the str formatter keeps the
+    /// conversion's own error.
+    fn printf_float_value(&mut self, arg: Value, conv: char, bytes_mode: bool) -> Result<f64> {
+        let coerced = if bytes_mode {
+            match self.coerce_printf_float_arg(arg.clone()) {
+                Ok(coerced) => coerced,
+                Err(_) => arg.clone(),
+            }
+        } else {
+            self.coerce_printf_float_arg(arg.clone())?
+        };
+        match str_printf_to_float(&coerced, conv, bytes_mode) {
+            Err(_) if bytes_mode => Err(pyrust_core::type_err!(
+                "float argument required, not {}",
+                pyrust_core::error_type_name(&arg)
+            )),
+            other => other,
+        }
+    }
+
     /// Format one `%`-conversion argument — the `match conv` body lifted out
     /// of `str_printf_format`.  `conv_index` is the 0-based source index of
     /// `conv`, used only for the unsupported-conversion error message.
@@ -116,7 +172,7 @@ impl Interpreter {
             // missing the arm (#2073).
             'a' => apply_str_precision(ascii_repr_interp(self, &arg)?, precision),
             'd' | 'i' | 'u' => {
-                let coerced_int = self.coerce_printf_int_arg(arg)?;
+                let coerced_int = self.coerce_printf_int_arg(arg, conv)?;
                 match str_printf_to_int(&coerced_int, conv, bytes_mode)? {
                     PrintfInt::Small(n) => {
                         if n < 0 {
@@ -147,7 +203,7 @@ impl Interpreter {
                 }
             }
             'o' => {
-                let coerced_int = self.coerce_printf_int_arg(arg)?;
+                let coerced_int = self.coerce_printf_int_arg(arg, conv)?;
                 match str_printf_to_int(&coerced_int, conv, bytes_mode)? {
                     PrintfInt::Small(n) => {
                         if n < 0 {
@@ -181,7 +237,7 @@ impl Interpreter {
                 }
             }
             'x' => {
-                let coerced_int = self.coerce_printf_int_arg(arg)?;
+                let coerced_int = self.coerce_printf_int_arg(arg, conv)?;
                 match str_printf_to_int(&coerced_int, conv, bytes_mode)? {
                     PrintfInt::Small(n) => {
                         if n < 0 {
@@ -214,7 +270,7 @@ impl Interpreter {
                 }
             }
             'X' => {
-                let coerced_int = self.coerce_printf_int_arg(arg)?;
+                let coerced_int = self.coerce_printf_int_arg(arg, conv)?;
                 match str_printf_to_int(&coerced_int, conv, bytes_mode)? {
                     PrintfInt::Small(n) => {
                         if n < 0 {
@@ -247,8 +303,7 @@ impl Interpreter {
                 }
             }
             'e' | 'E' => {
-                let coerced_float = self.coerce_printf_float_arg(arg)?;
-                let f = str_printf_to_float(&coerced_float, conv, bytes_mode)?;
+                let f = self.printf_float_value(arg, conv, bytes_mode)?;
                 let prec = precision.unwrap_or(6);
                 let mut s = format_scientific(f, prec, conv == 'E');
                 // Alt-form (#) with precision 0 keeps the decimal point even
@@ -269,8 +324,7 @@ impl Interpreter {
                 s
             }
             'f' | 'F' => {
-                let coerced_float = self.coerce_printf_float_arg(arg)?;
-                let f = str_printf_to_float(&coerced_float, conv, bytes_mode)?;
+                let f = self.printf_float_value(arg, conv, bytes_mode)?;
                 let upper = conv == 'F';
                 // Special-case NaN and Inf before calling format!(), which
                 // produces Rust-style 'NaN'/'inf' rather than CPython-style
@@ -311,8 +365,7 @@ impl Interpreter {
                 s
             }
             'g' | 'G' => {
-                let coerced_float = self.coerce_printf_float_arg(arg)?;
-                let f = str_printf_to_float(&coerced_float, conv, bytes_mode)?;
+                let f = self.printf_float_value(arg, conv, bytes_mode)?;
                 let prec = precision.unwrap_or(6).max(1);
                 let mut s = format_general_float(f, prec, conv == 'G', flag_hash);
                 if f.is_sign_positive() && flag_plus {
@@ -327,7 +380,7 @@ impl Interpreter {
                 // as %d/%x etc.  If __index__ returns non-int, we fall back
                 // to the original value so the match below emits the correct
                 // "%c requires int or char" TypeError.
-                let coerced_char = self.coerce_printf_int_arg(arg)?;
+                let coerced_char = self.coerce_printf_int_arg(arg, 'c')?;
                 match coerced_char.kind() {
                     ValueKind::Str(s) => {
                         // Count codepoints, not `char`s: a lone surrogate is a
