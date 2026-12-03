@@ -223,48 +223,78 @@ impl Interpreter {
                         "float.fromhex() takes no keyword arguments"
                     ));
                 }
-                // Accept both `float.fromhex(s)` and `(1.0).fromhex(s)`.
-                // Filter out a leading float or class receiver if present, then
-                // enforce exactly one remaining positional argument.
-                let positional_args: Vec<_> = args
-                    .iter()
-                    .filter(|a| {
-                        a.name.is_none()
-                            && !matches!(
-                                a.value.kind(),
-                                ValueKind::Float(_) | ValueKind::PyClass(_)
-                            )
-                    })
-                    .collect();
-                let n_payload = positional_args.len();
-                if n_payload == 0 {
+                // Accept both `float.fromhex(s)` and `(1.0).fromhex(s)`: a
+                // leading float or class receiver is not part of the payload.
+                let (receiver, payload) = float_classmethod_payload(args);
+                if payload.is_empty() {
                     return Err(pyrust_core::type_err!(
                         "float.fromhex() takes exactly one argument (0 given)"
                     ));
                 }
-                if n_payload > 1 {
+                if payload.len() > 1 {
                     return Err(pyrust_core::type_err!(
                         "float.fromhex() takes exactly one argument ({} given)",
-                        n_payload
+                        payload.len()
                     ));
                 }
-                let s_val = positional_args
-                    .first()
-                    .map(|a| a.value.clone())
-                    .ok_or_else(|| {
-                        pyrust_core::type_err!(
-                            "float.fromhex() takes exactly one argument (0 given)"
-                        )
-                    })?;
-                let s = match s_val.kind() {
-                    ValueKind::Str(s) => s.to_string(),
-                    _ => {
-                        return Err(pyrust_core::type_err!(
-                            "bad argument type for built-in operation"
-                        ));
-                    }
-                };
-                pyrust_builtins::float::fromhex(&s).map(Value::float)
+                let s_val = payload[0];
+                if !crate::interpreter::is_str_or_str_subclass(s_val) {
+                    return Err(pyrust_core::type_err!(
+                        "bad argument type for built-in operation"
+                    ));
+                }
+                let s = crate::interpreter::extract_str_value(s_val);
+                let f = Value::float(pyrust_builtins::float::fromhex(&s)?);
+                // `cls.fromhex(s)` on a float subclass returns `cls(result)`.
+                if let Some(ValueKind::PyClass(class)) = receiver.map(Value::kind)
+                    && primitive_class_kind(class).is_none()
+                    && crate::interpreter::find_scalar_primitive_base(class) == Some("float")
+                {
+                    return self.call_class_expanded(
+                        Rc::clone(class),
+                        &[ExpandedCallArg {
+                            name: None,
+                            value: f,
+                        }],
+                    );
+                }
+                Ok(f)
+            }
+            // `float.__getformat__` is a classmethod answering which IEEE
+            // layout the C `double`/`float` types use (CPython 3.12.3
+            // `float___getformat___impl`).  Every supported target is
+            // little-endian IEEE 754.
+            ValueKind::BuiltinFunction("float.__getformat__") => {
+                if args.iter().any(|a| a.name.is_some()) {
+                    return Err(pyrust_core::type_err!(
+                        "float.__getformat__() takes no keyword arguments"
+                    ));
+                }
+                let (_, payload) = float_classmethod_payload(args);
+                if payload.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "float.__getformat__() takes exactly one argument ({} given)",
+                        payload.len()
+                    ));
+                }
+                let arg = payload[0];
+                if !crate::interpreter::is_str_or_str_subclass(arg) {
+                    return Err(pyrust_core::type_err!(
+                        "__getformat__() argument must be str, not {}",
+                        pyrust_core::builtin_type_name(arg)
+                    ));
+                }
+                match crate::interpreter::extract_str_value(arg).as_str() {
+                    "double" | "float" => Ok(Value::string(if cfg!(target_endian = "big") {
+                        "IEEE, big-endian"
+                    } else {
+                        "IEEE, little-endian"
+                    })),
+                    _ => Err(PyError::named(
+                        "ValueError",
+                        "__getformat__() argument 1 must be 'double' or 'float'",
+                    )),
+                }
             }
             // Issue #1413: generator type descriptor methods.
             // `type(gen).__iter__(g)`, `type(gen).__next__(g)`, etc.
@@ -899,5 +929,26 @@ impl Interpreter {
                 pyrust_core::error_type_name(function)
             )),
         }
+    }
+}
+
+/// Split the positional arguments of a `float` classmethod call (`fromhex`,
+/// `__getformat__`) into its receiver and payload.  Class calls
+/// (`float.fromhex(s)`, `Sub.fromhex(s)`) pass the class first and instance
+/// calls (`(1.0).fromhex(s)`) pass the float first.
+fn float_classmethod_payload(args: &[ExpandedCallArg]) -> (Option<&Value>, Vec<&Value>) {
+    let positional: Vec<&Value> = args
+        .iter()
+        .filter(|a| a.name.is_none())
+        .map(|a| &a.value)
+        .collect();
+    match positional.as_slice() {
+        [first, rest @ ..]
+            if matches!(first.kind(), ValueKind::PyClass(_))
+                || (!rest.is_empty() && matches!(first.kind(), ValueKind::Float(_))) =>
+        {
+            (Some(*first), rest.to_vec())
+        }
+        _ => (None, positional),
     }
 }

@@ -17,7 +17,7 @@ pub const METHODS: &[&str] = &[
 
 pub const CLASS_ATTRS: crate::primitive_class_attrs::PrimitiveClassAttrs =
     crate::primitive_class_attrs::PrimitiveClassAttrs::new(TYPE_NAME, METHODS)
-        .with_native_class_methods(&["fromhex"])
+        .with_native_class_methods(&["fromhex", "__getformat__"])
         .with_flags(crate::primitive_class_attrs::PrimitiveClassFlags::NONE.with_new());
 
 pub fn has_method(method: &str) -> bool {
@@ -123,159 +123,160 @@ pub fn call(method: &str, receiver: f64, args: &[Value]) -> Result<Value> {
 
 /// Parse a hex float string (CPython's `float.fromhex` semantics).
 ///
-/// Accepts optional leading/trailing whitespace; handles `inf`, `-inf`,
-/// `nan`, `0x`/`-0x` prefix, fractional hex mantissa, and `p`/`P` exponent.
-/// Raises `ValueError` on malformed input, matching CPython 3.12.
+/// Mirrors `float_fromhex` in CPython 3.12.3 `Objects/floatobject.c`:
+/// optional leading/trailing ASCII whitespace, an optional sign, then either
+/// `inf`/`infinity`/`nan` (case-insensitive) or a hexadecimal mantissa with
+/// an optional `0x`/`0X` prefix, an optional `.` fraction and an optional
+/// `p`/`P` binary exponent.  The mantissa is rounded to nearest-even, with
+/// correct handling of subnormals.  Malformed input raises `ValueError`;
+/// values too large for a double raise `OverflowError`.
 pub fn fromhex(s: &str) -> Result<f64> {
-    let t = s.trim();
-
-    // Special cases: CPython accepts these case-insensitively (with optional sign).
-    if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("+inf") {
-        return Ok(f64::INFINITY);
-    }
-    if t.eq_ignore_ascii_case("-inf") {
-        return Ok(f64::NEG_INFINITY);
-    }
-    if t.eq_ignore_ascii_case("nan")
-        || t.eq_ignore_ascii_case("+nan")
-        || t.eq_ignore_ascii_case("-nan")
-    {
-        return Ok(f64::NAN);
-    }
-
     let bad = || PyError::named("ValueError", "invalid hexadecimal floating-point string");
+    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
 
-    // Optional sign
-    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, t)
-    };
-
-    // Optional 0x / 0X prefix
-    let rest = rest
-        .strip_prefix("0x")
-        .or_else(|| rest.strip_prefix("0X"))
-        .unwrap_or(rest);
-
-    // Require 'p' or 'P' exponent marker
-    let p_pos = rest.find(['p', 'P']).ok_or_else(bad)?;
-    let mant_str = &rest[..p_pos];
-    let exp_str = &rest[p_pos + 1..];
-
-    // Parse binary exponent as a wide integer to detect absurd values
-    let bin_exp: i64 = exp_str.parse::<i64>().map_err(|_| bad())?;
-
-    // Split mantissa into integer and fractional hex parts
-    let (int_hex, frac_hex) = if let Some(dot) = mant_str.find('.') {
-        (&mant_str[..dot], &mant_str[dot + 1..])
-    } else {
-        (mant_str, "")
-    };
-
-    if int_hex.is_empty() && frac_hex.is_empty() {
-        return Err(bad());
-    }
-    if !int_hex.chars().all(|c| c.is_ascii_hexdigit())
-        || !frac_hex.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err(bad());
-    }
-
-    // mantissa_value = (int_hex ++ frac_hex) as a big hex integer
-    // The value represented is: mantissa_value * 2^eff_exp
-    // where eff_exp = bin_exp - 4 * frac_hex.len()
-    let combined = format!("{int_hex}{frac_hex}");
-    if combined.is_empty() {
-        return Err(bad());
-    }
-
-    let mantissa_big = PyBigInt::parse_bytes(combined.as_bytes(), 16).ok_or_else(bad)?;
-
-    // Handle zero mantissa
-    if PyZero::is_zero(&mantissa_big) {
-        return Ok(if neg { -0.0f64 } else { 0.0f64 });
-    }
-
-    let frac_bits = frac_hex.len() as i64 * 4; // each hex digit = 4 bits
-    let eff_exp: i64 = bin_exp - frac_bits;
-
-    // We need to compute mantissa_big * 2^eff_exp as an f64.
-    // Strategy: count the significant bits of mantissa_big, shift it to a
-    // 53-bit window (the IEEE 754 double mantissa), then adjust the exponent.
-    // This gives correct results for normals and subnormals without using
-    // `powi` which can underflow to 0 for very negative exponents.
-    let mantissa_bits = mantissa_big.bits() as i64; // number of bits in mantissa_big
-    // After normalising to a 53-bit integer `m`, the f64 value is `m * 2^adj`.
-    // IEEE 754 normalised form: (1.fraction) * 2^e  where the leading 1 is implicit.
-    // m has 53 bits, so m = 1.xxx... * 2^52, giving e = adj + 52.
-    // adj = eff_exp - shift = eff_exp - (53 - mantissa_bits)
-    // true_exp (IEEE 754 unbiased) = adj + 52 = eff_exp - (53 - mantissa_bits) + 52
-    //                               = eff_exp + mantissa_bits - 1
-    let true_exp = eff_exp + mantissa_bits - 1;
-
-    // Build the f64 from the 53-bit mantissa.
-    // Shift mantissa_big to exactly 53 significant bits.
-    let shift: i64 = 53 - mantissa_bits; // may be negative
-    let mantissa_53_big = if shift >= 0 {
-        &mantissa_big << shift as u64
-    } else {
-        // Round to nearest even when truncating bits
-        let drop = (-shift) as u64;
-        let half = PyBigInt::from(1u64) << (drop - 1);
-        let mask = (PyBigInt::from(1u64) << drop) - PyBigInt::from(1u64);
-        let lo = &mantissa_big & &mask;
-        let shifted = &mantissa_big >> drop;
-        // Round: add 1 if lo > half, or lo == half and shifted is odd
-        if lo > half || (lo == half && (&shifted & PyBigInt::from(1u64)) != PyBigInt::from(0u64)) {
-            shifted + PyBigInt::from(1u64)
+    let mut b = s.as_bytes();
+    while let [first, rest @ ..] = b {
+        if is_space(*first) {
+            b = rest;
         } else {
-            shifted
+            break;
         }
+    }
+    while let [rest @ .., last] = b {
+        if is_space(*last) {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+
+    // Optional sign.
+    let (neg, b) = match b {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, b),
     };
 
-    // Convert the 53-bit integer to u64
-    let mantissa_53: u64 = mantissa_53_big.to_u64().unwrap_or(1u64 << 53);
+    // `inf`, `infinity` and `nan`, case-insensitively.
+    if b.eq_ignore_ascii_case(b"inf") || b.eq_ignore_ascii_case(b"infinity") {
+        return Ok(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    if b.eq_ignore_ascii_case(b"nan") {
+        return Ok(if neg { -f64::NAN } else { f64::NAN });
+    }
 
-    // If rounding caused mantissa to become 2^53, increment exponent
-    let (mantissa_53, true_exp) = if mantissa_53 >= (1u64 << 53) {
-        (mantissa_53 >> 1, true_exp + 1)
-    } else {
-        (mantissa_53, true_exp)
+    // Optional `0x` / `0X` prefix.
+    let b = match b {
+        [b'0', b'x' | b'X', rest @ ..] => rest,
+        _ => b,
     };
 
-    // IEEE 754 double: biased exponent range [1, 2046] for normals,
-    // 0 for subnormals, 2047 for inf/nan.
-    // Normal exponent range: [-1022, 1023]  (biased: 1..=2046)
-    // Subnormal: true_exp = -1022 with no implicit leading 1 (biased: 0)
-    let f = if true_exp > 1023 {
-        return Err(PyError::named(
+    // Mantissa digits: `[hex*][.hex*]` with at least one digit overall.
+    let mut mant: Vec<u8> = Vec::new();
+    let mut frac_digits: i64 = 0;
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_hexdigit() {
+        mant.push(b[i]);
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            mant.push(b[i]);
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if mant.is_empty() {
+        return Err(bad());
+    }
+
+    // Optional binary exponent; the digits saturate like `strtol`.
+    let mut exp: i64 = 0;
+    if i < b.len() && matches!(b[i], b'p' | b'P') {
+        i += 1;
+        let exp_neg = match b.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return Err(bad());
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            exp = (exp * 10 + i64::from(b[i] - b'0')).min(1 << 40);
+            i += 1;
+        }
+        if exp_neg {
+            exp = -exp;
+        }
+    }
+    if i != b.len() {
+        return Err(bad());
+    }
+
+    let sign = |f: f64| if neg { -f } else { f };
+    let mantissa = PyBigInt::parse_bytes(&mant, 16).ok_or_else(bad)?;
+    if PyZero::is_zero(&mantissa) {
+        return Ok(sign(0.0));
+    }
+
+    // value = mantissa * 2^e, with `top` the exponent of its leading bit.
+    let e = exp - 4 * frac_digits;
+    let nbits = mantissa.bits() as i64;
+    let top = e + nbits - 1;
+    let overflow = || {
+        PyError::named(
             "OverflowError",
             "hexadecimal value too large to represent as a float",
-        ));
-    } else if true_exp >= -1022 {
-        // Normal number
-        let biased = (true_exp + 1023) as u64;
-        let frac_bits_u64 = mantissa_53 & 0x000f_ffff_ffff_ffff; // drop implicit leading 1
-        f64::from_bits((biased << 52) | frac_bits_u64)
+        )
+    };
+    if top > 1023 {
+        return Err(overflow());
+    }
+    if top < -1076 {
+        return Ok(sign(0.0));
+    }
+
+    // Round to a multiple of 2^q: 53 significant bits for normals, fewer for
+    // subnormals (q is clamped at the smallest subnormal exponent, -1074).
+    let q = (top - 52).max(-1074);
+    let rounded: u64 = if q > e {
+        let shift = (q - e) as u64;
+        let kept = &mantissa >> shift;
+        let rem = &mantissa & ((PyBigInt::from(1u8) << shift) - PyBigInt::from(1u8));
+        let half = PyBigInt::from(1u8) << (shift - 1);
+        let odd = (&kept & PyBigInt::from(1u8)) != PyBigInt::from(0u8);
+        let up = rem > half || (rem == half && odd);
+        let kept = kept.to_u64().unwrap_or(0);
+        kept + u64::from(up)
     } else {
-        // Subnormal or underflow to zero
-        // Subnormal: biased exponent = 0, value = mantissa * 2^(-1074)
-        // We need to shift mantissa right by (-(true_exp + 1022)) more bits
-        let extra_shift = (-(true_exp + 1022)) as u64; // how many more bits to drop
-        if extra_shift >= 53 {
-            // Underflow to 0 — CPython returns ±0.0 for values smaller than
-            // the smallest subnormal
-            0.0f64
-        } else {
-            let sub_mantissa = mantissa_53 >> extra_shift;
-            f64::from_bits(sub_mantissa) // biased exponent 0
-        }
+        (&mantissa << ((e - q) as u64)).to_u64().unwrap_or(0)
     };
 
-    Ok(if neg { -f } else { f })
+    // `rounded` is at most 2^53, so it converts exactly; 2^q is exactly
+    // representable for q in [-1074, 971], and the product is exact (or
+    // rounds up to infinity, which is the overflow case).
+    let scale = if q >= -1022 {
+        f64::from_bits(((q + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1u64 << (q + 1074))
+    };
+    let f = rounded as f64 * scale;
+    if f.is_infinite() {
+        return Err(overflow());
+    }
+    Ok(sign(f))
 }
 
 // ---------------------------------------------------------------------------

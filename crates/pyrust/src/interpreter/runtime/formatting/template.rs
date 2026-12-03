@@ -28,8 +28,10 @@
 //    message and its current ordering relative to base resolution.
 //  * Conversion (`!r`/`!s`/`!a`) and the unknown-conversion error fire during
 //    render in field order, exactly as before.
-//  * Nested-spec expansion (`{:{width}}`) is delegated to the existing
-//    `expand_format_spec_positional` only when the spec actually contains `{`.
+//  * Nested-spec expansion (`{:{width}}`) renders the spec as a template of its
+//    own (CPython's recursive `build_string`), only when the spec actually
+//    contains `{`, and fails with `Max string recursion exceeded` once the
+//    nesting is deeper than [`MAX_RECURSION`] levels.
 //
 // ## Memory bound
 //
@@ -99,6 +101,11 @@ enum TemplateSeg {
 struct ParsedTemplate {
     segs: Vec<TemplateSeg>,
 }
+
+/// CPython's `build_string` recursion budget for `str.format`: the top-level
+/// template is rendered with this depth and every nested format spec with one
+/// less; a spec reached with depth 0 raises `Max string recursion exceeded`.
+const MAX_RECURSION: u32 = 2;
 
 /// Maximum number of distinct templates cached per thread.  Real programs use
 /// few distinct templates; this only bounds pathological distinct-template
@@ -383,6 +390,7 @@ impl Interpreter {
         keyword: &[(&str, Value)],
         auto_idx: &mut Option<usize>,
         saw_manual: &mut bool,
+        depth: u32,
     ) -> Result<()> {
         let base = self.resolve_field_base(head, positional, keyword, auto_idx, saw_manual)?;
         let value = apply_field_accessors(self, base, accessors)?;
@@ -390,8 +398,14 @@ impl Interpreter {
 
         let expanded_spec;
         let spec = if spec_has_braces {
-            expanded_spec =
-                expand_format_spec_positional(spec, positional, keyword, auto_idx, saw_manual)?;
+            expanded_spec = self.expand_format_spec_args(
+                spec,
+                positional,
+                keyword,
+                auto_idx,
+                saw_manual,
+                depth - 1,
+            )?;
             expanded_spec.as_str()
         } else {
             spec
@@ -433,11 +447,56 @@ impl Interpreter {
                         keyword,
                         &mut auto_idx,
                         &mut saw_manual,
+                        MAX_RECURSION,
                     )?;
                 }
             }
         }
         Ok(Value::string(out))
+    }
+
+    /// Render a replacement field's format spec as a template of its own
+    /// (CPython's `build_string(format_spec, ..., recursion_depth - 1)`),
+    /// sharing the enclosing call's auto-numbering state.  `depth` is the
+    /// recursion budget of the spec template; 0 means it is nested too deeply.
+    fn expand_format_spec_args(
+        &mut self,
+        spec: &str,
+        positional: &[Value],
+        keyword: &[(&str, Value)],
+        auto_idx: &mut Option<usize>,
+        saw_manual: &mut bool,
+        depth: u32,
+    ) -> Result<String> {
+        if depth == 0 {
+            return Err(pyrust_core::value_err!("Max string recursion exceeded"));
+        }
+        let parsed = get_or_parse_template(spec);
+        let mut out = String::with_capacity(spec.len());
+        for seg in &parsed.segs {
+            match seg {
+                TemplateSeg::Literal(s) => out.push_str(s),
+                TemplateSeg::Raise(msg) => {
+                    return Err(pyrust_core::value_err!(msg.to_string()));
+                }
+                TemplateSeg::Field(f) => {
+                    self.render_one_field(
+                        &mut out,
+                        &f.head.as_ref(),
+                        &f.accessors,
+                        f.conversion,
+                        &f.spec,
+                        f.spec_has_braces,
+                        positional,
+                        keyword,
+                        auto_idx,
+                        saw_manual,
+                        depth,
+                    )?;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Cached implementation of `str.format_map`.  Like
@@ -450,7 +509,20 @@ impl Interpreter {
     ) -> Result<Value> {
         let parsed = get_or_parse_template(template);
         let mut out = String::with_capacity(template.len());
+        self.render_template_map(&parsed, &mapping, &mut out, MAX_RECURSION)?;
+        Ok(Value::string(out))
+    }
 
+    /// Render the segments of a parsed template against `mapping` (the
+    /// `format_map` flavour of the renderer); `depth` is the template's
+    /// remaining recursion budget.
+    fn render_template_map(
+        &mut self,
+        parsed: &ParsedTemplate,
+        mapping: &Value,
+        out: &mut String,
+        depth: u32,
+    ) -> Result<()> {
         for seg in &parsed.segs {
             match seg {
                 TemplateSeg::Literal(s) => out.push_str(s),
@@ -467,13 +539,19 @@ impl Interpreter {
                             ));
                         }
                     };
-                    let base = self.eval_index(&mapping, Value::string(name))?;
+                    let base = self.eval_index(mapping, Value::string(name))?;
                     let value = apply_field_accessors(self, base, &f.accessors)?;
                     let value = self.apply_field_conversion(value, f.conversion)?;
 
                     let expanded_spec;
                     let spec = if f.spec_has_braces {
-                        expanded_spec = self.expand_format_spec_map(&f.spec, &mapping)?;
+                        if depth <= 1 {
+                            return Err(pyrust_core::value_err!("Max string recursion exceeded"));
+                        }
+                        let nested = get_or_parse_template(&f.spec);
+                        let mut spec_out = String::with_capacity(f.spec.len());
+                        self.render_template_map(&nested, mapping, &mut spec_out, depth - 1)?;
+                        expanded_spec = spec_out;
                         expanded_spec.as_str()
                     } else {
                         f.spec.as_str()
@@ -484,7 +562,7 @@ impl Interpreter {
                 }
             }
         }
-        Ok(Value::string(out))
+        Ok(())
     }
 
     /// Apply a `str.format` conversion flag (`!r`/`!s`/`!a`) to a value.  Shared
@@ -503,65 +581,5 @@ impl Interpreter {
             }
             None => value,
         })
-    }
-
-    /// Expand `{name}` references inside a `format_map` field's spec (PEP 3101
-    /// one-level nesting).  Named keys only — positional fields raise.  Mirrors
-    /// the inline spec-expansion that previously lived in `format_str_template_map`.
-    fn expand_format_spec_map(&mut self, spec: &str, mapping: &Value) -> Result<String> {
-        let sbytes = spec.as_bytes();
-        let mut spec_out = String::new();
-        let mut si = 0;
-        while si < sbytes.len() {
-            match sbytes[si] {
-                b'{' if si + 1 < sbytes.len() && sbytes[si + 1] == b'{' => {
-                    spec_out.push('{');
-                    si += 2;
-                }
-                b'}' if si + 1 < sbytes.len() && sbytes[si + 1] == b'}' => {
-                    spec_out.push('}');
-                    si += 2;
-                }
-                b'{' => {
-                    let ss = si + 1;
-                    let se = sbytes[ss..]
-                        .iter()
-                        .position(|&b| b == b'}')
-                        .ok_or_else(|| {
-                            pyrust_core::value_err!(
-                                "Single '{' encountered in format string".to_string()
-                            )
-                        })?
-                        + ss;
-                    let inner_raw = &spec[ss..se];
-                    si = se + 1;
-                    let inner = inner_raw
-                        .split_once(':')
-                        .map(|(name, _)| name)
-                        .unwrap_or(inner_raw);
-                    if inner.is_empty() || inner.parse::<usize>().is_ok() {
-                        return Err(pyrust_core::value_err!(
-                            "Format string contains positional fields"
-                        ));
-                    }
-                    let sv = self.eval_index(mapping, Value::string(inner))?;
-                    spec_out.push_str(&sv.to_py_str());
-                }
-                b'}' => {
-                    return Err(pyrust_core::value_err!(
-                        "Single '}' encountered in format string".to_string()
-                    ));
-                }
-                _ => {
-                    let ch_s = si;
-                    si += 1;
-                    while si < sbytes.len() && (sbytes[si] & 0xC0) == 0x80 {
-                        si += 1;
-                    }
-                    spec_out.push_str(&spec[ch_s..si]);
-                }
-            }
-        }
-        Ok(spec_out)
     }
 }

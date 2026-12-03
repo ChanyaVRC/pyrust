@@ -44,6 +44,34 @@ pub(super) fn value_to_struct_int(
     }
 }
 
+/// Convert an `int`-like value to a double the way `PyFloat_AsDouble` does for
+/// the `d`/`f`/`e` formats: an int too large for a double fails the C
+/// conversion, which `struct` reports as `struct.error`, not `OverflowError`.
+fn struct_int_to_f64(val: &Value, error_cls: &Value) -> Result<f64> {
+    if let ValueKind::BigInt(b) = val.kind() {
+        return match b.to_f64() {
+            Some(f) if f.is_finite() => Ok(f),
+            _ => Err(raise_struct_error(
+                error_cls,
+                "required argument is not a float",
+            )),
+        };
+    }
+    value_to_float(val, "struct")
+}
+
+/// Whether `val` is an `int` (including `bool` and `int` subclass instances),
+/// i.e. CPython's `PyLong_Check`.
+pub(super) fn is_py_long(val: &Value) -> bool {
+    let int_like = |v: &Value| {
+        matches!(
+            v.kind(),
+            ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
+        )
+    };
+    int_like(val) || builtin_data_backing(val).is_some_and(|b| int_like(&b))
+}
+
 pub(super) fn value_to_struct_float(
     interp: &mut Interpreter,
     val: &Value,
@@ -80,10 +108,10 @@ pub(super) fn value_to_struct_float(
                 ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
             )
         {
-            return value_to_float(b, "struct");
+            return struct_int_to_f64(b, error_cls);
         }
         if let Some(indexed) = interp.try_value_to_index(val)? {
-            return value_to_float(&indexed, "struct");
+            return struct_int_to_f64(&indexed, error_cls);
         }
         return Err(raise_struct_error(
             error_cls,
@@ -93,7 +121,7 @@ pub(super) fn value_to_struct_float(
     match val.kind() {
         ValueKind::Float(f) => Ok(f),
         ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_) => {
-            value_to_float(val, "struct")
+            struct_int_to_f64(val, error_cls)
         }
         _ => Err(raise_struct_error(
             error_cls,
@@ -165,17 +193,9 @@ pub(super) fn f64_to_f16_bits(x: f64) -> Result<u16> {
     let frac = bits & 0x000f_ffff_ffff_ffff;
 
     if exp == 0x7ff {
-        if frac == 0 {
-            return Ok(sign | 0x7c00);
-        }
-        let payload = ((frac >> 42) as u16) & 0x03ff;
-        return Ok(sign
-            | 0x7c00
-            | if payload == 0 {
-                0x0200
-            } else {
-                payload | 0x0200
-            });
+        // `PyFloat_Pack2` keeps only the sign of a NaN and always writes the
+        // canonical quiet-NaN mantissa (bit 9); the payload is discarded.
+        return Ok(sign | 0x7c00 | if frac == 0 { 0 } else { 0x0200 });
     }
     if exp == 0 && frac == 0 {
         return Ok(sign);
