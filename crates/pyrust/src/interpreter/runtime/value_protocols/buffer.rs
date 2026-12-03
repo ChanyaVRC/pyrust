@@ -192,6 +192,33 @@ pub(crate) fn try_extract_buffer_bytes(
     interp: &mut Interpreter,
     obj: &Value,
 ) -> Result<Option<Vec<u8>>> {
+    try_extract_buffer_bytes_impl(interp, obj, false)
+}
+
+/// Like [`try_extract_buffer_bytes`] but with `PyObject_GetBuffer(obj,
+/// PyBUF_SIMPLE)` semantics: a released or non-C-contiguous `memoryview` (or
+/// PEP 688 export) fails instead of being gathered, so callers that map every
+/// export failure to one `TypeError` (`str(buf, enc)`, `bytes.join`) match
+/// CPython.
+pub(crate) fn try_extract_simple_buffer_bytes(
+    interp: &mut Interpreter,
+    obj: &Value,
+) -> Result<Option<Vec<u8>>> {
+    try_extract_buffer_bytes_impl(interp, obj, true)
+}
+
+fn try_extract_buffer_bytes_impl(
+    interp: &mut Interpreter,
+    obj: &Value,
+    simple: bool,
+) -> Result<Option<Vec<u8>>> {
+    let view_bytes = |mv: &Value| {
+        if simple {
+            pyrust_builtins::memoryview::to_simple_buffer_bytes(mv)
+        } else {
+            pyrust_builtins::memoryview::to_bytes_checked(mv)
+        }
+    };
     match obj.kind() {
         ValueKind::Bytes(rc) => Ok(Some(rc.as_ref().clone())),
         ValueKind::BuiltinObject { ops, .. }
@@ -202,7 +229,7 @@ pub(crate) fn try_extract_buffer_bytes(
         ValueKind::BuiltinObject { ops, .. }
             if pyrust_builtins::memoryview::is_memoryview_ops(ops) =>
         {
-            Ok(Some(pyrust_builtins::memoryview::to_bytes_checked(obj)?))
+            Ok(Some(view_bytes(obj)?))
         }
         ValueKind::PyInstance(_) => {
             if let Some(buffer_method) =
@@ -214,7 +241,7 @@ pub(crate) fn try_extract_buffer_bytes(
                 );
                 if !is_inherited_builtin {
                     let mv = acquire_buffer_view(interp, obj, BUF_FULL_RO)?;
-                    let bytes_res = pyrust_builtins::memoryview::to_bytes_checked(&mv);
+                    let bytes_res = view_bytes(&mv);
                     let rel_res = release_memoryview_with_interp(interp, &mv);
                     let bytes = bytes_res?;
                     rel_res?;
