@@ -94,6 +94,28 @@ impl Interpreter {
                     "'{class_name}' object is missing internal builtin backing for '{method}'"
                 )));
             };
+            // Issue #3752 (N5): `dict.__getitem__` is `dict_subscript`, which
+            // falls back to `type(self).__missing__` for any dict subclass.
+            // The bound form must do the same instead of looking at the bare
+            // backing dict (arity/keyword errors keep the shared path below).
+            if method == "__getitem__" && pos.len() == 1 && kw.is_empty() && backing.is_dict() {
+                let key = pos.pop().expect("one positional argument");
+                return match self.dict_lookup_value(&backing, &key)? {
+                    Some((_, v)) => Ok(v),
+                    None => match lookup_class_attr(&class, "__missing__") {
+                        Some(missing_fn) => invoke_class_method(
+                            self,
+                            missing_fn,
+                            receiver.clone(),
+                            &[ExpandedCallArg {
+                                name: None,
+                                value: key,
+                            }],
+                        ),
+                        None => Err(PyError::key_error(key)),
+                    },
+                };
+            }
             // Issue #1909: container protocol dunders
             // (`MyList().__len__()`, `MyDict().__getitem__(k)`)
             // operate on the backing primitive — route through

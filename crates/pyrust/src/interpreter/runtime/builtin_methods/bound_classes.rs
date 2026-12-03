@@ -110,30 +110,7 @@ impl Interpreter {
                     ));
                 }
                 let default_val = pos.get(1).cloned().unwrap_or_else(Value::none);
-                // Collect keys before moving pos into bound_method_pos_buf
-                // so we can borrow &pos[0] without an extra clone.
-                let keys = self.collect_iterable(&pos[0])?;
-                // `_PyDict_FromKeys` deliberately skips its presized exact-
-                // dict/set fast paths when `cls()` returned a dict subclass.
-                // Build from the shared empty table so duplicate-heavy inputs
-                // resize from their live-key count in the same probe order.
-                let mut map = PyDict::default();
-                for key in &keys {
-                    let py_key = self.value_to_pykey(key)?;
-                    self.dict_insert(&mut map, py_key, default_val.clone())?;
-                }
-                // Construct `cls()` with no arguments to get a subclass instance
-                // (matching CPython's `dict.fromkeys` classmethod semantics).
-                let instance = self.call_class_expanded(Rc::clone(&class), &[])?;
-                // Replace the empty `__builtin_data__` backing set by
-                // `call_class_expanded` with the populated dict.
-                if let ValueKind::PyInstance(inst_rc) = instance.kind() {
-                    inst_rc
-                        .borrow_mut()
-                        .attrs
-                        .set_builtin_data(Value::dict(map));
-                }
-                Ok(instance)
+                self.dict_fromkeys_into_class(class, &pos[0], default_val)
             }
             _ => {
                 let class_name = class.borrow().name.clone();
@@ -144,5 +121,32 @@ impl Interpreter {
                 ))
             }
         }
+    }
+}
+
+impl Interpreter {
+    /// `dict.fromkeys(iterable, value)` for a class other than exact `dict`
+    /// (issue #3752, L11), following CPython's `_PyDict_FromKeys`: build
+    /// `cls()` first (so `__new__`/`__init__` and metaclass hooks run), then
+    /// consume `iterable` lazily and store each key with `PyObject_SetItem`.
+    /// A subclass `__setitem__` therefore sees every `(key, value)` pair, while
+    /// an un-overridden subclass stays on the backing-dict store inside
+    /// `exec_set_item`.
+    pub(crate) fn dict_fromkeys_into_class(
+        &mut self,
+        class: Rc<RefCell<PyClass>>,
+        iterable: &Value,
+        default_val: Value,
+    ) -> Result<Value> {
+        let instance = self.call_class_expanded(class, &[])?;
+        let iterator = make_iterator(self, iterable)?;
+        while let Some(key) = self.try_call_next(&iterator)? {
+            let mut scratch = vec![instance.clone(), key, default_val.clone()];
+            // SAFETY: `scratch` outlives `regs`, is not otherwise borrowed, and
+            // the pointer/length describe exactly its allocation.
+            let mut regs = unsafe { RegSlice::from_raw(scratch.as_mut_ptr(), scratch.len()) };
+            self.exec_set_item(&mut regs, 0, 0, 1, 2)?;
+        }
+        Ok(instance)
     }
 }
