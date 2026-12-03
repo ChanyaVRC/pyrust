@@ -894,6 +894,20 @@ fn build_primitive_class_dispatch() -> std::cell::RefCell<PrimitiveClassDispatch
             bytearray_iterator_ctor as crate::builtin_registry::BuiltinDispatchFn,
         );
     });
+    // M35 (#3763): `types.FunctionType(code, globals, ...)` and
+    // `types.MethodType(function, instance)` construct real objects.
+    FUNCTION_TYPE.with(|class| {
+        cell.borrow_mut().insert(
+            Rc::as_ptr(class),
+            function_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+        );
+    });
+    METHOD_TYPE.with(|class| {
+        cell.borrow_mut().insert(
+            Rc::as_ptr(class),
+            method_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+        );
+    });
     // Pick up any lazy singletons that were already materialized before the
     // first primitive constructor call, without initializing un-used ones.
     MODULE_TYPE.with(|m| {

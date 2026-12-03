@@ -150,6 +150,9 @@ impl Compiler {
             sub.outer_locals.push(Rc::clone(&self.local_index));
         }
         sub.is_function_scope = true;
+        // `CO_NESTED`: defined inside a function scope, transitively, where a
+        // PEP 695 generic def's own type-parameter scope counts as one.
+        sub.is_nested = self.is_nested || self.is_function_scope || !type_param_names.is_empty();
         // Initialize compile-time indexed cell slots (issues #452 / #2339 / #2348).
         let enclosing_cells = self.child_enclosing_cell_names(type_param_names);
         sub.init_function_cells(enclosing_cells, &inner_global_rc, &inner_nonlocal_rc);

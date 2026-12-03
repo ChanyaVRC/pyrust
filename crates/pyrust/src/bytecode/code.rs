@@ -317,6 +317,11 @@ pub struct FnCode {
     /// Function fastlocals (`0..num_locals`) cannot be externally mutated by
     /// module `globals()` or class `locals()` namespace mirrors (issue #457).
     pub(crate) is_function_scope: bool,
+    /// True when this code object is lexically nested inside a function (or
+    /// PEP 695 type-parameter) scope: CPython's `CO_NESTED` flag.  Read only
+    /// by `f.__code__.co_flags` introspection; packed beside the other flags
+    /// so it does not grow `FnCode`.
+    pub(crate) is_nested: bool,
     /// True when this code object is the implicit body of a list / set / dict
     /// comprehension — a scope CPython 3.12 inlines into the enclosing frame
     /// (PEP 709).  pyrust runs it as a separate frame, but for error parity an

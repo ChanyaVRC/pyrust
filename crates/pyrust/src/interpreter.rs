@@ -1636,6 +1636,7 @@ pub(crate) fn value_code_object_with_flags(
         mode,
         local_index,
     });
+    pyrust_builtins::code::install_raw_code_body_eq(fncode_body_eq);
     pyrust_builtins::code::CodeBuild {
         name: code.qualname.to_string(),
         qualname: code.qualname.to_string(),

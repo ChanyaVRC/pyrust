@@ -557,6 +557,17 @@ impl Interpreter {
             let instance = pos[0].clone();
             return self.call_cached_property_get(&receiver, instance);
         }
+        if matches!(method, "__get__" | "__set__" | "__delete__")
+            && let Some(attr_name) = base_exception_getset_name(&receiver)
+        {
+            return self.base_exception_getset_protocol_call(
+                receiver.clone(),
+                attr_name,
+                method,
+                pos,
+                has_kw,
+            );
+        }
         if let Some(descriptor_method) =
             pyrust_builtins::numeric_attrs_descriptor::DictViewMappingDescriptorMethod::from_name(
                 method,

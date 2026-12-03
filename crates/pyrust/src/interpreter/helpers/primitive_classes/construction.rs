@@ -102,6 +102,16 @@ fn ellipsis_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<
     Ok(Value::ellipsis())
 }
 
+/// `types.FunctionType(code, globals, name=None, argdefs=None, closure=None)`.
+fn function_type_ctor(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    interp.construct_function_from_code(args)
+}
+
+/// `types.MethodType(function, instance)`.
+fn method_type_ctor(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    interp.construct_method_object(args)
+}
+
 fn dict_view_ctor_error(name: &str) -> Result<Value> {
     Err(PyError::named(
         "TypeError",

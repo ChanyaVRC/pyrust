@@ -78,6 +78,11 @@ impl Interpreter {
                         func.set_kwdefaults_override(Value::none());
                         Ok(())
                     }
+                    // CPython's setter sees NULL and rejects it like a
+                    // non-tuple assignment.
+                    "__type_params__" if func.kind == UserFunctionKind::Regular => Err(
+                        pyrust_core::type_err!("__type_params__ must be set to a tuple"),
+                    ),
                     _ => {
                         // Short-circuit: if attrs were never initialised, there
                         // is nothing to delete — raise AttributeError immediately.

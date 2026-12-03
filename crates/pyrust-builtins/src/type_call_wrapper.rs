@@ -118,3 +118,96 @@ pub fn is_type_call_wrapper(value: &Value) -> bool {
         ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<TypeCallWrapperOps>(ops)
     )
 }
+
+// ─── function.__get__ method-wrapper ─────────────────────────────────────────
+
+/// `f.__get__` for a Python function: CPython's `func_descr_get` slot
+/// surfaced as `<method-wrapper '__get__' of function object at 0x...>`.  The
+/// interpreter intercepts calls via [`as_descr_get_wrapper`] and performs the
+/// binding (`f.__get__(obj)` is the bound `method`, `f.__get__(None, owner)`
+/// is `f`).
+pub struct DescrGetWrapperState {
+    /// The function the wrapper is bound to (`__self__`).
+    pub function: Value,
+}
+
+pub struct DescrGetWrapperOps;
+pub const DESCR_GET_WRAPPER_OPS: &DescrGetWrapperOps = &DescrGetWrapperOps;
+
+fn descr_get_function(state: &BuiltinState) -> Option<Value> {
+    let borrow = state.try_borrow().ok()?;
+    borrow
+        .downcast_ref::<DescrGetWrapperState>()
+        .map(|s| s.function.clone())
+}
+
+impl BuiltinTypeOps for DescrGetWrapperOps {
+    fn type_name(&self) -> &'static str {
+        TYPE_NAME
+    }
+
+    fn repr(&self, state: &BuiltinState) -> String {
+        let id = descr_get_function(state)
+            .and_then(|function| function.value_id())
+            .unwrap_or(0);
+        format!("<method-wrapper '__get__' of function object at 0x{id:x}>")
+    }
+
+    fn truthy(&self, _state: &BuiltinState) -> bool {
+        true
+    }
+
+    /// Method-wrappers compare equal when they wrap the same slot of the same
+    /// object.
+    fn eq(&self, state: &BuiltinState, other: &Value) -> bool {
+        let ValueKind::BuiltinObject {
+            ops,
+            state: other_state,
+        } = other.kind()
+        else {
+            return false;
+        };
+        if !builtin_ops_is::<DescrGetWrapperOps>(ops) {
+            return false;
+        }
+        match (descr_get_function(state), descr_get_function(other_state)) {
+            (Some(a), Some(b)) => a.value_id().is_some() && a.value_id() == b.value_id(),
+            _ => false,
+        }
+    }
+
+    fn hash(&self, state: &BuiltinState) -> Option<u64> {
+        let id = descr_get_function(state)?.value_id().unwrap_or(0) as u64;
+        Some(if id == u64::MAX { u64::MAX - 1 } else { id })
+    }
+
+    fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
+        match name {
+            "__name__" => Some(Value::string("__get__")),
+            "__qualname__" => Some(Value::string("function.__get__")),
+            "__self__" => descr_get_function(state),
+            "__doc__" => Some(Value::string(
+                "Return an attribute of instance, which is of type owner.",
+            )),
+            "__text_signature__" => Some(Value::string("($self, instance, owner=None, /)")),
+            _ => None,
+        }
+    }
+}
+
+/// Construct `function.__get__` bound to `function`.
+pub fn descr_get_wrapper(function: Value) -> Value {
+    let state: Box<dyn Any> = Box::new(DescrGetWrapperState { function });
+    Value::builtin_object(DESCR_GET_WRAPPER_OPS, state)
+}
+
+/// The function a `function.__get__` wrapper is bound to, or `None`.
+pub fn as_descr_get_wrapper(value: &Value) -> Option<Value> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<DescrGetWrapperOps>(ops) {
+        return None;
+    }
+    descr_get_function(state)
+}

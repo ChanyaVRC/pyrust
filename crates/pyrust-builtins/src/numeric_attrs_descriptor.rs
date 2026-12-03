@@ -119,6 +119,9 @@ pub struct GetsetDescriptorState {
     pub class_name: &'static str,
     owner: Option<Weak<RefCell<PyClass>>>,
     dict_view_kind: Option<crate::dict_views::DictViewKind>,
+    /// `__doc__` of a native getset with an owner-bound docstring (CPython's
+    /// `PyGetSetDef.doc`); `None` reads as `None` for owned descriptors.
+    doc: Option<&'static str>,
 }
 
 pub struct DictViewMappingDescriptorInfo {
@@ -161,6 +164,24 @@ impl BuiltinTypeOps for GetsetDescriptorOps {
         GETSET_TYPE_NAME
     }
 
+    /// Descriptors hash and compare by identity (`object.__hash__`).
+    fn eq(&self, state: &BuiltinState, other: &Value) -> bool {
+        matches!(
+            other.kind(),
+            ValueKind::BuiltinObject { state: other, .. } if Rc::ptr_eq(state, other)
+        )
+    }
+
+    fn hash(&self, state: &BuiltinState) -> Option<u64> {
+        Some(Rc::as_ptr(state) as *const () as usize as u64)
+    }
+
+    fn to_key(&self, state: &BuiltinState) -> Option<pyrust_core::PyKey> {
+        let hash = self.hash(state)?;
+        let value = Value::builtin_object_shared(GETSET_DESCRIPTOR_OPS, state.clone());
+        Some(pyrust_core::PyKey::Object { hash, value })
+    }
+
     fn repr(&self, state: &BuiltinState) -> String {
         let borrow = state.borrow();
         let s = borrow
@@ -189,6 +210,13 @@ impl BuiltinTypeOps for GetsetDescriptorOps {
             "__doc__" if descriptor.dict_view_kind.is_some() => {
                 Some(Value::string("dictionary that this view refers to"))
             }
+            "__doc__" if descriptor.owner.is_some() => {
+                Some(descriptor.doc.map_or_else(Value::none, Value::string))
+            }
+            "__qualname__" => Some(Value::string(format!(
+                "{}.{}",
+                descriptor.class_name, descriptor.attr_name
+            ))),
             _ => None,
         }
     }
@@ -201,8 +229,40 @@ pub fn getset_descriptor(attr_name: &'static str, class_name: &'static str) -> V
         class_name,
         owner: None,
         dict_view_kind: None,
+        doc: None,
     });
     Value::builtin_object(GETSET_DESCRIPTOR_OPS, state)
+}
+
+/// Construct a `getset_descriptor` whose `__objclass__` is `owner` (CPython
+/// stores the defining type on every getset).
+pub fn owned_getset_descriptor(
+    attr_name: &'static str,
+    class_name: &'static str,
+    owner: &Rc<RefCell<PyClass>>,
+    doc: Option<&'static str>,
+) -> Value {
+    let state: Box<dyn Any> = Box::new(GetsetDescriptorState {
+        attr_name,
+        class_name,
+        owner: Some(Rc::downgrade(owner)),
+        dict_view_kind: None,
+        doc,
+    });
+    Value::builtin_object(GETSET_DESCRIPTOR_OPS, state)
+}
+
+/// The live owner class of a getset descriptor built with an owner.
+pub fn getset_descriptor_owner(value: &Value) -> Option<Rc<RefCell<PyClass>>> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<GetsetDescriptorOps>(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let descriptor = borrow.downcast_ref::<GetsetDescriptorState>()?;
+    descriptor.owner.as_ref().and_then(Weak::upgrade)
 }
 
 /// Construct the read-only `mapping` descriptor owned by a plain dictionary
@@ -222,6 +282,7 @@ pub fn dict_view_mapping_descriptor(
         class_name,
         owner: Some(Rc::downgrade(owner)),
         dict_view_kind: Some(view_kind),
+        doc: None,
     });
     Value::builtin_object(GETSET_DESCRIPTOR_OPS, state)
 }

@@ -517,7 +517,7 @@ impl Interpreter {
             (None, exec_meta)
         };
 
-        Ok(pyrust_builtins::code::CodeBuild {
+        let replaced = pyrust_builtins::code::CodeBuild {
             name,
             qualname,
             argcount,
@@ -541,6 +541,12 @@ impl Interpreter {
             raw_code: new_raw_code,
             exec_meta: new_exec_meta,
         }
-        .build())
+        .build();
+        // A replaced function code object can still seed
+        // `types.FunctionType(...)` with the original calling layout.
+        if let Some(template) = pyrust_builtins::code::function_template(receiver) {
+            pyrust_builtins::code::set_function_template(&replaced, template);
+        }
+        Ok(replaced)
     }
 }

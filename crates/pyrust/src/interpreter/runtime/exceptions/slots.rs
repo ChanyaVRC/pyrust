@@ -354,6 +354,183 @@ pub(super) fn exception_slot_policy(
     None
 }
 
+impl ExceptionSlotPolicy {
+    /// `(name, __doc__)` of the C-level getset descriptors CPython defines on
+    /// `BaseException` itself (`BaseException_getset`).  The remaining native
+    /// fields are member descriptors and keep their virtual storage only.
+    pub(super) const fn base_exception_getset(
+        self,
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        match self {
+            Self::Args => Some(("args", None)),
+            Self::Cause => Some(("__cause__", Some("exception cause"))),
+            Self::Context => Some(("__context__", Some("exception context"))),
+            Self::Traceback => Some(("__traceback__", None)),
+            _ => None,
+        }
+    }
+
+    /// Side effects the native setter performs on other fields: assigning
+    /// `__cause__` sets `__suppress_context__` (`PyException_SetCause`).
+    pub(super) fn finish_assignment(self, instance: &Rc<RefCell<PyInstance>>) {
+        if self == Self::Cause {
+            instance
+                .borrow_mut()
+                .attrs
+                .insert_slot("__suppress_context__", Value::bool_(true));
+        }
+    }
+}
+
+const BASE_EXCEPTION: &str = "BaseException";
+
+thread_local! {
+    /// One descriptor object per field and `BaseException` class generation,
+    /// so `ValueError.args is BaseException.args` holds.
+    static BASE_EXCEPTION_GETSETS: RefCell<Vec<(&'static str, Value)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// `cls.<name>` for a `BaseException` getset field (`args`, `__cause__`,
+/// `__context__`, `__traceback__`) on a built-in exception class whose MRO
+/// has no Python-level override: the shared `getset_descriptor` CPython
+/// stores in `BaseException.__dict__`.
+pub(crate) fn base_exception_getset_descriptor(
+    class: &Rc<RefCell<PyClass>>,
+    name: &str,
+) -> Option<Value> {
+    if !matches!(name, "args" | "__cause__" | "__context__" | "__traceback__") {
+        return None;
+    }
+    let (attr_name, doc) = exception_slot_policy(class, name)?.base_exception_getset()?;
+    if lookup_class_attr(class, name).is_some() {
+        return None;
+    }
+    let owner = lookup_exc_class(BASE_EXCEPTION)?;
+    BASE_EXCEPTION_GETSETS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, descriptor)) = cache.iter().find(|(cached, descriptor)| {
+            *cached == attr_name
+                && pyrust_builtins::numeric_attrs_descriptor::getset_descriptor_owner(descriptor)
+                    .is_some_and(|cached_owner| Rc::ptr_eq(&cached_owner, &owner))
+        }) {
+            return Some(descriptor.clone());
+        }
+        cache.retain(|(cached, _)| *cached != attr_name);
+        let descriptor = pyrust_builtins::numeric_attrs_descriptor::owned_getset_descriptor(
+            attr_name,
+            BASE_EXCEPTION,
+            &owner,
+            doc,
+        );
+        cache.push((attr_name, descriptor.clone()));
+        Some(descriptor)
+    })
+}
+
+/// The field name of a `BaseException` getset descriptor, or `None`.
+pub(crate) fn base_exception_getset_name(value: &Value) -> Option<&'static str> {
+    let (attr_name, class_name) =
+        pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(value)?;
+    (class_name == BASE_EXCEPTION).then_some(attr_name)
+}
+
+impl Interpreter {
+    /// `BaseException.<field>.__get__` / `__set__` / `__delete__` — CPython's
+    /// `wrap_descr_get` / `wrap_descr_set` / `wrap_descr_delete` over the
+    /// native getter/setter, reading and writing the C slot directly.
+    pub(crate) fn base_exception_getset_protocol_call(
+        &mut self,
+        descriptor: Value,
+        attr_name: &'static str,
+        method: &str,
+        pos: &[Value],
+        has_kw: bool,
+    ) -> Result<Value> {
+        if has_kw {
+            return Err(pyrust_core::type_err!(
+                "wrapper {method}() takes no keyword arguments"
+            ));
+        }
+        match method {
+            "__get__" if pos.is_empty() => {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            "__get__" if pos.len() > 2 => {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {}",
+                    pos.len()
+                ));
+            }
+            "__set__" if pos.len() != 2 => {
+                return Err(pyrust_core::type_err!(
+                    " expected 2 arguments, got {}",
+                    pos.len()
+                ));
+            }
+            "__delete__" if pos.len() != 1 => {
+                return Err(pyrust_core::type_err!(
+                    "expected 1 argument, got {}",
+                    pos.len()
+                ));
+            }
+            _ => {}
+        }
+        let obj = &pos[0];
+        if method == "__get__" && obj.is_none() {
+            if pos.get(1).is_none_or(Value::is_none) {
+                return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+            }
+            return Ok(descriptor);
+        }
+        let instance = match obj.kind() {
+            ValueKind::PyInstance(instance) if is_exception_class(&instance.borrow().class) => {
+                Rc::clone(instance)
+            }
+            _ => {
+                return Err(pyrust_core::type_err!(
+                    "descriptor '{attr_name}' for '{BASE_EXCEPTION}' objects doesn't apply to a '{}' object",
+                    pyrust_core::error_type_name(obj)
+                ));
+            }
+        };
+        let class = Rc::clone(&instance.borrow().class);
+        let Some(policy) = exception_slot_policy(&class, attr_name) else {
+            return Err(pyrust_core::type_err!(
+                "descriptor '{attr_name}' for '{BASE_EXCEPTION}' objects doesn't apply to a '{}' object",
+                pyrust_core::error_type_name(obj)
+            ));
+        };
+        match method {
+            "__get__" => {
+                let slot_value = instance.borrow().attrs.get_slot(attr_name).cloned();
+                let Some(value) = slot_value else {
+                    return policy.lookup_default(attr_name);
+                };
+                if policy.materializes_deferred_traceback()
+                    && let Some(real) = self.materialize_deferred_traceback(&value)
+                {
+                    instance
+                        .borrow_mut()
+                        .attrs
+                        .insert_slot(attr_name, real.clone());
+                    return Ok(real);
+                }
+                Ok(value)
+            }
+            "__set__" => {
+                let value = policy.prepare_assignment(self, pos[1].clone())?;
+                instance.borrow_mut().attrs.insert_slot(attr_name, value);
+                policy.finish_assignment(&instance);
+                Ok(Value::none())
+            }
+            _ => policy.delete(&instance, attr_name).map(|()| Value::none()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -11,14 +11,18 @@
 
 use std::any::Any;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, Value, ValueKind, builtin_ops_is};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, PyKey, UserFunction, Value, ValueKind, builtin_ops_is,
+};
 
 // CPython code-object flag bits (subset that pyrust can determine).
 pub const CO_OPTIMIZED: i64 = 0x0001;
 pub const CO_NEWLOCALS: i64 = 0x0002;
 pub const CO_VARARGS: i64 = 0x0004;
 pub const CO_VARKEYWORDS: i64 = 0x0008;
+pub const CO_NESTED: i64 = 0x0010;
 pub const CO_GENERATOR: i64 = 0x0020;
 pub const CO_COROUTINE: i64 = 0x0080;
 pub const CO_ITERABLE_COROUTINE: i64 = 0x0100;
@@ -95,6 +99,119 @@ pub struct CodeState {
     /// Optional opaque execution metadata for `compile()`-created code objects
     /// (carrying `CodeMode` and `local_index`).
     pub exec_meta: Option<Rc<dyn Any>>,
+    /// Static calling layout of the function this code object was read from
+    /// (`f.__code__`): parameters without defaults, the local-slot tables, and
+    /// the docstring, but no closure, namespace, or per-object state.
+    /// `types.FunctionType(code, globals, ...)` builds a fresh function from
+    /// it.  `None` for code objects that never belonged to a function
+    /// (`compile()` results, frame reconstructions).
+    pub function_template: Option<Rc<UserFunction>>,
+}
+
+/// Interpreter-supplied comparison of two opaque `raw_code` handles.
+///
+/// pyrust-builtins cannot see the compiled instruction type, but CPython's
+/// `code.__eq__` compares bytecode; the interpreter installs this once so two
+/// structurally identical code objects with different bodies stay unequal.
+pub type RawCodeBodyEq = fn(&dyn Any, &dyn Any) -> bool;
+
+static RAW_CODE_BODY_EQ: OnceLock<RawCodeBodyEq> = OnceLock::new();
+
+/// Install the interpreter's raw-code body comparison (idempotent).
+pub fn install_raw_code_body_eq(eq: RawCodeBodyEq) {
+    let _ = RAW_CODE_BODY_EQ.set(eq);
+}
+
+/// `_PyCode_ConstantKey`-style constant comparison: values of different types
+/// never match (`1`, `1.0`, and `True` are distinct constants), floats compare
+/// by bit pattern (`0.0` vs `-0.0`), and tuples compare element-wise.
+fn const_key_eq(a: &Value, b: &Value) -> bool {
+    match (a.kind(), b.kind()) {
+        (ValueKind::Float(x), ValueKind::Float(y)) => x.to_bits() == y.to_bits(),
+        (ValueKind::Complex(ar, ai), ValueKind::Complex(br, bi)) => {
+            ar.to_bits() == br.to_bits() && ai.to_bits() == bi.to_bits()
+        }
+        (ValueKind::Bool(x), ValueKind::Bool(y)) => x == y,
+        (ValueKind::Bool(_), _) | (_, ValueKind::Bool(_)) => false,
+        (ValueKind::Tuple(x), ValueKind::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| const_key_eq(p, q))
+        }
+        _ => std::mem::discriminant(&a.kind()) == std::mem::discriminant(&b.kind()) && a == b,
+    }
+}
+
+fn const_tuple_eq(a: &Value, b: &Value) -> bool {
+    match (a.kind(), b.kind()) {
+        (ValueKind::Tuple(x), ValueKind::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| const_key_eq(p, q))
+        }
+        _ => a == b,
+    }
+}
+
+/// CPython 3.12 `code_richcompare`: name, argument counts, flags, first line,
+/// bytecode, constants, names, local/cell/free names, line table, and
+/// exception table.  `co_filename` and `co_qualname` do not participate.
+/// pyrust's per-instruction positions stand in for the column information
+/// CPython's line table carries.
+fn code_states_equal(a: &CodeState, b: &CodeState) -> bool {
+    if a.name != b.name
+        || a.argcount != b.argcount
+        || a.posonlyargcount != b.posonlyargcount
+        || a.kwonlyargcount != b.kwonlyargcount
+        || a.flags != b.flags
+        || a.firstlineno != b.firstlineno
+        || a.code_bytes != b.code_bytes
+        || a.linetable != b.linetable
+        || a.exceptiontable != b.exceptiontable
+        || a.positions != b.positions
+    {
+        return false;
+    }
+    if !const_tuple_eq(&a.consts, &b.consts)
+        || a.names != b.names
+        || a.varnames != b.varnames
+        || a.freevars != b.freevars
+        || a.cellvars != b.cellvars
+    {
+        return false;
+    }
+    match (&a.raw_code, &b.raw_code) {
+        (Some(x), Some(y)) if !Rc::ptr_eq(x, y) => match RAW_CODE_BODY_EQ.get() {
+            Some(eq) => eq(x.as_ref(), y.as_ref()),
+            None => false,
+        },
+        (Some(_), None) | (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
+/// Hash over a subset of the fields [`code_states_equal`] compares, so equal
+/// code objects always hash alike.
+fn code_state_hash(s: &CodeState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.name.hash(&mut hasher);
+    s.argcount.hash(&mut hasher);
+    s.posonlyargcount.hash(&mut hasher);
+    s.kwonlyargcount.hash(&mut hasher);
+    s.flags.hash(&mut hasher);
+    s.firstlineno.hash(&mut hasher);
+    s.code_bytes.hash(&mut hasher);
+    s.linetable.hash(&mut hasher);
+    for tuple in [&s.names, &s.varnames, &s.freevars, &s.cellvars] {
+        if let ValueKind::Tuple(items) = tuple.kind() {
+            items.len().hash(&mut hasher);
+            for item in items.iter() {
+                if let ValueKind::Str(text) = item.kind() {
+                    text.as_bytes().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    let h = hasher.finish();
+    // CPython never reports -1 from `tp_hash`.
+    if h == u64::MAX { h - 1 } else { h }
 }
 
 /// Encode legacy CPython `co_lnotab` `(byte_delta, line_delta)` pairs from
@@ -167,6 +284,40 @@ impl BuiltinTypeOps for CodeOps {
 
     fn truthy(&self, _state: &BuiltinState) -> bool {
         true
+    }
+
+    fn eq(&self, state: &BuiltinState, other: &Value) -> bool {
+        let ValueKind::BuiltinObject {
+            ops,
+            state: other_state,
+        } = other.kind()
+        else {
+            return false;
+        };
+        if !builtin_ops_is::<CodeOps>(ops) {
+            return false;
+        }
+        if Rc::ptr_eq(state, other_state) {
+            return true;
+        }
+        let (Ok(a), Ok(b)) = (state.try_borrow(), other_state.try_borrow()) else {
+            return false;
+        };
+        match (a.downcast_ref::<CodeState>(), b.downcast_ref::<CodeState>()) {
+            (Some(a), Some(b)) => code_states_equal(a, b),
+            _ => false,
+        }
+    }
+
+    fn hash(&self, state: &BuiltinState) -> Option<u64> {
+        let borrow = state.borrow();
+        borrow.downcast_ref::<CodeState>().map(code_state_hash)
+    }
+
+    fn to_key(&self, state: &BuiltinState) -> Option<PyKey> {
+        let hash = self.hash(state)?;
+        let value = Value::builtin_object_shared(CODE_OPS, state.clone());
+        Some(PyKey::Object { hash, value })
     }
 
     fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
@@ -255,9 +406,27 @@ impl CodeBuild {
             positions: self.positions,
             raw_code: self.raw_code,
             exec_meta: self.exec_meta,
+            function_template: None,
         });
         Value::builtin_object(CODE_OPS, state)
     }
+}
+
+/// Attach the `types.FunctionType` construction template to a `code` object
+/// (see [`CodeState::function_template`]).  No-op for other values.
+pub fn set_function_template(value: &Value, template: Rc<UserFunction>) {
+    if let ValueKind::BuiltinObject { ops, state } = value.kind()
+        && builtin_ops_is::<CodeOps>(ops)
+        && let Some(cs) = state.borrow_mut().downcast_mut::<CodeState>()
+    {
+        cs.function_template = Some(template);
+    }
+}
+
+/// The `types.FunctionType` construction template carried by a `code`
+/// object, if it was read from a function.
+pub fn function_template(value: &Value) -> Option<Rc<UserFunction>> {
+    with_code_state_ref(value, |cs| cs.function_template.clone()).flatten()
 }
 
 /// Returns `true` if `value` is a `code` object.

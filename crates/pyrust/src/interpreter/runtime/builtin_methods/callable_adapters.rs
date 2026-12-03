@@ -43,6 +43,8 @@ pub(crate) fn is_builtin_callable_adapter(value: &Value) -> bool {
         || pyrust_builtins::classmethod::as_class_bound_any(value).is_some()
         || pyrust_builtins::super_bound_builtin::as_super_bound_builtin(value).is_some()
         || pyrust_builtins::type_call_wrapper::as_type_call_wrapper(value).is_some()
+        || pyrust_builtins::type_call_wrapper::as_descr_get_wrapper(value).is_some()
+        || pyrust_builtins::classmethod::as_bound_method_any(value).is_some()
         || pyrust_builtins::unbound_method_descriptor::as_unbound_method_descriptor(value).is_some()
         || pyrust_builtins::bound_method::is_bound_method(value)
         || pyrust_builtins::property::as_property_method(value).is_some()
@@ -412,6 +414,22 @@ impl Interpreter {
 
         if let Some(class) = pyrust_builtins::type_call_wrapper::as_type_call_wrapper(function) {
             return self.call_function_expanded(class, args).map(Some);
+        }
+
+        if let Some(bound) = pyrust_builtins::type_call_wrapper::as_descr_get_wrapper(function) {
+            return self.call_function_descr_get(bound, args).map(Some);
+        }
+
+        if let Some((wrapped, receiver)) =
+            pyrust_builtins::classmethod::as_bound_method_any(function)
+        {
+            let mut combined = ExpandedArgBuf::with_capacity(args.len() + 1);
+            combined.push(ExpandedCallArg {
+                name: None,
+                value: receiver,
+            });
+            combined.extend(args.iter().cloned());
+            return self.call_function_expanded(wrapped, &combined).map(Some);
         }
 
         if matches!(function.kind(), ValueKind::BuiltinFunction(_)) {

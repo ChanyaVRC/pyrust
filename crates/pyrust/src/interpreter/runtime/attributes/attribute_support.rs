@@ -295,6 +295,9 @@ fn bound_method_common_attr(
             // when none exist — CPython's `f.__kwdefaults__` semantics.
             Some(Ok(function.kwdefaults_value()))
         }
+        // `method.__getattr__` forwards to `__func__`, so a bound method
+        // reports the (possibly classmethod-wrapped) function's PEP 695 tuple.
+        "__type_params__" => Some(Ok(function.type_params_value())),
         _ => {
             // Arbitrary dynamic attrs delegate to the underlying function.
             // Short-circuit without initialising if no attrs set yet.

@@ -362,6 +362,11 @@ impl Interpreter {
                         _ => unreachable!("matched frame attribute above"),
                     }
                 }
+                if let Some((func, receiver)) =
+                    pyrust_builtins::classmethod::as_bound_method_any(target)
+                {
+                    return self.get_bound_method_any_attribute(target, func, receiver, name);
+                }
                 self.get_builtin_object_attribute(target, name)
             }
             ValueKind::Generator(state) => self.get_generator_attribute(target, state, name),

@@ -47,6 +47,18 @@ impl Interpreter {
                 // than the interpreter currently invoking it.
                 return Ok(self.globals_for_environment(&func.env));
             }
+            // PEP 695: `()` unless a generic `def` (or user code) stored a
+            // tuple.  `staticmethod` / `classmethod` objects do not expose it.
+            "__type_params__" if func.kind == UserFunctionKind::Regular => {
+                return Ok(func.type_params_value());
+            }
+            // `function.__get__` (CPython's `func_descr_get` slot wrapper):
+            // binds the function to an instance as a `method`.
+            "__get__" if func.kind == UserFunctionKind::Regular => {
+                return Ok(pyrust_builtins::type_call_wrapper::descr_get_wrapper(
+                    target.clone(),
+                ));
+            }
             "__closure__" => {
                 // A tuple of `cell` objects (one per free variable, in
                 // `co_freevars` order), or `None` when the function has
@@ -144,6 +156,51 @@ impl Interpreter {
         ))
     }
 
+    /// `method_getattro` for a method bound to an arbitrary receiver: the
+    /// `method` type's own members, then the bound callable's attributes.
+    pub(super) fn get_bound_method_any_attribute(
+        &mut self,
+        target: &Value,
+        func: Value,
+        receiver: Value,
+        name: &str,
+    ) -> Result<Value> {
+        match name {
+            "__func__" => return Ok(func),
+            "__self__" => return Ok(receiver),
+            "__call__" => {
+                return Ok(pyrust_builtins::type_call_wrapper::call_wrapper(
+                    target.clone(),
+                    "method",
+                ));
+            }
+            // `method.__doc__` is a getset reading `__func__.__doc__`.
+            "__doc__" => return self.get_attr(&func, "__doc__"),
+            _ => {}
+        }
+        let forwarded_dunder = matches!(
+            name,
+            "__get__"
+                | "__name__"
+                | "__qualname__"
+                | "__module__"
+                | "__defaults__"
+                | "__kwdefaults__"
+                | "__code__"
+                | "__globals__"
+                | "__closure__"
+                | "__annotations__"
+                | "__type_params__"
+                | "__dict__"
+                | "__wrapped__"
+                | "__text_signature__"
+        );
+        if name.starts_with("__") && name.ends_with("__") && !forwarded_dunder {
+            return self.get_builtin_object_attribute(target, name);
+        }
+        self.get_attr(&func, name)
+    }
+
     pub(super) fn try_get_bound_method_attribute(
         &self,
         target: &Value,
@@ -156,6 +213,12 @@ impl Interpreter {
                 }
                 if name == "__self__" {
                     return Some(Ok(Value::py_instance(Rc::clone(receiver))));
+                }
+                // `method.__getattribute__` forwards `__get__` to `__func__`.
+                if name == "__get__" && function.kind == UserFunctionKind::Regular {
+                    return Some(Ok(pyrust_builtins::type_call_wrapper::descr_get_wrapper(
+                        Value::user_function(Rc::clone(function)),
+                    )));
                 }
                 if name == "__call__" {
                     return Some(Ok(pyrust_builtins::type_call_wrapper::call_wrapper(
@@ -183,6 +246,24 @@ impl Interpreter {
                 }
                 if name == "__self__" {
                     return Some(Ok(Value::py_class(Rc::clone(class))));
+                }
+                if matches!(name, "__get__" | "__type_params__") {
+                    let inner = if function.kind == UserFunctionKind::ClassMethod {
+                        function.wrapped_func.as_ref().map(Rc::clone)
+                    } else {
+                        Some(Rc::clone(function))
+                    };
+                    if let Some(inner) = inner
+                        && inner.kind == UserFunctionKind::Regular
+                    {
+                        return Some(Ok(if name == "__get__" {
+                            pyrust_builtins::type_call_wrapper::descr_get_wrapper(
+                                Value::user_function(inner),
+                            )
+                        } else {
+                            inner.type_params_value()
+                        }));
+                    }
                 }
                 if name == "__call__" {
                     return Some(Ok(pyrust_builtins::type_call_wrapper::call_wrapper(

@@ -171,6 +171,7 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         is_coroutine: code.is_coroutine,
         is_class_method: code.is_class_method,
         is_function_scope: code.is_function_scope,
+        is_nested: code.is_nested,
         is_inlined_comp: code.is_inlined_comp,
         comp_enclosing_locals: code.comp_enclosing_locals,
         attr_cache: RefCell::new(crate::bytecode::SiteCache::new()),

@@ -78,6 +78,7 @@ pub fn lower_mir_to_fncode(func: &MirFn) -> FnCode {
         is_coroutine: func.is_coroutine,
         is_class_method: func.is_class_method,
         is_function_scope: func.is_function_scope,
+        is_nested: func.is_nested,
         is_inlined_comp: func.is_inlined_comp,
         comp_enclosing_locals: func.comp_enclosing_locals.clone(),
         attr_cache: RefCell::new(SiteCache::new()),

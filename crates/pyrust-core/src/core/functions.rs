@@ -50,6 +50,18 @@ pub enum UserFunctionKind {
 pub struct FnNameOverrides {
     pub name: Option<String>,
     pub qualname: Option<String>,
+    /// PEP 695 `f.__type_params__` (always a tuple) once a generic `def`
+    /// populated it or user code assigned it; `None` reads as `()`.  Kept in
+    /// this rarely-allocated box rather than `f.__dict__`, where CPython never
+    /// shows it.
+    pub type_params: Option<Value>,
+    /// The exact `code` object a `types.FunctionType(code, ...)` call was
+    /// given, so `f.__code__ is code` holds (CPython stores the object).
+    /// `None` reads the lazily cached object built from the compiled body.
+    pub code_object: Option<Value>,
+    /// The `closure` tuple a `types.FunctionType(..., closure)` call was
+    /// given (CPython stores the object, so `f.__closure__ is closure`).
+    pub closure: Option<Value>,
 }
 
 /// Lazily-boxed per-object overrides for `f.__defaults__` / `f.__kwdefaults__`
@@ -283,6 +295,59 @@ impl UserFunction {
             .borrow_mut()
             .get_or_insert_with(Box::<FnNameOverrides>::default)
             .qualname = Some(qualname);
+    }
+
+    /// `f.__type_params__`: the stored PEP 695 tuple, or `()` for a function
+    /// that never had one.
+    pub fn type_params_value(&self) -> Value {
+        match self.name_overrides.borrow().as_deref() {
+            Some(FnNameOverrides {
+                type_params: Some(tuple),
+                ..
+            }) => tuple.clone(),
+            _ => Value::tuple(Vec::new()),
+        }
+    }
+
+    /// Store `f.__type_params__`; the caller has validated that `tuple` is a
+    /// tuple (or tuple subclass) instance.
+    pub fn set_type_params(&self, tuple: Value) {
+        self.name_overrides
+            .borrow_mut()
+            .get_or_insert_with(Box::<FnNameOverrides>::default)
+            .type_params = Some(tuple);
+    }
+
+    /// The `code` object recorded by `types.FunctionType(code, ...)`, if any.
+    pub fn code_object_override(&self) -> Option<Value> {
+        self.name_overrides
+            .borrow()
+            .as_deref()
+            .and_then(|overrides| overrides.code_object.clone())
+    }
+
+    /// Record the exact `code` object a function was constructed from.
+    pub fn set_code_object_override(&self, code: Value) {
+        self.name_overrides
+            .borrow_mut()
+            .get_or_insert_with(Box::<FnNameOverrides>::default)
+            .code_object = Some(code);
+    }
+
+    /// The `closure` tuple recorded by `types.FunctionType(...)`, if any.
+    pub fn closure_override(&self) -> Option<Value> {
+        self.name_overrides
+            .borrow()
+            .as_deref()
+            .and_then(|overrides| overrides.closure.clone())
+    }
+
+    /// Record the exact `closure` tuple a function was constructed from.
+    pub fn set_closure_override(&self, closure: Value) {
+        self.name_overrides
+            .borrow_mut()
+            .get_or_insert_with(Box::<FnNameOverrides>::default)
+            .closure = Some(closure);
     }
 
     /// `f.__annotations__` — the function's annotation dict.

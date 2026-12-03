@@ -150,7 +150,7 @@ impl BuiltinTypeOps for BoundMethodOps {
     // the interpreter's dispatch.
 }
 
-fn same_receiver_identity(left: &Value, right: &Value) -> bool {
+pub(crate) fn same_receiver_identity(left: &Value, right: &Value) -> bool {
     match (left.kind(), right.kind()) {
         (ValueKind::None, ValueKind::None)
         | (ValueKind::NotImplemented, ValueKind::NotImplemented)

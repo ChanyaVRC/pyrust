@@ -75,7 +75,10 @@ mod exceptions {
     };
     include!("runtime/exceptions.rs");
 }
-use exceptions::{ExceptionSlotPolicy, exception_slot_policy, render_instance_repr};
+use exceptions::{
+    ExceptionSlotPolicy, base_exception_getset_descriptor, base_exception_getset_name,
+    exception_slot_policy, render_instance_repr,
+};
 pub(crate) use exceptions::{
     ascii_repr_interp, exception_repr_with_dispatch, exception_str_with_dispatch,
     is_sequence_iter_terminator,
@@ -164,26 +167,27 @@ mod builtin_methods {
         GeneratorKind, GetItemIter, IndexMap, Interpreter, IteratorPickleSurface, NativeIterFrame,
         NativeIteratorClass, PrimitiveClassKind, PrintOptions, PyBigInt, PyClass, PyDict, PyError,
         PyInstance, PyKey, PySet, PyToPrimitive, Rc, RefCell, RegSlice, Result, Value, ValueKind,
-        apply_format_spec, apply_format_spec_named, bind_class_level_method_wrapper,
-        builtin_data_backing, builtin_iterator_has_length_hint, builtin_iterator_pickle_surface,
-        c3_linearize_classes, call_bytes_method_coerced_prevalidated, call_module_init,
-        call_module_repr, canonical_class_by_tag, class_descriptor_display_name,
-        class_direct_subclasses, class_is_subclass_of, class_mro_items,
-        class_suppresses_instance_dict, coerce_bytes_join_item, coerce_bytes_subclass_arg,
-        coerce_bytes_subclass_join_iterable, coerce_bytes_subclass_method_args,
-        coerce_bytes_subclass_method_kwargs, coerce_str_subclass_arg,
-        coerce_str_subclass_join_iterable, coerce_str_subclass_method_args,
-        coerce_subclass_backing, dict_view_class_by_name, dispatch_property_method,
-        effective_builtin_receiver, eval_builtin_unary, extract_optional_string,
-        format_dunder_owner, format_dunder_spec_arg, full_type_name_str, hash_value_with_interp,
-        invoke_class_method, is_getitem_iterator, is_mutable_container_builtin_type_name,
-        is_ordered_dict_class_or_subclass, is_primitive_class, is_reversed_iterator,
-        is_subclassable_builtin_type_name, is_unhashable_builtin_type_name, lookup_class_attr,
-        make_iterator, native_iterator_class, native_iterator_object_method_arity,
-        object_class_singleton, ordered_dict_owner, primitive_class_by_name, primitive_class_kind,
-        reject_keyword_args_expanded, render_builtin_subclass_repr, render_instance_repr,
-        type_class_singleton, value_class, value_from_bigint, value_is_canonical_slot,
-        value_to_bigint, value_type_name_str, values_are_identical,
+        apply_format_spec, apply_format_spec_named, base_exception_getset_descriptor,
+        base_exception_getset_name, bind_class_level_method_wrapper, builtin_data_backing,
+        builtin_iterator_has_length_hint, builtin_iterator_pickle_surface, c3_linearize_classes,
+        call_bytes_method_coerced_prevalidated, call_module_init, call_module_repr,
+        canonical_class_by_tag, class_descriptor_display_name, class_direct_subclasses,
+        class_is_subclass_of, class_mro_items, class_suppresses_instance_dict,
+        coerce_bytes_join_item, coerce_bytes_subclass_arg, coerce_bytes_subclass_join_iterable,
+        coerce_bytes_subclass_method_args, coerce_bytes_subclass_method_kwargs,
+        coerce_str_subclass_arg, coerce_str_subclass_join_iterable,
+        coerce_str_subclass_method_args, coerce_subclass_backing, dict_view_class_by_name,
+        dispatch_property_method, effective_builtin_receiver, eval_builtin_unary,
+        extract_optional_string, format_dunder_owner, format_dunder_spec_arg, full_type_name_str,
+        hash_value_with_interp, invoke_class_method, is_getitem_iterator,
+        is_mutable_container_builtin_type_name, is_ordered_dict_class_or_subclass,
+        is_primitive_class, is_reversed_iterator, is_subclassable_builtin_type_name,
+        is_unhashable_builtin_type_name, lookup_class_attr, make_iterator, native_iterator_class,
+        native_iterator_object_method_arity, object_class_singleton, ordered_dict_owner,
+        primitive_class_by_name, primitive_class_kind, reject_keyword_args_expanded,
+        render_builtin_subclass_repr, render_instance_repr, type_class_singleton, value_class,
+        value_from_bigint, value_is_canonical_slot, value_to_bigint, value_type_name_str,
+        values_are_identical,
     };
     include!("runtime/builtin_methods.rs");
 }
@@ -490,16 +494,18 @@ pub(crate) use generator_protocols::{
 
 mod introspection {
     use super::{
-        FrameKind, GeneratorFrame, Interpreter, PendingCatchLocals, PyDict, PyError, PyKey, Rc,
-        Result, UnwoundLocalsCapture, UserFunction, Value, ValueKind, VmFrameCache, VmFrameView,
+        EnvRef, ExpandedCallArg, FrameKind, GeneratorFrame, Interpreter, PendingCatchLocals,
+        PyDict, PyError, PyKey, Rc, RefCell, Result, StrKey, UnwoundLocalsCapture, UserFunction,
+        UserFunctionKind, Value, ValueKind, VmFrameCache, VmFrameView, builtin_data_backing,
         cached_builtins_module, capture_unwound_function_locals, class_frame_identity,
-        class_frame_locals_value, compiler_owned_frame_local_keys, lookup_enclosing_function_value,
-        module_env, resolve_frame_source_line, resolve_unwound_frame_locals, snapshot_view_locals,
-        value_class, values_are_identical,
+        class_frame_locals_value, compiler_owned_frame_local_keys, is_builtin_callable_adapter,
+        lookup_class_attr, lookup_enclosing_function_value, module_env, resolve_frame_source_line,
+        resolve_unwound_frame_locals, snapshot_view_locals, value_class, value_type_name_str,
+        values_are_identical,
     };
     include!("runtime/introspection.rs");
 }
-pub(crate) use introspection::build_code_lines_and_positions;
+pub(crate) use introspection::{build_code_lines_and_positions, fncode_body_eq};
 
 #[cfg(test)]
 mod ownership_tests {
