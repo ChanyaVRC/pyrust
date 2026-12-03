@@ -47,6 +47,84 @@ fn dict_lookup_requires_python_probe(dict: &PyDict, probe_key: &PyKey) -> bool {
     }
 }
 
+/// Collect the set entries that need Python equality against `probe_key`
+/// after its native `IndexSet` probe missed (#3714).
+///
+/// Each `PyKey` representation hashes into its own native bucket, so the
+/// native probe only finds keys of the probe's own representation. Python
+/// compares every same-hash key, so:
+///
+/// - a scalar primitive probe (`1`, `0.5`, `"x"`, `None`, `b"x"`, ...) can
+///   only cross to a top-level Object, reached through one alternate bucket
+///   probe on its Python hash;
+/// - a plain tuple/frozenset probe can also cross to a tuple/frozenset that
+///   nests an Object (side index) or to a top-level Object (alternate bucket);
+/// - an Object probe (`Decimal(1)`, `Fraction(1, 2)`, user `__eq__`) and a
+///   probe nesting one can equal any representation: they use the side index
+///   whenever the set holds a key outside their own native bucket family, and
+///   the plain Object/nested bucket walk for homogeneous sets.
+///
+/// The set's live key counters keep every homogeneous case free of side-index
+/// construction.
+fn collect_set_user_eq_candidates(set: &PySet, probe_key: &PyKey) -> Vec<PyKey> {
+    match probe_key {
+        PyKey::Object {
+            hash: target_hash, ..
+        } => {
+            if set.may_have_non_object_key() {
+                set.python_hash_candidates(*target_hash)
+            } else if set.may_have_object_key() {
+                collect_object_bucket_keys_set(
+                    set,
+                    probe_key,
+                    |key| matches!(key, PyKey::Object { hash, .. } if hash == target_hash),
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        PyKey::Tuple(_) | PyKey::FrozenSet(_) if key_contains_object(probe_key) => {
+            if set.may_have_non_dynamic_key() || set.may_have_object_key() {
+                set.python_hash_candidates(pyrust_core::py_hash_pykey(probe_key) as u64)
+            } else {
+                collect_object_bucket_keys_set(set, probe_key, nested_object_tuple_key)
+            }
+        }
+        PyKey::Tuple(_) | PyKey::FrozenSet(_) if set.may_have_nested_object_key() => {
+            // Plain aggregates of another shape were already decided by the
+            // native probe; only dynamic entries can still compare equal.
+            let mut candidates =
+                set.python_hash_candidates(pyrust_core::py_hash_pykey(probe_key) as u64);
+            candidates.retain(key_contains_object);
+            candidates
+        }
+        _ if set.may_have_object_key() => {
+            let python_hash = pyrust_core::py_hash_pykey(probe_key) as u64;
+            collect_object_hash_bucket_keys_set(
+                set,
+                python_hash,
+                |key| matches!(key, PyKey::Object { hash, .. } if *hash == python_hash),
+            )
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`PySet::probe_may_cross_representation`] for a value accepted by
+/// `ValueKeyRef::try_new`, which never is or nests a `PyKey::Object`: scalars
+/// can only cross to a top-level Object, aggregates to any dynamic entry.
+#[inline]
+fn pure_value_probe_may_cross_representation(set: &PySet, key: &Value) -> bool {
+    // A homogeneous set answers from one counter, before decoding the key.
+    if !set.may_have_dynamic_key() {
+        return false;
+    }
+    matches!(
+        key.kind(),
+        ValueKind::Tuple(_) | ValueKind::BuiltinObject { .. }
+    ) || set.may_have_object_key()
+}
+
 impl Interpreter {
     /// Look up a key in a dict using Python hash/equality semantics.
     ///
@@ -240,22 +318,19 @@ impl Interpreter {
         key: &Value,
     ) -> Result<Option<usize>> {
         if let Some(probe) = pyrust_core::ValueKeyRef::try_new(key) {
-            let hit = {
+            {
                 let set = receiver
                     .as_set()
                     .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                set.get_index_of(&probe)
-            };
-            if hit.is_some() {
-                return Ok(hit);
+                let hit = set.get_index_of(&probe);
+                if hit.is_some() || !pure_value_probe_may_cross_representation(&set, key) {
+                    return Ok(hit);
+                }
             }
-            if key.is_none() {
-                return self.set_lookup(receiver, &PyKey::None);
-            }
-            if let ValueKind::Bytes(rc) = key.kind() {
-                return self.set_lookup(receiver, &PyKey::Bytes(Rc::clone(rc)));
-            }
-            return Ok(None);
+            let py_key = key
+                .to_key()
+                .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+            return self.set_lookup(receiver, &py_key);
         }
         let py_key = self.value_to_pykey(key)?;
         self.set_lookup(receiver, &py_key)
@@ -271,16 +346,13 @@ impl Interpreter {
     ) -> Result<Option<usize>> {
         if let Some(probe) = pyrust_core::ValueKeyRef::try_new(key) {
             let hit = set.get_index_of(&probe);
-            if hit.is_some() {
+            if hit.is_some() || !pure_value_probe_may_cross_representation(set, key) {
                 return Ok(hit);
             }
-            if key.is_none() {
-                return self.set_lookup_in(set, &PyKey::None);
-            }
-            if let ValueKind::Bytes(rc) = key.kind() {
-                return self.set_lookup_in(set, &PyKey::Bytes(Rc::clone(rc)));
-            }
-            return Ok(None);
+            let py_key = key
+                .to_key()
+                .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+            return self.set_lookup_in(set, &py_key);
         }
         let py_key = self.value_to_pykey(key)?;
         self.set_lookup_in(set, &py_key)
@@ -293,117 +365,38 @@ impl Interpreter {
     /// Takes the receiver `&Value` so the set borrow is scoped tightly —
     /// see [`Self::dict_lookup`] for the rationale.
     pub(crate) fn set_lookup(&mut self, receiver: &Value, key: &PyKey) -> Result<Option<usize>> {
-        {
+        let candidate_keys = {
             let set = receiver
                 .as_set()
                 .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
             if let Some(idx) = set.get_index_of(key) {
                 return Ok(Some(idx));
             }
+            // Probe only the keys sharing the lookup key's Python hash
+            // (issues #2060 / #3714), across every `PyKey` representation.
+            collect_set_user_eq_candidates(&set, key)
+        };
+        // The set borrow is released: user `__eq__` may freely re-enter.
+        for cand in candidate_keys {
+            if self.pykeys_user_eq(&cand, key)? {
+                return self.set_index_by_key(receiver, &cand);
+            }
         }
-        // Slow path: probe only the lookup key's hash bucket (issue #2060),
-        // dispatching user __eq__ to the few candidates that share its hash.
-        if let PyKey::Object {
-            hash: target_hash,
-            value: target,
-        } = key
+        if let PyKey::Object { value: target, .. } = key
+            && pyrust_builtins::memoryview::is_memoryview(target)
+            && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
         {
-            let none_hash = pyrust_core::py_hash_none() as u64;
-            let candidate_keys = {
+            let probe = PyKey::Bytes(Rc::new(bytes));
+            let hit = {
                 let set = receiver
                     .as_set()
                     .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                collect_object_bucket_keys_set(&set, key, |k| match k {
-                    PyKey::Object { hash, .. } => hash == target_hash,
-                    // PyKey::None has Python-level hash py_hash_none(); include it
-                    // as a candidate when the Object key hashes to the same value
-                    // so that __eq__ can confirm the match (issue #906).
-                    PyKey::None => *target_hash == none_hash,
-                    _ => false,
-                })
+                set.get_index_of(&probe)
             };
-            for cand in candidate_keys {
-                let cand_val = pykey_object_or_none_value(&cand);
-                if self.values_user_eq(&cand_val, target)? {
-                    return self.set_index_by_key(receiver, &cand);
-                }
-            }
-            if pyrust_builtins::memoryview::is_memoryview(target)
-                && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
-            {
-                let probe = PyKey::Bytes(Rc::new(bytes));
-                let hit = {
-                    let set = receiver
-                        .as_set()
-                        .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                    set.get_index_of(&probe)
-                };
-                if let Some(idx) = hit {
-                    let bytes_val = crate::interpreter::key_to_value(probe);
-                    if self.values_user_eq(&bytes_val, target)? {
-                        return Ok(Some(idx));
-                    }
-                }
-            }
-        }
-        // Cross-variant slow path: Bytes key vs Object entries (e.g. memoryview)
-        // sharing the same Python hash.
-        if let PyKey::Bytes(raw) = key {
-            let py_hash = pyrust_core::py_hash_pykey(key) as u64;
-            let candidate_keys = {
-                let set = receiver
-                    .as_set()
-                    .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                collect_object_hash_bucket_keys_set(
-                    &set,
-                    py_hash,
-                    |k| matches!(k, PyKey::Object { hash, .. } if *hash == py_hash),
-                )
-            };
-            if !candidate_keys.is_empty() {
-                let bytes_val = Value::bytes(raw.to_vec());
-                for cand in candidate_keys {
-                    let cand_val = pykey_object_or_none_value(&cand);
-                    if self.values_user_eq(&bytes_val, &cand_val)? {
-                        return self.set_index_by_key(receiver, &cand);
-                    }
-                }
-            }
-        }
-        // Cross-variant slow path: None key vs Object entries with hash py_hash_none()
-        // (issue #906).
-        if matches!(key, PyKey::None) {
-            let none_hash = pyrust_core::py_hash_none() as u64;
-            let candidate_keys = {
-                let set = receiver
-                    .as_set()
-                    .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                collect_object_bucket_keys_set(
-                    &set,
-                    key,
-                    |k| matches!(k, PyKey::Object { hash, .. } if *hash == none_hash),
-                )
-            };
-            let none_val = Value::none();
-            for cand in candidate_keys {
-                let cand_val = pykey_object_or_none_value(&cand);
-                if self.values_user_eq(&none_val, &cand_val)? {
-                    return self.set_index_by_key(receiver, &cand);
-                }
-            }
-        }
-        // Nested-object slow path (issue #2059): a Tuple/FrozenSet element key
-        // nesting a user object compares that element by `__eq__`.
-        if nested_object_tuple_key(key) {
-            let candidate_keys = {
-                let set = receiver
-                    .as_set()
-                    .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                collect_object_bucket_keys_set(&set, key, nested_object_tuple_key)
-            };
-            for cand in candidate_keys {
-                if self.nested_object_keys_eq(&cand, key)? {
-                    return self.set_index_by_key(receiver, &cand);
+            if let Some(idx) = hit {
+                let bytes_val = crate::interpreter::key_to_value(probe);
+                if self.values_user_eq(&bytes_val, target)? {
+                    return Ok(Some(idx));
                 }
             }
         }
@@ -426,81 +419,22 @@ impl Interpreter {
         if let Some(idx) = set.get_index_of(key) {
             return Ok(Some(idx));
         }
-        if let PyKey::Object {
-            hash: target_hash,
-            value: target,
-        } = key
+        // Probe only the keys sharing the lookup key's Python hash
+        // (issues #2060 / #3714), across every `PyKey` representation.
+        for cand in collect_set_user_eq_candidates(set, key) {
+            if self.pykeys_user_eq(&cand, key)? {
+                return Ok(set.get_index_of(&cand));
+            }
+        }
+        if let PyKey::Object { value: target, .. } = key
+            && pyrust_builtins::memoryview::is_memoryview(target)
+            && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
         {
-            let none_hash = pyrust_core::py_hash_none() as u64;
-            // Probe only the lookup key's hash bucket (issue #2060).
-            let candidate_keys = collect_object_bucket_keys_set(set, key, |k| match k {
-                PyKey::Object { hash, .. } => hash == target_hash,
-                // Cross-variant: PyKey::None has Python-level hash py_hash_none();
-                // include it as a candidate when the Object hashes to the same
-                // value (issue #906).
-                PyKey::None => *target_hash == none_hash,
-                _ => false,
-            });
-            for cand in candidate_keys {
-                let cand_val = pykey_object_or_none_value(&cand);
-                if self.values_user_eq(&cand_val, target)? {
-                    return Ok(set.get_index_of(&cand));
-                }
-            }
-            if pyrust_builtins::memoryview::is_memoryview(target)
-                && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
-            {
-                let probe = PyKey::Bytes(Rc::new(bytes));
-                if let Some(idx) = set.get_index_of(&probe) {
-                    let bytes_val = crate::interpreter::key_to_value(probe);
-                    if self.values_user_eq(&bytes_val, target)? {
-                        return Ok(Some(idx));
-                    }
-                }
-            }
-        }
-        // Cross-variant slow path: Bytes key vs Object entries (e.g. memoryview)
-        // sharing the same Python hash.
-        if let PyKey::Bytes(raw) = key {
-            let py_hash = pyrust_core::py_hash_pykey(key) as u64;
-            let candidate_keys = collect_object_hash_bucket_keys_set(
-                set,
-                py_hash,
-                |k| matches!(k, PyKey::Object { hash, .. } if *hash == py_hash),
-            );
-            if !candidate_keys.is_empty() {
-                let bytes_val = Value::bytes(raw.to_vec());
-                for cand in candidate_keys {
-                    let cand_val = pykey_object_or_none_value(&cand);
-                    if self.values_user_eq(&bytes_val, &cand_val)? {
-                        return Ok(set.get_index_of(&cand));
-                    }
-                }
-            }
-        }
-        // Cross-variant slow path: None key vs Object entries with hash py_hash_none()
-        // (issue #906).
-        if matches!(key, PyKey::None) {
-            let none_hash = pyrust_core::py_hash_none() as u64;
-            let candidate_keys = collect_object_bucket_keys_set(
-                set,
-                key,
-                |k| matches!(k, PyKey::Object { hash, .. } if *hash == none_hash),
-            );
-            let none_val = Value::none();
-            for cand in candidate_keys {
-                let cand_val = pykey_object_or_none_value(&cand);
-                if self.values_user_eq(&none_val, &cand_val)? {
-                    return Ok(set.get_index_of(&cand));
-                }
-            }
-        }
-        // Nested-object slow path (issue #2059).
-        if nested_object_tuple_key(key) {
-            let candidate_keys = collect_object_bucket_keys_set(set, key, nested_object_tuple_key);
-            for cand in candidate_keys {
-                if self.nested_object_keys_eq(&cand, key)? {
-                    return Ok(set.get_index_of(&cand));
+            let probe = PyKey::Bytes(Rc::new(bytes));
+            if let Some(idx) = set.get_index_of(&probe) {
+                let bytes_val = crate::interpreter::key_to_value(probe);
+                if self.values_user_eq(&bytes_val, target)? {
+                    return Ok(Some(idx));
                 }
             }
         }

@@ -394,15 +394,20 @@ impl Interpreter {
             DirectContainerRoute::Set(spec)
                 if matches!(spec.method(), pyrust_builtins::set::Method::Add) =>
             {
-                if let Some(i) = arg.as_int() {
-                    receiver.set_add(PyKey::Int(i))?;
-                    return Ok(Some(Value::none()));
-                }
-                if arg.is_str() {
-                    receiver.set_add(PyKey::Str(arg.clone()))?;
-                    return Ok(Some(Value::none()));
-                }
-                Ok(None)
+                // A set holding an Object key (`Decimal(1)`, user `__eq__`)
+                // may already contain a Python-equal entry; such sets take the
+                // general deduplicating path (#3714).
+                let key = if let Some(i) = arg.as_int() {
+                    PyKey::Int(i)
+                } else if arg.is_str() {
+                    PyKey::Str(arg.clone())
+                } else {
+                    return Ok(None);
+                };
+                Ok(receiver
+                    .set_add_unless_crossing(key)?
+                    .is_none()
+                    .then(Value::none))
             }
             DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Join) => {
                 pyrust_builtins::string::try_join_exact_seq(receiver, arg)

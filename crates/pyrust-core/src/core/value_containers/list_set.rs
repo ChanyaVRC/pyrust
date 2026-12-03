@@ -144,6 +144,28 @@ impl Value {
         Ok(inserted)
     }
 
+    /// `set.add(key)` when no live entry of another `PyKey` representation
+    /// could be Python-equal to `key` (see
+    /// [`PySet::probe_may_cross_representation`]). Otherwise the set is left
+    /// untouched and `key` is handed back so the caller can deduplicate with
+    /// Python equality first. Decides and inserts under one borrow (#3714).
+    pub fn set_add_unless_crossing(&self, key: PyKey) -> Result<Option<PyKey>> {
+        let inner = self.set_inner_rc().ok_or_else(|| {
+            PyError::named("TypeError", "set_add receiver is not a set".to_string())
+        })?;
+        let inserted = {
+            let mut items = inner.items.borrow_mut();
+            if items.probe_may_cross_representation(&key) {
+                return Ok(Some(key));
+            }
+            items.insert(key)
+        };
+        if inserted {
+            bump_collection_mutation_state(set_container_key(inner));
+        }
+        Ok(None)
+    }
+
     /// `set.discard(key)` — removes if present, no error if missing.
     pub fn set_discard(&self, key: &PyKey) -> Result<bool> {
         let inner = self.set_inner_rc().ok_or_else(|| {

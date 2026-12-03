@@ -228,15 +228,6 @@ fn collect_object_hash_bucket_keys_set(
     probe.collected.into_inner()
 }
 
-/// Extract the Python-level `Value` from an `Object`/`None` candidate key for
-/// dispatching user `__eq__`.  Bucket candidates are always `Object` or `None`.
-fn pykey_object_or_none_value(key: &PyKey) -> Value {
-    match key {
-        PyKey::Object { value, .. } => value.clone(),
-        _ => Value::none(),
-    }
-}
-
 /// True if `key` is — or transitively contains — a `PyKey::Object` (a user
 /// instance whose equality requires `__eq__` dispatch).  Recurses into
 /// `Tuple` / `FrozenSet` keys so a nested object inside a tuple key is found
