@@ -88,11 +88,12 @@ pub use object_model::{
     is_exception_instance, is_value_weakly_referenced, iter_values_via_registry, key_repr,
     live_finalizable_instances, lookup_builtin_ops, map_str_segments, next_fn_id,
     note_finalizable_instance, push_codepoint, py_hash_ellipsis, py_hash_nan, py_hash_none,
-    py_hash_not_implemented, py_hash_pykey, py_value_display_name, range_len, register_weakref,
-    scoped_int_max_str_digits, set_int_max_str_digits, sort_float_order, str_codepoint_count,
-    str_codepoint_offset, str_codepoint_prefix, str_has_surrogates, str_segments,
-    take_pending_finalizers, take_pending_weakref_callbacks, unregister_weakref,
-    value_may_exceed_int_str_limit, weakref_target_addr,
+    py_hash_not_implemented, py_hash_pykey, py_value_display_name, queue_object_finalizer,
+    range_len, register_weakref, release_finalizable_instance, scoped_int_max_str_digits,
+    set_int_max_str_digits, sort_float_order, str_codepoint_count, str_codepoint_offset,
+    str_codepoint_prefix, str_has_surrogates, str_segments, take_pending_finalizers,
+    take_pending_weakref_callbacks, unregister_weakref, value_may_exceed_int_str_limit,
+    weakref_target_addr,
 };
 pub use string_interning::{intern_string, intern_string_value};
 pub use symbol::Symbol;

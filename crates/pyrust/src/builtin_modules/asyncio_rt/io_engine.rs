@@ -123,6 +123,11 @@ pub(crate) struct LoopState {
     pub(crate) exception_handler: Option<Value>,
     pub(crate) default_executor: Option<Value>,
     pub(crate) slow_callback_duration: f64,
+    /// CPython's `_asyncgens` `WeakSet`: async generators first iterated
+    /// while this loop ran, closed by `shutdown_asyncgens()` (#3739).
+    pub(crate) asyncgens: Vec<std::rc::Weak<pyrust_core::GeneratorCell>>,
+    /// CPython's `_asyncgens_shutdown_called`.
+    pub(crate) asyncgens_shutdown_called: bool,
 }
 
 impl LoopState {
@@ -141,8 +146,119 @@ impl LoopState {
             exception_handler: None,
             default_executor: None,
             slow_callback_duration: 0.1,
+            asyncgens: Vec::new(),
+            asyncgens_shutdown_called: false,
         }
     }
+}
+
+// ── Async generator hooks (#3739) ────────────────────────────────────────────
+
+/// The generator cell behind an async generator value.
+fn async_gen_cell(agen: &Value) -> Option<std::rc::Rc<pyrust_core::GeneratorCell>> {
+    match agen.kind() {
+        ValueKind::Generator(cell) if cell.kind() == pyrust_core::GeneratorKind::AsyncGenerator => {
+            Some(std::rc::Rc::clone(cell))
+        }
+        _ => None,
+    }
+}
+
+/// `BaseEventLoop._asyncgen_firstiter_hook`: track `agen` for
+/// `shutdown_asyncgens()`, warning when that already ran.
+pub(crate) fn loop_asyncgen_firstiter(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    agen: &Value,
+) -> Result<()> {
+    let shutdown_called = with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
+        Ok(st.asyncgens_shutdown_called)
+    })?;
+    if shutdown_called {
+        let agen_repr = render_value_repr(interp, agen)?;
+        let message = format!(
+            "asynchronous generator {agen_repr} was scheduled after loop.shutdown_asyncgens() call"
+        );
+        let warnings = interp.load_module("warnings")?;
+        let warn = interp.get_attr(&warnings, "warn")?;
+        let category = lookup_exc_class("ResourceWarning")
+            .map(Value::py_class)
+            .unwrap_or_else(Value::none);
+        call_kw(
+            interp,
+            warn,
+            &[Value::string(message), category],
+            &[("source", loop_val.clone())],
+        )?;
+    }
+    if let Some(cell) = async_gen_cell(agen) {
+        with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+            st.asyncgens.retain(|weak| weak.strong_count() != 0);
+            let ptr = std::rc::Rc::as_ptr(&cell);
+            if !st.asyncgens.iter().any(|weak| weak.as_ptr() == ptr) {
+                st.asyncgens.push(std::rc::Rc::downgrade(&cell));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// `BaseEventLoop._asyncgen_finalizer_hook`: `agen` was dropped unfinished;
+/// unless the loop is closed, schedule `create_task(agen.aclose())`.
+pub(crate) fn loop_asyncgen_finalizer(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    agen: &Value,
+) -> Result<()> {
+    let ptr = async_gen_cell(agen).map(|cell| std::rc::Rc::as_ptr(&cell));
+    let closed = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+        st.asyncgens
+            .retain(|weak| weak.strong_count() != 0 && Some(weak.as_ptr()) != ptr);
+        Ok(st.closed)
+    })?;
+    if closed {
+        return Ok(());
+    }
+    let aclose = call_method(interp, agen, "aclose", &[])?;
+    let create_task = interp.get_attr(loop_val, "create_task")?;
+    call_method(
+        interp,
+        loop_val,
+        "call_soon_threadsafe",
+        &[create_task, aclose],
+    )?;
+    Ok(())
+}
+
+/// The live async generators tracked by `loop_val`, untracking them all and
+/// recording that `shutdown_asyncgens()` ran.
+pub(crate) fn loop_take_asyncgens(loop_val: &Value) -> Result<Vec<Value>> {
+    with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+        st.asyncgens_shutdown_called = true;
+        Ok(std::mem::take(&mut st.asyncgens)
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .map(Value::generator_shared)
+            .collect())
+    })
+}
+
+/// Install `loop_val`'s async generator hooks for a run of the loop, as
+/// `BaseEventLoop.run_forever` does; returns the hooks to restore after it.
+fn install_asyncgen_hooks(interp: &mut Interpreter, loop_val: &Value) -> Result<(Value, Value)> {
+    let firstiter = interp.get_attr(loop_val, "_asyncgen_firstiter_hook")?;
+    let finalizer = interp.get_attr(loop_val, "_asyncgen_finalizer_hook")?;
+    let mut sys = interp.features().sys_mut();
+    let old_firstiter = std::mem::replace(&mut sys.asyncgen_firstiter, firstiter);
+    let old_finalizer = std::mem::replace(&mut sys.asyncgen_finalizer, finalizer);
+    Ok((old_firstiter, old_finalizer))
+}
+
+fn restore_asyncgen_hooks(interp: &mut Interpreter, (firstiter, finalizer): (Value, Value)) {
+    let mut sys = interp.features().sys_mut();
+    sys.asyncgen_firstiter = firstiter;
+    sys.asyncgen_finalizer = finalizer;
 }
 
 pub(crate) fn check_loop_open(loop_val: &Value) -> Result<()> {
@@ -462,8 +578,20 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
             break;
         };
         handle_run(interp, &handle)?;
+        run_due_finalizers(interp);
     }
     Ok(())
+}
+
+/// Run the `__del__` methods and generator finalizers that became due while
+/// native loop code ran: CPython runs them the moment an object dies, but
+/// pyrust drains its queue only at VM safepoints, which a callback run
+/// entirely in native code never reaches (#3739).
+#[inline]
+fn run_due_finalizers(interp: &mut Interpreter) {
+    if pyrust_core::has_pending_finalizers() {
+        interp.run_pending_finalizers();
+    }
 }
 
 pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Result<()> {
@@ -475,6 +603,13 @@ pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Re
         ));
     }
     set_running_loop_opt(Some(loop_val.clone()));
+    let old_hooks = match install_asyncgen_hooks(interp, loop_val) {
+        Ok(hooks) => hooks,
+        Err(e) => {
+            set_running_loop_opt(None);
+            return Err(e);
+        }
+    };
     let result = (|| -> Result<()> {
         loop {
             loop_run_once(interp, loop_val)?;
@@ -490,6 +625,7 @@ pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Re
         st.stopping = false;
         Ok(())
     });
+    restore_asyncgen_hooks(interp, old_hooks);
     set_running_loop_opt(None);
     result
 }
@@ -516,9 +652,17 @@ pub(crate) fn loop_run_until_complete(
     }
 
     set_running_loop_opt(Some(loop_val.clone()));
+    let old_hooks = match install_asyncgen_hooks(interp, loop_val) {
+        Ok(hooks) => hooks,
+        Err(e) => {
+            set_running_loop_opt(None);
+            return Err(e);
+        }
+    };
     let run_res = (|| -> Result<()> {
         loop {
             discard_cancelled_timers(loop_val)?;
+            run_due_finalizers(interp);
             let idle = with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
                 Ok(st.ready.is_empty()
                     && st.scheduled.is_empty()
@@ -542,6 +686,7 @@ pub(crate) fn loop_run_until_complete(
         st.stopping = false;
         Ok(())
     });
+    restore_asyncgen_hooks(interp, old_hooks);
     set_running_loop_opt(None);
 
     if let Err(e) = run_res {

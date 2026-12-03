@@ -1,6 +1,12 @@
 impl Interpreter {
     /// Construct the generator frame shared by all user-function binding paths.
+    ///
+    /// A generator whose body has a `try` / `with` region may run code when
+    /// it is dropped unfinished (issue #3739): it is counted as a finalizable
+    /// object, so the VM releases dead temporaries and polls the finalizer
+    /// queue per instruction while it is alive, as for a `__del__` instance.
     fn build_generator_value(
+        &mut self,
         code: &Rc<crate::bytecode::FnCode>,
         regs: RegsBuf,
         cells: CellsBuf,
@@ -30,6 +36,10 @@ impl Interpreter {
         } else {
             cells.into_vec().into_boxed_slice()
         };
+        let finalizer_counted = GeneratorFrame::wants_finalizer_polling(code);
+        if finalizer_counted {
+            self.note_finalizable_generator();
+        }
         let frame = GeneratorFrame {
             code: Rc::clone(code),
             regs: regs.into_vec(),
@@ -45,6 +55,8 @@ impl Interpreter {
             suspended_pc: 0,
             done: false,
             is_coroutine,
+            finalizer_counted,
+            finalized: false,
         };
         // The frame keeps `fn_name` as its *compile-time* identity behind
         // tracebacks and `co_name`, while `display_names` is shared with the

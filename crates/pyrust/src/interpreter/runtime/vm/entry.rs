@@ -140,7 +140,14 @@ impl Interpreter {
             let previous_env = std::mem::replace(&mut self.env, Rc::clone(&frame.function.env));
             self.push_generator_frame_view(frame);
             let saved_frames = pyrust_core::take_captured_error_frames();
-            let forward_result = self.yield_from_throw_forward(&iter_val, exc.clone());
+            // A plain generator closes its sub-iterator on `GeneratorExit`
+            // rather than throwing into it (#3739); async frames forward the
+            // throw, as CPython's `athrow` / `aclose` do.
+            let forward_result = if !frame.is_coroutine && exc.class_name_is("GeneratorExit") {
+                Err(self.yield_from_close_on_genexit(&iter_val, exc.clone()))
+            } else {
+                self.yield_from_throw_forward(&iter_val, exc.clone())
+            };
             self.sync_top_generator_frame_cache_if_present();
             self.vm_frame_views.pop();
             self.env = previous_env;

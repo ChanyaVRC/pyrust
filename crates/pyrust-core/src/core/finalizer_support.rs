@@ -45,6 +45,29 @@ pub fn note_finalizable_instance() {
     let _ = LIVE_FINALIZABLE.try_with(|c| c.set(c.get().saturating_add(1)));
 }
 
+/// Give back one count taken by [`note_finalizable_instance`] for an object
+/// that died without passing through the instance finalizer queue: a Python
+/// generator frame whose code can run cleanup on `close()` (issue #3739).
+pub fn release_finalizable_instance() {
+    let _ = LIVE_FINALIZABLE.try_with(|c| c.set(c.get().saturating_sub(1)));
+}
+
+/// Queue an object the interpreter must finalize at its next safepoint,
+/// outside the `__del__` protocol: a suspended generator whose last reference
+/// went away is closed there (issue #3739). The caller marks the object as
+/// finalized first, so dropping it here (thread teardown, or a queue borrowed
+/// re-entrantly) frees it without queueing it again.
+pub fn queue_object_finalizer(object: Value) {
+    let _ = PENDING_FINALIZERS.try_with(|q| {
+        if let Ok(mut q) = q.try_borrow_mut() {
+            q.push(object);
+            if let Some(tls) = crate::gil_tls::try_active_tls() {
+                tls.has_pending_finalizers.set(true);
+            }
+        }
+    });
+}
+
 /// Constructed instances of `__del__` classes not yet queued for it.
 #[inline]
 pub fn live_finalizable_instances() -> usize {

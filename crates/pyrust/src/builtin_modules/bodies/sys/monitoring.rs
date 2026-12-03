@@ -155,7 +155,14 @@ fn require_code_id(val: &Value, fn_name: &str) -> Result<i64> {
             ),
         ));
     }
-    Ok(val.object_id().as_int().unwrap_or(0))
+    // A function's `__code__` object is only cached weakly, so a code object
+    // can be rebuilt (new `id()`) once the previous one died; key by the
+    // compiled code it wraps, which is what CPython's single code object
+    // stands for (#3739: promptly released temporaries exposed this).
+    Ok(pyrust_builtins::code::with_raw_code(val, |raw| {
+        Rc::as_ptr(raw).cast::<()>() as usize as i64
+    })
+    .unwrap_or_else(|| val.object_id().as_int().unwrap_or(0)))
 }
 
 fn value_is_callable(value: &Value) -> bool {

@@ -65,6 +65,14 @@ pub(crate) struct GenColdState {
     /// Frame identity belongs to the generator activation, not to one resume.
     /// Kept absent until code inside the generator introspects its frame.
     pub(crate) frame_cache: Option<Box<VmFrameCache>>,
+    /// CPython's `ag_hooks_inited`: the first `__anext__` / `asend` /
+    /// `athrow` / `aclose` call ran the `sys.set_asyncgen_hooks` hooks
+    /// (issue #3739).
+    pub(crate) asyncgen_hooks_inited: bool,
+    /// CPython's `ag_origin_or_finalizer`: the `finalizer` hook captured by
+    /// that first call, called with the async generator when it is dropped
+    /// unfinished instead of closing it in place (issue #3739).
+    pub(crate) asyncgen_finalizer: Option<Value>,
 }
 
 /// Heap-allocated execution state for a suspended generator.
@@ -137,9 +145,117 @@ pub(crate) struct GeneratorFrame {
     /// suspend/resume machinery but report `type(coro).__name__ == "coroutine"`,
     /// render a `<coroutine object …>` repr, and are NOT iterable with `for`.
     pub(crate) is_coroutine: bool,
+    /// This frame holds one `pyrust_core::note_finalizable_instance` count:
+    /// it may need finalizing when dropped, so the VM polls the finalizer
+    /// queue per instruction while it is alive (issue #3739).
+    pub(crate) finalizer_counted: bool,
+    /// PEP 442: finalization was already queued for this activation, so it is
+    /// never queued again (a generator that ignores `GeneratorExit` is freed
+    /// silently the second time it becomes unreachable, issue #3739).
+    pub(crate) finalized: bool,
 }
 
 impl GeneratorFrame {
+    /// Whether this activation could run Python code when finalized, so its
+    /// creation must keep the VM polling the finalizer queue (issue #3739).
+    /// Plain and async generators whose body has a `try` / `with` region
+    /// qualify; coroutines are not closed on drop here.
+    #[inline]
+    pub(crate) fn wants_finalizer_polling(code: &crate::bytecode::FnCode) -> bool {
+        code.is_generator && code.has_exc_handlers
+    }
+
+    /// Whether dropping this unfinished activation must finalize it, as
+    /// CPython's `_PyGen_Finalize` does (issue #3739):
+    /// - an async generator whose first iteration captured a
+    ///   `sys.set_asyncgen_hooks` finalizer hands itself to that hook;
+    /// - otherwise a started generator is closed when `GeneratorExit` raised
+    ///   at its suspension point would run code: the point is inside a `try`
+    ///   / `with` region, or (plain generators) a `yield from` whose
+    ///   sub-iterator `close()` must reach.
+    ///
+    /// An unstarted generator is never closed, matching `gen_close`'s
+    /// `FRAME_CREATED` shortcut; a finished one has nothing left to run.
+    pub(crate) fn needs_finalization(&self) -> bool {
+        if self.done || self.finalized || (self.is_coroutine && !self.code.is_generator) {
+            return false;
+        }
+        let cold = self.cold.borrow();
+        if self.is_coroutine
+            && cold
+                .as_deref()
+                .is_some_and(|cold| cold.asyncgen_finalizer.is_some())
+        {
+            return true;
+        }
+        if self.pc == 0 {
+            return false;
+        }
+        let at_yield_from = matches!(
+            self.code.insns.get(self.pc),
+            Some(crate::bytecode::Insn::YieldFrom { .. })
+        );
+        if at_yield_from && !self.is_coroutine {
+            return true;
+        }
+        // `GeneratorExit` is raised where the frame suspended: at the
+        // `YieldFrom` itself (it re-runs on resume), or at the `Yield` just
+        // before the resume pc.
+        let raise_pc = if at_yield_from { self.pc } else { self.pc - 1 };
+        if self.code.exc_table.is_empty() {
+            cold.as_deref()
+                .is_some_and(|cold| !cold.exc_handlers.is_empty())
+        } else {
+            self.code
+                .exc_table
+                .get(raise_pc)
+                .is_some_and(|&h| h != crate::bytecode::EXC_NO_HANDLER)
+        }
+    }
+
+    /// Hand a dying activation to the interpreter's finalizer queue (issue
+    /// #3739). `Drop` must not run Python, and this allocation is going away,
+    /// so its state moves into a fresh generator object (as the `__del__`
+    /// queue does for an instance whose last reference was a bare `Rc`) that
+    /// the next safepoint closes or passes to the async-generator finalizer
+    /// hook. It is marked finalized so it is never queued twice.
+    #[cold]
+    #[inline(never)]
+    fn queue_finalization(&mut self) {
+        let revived = GeneratorFrame {
+            code: Rc::clone(&self.code),
+            regs: std::mem::take(&mut self.regs),
+            cells: std::mem::take(&mut self.cells),
+            iters: std::mem::take(&mut self.iters),
+            pc: self.pc,
+            last_return_value: self.last_return_value.take(),
+            fn_name: std::sync::Arc::clone(&self.fn_name),
+            function: Rc::clone(&self.function),
+            display_names: Rc::clone(&self.display_names),
+            cold: std::cell::RefCell::new(self.cold.get_mut().take()),
+            yield_dst: self.yield_dst,
+            suspended_pc: self.suspended_pc,
+            done: false,
+            is_coroutine: self.is_coroutine,
+            finalizer_counted: false,
+            finalized: true,
+        };
+        self.done = true;
+        let kind = if self.is_coroutine {
+            pyrust_core::GeneratorKind::AsyncGenerator
+        } else {
+            pyrust_core::GeneratorKind::Generator
+        };
+        let object = Value::generator_frame(
+            Box::new(revived),
+            kind,
+            Rc::clone(&self.display_names),
+            self.function.iterable_coroutine.get(),
+            Rc::clone(&self.function),
+        );
+        pyrust_core::queue_object_finalizer(object);
+    }
+
     /// Release the locals of a finished generator. CPython clears a
     /// generator's frame when its body ends, so objects it kept alive are
     /// freed (and finalized) then, not when the generator object itself dies
@@ -337,7 +453,17 @@ impl Drop for GeneratorFrame {
     /// line, and tracemalloc-hint form (emitted on an immediate `del`) is not
     /// reproduced because pyrust has no deterministic mid-program object
     /// finalisation point.
+    ///
+    /// A plain or async generator dropped unfinished is instead queued for
+    /// finalization (issue #3739, see [`GeneratorFrame::needs_finalization`]).
     fn drop(&mut self) {
+        if self.finalizer_counted {
+            pyrust_core::release_finalizable_instance();
+        }
+        if self.needs_finalization() {
+            self.queue_finalization();
+            return;
+        }
         if self.is_coroutine && !self.code.is_generator && self.pc == 0 && !self.done {
             use std::io::Write;
             let qualname = self.display_names.borrow().qualname.clone();

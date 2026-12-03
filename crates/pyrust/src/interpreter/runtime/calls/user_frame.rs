@@ -128,12 +128,7 @@ impl Interpreter {
             self.env = previous_env;
             let regs_owned = std::mem::take(regs);
             let cells_owned = std::mem::take(cells);
-            return Ok(Self::build_generator_value(
-                code,
-                regs_owned,
-                cells_owned,
-                function,
-            ));
+            return Ok(self.build_generator_value(code, regs_owned, cells_owned, function));
         }
 
         // Capture the raw pointer and length BEFORE constructing RegSlice

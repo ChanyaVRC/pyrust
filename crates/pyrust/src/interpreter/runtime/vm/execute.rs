@@ -315,6 +315,7 @@ impl Interpreter {
                         regs.len(),
                         num_locals,
                         safepoint_epoch != epoch,
+                        &mut iters,
                     ));
                     // Only the activation's base frame is known released; a caller
                     // frame below stays stale until control returns to it.
