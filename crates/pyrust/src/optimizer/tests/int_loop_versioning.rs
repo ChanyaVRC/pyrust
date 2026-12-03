@@ -2447,3 +2447,282 @@ fn bottom_tested_sub_and_eq_latch_fuses_with_exact_target() {
         "fused bottom-tested latch must target body top: {output:?}"
     );
 }
+
+#[test]
+fn continue_latch_fuses_in_module_and_function_scope() {
+    // Module scope (`bench/cases/continue_top.py` shape): both the `continue`
+    // path and the primary back-edge fuse into `CountCmpJumpTrue`, and the
+    // `continue` fallthrough `Jump` flushes deferred module syncs.
+    let module_code = optimize(compile_fn(
+        "\
+i = 0
+total = 0
+while i < 1000:
+    if i % 2 == 0:
+        i += 1
+        continue
+    total += i
+    i += 1
+",
+    ));
+    let count_pcs: Vec<usize> = module_code
+        .insns
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, insn)| {
+            matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)).then_some(pc)
+        })
+        .collect();
+    assert_eq!(
+        count_pcs.len(),
+        2,
+        "module-scope continue_top must fuse both continue and primary latches: {:?}",
+        module_code.insns
+    );
+    let cont_pc = count_pcs[0];
+    let back_pc = count_pcs[1];
+    assert_eq!(
+        jump_target(cont_pc, &module_code.insns[cont_pc]),
+        jump_target(back_pc, &module_code.insns[back_pc]),
+        "continue CountCmpJumpTrue and primary back-edge must target the same body top: {:?}",
+        module_code.insns
+    );
+    let exit_jump = module_code
+        .insns
+        .get(cont_pc + 1)
+        .expect("continue CountCmpJumpTrue must fall through to an exit Jump");
+    assert!(
+        matches!(exit_jump, Insn::Jump(_)),
+        "expected fallthrough Jump after continue CountCmpJumpTrue, got {exit_jump:?}"
+    );
+    let stub_pc = jump_target(cont_pc + 1, exit_jump).expect("exit Jump must resolve");
+    assert!(
+        module_code.insns[stub_pc..]
+            .iter()
+            .take_while(|insn| matches!(insn, Insn::SyncModuleGlobal(..)))
+            .count()
+            >= 2,
+        "continue exit Jump must route through the deferred-sync stub: stub_pc={stub_pc} insns={:?}",
+        module_code.insns
+    );
+
+    // Function-scope shapes: reg bound, const bound, decrement, top-break `== 0`,
+    // reversed operands, multiple continues, continue-only fusion (dynamic primary
+    // step), and `len(xs)` header.
+    type InsnPred = fn(&Insn) -> bool;
+    let fn_cases: &[(&str, usize, InsnPred)] = &[
+        (
+            "def f(n):\n    i = 0\n    total = 0\n    while i < n:\n        if i % 2 == 0:\n            i += 1\n            continue\n        total += i\n        i += 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+        (
+            "def f():\n    i = 0\n    total = 0\n    while i < 1000:\n        if i % 2 == 0:\n            i += 1\n            continue\n        total += i\n        i += 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+        (
+            "def f(n):\n    total = 0\n    while n > 0:\n        if n % 2 == 0:\n            n -= 1\n            continue\n        total += n\n        n -= 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Gt, _, -1, _)),
+        ),
+        (
+            "def f(n):\n    total = 0\n    while True:\n        if n == 0:\n            break\n        if n % 2 == 0:\n            n -= 1\n            continue\n        total += n\n        n -= 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpFalse(_, BinaryOp::Eq, _, -1, _)),
+        ),
+        (
+            "def f(limit):\n    i = 0\n    total = 0\n    while limit > i:\n        if i % 2 == 0:\n            i += 1\n            continue\n        total += i\n        i += 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+        (
+            "def f(n):\n    i = 0\n    total = 0\n    while i < n:\n        if i % 3 == 0:\n            i += 1\n            continue\n        if i % 5 == 0:\n            i += 2\n            continue\n        total += i\n        i += 1\n    return total\n",
+            3,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1 | 2, _)),
+        ),
+        (
+            "def f(n, step):\n    i = 0\n    total = 0\n    while i < 1000:\n        if i % 2 == 0:\n            i += 1\n            continue\n        total += i\n        i += step\n    return total\n",
+            1,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+        (
+            "def f(xs):\n    i = 0\n    total = 0\n    while i < len(xs):\n        if i % 2 == 0:\n            i += 1\n            continue\n        total += i\n        i += 1\n    return total\n",
+            2,
+            |insn| matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)),
+        ),
+    ];
+
+    for (src, expected_count, pred) in fn_cases {
+        let code = optimize(compile_fn(src));
+        let fn_code = &code.fn_protos[0].code;
+        let actual = fn_code.insns.iter().filter(|insn| pred(insn)).count();
+        assert_eq!(
+            actual, *expected_count,
+            "expected {expected_count} fused CountCmpJump* insns (got {actual}) for:\n{src}\ninsns={:?}",
+            fn_code.insns
+        );
+    }
+}
+
+#[test]
+fn continue_latch_respects_interior_landing_variable_and_exception_guards() {
+    // 1. Interior jump landing directly on the `continue` `Jump` (skipping the
+    //    `BinOpImm` step) must prevent continue-path fusion.
+    let landing_on_jump = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Lt, 0, 7), // 0: header -> exit 8
+        Insn::CmpJumpIfTrueConst(1, BinaryOp::Eq, 1, 2),  // 1: jumps directly to 4 (the Jump!)
+        Insn::CmpJumpIfFalseConst(1, BinaryOp::Eq, 2, 2), // 2: skip continue -> 5
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),     // 3: step
+        Insn::Jump(-5),                                   // 4: continue -> 0
+        Insn::BinOpInPlace(2, 2, BinaryOp::Add, 0),       // 5: body
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),     // 6: primary step
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Lt, 0, -7), // 7: back-edge -> 1
+        Insn::Return(2),
+    ];
+    let out = version(
+        landing_on_jump,
+        &[Value::int(100), Value::int(0), Value::int(1)],
+    );
+    let fused_count = out
+        .iter()
+        .filter(|insn| {
+            matches!(
+                insn,
+                Insn::CountCmpJumpTrue(..) | Insn::CountCmpJumpFalse(..)
+            )
+        })
+        .count();
+    assert_eq!(
+        fused_count, 1,
+        "only the primary back-edge should fuse when another branch lands on the continue Jump: {out:?}"
+    );
+
+    // 2. Stepping an unrelated variable before `continue` must not fuse.
+    let wrong_var = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Lt, 0, 6), // 0: header on r0
+        Insn::CmpJumpIfFalseConst(1, BinaryOp::Eq, 1, 2), // 1: branch
+        Insn::BinOpImm(2, 2, BinaryOp::Add, 1, true),     // 2: steps r2, not r0
+        Insn::Jump(-4),                                   // 3: continue -> 0
+        Insn::BinOpInPlace(2, 2, BinaryOp::Add, 0),       // 4: body
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),     // 5: primary step on r0
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Lt, 0, -6), // 6: back-edge -> 1
+        Insn::Return(2),
+    ];
+    let out = version(wrong_var, &[Value::int(100), Value::int(0)]);
+    let fused_count = out
+        .iter()
+        .filter(|insn| {
+            matches!(
+                insn,
+                Insn::CountCmpJumpTrue(..) | Insn::CountCmpJumpFalse(..)
+            )
+        })
+        .count();
+    assert_eq!(
+        fused_count, 1,
+        "stepping a non-header variable before continue must not fuse: {out:?}"
+    );
+
+    // 3. `Sub(i16::MIN)` on the continue path must decline without allocating
+    //    a `const_fuse` temp register when no primary latch exists.
+    let overflow_continue = vec![
+        Insn::CmpJumpIfFalseConst(0, BinaryOp::Lt, 0, 5), // 0: header
+        Insn::CmpJumpIfFalseConst(1, BinaryOp::Eq, 1, 2), // 1: branch
+        Insn::BinOpImm(0, 0, BinaryOp::Sub, i16::MIN, true), // 2: overflows i16 negation
+        Insn::Jump(-4),                                   // 3: continue -> 0
+        Insn::BinOpInPlace(0, 0, BinaryOp::Add, 2),       // 4: dynamic step (no primary latch)
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Lt, 0, -5), // 5: back-edge -> 1
+        Insn::Return(0),
+    ];
+    let mut constants = vec![Value::int(100), Value::int(0)];
+    let mut num_regs = 3;
+    let mut descs = Vec::new();
+    let res = pass_int_loop_version(
+        overflow_continue.clone(),
+        &mut descs,
+        &mut constants,
+        &[],
+        0,
+        &mut num_regs,
+    );
+    assert_eq!(num_regs, 3);
+    assert_eq!(res.insns, overflow_continue);
+
+    // 4. Loop inside a `try/except` fuses its continue latch while preserving
+    //    the enclosing exception handler across the fast copy; a `try/except`
+    //    *inside* the loop prevents versioning/fusion across handler regions.
+    let inside_try = optimize(compile_fn(
+        "\
+def f(n):
+    i = 0
+    total = 0
+    try:
+        while i < n:
+            if i % 2 == 0:
+                i += 1
+                continue
+            total += i
+            i += 1
+    except ValueError:
+        return -1
+    return total
+",
+    ));
+    let inside_fn = &inside_try.fn_protos[0].code;
+    let fused_pcs: Vec<usize> = inside_fn
+        .insns
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, insn)| {
+            matches!(insn, Insn::CountCmpJumpTrue(_, BinaryOp::Lt, _, 1, _)).then_some(pc)
+        })
+        .collect();
+    assert_eq!(
+        fused_pcs.len(),
+        2,
+        "loop enclosed in try/except should fuse both latches: {:?}",
+        inside_fn.insns
+    );
+    assert!(
+        !inside_fn.exc_table.is_empty(),
+        "enclosed loop must keep its zero-cost exception table"
+    );
+    let cont_pc = fused_pcs[0];
+    assert_ne!(
+        inside_fn.exc_table[cont_pc], EXC_NO_HANDLER,
+        "continue CountCmpJumpTrue must inherit the enclosing handler"
+    );
+    assert_eq!(
+        inside_fn.exc_table[cont_pc],
+        inside_fn.exc_table[cont_pc + 1],
+        "continue exit Jump must share the same enclosing handler"
+    );
+
+    let try_in_loop = optimize(compile_fn(
+        "\
+def f(n):
+    i = 0
+    total = 0
+    while i < n:
+        try:
+            if i % 2 == 0:
+                i += 1
+                continue
+            total += i
+        except ValueError:
+            pass
+        i += 1
+    return total
+",
+    ));
+    let try_in_loop_fn = &try_in_loop.fn_protos[0].code;
+    assert!(
+        !try_in_loop_fn.insns.iter().any(|insn| matches!(
+            insn,
+            Insn::CountCmpJumpTrue(..) | Insn::CountCmpJumpFalse(..)
+        )),
+        "continue crossing a try/except boundary must not fuse: {:?}",
+        try_in_loop_fn.insns
+    );
+}
