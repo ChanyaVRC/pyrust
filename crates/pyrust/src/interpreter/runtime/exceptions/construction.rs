@@ -109,7 +109,14 @@ impl Interpreter {
                 .filter(|a| a.name.is_none())
                 .map(|a| a.value.clone())
                 .collect();
-            let instance = instantiate_exception(Rc::clone(&class), values);
+            // CPython `OSError_new` leaves argument parsing to `OSError.__init__`
+            // when a subclass overrides `__init__` but not `__new__` (N6): the
+            // allocation is empty and only `super().__init__(...)` fills it.
+            let instance = if kinds.os_error && oserror_uses_init(&kinds) {
+                instantiate_unparsed_os_error(Rc::clone(&class))
+            } else {
+                instantiate_exception(Rc::clone(&class), values)
+            };
             let result = invoke_class_method(self, init_val, instance.clone(), args)?;
             if !result.is_none() {
                 return Err(pyrust_core::type_err!(&format!(
@@ -148,49 +155,17 @@ impl Interpreter {
         // IMPORTANT: CPython's error messages always use the *base* class name
         // ("NameError()" / "ImportError()"), even when the actual class is a
         // subclass like UnboundLocalError or ModuleNotFoundError.
-        let is_name_error_class = kinds.name_error;
-        let is_import_error_class = kinds.import_error;
-        let mut kw_name: Option<Value> = None;
-        let mut kw_path: Option<Value> = None;
+        // `AttributeError` (3.10+) likewise takes `name=` and `obj=`.
+        let keyword_schema = exception_keyword_schema(&kinds);
+        let mut keyword_values: Vec<Option<Value>> = Vec::new();
         let mut values = Vec::with_capacity(args.len());
-        if is_name_error_class {
-            // CPython 3.12: NameError accepts at most 1 keyword argument (`name=`).
-            // If total kwarg count > 1, raises "takes at most 1 keyword argument".
-            // If total kwarg count == 1 and it is not `name=`, raises "invalid keyword".
-            // Error messages always say "NameError()" regardless of the actual subclass.
-            let kw_count = args.iter().filter(|a| a.name.is_some()).count();
-            if kw_count > 1 {
-                return Err(pyrust_core::type_err!(
-                    "NameError() takes at most 1 keyword argument ({kw_count} given)"
-                ));
-            }
-            for arg in args {
-                match arg.name.as_deref() {
-                    None => values.push(arg.value.clone()),
-                    Some("name") => kw_name = Some(arg.value.clone()),
-                    Some(other) => {
-                        return Err(pyrust_core::type_err!(
-                            "'{other}' is an invalid keyword argument for NameError()"
-                        ));
-                    }
-                }
-            }
-        } else if is_import_error_class {
-            // CPython 3.12: ImportError accepts `name=` and `path=`; any other
-            // keyword raises "'X' is an invalid keyword argument for ImportError()".
-            // Error messages always say "ImportError()" regardless of the actual subclass.
-            for arg in args {
-                match arg.name.as_deref() {
-                    None => values.push(arg.value.clone()),
-                    Some("name") => kw_name = Some(arg.value.clone()),
-                    Some("path") => kw_path = Some(arg.value.clone()),
-                    Some(other) => {
-                        return Err(pyrust_core::type_err!(
-                            "'{other}' is an invalid keyword argument for ImportError()"
-                        ));
-                    }
-                }
-            }
+        if let Some((owner, allowed)) = keyword_schema {
+            keyword_values = parse_exception_keywords(owner, allowed, args)?;
+            values.extend(
+                args.iter()
+                    .filter(|arg| arg.name.is_none())
+                    .map(|arg| arg.value.clone()),
+            );
         } else {
             // The class name is needed only for the diagnostic, so the
             // all-positional call does not copy it.
@@ -392,20 +367,130 @@ impl Interpreter {
         if let Some(constructor_args) = constructor_args {
             finalize_blocking_io_constructor(self, &instance, &constructor_args)?;
         }
-        // Apply keyword arguments extracted above for NameError and ImportError.
-        // `instantiate_exception` already initialised `.name` (and `.path`) to
-        // `None`; override them with the caller-supplied values when provided.
-        // CPython 3.12: keyword values are NOT included in `.args`.
-        if let Some(name_val) = kw_name
+        // Apply keyword arguments extracted above for NameError, ImportError
+        // and AttributeError.  `instantiate_exception` already initialised the
+        // fields to `None`; override them with the caller-supplied values when
+        // provided.  CPython 3.12: keyword values are NOT included in `.args`.
+        if let Some((_, allowed)) = keyword_schema
             && let ValueKind::PyInstance(inst_rc) = instance.kind()
         {
-            inst_rc.borrow_mut().attrs.insert_slot("name", name_val);
-        }
-        if let Some(path_val) = kw_path
-            && let ValueKind::PyInstance(inst_rc) = instance.kind()
-        {
-            inst_rc.borrow_mut().attrs.insert_slot("path", path_val);
+            let mut inst = inst_rc.borrow_mut();
+            for (field, value) in allowed.iter().zip(keyword_values) {
+                if let Some(value) = value {
+                    inst.attrs.insert_slot(field, value);
+                }
+            }
         }
         Ok(instance)
+    }
+
+    /// `OSError.__new__(cls, *args, **kwargs)` — CPython 3.12 `OSError_new`.
+    ///
+    /// Parses the constructor arguments (and remaps `cls is OSError` to its
+    /// errno-specific subclass) unless `cls` overrides `__init__` without
+    /// overriding `__new__`; then it allocates an empty instance and leaves
+    /// all parsing to `OSError.__init__` (`oserror_use_init`).
+    pub(crate) fn os_error_new_builtin(&mut self, args: &[ExpandedCallArg]) -> Result<Value> {
+        let class = match args.first().map(|arg| arg.value.kind()) {
+            Some(ValueKind::PyClass(class)) => Rc::clone(class),
+            Some(_) => {
+                return Err(pyrust_core::type_err!(
+                    "OSError.__new__(X): X is not a type object ({})",
+                    pyrust_core::builtin_type_name(&args[0].value)
+                ));
+            }
+            None => {
+                return Err(pyrust_core::type_err!(
+                    "OSError.__new__(): not enough arguments"
+                ));
+            }
+        };
+        let is_os_error_subtype = lookup_exc_class("OSError")
+            .is_some_and(|os_error| class_is_subclass_of(&class, &os_error));
+        if !is_os_error_subtype {
+            let class_name = class.borrow().name.clone();
+            return Err(pyrust_core::type_err!(
+                "OSError.__new__({class_name}): {class_name} is not a subtype of OSError"
+            ));
+        }
+        let kinds = classify_exception_class(&class);
+        if oserror_uses_init(&kinds) {
+            return Ok(instantiate_unparsed_os_error(class));
+        }
+        let rest = &args[1..];
+        if rest.iter().any(|arg| arg.name.is_some()) {
+            let class_name = class.borrow().name.clone();
+            reject_keyword_args_expanded(&class_name, rest)?;
+        }
+        let values: Vec<Value> = rest.iter().map(|arg| arg.value.clone()).collect();
+        let instance = instantiate_exception_with_kinds(class, values.clone(), &kinds);
+        finalize_blocking_io_constructor(self, &instance, &values)?;
+        Ok(instance)
+    }
+
+    /// `OSError.__init__(self, *args, **kwargs)` — CPython 3.12 `OSError_init`.
+    ///
+    /// A no-op unless `type(self)` parses in `__init__` (see
+    /// [`Self::os_error_new_builtin`]); then it fills `errno`, `strerror`,
+    /// `filename`, `filename2` and `args` from the positional arguments.
+    pub(crate) fn os_error_init_builtin(&mut self, args: &[ExpandedCallArg]) -> Result<Value> {
+        let Some(ValueKind::PyInstance(instance)) = args.first().map(|arg| arg.value.kind()) else {
+            return Ok(Value::none());
+        };
+        let class = Rc::clone(&instance.borrow().class);
+        if !oserror_uses_init(&classify_exception_class(&class)) {
+            return Ok(Value::none());
+        }
+        let rest = &args[1..];
+        if rest.iter().any(|arg| arg.name.is_some()) {
+            let class_name = class.borrow().name.clone();
+            reject_keyword_args_expanded(&class_name, rest)?;
+        }
+        let values: Vec<Value> = rest.iter().map(|arg| arg.value.clone()).collect();
+        oserror_parse_constructor_args(&values).store(&mut instance.borrow_mut().attrs);
+        Ok(Value::none())
+    }
+
+    /// `__init__` of the built-in families with keyword-only fields
+    /// (`AttributeError`, `NameError`, `ImportError`): set `args` like
+    /// `BaseException.__init__`, then reset the family's fields from the
+    /// keywords, mirroring `PyArg_ParseTupleAndKeywords(empty, kwds, "|$OO:T")`.
+    pub(crate) fn keyword_exception_init_builtin(
+        &mut self,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        let Some(ValueKind::PyInstance(instance)) = args.first().map(|arg| arg.value.kind()) else {
+            return Ok(Value::none());
+        };
+        let rest = &args[1..];
+        let values: Vec<Value> = rest
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .map(|arg| arg.value.clone())
+            .collect();
+        let class = Rc::clone(&instance.borrow().class);
+        let kinds = classify_exception_class(&class);
+        let msg = match values.as_slice() {
+            [only] => only.clone(),
+            _ => Value::none(),
+        };
+        instance
+            .borrow_mut()
+            .attrs
+            .insert_slot("args", Value::tuple(values));
+        let Some((owner, allowed)) = exception_keyword_schema(&kinds) else {
+            return Ok(Value::none());
+        };
+        let keywords = parse_exception_keywords(owner, allowed, rest)?;
+        let mut instance = instance.borrow_mut();
+        for (field, value) in allowed.iter().zip(keywords) {
+            instance
+                .attrs
+                .insert_slot(field, value.unwrap_or_else(Value::none));
+        }
+        if kinds.import_error {
+            instance.attrs.insert_slot("msg", msg);
+        }
+        Ok(Value::none())
     }
 }

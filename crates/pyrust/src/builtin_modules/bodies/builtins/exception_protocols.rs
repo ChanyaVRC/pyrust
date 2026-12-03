@@ -56,6 +56,50 @@ pyrust_module! {
         Ok(Value::none())
     }
 
+    /// `OSError.__new__(cls, *args, **kwargs)` — CPython 3.12 `OSError_new`:
+    /// parses the constructor arguments and applies errno-based subclass
+    /// dispatch, unless `cls` overrides `__init__` but not `__new__`, in which
+    /// case `OSError.__init__` parses instead.
+    ///
+    /// CPython signature: `OSError.__new__(*args, **kwargs)`
+    #[py_name = "OSError.__new__"]
+    fn os_error_new(args) -> Result<Value> {
+        _interp.os_error_new_builtin(args)
+    }
+
+    /// `OSError.__init__(self, *args, **kwargs)` — CPython 3.12 `OSError_init`
+    /// (see `OSError.__new__` for which of the two parses).
+    ///
+    /// CPython signature: `OSError.__init__(self, /, *args, **kwargs)`
+    #[py_name = "OSError.__init__"]
+    fn os_error_init(args) -> Result<Value> {
+        _interp.os_error_init_builtin(args)
+    }
+
+    /// `AttributeError.__init__(self, *args, name=None, obj=None)`.
+    ///
+    /// CPython signature: `AttributeError.__init__(self, /, *args, **kwargs)`
+    #[py_name = "AttributeError.__init__"]
+    fn attribute_error_init(args) -> Result<Value> {
+        _interp.keyword_exception_init_builtin(args)
+    }
+
+    /// `NameError.__init__(self, *args, name=None)`.
+    ///
+    /// CPython signature: `NameError.__init__(self, /, *args, **kwargs)`
+    #[py_name = "NameError.__init__"]
+    fn name_error_init(args) -> Result<Value> {
+        _interp.keyword_exception_init_builtin(args)
+    }
+
+    /// `ImportError.__init__(self, *args, name=None, path=None, name_from=None)`.
+    ///
+    /// CPython signature: `ImportError.__init__(self, /, *args, **kwargs)`
+    #[py_name = "ImportError.__init__"]
+    fn import_error_init(args) -> Result<Value> {
+        _interp.keyword_exception_init_builtin(args)
+    }
+
     /// Issue #2361: `BaseException.__reduce__(self)` — the pickle reduction.
     ///
     /// CPython's `BaseException.__reduce__` returns `(type(self), self.args)`,
@@ -73,6 +117,52 @@ pyrust_module! {
             pyrust_core::descriptor_needs_arg!("__reduce__", "BaseException", method)
         })?;
         Ok(base_exception_reduce_value(&self_val))
+    }
+
+    /// `BaseException.__setstate__(self, state)` — CPython 3.12
+    /// `BaseException_setstate`: `setattr(self, key, value)` for every entry of
+    /// the state dict, which is how `copy` / `pickle` restore the native
+    /// fields (`AttributeError.name`, `ImportError.path`, ...) together with
+    /// the instance `__dict__`.  `None` is accepted and ignored.
+    ///
+    /// CPython signature: `BaseException.__setstate__(self, state, /)`
+    #[py_name = "BaseException.__setstate__"]
+    fn base_exception_setstate(args) -> Result<Value> {
+        let [self_arg, state] = args else {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "BaseException.__setstate__() takes exactly one argument ({} given)",
+                    args.len().saturating_sub(1)
+                ),
+            ));
+        };
+        if state.value.is_none() {
+            return Ok(Value::none());
+        }
+        let Some(pairs) = state.value.dict_with(|dict| {
+            dict.iter()
+                .map(|(key, value)| (crate::interpreter::key_to_value(key.clone()), value.clone()))
+                .collect::<Vec<_>>()
+        }) else {
+            return Err(PyError::named(
+                "TypeError",
+                "state is not a dictionary".to_string(),
+            ));
+        };
+        for (key, value) in pairs {
+            let name = match key.as_str() {
+                Some(text) => text.to_string(),
+                None => {
+                    return Err(PyError::named(
+                        "TypeError",
+                        "attribute name must be string".to_string(),
+                    ));
+                }
+            };
+            _interp.assign_attr(self_arg.value.clone(), &name, value)?;
+        }
+        Ok(Value::none())
     }
 
     /// Issue #2361: `BaseException.__reduce_ex__(self, protocol)` — CPython
