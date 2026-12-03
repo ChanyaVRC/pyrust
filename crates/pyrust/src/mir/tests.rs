@@ -1066,3 +1066,88 @@ fn overwritten_phi_arg_stays_correct_3677() {
         let _ = lower_mir_to_fncode(&mir);
     }
 }
+
+// ── Anonymous temporary phi coalescing (#3720) ──────────────────────────────
+
+#[test]
+fn temp_phi_short_circuit_and_ternary_loops_need_no_moves_3720() {
+    for src in [
+        // Insertion-sort inner while loop (`while j >= 0 and arr[j] > key:`)
+        "def f(arr, j, key):\n    while j >= 0 and arr[j] > key:\n        arr[j + 1] = arr[j]\n        j -= 1\n    return j\n",
+        // Short-circuit `or` while loop
+        "def f(arr, j, key):\n    while j >= 0 or arr[j] > key:\n        j -= 1\n    return j\n",
+        // `if a and b` and `if a or b` inside loops
+        "def f(xs):\n    c = 0\n    for x in xs:\n        if x > 0 and x < 100:\n            c += 1\n    return c\n",
+        "def f(xs):\n    c = 0\n    for x in xs:\n        if x < 0 or x > 100:\n            c += 1\n    return c\n",
+        // Chained `and` and mixed `(a and b) or (c and d)` inside loops
+        "def f(xs):\n    c = 0\n    for x in xs:\n        if x > 0 and x < 100 and (x & 1):\n            c += 1\n    return c\n",
+        "def f(xs):\n    c = 0\n    for x in xs:\n        if (x > 0 and x < 10) or (x > 20 and x < 30):\n            c += 1\n    return c\n",
+        // Ternary expressions in loops (unassigned, assigned, self-updating, nested)
+        "def f(xs):\n    s = 0\n    for x in xs:\n        s += x + 1 if x > 0 else x - 1\n    return s\n",
+        "def f(xs):\n    s = 0\n    for x in xs:\n        v = x + 1 if x > 0 else x - 1\n        s += v\n    return s\n",
+        "def f(xs):\n    v = 0\n    for x in xs:\n        v = v + 1 if x > 0 else v - 1\n    return v\n",
+        "def f(xs):\n    s = 0\n    for x in xs:\n        v = (x + 1 if x > 10 else x - 1) if x > 0 else (x * 2 if x < -10 else 0)\n        s += v\n    return s\n",
+    ] {
+        let insns = lowered_insns(src);
+        assert_eq!(total_moves(&insns), 0, "{src}\n{insns:?}");
+    }
+}
+
+#[test]
+fn temp_phi_live_operand_after_merge_is_not_clobbered_3720() {
+    use crate::bytecode::Insn;
+
+    // `t` is both the short-circuit LHS of `t and (b + 2)` and still live
+    // after the merge in `return (t, x)`: the RHS computation (`b + 2`) MUST
+    // NOT write into `t`'s register!
+    let src = "\
+def f(a, b):
+    t = a + 1
+    x = t and (b + 2)
+    return (t, x)
+";
+    let insns = lowered_insns(src);
+    let binops: Vec<u32> = insns
+        .iter()
+        .filter_map(|i| match i {
+            Insn::BinOpConst(dst, ..) | Insn::BinOp(dst, ..) => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(binops.len(), 2, "expected two BinOps: {insns:?}");
+    assert_ne!(
+        binops[0], binops[1],
+        "live LHS temp r{} must not be clobbered by RHS r{}: {insns:?}",
+        binops[0], binops[1]
+    );
+
+    // Local operand reuse, exception-raising RHS, and del/reassignment must
+    // also lower cleanly without clobbering.
+    for case in [
+        "def f(a, b):\n    x = a and b\n    return (a, b, x)\n",
+        "def f(a, b):\n    x = a or b\n    return (a, b, x)\n",
+        "def f(xs, flag):\n    v = 99\n    try:\n        v = 1 if flag else xs[100]\n    except IndexError:\n        return v\n    return v\n",
+        "def f(a, b):\n    x = 99\n    try:\n        x = a() and b()\n    except ValueError:\n        return x\n    return x\n",
+        "def f(a, b):\n    x = a + 1 if a > 0 else b + 1\n    del a\n    return x\n",
+    ] {
+        let mut mir = lower_source_fn(case, "f");
+        run_mir_passes(&mut mir);
+        verify_mir(&mir).unwrap();
+        let _ = lower_mir_to_fncode(&mir);
+    }
+}
+
+#[test]
+fn temp_phi_preserves_call_receiver_reuse_3720() {
+    // Coalescing `flag or g(a).m(a)` must still let `.m(a)` overwrite its
+    // dying receiver temp so `#3318` immediate drop semantics stay intact.
+    let src = "\
+def f(flag, g, a):
+    return flag or g(a).m(a)
+";
+    let calls = optimized_method_calls(src, "f");
+    assert_eq!(calls.len(), 1);
+    let (dst, obj, num_locals) = calls[0];
+    assert!(obj >= num_locals, "receiver must be a temp, got r{obj}");
+    assert_eq!(dst, obj, "result must overwrite the dead receiver temp");
+}
