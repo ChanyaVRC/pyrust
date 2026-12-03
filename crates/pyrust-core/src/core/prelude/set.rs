@@ -15,7 +15,7 @@
 /// (#3714).
 #[derive(Debug)]
 pub struct PySet {
-    entries: IndexSet<PyKey, PyHasher>,
+    entries: IndexSet<PyKey, PyKeyHasher>,
     python_hash_initial_table_size: usize,
     python_hash_mutation_journal: Option<Box<SetMutationJournal>>,
     /// Live top-level `PyKey::Object` entries.
@@ -74,7 +74,7 @@ struct SetPythonHashIndex {
 }
 
 impl SetPythonHashIndex {
-    fn from_entries(entries: &IndexSet<PyKey, PyHasher>) -> Self {
+    fn from_entries(entries: &IndexSet<PyKey, PyKeyHasher>) -> Self {
         let mut index = Self {
             buckets: HashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher),
         };
@@ -138,7 +138,7 @@ impl PartialEq for PySet {
 impl Eq for PySet {}
 
 impl PySet {
-    pub fn with_capacity_and_hasher(capacity: usize, hasher: PyHasher) -> Self {
+    pub fn with_capacity_and_hasher(capacity: usize, hasher: PyKeyHasher) -> Self {
         Self {
             entries: IndexSet::with_capacity_and_hasher(capacity, hasher),
             python_hash_initial_table_size: SET_PROBE_MINSIZE,
@@ -151,7 +151,7 @@ impl PySet {
 
     fn with_python_table_size(capacity: usize, table_size: usize) -> Self {
         Self {
-            entries: IndexSet::with_capacity_and_hasher(capacity, PyHasher::default()),
+            entries: IndexSet::with_capacity_and_hasher(capacity, PyKeyHasher),
             python_hash_initial_table_size: table_size.max(SET_PROBE_MINSIZE),
             python_hash_mutation_journal: None,
             live_object_key_count: 0,
@@ -499,12 +499,12 @@ impl PySet {
 
 impl Default for PySet {
     fn default() -> Self {
-        Self::with_capacity_and_hasher(0, PyHasher::default())
+        Self::with_capacity_and_hasher(0, PyKeyHasher)
     }
 }
 
 impl std::ops::Deref for PySet {
-    type Target = IndexSet<PyKey, PyHasher>;
+    type Target = IndexSet<PyKey, PyKeyHasher>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {

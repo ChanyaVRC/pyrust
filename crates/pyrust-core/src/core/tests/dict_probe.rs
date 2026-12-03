@@ -152,7 +152,7 @@ fn dict_key_kind_counts_are_live_precise_and_not_semantic() {
     assert!(cleared.python_hash_index.is_none());
 
     let mut unknown_mutation = PyDict::default();
-    let _: &mut IndexMap<PyKey, Value, super::PyHasher> = &mut unknown_mutation;
+    let _: &mut IndexMap<PyKey, Value, super::PyKeyHasher> = &mut unknown_mutation;
     assert_eq!(
         unknown_mutation.live_object_key_count,
         super::POISONED_OBJECT_KEY_COUNT

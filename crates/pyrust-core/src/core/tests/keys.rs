@@ -265,7 +265,7 @@ fn pykey_layout_is_at_most_24_bytes() {
 
 #[test]
 fn value_key_ref_matches_pykey_hash_and_eq_across_full_cross_product() {
-    use super::{BuiltinState, PyHasher, ValueKeyRef, py_hash_none};
+    use super::{BuiltinState, PyHasher, PyKeyHasher, ValueKeyRef, py_hash_none};
     use num_bigint::BigInt;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{BuildHasher, Hash, Hasher};
@@ -311,6 +311,10 @@ fn value_key_ref_matches_pykey_hash_and_eq_across_full_cross_product() {
 
     fn fx_hash<T: Hash>(v: &T) -> u64 {
         PyHasher::default().hash_one(v)
+    }
+
+    fn key_hash<T: Hash>(v: &T) -> u64 {
+        PyKeyHasher.hash_one(v)
     }
 
     fn default_hash<T: Hash>(v: &T) -> u64 {
@@ -435,6 +439,12 @@ fn value_key_ref_matches_pykey_hash_and_eq_across_full_cross_product() {
             fx_hash(&probe),
             fx_hash(&owned),
             "FxHasher mismatch for value #{i} ({})",
+            val.repr_raw()
+        );
+        assert_eq!(
+            key_hash(&probe),
+            key_hash(&owned),
+            "PyKeyHasher mismatch for value #{i} ({})",
             val.repr_raw()
         );
         assert_eq!(

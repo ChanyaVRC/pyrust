@@ -10,7 +10,7 @@
 /// all wrapper-controlled mutation keeps it exact.
 #[derive(Debug)]
 pub struct PyDict {
-    entries: IndexMap<PyKey, Value, PyHasher>,
+    entries: IndexMap<PyKey, Value, PyKeyHasher>,
     live_object_key_count: usize,
     /// Top-level Objects plus tuple/frozenset keys that recursively contain
     /// one. Those keys may require Python-level equality dispatch.
@@ -168,7 +168,7 @@ impl Clone for PyDict {
 }
 
 impl PyDict {
-    pub fn with_capacity_and_hasher(capacity: usize, hasher: PyHasher) -> Self {
+    pub fn with_capacity_and_hasher(capacity: usize, hasher: PyKeyHasher) -> Self {
         let python_hash_initial_table_size = DictPythonHashIndex::table_size_for_capacity(capacity);
         let initial_kind = if capacity == 0 {
             DictKeyTableKind::Unicode
@@ -196,7 +196,7 @@ impl PyDict {
     /// starting Unicode and shrinking during conversion.
     pub fn with_capacity_and_known_key_kind(
         capacity: usize,
-        hasher: PyHasher,
+        hasher: PyKeyHasher,
         unicode_only: bool,
     ) -> Self {
         let mut dict = Self::with_capacity_and_hasher(capacity, hasher);
@@ -284,7 +284,11 @@ impl PyDict {
     /// `_PyDict_FromKeys` shortcuts. Unlike general presizing, that path calls
     /// `dictresize(estimate_log2_keysize(n))` even for tiny inputs (so sizes
     /// 1..4 intentionally allocate a size-16 table while size 5 uses size 8).
-    pub fn with_fromkeys_fast_path(capacity: usize, hasher: PyHasher, unicode_only: bool) -> Self {
+    pub fn with_fromkeys_fast_path(
+        capacity: usize,
+        hasher: PyKeyHasher,
+        unicode_only: bool,
+    ) -> Self {
         let mut dict = Self::with_capacity_and_hasher(capacity, hasher);
         let estimate = capacity.saturating_mul(3).saturating_add(1) / 2;
         dict.python_hash_initial_table_size = DictPythonHashIndex::table_size_for_target(estimate);
@@ -451,12 +455,12 @@ impl PyDict {
 
 impl Default for PyDict {
     fn default() -> Self {
-        Self::with_capacity_and_hasher(0, PyHasher::default())
+        Self::with_capacity_and_hasher(0, PyKeyHasher)
     }
 }
 
 impl std::ops::Deref for PyDict {
-    type Target = IndexMap<PyKey, Value, PyHasher>;
+    type Target = IndexMap<PyKey, Value, PyKeyHasher>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {

@@ -32,6 +32,7 @@ mod tests {
     include!("dict_probe_journal.rs");
     include!("containers.rs");
     include!("keys.rs");
+    include!("key_hasher.rs");
     include!("strings.rs");
     include!("objects.rs");
 }
