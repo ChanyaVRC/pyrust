@@ -121,19 +121,39 @@ pyrust_module! {
         lexical::path_is_absolute(args, FN_NAME)
     }
 
+    #[py_name = "PurePath.is_reserved"]
+    fn pure_path_is_reserved(args) -> Result<Value> {
+        lexical::path_is_reserved(args, FN_NAME)
+    }
+
+    #[py_name = "PurePath.as_uri"]
+    fn pure_path_as_uri(args) -> Result<Value> {
+        presentation::path_as_uri(args, FN_NAME)
+    }
+
+    #[py_name = "PurePath.__bytes__"]
+    fn pure_path_bytes(args) -> Result<Value> {
+        presentation::path_bytes(args, FN_NAME)
+    }
+
+    #[py_name = "PurePath.with_segments"]
+    fn pure_path_with_segments(args) -> Result<Value> {
+        lexical::path_with_segments(_interp, args, FN_NAME)
+    }
+
     #[py_name = "PurePath.with_name"]
     fn pure_path_with_name(args) -> Result<Value> {
-        lexical::path_with_name(args, FN_NAME)
+        lexical::path_with_name(_interp, args, FN_NAME)
     }
 
     #[py_name = "PurePath.with_stem"]
     fn pure_path_with_stem(args) -> Result<Value> {
-        lexical::path_with_stem(args, FN_NAME)
+        lexical::path_with_stem(_interp, args, FN_NAME)
     }
 
     #[py_name = "PurePath.with_suffix"]
     fn pure_path_with_suffix(args) -> Result<Value> {
-        lexical::path_with_suffix(args, FN_NAME)
+        lexical::path_with_suffix(_interp, args, FN_NAME)
     }
 
     #[py_name = "PurePath.relative_to"]
@@ -158,12 +178,12 @@ pyrust_module! {
 
     #[py_name = "PurePath.parent"]
     fn pure_path_parent(args) -> Result<Value> {
-        lexical::path_parent(args, FN_NAME)
+        lexical::path_parent(_interp, args, FN_NAME)
     }
 
     #[py_name = "PurePath.parents"]
     fn pure_path_parents(args) -> Result<Value> {
-        lexical::path_parents(args, FN_NAME)
+        lexical::path_parents(_interp, args, FN_NAME)
     }
 
     #[py_name = "PurePath.stem"]
@@ -230,6 +250,16 @@ pyrust_module! {
 
     // ── Path concrete filesystem methods ─────────────────────────────────────
 
+    #[py_name = "Path.__enter__"]
+    fn path_enter(args) -> Result<Value> {
+        presentation::path_enter(_interp, args, FN_NAME)
+    }
+
+    #[py_name = "Path.__exit__"]
+    fn path_exit(args) -> Result<Value> {
+        presentation::path_exit(args, FN_NAME)
+    }
+
     #[py_name = "Path.exists"]
     fn path_exists(args) -> Result<Value> {
         filesystem::path_exists(args, FN_NAME)
@@ -252,7 +282,7 @@ pyrust_module! {
 
     #[py_name = "Path.readlink"]
     fn path_readlink(args) -> Result<Value> {
-        filesystem::path_readlink(args, FN_NAME)
+        filesystem::path_readlink(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.stat"]
@@ -327,7 +357,7 @@ pyrust_module! {
 
     #[py_name = "Path.iterdir"]
     fn path_iterdir(args) -> Result<Value> {
-        filesystem::path_iterdir(args, FN_NAME)
+        filesystem::path_iterdir(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.glob"]
@@ -342,17 +372,17 @@ pyrust_module! {
 
     #[py_name = "Path.resolve"]
     fn path_resolve(args) -> Result<Value> {
-        filesystem::path_resolve(args, FN_NAME)
+        filesystem::path_resolve(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.absolute"]
     fn path_absolute(args) -> Result<Value> {
-        filesystem::path_absolute(args, FN_NAME)
+        filesystem::path_absolute(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.expanduser"]
     fn path_expanduser(args) -> Result<Value> {
-        filesystem::path_expanduser(args, FN_NAME)
+        filesystem::path_expanduser(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.chmod"]
@@ -501,9 +531,9 @@ mod boundary_tests {
         let pure_reg = concat!("#[py_", "name = \"PurePath.");
         let parents_reg = concat!("#[py_", "name = \"_PathParents.");
         let path_reg = concat!("#[py_", "name = \"Path.");
-        assert_eq!(OWNER.matches(pure_reg).count(), 32);
+        assert_eq!(OWNER.matches(pure_reg).count(), 36);
         assert_eq!(OWNER.matches(parents_reg).count(), 5);
-        assert_eq!(OWNER.matches(path_reg).count(), 40);
+        assert_eq!(OWNER.matches(path_reg).count(), 42);
     }
 
     #[test]

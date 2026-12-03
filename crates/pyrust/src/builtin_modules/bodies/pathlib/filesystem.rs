@@ -10,8 +10,8 @@ use crate::interpreter::{ExpandedCallArg, Interpreter, NativeIterFrame};
 use crate::value::{PyClass, Value, ValueKind};
 
 use super::class_registry::{
-    PathFlavor, expect_self, flavor_for_class, flavor_for_instance, get_path,
-    make_path_classmethod_result, make_path_instance_for_class, make_path_result,
+    PathFlavor, derive_path, derives_natively, expect_self, flavor_for_class, flavor_for_instance,
+    get_path, make_path_classmethod_result, make_path_instance_for_class, make_path_result,
 };
 use super::lexical::{
     extract_path_segment, glob_component_matches, glob_parts_match_refs, join_segments,
@@ -64,7 +64,34 @@ pub(super) fn path_is_symlink(args: &[ExpandedCallArg], fn_name: &str) -> Result
     ))
 }
 
-pub(super) fn path_readlink(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+/// Route freshly built children of `inst` (`iterdir`, `glob`) through
+/// `inst.with_segments(...)` when the receiver's class overrides how paths
+/// are constructed.
+fn derive_children(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<crate::value::PyInstance>>,
+    items: Vec<Value>,
+) -> Result<Vec<Value>> {
+    if derives_natively(&Rc::clone(&inst.borrow().class)) {
+        return Ok(items);
+    }
+    items
+        .iter()
+        .map(|item| match item.kind() {
+            ValueKind::PyInstance(child) => {
+                let path = get_path(child, "pathlib.Path")?;
+                derive_path(interp, inst, &path)
+            }
+            _ => Ok(item.clone()),
+        })
+        .collect()
+}
+
+pub(super) fn path_readlink(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     if args.len() != 1 {
         return Err(PyError::named(
@@ -76,10 +103,11 @@ pub(super) fn path_readlink(args: &[ExpandedCallArg], fn_name: &str) -> Result<V
     let target =
         std::fs::read_link(&path).map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
     let flavor = flavor_for_instance(&inst);
-    Ok(make_path_result(
+    derive_path(
+        interp,
         &inst,
         &normalize_for_flavor(&target.to_string_lossy(), flavor),
-    ))
+    )
 }
 
 pub(super) fn path_stat(
@@ -289,7 +317,7 @@ pub(super) fn path_rename(
     std::fs::rename(&src, &dst)
         .map_err(|error| PyError::from_io_error2(&error, Some(&src), Some(&dst)))?;
     let flavor = flavor_for_instance(&inst);
-    Ok(make_path_result(&inst, &normalize_for_flavor(&dst, flavor)))
+    derive_path(interp, &inst, &normalize_for_flavor(&dst, flavor))
 }
 
 pub(super) fn path_replace(
@@ -309,7 +337,7 @@ pub(super) fn path_replace(
     std::fs::rename(&src, &dst)
         .map_err(|error| PyError::from_io_error2(&error, Some(&src), Some(&dst)))?;
     let flavor = flavor_for_instance(&inst);
-    Ok(make_path_result(&inst, &normalize_for_flavor(&dst, flavor)))
+    derive_path(interp, &inst, &normalize_for_flavor(&dst, flavor))
 }
 
 pub(super) fn path_rmdir(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -730,7 +758,11 @@ fn os_path_arg(interp: &mut Interpreter, value: &Value, func: &str, arg: &str) -
 
 /// `Path.absolute()`: prepend the current directory without normalising or
 /// resolving symlinks (unlike `resolve()`); absolute paths return `self`.
-pub(super) fn path_absolute(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_absolute(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     bind_no_args(args, fn_name)?;
     let path = get_path(&inst, fn_name)?;
@@ -744,17 +776,14 @@ pub(super) fn path_absolute(args: &[ExpandedCallArg], fn_name: &str) -> Result<V
         let cwd = cwd.to_string_lossy().into_owned();
         // `Path()`, `Path('.')` and `Path('')` become the cwd string itself.
         if parsed.root.is_empty() && parsed.tail.is_empty() {
-            return Ok(make_path_result(&inst, &cwd));
+            return derive_path(interp, &inst, &cwd);
         }
         cwd
     } else {
         // There is a current directory on each Windows drive (`C:foo`).
         drive_cwd(&parsed.drive)?
     };
-    Ok(make_path_result(
-        &inst,
-        &join_segments(&[cwd, path], flavor),
-    ))
+    derive_path(interp, &inst, &join_segments(&[cwd, path], flavor))
 }
 
 /// `ntpath.abspath(drive)`: the per-drive current directory.
@@ -774,7 +803,11 @@ fn drive_cwd(drive: &str) -> Result<String> {
 
 /// `Path.expanduser()`: expand a leading `~` / `~user` component; other
 /// paths return `self`.
-pub(super) fn path_expanduser(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_expanduser(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     bind_no_args(args, fn_name)?;
     let path = get_path(&inst, fn_name)?;
@@ -789,7 +822,7 @@ pub(super) fn path_expanduser(args: &[ExpandedCallArg], fn_name: &str) -> Result
     let homedir = expand_user_component(first, flavor)?;
     let mut expanded = parse_path(&homedir, flavor);
     expanded.tail.extend(parsed.tail.into_iter().skip(1));
-    Ok(make_path_result(&inst, &expanded.format(flavor)))
+    derive_path(interp, &inst, &expanded.format(flavor))
 }
 
 // ── Path.chmod / Path.lchmod ─────────────────────────────────────────────────
@@ -1184,7 +1217,11 @@ pub(super) fn path_group(args: &[ExpandedCallArg], fn_name: &str) -> Result<Valu
     }
 }
 
-pub(super) fn path_resolve(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_resolve(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let mut strict = false;
     for arg in args.iter().skip(1) {
@@ -1202,10 +1239,11 @@ pub(super) fn path_resolve(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
     let path = get_path(&inst, fn_name)?;
     let flavor = flavor_for_instance(&inst);
     match std::fs::canonicalize(&path) {
-        Ok(resolved) => Ok(make_path_result(
+        Ok(resolved) => derive_path(
+            interp,
             &inst,
             &normalize_for_flavor(&clean_canonical(&resolved), flavor),
-        )),
+        ),
         Err(error) => {
             if strict {
                 Err(PyError::from_io_error(&error, Some(&path)))
@@ -1231,16 +1269,18 @@ pub(super) fn path_resolve(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
                         for part in tail.into_iter().rev() {
                             out.push(part);
                         }
-                        return Ok(make_path_result(
+                        return derive_path(
+                            interp,
                             &inst,
                             &normalize_for_flavor(&out.to_string_lossy(), flavor),
-                        ));
+                        );
                     }
                 }
-                Ok(make_path_result(
+                derive_path(
+                    interp,
                     &inst,
                     &normalize_for_flavor(&absolute.to_string_lossy(), flavor),
-                ))
+                )
             }
         }
     }
@@ -1382,7 +1422,11 @@ pub(super) fn path_unlink(args: &[ExpandedCallArg], fn_name: &str) -> Result<Val
     }
 }
 
-pub(super) fn path_iterdir(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_iterdir(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     if args.len() != 1 {
         return Err(PyError::named(
@@ -1400,6 +1444,7 @@ pub(super) fn path_iterdir(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
         let child_path = normalize_for_flavor(&entry.path().to_string_lossy(), flavor);
         items.push(make_path_result(&inst, &child_path));
     }
+    let items = derive_children(interp, &inst, items)?;
     Ok(Value::generator(Box::new(NativeIterFrame::generator(
         items,
     ))))
@@ -1417,6 +1462,7 @@ pub(super) fn path_glob(
     let cs = case_sensitive.unwrap_or(flavor == PathFlavor::Posix);
     let result_class = Rc::clone(&inst.borrow().class);
     let items = glob_collect(&base, &pattern, &result_class, flavor, cs)?;
+    let items = derive_children(interp, &inst, items)?;
     Ok(Value::generator(Box::new(NativeIterFrame::generator(
         items,
     ))))
@@ -1446,6 +1492,7 @@ pub(super) fn path_rglob(
         format!("**/{norm_pat}")
     };
     let items = glob_collect(&base, &recursive_pattern, &result_class, flavor, cs)?;
+    let items = derive_children(interp, &inst, items)?;
     Ok(Value::generator(Box::new(NativeIterFrame::generator(
         items,
     ))))
