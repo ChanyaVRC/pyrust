@@ -56,6 +56,20 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// is dropped once nothing reaches it (e.g. `if c: <multi-insn exit block>`
 /// at the end of the body).
 ///
+/// When the exit is laid out after the loop instead (the MIR loop-aware
+/// layout, #3723), the test skips over the back-edge:
+///
+/// ```text
+/// [i]   CmpJumpIf*(c, +1)      ; leave the loop when breaking
+/// [i+1] Jump(→ L)
+/// [i+2] X
+/// ```
+/// becomes `[i] CmpJumpIf*'(c, → L); [i+1] X` — the opposite sense loops
+/// back directly — provided nothing else jumps to the dropped `Jump`.  When
+/// another exit block sits between the back-edge and the test's target
+/// (`if a: …; break` earlier in the body), the `Jump` is kept and retargeted
+/// at that forward exit instead, so the loop still closes in one dispatch.
+///
 /// ## Top break (`while True: if c: break; body`)
 ///
 /// ```text
@@ -101,6 +115,23 @@ fn loop_opens_with_exit_header(insns: &[Insn], l: usize, test: usize, back: usiz
             insn_jump_off(&insns[j])
                 .is_some_and(|off| off > 0 && (j as i64 + 1 + i64::from(off)) as usize > back)
         })
+}
+
+/// Whether the loop at `l` opens with exactly one of the header shapes that
+/// `pass_loop_inversion` and the int-loop versioning shapes close themselves
+/// (a test or `ForIter` at `l`, or a test right after a `len(seq)` call
+/// triple) and that exits past the back-edge at `back`.  Unlike
+/// [`loop_opens_with_exit_header`] this does not mistake an early `break`
+/// test a few instructions into the body for such a header.
+fn loop_has_exit_header(insns: &[Insn], l: usize, back: usize) -> bool {
+    let exits_past = |j: usize| {
+        insns
+            .get(j)
+            .and_then(insn_jump_off)
+            .is_some_and(|off| off > 0 && j as i64 + 1 + i64::from(off) > back as i64)
+    };
+    exits_past(l)
+        || (matches!(insns[l], Insn::LoadGlobal(..)) && exits_past(l + INT_LOOP_LEN_HEADER_TRIPLE))
 }
 
 fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
@@ -162,14 +193,11 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
             retargeted.push(t);
         }
     }
-    if retargeted.is_empty() {
-        return insns;
-    }
     // Drop each `Jump` that nothing reaches any more: no remaining branch
     // targets it and the instruction before it never falls through.
     let incoming = incoming_counts(&out);
     let mut keep = vec![true; n];
-    for t in retargeted {
+    for &t in &retargeted {
         let prev_falls_through = t > 0
             && !matches!(
                 insns[t - 1],
@@ -178,6 +206,43 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
         if incoming[t] == 0 && !prev_falls_through && t > 0 {
             keep[t] = false;
         }
+    }
+    // A comparison that jumps forward over the back-edge `Jump` it would
+    // otherwise fall into loops back itself with the opposite sense, and the
+    // `Jump` takes over its forward exit (or goes, when the exit is next).
+    let mut inverted = false;
+    for i in 0..n.saturating_sub(2) {
+        let Some(off) = insn_jump_off(&out[i]).filter(|off| *off >= 1) else {
+            continue;
+        };
+        let Insn::Jump(kb) = out[i + 1] else {
+            continue;
+        };
+        let exit = i + 1 + off as usize;
+        let target = i as i64 + 2 + i64::from(kb);
+        if !is_cmp_cond_jump(&out[i]) || exit >= n || kb >= 0 || target < 0 || target as usize >= i
+        {
+            continue;
+        }
+        let l = target as usize;
+        if incoming[i + 1] != 0
+            || stacks[i].is_none()
+            || stacks[i] != stacks[i + 1]
+            || stacks[i] != stacks[l]
+            || loop_has_exit_header(&insns, l, i + 1)
+        {
+            continue;
+        }
+        out[i] = invert_cmp_cond_jump(&out[i], (l as i64 - i as i64 - 1) as i32);
+        if exit == i + 2 {
+            keep[i + 1] = false;
+        } else {
+            out[i + 1] = Insn::Jump((exit - i - 2) as i32);
+        }
+        inverted = true;
+    }
+    if retargeted.is_empty() && !inverted {
+        return insns;
     }
     compact(out, &keep)
 }

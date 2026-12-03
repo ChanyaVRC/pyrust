@@ -11,12 +11,17 @@
 //!    parallel-copy sequentialization and critical-edge trampolines.
 //! 4. [`emit`]: Emits register bytecode instructions and exact `lineno_table` /
 //!    `col_table` entries from every `MirInst` and block terminator.
+//!
+//! All four stages walk blocks in the [`layout`] emission order: the dominator
+//! reverse postorder with every natural loop laid out contiguously and its
+//! exits placed after it (#3723).
 
 mod coalesce;
 mod de_ssa;
 mod emit;
 mod emit_ops;
 mod emit_term;
+mod layout;
 mod liveness;
 mod regalloc;
 
@@ -33,11 +38,12 @@ use super::ir::MirFn;
 use super::verify::DominatorTree;
 
 use emit::emit_mir_bytecode;
+use layout::loop_aware_layout;
 use regalloc::allocate_ssa_registers;
 
 /// Lower an SSA [`MirFn`] back into executable register bytecode [`FnCode`].
 pub fn lower_mir_to_fncode(func: &MirFn) -> FnCode {
-    let dom = DominatorTree::compute(func);
+    let dom = loop_aware_layout(func, DominatorTree::compute(func));
     let alloc = allocate_ssa_registers(func, &dom);
     let mut emitted = emit_mir_bytecode(func, &dom, alloc);
     intern_const_pool(&mut emitted.consts);
