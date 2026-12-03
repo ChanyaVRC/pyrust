@@ -156,6 +156,14 @@ fn format_float_value(
         }
     };
 
+    // PEP 682 'z': a negative value whose rendered digits are all zero (after
+    // rounding to the requested precision) is shown without its minus sign.
+    let sign_prefix = if fs.no_neg_0 && negative && float_body_is_zero(&body) {
+        sign_prefix_for(false, fs.sign)
+    } else {
+        sign_prefix
+    };
+
     // Apply grouping on the integer part of the float body.
     if let Some(g) = fs.grouping
         && (g == ',' || g == '_')
@@ -164,6 +172,14 @@ fn format_float_value(
     }
 
     Ok(assemble_numeric(sign_prefix, alt_prefix, body, fs, '>', 3))
+}
+
+/// True when the mantissa digits of a rendered finite float body (`0.00`,
+/// `0.0e+00`, `0.000%`, `0.`) are all zero, ignoring any exponent or percent
+/// suffix.
+fn float_body_is_zero(body: &str) -> bool {
+    let mantissa = body.split(['e', 'E', '%']).next().unwrap_or(body);
+    mantissa.bytes().all(|b| matches!(b, b'0' | b'.'))
 }
 
 /// Format a Complex value.
@@ -220,6 +236,7 @@ fn format_complex_value(value: &Value, fs: &FormatSpec) -> Result<String> {
             align: None,
             fill_explicit: false,
             sign,
+            no_neg_0: fs.no_neg_0,
             alt: fs.alt,
             zero_pad: false,
             width: 0,

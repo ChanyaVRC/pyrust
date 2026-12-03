@@ -365,7 +365,7 @@ fn builtin_method_names(type_name: &str) -> Vec<String> {
     // Issue #2490: float/complex expose `real`/`imag` read-only properties
     // (intercepted in `get_attr`). Class/static methods already came from the
     // provider metadata above. CPython also advertises
-    // `__int__`/`__float__`/`__getformat__` (float) and `__complex__`
+    // `__int__`/`__float__` (float) and `__complex__`
     // (complex), but those slots are not yet resolvable on pyrust instances —
     // omitting them keeps `dir()` in lock-step with `hasattr`.
     if type_name == "float" {

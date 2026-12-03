@@ -74,6 +74,11 @@ fn format_int_value(
             "Precision not allowed in integer format specifier"
         ));
     }
+    if fs.no_neg_0 {
+        return Err(pyrust_core::value_err!(
+            "Negative zero coercion (z) not allowed in integer format specifier"
+        ));
+    }
 
     let t = type_char.unwrap_or('d');
 
@@ -162,6 +167,11 @@ fn format_bigint_value(b: &PyBigInt, fs: &FormatSpec, type_char: Option<char>) -
     if fs.precision.is_some() {
         return Err(pyrust_core::value_err!(
             "Precision not allowed in integer format specifier"
+        ));
+    }
+    if fs.no_neg_0 {
+        return Err(pyrust_core::value_err!(
+            "Negative zero coercion (z) not allowed in integer format specifier"
         ));
     }
 

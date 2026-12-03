@@ -76,6 +76,11 @@ fn format_as_string(value: &Value, fs: &FormatSpec, type_name: &str) -> Result<S
             "Sign not allowed in string format specifier"
         ));
     }
+    if fs.no_neg_0 {
+        return Err(pyrust_core::value_err!(
+            "Negative zero coercion (z) not allowed in string format specifier"
+        ));
+    }
     if fs.alt {
         return Err(pyrust_core::value_err!(
             "Alternate form (#) not allowed in string format specifier"

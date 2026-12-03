@@ -78,6 +78,16 @@ impl Interpreter {
                 return Err(pyrust_core::value_err!("incomplete format"));
             }
 
+            // `%%` — a literal percent, no argument consumed.  CPython only
+            // recognises it directly after the introducing '%': `%5%` or
+            // `%(k)%` go through the full conversion path, take an argument
+            // and then fail as an unsupported format character.
+            if fmt[i] == b'%' {
+                out.push(b'%');
+                i += 1;
+                continue;
+            }
+
             // Named key: %(key)b — keys are bytes.
             let named_key: Option<&[u8]> = if fmt[i] == b'(' {
                 i += 1;
@@ -185,12 +195,6 @@ impl Interpreter {
             }
             let conv = fmt[i] as char;
             i += 1;
-
-            // %% — literal percent, no argument consumed.
-            if conv == '%' {
-                out.push(b'%');
-                continue;
-            }
 
             // Get the argument value.
             let arg: Value = if let Some(key) = named_key {

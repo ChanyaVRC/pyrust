@@ -8,9 +8,21 @@ use crate::value::{Value, ValueKind};
 
 use super::coercion::{
     check_signed_range, check_unsigned_range, extract_bytes_for_s_or_p, f64_to_f16_bits,
-    parse_offset_i128, validate_offset_i128, value_to_struct_float, value_to_struct_int,
+    is_py_long, parse_offset_i128, validate_offset_i128, value_to_struct_float,
+    value_to_struct_int,
 };
 use super::format::{CompiledFormat, Endian, FormatCode, raise_struct_error};
+
+/// `s_pack_internal` rewrites an `OverflowError` raised while packing an `int`
+/// argument into `struct.error: int too large to convert`; a `float` argument
+/// keeps the original `OverflowError`.
+fn float_overflow_for_int(err: PyError, val: &Value, error_cls: &Value) -> PyError {
+    if is_py_long(val) {
+        raise_struct_error(error_cls, "int too large to convert")
+    } else {
+        err
+    }
+}
 
 macro_rules! write_bytes {
     ($endian:expr, $dst:expr, $val:expr) => {
@@ -215,22 +227,43 @@ pub(super) fn pack_into_vec(
                         }
                         FormatCode::Float16 => {
                             let x = value_to_struct_float(interp, val, error_cls)?;
-                            let bits = f64_to_f16_bits(x)?;
+                            let bits = f64_to_f16_bits(x)
+                                .map_err(|e| float_overflow_for_int(e, val, error_cls))?;
                             write_bytes!(compiled.endian, slot, bits);
                         }
                         FormatCode::Float32 => {
                             let x = value_to_struct_float(interp, val, error_cls)?;
-                            let f = x as f32;
-                            if x.is_finite() && f.is_infinite() {
-                                return Err(PyError::named(
-                                    "OverflowError",
-                                    "float too large to pack with f format".to_string(),
+                            // `PyFloat_Pack4` hands the (always canonical) NaN
+                            // of a pyrust float through the C cast unchanged.
+                            let f = if x.is_nan() {
+                                f32::from_bits(0x7fc0_0000)
+                            } else {
+                                x as f32
+                            };
+                            // Native `f` (`np_float`) is a bare C cast and
+                            // overflows to infinity; only the standard-size
+                            // formats (`PyFloat_Pack4`) range-check.
+                            if !compiled.native && x.is_finite() && f.is_infinite() {
+                                return Err(float_overflow_for_int(
+                                    PyError::named(
+                                        "OverflowError",
+                                        "float too large to pack with f format".to_string(),
+                                    ),
+                                    val,
+                                    error_cls,
                                 ));
                             }
                             write_bytes!(compiled.endian, slot, f);
                         }
                         FormatCode::Float64 => {
                             let x = value_to_struct_float(interp, val, error_cls)?;
+                            // pyrust NaNs carry an identity payload; CPython's
+                            // `float('nan')` packs as the canonical quiet NaN.
+                            let x = if x.is_nan() {
+                                f64::from_bits(0x7ff8_0000_0000_0000)
+                            } else {
+                                x
+                            };
                             write_bytes!(compiled.endian, slot, x);
                         }
                         FormatCode::Pad | FormatCode::Bytes | FormatCode::PascalBytes => {

@@ -39,6 +39,8 @@ pub(crate) struct FormatSpec {
     /// flag promotes the fill to `'0'`.
     fill_explicit: bool,
     sign: Option<char>,
+    /// PEP 682 `z`: coerce a negative zero (after rounding) to positive zero.
+    no_neg_0: bool,
     alt: bool,
     zero_pad: bool,
     width: usize,
@@ -143,6 +145,9 @@ fn parse_format_spec(spec: &str, type_name: &str) -> Result<FormatSpec> {
     // sign
     let sign = chars.eat_ascii(b"+- ");
 
+    // PEP 682 negative-zero coercion 'z' — sits between sign and '#'.
+    let no_neg_0 = chars.eat_ascii(b"z").is_some();
+
     // alternate form '#'
     let alt = chars.eat_ascii(b"#").is_some();
 
@@ -238,6 +243,7 @@ fn parse_format_spec(spec: &str, type_name: &str) -> Result<FormatSpec> {
         align,
         fill_explicit,
         sign,
+        no_neg_0,
         alt,
         zero_pad,
         width,
