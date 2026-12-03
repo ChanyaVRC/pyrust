@@ -274,7 +274,7 @@ impl Compiler {
             let exc_tmp = self.alloc_temp();
             self.emit(Insn::LoadExc(exc_tmp));
             self.free_temp(exc_tmp);
-            self.compile_block_with_linenos(finally_stmts, finally_linenos);
+            self.compile_exception_path_finally(finally_stmts, finally_linenos);
             if self.failed {
                 return;
             }
@@ -289,5 +289,18 @@ impl Compiler {
         for idx in handler_end_patches {
             self.patch_jump(idx);
         }
+    }
+
+    /// Compile a `finally` block on its exception path, where the finally
+    /// handler has made the in-flight exception the active one.  A
+    /// `break` / `continue` / `return` inside the block discards that
+    /// exception, so it must also leave the handler's exception state
+    /// (`EndExcept`) like an early exit from an `except` body (#3713).
+    fn compile_exception_path_finally(&mut self, stmts: &[Stmt], linenos: &[u32]) {
+        self.except_cleanups.push(EarlyExitCleanup::ExceptBody {
+            as_var_delete: None,
+        });
+        self.compile_block_with_linenos(stmts, linenos);
+        self.except_cleanups.pop();
     }
 }

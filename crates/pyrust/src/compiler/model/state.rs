@@ -30,7 +30,8 @@ enum EarlyExitCleanup {
     /// Inside a try-body that has an active `SetupExcept` on the handler stack.
     /// Early exit must emit `PopExcept` then optionally inline the finally block.
     TryBody { finally_stmts: Option<Vec<Stmt>> },
-    /// Inside an except-handler body where `active_exception` is set.
+    /// Inside an except-handler body — or a `finally` block on its exception
+    /// path — where `active_exception` is set.
     /// Early exit must emit the PEP 3110 as-var delete (if any), then
     /// `EndExcept`.  An enclosing `finally` is not part of this entry: its
     /// handler stays live across the handler body and is tracked by a

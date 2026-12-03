@@ -26,6 +26,27 @@ fn vm_jump_pc(pc: usize, offset: i32, code: &crate::bytecode::FnCode) -> Result<
     Ok(new_pc as usize)
 }
 
+/// The innermost handler of `code` covering the instruction at `insn_pc`, as
+/// recorded in [`ExcSavedState::covering_handler`]: the zero-cost table entry,
+/// or the dynamic handler stack's top on the table-less fallback path.
+#[inline]
+fn vm_covering_handler(
+    code: &crate::bytecode::FnCode,
+    exc_handlers: &ExcHandlersBuf,
+    insn_pc: usize,
+) -> u32 {
+    if code.exc_table.is_empty() {
+        exc_handlers
+            .last()
+            .map_or(crate::bytecode::EXC_NO_HANDLER, |&h| h as u32)
+    } else {
+        code.exc_table
+            .get(insn_pc)
+            .copied()
+            .unwrap_or(crate::bytecode::EXC_NO_HANDLER)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn vm_oob_pc_err(pc: usize, code: &crate::bytecode::FnCode) -> PyError {
@@ -309,7 +330,9 @@ impl Interpreter {
         insn: &crate::bytecode::Insn,
         code: &crate::bytecode::FnCode,
         regs: &mut RegSlice,
+        pc: usize,
         num_locals: crate::bytecode::Reg,
+        exc_handlers: &ExcHandlersBuf,
         exc_ctx_frame_base: usize,
         exc_saved_active_frame_base: usize,
     ) -> Result<Option<ColdInsnOutcome>> {
@@ -349,7 +372,9 @@ impl Interpreter {
                 Ok(Some(ColdInsnOutcome::Continue))
             }
             Insn::PushExcContext(src) => {
-                self.exec_push_exc_context(regs, *src, num_locals)?;
+                // `pc` already points past this instruction.
+                let covering_handler = vm_covering_handler(code, exc_handlers, pc.wrapping_sub(1));
+                self.exec_push_exc_context(regs, *src, num_locals, covering_handler)?;
                 Ok(Some(ColdInsnOutcome::Continue))
             }
             Insn::PopExcContext => {
@@ -468,30 +493,51 @@ impl Interpreter {
     /// entry, restores the prior `active_exception`, and clears the captured
     /// error-frame snapshot.
     fn exec_end_except(&mut self, exc_ctx_frame_base: usize, exc_saved_active_frame_base: usize) {
-        if self.handled_exc_stack.len() > exc_ctx_frame_base {
-            self.handled_exc_stack.pop();
+        if !self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base) {
+            self.active_exception = None;
         }
-        self.active_exception = if self.exc_saved_active.len() > exc_saved_active_frame_base {
-            self.exc_saved_active.pop().unwrap()
-        } else {
-            None
-        };
         pyrust_core::reset_captured_error_frames();
     }
 
-    /// Temporarily install `regs[src]` as the active exception context for
-    /// inlined `finally` blocks and PEP 654 `except*` handler scopes.
+    /// Pop the current frame's innermost handled-exception state, restoring
+    /// the `active_exception` it saved.  Returns `false` (changing nothing but
+    /// a stray `handled_exc_stack` entry) when the frame holds no state.
+    fn vm_pop_exc_state(
+        &mut self,
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+    ) -> bool {
+        if self.handled_exc_stack.len() > exc_ctx_frame_base {
+            self.handled_exc_stack.pop();
+        }
+        if self.exc_saved_active.len() > exc_saved_active_frame_base
+            && let Some(state) = self.exc_saved_active.pop()
+        {
+            self.active_exception = state.prev_active;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Temporarily install `regs[src]` as the active exception context for a
+    /// PEP 654 `except*` handler scope.  `covering_handler` is the scope's
+    /// handler-local catch, which pops this state if the handler body raises.
     fn exec_push_exc_context(
         &mut self,
         regs: &RegSlice,
         src: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
+        covering_handler: u32,
     ) -> Result<()> {
         let val = vm_read(regs, src, num_locals)?;
         self.cold
             .push_exc_ctx_marks
             .push((self.handled_exc_stack.len(), self.exc_saved_active.len()));
-        self.exc_saved_active.push(self.active_exception.clone());
+        self.exc_saved_active.push(ExcSavedState {
+            prev_active: self.active_exception.clone(),
+            covering_handler,
+        });
         self.handled_exc_stack.push(val.clone());
         self.active_exception = Some(val);
         Ok(())
@@ -508,7 +554,7 @@ impl Interpreter {
             self.handled_exc_stack.truncate(target_handled);
             let target_active = saved_active_len.max(exc_saved_active_frame_base);
             if self.exc_saved_active.len() > target_active {
-                self.active_exception = self.exc_saved_active[target_active].clone();
+                self.active_exception = self.exc_saved_active[target_active].prev_active.clone();
                 self.exc_saved_active.truncate(target_active);
             } else {
                 self.active_exception = self.handled_exc_stack.last().cloned();
@@ -554,12 +600,7 @@ impl Interpreter {
         // Pop the try-except* handler's own exception context before
         // propagating the final residual / combined group so outer handlers
         // see the pre-try active exception.
-        if self.handled_exc_stack.len() > exc_ctx_frame_base {
-            self.handled_exc_stack.pop();
-        }
-        if self.exc_saved_active.len() > exc_saved_active_frame_base {
-            self.active_exception = self.exc_saved_active.pop().unwrap();
-        }
+        self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base);
         Err(PyError::raised(exc))
     }
 
@@ -591,19 +632,16 @@ impl Interpreter {
         exc_ctx_frame_base: usize,
         exc_saved_active_frame_base: usize,
     ) -> Result<()> {
-        let no_active = || PyError::runtime("No active exception to reraise".to_string());
-        let exc = if frame_has_handlers {
-            let exc = self.active_exception.take().ok_or_else(no_active)?;
-            if self.handled_exc_stack.len() > exc_ctx_frame_base {
-                self.handled_exc_stack.pop();
-            }
-            if self.exc_saved_active.len() > exc_saved_active_frame_base {
-                self.active_exception = self.exc_saved_active.pop().unwrap();
-            }
-            exc
-        } else {
-            self.active_exception.clone().ok_or_else(no_active)?
-        };
+        let exc = self
+            .active_exception
+            .clone()
+            .ok_or_else(|| PyError::runtime("No active exception to reraise".to_string()))?;
+        // A frame with handlers but no state of its own (a bare `raise` of the
+        // caller's exception outside any `except` body) keeps that exception
+        // active, as CPython does.
+        if frame_has_handlers {
+            self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base);
+        }
         self.reraise_is_bare = true;
         self.reset_captured_frames_if_reraise(&exc);
         Err(PyError::raised(exc))
@@ -651,6 +689,7 @@ impl Interpreter {
             err,
             st.exc_handlers,
             st.exc_ctx_frame_base,
+            st.exc_saved_active_frame_base,
             &code.exc_table,
             raise_pc,
             raise_line,
@@ -697,6 +736,7 @@ impl Interpreter {
         pc: usize,
         exc_handlers: &mut ExcHandlersBuf,
         exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
     ) -> UnwindOutcome {
         let inject_pc = pc.wrapping_sub(1);
         let inject_col = code.col_at(inject_pc);
@@ -709,6 +749,7 @@ impl Interpreter {
             err,
             exc_handlers,
             exc_ctx_frame_base,
+            exc_saved_active_frame_base,
             &code.exc_table,
             inject_pc,
             inject_line,

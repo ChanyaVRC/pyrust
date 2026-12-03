@@ -345,7 +345,7 @@ impl Interpreter {
         // Parallel save-stack for `active_exception` across nested except blocks
         // within this generator frame.  Split off at yield and re-extended on
         // resume.  Pass `Vec::new()` for non-generator invocations.
-        gen_exc_saved_active: Vec<Option<Value>>,
+        gen_exc_saved_active: Vec<ExcSavedState>,
     ) -> Result<FrameOutcome> {
         // Record per-frame exception state at entry.  On any exit path
         // restore so the caller's frame sees the same `active_exception`
@@ -686,6 +686,7 @@ impl Interpreter {
                         err,
                         st.exc_handlers,
                         st.exc_ctx_frame_base,
+                        st.exc_saved_active_frame_base,
                         &caller_code.exc_table,
                         call_pc,
                         line,
@@ -763,6 +764,7 @@ impl Interpreter {
                 err,
                 st.exc_handlers,
                 st.exc_ctx_frame_base,
+                st.exc_saved_active_frame_base,
                 &ccode.exc_table,
                 foriter_pc,
                 line,
@@ -787,11 +789,13 @@ impl Interpreter {
         UnwindOutcome::Escape(err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_vm_error(
         &mut self,
         e: PyError,
         exc_handlers: &mut ExcHandlersBuf,
         exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
         // Zero-cost exception table (CPython 3.11 model).  When non-empty it is
         // the source of truth: `exc_table[raise_pc]` gives the handler PC for an
         // exception raised at `raise_pc`, and the dynamic `exc_handlers` stack is
@@ -837,36 +841,46 @@ impl Interpreter {
         // snapshot bookkeeping (`reset_captured_frames_if_reraise`) at the raise
         // site and are unaffected.
         pyrust_core::reset_captured_error_frames();
-        // Save the current active_exception BEFORE the dedup-pop below.
-        // This is the value that was active when the new exception was raised,
-        // i.e. the previous handler's exception (or None if no outer handler).
-        // EndExcept and RaiseReRaise pop this to restore the outer handler's
-        // exception when the inner except block exits.
-        let prev_active = self.active_exception.clone();
-        // When control is inside a PushExcContext-bracketed block (finally or
-        // `except*` handler), do not dedup-pop the pushed context entry or the
-        // outer handler entry immediately beneath it; PopExcContext restores
-        // the stack cleanly once the inner handler finishes.
-        let protected_by_push_ctx = self
-            .cold
-            .push_exc_ctx_marks
-            .last()
-            .is_some_and(|&(saved_len, _)| self.handled_exc_stack.len() <= saved_len + 1);
-        if !protected_by_push_ctx
-            && self.handled_exc_stack.len() > exc_ctx_frame_base
-            && let Some(top) = self.handled_exc_stack.last()
-            && let Some(active) = self.active_exception.as_ref()
-            && Self::values_are_same_exception(top, active)
+        // Leave every `except` / `finally` region of this frame the exception
+        // escaped from (#3713).  Such a region's state names `h` as its
+        // covering handler: states are nested like the regions, and the
+        // innermost handler covering a raise inside a region is the one
+        // covering the region itself, unless a `try` nested inside the region
+        // is the one catching.  This is the cleanup CPython's exception table
+        // runs (`POP_EXCEPT`) before an exception propagates out of a handler
+        // body; without it the stale inner exception would be restored as
+        // `sys.exception()` once the catching handler exits.
+        let handler_tag = h as u32;
+        while self.exc_saved_active.len() > exc_saved_active_frame_base
+            && self
+                .exc_saved_active
+                .last()
+                .is_some_and(|state| state.covering_handler == handler_tag)
         {
-            self.handled_exc_stack.pop();
+            self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base);
         }
-        self.handled_exc_stack.push(exc_val.clone());
-        // Record what was active before this except block started so that
-        // EndExcept / RaiseReRaise can restore it without relying on
-        // handled_exc_stack.last() (which may have been disturbed by the
-        // dedup-pop above).
-        self.exc_saved_active.push(prev_active);
-        self.active_exception = Some(exc_val);
+        // The handler region is covered by the handlers enclosing this `try`:
+        // the table entry at the handler's own pc, or what remains on the
+        // dynamic stack once `h` was popped.
+        let covering_handler = if exc_table.is_empty() {
+            exc_handlers
+                .last()
+                .map_or(crate::bytecode::EXC_NO_HANDLER, |&outer| outer as u32)
+        } else {
+            exc_table
+                .get(h)
+                .copied()
+                .unwrap_or(crate::bytecode::EXC_NO_HANDLER)
+        };
+        // EndExcept / RaiseReRaise restore what was active before this
+        // handler caught the exception: the enclosing handler's exception, or
+        // the frame's entry state.
+        let prev_active = self.active_exception.replace(exc_val.clone());
+        self.handled_exc_stack.push(exc_val);
+        self.exc_saved_active.push(ExcSavedState {
+            prev_active,
+            covering_handler,
+        });
         Ok(h)
     }
 }

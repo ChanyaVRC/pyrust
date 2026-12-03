@@ -30,6 +30,7 @@ impl Interpreter {
         cells: CellSlice,
         pc: usize,
         num_locals: crate::bytecode::Reg,
+        exc_handlers: &ExcHandlersBuf,
         exc_ctx_frame_base: usize,
         exc_saved_active_frame_base: usize,
     ) -> Result<ColdInsnOutcome> {
@@ -38,7 +39,9 @@ impl Interpreter {
             insn,
             code,
             regs,
+            pc,
             num_locals,
+            exc_handlers,
             exc_ctx_frame_base,
             exc_saved_active_frame_base,
         )? {

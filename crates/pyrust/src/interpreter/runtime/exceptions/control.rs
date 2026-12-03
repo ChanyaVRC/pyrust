@@ -276,10 +276,7 @@ impl Interpreter {
     }
 
     /// Returns true when the two `Value`s wrap the same `PyInstance`
-    /// (pointer-equal).  Used to detect when control is inside an
-    /// active `except` handler body — i.e. when the interpreter's
-    /// `active_exception` is the same instance as the top of
-    /// `handled_exc_stack`.
+    /// (pointer-equal), e.g. a PEP 654 exception raised again unchanged.
     pub(crate) fn values_are_same_exception(a: &Value, b: &Value) -> bool {
         match (a.kind(), b.kind()) {
             (ValueKind::PyInstance(x), ValueKind::PyInstance(y)) => Rc::ptr_eq(x, y),
