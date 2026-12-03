@@ -34,9 +34,9 @@ use crate::builtin_modules::macros::native_state::{set_native_state, with_native
 use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, builtin_data_backing, c3_linearize_classes, extract_buffer_bytes,
-    invoke_class_method, is_stop_iteration_error, lookup_class_attr_owner,
-    lookup_value_special_method, make_iterator, normalize_float_slot_result,
-    object_class_singleton, release_memoryview_with_interp, render_value_repr, value_to_float,
+    invoke_class_method, lookup_class_attr_owner, lookup_value_special_method, make_iterator,
+    normalize_float_slot_result, object_class_singleton, release_memoryview_with_interp,
+    render_value_repr, value_to_float,
 };
 use crate::value::{
     InstanceAttrs, PyBigInt, PyBigIntSign, PyClass, PyInstance, PyModule, PyToPrimitive, Value,
@@ -989,15 +989,11 @@ fn ins1(interp: &mut Interpreter, inner: &ArrayInner, position: i64, value: &Val
 
 /// `array_iter_extend(self, it)`.
 fn iter_extend(interp: &mut Interpreter, inner: &ArrayInner, iterator: &Value) -> Result<()> {
-    loop {
-        let item = match interp.call_next(iterator, None) {
-            Ok(item) => item,
-            Err(err) if is_stop_iteration_error(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
+    while let Some(item) = interp.try_call_next(iterator)? {
         let end = inner.len() as i64;
         ins1(interp, inner, end, &item)?;
     }
+    Ok(())
 }
 
 /// `array_do_extend(state, self, bb)`.

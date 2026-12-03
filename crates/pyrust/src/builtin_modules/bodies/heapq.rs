@@ -29,8 +29,8 @@ use std::rc::Rc;
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, ProviderIterator, builtin_data_backing, is_stop_iteration_error,
-    make_iterator, value_type_name_str,
+    ExpandedCallArg, Interpreter, ProviderIterator, builtin_data_backing, make_iterator,
+    swallow_stop_iteration, value_type_name_str,
 };
 use crate::value::Value;
 use pyrust_derive::pyrust_module;
@@ -564,12 +564,7 @@ fn n_extreme(
     };
     let zipped = call_builtin(interp, "zip", &[range, it.clone()])?;
     let mut decorated = Vec::new();
-    loop {
-        let pair = match interp.call_next(&zipped, None) {
-            Ok(pair) => pair,
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(pair) = interp.try_call_next(&zipped)? {
         let (i, elem) = match pair.as_tuple() {
             Some([i, elem]) => (i.clone(), elem.clone()),
             _ => {
@@ -592,12 +587,7 @@ fn n_extreme(
     heapify_internal(interp, &result, !largest)?;
     let mut top = tuple_head(&result)?;
     let mut order = start;
-    loop {
-        let elem = match interp.call_next(&it, None) {
-            Ok(elem) => elem,
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(elem) = interp.try_call_next(&it)? {
         let probe = if key_is_none {
             elem.clone()
         } else {
@@ -712,7 +702,7 @@ fn merge_start(interp: &mut Interpreter, st: &mut MergeState) -> Result<()> {
     let iterables = std::mem::take(&mut st.iterables);
     for (order, source) in iterables.iter().enumerate() {
         let it = make_iterator(interp, source)?;
-        let entry = (|| -> Result<Value> {
+        if let Some(entry) = swallow_stop_iteration(|| {
             let next = interp.get_attr(&it, "__next__")?;
             let value = call_pos(interp, next.clone(), &[])?;
             let order = Value::int(order as i64 * direction);
@@ -722,11 +712,8 @@ fn merge_start(interp: &mut Interpreter, st: &mut MergeState) -> Result<()> {
             } else {
                 vec![value, order, next, it.clone()]
             }))
-        })();
-        match entry {
-            Ok(entry) => st.heap.list_push(entry)?,
-            Err(err) if is_stop_iteration_error(&err) => {}
-            Err(err) => return Err(err),
+        })? {
+            st.heap.list_push(entry)?;
         }
     }
     heapify_internal(interp, &st.heap, st.reverse_flag)?;
@@ -775,14 +762,13 @@ fn merge_step(interp: &mut Interpreter, st: &mut MergeState) -> Result<Option<Va
                     st.phase = MergePhase::Done;
                     return Ok(None);
                 };
-                match merge_resume(interp, st, &entry) {
-                    Ok(()) => st.phase = MergePhase::Inner,
-                    Err(err) if is_stop_iteration_error(&err) => {
+                match swallow_stop_iteration(|| merge_resume(interp, st, &entry))? {
+                    Some(()) => st.phase = MergePhase::Inner,
+                    None => {
                         // Remove the exhausted iterator.
                         heappop_internal(interp, &st.heap, st.reverse_flag)?;
                         st.phase = MergePhase::Top;
                     }
-                    Err(err) => return Err(err),
                 }
             }
             MergePhase::Tail => {
@@ -802,13 +788,12 @@ fn merge_step(interp: &mut Interpreter, st: &mut MergeState) -> Result<Option<Va
                     st.drain = Some(make_iterator(interp, &source)?);
                 }
                 let drain = st.drain.clone().expect("drain iterator was just set");
-                return match interp.call_next(&drain, None) {
-                    Ok(value) => Ok(Some(value)),
-                    Err(err) if is_stop_iteration_error(&err) => {
+                return match interp.try_call_next(&drain)? {
+                    Some(value) => Ok(Some(value)),
+                    None => {
                         st.phase = MergePhase::Done;
                         Ok(None)
                     }
-                    Err(err) => Err(err),
                 };
             }
             MergePhase::Done => return Ok(None),

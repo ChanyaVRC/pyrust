@@ -8,8 +8,7 @@ use std::rc::Rc;
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, class_is_subclass_of, is_stop_iteration_error, lookup_exc_class,
-    values_are_identical,
+    ExpandedCallArg, Interpreter, class_is_subclass_of, lookup_exc_class, values_are_identical,
 };
 use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
 
@@ -319,14 +318,9 @@ pub(super) fn iter_to_vec(interp: &mut Interpreter, iterable: &Value) -> Result<
         Value::builtin_function("iter"),
         std::slice::from_ref(iterable),
     )?;
-    let next_fn = Value::builtin_function("next");
     let mut out = Vec::new();
-    loop {
-        match call(interp, next_fn.clone(), std::slice::from_ref(&it)) {
-            Ok(item) => out.push(item),
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        }
+    while let Some(item) = interp.try_call_next(&it)? {
+        out.push(item);
     }
     Ok(out)
 }

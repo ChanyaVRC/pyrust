@@ -14,7 +14,7 @@ use super::{
     BinaryOp, Interpreter, PyError, Result, TOK_ENCODING, Value, binary, builtin, call_method,
     compare, module_global, str_of, truthy,
 };
-use crate::interpreter::{is_stop_iteration_error, make_iterator};
+use crate::interpreter::make_iterator;
 
 // ---------------------------------------------------------------------------
 // Small generic helpers
@@ -46,11 +46,7 @@ fn py_len(interp: &mut Interpreter, value: &Value) -> Result<i64> {
 
 /// The next item of `iterator`, or `None` once it is exhausted.
 fn next_item(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(item) => Ok(Some(item)),
-        Err(err) if is_stop_iteration_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// `obj[index]`.

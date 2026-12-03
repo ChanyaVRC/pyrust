@@ -52,12 +52,8 @@ impl Interpreter {
             Some(iterator) => iterator,
             None => make_iterator(self, iterable)?,
         };
-        loop {
-            match self.call_next(&iterator, None) {
-                Ok(item) => target_list.list_push(item)?,
-                Err(ref e) if is_stop_iteration_error(e) => break,
-                Err(e) => return Err(e),
-            }
+        while let Some(item) = self.try_call_next(&iterator)? {
+            target_list.list_push(item)?;
         }
         Ok(())
     }

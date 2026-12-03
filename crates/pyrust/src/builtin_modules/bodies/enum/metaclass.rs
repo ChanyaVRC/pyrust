@@ -713,11 +713,7 @@ impl GenBody for MemberGen {
 
 /// `next(it)`, mapping exhaustion to `None`.
 fn next_item(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if is_stop_iteration_error(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// `EnumType.__iter__(cls)`: members in definition order.

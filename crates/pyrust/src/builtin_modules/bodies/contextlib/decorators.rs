@@ -181,14 +181,13 @@ pub(super) fn gen_cm_enter(
     let manager = Value::py_instance(inst);
     drop_recreation_state(interp, &manager)?;
     let generator = interp.get_attr(&manager, "gen")?;
-    match interp.call_next(&generator, None) {
-        Ok(value) => Ok(value),
-        Err(error) if is_stop_iteration_error(&error) => Err(error_from_none(
+    match interp.try_call_next(&generator)? {
+        Some(value) => Ok(value),
+        None => Err(error_from_none(
             interp,
             "RuntimeError",
             "generator didn't yield",
         )),
-        Err(error) => Err(error),
     }
 }
 
@@ -303,10 +302,9 @@ pub(super) fn gen_cm_exit(
     let generator = interp.get_attr(&manager, "gen")?;
     let (typ, value, traceback) = exit_triple(args);
     if typ.is_none() {
-        return match interp.call_next(&generator, None) {
-            Ok(_) => close_then_raise(interp, &generator, "generator didn't stop"),
-            Err(error) if is_stop_iteration_error(&error) => Ok(Value::bool_(false)),
-            Err(error) => Err(error),
+        return match interp.try_call_next(&generator)? {
+            Some(_) => close_then_raise(interp, &generator, "generator didn't stop"),
+            None => Ok(Value::bool_(false)),
         };
     }
     // Force instantiation so we can reliably tell if we get the same

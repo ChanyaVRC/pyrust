@@ -38,12 +38,11 @@ pub(super) fn chain_next(
     loop {
         let active = attr_cloned(&inst, "_active", fn_name)?;
         if !active.is_none() {
-            match interp.call_next(&active, None) {
-                Ok(v) => return Ok(v),
-                Err(e) if is_stop_iteration(&e) => {
+            match interp.try_call_next(&active)? {
+                Some(v) => return Ok(v),
+                None => {
                     inst.borrow_mut().attrs.insert("_active", Value::none());
                 }
-                Err(e) => return Err(e),
             }
         }
         let source = attr_cloned(&inst, "_source", fn_name)?;
@@ -471,15 +470,14 @@ pub(super) fn batched_next(
     let n = attr_i64(&inst, "_n", fn_name)? as usize;
     let mut batch: Vec<Value> = Vec::with_capacity(n);
     for _ in 0..n {
-        match interp.call_next(&iter, None) {
-            Ok(v) => batch.push(v),
-            Err(e) if is_stop_iteration(&e) => {
+        match interp.try_call_next(&iter)? {
+            Some(v) => batch.push(v),
+            None => {
                 inst.borrow_mut()
                     .attrs
                     .insert("_exhausted", Value::bool_(true));
                 break;
             }
-            Err(e) => return Err(e),
         }
     }
     if batch.is_empty() {

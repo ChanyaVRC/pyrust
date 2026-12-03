@@ -32,8 +32,8 @@ use crate::builtin_modules::macros::native_state::{
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, builtin_data_backing, instantiate_exception,
-    is_stop_iteration_error, lookup_exc_class, render_value_repr, value_type_name_str,
+    ExpandedCallArg, Interpreter, builtin_data_backing, instantiate_exception, lookup_exc_class,
+    render_value_repr, swallow_stop_iteration, value_type_name_str,
 };
 use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyModule, Value, ValueKind};
 
@@ -341,11 +341,7 @@ fn error_is(err: &PyError, name: &str) -> bool {
 
 /// The next item of `iterator`, or `None` once it is exhausted.
 fn next_item(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(item) => Ok(Some(item)),
-        Err(err) if is_stop_iteration_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// `obj[key]`.
@@ -597,7 +593,7 @@ fn compile(
     let mut selector = Vec::new();
     loop {
         // selector.append(ops[token[0]](next, token))
-        let produced = (|| -> Result<Value> {
+        let produced = swallow_stop_iteration(|| {
             let op = select::token_item(interp, &token, 0)?;
             match lookup_op(interp, ops, &op)? {
                 Prepare::Native(native) => native.run(interp, &feed, &token),
@@ -613,13 +609,10 @@ fn compile(
                     call(interp, prepare, &[next, token.clone()])
                 }
             }
-        })();
+        })?;
         match produced {
-            Ok(select) => selector.push(select),
-            Err(err) if is_stop_iteration_error(&err) => {
-                return Err(syntax_error("invalid path"));
-            }
-            Err(err) => return Err(err),
+            Some(select) => selector.push(select),
+            None => return Err(syntax_error("invalid path")),
         }
         let Some(next_token) = feed.pull(interp)? else {
             break;
@@ -728,14 +721,14 @@ fn findtext_impl(
     default: Value,
     namespaces: &Value,
 ) -> Result<Value> {
-    let found = iterfind_impl(interp, elem, path, namespaces)
-        .and_then(|matches| interp.call_next(&matches, None))
-        .and_then(|found| interp.get_attr(&found, "text"));
-    match found {
-        Ok(text) if text.is_none() => Ok(Value::string("")),
-        Ok(text) => Ok(text),
-        Err(err) if is_stop_iteration_error(&err) => Ok(default),
-        Err(err) => Err(err),
+    match swallow_stop_iteration(|| {
+        let matches = iterfind_impl(interp, elem, path, namespaces)?;
+        let found = interp.call_next(&matches, None)?;
+        interp.get_attr(&found, "text")
+    })? {
+        Some(text) if text.is_none() => Ok(Value::string("")),
+        Some(text) => Ok(text),
+        None => Ok(default),
     }
 }
 

@@ -1,8 +1,6 @@
 // Infinite / repeating `itertools` iterators: `count`, `repeat`, and `cycle`.
 
-use super::helpers::{
-    attr_bool, attr_cloned, expect_self, internal, is_stop_iteration, make_iter, require_numeric,
-};
+use super::helpers::{attr_bool, attr_cloned, expect_self, internal, make_iter, require_numeric};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, reject_keyword_args_expanded};
 use crate::value::{Value, ValueKind};
@@ -166,13 +164,13 @@ pub(super) fn cycle_next(
     let inst = expect_self(args, fn_name)?;
     if attr_bool(&inst, "_first_pass") {
         let iter = attr_cloned(&inst, "_iter", fn_name)?;
-        match interp.call_next(&iter, None) {
-            Ok(v) => {
+        match interp.try_call_next(&iter)? {
+            Some(v) => {
                 let cache = attr_cloned(&inst, "_cache", fn_name)?;
                 cache.list_push(v.clone())?;
                 return Ok(v);
             }
-            Err(e) if is_stop_iteration(&e) => {
+            None => {
                 // First pass ended; release `_iter` (matching CPython's
                 // `Py_CLEAR(lz->it)` so deepcopying a `cycle(gen)` after the
                 // first pass succeeds) and walk `_cache`.
@@ -180,7 +178,6 @@ pub(super) fn cycle_next(
                 attrs.attrs.insert("_first_pass", Value::bool_(false));
                 attrs.attrs.insert("_iter", Value::none());
             }
-            Err(e) => return Err(e),
         }
     }
     let (item, cache_len, pos) = {

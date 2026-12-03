@@ -48,15 +48,28 @@ impl Interpreter {
     /// the `PyInstance` arm's `PyError::Raised`-only match did not
     /// recognise, so `next(itertools.combinations([1], 2), "done")` raised
     /// instead of returning `"done"`.
+    /// Advance `val` by one element, translating `StopIteration` (and its
+    /// subclasses) into `Ok(None)` without leaking captured traceback frames.
+    ///
+    /// Equivalent to CPython's `PyIter_Next`: every non-`StopIteration`
+    /// exception propagates unchanged with its own traceback frames intact,
+    /// while any outer captured frames already present before this call are
+    /// preserved across normal steps and swallowed `StopIteration`.
+    #[inline]
+    pub(crate) fn try_call_next(&mut self, val: &Value) -> Result<Option<Value>> {
+        swallow_stop_iteration(|| self.advance_iterator(val))
+    }
+
     pub(crate) fn call_next(&mut self, val: &Value, default: Option<Value>) -> Result<Value> {
-        match self.advance_iterator(val) {
-            Ok(value) => Ok(value),
-            // Single-argument `next(it)` — by far the hotter form, and the
-            // one every internal consumer uses — never inspects the error,
-            // so exhaustion costs exactly what it did before.
-            Err(err) => match default {
-                Some(fallback) if is_stop_iteration_error(&err) => Ok(fallback),
-                _ => Err(err),
+        match default {
+            // Single-argument `next(it)` propagates `StopIteration` verbatim
+            // (preserving its captured traceback frames).
+            None => self.advance_iterator(val),
+            // Two-argument `next(it, default)` swallows `StopIteration` as
+            // normal exhaustion and drops its unwind frames (#3719).
+            Some(fallback) => match self.try_call_next(val)? {
+                Some(value) => Ok(value),
+                None => Ok(fallback),
             },
         }
     }

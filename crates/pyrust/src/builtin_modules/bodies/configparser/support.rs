@@ -11,8 +11,7 @@ use crate::builtin_modules::mp_rt::py_contains;
 use crate::builtin_modules::operator::{delitem_value, getitem_value, setitem_value};
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, builtin_data_backing, is_stop_iteration_error, key_to_value,
-    make_iterator,
+    ExpandedCallArg, Interpreter, builtin_data_backing, key_to_value, make_iterator,
 };
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
@@ -880,11 +879,7 @@ impl PyIter {
 
     /// `next(it)`, `None` at exhaustion.
     pub(super) fn next(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
-        match interp.call_next(&self.0, None) {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if is_stop_iteration_error(&err) => Ok(None),
-            Err(err) => Err(err),
-        }
+        interp.try_call_next(&self.0)
     }
 }
 

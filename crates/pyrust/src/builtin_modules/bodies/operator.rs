@@ -552,17 +552,13 @@ fn iter_search(
         Err(err) => return Err(err),
     };
     let mut index: i64 = 0;
-    loop {
-        let item = match interp.call_next(&iterator, None) {
-            Ok(item) => item,
-            Err(err) if crate::interpreter::is_stop_iteration_error(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
+    while let Some(item) = interp.try_call_next(&iterator)? {
         if interp.values_richcompare_eq(&item, target)? && !visit(index) {
             return Ok(());
         }
         index += 1;
     }
+    Ok(())
 }
 
 /// Whether `err` is a `TypeError` (or a subclass), however it was raised.

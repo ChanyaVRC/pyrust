@@ -121,9 +121,16 @@ impl Interpreter {
         let frame = borrow
             .downcast_mut::<GeneratorFrame>()
             .ok_or_else(|| pyrust_core::type_err!("a coroutine was expected"))?;
+        let saved = pyrust_core::take_captured_error_frames();
         match self.resume_generator_with_exc(frame, inject_exc, sent_value) {
-            Ok(v) => Ok(CoroStep::Yielded(v)),
+            Ok(v) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(CoroStep::Yielded(v))
+            }
             Err(e) if is_stop_iteration_error(&e) => {
+                pyrust_core::restore_captured_error_frames(saved);
                 let result = frame.last_return_value.clone().unwrap_or_else(Value::none);
                 Ok(CoroStep::Returned(result))
             }
@@ -144,15 +151,23 @@ impl Interpreter {
         sent_value: Value,
         inject_exc: Option<PyError>,
     ) -> Result<CoroStep> {
+        let saved = pyrust_core::take_captured_error_frames();
         let stepped = match inject_exc {
             Some(exc) => self.yield_from_throw_forward(iterator, exc),
             None => self.yield_from_advance(iterator, sent_value),
         };
         match stepped {
-            Ok(yielded) => Ok(CoroStep::Yielded(yielded)),
-            Err(error) if is_stop_iteration_error(&error) => Ok(CoroStep::Returned(
-                extract_stop_iteration_value(&error).unwrap_or_else(Value::none),
-            )),
+            Ok(yielded) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(CoroStep::Yielded(yielded))
+            }
+            Err(error) if is_stop_iteration_error(&error) => {
+                let value = extract_stop_iteration_value(&error).unwrap_or_else(Value::none);
+                pyrust_core::restore_captured_error_frames(saved);
+                Ok(CoroStep::Returned(value))
+            }
             Err(error) => Err(error),
         }
     }

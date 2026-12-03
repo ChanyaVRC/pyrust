@@ -85,11 +85,15 @@ enum ForIterFrame {
 /// A `for` loop's `__next__` raised `StopIteration`: the loop ends and the
 /// exception is dropped unseen, together with the traceback frames its unwind
 /// recorded through Python frames, which would otherwise leak into the next
-/// unrelated exception's traceback (#3682), as a catching handler resets them.
+/// unrelated exception's traceback (#3682, #3719), while preserving any outer
+/// captured frames that existed before the step.
 #[cold]
-fn for_iter_exhausted(error: PyError) -> ForIterUserOutcome {
+fn for_iter_exhausted(
+    error: PyError,
+    saved_frames: Option<Vec<pyrust_core::FrameInfo>>,
+) -> ForIterUserOutcome {
     drop(error);
-    pyrust_core::reset_captured_error_frames();
+    pyrust_core::restore_captured_error_frames(saved_frames);
     ForIterUserOutcome::Exhausted
 }
 
@@ -117,10 +121,9 @@ impl Interpreter {
             unreachable!("only user iterators bypass the fast-state step");
         };
         if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
-            return match self.call_next(iterator, None) {
-                Ok(value) => Ok(ForIterUserOutcome::Item(value)),
-                Err(error) if is_stop_iteration_error(&error) => Ok(for_iter_exhausted(error)),
-                Err(error) => Err(error),
+            return match self.try_call_next(iterator)? {
+                Some(value) => Ok(ForIterUserOutcome::Item(value)),
+                None => Ok(ForIterUserOutcome::Exhausted),
             };
         }
         if let Some(function) =
@@ -139,19 +142,35 @@ impl Interpreter {
         iterator: &Value,
         cached_next: &mut Option<Box<crate::interpreter::iteration::IterNextCacheEntry>>,
     ) -> Result<ForIterUserOutcome> {
+        let saved = pyrust_core::take_captured_error_frames();
         match self.advance_loop_iterator(iterator, cached_next) {
-            LoopIteratorAdvance::DriveGenerator(state) => Ok(ForIterUserOutcome::Enter(
-                ForIterFrame::DriveGenerator(state),
-            )),
-            LoopIteratorAdvance::Item(value) => Ok(ForIterUserOutcome::Item(value)),
+            LoopIteratorAdvance::DriveGenerator(state) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(ForIterUserOutcome::Enter(ForIterFrame::DriveGenerator(
+                    state,
+                )))
+            }
+            LoopIteratorAdvance::Item(value) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(ForIterUserOutcome::Item(value))
+            }
             LoopIteratorAdvance::Error(error) if is_stop_iteration_error(&error) => {
-                Ok(for_iter_exhausted(error))
+                Ok(for_iter_exhausted(error, saved))
             }
             LoopIteratorAdvance::Error(error) => Err(error),
-            LoopIteratorAdvance::NotIterator => Err(pyrust_core::type_err!(
-                "iter() returned non-iterator of type '{}'",
-                value_type_name_str(iterator),
-            )),
+            LoopIteratorAdvance::NotIterator => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Err(pyrust_core::type_err!(
+                    "iter() returned non-iterator of type '{}'",
+                    value_type_name_str(iterator),
+                ))
+            }
         }
     }
 
@@ -809,10 +828,17 @@ impl Interpreter {
     ) -> Result<YieldFromStep> {
         let iter_val = vm_read(regs, iter_reg, num_locals)?;
         let sent_val = vm_read(regs, sent_reg, num_locals)?;
+        let saved = pyrust_core::take_captured_error_frames();
         match self.yield_from_advance(&iter_val, sent_val) {
-            Ok(yielded) => Ok(YieldFromStep::Yielded(yielded)),
+            Ok(yielded) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(YieldFromStep::Yielded(yielded))
+            }
             Err(ref e) if is_stop_iteration_error(e) => {
                 let stop_val = extract_stop_iteration_value(e);
+                pyrust_core::restore_captured_error_frames(saved);
                 Ok(YieldFromStep::Completed(
                     stop_val.unwrap_or_else(Value::none),
                 ))

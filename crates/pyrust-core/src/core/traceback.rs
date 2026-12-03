@@ -168,7 +168,27 @@ pub fn record_traceback_frame(frame: FrameInfo) {
 /// of each script run to reset any stale snapshot from a previous run.
 #[inline]
 pub fn take_captured_error_frames() -> Option<Vec<FrameInfo>> {
-    CAPTURED_ERROR_FRAMES.with(|c| c.borrow_mut().take())
+    CAPTURED_ERROR_FRAMES.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_some() { slot.take() } else { None }
+    })
+}
+
+/// Restore a previously taken captured error frame snapshot (or clear when
+/// `None`).
+///
+/// Used around operations that swallow an expected exception (such as
+/// `StopIteration` on normal iterator exhaustion) so any unwind frames
+/// recorded by the swallowed exception are dropped without disturbing outer
+/// captured frames that were already present before the operation began.
+#[inline]
+pub fn restore_captured_error_frames(frames: Option<Vec<FrameInfo>>) {
+    CAPTURED_ERROR_FRAMES.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_some() || frames.is_some() {
+            *slot = frames;
+        }
+    });
 }
 
 /// Clone the captured error frame snapshot without consuming it.

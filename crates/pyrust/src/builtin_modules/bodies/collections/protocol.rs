@@ -8,8 +8,8 @@ use std::rc::{Rc, Weak};
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, class_is_subclass_of, is_stop_iteration_error, lookup_class_attr,
-    lookup_exc_class, make_iterator, primitive_class_by_name, render_value_repr,
+    ExpandedCallArg, Interpreter, class_is_subclass_of, lookup_class_attr, lookup_exc_class,
+    make_iterator, primitive_class_by_name, render_value_repr,
 };
 use crate::value::{PyClass, Value, ValueKind};
 
@@ -251,11 +251,7 @@ pub(super) fn iter(interp: &mut Interpreter, obj: &Value) -> Result<Value> {
 
 /// `next(it)`, mapping exhaustion to `None`.
 pub(super) fn next(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if is_stop_iteration_error(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// `item in container`.

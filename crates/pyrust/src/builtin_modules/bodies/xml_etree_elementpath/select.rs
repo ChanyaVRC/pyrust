@@ -16,7 +16,7 @@ use super::{
 };
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, ProviderIterator, is_stop_iteration_error, make_iterator};
+use crate::interpreter::{Interpreter, ProviderIterator, make_iterator, swallow_stop_iteration};
 use crate::value::{PyDict, Value};
 
 /// The token source handed to `prepare_*` as `next`.
@@ -30,14 +30,11 @@ pub(super) enum Feed {
 impl Feed {
     /// `next()`, with `StopIteration` reported as `None`.
     pub(super) fn pull(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
-        let result = match self {
-            Self::Iter(tokens) => interp.call_next(tokens, None),
-            Self::Call(callable) => super::call(interp, callable.clone(), &[]),
-        };
-        match result {
-            Ok(token) => Ok(Some(token)),
-            Err(err) if is_stop_iteration_error(&err) => Ok(None),
-            Err(err) => Err(err),
+        match self {
+            Self::Iter(tokens) => interp.try_call_next(tokens),
+            Self::Call(callable) => {
+                swallow_stop_iteration(|| super::call(interp, callable.clone(), &[]))
+            }
         }
     }
 }

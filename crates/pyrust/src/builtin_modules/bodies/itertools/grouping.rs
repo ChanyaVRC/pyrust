@@ -3,9 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::helpers::{
-    attr_bool, attr_cloned, attr_i64, expect_self, internal, is_stop_iteration, make_iter,
-};
+use super::helpers::{attr_bool, attr_cloned, attr_i64, expect_self, internal, make_iter};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
@@ -56,15 +54,11 @@ fn groupby_ensure_curr(
     }
     let iterator = attr_cloned(inst, "_iter", fn_name)?;
     let key_function = attr_cloned(inst, "_keyfn", fn_name)?;
-    let item = match interp.call_next(&iterator, None) {
-        Ok(value) => value,
-        Err(error) if is_stop_iteration(&error) => {
-            let mut attrs = inst.borrow_mut();
-            attrs.attrs.insert("_has_curr", Value::bool_(false));
-            attrs.attrs.insert("_exhausted", Value::bool_(true));
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
+    let Some(item) = interp.try_call_next(&iterator)? else {
+        let mut attrs = inst.borrow_mut();
+        attrs.attrs.insert("_has_curr", Value::bool_(false));
+        attrs.attrs.insert("_exhausted", Value::bool_(true));
+        return Ok(false);
     };
     let key = compute_key(interp, &key_function, &item)?;
     let mut attrs = inst.borrow_mut();

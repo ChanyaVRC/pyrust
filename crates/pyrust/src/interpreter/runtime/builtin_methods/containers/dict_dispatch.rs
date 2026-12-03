@@ -236,12 +236,7 @@ impl Interpreter {
                 // but use value_to_pykey so user-defined __hash__/__eq__ fire
                 // correctly for PyInstance keys.
                 let mut idx: usize = 0;
-                loop {
-                    let elem = match self.call_next(&iter, None) {
-                        Ok(v) => v,
-                        Err(ref e) if is_stop_iteration_error(e) => break,
-                        Err(e) => return Err(e),
-                    };
+                while let Some(elem) = self.try_call_next(&iter)? {
                     let (k_val, v_val): (Value, Value) = match elem.kind() {
                         ValueKind::List(items) => {
                             let len = items.len();

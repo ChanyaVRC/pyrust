@@ -236,12 +236,7 @@ fn visit_counter_item_iterator(
     iterator: &Value,
     mut visit: impl FnMut(&mut crate::Interpreter, PyKey, Value) -> Result<()>,
 ) -> Result<()> {
-    loop {
-        let pair = match interp.call_next(iterator, None) {
-            Ok(pair) => pair,
-            Err(error) if crate::interpreter::is_stop_iteration_error(&error) => break,
-            Err(error) => return Err(error),
-        };
+    while let Some(pair) = interp.try_call_next(iterator)? {
         let (key, count) = unpack_counter_item(interp, pair)?;
         visit(interp, key, count)?;
     }

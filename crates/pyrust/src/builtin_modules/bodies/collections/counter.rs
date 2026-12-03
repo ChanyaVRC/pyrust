@@ -463,12 +463,7 @@ fn counter_tally_into_backing<const SUBTRACT: bool>(
     }
 
     let iterator = crate::interpreter::make_iterator(interp, other)?;
-    loop {
-        let value = match interp.call_next(&iterator, None) {
-            Ok(value) => value,
-            Err(error) if crate::interpreter::is_stop_iteration_error(&error) => break,
-            Err(error) => return Err(error),
-        };
+    while let Some(value) = interp.try_call_next(&iterator)? {
         let current = interp
             .dict_lookup_value(backing, &value)?
             .map(|(_, value)| value)

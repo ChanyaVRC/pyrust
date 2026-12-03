@@ -6,7 +6,7 @@
 
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, is_stop_iteration_error, render_value_repr};
+use crate::interpreter::{Interpreter, render_value_repr};
 use crate::value::{Value, ValueKind};
 
 fn get(interp: &mut Interpreter, this: &Value, name: &str) -> Result<Value> {
@@ -88,10 +88,8 @@ pub(super) fn dict_reader_fieldnames(interp: &mut Interpreter, this: &Value) -> 
     let fieldnames = get(interp, this, "_fieldnames")?;
     if fieldnames.is_none() {
         let reader = get(interp, this, "reader")?;
-        match interp.call_next(&reader, None) {
-            Ok(row) => set(interp, this, "_fieldnames", row)?,
-            Err(err) if is_stop_iteration_error(&err) => {}
-            Err(err) => return Err(err),
+        if let Some(row) = interp.try_call_next(&reader)? {
+            set(interp, this, "_fieldnames", row)?;
         }
     }
     let reader = get(interp, this, "reader")?;

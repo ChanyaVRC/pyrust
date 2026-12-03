@@ -14,3 +14,4 @@ include!("iteration/collect.rs");
 include!("iteration/unpack.rs");
 include!("iteration/loop_state.rs");
 include!("iteration/loop_advance.rs");
+include!("iteration/stop_iteration_frames_tests.rs");

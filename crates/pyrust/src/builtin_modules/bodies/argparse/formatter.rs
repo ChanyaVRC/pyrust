@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, is_stop_iteration_error, values_are_identical};
+use crate::interpreter::{Interpreter, values_are_identical};
 use crate::value::{PyDict, PyKey, Value};
 
 use super::support::{
@@ -152,9 +152,9 @@ pub(super) fn subactions_iter_next(
         return Err(PyError::named("StopIteration", String::new()));
     };
 
-    match call(interp, Value::builtin_function("next"), &[inner]) {
-        Ok(item) => Ok(item),
-        Err(err) if is_stop_iteration_error(&err) => {
+    match interp.try_call_next(&inner) {
+        Ok(Some(item)) => Ok(item),
+        Ok(None) => {
             state.done = true;
             state.inner = None;
             method(interp, &state.formatter, "_dedent", &[])?;
@@ -354,18 +354,11 @@ pub(super) fn help_formatter_add_argument(
             std::slice::from_ref(&action),
         )?;
         let it = call(interp, Value::builtin_function("iter"), &[subactions])?;
-        let next_fn = Value::builtin_function("next");
-        loop {
-            match call(interp, next_fn.clone(), std::slice::from_ref(&it)) {
-                Ok(subaction) => {
-                    let inv = call(interp, get_invocation.clone(), &[subaction])?;
-                    let len = py_len(interp, &inv)? as i64;
-                    if len > max_inv_len {
-                        max_inv_len = len;
-                    }
-                }
-                Err(err) if is_stop_iteration_error(&err) => break,
-                Err(err) => return Err(err),
+        while let Some(subaction) = interp.try_call_next(&it)? {
+            let inv = call(interp, get_invocation.clone(), &[subaction])?;
+            let len = py_len(interp, &inv)? as i64;
+            if len > max_inv_len {
+                max_inv_len = len;
             }
         }
 
@@ -955,16 +948,9 @@ pub(super) fn help_formatter_format_action(
         std::slice::from_ref(&action),
     )?;
     let it = call(interp, Value::builtin_function("iter"), &[subactions])?;
-    let next_fn = Value::builtin_function("next");
-    loop {
-        match call(interp, next_fn.clone(), std::slice::from_ref(&it)) {
-            Ok(subaction) => {
-                let sub_help = method(interp, self_val, "_format_action", &[subaction])?;
-                parts.push(sub_help);
-            }
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        }
+    while let Some(subaction) = interp.try_call_next(&it)? {
+        let sub_help = method(interp, self_val, "_format_action", &[subaction])?;
+        parts.push(sub_help);
     }
 
     method(interp, self_val, "_join_parts", &[Value::list(parts)])

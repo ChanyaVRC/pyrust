@@ -213,12 +213,7 @@ fn dump_impl(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<
     };
     let iterable = support::call_method(interp, &encoder, "iterencode", &[obj])?;
     let iterator = crate::interpreter::make_iterator(interp, &iterable)?;
-    loop {
-        let chunk = match interp.call_next(&iterator, None) {
-            Ok(chunk) => chunk,
-            Err(err) if crate::interpreter::is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(chunk) = interp.try_call_next(&iterator)? {
         support::call_method(interp, &fp, "write", &[chunk])?;
     }
     Ok(Value::none())

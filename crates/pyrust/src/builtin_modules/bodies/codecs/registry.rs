@@ -12,9 +12,7 @@ use indexmap::IndexMap;
 
 use crate::builtin_modules::macros::link_class_bases;
 use crate::error::{PyError, Result};
-use crate::interpreter::{
-    Interpreter, ProviderGenOp, ProviderIterator, is_stop_iteration_error, value_type_name_str,
-};
+use crate::interpreter::{Interpreter, ProviderGenOp, ProviderIterator, value_type_name_str};
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
 use super::support::{
@@ -272,12 +270,8 @@ fn advance_iter_codec(
 
     let method_name = if is_encode { "encode" } else { "decode" };
     loop {
-        match call_pos(
-            interp,
-            Value::builtin_function("next"),
-            std::slice::from_ref(&iter_obj),
-        ) {
-            Ok(item) => {
+        match interp.try_call_next(&iter_obj) {
+            Ok(Some(item)) => {
                 let output = match call_method(interp, &codec_inst, method_name, &[item]) {
                     Ok(v) => v,
                     Err(e) => {
@@ -291,7 +285,7 @@ fn advance_iter_codec(
                     return Ok(Some(output));
                 }
             }
-            Err(e) if is_stop_iteration_error(&e) => {
+            Ok(None) => {
                 if let Some(st) = state_rc.borrow_mut().downcast_mut::<IterCodecState>() {
                     st.phase = IterCodecPhase::Done;
                 }

@@ -567,6 +567,7 @@ impl Interpreter {
         }
 
         let inject = pyrust_core::py_err!("GeneratorExit", String::new());
+        let saved = pyrust_core::take_captured_error_frames();
         match self.resume_generator_with_exc(frame, Some(inject), Value::none()) {
             // Generator yielded again instead of returning/re-raising — that's
             // an error in CPython.  Like CPython (`gen_close`), the frame stays
@@ -574,6 +575,9 @@ impl Interpreter {
             // `GeneratorExit` there again, so enclosing `finally` blocks still
             // run (#3357).  The message names the frame's kind.
             Ok(_yielded) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
                 let kind = if frame.is_async_generator() {
                     "async generator"
                 } else if frame.is_coroutine {
@@ -584,10 +588,16 @@ impl Interpreter {
                 Err(pyrust_core::runtime_err!("{kind} ignored GeneratorExit"))
             }
             // Generator returned normally (StopIteration synthesised).
-            Err(ref e) if is_stop_iteration_error(e) => Ok(Value::none()),
+            Err(ref e) if is_stop_iteration_error(e) => {
+                pyrust_core::restore_captured_error_frames(saved);
+                Ok(Value::none())
+            }
             // Generator re-raised GeneratorExit — that's the expected close
             // behaviour, swallow it.  Subclasses are equally valid.
-            Err(ref e) if e.class_name_is("GeneratorExit") => Ok(Value::none()),
+            Err(ref e) if e.class_name_is("GeneratorExit") => {
+                pyrust_core::restore_captured_error_frames(saved);
+                Ok(Value::none())
+            }
             Err(e) => Err(e),
         }
     }

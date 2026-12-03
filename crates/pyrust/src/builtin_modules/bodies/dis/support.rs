@@ -11,8 +11,7 @@ use crate::ast::BinaryOp;
 use crate::builtin_modules::json::args::{Bound, Sig, bind};
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, builtin_data_backing, is_stop_iteration_error, make_iterator,
-    value_type_name_str,
+    ExpandedCallArg, Interpreter, builtin_data_backing, make_iterator, value_type_name_str,
 };
 use crate::value::{InstanceAttrs, PyClass, PyInstance, PyModule, Value, ValueKind};
 
@@ -224,11 +223,7 @@ impl PyIter {
 
     /// `next(it)`, `None` at exhaustion.
     pub(super) fn next(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
-        match interp.call_next(&self.0, None) {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if is_stop_iteration_error(&err) => Ok(None),
-            Err(err) => Err(err),
-        }
+        interp.try_call_next(&self.0)
     }
 }
 

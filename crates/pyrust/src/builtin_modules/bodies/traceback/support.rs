@@ -333,19 +333,7 @@ impl PyIter {
     /// `__next__` raised is handled here (the source's `for` loop), so the
     /// traceback frames it captured while unwinding are dropped.
     pub(crate) fn next(&self, interp: &mut Interpreter) -> Result<Option<Value>> {
-        let saved = (pyrust_core::captured_error_frames_len() > 0)
-            .then(pyrust_core::clone_captured_error_frames);
-        match interp.call_next(&self.0, None) {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if is_stop_iteration_error(&err) => {
-                pyrust_core::reset_captured_error_frames();
-                for frame in saved.into_iter().flatten().rev() {
-                    pyrust_core::record_traceback_frame(frame);
-                }
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+        interp.try_call_next(&self.0)
     }
 
     pub(crate) fn value(&self) -> &Value {
@@ -718,8 +706,12 @@ fn generator_op<T: GenBody>(
                     return Err(err);
                 }
             };
+            let saved = pyrust_core::take_captured_error_frames();
             match call(interp, thrower, &[exc]) {
                 Ok(value) => {
+                    if saved.is_some() {
+                        pyrust_core::restore_captured_error_frames(saved);
+                    }
                     if let Some(slot) = body.delegate() {
                         *slot = Some(sub);
                     }
@@ -727,7 +719,10 @@ fn generator_op<T: GenBody>(
                     Ok(Some(value))
                 }
                 // The subiterator finished: the `yield from` completes.
-                Err(stop) if is_stop_iteration_error(&stop) => run(interp, state_rc, body),
+                Err(stop) if is_stop_iteration_error(&stop) => {
+                    pyrust_core::restore_captured_error_frames(saved);
+                    run(interp, state_rc, body)
+                }
                 Err(other) => {
                     put_body(state_rc, body, true);
                     Err(other)

@@ -143,12 +143,7 @@ impl Interpreter {
                     // eager snapshot made the whole argument atomic and could
                     // not make progress on an unbounded source.
                     let iterator = make_iterator(self, &arg)?;
-                    loop {
-                        let item = match self.call_next(&iterator, None) {
-                            Ok(item) => item,
-                            Err(ref error) if is_stop_iteration_error(error) => break,
-                            Err(error) => return Err(error),
-                        };
+                    while let Some(item) = self.try_call_next(&iterator)? {
                         self.set_insert_value(&receiver, item)?;
                     }
                 }

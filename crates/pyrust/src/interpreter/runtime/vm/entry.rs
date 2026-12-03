@@ -139,12 +139,16 @@ impl Interpreter {
             let iter_val = frame.regs[iter_reg as usize].clone();
             let previous_env = std::mem::replace(&mut self.env, Rc::clone(&frame.function.env));
             self.push_generator_frame_view(frame);
+            let saved_frames = pyrust_core::take_captured_error_frames();
             let forward_result = self.yield_from_throw_forward(&iter_val, exc.clone());
             self.sync_top_generator_frame_cache_if_present();
             self.vm_frame_views.pop();
             self.env = previous_env;
             match forward_result {
                 Ok(yielded) => {
+                    if saved_frames.is_some() {
+                        pyrust_core::restore_captured_error_frames(saved_frames);
+                    }
                     // Sub-iterator caught the exception and yielded: yield this value
                     // to the outer caller, remaining suspended at YieldFrom.
                     frame.regs[sent_reg as usize] = Value::none();
@@ -155,6 +159,7 @@ impl Interpreter {
                     // Extract the return value and store in result_reg, then let
                     // the generator body continue after the YieldFrom.
                     let stop_val = extract_stop_iteration_value(e);
+                    pyrust_core::restore_captured_error_frames(saved_frames);
                     frame.regs[result_reg as usize] = stop_val.unwrap_or_else(Value::none);
                     // Advance past the YieldFrom instruction so the VM resumes
                     // at the instruction after it.
