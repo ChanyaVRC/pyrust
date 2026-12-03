@@ -11,8 +11,9 @@ use crate::interpreter::{ExpandedCallArg, Interpreter, NativeIterFrame};
 use crate::value::{Value, ValueKind};
 
 use super::class_registry::{
-    PathFlavor, expect_self, flavor_for_instance, get_path, is_path_instance,
-    make_parents_instance, make_path_result,
+    PathFlavor, call_with_segments, derive_path, derives_natively, expect_self,
+    flavor_for_instance, get_path, is_path_instance, is_type_error, make_parents_instance,
+    make_path_result,
 };
 
 /// Parsed lexical components of a path for either POSIX or Windows flavor.
@@ -40,12 +41,24 @@ impl ParsedPath {
             PathFlavor::Posix => "/",
             PathFlavor::Windows => "\\",
         };
-        if self.drive.is_empty() && self.root.is_empty() && self.tail.is_empty() {
-            ".".to_string()
-        } else {
-            format!("{}{}{}", self.drive, self.root, self.tail.join(sep))
+        if self.drive.is_empty() && self.root.is_empty() {
+            // `_format_parsed_parts`: a relative first component that reads
+            // as a drive (`with_name('C:b')`) is kept relative with `.\`.
+            return match self.tail.first() {
+                None => ".".to_string(),
+                Some(first) if flavor == PathFlavor::Windows && has_drive(first) => {
+                    format!(".{sep}{}", self.tail.join(sep))
+                }
+                Some(_) => self.tail.join(sep),
+            };
         }
+        format!("{}{}{}", self.drive, self.root, self.tail.join(sep))
     }
+}
+
+/// Whether `ntpath.splitdrive(component)` yields a drive.
+fn has_drive(component: &str) -> bool {
+    crate::builtin_modules::ntpath::ops::nt_splitroot_offsets(component).0 > 0
 }
 
 /// `(drive, root, tail)` of the separator-normalised Windows path `p`.
@@ -85,7 +98,17 @@ pub(super) fn parse_path(path: &str, flavor: PathFlavor) -> ParsedPath {
             }
         }
         PathFlavor::Windows => {
-            let (drive, root, rest) = win_splitroot(path);
+            let (drive, mut root, rest) = win_splitroot(path);
+            if root.is_empty() && drive.starts_with('\\') && !drive.ends_with('\\') {
+                // `_parse_path`: `\\server\share` and `\\?\UNC\server\share`
+                // are anchored at the share root even without a trailing `\`.
+                let drive_parts = drive.split('\\').count();
+                let host = drive.split('\\').nth(2).unwrap_or("");
+                if (drive_parts == 4 && !matches!(host, "" | "?" | "." | "?.")) || drive_parts == 6
+                {
+                    root.push('\\');
+                }
+            }
             let tail = rest
                 .split('\\')
                 .filter(|part| !part.is_empty() && *part != ".")
@@ -241,6 +264,15 @@ pub(super) fn path_truediv(
         ));
     }
     let inst = expect_self(args, fn_name)?;
+    if !derives_natively(&Rc::clone(&inst.borrow().class)) {
+        // `try: return self.joinpath(key) except TypeError: return NotImplemented`
+        let joinpath = interp.get_attr(&args[0].value, "joinpath")?;
+        let call_args = [ExpandedCallArg {
+            name: None,
+            value: args[1].value.clone(),
+        }];
+        return not_implemented_on_type_error(interp.call_function_expanded(joinpath, &call_args));
+    }
     let flavor = flavor_for_instance(&inst);
     let lhs = get_path(&inst, fn_name)?;
     let rhs = match extract_path_segment_opt(interp, &args[1].value, fn_name)? {
@@ -263,6 +295,14 @@ pub(super) fn path_rtruediv(
         ));
     }
     let inst = expect_self(args, fn_name)?;
+    if !derives_natively(&Rc::clone(&inst.borrow().class)) {
+        // `try: return self.with_segments(key, self) except TypeError: ...`
+        return not_implemented_on_type_error(call_with_segments(
+            interp,
+            &inst,
+            vec![args[1].value.clone(), args[0].value.clone()],
+        ));
+    }
     let flavor = flavor_for_instance(&inst);
     let rhs = get_path(&inst, fn_name)?;
     let lhs = match extract_path_segment_opt(interp, &args[1].value, fn_name)? {
@@ -271,6 +311,14 @@ pub(super) fn path_rtruediv(
     };
     let joined = join_segments(&[lhs, rhs], flavor);
     Ok(make_path_result(&inst, &joined))
+}
+
+/// `except TypeError: return NotImplemented` around a derived-path call.
+fn not_implemented_on_type_error(result: Result<Value>) -> Result<Value> {
+    match result {
+        Err(error) if is_type_error(&error) => Ok(Value::not_implemented()),
+        other => other,
+    }
 }
 
 fn extract_path_segment_opt(
@@ -301,6 +349,10 @@ pub(super) fn path_joinpath(
     fn_name: &str,
 ) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
+    if !derives_natively(&Rc::clone(&inst.borrow().class)) {
+        let segments = args.iter().map(|arg| arg.value.clone()).collect();
+        return call_with_segments(interp, &inst, segments);
+    }
     let flavor = flavor_for_instance(&inst);
     let mut segments = Vec::with_capacity(args.len());
     segments.push(get_path(&inst, fn_name)?);
@@ -347,24 +399,33 @@ pub(super) fn path_name(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value
     ))
 }
 
-pub(super) fn path_parent(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_parent(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let flavor = flavor_for_instance(&inst);
     let mut parsed = parse_path(&get_path(&inst, fn_name)?, flavor);
-    if !parsed.tail.is_empty() {
-        parsed.tail.pop();
+    if parsed.tail.pop().is_none() {
+        // A path without a name is its own parent.
+        return Ok(args[0].value.clone());
     }
-    Ok(make_path_result(&inst, &parsed.format(flavor)))
+    derive_path(interp, &inst, &parsed.format(flavor))
 }
 
-pub(super) fn path_parents(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_parents(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let flavor = flavor_for_instance(&inst);
     let mut parsed = parse_path(&get_path(&inst, fn_name)?, flavor);
     let mut parents = Vec::with_capacity(parsed.tail.len());
     while !parsed.tail.is_empty() {
         parsed.tail.pop();
-        parents.push(make_path_result(&inst, &parsed.format(flavor)));
+        parents.push(derive_path(interp, &inst, &parsed.format(flavor))?);
     }
     Ok(make_parents_instance(&inst, parents))
 }
@@ -449,17 +510,109 @@ pub(super) fn path_is_absolute(args: &[ExpandedCallArg], fn_name: &str) -> Resul
     Ok(Value::bool_(parsed.is_absolute(flavor)))
 }
 
+/// Whether the upper-cased `name` is one of `pathlib._WIN_RESERVED_NAMES`:
+/// `CON PRN AUX NUL CONIN$ CONOUT$` and `COM`/`LPT` plus `1`-`9`, `¹`, `²`, `³`.
+fn is_win_reserved_name(name: &str) -> bool {
+    if matches!(name, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    name.strip_prefix("COM")
+        .or_else(|| name.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+}
+
+/// Reject extra arguments to a zero-argument method the way CPython does.
+pub(super) fn expect_no_args(args: &[ExpandedCallArg], qualname: &str) -> Result<()> {
+    if let Some(keyword) = args.iter().skip(1).find_map(|arg| arg.name.as_deref()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!("{qualname}() got an unexpected keyword argument '{keyword}'"),
+        ));
+    }
+    if args.len() > 1 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "{qualname}() takes 1 positional argument but {} were given",
+                args.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `PurePath.is_reserved()`: always false for POSIX; for Windows the last
+/// component up to its first `.` or `:`, without trailing spaces, names a
+/// device. UNC paths are never reserved.
+pub(super) fn path_is_reserved(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    expect_no_args(args, "PurePath.is_reserved")?;
+    let inst = expect_self(args, fn_name)?;
+    let flavor = flavor_for_instance(&inst);
+    if flavor == PathFlavor::Posix {
+        return Ok(Value::bool_(false));
+    }
+    let parsed = parse_path(&get_path(&inst, fn_name)?, flavor);
+    let Some(last) = parsed.tail.last() else {
+        return Ok(Value::bool_(false));
+    };
+    if parsed.drive.starts_with("\\\\") {
+        return Ok(Value::bool_(false));
+    }
+    let stem = last.split('.').next().unwrap_or("");
+    let stem = stem.split(':').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_uppercase();
+    Ok(Value::bool_(is_win_reserved_name(&upper)))
+}
+
+/// `PurePath.with_segments(*pathsegments)`: `type(self)(*pathsegments)`.
+pub(super) fn path_with_segments(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    if let Some(keyword) = args.iter().skip(1).find_map(|arg| arg.name.as_deref()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!("PurePath.with_segments() got an unexpected keyword argument '{keyword}'"),
+        ));
+    }
+    let class = Value::py_class(Rc::clone(&inst.borrow().class));
+    interp.call_function_expanded(class, &args[1..])
+}
+
+/// CPython 3.12's `with_name` rule: only an empty name, `.`, or a separator
+/// is rejected (`..`, and on Windows a colon as in `b:c`, are accepted).
 fn is_invalid_name(name: &str, flavor: PathFlavor) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." {
         return true;
     }
     match flavor {
         PathFlavor::Posix => name.contains('/'),
-        PathFlavor::Windows => name.contains('/') || name.contains('\\') || name.contains(':'),
+        PathFlavor::Windows => name.contains('/') || name.contains('\\'),
     }
 }
 
-pub(super) fn path_with_name(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_with_name(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     if args.len() != 2 {
         return Err(PyError::named(
             "TypeError",
@@ -486,16 +639,17 @@ pub(super) fn path_with_name(args: &[ExpandedCallArg], fn_name: &str) -> Result<
         return Err(empty_name_error(&inst, &path));
     }
     if is_invalid_name(&name, flavor) {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Invalid name '{name}'"),
-        ));
+        return Err(invalid_text_error("name", &name));
     }
     *parsed.tail.last_mut().unwrap() = name;
-    Ok(make_path_result(&inst, &parsed.format(flavor)))
+    derive_path(interp, &inst, &parsed.format(flavor))
 }
 
-pub(super) fn path_with_stem(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_with_stem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     if args.len() != 2 {
         return Err(PyError::named(
             "TypeError",
@@ -524,16 +678,17 @@ pub(super) fn path_with_stem(args: &[ExpandedCallArg], fn_name: &str) -> Result<
     let suf = compute_suffix(cur_name).to_string();
     let new_name = format!("{new_stem}{suf}");
     if is_invalid_name(&new_name, flavor) {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Invalid name '{new_name}'"),
-        ));
+        return Err(invalid_text_error("name", &new_name));
     }
     *parsed.tail.last_mut().unwrap() = new_name;
-    Ok(make_path_result(&inst, &parsed.format(flavor)))
+    derive_path(interp, &inst, &parsed.format(flavor))
 }
 
-pub(super) fn path_with_suffix(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_with_suffix(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     if args.len() != 2 {
         return Err(PyError::named(
             "TypeError",
@@ -560,10 +715,7 @@ pub(super) fn path_with_suffix(args: &[ExpandedCallArg], fn_name: &str) -> Resul
     };
     if !new_suffix.is_empty() && (!new_suffix.starts_with('.') || new_suffix == "." || has_bad_sep)
     {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Invalid suffix '{new_suffix}'"),
-        ));
+        return Err(invalid_text_error("suffix", &new_suffix));
     }
     let path = get_path(&inst, fn_name)?;
     let mut parsed = parse_path(&path, flavor);
@@ -572,7 +724,7 @@ pub(super) fn path_with_suffix(args: &[ExpandedCallArg], fn_name: &str) -> Resul
     };
     let new_name = format!("{}{new_suffix}", compute_stem(cur_name));
     *parsed.tail.last_mut().unwrap() = new_name;
-    Ok(make_path_result(&inst, &parsed.format(flavor)))
+    derive_path(interp, &inst, &parsed.format(flavor))
 }
 
 fn parts_equal(a: &str, b: &str, flavor: PathFlavor) -> bool {
@@ -591,12 +743,12 @@ pub(super) fn path_relative_to(
     let flavor = flavor_for_instance(&inst);
     let self_path = get_path(&inst, fn_name)?;
 
-    let mut other_segments: Vec<String> = Vec::new();
+    let mut other_values: Vec<Value> = Vec::new();
     let mut walk_up = false;
     let mut seen_walk_up = false;
     for arg in args.iter().skip(1) {
         match arg.name.as_deref() {
-            None => other_segments.push(extract_path_segment(interp, &arg.value, fn_name)?),
+            None => other_values.push(arg.value.clone()),
             Some("walk_up") => {
                 if seen_walk_up {
                     return Err(PyError::named(
@@ -615,14 +767,15 @@ pub(super) fn path_relative_to(
             }
         }
     }
-    if other_segments.is_empty() {
+    if other_values.is_empty() {
         return Err(PyError::named(
             "TypeError",
             format!("{fn_name}() missing 1 required positional argument: 'other'"),
         ));
     }
 
-    let other_path = join_segments(&other_segments, flavor);
+    let native = derives_natively(&Rc::clone(&inst.borrow().class));
+    let other_path = other_path_text(interp, &inst, other_values, native, fn_name)?;
     let p_self = parse_path(&self_path, flavor);
     let p_other = parse_path(&other_path, flavor);
 
@@ -654,12 +807,8 @@ pub(super) fn path_relative_to(
                 format!("'{self_path}' is not in the subpath of '{other_path}'"),
             ));
         }
-        let rel = ParsedPath {
-            drive: String::new(),
-            root: String::new(),
-            tail: p_self.tail[p_other.tail.len()..].to_vec(),
-        };
-        return Ok(make_path_result(&inst, &rel.format(flavor)));
+        let tail = p_self.tail[p_other.tail.len()..].to_vec();
+        return relative_result(interp, &inst, tail, flavor, native);
     }
 
     // walk_up=True: walk up via `..` from common prefix.
@@ -677,12 +826,43 @@ pub(super) fn path_relative_to(
     }
     let mut rel_tail: Vec<String> = vec!["..".to_string(); p_other.tail.len() - common];
     rel_tail.extend_from_slice(&p_self.tail[common..]);
-    let rel = ParsedPath {
-        drive: String::new(),
-        root: String::new(),
-        tail: rel_tail,
-    };
-    Ok(make_path_result(&inst, &rel.format(flavor)))
+    relative_result(interp, &inst, rel_tail, flavor, native)
+}
+
+/// The text of `self.with_segments(other, ...)`: the segments joined directly
+/// for native derivation, or the path an overriding `with_segments` returns.
+fn other_path_text(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<crate::value::PyInstance>>,
+    others: Vec<Value>,
+    native: bool,
+    fn_name: &str,
+) -> Result<String> {
+    if native {
+        let segments = others
+            .iter()
+            .map(|value| extract_path_segment(interp, value, fn_name))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(join_segments(&segments, flavor_for_instance(inst)));
+    }
+    let other = call_with_segments(interp, inst, others)?;
+    extract_path_segment(interp, &other, fn_name)
+}
+
+/// `self.with_segments(*parts)` for the components left by `relative_to`.
+fn relative_result(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<crate::value::PyInstance>>,
+    tail: Vec<String>,
+    flavor: PathFlavor,
+    native: bool,
+) -> Result<Value> {
+    if native {
+        // `with_segments(*parts)` re-parses the parts, so a component that
+        // reads as a drive (`C:b`) becomes one.
+        return Ok(make_path_result(inst, &join_segments(&tail, flavor)));
+    }
+    call_with_segments(interp, inst, tail.into_iter().map(Value::string).collect())
 }
 
 pub(super) fn path_is_relative_to(
@@ -694,7 +874,7 @@ pub(super) fn path_is_relative_to(
     let flavor = flavor_for_instance(&inst);
     let self_path = get_path(&inst, fn_name)?;
 
-    let mut other_segments: Vec<String> = Vec::new();
+    let mut other_values: Vec<Value> = Vec::new();
     for arg in args.iter().skip(1) {
         if arg.name.is_some() {
             return Err(PyError::named(
@@ -702,16 +882,17 @@ pub(super) fn path_is_relative_to(
                 format!("{fn_name}() takes no keyword arguments"),
             ));
         }
-        other_segments.push(extract_path_segment(interp, &arg.value, fn_name)?);
+        other_values.push(arg.value.clone());
     }
-    if other_segments.is_empty() {
+    if other_values.is_empty() {
         return Err(PyError::named(
             "TypeError",
             format!("{fn_name}() missing 1 required positional argument: 'other'"),
         ));
     }
 
-    let other_path = join_segments(&other_segments, flavor);
+    let native = derives_natively(&Rc::clone(&inst.borrow().class));
+    let other_path = other_path_text(interp, &inst, other_values, native, fn_name)?;
     let p_self = parse_path(&self_path, flavor);
     let p_other = parse_path(&other_path, flavor);
 
@@ -921,11 +1102,18 @@ fn char_class_matches(class: &[u8], character: u8) -> bool {
     if negated { !matched } else { matched }
 }
 
-fn empty_name_error(inst: &Rc<RefCell<crate::value::PyInstance>>, path: &str) -> PyError {
-    let class_name = inst.borrow().class.borrow().name.clone();
+fn empty_name_error(inst: &Rc<RefCell<crate::value::PyInstance>>, _path: &str) -> PyError {
+    match super::presentation::repr_text(inst, "pathlib.PurePath") {
+        Ok(repr) => PyError::named("ValueError", format!("{repr} has an empty name")),
+        Err(error) => error,
+    }
+}
+
+/// `ValueError("Invalid <what> %r" % value)`.
+fn invalid_text_error(what: &str, value: &str) -> PyError {
     PyError::named(
         "ValueError",
-        format!("{class_name}('{path}') has an empty name"),
+        format!("Invalid {what} {}", Value::string(value).repr_raw()),
     )
 }
 

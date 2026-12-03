@@ -3,14 +3,14 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::error::Result;
-use crate::interpreter::ExpandedCallArg;
+use crate::error::{PyError, Result};
+use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
 use crate::value::{Value, ValueKind};
 
 use super::class_registry::{
     PathFlavor, expect_self, flavor_for_instance, get_path, is_path_instance,
 };
-use super::lexical::parse_path;
+use super::lexical::{expect_no_args, parse_path};
 
 /// FNV-1a hash of a string, matching `PyKey::Str`'s hash algorithm.
 fn fnv1a_hash(value: &str) -> i64 {
@@ -46,24 +46,30 @@ pub(super) fn path_str(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
     Ok(Value::string(path))
 }
 
-pub(super) fn path_repr(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    let inst = expect_self(args, fn_name)?;
-    let flavor = flavor_for_instance(&inst);
-    let path = get_path(&inst, fn_name)?;
+/// `PurePath.__repr__`: `ClassName(<repr of as_posix()>)`.
+pub(super) fn repr_text(
+    inst: &std::rc::Rc<std::cell::RefCell<crate::value::PyInstance>>,
+    fn_name: &str,
+) -> Result<String> {
+    let flavor = flavor_for_instance(inst);
+    let path = get_path(inst, fn_name)?;
     // CPython uses `as_posix()` inside `PurePath.__repr__` (so Windows paths
     // render with forward slashes inside `PureWindowsPath('C:/a/b')`).
     let display = match flavor {
         PathFlavor::Posix => path,
         PathFlavor::Windows => path.replace('\\', "/"),
     };
-    let escaped = display
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
-        .replace('\r', "\\r")
-        .replace('\'', "\\'");
     let class_name = inst.borrow().class.borrow().name.clone();
-    Ok(Value::string(format!("{class_name}('{escaped}')")))
+    // `repr_raw` on a plain `str` is the exact `str.__repr__`.
+    Ok(format!(
+        "{class_name}({})",
+        Value::string(display).repr_raw()
+    ))
+}
+
+pub(super) fn path_repr(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    Ok(Value::string(repr_text(&inst, fn_name)?))
 }
 
 pub(super) fn path_eq(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -162,4 +168,147 @@ pub(super) fn path_fspath(args: &[ExpandedCallArg], fn_name: &str) -> Result<Val
     let inst = expect_self(args, fn_name)?;
     let path = get_path(&inst, fn_name)?;
     Ok(Value::string(path))
+}
+
+/// `os.fsencode(path)`: UTF-8 with `surrogatepass` on Windows and
+/// `surrogateescape` elsewhere.
+fn fsencode_path(path: &str) -> Result<Vec<u8>> {
+    let errors = if cfg!(windows) {
+        "surrogatepass"
+    } else {
+        "surrogateescape"
+    };
+    match pyrust_builtins::string::encode_str_to_bytes(path, "utf-8", errors)?.kind() {
+        ValueKind::Bytes(bytes) => Ok(bytes.as_slice().to_vec()),
+        _ => Err(PyError::runtime(
+            "internal: fsencode did not produce bytes".to_string(),
+        )),
+    }
+}
+
+/// `PurePath.__bytes__()`: `os.fsencode(self)`.
+pub(super) fn path_bytes(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    expect_no_args(args, "PurePath.__bytes__")?;
+    let inst = expect_self(args, fn_name)?;
+    Ok(Value::bytes(fsencode_path(&get_path(&inst, fn_name)?)?))
+}
+
+/// `urllib.parse.quote_from_bytes(data)` with the default `safe='/'`.
+fn quote_path_bytes(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    for &byte in data {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `PurePath.as_uri()`.
+pub(super) fn path_as_uri(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    expect_no_args(args, "PurePath.as_uri")?;
+    let inst = expect_self(args, fn_name)?;
+    let flavor = flavor_for_instance(&inst);
+    let path = get_path(&inst, fn_name)?;
+    let parsed = parse_path(&path, flavor);
+    if !parsed.is_absolute(flavor) {
+        return Err(PyError::named(
+            "ValueError",
+            "relative path can't be expressed as a file URI".to_string(),
+        ));
+    }
+    let (prefix, text) = if parsed.drive.starts_with("\\\\") {
+        // A network drive: `file://host/share/a/b`.
+        ("file:".to_string(), path.replace('\\', "/"))
+    } else if !parsed.drive.is_empty() {
+        // A local drive: `file:///c:/a/b`.
+        (
+            format!("file:///{}", parsed.drive),
+            path.replace('\\', "/")[parsed.drive.len()..].to_string(),
+        )
+    } else {
+        ("file://".to_string(), path)
+    };
+    let quoted = quote_path_bytes(&fsencode_path(&text)?);
+    Ok(Value::string(format!("{prefix}{quoted}")))
+}
+
+/// `Path.__enter__()`: a deprecated no-op that returns `self`.
+pub(super) fn path_enter(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    expect_no_args(args, "Path.__enter__")?;
+    expect_self(args, fn_name)?;
+    let warnings = interp.load_module("warnings")?;
+    let warn = interp.get_attr(&warnings, "warn")?;
+    let category = lookup_exc_class("DeprecationWarning")
+        .map(Value::py_class)
+        .ok_or_else(|| PyError::runtime("DeprecationWarning is missing".to_string()))?;
+    let message = "pathlib.Path.__enter__() is deprecated and scheduled for removal in \
+                   Python 3.13; Path objects as a context manager is a no-op";
+    // Native functions push no Python frame, so stacklevel=1 targets the
+    // `with` statement that CPython's stacklevel=2 reports.
+    let call_args = [
+        ExpandedCallArg {
+            name: None,
+            value: Value::string(message),
+        },
+        ExpandedCallArg {
+            name: None,
+            value: category,
+        },
+        ExpandedCallArg {
+            name: Some("stacklevel".to_string()),
+            value: Value::int(1),
+        },
+    ];
+    interp.call_function_expanded(warn, &call_args)?;
+    Ok(args[0].value.clone())
+}
+
+/// `Path.__exit__(self, t, v, tb)`: a no-op.
+pub(super) fn path_exit(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    expect_self(args, fn_name)?;
+    if let Some(keyword) = args.iter().skip(1).find_map(|arg| arg.name.as_deref()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!("Path.__exit__() got an unexpected keyword argument '{keyword}'"),
+        ));
+    }
+    const PARAMS: [&str; 3] = ["'t'", "'v'", "'tb'"];
+    let given = args.len() - 1;
+    if given < 3 {
+        let missing = &PARAMS[given..];
+        let list = match missing {
+            [only] => (*only).to_string(),
+            [first, last] => format!("{first} and {last}"),
+            _ => format!("{}, {}, and {}", missing[0], missing[1], missing[2]),
+        };
+        let noun = if missing.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "Path.__exit__() missing {} required positional {noun}: {list}",
+                missing.len()
+            ),
+        ));
+    }
+    if given > 3 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "Path.__exit__() takes 4 positional arguments but {} were given",
+                args.len()
+            ),
+        ));
+    }
+    Ok(Value::none())
 }

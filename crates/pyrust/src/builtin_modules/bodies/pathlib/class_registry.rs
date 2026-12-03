@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 use indexmap::IndexMap;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter, class_is_subclass_of};
+use crate::interpreter::{ExpandedCallArg, Interpreter, class_is_subclass_of, lookup_class_attr};
 use crate::value::{InstanceAttrs, PyClass, PyInstance, Value, ValueKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +48,10 @@ const PURE_PATH_METHODS: &[(&str, &str)] = &[
     ("as_posix", "pathlib.PurePath.as_posix"),
     ("joinpath", "pathlib.PurePath.joinpath"),
     ("is_absolute", "pathlib.PurePath.is_absolute"),
+    ("is_reserved", "pathlib.PurePath.is_reserved"),
+    ("as_uri", "pathlib.PurePath.as_uri"),
+    ("__bytes__", "pathlib.PurePath.__bytes__"),
+    ("with_segments", "pathlib.PurePath.with_segments"),
     ("with_name", "pathlib.PurePath.with_name"),
     ("with_stem", "pathlib.PurePath.with_stem"),
     ("with_suffix", "pathlib.PurePath.with_suffix"),
@@ -72,6 +76,8 @@ const PURE_PATH_PROPERTIES: &[(&str, &str)] = &[
 
 /// Filesystem methods installed on `Path` (NOT on `PurePath`).
 const PATH_METHODS: &[(&str, &str)] = &[
+    ("__enter__", "pathlib.Path.__enter__"),
+    ("__exit__", "pathlib.Path.__exit__"),
     ("exists", "pathlib.Path.exists"),
     ("is_file", "pathlib.Path.is_file"),
     ("is_dir", "pathlib.Path.is_dir"),
@@ -419,6 +425,123 @@ pub(super) fn make_path_instance_for_class(class: Rc<RefCell<PyClass>>, path: &s
 /// Derived path operations preserve the receiver's concrete subclass.
 pub(super) fn make_path_result(inst: &Rc<RefCell<PyInstance>>, path: &str) -> Value {
     make_path_instance_for_class(Rc::clone(&inst.borrow().class), path)
+}
+
+/// The construction hooks CPython's derived-path operations go through:
+/// `with_segments` builds `type(self)(*segments)`, which runs `__new__` and
+/// `__init__`. While all three are the native `PurePath` ones, a derived path
+/// can be allocated directly.
+const DERIVATION_HOOKS: [(&str, &str); 3] = [
+    ("with_segments", "pathlib.PurePath.with_segments"),
+    ("__init__", "pathlib.PurePath.__init__"),
+    ("__new__", "pathlib.PurePath.__new__"),
+];
+
+fn is_native_hook(value: Option<&Value>, native: &str) -> bool {
+    matches!(
+        value.map(Value::kind),
+        Some(ValueKind::BuiltinFunction(name)) if name == native
+    )
+}
+
+/// Whether derived paths of `class` may skip `with_segments`: no class in its
+/// MRO overrides `with_segments`, `__init__` or `__new__`.
+///
+/// The six canonical classes are checked by walking only their own chain; any
+/// other class pays a regular MRO lookup.
+pub(super) fn derives_natively(class: &Rc<RefCell<PyClass>>) -> bool {
+    let chain = PATH_CLASS_GENERATIONS.with(|gens| {
+        gens.borrow().iter().rev().find_map(|generation| {
+            let live = generation.upgrade()?;
+            let is = |candidate: &Rc<RefCell<PyClass>>| Rc::ptr_eq(class, candidate);
+            if is(&live.pure_path) {
+                Some(vec![live.pure_path])
+            } else if is(&live.pure_posix) {
+                Some(vec![live.pure_posix, live.pure_path])
+            } else if is(&live.pure_windows) {
+                Some(vec![live.pure_windows, live.pure_path])
+            } else if is(&live.path) {
+                Some(vec![live.path, live.pure_path])
+            } else if is(&live.posix) {
+                Some(vec![live.posix, live.path, live.pure_posix, live.pure_path])
+            } else if is(&live.windows) {
+                Some(vec![
+                    live.windows,
+                    live.path,
+                    live.pure_windows,
+                    live.pure_path,
+                ])
+            } else {
+                None
+            }
+        })
+    });
+    match chain {
+        Some(mut chain) => {
+            let root = chain.pop();
+            let derived_free = chain.iter().all(|cls| {
+                let cls = cls.borrow();
+                DERIVATION_HOOKS
+                    .iter()
+                    .all(|(name, _)| !cls.attrs.contains_key(*name))
+            });
+            derived_free
+                && root.is_some_and(|root| {
+                    let root = root.borrow();
+                    DERIVATION_HOOKS
+                        .iter()
+                        .all(|(name, native)| is_native_hook(root.attrs.get(*name), native))
+                })
+        }
+        None => DERIVATION_HOOKS
+            .iter()
+            .all(|(name, native)| is_native_hook(lookup_class_attr(class, name).as_ref(), native)),
+    }
+}
+
+/// `self.with_segments(*segments)` through normal attribute lookup, so a
+/// subclass override (or an instance attribute) receives the call.
+pub(super) fn call_with_segments(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<PyInstance>>,
+    segments: Vec<Value>,
+) -> Result<Value> {
+    let method = interp.get_attr(&Value::py_instance(Rc::clone(inst)), "with_segments")?;
+    let call_args: Vec<ExpandedCallArg> = segments
+        .into_iter()
+        .map(|value| ExpandedCallArg { name: None, value })
+        .collect();
+    interp.call_function_expanded(method, &call_args)
+}
+
+/// A derived path whose normalized string is `path`
+/// (`PurePath._from_parsed_parts`): allocated directly while the receiver
+/// uses the native construction hooks, otherwise `self.with_segments(path)`.
+pub(super) fn derive_path(
+    interp: &mut Interpreter,
+    inst: &Rc<RefCell<PyInstance>>,
+    path: &str,
+) -> Result<Value> {
+    let class = Rc::clone(&inst.borrow().class);
+    if derives_natively(&class) {
+        return Ok(make_path_instance_for_class(class, path));
+    }
+    call_with_segments(interp, inst, vec![Value::string(path)])
+}
+
+/// Whether `err` is a `TypeError` (or a subclass), however it was raised.
+pub(super) fn is_type_error(err: &PyError) -> bool {
+    use crate::interpreter::class_is_builtin_exception_subclass as is_subclass;
+    match err.kind() {
+        pyrust_core::PyErrorKind::Named(cls, _) => cls.as_ref() == "TypeError",
+        pyrust_core::PyErrorKind::Class(cls, _) => is_subclass(cls, "TypeError"),
+        pyrust_core::PyErrorKind::Raised(exc) => match exc.kind() {
+            ValueKind::PyInstance(inst) => is_subclass(&inst.borrow().class, "TypeError"),
+            ValueKind::PyClass(cls) => is_subclass(cls, "TypeError"),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Construct a `_PathParents` sequence instance holding precomputed parents.
