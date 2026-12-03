@@ -803,7 +803,10 @@ fn finish_cli_interpreter(
     if let Err(err) = result {
         // CPython prints the traceback before it runs exit callbacks and
         // finalizers, so do the same whenever either could produce output.
-        if interp.features().atexit_len() != 0 || pyrust_core::finalizers_armed() {
+        if interp.features().atexit_len() != 0
+            || pyrust_core::finalizers_armed()
+            || pyrust_core::live_finalizable_instances() != 0
+        {
             match err.kind() {
                 crate::error::PyErrorKind::Runtime(msg) => eprintln!("{msg}"),
                 other => eprintln!("{other}"),

@@ -554,6 +554,17 @@ impl Interpreter {
         }
     }
 
+    /// A generator that may need closing when dropped was created (issue
+    /// #3739): count it and poll the finalizer queue per instruction, and at
+    /// frame exits, while it is alive. `GeneratorFrame`'s `Drop` gives the
+    /// count back.
+    #[inline(never)]
+    pub(crate) fn note_finalizable_generator(&mut self) {
+        pyrust_core::note_finalizable_instance();
+        self.vm_hooks_flags |= crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED;
+        self.start_finalizer_polling();
+    }
+
     /// Call `__del__` on every instance queued by the core drop hooks.
     ///
     /// Runs until the queue is empty: a finalizer may drop further instances.
@@ -576,15 +587,30 @@ impl Interpreter {
     /// `_PyModule_ClearDict` order (names with a single leading underscore
     /// first, then the rest, each in definition order) and the finalizers that
     /// become due run after each one. Nothing happens, and no global is
-    /// touched, unless some class defined `__del__`. Afterwards finalizers are
+    /// touched, unless some class defined `__del__` or a generator that may
+    /// need closing is alive (issue #3739). Afterwards finalizers are
     /// switched off, so objects freed during process teardown stay silent.
     pub fn run_exit_finalizers(&mut self) {
-        if !pyrust_core::finalizers_armed() {
+        if !pyrust_core::finalizers_armed()
+            && pyrust_core::live_finalizable_instances() == 0
+            && !pyrust_core::has_pending_finalizers()
+        {
             return;
         }
         self.run_pending_finalizers();
         if let Ok(main_module) = self.load_module("__main__") {
             let names = self.module_global_names(&main_module);
+            // CPython 3.12 frees `__main__`'s globals as cyclic garbage, so a
+            // suspended generator bound there is finalized while every global
+            // is still bound, in creation order (issue #3739).
+            for name in &names {
+                if name.starts_with("__") {
+                    continue;
+                }
+                if let Ok(value) = self.get_attr(&main_module, name) {
+                    self.finalize_generator_at_exit(value);
+                }
+            }
             for private_pass in [true, false] {
                 for name in &names {
                     let is_dunder = name.starts_with("__");
@@ -600,6 +626,28 @@ impl Interpreter {
         self.run_pending_finalizers();
         pyrust_core::disarm_finalizers();
         self.sync_vm_hooks_flags();
+    }
+
+    /// Shutdown finalization of a generator still referenced from `__main__`
+    /// (issue #3739): when it would be finalized on drop, mark it finalized
+    /// (so the later drop stays silent) and close it — or hand it to its
+    /// async-generator finalizer hook — now.
+    fn finalize_generator_at_exit(&mut self, value: Value) {
+        let ValueKind::Generator(cell) = value.kind() else {
+            return;
+        };
+        let due = cell.try_borrow_mut().is_ok_and(|mut state| {
+            state
+                .downcast_mut::<crate::interpreter::execution::GeneratorFrame>()
+                .is_some_and(|frame| {
+                    let due = frame.needs_finalization();
+                    frame.finalized |= due;
+                    due
+                })
+        });
+        if due {
+            self.run_finalizer(value);
+        }
     }
 
     /// Names bound in `module`'s namespace, in definition order.
@@ -624,8 +672,21 @@ impl Interpreter {
 
     /// Call `instance.__del__()`, reporting an exception through
     /// `sys.unraisablehook` instead of propagating it (CPython's
-    /// `slot_tp_finalize`).
+    /// `slot_tp_finalize`). A queued generator is finalized instead
+    /// (`_PyGen_Finalize`, issue #3739).
     fn run_finalizer(&mut self, instance: Value) {
+        if matches!(instance.kind(), ValueKind::Generator(_)) {
+            let outer_frames = pyrust_core::take_captured_error_frames();
+            let outer_line = pyrust_core::get_current_vm_line();
+            let outer_pc = pyrust_core::get_current_vm_pc();
+            let outer_span = pyrust_core::get_current_vm_col_span();
+            self.finalize_dropped_generator(instance);
+            pyrust_core::restore_captured_error_frames(outer_frames);
+            pyrust_core::set_current_vm_line(outer_line);
+            pyrust_core::set_current_vm_pc(outer_pc);
+            pyrust_core::set_current_vm_col_span(outer_span);
+            return;
+        }
         let Some(class) = instance
             .as_py_instance_rc()
             .map(|rc| Rc::clone(&rc.borrow().class))

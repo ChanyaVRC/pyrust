@@ -118,6 +118,27 @@ impl Interpreter {
         let mut borrow = state_rc
             .try_borrow_mut()
             .map_err(|_| pyrust_core::value_err!("coroutine already executing"))?;
+        // An async generator's `asend()` / `athrow()` / `aclose()` awaitable
+        // is a coroutine to asyncio (it has `send` / `throw` / `close`), so a
+        // task can run one directly, e.g. the `aclose()` the asyncgen
+        // finalizer hook schedules (#3739).
+        if let Some(asend) = borrow.downcast_mut::<AsyncGenASend>() {
+            let (sent_value, enforce_running_owner) = match inject_exc {
+                Some(exc) => {
+                    asend.throw_exc = Some(exc);
+                    (Value::none(), false)
+                }
+                None => (sent_value, true),
+            };
+            drop(borrow);
+            return match self.step_async_gen_asend(&state_rc, sent_value, enforce_running_owner) {
+                Ok(v) => Ok(CoroStep::Yielded(v)),
+                Err(e) if is_stop_iteration_error(&e) => Ok(CoroStep::Returned(
+                    extract_stop_iteration_value(&e).unwrap_or_else(Value::none),
+                )),
+                Err(e) => Err(e),
+            };
+        }
         let frame = borrow
             .downcast_mut::<GeneratorFrame>()
             .ok_or_else(|| pyrust_core::type_err!("a coroutine was expected"))?;
@@ -699,6 +720,41 @@ impl Interpreter {
             }
             // Other iterator types don't have throw() support.
             _ => Err(exc),
+        }
+    }
+
+    /// `GeneratorExit` thrown into a plain generator suspended at `yield from`
+    /// (its `close()`, `throw(GeneratorExit)`, or finalization when dropped):
+    /// CPython's `_gen_throw` with `close_on_genexit` closes the sub-iterator
+    /// (`gen_close_iter`) instead of throwing into it, then raises
+    /// `GeneratorExit` in the delegating frame — or the error the sub-iterator's
+    /// `close()` raised (issue #3739). Returns the error to raise there.
+    pub(super) fn yield_from_close_on_genexit(
+        &mut self,
+        iter_val: &Value,
+        exc: PyError,
+    ) -> PyError {
+        let closed = match iter_val.kind() {
+            ValueKind::Generator(cell)
+                if cell.kind() == GeneratorKind::Iterator
+                    && provider_generator(iter_val).is_none() =>
+            {
+                Ok(())
+            }
+            ValueKind::Generator(_) => self.generator_close(iter_val.clone()).map(drop),
+            _ => match self.get_attr(iter_val, "close") {
+                Ok(close) => self.call_function_expanded(close, &[]).map(drop),
+                Err(err) if err.class_name_is("AttributeError") => Ok(()),
+                Err(err) => {
+                    let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+                    self.report_unraisable(err, &frames, None, iter_val.clone());
+                    Ok(())
+                }
+            },
+        };
+        match closed {
+            Ok(()) => exc,
+            Err(err) => err,
         }
     }
 

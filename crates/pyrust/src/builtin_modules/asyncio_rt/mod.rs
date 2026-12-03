@@ -474,6 +474,18 @@ pub(crate) fn is_native_coro_obj(v: &Value) -> bool {
 pub(crate) fn is_coroutine_obj(v: &Value) -> bool {
     (crate::interpreter::is_coroutine_value(v) && !crate::interpreter::is_async_generator_value(v))
         || is_native_coro_obj(v)
+        || is_async_gen_awaitable(v)
+}
+
+/// An async generator's `asend()` / `athrow()` / `aclose()` awaitable, which
+/// `asyncio.iscoroutine` accepts as it has `send` / `throw` / `close`: a task
+/// can run one, e.g. the `aclose()` scheduled by the asyncgen finalizer hook
+/// (#3739).
+fn is_async_gen_awaitable(v: &Value) -> bool {
+    matches!(v.kind(), ValueKind::Generator(cell)
+        if cell
+            .try_borrow()
+            .is_ok_and(|state| state.is::<crate::interpreter::AsyncGenASend>()))
 }
 
 /// Native function names in `asyncio` that are coroutine functions (`async def`
@@ -572,11 +584,16 @@ pub(crate) fn is_coro_done(coro: &Value) -> bool {
     }
     if let ValueKind::Generator(state_rc) = coro.kind()
         && let Ok(b) = state_rc.try_borrow()
-        && let Some(frame) = b.downcast_ref::<crate::interpreter::GeneratorFrame>()
-        && frame.is_coroutine
-        && frame.done
     {
-        return true;
+        if let Some(frame) = b.downcast_ref::<crate::interpreter::GeneratorFrame>()
+            && frame.is_coroutine
+            && frame.done
+        {
+            return true;
+        }
+        if let Some(asend) = b.downcast_ref::<crate::interpreter::AsyncGenASend>() {
+            return asend.done;
+        }
     }
     false
 }

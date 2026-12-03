@@ -496,6 +496,12 @@ pub(crate) struct SafepointTable {
     /// `release[pc]`: the temporaries that can die on an edge into `pc`, as an
     /// encoded [`ReleaseHint`] (issue #3639).
     release: Box<[u32]>,
+    /// `iter_live[pc]`: bitmask of the `for`-loop iterator slots some path
+    /// from `pc` may still step before a `GetIter` refills them, so a loop
+    /// left by `break` releases its iterator as CPython's stack pop does
+    /// (issue #3739). Empty when the frame's slots are not tracked; then no
+    /// slot is ever released.
+    iter_live: Box<[u64]>,
 }
 
 /// Encoding of one `SafepointTable::release` word: the temporaries that can
@@ -535,6 +541,7 @@ impl SafepointTable {
         temps: u32,
         live_in: Box<[u64]>,
         release: Box<[u32]>,
+        iter_live: Box<[u64]>,
     ) -> Self {
         Self {
             first_temp,
@@ -542,6 +549,24 @@ impl SafepointTable {
             words: (temps as usize).div_ceil(64),
             live_in,
             release,
+            iter_live,
+        }
+    }
+
+    /// Calls `f` with every iterator slot below `num_iters` that no path from
+    /// `pc` steps again before refilling it (issue #3739). Untracked frames
+    /// report none.
+    pub(crate) fn for_each_dead_iter(&self, pc: usize, num_iters: usize, mut f: impl FnMut(usize)) {
+        let Some(&live) = self.iter_live.get(pc) else {
+            return;
+        };
+        let mut dead = !live;
+        if num_iters < 64 {
+            dead &= (1u64 << num_iters) - 1;
+        }
+        while dead != 0 {
+            f(dead.trailing_zeros() as usize);
+            dead &= dead - 1;
         }
     }
 

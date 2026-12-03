@@ -3695,12 +3695,29 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn _asyncgen_firstiter_hook(
+            #[positional_only] self_val: PyValueRef<'_>,
+            agen: PyValue,
+        ) -> Result<Value> {
+            io_engine::loop_asyncgen_firstiter(_interp, self_val.0, &agen.0)?;
+            Ok(Value::none())
+        }
+
+        fn _asyncgen_finalizer_hook(
+            #[positional_only] self_val: PyValueRef<'_>,
+            agen: PyValue,
+        ) -> Result<Value> {
+            io_engine::loop_asyncgen_finalizer(_interp, self_val.0, &agen.0)?;
+            Ok(Value::none())
+        }
+
         fn shutdown_asyncgens(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            io_engine::check_loop_open(self_val.0)?;
             awaitable::make_native_coro(
                 _interp,
-                CoroBody::ReadyValue {
-                    result: Value::none(),
+                CoroBody::ShutdownAsyncgens {
+                    loop_val: self_val.0.clone(),
+                    agens: Vec::new(),
+                    gather_fut: None,
                 },
             )
         }

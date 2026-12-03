@@ -559,6 +559,38 @@ impl Interpreter {
         self.close_generator_frame(frame)
     }
 
+    /// Finalize a generator queued by `GeneratorFrame`'s `Drop` when its last
+    /// reference went away unfinished: CPython's `_PyGen_Finalize` (issue
+    /// #3739). An async generator whose first iteration captured a
+    /// `sys.set_asyncgen_hooks` finalizer is handed to that hook; any other
+    /// generator is closed, so its `finally` blocks run. A failure is
+    /// reported through `sys.unraisablehook` with the generator as `object`.
+    pub(crate) fn finalize_dropped_generator(&mut self, generator: Value) {
+        let ValueKind::Generator(cell) = generator.kind() else {
+            return;
+        };
+        let hook = cell.try_borrow_mut().ok().and_then(|mut state| {
+            state
+                .downcast_mut::<GeneratorFrame>()
+                .and_then(|frame| frame.cold.get_mut().as_deref_mut())
+                .and_then(|cold| cold.asyncgen_finalizer.take())
+        });
+        let result = match hook {
+            Some(hook) => {
+                let arg = [ExpandedCallArg {
+                    name: None,
+                    value: generator.clone(),
+                }];
+                self.call_function_expanded(hook, &arg)
+            }
+            None => self.generator_close(generator.clone()),
+        };
+        if let Err(err) = result {
+            let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+            self.report_unraisable(err, &frames, None, generator);
+        }
+    }
+
     /// Close one already-borrowed Python generator/coroutine frame by
     /// injecting `GeneratorExit` at its current suspension point.
     fn close_generator_frame(&mut self, frame: &mut GeneratorFrame) -> Result<Value> {
@@ -590,16 +622,28 @@ impl Interpreter {
             // Generator returned normally (StopIteration synthesised).
             Err(ref e) if is_stop_iteration_error(e) => {
                 pyrust_core::restore_captured_error_frames(saved);
+                self.forget_swallowed_reraise();
                 Ok(Value::none())
             }
             // Generator re-raised GeneratorExit — that's the expected close
             // behaviour, swallow it.  Subclasses are equally valid.
             Err(ref e) if e.class_name_is("GeneratorExit") => {
                 pyrust_core::restore_captured_error_frames(saved);
+                self.forget_swallowed_reraise();
                 Ok(Value::none())
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Drop the one-shot re-raise bookkeeping of an exception that escaped a
+    /// frame and was then swallowed natively. A `with` block whose `__exit__`
+    /// declines `GeneratorExit` re-raises it bare; when `close()` absorbs it,
+    /// no VM handler consumes `reraise_is_bare`, and the next exception a
+    /// handler catches would otherwise keep a stale traceback (#3739).
+    fn forget_swallowed_reraise(&mut self) {
+        self.reraise_is_bare = false;
+        self.cold.reraised_with_traceback = None;
     }
 
     /// Return the family-specific reuse error for a completed async-generator
@@ -873,7 +917,7 @@ impl Interpreter {
     /// async-generator `Value`.  The returned `Value::generator(AsyncGenASend)`
     /// is accepted by `get_awaitable` and stepped by `YieldFrom`.
     fn make_async_gen_asend(
-        &self,
+        &mut self,
         receiver: &Value,
         send_value: Option<Value>,
         throw_exc: Option<PyError>,
@@ -887,6 +931,7 @@ impl Interpreter {
                 ));
             }
         };
+        self.async_gen_init_hooks(receiver, &agen)?;
         let is_close_or_throw = throw_exc.is_some();
         let asend = AsyncGenASend {
             agen,
@@ -898,6 +943,66 @@ impl Interpreter {
             is_aclose,
         };
         Ok(Value::generator(Box::new(asend)))
+    }
+}
+
+impl Interpreter {
+    /// CPython's `async_gen_init_hooks` (issue #3739): the first
+    /// `__anext__` / `asend` / `athrow` / `aclose` call on an async generator
+    /// captures the current `sys.set_asyncgen_hooks` finalizer — called with
+    /// the generator if it is later dropped unfinished — and calls the
+    /// `firstiter` hook with it. Later calls do nothing, even if the first
+    /// `firstiter` call raised.
+    fn async_gen_init_hooks(&mut self, receiver: &Value, agen: &Rc<GeneratorCell>) -> Result<()> {
+        if agen.kind() != GeneratorKind::AsyncGenerator {
+            return Ok(());
+        }
+        let (firstiter, newly_counted) = {
+            // A running generator (its cell checked out) has already been
+            // iterated, so its hooks were initialized then.
+            let Ok(mut state) = agen.try_borrow_mut() else {
+                return Ok(());
+            };
+            let Some(frame) = state.downcast_mut::<GeneratorFrame>() else {
+                return Ok(());
+            };
+            if frame
+                .cold
+                .get_mut()
+                .as_deref()
+                .is_some_and(|cold| cold.asyncgen_hooks_inited)
+            {
+                return Ok(());
+            }
+            let (firstiter, finalizer) = self.features().sys_with(|state| {
+                (
+                    state.asyncgen_firstiter.clone(),
+                    state.asyncgen_finalizer.clone(),
+                )
+            });
+            let cold = frame.cold.get_mut().get_or_insert_with(Default::default);
+            cold.asyncgen_hooks_inited = true;
+            let has_finalizer = !finalizer.is_none();
+            if has_finalizer {
+                cold.asyncgen_finalizer = Some(finalizer);
+            }
+            // The finalizer must run as soon as the generator is dropped, so
+            // keep the per-instruction finalizer polling on while it lives.
+            let newly_counted = has_finalizer && !frame.finalizer_counted;
+            frame.finalizer_counted |= newly_counted;
+            (firstiter, newly_counted)
+        };
+        if newly_counted {
+            self.note_finalizable_generator();
+        }
+        if !firstiter.is_none() {
+            let arg = [ExpandedCallArg {
+                name: None,
+                value: receiver.clone(),
+            }];
+            self.call_function_expanded(firstiter, &arg)?;
+        }
+        Ok(())
     }
 }
 

@@ -581,23 +581,159 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
 /// at each step it ran, a dead temporary can only hold such a value when the
 /// instruction just executed touched it or it was live there, so checking the
 /// `release[pc]` registers proves whether the step has anything to release.
+///
+/// The `for`-loop iterator slots get the same backward liveness (`iter_live`,
+/// issue #3739), and an edge on which one dies forces the full safepoint
+/// ([`crate::bytecode::ReleaseHint::ALWAYS`]) at its target, so a loop left
+/// by `break` drops its iterator — closing a suspended generator — before the
+/// next statement, as CPython's stack pop does.
 fn build_safepoint_table(
     code: &crate::bytecode::FnCode,
     num_locals: usize,
     regs_len: usize,
 ) -> crate::bytecode::SafepointTable {
-    use crate::bytecode::{Insn, ReleaseHint};
+    use crate::bytecode::ReleaseHint;
     let len = code.insns.len();
     let temps = regs_len.saturating_sub(num_locals);
-    let words = temps.div_ceil(64);
-    if temps == 0 || len == 0 {
+    if len == 0 {
         return crate::bytecode::SafepointTable::new(
             num_locals as u32,
             0,
             Box::default(),
-            vec![ReleaseHint::NONE; len].into_boxed_slice(),
+            Box::default(),
+            Box::default(),
         );
     }
+
+    // Successor edges in compressed-row form.
+    let mut succ_start: Vec<usize> = Vec::with_capacity(len + 1);
+    let mut succ: Vec<usize> = Vec::new();
+    for pc in 0..len {
+        succ_start.push(succ.len());
+        for_each_successor(code, pc, |next| succ.push(next));
+    }
+    succ_start.push(succ.len());
+
+    let (live_in, mut release) = if temps == 0 {
+        (Box::default(), vec![ReleaseHint::NONE; len])
+    } else {
+        temp_register_liveness(code, num_locals, temps, &succ, &succ_start)
+    };
+    let iter_live = iter_slot_liveness(code, &succ, &succ_start, &mut release);
+    crate::bytecode::SafepointTable::new(
+        num_locals as u32,
+        temps as u32,
+        live_in,
+        release.into_boxed_slice(),
+        iter_live,
+    )
+}
+
+/// Backward liveness of the `for`-loop iterator slots (issue #3739):
+/// `GetIter` refills a slot; `ForIter` / `ForIterBack` and the loop-entry
+/// guards step or inspect it. Returns `iter_live[pc]` and marks every
+/// instruction a slot can die on the way into as a full safepoint in
+/// `release`. Frames with more than 64 slots, or whose handlers are only
+/// known dynamically (`SetupExcept`, so the CFG lacks the raise edges), are
+/// not tracked: an empty table never releases a slot.
+fn iter_slot_liveness(
+    code: &crate::bytecode::FnCode,
+    succ: &[usize],
+    succ_start: &[usize],
+    release: &mut [u32],
+) -> Box<[u64]> {
+    use crate::bytecode::{Insn, ReleaseHint};
+    let num_iters = usize::from(code.num_iters);
+    if num_iters == 0
+        || num_iters > 64
+        || code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::SetupExcept(_)))
+    {
+        return Box::default();
+    }
+    let len = code.insns.len();
+    let bit = |slot: u8| 1u64 << (slot & 63);
+    let mut uses = vec![0u64; len];
+    let mut defs = vec![0u64; len];
+    for (pc, insn) in code.insns.iter().enumerate() {
+        match insn {
+            Insn::GetIter(slot, _) => defs[pc] |= bit(*slot),
+            Insn::ForIter(_, slot, _)
+            | Insn::ForIterBack(_, slot, _)
+            | Insn::JumpIfIterNotIntRange(slot, _)
+            | Insn::JumpIfIterNotIndexedSeq(slot, _)
+            | Insn::JumpIfIterNotPairCursor(slot, _) => uses[pc] |= bit(*slot),
+            Insn::JumpIfIterNotIntRangeExact(desc_idx, _) => {
+                uses[pc] |= code
+                    .descs
+                    .get(*desc_idx as usize)
+                    .map_or(u64::MAX, |desc| bit(desc.as_int_range_exact_guard().slot));
+            }
+            _ => {}
+        }
+    }
+    // CPython keeps a `for` loop's iterator on the stack until control leaves
+    // the loop (exhaustion, `break`, `return`, an escaping exception), even
+    // when no path steps it again -- `for x in it: f(x); break` drops `it`
+    // after `f(x)`, not before.  So a header `ForIter` also uses its slot at
+    // every instruction of the loop it heads, laid out between the header
+    // and its exit.  Extra uses only delay a release, so a block laid
+    // elsewhere is still safe, merely released on entry.
+    for (pc, insn) in code.insns.iter().enumerate() {
+        if let Insn::ForIter(_, slot, off) = insn
+            && let Ok(off) = usize::try_from(*off)
+        {
+            let slot_bit = bit(*slot);
+            let exit = (pc + 1 + off).min(len);
+            for body_pc in pc + 1..exit {
+                if defs[body_pc] & slot_bit == 0 {
+                    uses[body_pc] |= slot_bit;
+                }
+            }
+        }
+    }
+    let mut live = vec![0u64; len];
+    loop {
+        let mut changed = false;
+        for pc in (0..len).rev() {
+            let out = succ[succ_start[pc]..succ_start[pc + 1]]
+                .iter()
+                .fold(0u64, |acc, &next| acc | live[next]);
+            let new = uses[pc] | (out & !defs[pc]);
+            if new != live[pc] {
+                live[pc] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for pc in 0..len {
+        let held = live[pc] | defs[pc];
+        for &next in &succ[succ_start[pc]..succ_start[pc + 1]] {
+            if held & !live[next] != 0 {
+                release[next] = ReleaseHint::ALWAYS;
+            }
+        }
+    }
+    live.into_boxed_slice()
+}
+
+/// Backward liveness of the temporary registers: `live_in` rows and the
+/// per-instruction [`crate::bytecode::ReleaseHint`] words.
+fn temp_register_liveness(
+    code: &crate::bytecode::FnCode,
+    num_locals: usize,
+    temps: usize,
+    succ: &[usize],
+    succ_start: &[usize],
+) -> (Box<[u64]>, Vec<u32>) {
+    use crate::bytecode::{Insn, ReleaseHint};
+    let len = code.insns.len();
+    let words = temps.div_ceil(64);
 
     // Registers each instruction reads (`uses`), overwrites without reading
     // first (`defs`), or may overwrite on some paths only (`maybe_defs`).
@@ -616,15 +752,6 @@ fn build_safepoint_table(
             }
         }
     }
-
-    // Successor edges in compressed-row form.
-    let mut succ_start: Vec<usize> = Vec::with_capacity(len + 1);
-    let mut succ: Vec<usize> = Vec::new();
-    for pc in 0..len {
-        succ_start.push(succ.len());
-        for_each_successor(code, pc, |next| succ.push(next));
-    }
-    succ_start.push(succ.len());
 
     let mut live_in = vec![0u64; len * words];
     let mut live_out = vec![0u64; words];
@@ -695,12 +822,7 @@ fn build_safepoint_table(
         }
     }
 
-    crate::bytecode::SafepointTable::new(
-        num_locals as u32,
-        temps as u32,
-        live_in.into_boxed_slice(),
-        release.into_boxed_slice(),
-    )
+    (live_in.into_boxed_slice(), release)
 }
 
 impl Interpreter {
@@ -729,13 +851,15 @@ impl Interpreter {
         if self.cold.gil_state.has_active_workers() {
             flags |= VM_HOOK_THREADING;
         }
-        if pyrust_core::finalizers_armed() {
+        // A live generator that may need closing on drop is counted like a
+        // `__del__` instance without any class defining `__del__` (#3739).
+        let finalizers_due =
+            pyrust_core::live_finalizable_instances() != 0 || pyrust_core::has_pending_finalizers();
+        if pyrust_core::finalizers_armed() || finalizers_due {
             flags |= VM_HOOK_FINALIZER_ARMED;
-            if pyrust_core::live_finalizable_instances() != 0
-                || pyrust_core::has_pending_finalizers()
-            {
-                flags |= VM_HOOK_FINALIZER;
-            }
+        }
+        if finalizers_due {
+            flags |= VM_HOOK_FINALIZER;
         }
         self.vm_hooks_flags = flags;
         if !had_safepoint && flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0 {
@@ -828,6 +952,7 @@ impl Interpreter {
     /// switched on), so every dead temporary of the frame is released once.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn vm_dead_temp_safepoint(
         &mut self,
         code: &crate::bytecode::FnCode,
@@ -836,6 +961,7 @@ impl Interpreter {
         regs_len: usize,
         num_locals: u32,
         stale: bool,
+        iters: &mut ItersBuf,
     ) {
         let table = code
             .dead_temps
@@ -857,7 +983,20 @@ impl Interpreter {
                     released.push(std::mem::replace(v, Value::unset()));
                 }
             });
+            // The iterators of loops left early (`break`) die with them
+            // (#3739). A loop-free trampolined callee runs on its caller's
+            // slot buffer: only a buffer sized for this code is its own.
+            let mut released_iters: smallvec::SmallVec<[IterState; 1]> = smallvec::SmallVec::new();
+            let num_iters = usize::from(code.num_iters);
+            if iters.len() == num_iters {
+                table.for_each_dead_iter(pc, num_iters, |slot| {
+                    if let Some(state) = iters[slot].take() {
+                        released_iters.push(state);
+                    }
+                });
+            }
             drop(released);
+            drop(released_iters);
         }
         let mut ran_callbacks = false;
         if pyrust_core::has_pending_hook_work() {
@@ -896,6 +1035,11 @@ impl Interpreter {
             // Nothing left that could become due: stop diverting the VM loop
             // until the next finalizable instance is constructed.
             self.vm_hooks_flags &= !VM_HOOK_FINALIZER;
+            // Frame-exit polling was only on for generators that may need
+            // closing (#3739); without a `__del__` class it can stop too.
+            if !pyrust_core::finalizers_armed() {
+                self.vm_hooks_flags &= !VM_HOOK_FINALIZER_ARMED;
+            }
         }
     }
 
@@ -996,6 +1140,7 @@ impl Interpreter {
     /// only when `self.vm_hooks_flags != 0`.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn vm_dispatch_step_hooks(
         &mut self,
         code: &crate::bytecode::FnCode,
@@ -1004,9 +1149,10 @@ impl Interpreter {
         regs_len: usize,
         num_locals: u32,
         stale: bool,
+        iters: &mut ItersBuf,
     ) -> Result<()> {
         if self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0 {
-            self.vm_dead_temp_safepoint(code, pc, regs_ptr, regs_len, num_locals, stale);
+            self.vm_dead_temp_safepoint(code, pc, regs_ptr, regs_len, num_locals, stale, iters);
         }
 
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0 && !code.is_inlined_comp {

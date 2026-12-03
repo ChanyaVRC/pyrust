@@ -176,6 +176,13 @@ pub(crate) enum CoroBody {
         queue_obj: Value,
         wait_coro: Option<Value>,
     },
+    /// `BaseEventLoop.shutdown_asyncgens()`: `aclose()` every async generator
+    /// the loop still tracks, gathered with `return_exceptions=True` (#3739).
+    ShutdownAsyncgens {
+        loop_val: Value,
+        agens: Vec<Value>,
+        gather_fut: Option<Value>,
+    },
     /// `StreamReader` async methods
     StreamRead {
         reader: Value,
@@ -612,6 +619,43 @@ fn step_sub_iter(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The tail of `shutdown_asyncgens()`: report every `aclose()` that failed
+/// with an `Exception` to the loop's exception handler.
+fn finish_shutdown_asyncgens(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    agens: &[Value],
+    gather_fut: &Value,
+) -> Result<CoroStep> {
+    let results = get_fut_result(interp, gather_fut)?;
+    let results: Vec<Value> = match results.kind() {
+        ValueKind::List(items) => items.iter().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let exception_cls = lookup_exc_class("Exception").map(Value::py_class);
+    for (result, agen) in results.iter().zip(agens) {
+        let failed = exception_cls
+            .as_ref()
+            .is_some_and(|cls| super::is_isinstance(interp, result, cls));
+        if !failed {
+            continue;
+        }
+        let agen_repr = render_value_repr(interp, agen)?;
+        let context = super::make_py_dict(&[
+            (
+                "message",
+                Value::string(format!(
+                    "an error occurred during closing of asynchronous generator {agen_repr}"
+                )),
+            ),
+            ("exception", result.clone()),
+            ("asyncgen", agen.clone()),
+        ]);
+        call_method(interp, loop_val, "call_exception_handler", &[context])?;
+    }
+    Ok(CoroStep::Returned(Value::none()))
 }
 
 fn extract_stop_iter_val(interp: &mut Interpreter, err: PyError) -> Value {
@@ -1875,6 +1919,47 @@ fn step_body(
                 Ok(CoroStep::Returned(_)) => Ok(CoroStep::Returned(Value::none())),
                 Err(e) => Err(e),
             }
+        }
+
+        CoroBody::ShutdownAsyncgens {
+            loop_val,
+            agens,
+            gather_fut,
+        } => {
+            let Some(fut) = gather_fut.clone() else {
+                if let Some(exc) = inject_exc {
+                    return Err(exc);
+                }
+                let closing = io_engine::loop_take_asyncgens(loop_val)?;
+                if closing.is_empty() {
+                    return Ok(CoroStep::Returned(Value::none()));
+                }
+                let mut acloses = Vec::with_capacity(closing.len());
+                for agen in &closing {
+                    acloses.push(call_method(interp, agen, "aclose", &[])?);
+                }
+                let gather_fn = asyncio_attr(interp, "gather")?;
+                let fut = super::call_kw(
+                    interp,
+                    gather_fn,
+                    &acloses,
+                    &[("return_exceptions", Value::bool_(true))],
+                )?;
+                *agens = closing;
+                *gather_fut = Some(fut.clone());
+                if !is_fut_done(interp, &fut)? {
+                    return yield_future(&fut);
+                }
+                return finish_shutdown_asyncgens(interp, loop_val, agens, &fut);
+            };
+            if let Some(exc) = inject_exc {
+                let _ = future_cancel(interp, &fut, None);
+                return Err(exc);
+            }
+            if !is_fut_done(interp, &fut)? {
+                return yield_future(&fut);
+            }
+            finish_shutdown_asyncgens(interp, loop_val, agens, &fut)
         }
 
         // ── StreamReader.read ────────────────────────────────────────────
