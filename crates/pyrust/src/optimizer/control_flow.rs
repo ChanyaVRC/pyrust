@@ -27,7 +27,8 @@ fn insn_jump_off(insn: &Insn) -> Option<i32> {
         | Insn::CountCmpJumpTrue(_, _, _, _, offset)
         | Insn::CountCmpJumpFalse(_, _, _, _, offset)
         | Insn::ForIter(_, _, offset)
-        | Insn::ForIterBack(_, _, offset) => Some(*offset),
+        | Insn::ForIterBack(_, _, offset)
+        | Insn::ForIterBackInt(_, _, offset) => Some(*offset),
         Insn::CallInlineBinOp(_, skip) => Some(*skip),
         Insn::SetupExcept(offset)
         | Insn::MatchExcept(_, offset)

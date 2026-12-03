@@ -66,6 +66,7 @@ fn insn_anchor_by_discriminant(insn: &Insn) -> bool {
             | Insn::GetIter(..)
             | Insn::ForIter(..)
             | Insn::ForIterBack(..)
+            | Insn::ForIterBackInt(..)
             | Insn::GetAwaitable(..)
             | Insn::YieldFrom { .. }
             | Insn::Yield { .. }

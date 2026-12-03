@@ -310,3 +310,37 @@ assert slow_back.argval > range_guard.offset, (range_guard, slow_back)
 assert not range_guard.is_jump_target, (range_guard, ins)
 "#);
 }
+
+#[test]
+fn dis_renders_fused_for_iter_back_int_on_the_indexed_seq_copy() {
+    run(r#"
+import dis
+
+src = (
+    "xs = [1, 2, 3]\n"
+    "total = 0\n"
+    "for x in xs:\n"
+    "    total += x\n"
+)
+code = compile(src, "<fused_back_edge>", "exec")
+ins = list(dis.get_instructions(code))
+by_off = {i.offset: i for i in ins}
+fused = [i for i in ins if i.opname == "FOR_ITER_BACK_INT"]
+assert len(fused) == 1, [i.opname for i in ins]
+back = fused[0]
+# It loops onto the body-start int guard right after the copy's FOR_ITER ...
+guard = by_off[back.argval]
+assert guard.opname == "JUMP_IF_NOT_INT", (back, guard)
+assert guard.is_jump_target, guard
+header = by_off[back.argval - 2]
+assert header.opname == "FOR_ITER" and header.argval == back.offset + 2, (header, back)
+# ... and an int element resumes one past the guard, also a jump target.
+skip = by_off[back.argval + 2]
+assert skip.is_jump_target, skip
+assert back.argrepr.endswith("int to %d" % skip.offset), back.argrepr
+# The back-edge takes over its header's line, like FOR_ITER_BACK.
+assert back.positions.lineno == header.positions.lineno, (back.positions, header.positions)
+# The unversioned loop and the int-range copy keep the plain back-edge.
+assert sum(i.opname == "FOR_ITER_BACK" for i in ins) == 2, [i.opname for i in ins]
+"#);
+}

@@ -439,7 +439,7 @@ mod execution {
         list_reserve_hint, probe_subscript_instance_cache, try_builtin_sequence_len,
         try_constant_compare_fast, try_exact_dict_get_item, try_indexed_sequence_int_element,
         try_inline_leaf_binop, try_integer_compare_fast, try_scalar_truthiness_fast,
-        try_tagged_int_unary, value_is_builtin_len, value_is_exact_seq,
+        try_tagged_int_unary, value_is_builtin_len, value_is_exact_seq, value_passes_int_guard,
     };
     use super::{
         CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCallDrive, GeneratorCell,
@@ -457,6 +457,7 @@ mod execution {
     include!("runtime/vm/tests.rs");
     include!("runtime/vm/user_dunder_tests.rs");
     include!("runtime/vm/for_iter_next_tests.rs");
+    include!("runtime/vm/for_iter_back_int_tests.rs");
 }
 pub(crate) use execution::{
     AnextAwaitable, AsyncGenASend, CoroStep, ExcSavedState, GenDriveFrame, GeneratorFrame, RegsBuf,

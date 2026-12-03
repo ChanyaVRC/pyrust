@@ -73,6 +73,7 @@ fn pass_str_method_const_fold(
             | Insn::CmpJumpIfTrueConst(_, _, _, k)
             | Insn::ForIter(_, _, k)
             | Insn::ForIterBack(_, _, k)
+            | Insn::ForIterBackInt(_, _, k)
             | Insn::SetupExcept(k)
             | Insn::MatchExcept(_, k)
             | Insn::MatchExceptStar(_, k) => Some(*k),

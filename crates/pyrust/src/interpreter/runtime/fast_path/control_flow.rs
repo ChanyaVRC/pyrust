@@ -64,6 +64,15 @@ pub(super) fn try_constant_compare_fast(left: &Value, right: &Value, op: BinaryO
     }
 }
 
+/// The int-loop versioning `JumpIfNotInt` side-exit test, shared by the guard
+/// and the fused `ForIterBackInt` back-edge (#3726) so both admit exactly the
+/// same values: an inline or boxed machine `int`.  A `bool`, an `int` beyond
+/// `i64`, any other object and an unset register all side-exit.
+#[inline(always)]
+pub(super) fn value_passes_int_guard(value: &Value) -> bool {
+    !value.is_unset() && value.as_int().is_some()
+}
+
 /// Whether an iterator slot currently holds the canonical machine-int range
 /// cursor — the only iterator kind the int-loop versioning guard admits,
 /// because advancing it has no Python-visible effect.

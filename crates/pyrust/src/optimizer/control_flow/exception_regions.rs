@@ -93,6 +93,12 @@ fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>
                 propagate_to(jump_target(i32::from(*offset)), &current)
                     && propagate_to(pc + 1, &current)
             }
+            // Lands on its body-start int guard or one past it (#3726).
+            Insn::ForIterBackInt(_, _, offset) => {
+                propagate_to(jump_target(*offset), &current)
+                    && propagate_to(jump_target(*offset) + 1, &current)
+                    && propagate_to(pc + 1, &current)
+            }
             Insn::Return(_)
             | Insn::ReturnNone
             | Insn::RaiseAssert(_)

@@ -185,6 +185,119 @@ fn compiled_for_loops_close_with_for_iter_back_on_the_for_line() {
     assert_eq!(proto.col_at(back), proto.col_at(header));
 }
 
+// ── fused ForIterBackInt (#3726) ────────────────────────────────────────────
+
+/// `h: ForIter(r1); h+1: JumpIfNotInt(r1, ->side_exit); body; b: Jump(->h)`.
+fn int_guarded_for_loop(guard_reg: Reg) -> Vec<Insn> {
+    vec![
+        Insn::GetIter(0, 0),
+        Insn::ForIter(1, 0, 3),
+        Insn::JumpIfNotInt(guard_reg, 3),
+        Insn::BinOp(2, 2, BinaryOp::Add, 1),
+        Insn::Jump(-4),
+        Insn::ReturnNone,
+        Insn::Jump(-4),
+    ]
+}
+
+#[test]
+fn int_guarded_header_rotates_to_the_fused_back_edge() {
+    let (insns, lines, cols) = rotate(int_guarded_for_loop(1), &[]);
+    // Same encoding as `ForIterBack`: loops onto the guard at pc 2.
+    assert_eq!(insns[4], Insn::ForIterBackInt(1, 0, -3));
+    assert_eq!(lines[4], lines[1]);
+    assert_eq!(cols[4], cols[1]);
+    // The header, the guard, the body and the side exit are untouched.
+    let original = int_guarded_for_loop(1);
+    for pc in [0, 1, 2, 3, 5, 6] {
+        assert_eq!(insns[pc], original[pc], "pc {pc}");
+    }
+}
+
+#[test]
+fn a_guard_on_another_register_keeps_the_plain_back_edge() {
+    let (insns, ..) = rotate(int_guarded_for_loop(2), &[]);
+    assert_eq!(insns[4], Insn::ForIterBack(1, 0, -3));
+}
+
+#[test]
+fn a_guard_past_the_body_start_keeps_the_plain_back_edge() {
+    // The fused skip covers exactly the body-start instruction.
+    let (insns, ..) = rotate(
+        vec![
+            Insn::GetIter(0, 0),
+            Insn::ForIter(1, 0, 4),
+            Insn::Move(3, 1),
+            Insn::JumpIfNotInt(1, 3),
+            Insn::BinOp(2, 2, BinaryOp::Add, 1),
+            Insn::Jump(-5),
+            Insn::ReturnNone,
+            Insn::Jump(-5),
+        ],
+        &[],
+    );
+    assert_eq!(insns[5], Insn::ForIterBack(1, 0, -4));
+}
+
+/// The int-loop versioning pass's `IndexedSeq` copy (list / tuple / frozen
+/// dict keys) closes with the fused back-edge; the unversioned fallback loop
+/// and the int-range copy, which have no body-start guard, keep `ForIterBack`.
+#[test]
+fn versioned_indexed_seq_copy_closes_with_the_fused_back_edge() {
+    let code = optimize(compile_script_with_linenos_for_test(
+        "xs = [1, 2, 3]\ntotal = 0\nfor x in xs:\n    total += x\n",
+        &[1, 2, 3, 4],
+    ));
+    let insns = &code.insns;
+    let fused: Vec<usize> = (0..insns.len())
+        .filter(|&pc| matches!(insns[pc], Insn::ForIterBackInt(..)))
+        .collect();
+    assert_eq!(
+        fused.len(),
+        1,
+        "exactly the IndexedSeq copy fuses: {insns:?}"
+    );
+    let back = fused[0];
+    let Insn::ForIterBackInt(dst, slot, off) = insns[back] else {
+        unreachable!()
+    };
+    let guard = (back as i64 + 1 + i64::from(off)) as usize;
+    assert!(
+        matches!(insns[guard], Insn::JumpIfNotInt(reg, _) if reg == dst),
+        "the fused back-edge loops onto its guard: {insns:?}"
+    );
+    assert_eq!(
+        insns[guard - 1],
+        Insn::ForIter(dst, slot, (back - guard + 1) as i32)
+    );
+    assert_eq!(code.line_at(back), code.line_at(guard - 1));
+    // The other copies still rotate, just without the fusion.
+    assert_eq!(
+        insns
+            .iter()
+            .filter(|insn| matches!(insn, Insn::ForIterBack(..)))
+            .count(),
+        2,
+        "{insns:?}"
+    );
+}
+
+#[test]
+fn fused_code_is_not_reoptimized() {
+    let once = optimize(compile_script_with_linenos_for_test(
+        "xs = (4, 5)\ntotal = 0\nfor x in xs:\n    total += x\n",
+        &[1, 2, 3, 4],
+    ));
+    assert!(
+        once.insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::ForIterBackInt(..)))
+    );
+    let insns = once.insns.clone();
+    let twice = optimize(once);
+    assert_eq!(twice.insns, insns);
+}
+
 #[test]
 fn rotated_code_is_not_reoptimized() {
     let once = optimize(compile_fn("def f(xs):\n    for x in xs:\n        pass\n"));

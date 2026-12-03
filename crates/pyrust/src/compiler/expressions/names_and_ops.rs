@@ -28,6 +28,7 @@ impl Compiler {
             | Insn::BuildDict(d, ..)
             | Insn::ForIter(d, ..)
             | Insn::ForIterBack(d, ..)
+            | Insn::ForIterBackInt(d, ..)
             | Insn::LoadExc(d)
             | Insn::ImportModule(d, ..) => d,
             Insn::MakeFunction(desc_idx) => {

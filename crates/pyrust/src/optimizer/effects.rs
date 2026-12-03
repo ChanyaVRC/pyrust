@@ -70,6 +70,7 @@ fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
             | CountCmpJumpFalse(..)
             | CallInlineBinOp(..)
             | ForIterBack(..)
+            | ForIterBackInt(..)
     )
 }
 
@@ -101,6 +102,7 @@ fn insn_ends_basic_block(insn: &Insn) -> bool {
             | Insn::CmpJumpIfTrueConst(..)
             | Insn::ForIter(..)
             | Insn::ForIterBack(..)
+            | Insn::ForIterBackInt(..)
             | Insn::SetupExcept(_)
             | Insn::MatchExcept(..)
             | Insn::MatchExceptStar(..)
@@ -185,6 +187,7 @@ fn is_control_flow(insn: &Insn) -> bool {
             | CmpJumpIfTrueConst(..)
             | ForIter(..)
             | ForIterBack(..)
+            | ForIterBackInt(..)
             | Return(..)
             | ReturnNone
             | RaiseAssert(..)

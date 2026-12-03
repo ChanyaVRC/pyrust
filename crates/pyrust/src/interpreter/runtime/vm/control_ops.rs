@@ -814,8 +814,7 @@ impl Interpreter {
         }
         match insn {
             Insn::JumpIfNotInt(reg, offset) => {
-                let value = &regs[*reg as usize];
-                (value.is_unset() || value.as_int().is_none()).then_some(*offset)
+                (!value_passes_int_guard(&regs[*reg as usize])).then_some(*offset)
             }
             Insn::JumpIfNotSeq(reg, offset) => {
                 (!value_is_exact_seq(&regs[*reg as usize])).then_some(*offset)

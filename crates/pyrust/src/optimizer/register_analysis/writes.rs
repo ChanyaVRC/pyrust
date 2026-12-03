@@ -62,7 +62,7 @@ fn writable_dst(insn: &Insn, descs: &[InsnDesc]) -> Option<u32> {
         // through `dst` are stale after this instruction.
         | Yield { dst, .. } => Some(*dst),
         // ForIter writes its destination on each successful iteration.
-        ForIter(dst, _, _) | ForIterBack(dst, _, _) => Some(*dst),
+        ForIter(dst, _, _) | ForIterBack(dst, _, _) | ForIterBackInt(dst, _, _) => Some(*dst),
         _ => None,
     }
 }
@@ -141,7 +141,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
             // retains its pre-YieldFrom value after this instruction.
             f(*sent_reg);
         }
-        ForIter(dst, _, _) | ForIterBack(dst, _, _) => f(*dst),
+        ForIter(dst, _, _) | ForIterBack(dst, _, _) | ForIterBackInt(dst, _, _) => f(*dst),
         Unpack(base, _, n) => {
             for i in 0..*n {
                 f(base + i);
