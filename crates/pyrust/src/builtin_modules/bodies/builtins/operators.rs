@@ -640,22 +640,21 @@ pyrust_module! {
         };
         let default_val = user_args.get(1).map_or_else(Value::none, |a| a.value.clone());
 
+        // Issue #3752 (L11): a non-exact-dict class goes through
+        // `cls()` + `PyObject_SetItem` per key (CPython `_PyDict_FromKeys`).
+        if let Some(class) = bound_class.as_ref()
+            && class.borrow().canonical_tag != Some(pyrust_core::CanonicalClassTag::Dict)
+        {
+            return _interp.dict_fromkeys_into_class(Rc::clone(class), &iterable, default_val);
+        }
         let keys = _interp.collect_iterable(&iterable)?;
-        let is_subclass = bound_class.as_ref().is_some_and(|class| {
-            class.borrow().canonical_tag != Some(pyrust_core::CanonicalClassTag::Dict)
-        });
         let exact_dict_kind = match iterable.kind() {
             ValueKind::Dict(dict) => Some(dict.python_key_table_is_unicode()),
             _ => None,
         };
         let exact_set = matches!(iterable.kind(), ValueKind::Set(_))
             || pyrust_builtins::frozenset::as_items(&iterable).is_some();
-        let mut map = if is_subclass {
-            // CPython only uses its presized dict/set shortcuts when the
-            // newly constructed destination is an exact dict. A subclass
-            // consumes the iterable through ordinary incremental SetItem.
-            PyDict::default()
-        } else if let Some(unicode_only) = exact_dict_kind {
+        let mut map = if let Some(unicode_only) = exact_dict_kind {
             // Exact-dict input gets a fresh compact table presized from its
             // live length while retaining the source Unicode/General kind.
             PyDict::with_fromkeys_fast_path(
@@ -685,23 +684,7 @@ pyrust_module! {
             // `IndexMap::insert` preserves the first-occurrence position.
             _interp.dict_insert(&mut map, py_key, default_val.clone())?;
         }
-        let backing = Value::dict(map);
-        let Some(class) = bound_class else {
-            return Ok(backing);
-        };
-        if class.borrow().canonical_tag == Some(pyrust_core::CanonicalClassTag::Dict) {
-            return Ok(backing);
-        }
-
-        // `dict.fromkeys` is a classmethod: a subclass call constructs `cls`
-        // and installs the populated primitive backing on that instance.
-        // Class construction remains the interpreter's responsibility so
-        // metaclass `__call__` and user construction hooks are preserved.
-        let instance = _interp.call_class_expanded(class, &[])?;
-        if let ValueKind::PyInstance(instance) = instance.kind() {
-            instance.borrow_mut().attrs.set_builtin_data(backing);
-        }
-        Ok(instance)
+        Ok(Value::dict(map))
     }
 
     /// Issue #1256: `set.__len__(self)`
