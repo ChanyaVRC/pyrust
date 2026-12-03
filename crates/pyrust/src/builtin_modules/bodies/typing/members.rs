@@ -301,6 +301,12 @@ pub(crate) fn post_load_init(
             set_class_attr(&class, "__doc__", Value::none());
         }
     }
+    // `type(Union[int, str])` is `_UnionGenericAlias`, a `_GenericAlias`
+    // (and `_NotIterable`) subclass.
+    let union_alias = class_attr(module, "_UnionGenericAlias")?;
+    link_class_bases(&union_alias, vec![Rc::clone(&generic_alias)]);
+    set_class_attr(&union_alias, "__iter__", Value::none());
+    pyrust_builtins::generic_alias::register_union_alias_class(&union_alias);
     let typeddict_meta = class_attr(module, "_TypedDictMeta")?;
     link_class_bases(
         &typeddict_meta,

@@ -1,0 +1,392 @@
+// Opaque runtime types that CPython exposes as real `type` objects but that
+// PyRust used to model as `BuiltinFunction(name)` type tokens: the types of
+// builtin functions, descriptors, generators, frames, tracebacks, code and
+// cell objects, and PEP 604 unions (issue #3753).
+//
+// Each one is a lazily-built `PyClass` singleton with `object` as its only
+// base.  None of them is subclassable, and all but `cell`, `code` and
+// `traceback` refuse construction with CPython's
+// "cannot create '<tp_name>' instances".  `value_class` and the `types`
+// module both resolve through `type_token_value`, so `type(len) is
+// types.BuiltinFunctionType` and `isinstance(len, type(len))` hold.
+
+/// The opaque CPython runtime types modelled as class singletons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpaqueTypeClass {
+    BuiltinFunctionOrMethod,
+    MethodDescriptor,
+    WrapperDescriptor,
+    MethodWrapper,
+    ClassMethodDescriptor,
+    GetSetDescriptor,
+    MemberDescriptor,
+    Generator,
+    Coroutine,
+    AsyncGenerator,
+    Code,
+    Cell,
+    Frame,
+    Traceback,
+    UnionType,
+}
+
+const OPAQUE_TYPE_COUNT: usize = 15;
+
+impl OpaqueTypeClass {
+    pub(crate) const ALL: [Self; OPAQUE_TYPE_COUNT] = [
+        Self::BuiltinFunctionOrMethod,
+        Self::MethodDescriptor,
+        Self::WrapperDescriptor,
+        Self::MethodWrapper,
+        Self::ClassMethodDescriptor,
+        Self::GetSetDescriptor,
+        Self::MemberDescriptor,
+        Self::Generator,
+        Self::Coroutine,
+        Self::AsyncGenerator,
+        Self::Code,
+        Self::Cell,
+        Self::Frame,
+        Self::Traceback,
+        Self::UnionType,
+    ];
+
+    /// CPython's `tp_name`, which is also the legacy PyRust type token and
+    /// the runtime objects' `ops.type_name()`.
+    pub(crate) const fn token_name(self) -> &'static str {
+        match self {
+            Self::BuiltinFunctionOrMethod => pyrust_builtins::bound_method::TYPE_NAME,
+            Self::MethodDescriptor => pyrust_builtins::unbound_method_descriptor::TYPE_NAME,
+            Self::WrapperDescriptor => "wrapper_descriptor",
+            Self::MethodWrapper => pyrust_builtins::type_call_wrapper::TYPE_NAME,
+            Self::ClassMethodDescriptor => {
+                pyrust_builtins::classmethod::NATIVE_CLASS_METHOD_DESCRIPTOR_TYPE_NAME
+            }
+            Self::GetSetDescriptor => pyrust_builtins::numeric_attrs_descriptor::GETSET_TYPE_NAME,
+            Self::MemberDescriptor => {
+                pyrust_builtins::member_descriptor::MEMBER_DESCRIPTOR_TYPE_NAME
+            }
+            Self::Generator => "generator",
+            Self::Coroutine => "coroutine",
+            Self::AsyncGenerator => "async_generator",
+            Self::Code => pyrust_builtins::code::TYPE_NAME,
+            Self::Cell => pyrust_builtins::cell::TYPE_NAME,
+            Self::Frame => pyrust_builtins::frame::TYPE_NAME,
+            Self::Traceback => pyrust_builtins::traceback::TYPE_NAME,
+            Self::UnionType => pyrust_builtins::union_type::TYPE_NAME,
+        }
+    }
+
+    /// The class `__name__` / `__qualname__` (the `tp_name` after its last dot).
+    const fn class_name(self) -> &'static str {
+        match self {
+            Self::UnionType => "UnionType",
+            other => other.token_name(),
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Map a legacy type token (or `ops.type_name()`) to its class.
+    pub(crate) fn from_token(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.token_name() == name)
+    }
+
+    /// This thread's class singleton, built on first use.
+    pub(crate) fn singleton(self) -> Rc<RefCell<PyClass>> {
+        OPAQUE_TYPE_CLASSES.with(|cells| {
+            let cell = &cells[self.index()];
+            if let Some(class) = cell.get() {
+                return Rc::clone(class);
+            }
+            let class = build_opaque_type_class(self);
+            let class = Rc::clone(cell.get_or_init(|| class));
+            super::register_lazy_class_dispatch(&class, self.constructor());
+            class
+        })
+    }
+
+    /// Non-initializing identity check: which opaque type `class` is, if any.
+    pub(crate) fn from_class(class: &Rc<RefCell<PyClass>>) -> Option<Self> {
+        let ptr = Rc::as_ptr(class);
+        OPAQUE_TYPE_CLASSES.with(|cells| {
+            Self::ALL.into_iter().find(|kind| {
+                cells[kind.index()]
+                    .get()
+                    .is_some_and(|built| Rc::as_ptr(built) == ptr)
+            })
+        })
+    }
+
+    fn constructor(self) -> crate::builtin_registry::BuiltinDispatchFn {
+        match self {
+            Self::Cell => cell_type_ctor,
+            Self::Code => code_type_ctor,
+            Self::Traceback => traceback_type_ctor,
+            Self::BuiltinFunctionOrMethod => {
+                cannot_create_ctor::<{ Self::BuiltinFunctionOrMethod as usize }>
+            }
+            Self::MethodDescriptor => cannot_create_ctor::<{ Self::MethodDescriptor as usize }>,
+            Self::WrapperDescriptor => cannot_create_ctor::<{ Self::WrapperDescriptor as usize }>,
+            Self::MethodWrapper => cannot_create_ctor::<{ Self::MethodWrapper as usize }>,
+            Self::ClassMethodDescriptor => {
+                cannot_create_ctor::<{ Self::ClassMethodDescriptor as usize }>
+            }
+            Self::GetSetDescriptor => cannot_create_ctor::<{ Self::GetSetDescriptor as usize }>,
+            Self::MemberDescriptor => cannot_create_ctor::<{ Self::MemberDescriptor as usize }>,
+            Self::Generator => cannot_create_ctor::<{ Self::Generator as usize }>,
+            Self::Coroutine => cannot_create_ctor::<{ Self::Coroutine as usize }>,
+            Self::AsyncGenerator => cannot_create_ctor::<{ Self::AsyncGenerator as usize }>,
+            Self::Frame => cannot_create_ctor::<{ Self::Frame as usize }>,
+            Self::UnionType => cannot_create_ctor::<{ Self::UnionType as usize }>,
+        }
+    }
+}
+
+// Thread-local justification:
+// (a) Why `thread_local!`: the opaque type singletons are `!Send`
+//     `Rc<RefCell<PyClass>>` values, like every other built-in class object.
+//     Each sits behind a lazy `OnceCell` so programs that never ask for one
+//     of these types allocate nothing.
+// (b) Multi-interpreter / multi-threaded impact: interpreters on one thread
+//     share the immutable built-in type objects; separate threads build their
+//     own independent singletons.
+pyrust_core::gil_local! {
+    static OPAQUE_TYPE_CLASSES: [std::cell::OnceCell<Rc<RefCell<PyClass>>>; OPAQUE_TYPE_COUNT] =
+        const { [const { std::cell::OnceCell::new() }; OPAQUE_TYPE_COUNT] };
+}
+
+#[cold]
+#[inline(never)]
+fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
+    let object = super::OBJECT_CLASS.with(Rc::clone);
+    let mut attrs: IndexMap<String, Value> = IndexMap::new();
+    match kind {
+        OpaqueTypeClass::Generator => {
+            // `types.GeneratorType.send(gen, value)` and friends: the unbound
+            // `generator.*` descriptors dispatched by the builtin-method
+            // adapter (issue #1413).
+            for (method, descriptor) in [
+                ("__iter__", "generator.__iter__"),
+                ("__next__", "generator.__next__"),
+                ("send", "generator.send"),
+                ("throw", "generator.throw"),
+                ("close", "generator.close"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::UnionType => {
+            attrs.insert("__module__".to_string(), Value::string("types"));
+            attrs.insert(
+                "__doc__".to_string(),
+                Value::string("Represent a PEP 604 union type\n\nE.g. for int | str"),
+            );
+            for method in UNION_TYPE_CLASS_METHODS {
+                attrs.insert(
+                    (*method).to_string(),
+                    Value::builtin_function(union_type_method_registry_name(method)),
+                );
+            }
+        }
+        _ => {}
+    }
+    let name = kind.class_name();
+    let mut class = PyClass::new(name, name, Some(Rc::clone(&object)), attrs);
+    class.non_subclassable_name = Some(kind.token_name());
+    if kind == OpaqueTypeClass::UnionType {
+        class.error_name = Some(kind.token_name());
+    }
+    let class = Rc::new(RefCell::new(class));
+    object
+        .borrow()
+        .subclasses
+        .borrow_mut()
+        .push(Rc::downgrade(&class));
+    class
+}
+
+/// The `types.UnionType` methods served by native `types` module functions.
+pub(crate) const UNION_TYPE_CLASS_METHODS: &[&str] = &[
+    "__eq__",
+    "__getitem__",
+    "__hash__",
+    "__ne__",
+    "__or__",
+    "__ror__",
+];
+
+fn union_type_method_registry_name(method: &str) -> &'static str {
+    match method {
+        "__eq__" => "types.UnionType.__eq__",
+        "__getitem__" => "types.UnionType.__getitem__",
+        "__hash__" => "types.UnionType.__hash__",
+        "__ne__" => "types.UnionType.__ne__",
+        "__or__" => "types.UnionType.__or__",
+        _ => "types.UnionType.__ror__",
+    }
+}
+
+/// The `types.UnionType` class method `name`, if it has a native body.
+pub(crate) fn union_type_class_method(name: &str) -> Option<Value> {
+    UNION_TYPE_CLASS_METHODS
+        .contains(&name)
+        .then(|| Value::builtin_function(union_type_method_registry_name(name)))
+}
+
+/// The value `type(x)` reports for a runtime type token: the class singleton
+/// for an opaque CPython type, otherwise the token itself.
+pub(crate) fn type_token_value(name: &'static str) -> Value {
+    match OpaqueTypeClass::from_token(name) {
+        Some(kind) => Value::py_class(kind.singleton()),
+        None => Value::builtin_function(name),
+    }
+}
+
+/// The legacy token name of an opaque type class (for name-keyed protocol
+/// tables), or `None` for any other class.
+pub(crate) fn opaque_type_token(class: &Rc<RefCell<PyClass>>) -> Option<&'static str> {
+    OpaqueTypeClass::from_class(class).map(OpaqueTypeClass::token_name)
+}
+
+/// Whether `class` is one of the opaque `builtins` type singletons (whose
+/// `__module__` / `__doc__` are virtual type attributes).
+pub(crate) fn is_opaque_builtin_type_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    OpaqueTypeClass::from_class(class).is_some_and(|kind| kind != OpaqueTypeClass::UnionType)
+}
+
+/// Register every already-built opaque class in the primitive constructor
+/// table (`register_lazy_class_dispatch` covers classes built later).
+pub(crate) fn for_each_materialized_opaque_type(
+    mut register: impl FnMut(&Rc<RefCell<PyClass>>, crate::builtin_registry::BuiltinDispatchFn),
+) {
+    OPAQUE_TYPE_CLASSES.with(|cells| {
+        for kind in OpaqueTypeClass::ALL {
+            if let Some(class) = cells[kind.index()].get() {
+                register(class, kind.constructor());
+            }
+        }
+    });
+}
+
+fn cannot_create_ctor<const KIND: usize>(
+    _interp: &mut Interpreter,
+    _args: &[ExpandedCallArg],
+) -> Result<Value> {
+    Err(PyError::named(
+        "TypeError",
+        format!(
+            "cannot create '{}' instances",
+            OpaqueTypeClass::ALL[KIND].token_name()
+        ),
+    ))
+}
+
+/// `types.CellType([contents])`.
+fn cell_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    if args.iter().any(|arg| arg.name.is_some()) {
+        return Err(pyrust_core::type_err!("cell() takes no keyword arguments"));
+    }
+    match args {
+        [] => Ok(pyrust_builtins::cell::cell_empty()),
+        [contents] => Ok(pyrust_builtins::cell::cell_with_value(
+            contents.value.clone(),
+        )),
+        _ => Err(pyrust_core::type_err!(
+            "cell expected at most 1 argument, got {}",
+            args.len()
+        )),
+    }
+}
+
+/// `types.CodeType(...)`: CPython's positional arity checks; PyRust cannot
+/// assemble a code object from raw bytecode fields.
+fn code_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    if args.iter().any(|arg| arg.name.is_some()) {
+        return Err(pyrust_core::type_err!("code() takes no keyword arguments"));
+    }
+    match args.len() {
+        n if n < 16 => Err(pyrust_core::type_err!(
+            "code expected at least 16 arguments, got {n}"
+        )),
+        n if n > 18 => Err(pyrust_core::type_err!(
+            "code expected at most 18 arguments, got {n}"
+        )),
+        _ => Err(PyError::named(
+            "NotImplementedError",
+            "PyRust cannot construct code objects from raw fields",
+        )),
+    }
+}
+
+/// `types.TracebackType(tb_next, tb_frame, tb_lasti, tb_lineno)`.
+fn traceback_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    const PARAMS: [&str; 4] = ["tb_next", "tb_frame", "tb_lasti", "tb_lineno"];
+    let positional = args.iter().take_while(|arg| arg.name.is_none()).count();
+    if positional > PARAMS.len() {
+        return Err(pyrust_core::type_err!(
+            "TracebackType() takes at most 4 arguments ({} given)",
+            args.len()
+        ));
+    }
+    let mut slots: [Option<Value>; 4] = Default::default();
+    for (slot, arg) in slots.iter_mut().zip(&args[..positional]) {
+        *slot = Some(arg.value.clone());
+    }
+    for arg in &args[positional..] {
+        let name = arg.name.as_deref().unwrap_or_default();
+        let Some(index) = PARAMS.iter().position(|param| *param == name) else {
+            return Err(pyrust_core::type_err!(
+                "'{name}' is an invalid keyword argument for TracebackType()"
+            ));
+        };
+        if slots[index].is_some() {
+            return Err(pyrust_core::type_err!(
+                "argument for TracebackType() given by name ('{name}') and position ({})",
+                index + 1
+            ));
+        }
+        slots[index] = Some(arg.value.clone());
+    }
+    let mut values = Vec::with_capacity(PARAMS.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        let Some(value) = slot else {
+            return Err(pyrust_core::type_err!(
+                "TracebackType() missing required argument '{}' (pos {})",
+                PARAMS[index],
+                index + 1
+            ));
+        };
+        values.push(value);
+    }
+    let [next, frame, lasti, lineno]: [Value; 4] = values
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("four traceback fields"));
+    if !next.is_none() && !pyrust_builtins::traceback::is_traceback(&next) {
+        return Err(pyrust_core::type_err!(
+            "expected traceback object or None, got '{}'",
+            value_type_name_str(&next)
+        ));
+    }
+    if !pyrust_builtins::frame::is_frame(&frame) {
+        return Err(pyrust_core::type_err!(
+            "TracebackType() argument 'tb_frame' must be frame, not {}",
+            value_type_name_str(&frame)
+        ));
+    }
+    let as_index = |value: &Value| -> Result<i64> {
+        value.as_int().ok_or_else(|| {
+            pyrust_core::type_err!(
+                "'{}' object cannot be interpreted as an integer",
+                value_type_name_str(value)
+            )
+        })
+    };
+    let lasti = as_index(&lasti)?;
+    let lineno = as_index(&lineno)?;
+    Ok(pyrust_builtins::traceback::traceback_node(
+        frame, next, lineno, lasti,
+    ))
+}

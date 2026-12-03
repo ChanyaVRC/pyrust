@@ -50,8 +50,8 @@ use crate::builtin_modules::operator::{getitem_value, setitem_value};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyValue, PyValueRef};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, function_type_singleton, lookup_exc_class, method_type_singleton,
-    primitive_class_by_name, render_value_repr, value_class,
+    ExpandedCallArg, Interpreter, OpaqueTypeClass, function_type_singleton, lookup_exc_class,
+    method_type_singleton, primitive_class_by_name, render_value_repr, value_class,
 };
 use crate::value::{GeneratorKind, InstanceAttrs, PyClass, PyInstance, PyModule, Value, ValueKind};
 
@@ -524,6 +524,120 @@ struct CoroutineWrapperState {
 /// `Value` for the `function` type singleton (`type(lambda: 0)`).  Used for
 /// both `FunctionType` and `LambdaType` (CPython aliases them to the same
 /// object).
+fn opaque_type_value(kind: OpaqueTypeClass) -> Value {
+    Value::py_class(kind.singleton())
+}
+
+/// Validate a `types.UnionType` slot-wrapper call: the receiver must be a
+/// union and exactly `arity` positional arguments must follow it.  Returns
+/// the receiver, its `__args__`, and the remaining arguments.
+fn union_type_receiver(
+    args: &[ExpandedCallArg],
+    method: &str,
+    arity: usize,
+) -> Result<(Value, Value, Vec<Value>)> {
+    let Some(first) = args.first() else {
+        return Err(type_error(format!(
+            "descriptor '{method}' of 'types.UnionType' object needs an argument"
+        )));
+    };
+    let this = first.value.clone();
+    let Some(members) = pyrust_builtins::union_type::union_type_args(&this) else {
+        return Err(type_error(format!(
+            "descriptor '{method}' requires a 'types.UnionType' object but received a '{}'",
+            crate::interpreter::error_type_name_str(&this)
+        )));
+    };
+    if args[1..].iter().any(|arg| arg.name.is_some()) {
+        return Err(type_error(format!(
+            "wrapper {method}() takes no keyword arguments"
+        )));
+    }
+    let rest: Vec<Value> = args[1..].iter().map(|arg| arg.value.clone()).collect();
+    if rest.len() != arity {
+        let noun = if arity == 1 { "argument" } else { "arguments" };
+        return Err(type_error(format!(
+            "expected {arity} {noun}, got {}",
+            rest.len()
+        )));
+    }
+    Ok((this, members, rest))
+}
+
+/// `union_richcompare`: only another `types.UnionType` compares; anything
+/// else (including `typing.Union[...]`) is `NotImplemented`.
+fn union_type_compare(
+    _interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    method: &str,
+) -> Result<Value> {
+    let (_, members, rest) = union_type_receiver(args, method, 1)?;
+    let Some(other) = pyrust_builtins::union_type::union_type_args(&rest[0]) else {
+        return Ok(Value::not_implemented());
+    };
+    let equal = pyrust_builtins::generic_alias::union_args_set_eq(&members, &other);
+    Ok(Value::bool_(if method == "__ne__" {
+        !equal
+    } else {
+        equal
+    }))
+}
+
+/// CPython's `is_unionable`: `None`, a type, a `types.GenericAlias`, or a
+/// `types.UnionType`.
+fn is_unionable(value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::None | ValueKind::PyClass(_) => true,
+        _ => {
+            pyrust_builtins::union_type::is_union_type(value)
+                || (pyrust_builtins::generic_alias::is_generic_alias(value)
+                    && pyrust_builtins::generic_alias::as_typing_union_args(value).is_none())
+        }
+    }
+}
+
+/// `_Py_union_type_or`: `self | other` (or `other | self`) when both sides
+/// are unionable, `NotImplemented` otherwise.
+fn union_type_or_impl(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    reflected: bool,
+) -> Result<Value> {
+    let method = if reflected { "__ror__" } else { "__or__" };
+    let (this, _, rest) = union_type_receiver(args, method, 1)?;
+    let other = rest.into_iter().next().unwrap_or_else(Value::none);
+    if !is_unionable(&other) {
+        return Ok(Value::not_implemented());
+    }
+    if reflected {
+        interp.eval_binary(other, BinaryOp::BitOr, this)
+    } else {
+        interp.eval_binary(this, BinaryOp::BitOr, other)
+    }
+}
+
+/// `union_getitem`: substitute the union's type parameters, then fold the
+/// new members back together with `|` (`(list[T] | int)[str]` is
+/// `list[str] | int`).
+fn union_type_getitem_impl(
+    interp: &mut Interpreter,
+    this: &Value,
+    members: &Value,
+    subscript: &Value,
+) -> Result<Value> {
+    let substituted = crate::builtin_modules::typing::union_substituted_members(
+        interp, this, members, subscript,
+    )?;
+    let mut items = substituted.into_iter();
+    let Some(mut result) = items.next() else {
+        return Ok(this.clone());
+    };
+    for item in items {
+        result = interp.eval_binary(result, BinaryOp::BitOr, item)?;
+    }
+    Ok(result)
+}
+
 fn function_type_value() -> Value {
     Value::py_class(function_type_singleton())
 }
@@ -686,36 +800,29 @@ pyrust_module! {
         "FunctionType"        => function_type_value(),
         // CPython: types.LambdaType — alias of FunctionType (same object).
         "LambdaType"          => function_type_value(),
-        // CPython runtime-object types already modelled by pyrust's built-in
-        // type-name tokens.  These aliases must be the exact objects returned
-        // by `type()` for representative runtime values.
-        "CodeType"            => Value::builtin_function(pyrust_builtins::code::TYPE_NAME),
-        "CellType"            => Value::builtin_function(pyrust_builtins::cell::TYPE_NAME),
-        "WrapperDescriptorType" => Value::builtin_function("wrapper_descriptor"),
-        "MethodWrapperType"   => Value::builtin_function(
-            pyrust_builtins::type_call_wrapper::TYPE_NAME,
-        ),
-        "MethodDescriptorType" => Value::builtin_function(
-            pyrust_builtins::unbound_method_descriptor::TYPE_NAME,
-        ),
-        "ClassMethodDescriptorType" => Value::builtin_function(
-            pyrust_builtins::classmethod::NATIVE_CLASS_METHOD_DESCRIPTOR_TYPE_NAME,
-        ),
+        // CPython runtime-object types (issue #3753).  Each is the real,
+        // non-subclassable class object `type()` returns for representative
+        // runtime values, so `type(f.__code__) is types.CodeType` holds and
+        // `isinstance(T, type)` is True.
+        "CodeType"            => opaque_type_value(OpaqueTypeClass::Code),
+        "CellType"            => opaque_type_value(OpaqueTypeClass::Cell),
+        "WrapperDescriptorType" => opaque_type_value(OpaqueTypeClass::WrapperDescriptor),
+        "MethodWrapperType"   => opaque_type_value(OpaqueTypeClass::MethodWrapper),
+        "MethodDescriptorType" => opaque_type_value(OpaqueTypeClass::MethodDescriptor),
+        "ClassMethodDescriptorType" => {
+            opaque_type_value(OpaqueTypeClass::ClassMethodDescriptor)
+        }
         // CPython: types.ModuleType — `type(sys)` (issue #2970).
         "ModuleType"          => Value::py_class(crate::interpreter::module_type_singleton()),
-        "TracebackType"       => Value::builtin_function(pyrust_builtins::traceback::TYPE_NAME),
-        "FrameType"           => Value::builtin_function(pyrust_builtins::frame::TYPE_NAME),
-        "GetSetDescriptorType" => Value::builtin_function(
-            pyrust_builtins::numeric_attrs_descriptor::GETSET_TYPE_NAME,
-        ),
-        "MemberDescriptorType" => Value::builtin_function(
-            pyrust_builtins::member_descriptor::MEMBER_DESCRIPTOR_TYPE_NAME,
-        ),
+        "TracebackType"       => opaque_type_value(OpaqueTypeClass::Traceback),
+        "FrameType"           => opaque_type_value(OpaqueTypeClass::Frame),
+        "GetSetDescriptorType" => opaque_type_value(OpaqueTypeClass::GetSetDescriptor),
+        "MemberDescriptorType" => opaque_type_value(OpaqueTypeClass::MemberDescriptor),
         // CPython: types.BuiltinFunctionType — `type(len)`.  Built-in
         // functions and methods share this type; `BuiltinMethodType` is the
         // same object.
-        "BuiltinFunctionType" => Value::builtin_function("builtin_function_or_method"),
-        "BuiltinMethodType"   => Value::builtin_function("builtin_function_or_method"),
+        "BuiltinFunctionType" => opaque_type_value(OpaqueTypeClass::BuiltinFunctionOrMethod),
+        "BuiltinMethodType"   => opaque_type_value(OpaqueTypeClass::BuiltinFunctionOrMethod),
         // CPython: types.GenericAlias — `type(list[int])`.  This must be the
         // SAME object `type(list[int])` returns (issue #2733), so identity
         // (`type(list[int]) is types.GenericAlias`) holds.  Calling it
@@ -729,20 +836,15 @@ pyrust_module! {
         // methods.  This is the real `method` class, so
         // `type(C().m) is types.MethodType`.
         "MethodType"          => method_type_value(),
-        // CPython: types.GeneratorType — `type(x for x in [])`.  `type()` of a
-        // generator returns the `generator` builtin-type sentinel, which is a
-        // by-name singleton, so identity holds.
-        "GeneratorType"       => Value::builtin_function("generator"),
+        // CPython: types.GeneratorType — `type(x for x in [])`.
+        "GeneratorType"       => opaque_type_value(OpaqueTypeClass::Generator),
         // CPython: types.CoroutineType — `type(async_def_call())`.
-        "CoroutineType"       => Value::builtin_function("coroutine"),
+        "CoroutineType"       => opaque_type_value(OpaqueTypeClass::Coroutine),
         // CPython: types.AsyncGeneratorType — type of `async def` generators.
-        "AsyncGeneratorType"  => Value::builtin_function("async_generator"),
-        // CPython: types.UnionType — `type(int | str)` (PEP 604).  `type()` of a
-        // union value reports the `types.UnionType` name tag, so identity holds
-        // and `typing.get_origin(int | str) is types.UnionType`.
-        "UnionType"           => Value::builtin_function(
-            pyrust_builtins::union_type::TYPE_NAME,
-        ),
+        "AsyncGeneratorType"  => opaque_type_value(OpaqueTypeClass::AsyncGenerator),
+        // CPython: types.UnionType — `type(int | str)` (PEP 604), so
+        // `typing.get_origin(int | str) is types.UnionType`.
+        "UnionType"           => opaque_type_value(OpaqueTypeClass::UnionType),
         // CPython: types.EllipsisType — `type(...)`; the real `ellipsis` class.
         "EllipsisType"        => primitive_type_value("ellipsis", Value::ellipsis()),
         // CPython: types.NotImplementedType — `type(NotImplemented)`; the real
@@ -777,6 +879,32 @@ pyrust_module! {
             setitem_value(_interp, ns.clone(), Value::string("__orig_bases__"), bases)?;
         }
         call_with_dict_kwargs(_interp, meta, &[name, resolved_bases, ns], &kwds)
+    }
+
+    // ── types.UnionType slots ────────────────────────────────────────────────
+
+    #[py_name = "UnionType.__eq__"]
+    fn union_type_eq(args) -> Result<Value> { union_type_compare(_interp, args, "__eq__") }
+
+    #[py_name = "UnionType.__ne__"]
+    fn union_type_ne(args) -> Result<Value> { union_type_compare(_interp, args, "__ne__") }
+
+    #[py_name = "UnionType.__hash__"]
+    fn union_type_hash(args) -> Result<Value> {
+        let (this, _, _) = union_type_receiver(args, "__hash__", 0)?;
+        Ok(Value::int(crate::interpreter::hash_value_with_interp(_interp, &this)?))
+    }
+
+    #[py_name = "UnionType.__or__"]
+    fn union_type_or(args) -> Result<Value> { union_type_or_impl(_interp, args, false) }
+
+    #[py_name = "UnionType.__ror__"]
+    fn union_type_ror(args) -> Result<Value> { union_type_or_impl(_interp, args, true) }
+
+    #[py_name = "UnionType.__getitem__"]
+    fn union_type_getitem(args) -> Result<Value> {
+        let (this, members, rest) = union_type_receiver(args, "__getitem__", 1)?;
+        union_type_getitem_impl(_interp, &this, &members, &rest[0])
     }
 
     /// Resolve MRO entries dynamically as specified by PEP 560.
@@ -1255,5 +1383,18 @@ pub(crate) fn post_load_init(
         .borrow_mut()
         .attrs
         .shift_remove(COROUTINE_WRAPPER_CLASS);
+    // The `UnionType.__or__`-style slot bodies are registry-only entries
+    // bound through the `types.UnionType` class, not module attributes.
+    let dotted: Vec<String> = module
+        .borrow()
+        .attrs_snapshot()
+        .keys()
+        .filter(|name| name.contains('.'))
+        .cloned()
+        .collect();
+    let mut borrow = module.borrow_mut();
+    for name in dotted {
+        borrow.remove_attr(&name);
+    }
     Ok(())
 }

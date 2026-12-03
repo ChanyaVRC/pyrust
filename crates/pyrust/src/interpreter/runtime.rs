@@ -394,18 +394,22 @@ pub(crate) use iteration::{
 mod type_objects {
     use super::{
         AnextAwaitable, AsyncGenASend, BigRangeIter, BuiltinTypeClass, CallableIter, EnumerateIter,
-        FilterIter, GetItemIter, IndexMap, InstanceAttrs, MapIter, NativeIterFrame,
-        NativeIteratorClass, ProviderIterator, PyClass, PyError, PyInstance, RangeIter, Rc,
-        RefCell, Result, UserFunctionKind, Value, ValueKind, ZipIter, builtin_type_class_by_name,
-        function_type_singleton, generic_alias_class_singleton, method_type_singleton,
-        module_type_singleton, primitive_class_for_value, type_class_singleton,
-        value_type_name_str,
+        ExpandedCallArg, FilterIter, GetItemIter, IndexMap, InstanceAttrs, Interpreter, MapIter,
+        NativeIterFrame, NativeIteratorClass, ProviderIterator, PyClass, PyError, PyInstance,
+        RangeIter, Rc, RefCell, Result, UserFunctionKind, Value, ValueKind, ZipIter,
+        builtin_type_class_by_name, function_type_singleton, generic_alias_class_singleton,
+        method_type_singleton, module_type_singleton, primitive_class_for_value,
+        type_class_singleton, value_type_name_str,
     };
     include!("runtime/type_objects.rs");
 }
 pub(crate) use pyrust_builtins::ordered_mapping::owner as ordered_dict_owner;
 #[cfg(test)]
 pub(crate) use type_objects::typing_class_singletons_initialized;
+pub(crate) use type_objects::{
+    OpaqueTypeClass, for_each_materialized_opaque_type, is_opaque_builtin_type_class,
+    opaque_type_token, type_token_value, union_type_class_method,
+};
 pub(crate) use type_objects::{
     full_type_name_str, initialize_typevar_attr, is_paramspec_args_class, is_paramspec_class,
     is_paramspec_kwargs_class, is_type_alias_class, is_typevar_class, is_typevartuple_class,

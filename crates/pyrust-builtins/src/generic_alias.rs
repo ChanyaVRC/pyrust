@@ -126,6 +126,16 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
             // collected from `__args__` (CPython's `_Py_make_parameters`).
             // It is GenericAlias's own attribute and must not proxy to origin.
             "__parameters__" => Some(collect_parameters(&s.args)),
+            // `_UnionGenericAlias` instance state: CPython names a two-member
+            // union containing `NoneType` "Optional" and leaves `_name` unset
+            // (`None`) otherwise; `__name__` falls back to the origin's.
+            "_name" if KIND == TYPING_UNION => {
+                Some(optional_union_name(&s.args).map_or_else(Value::none, Value::string))
+            }
+            "__name__" | "__qualname__" if KIND == TYPING_UNION => {
+                optional_union_name(&s.args).map(Value::string)
+            }
+            "_inst" if KIND == TYPING_UNION => Some(Value::bool_(true)),
             _ => None,
         }
     }
@@ -159,6 +169,14 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
                 args.len()
             ));
         }
+        // `_GenericAlias.__mro_entries__`: a `_SpecialForm` origin
+        // (`Union`, `Optional`, `Literal`) cannot be subclassed.
+        if KIND == TYPING_UNION || KIND == TYPING_LITERAL {
+            return Err(pyrust_core::type_err!(
+                "Cannot subclass {}",
+                self.repr(state)
+            ));
+        }
         let borrow = state.borrow();
         let alias = borrow
             .downcast_ref::<GenericAliasState>()
@@ -184,6 +202,13 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
             Some(s) => s,
             None => return false,
         };
+        // `_UnionGenericAlias.__eq__` also accepts a PEP 604 `types.UnionType`
+        // (`Union[int, str] == int | str`), comparing the member sets.
+        if KIND == TYPING_UNION
+            && let Some(other_args) = crate::union_type::union_type_args(other)
+        {
+            return union_args_set_eq(&s.args, &other_args);
+        }
         if let ValueKind::BuiltinObject {
             ops: other_ops,
             state: other_state,
@@ -223,6 +248,12 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
     fn hash(&self, state: &BuiltinState) -> Option<u64> {
         let borrow = state.borrow();
         let s = borrow.downcast_ref::<GenericAliasState>()?;
+        // `_UnionGenericAlias.__hash__` is `hash(frozenset(self.__args__))`,
+        // exactly like `types.UnionType`, so the two union spellings that
+        // compare equal also hash equal (`{int | str: 1}[Union[str, int]]`).
+        if KIND == TYPING_UNION {
+            return union_args_set_hash(&s.args);
+        }
         let origin_hash = value_hash_u64(&s.origin)?;
         // `typing.Union` hashes its args as a `frozenset` (order-independent),
         // so `hash(Union[int, str]) == hash(Union[str, int])` and stays
@@ -443,6 +474,17 @@ fn is_none_type_class(v: &Value) -> bool {
     )
 }
 
+/// `"Optional"` for a two-member union that contains `NoneType` (CPython's
+/// `_UnionGenericAlias(..., name="Optional")`), otherwise `None`.
+fn optional_union_name(args: &Value) -> Option<&'static str> {
+    match args.kind() {
+        ValueKind::Tuple(items) if items.len() == 2 && items.iter().any(is_none_type_class) => {
+            Some("Optional")
+        }
+        _ => None,
+    }
+}
+
 /// Produce the repr for a single type argument, matching how CPython formats
 /// `GenericAlias.__repr__`.  For a class this is just the qualified name
 /// (e.g. `"int"`, `"str"`).  For nested GenericAlias values (e.g.
@@ -620,7 +662,7 @@ fn class_chain_is_str(class: &Rc<RefCell<PyClass>>) -> bool {
 /// `dict[str, list[T]]`) contribute their own parameters recursively.  Plain
 /// classes (`int`, `str`) and `Ellipsis` are not parameters.  Always returns a
 /// tuple (empty for fully-concrete aliases like `list[int]`).
-fn collect_parameters(args: &Value) -> Value {
+pub fn collect_parameters(args: &Value) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let items: Vec<Value> = match args.kind() {
         ValueKind::Tuple(items) => items.to_vec(),
@@ -706,6 +748,21 @@ fn value_hash_u64(v: &Value) -> Option<u64> {
         ptr.hash(&mut h);
         return Some(h.finish());
     }
+    // A `TypeVar` / `ParamSpec` member hashes by identity (`object.__hash__`),
+    // consistent with the identity `Value::eq` the data-only set compare uses.
+    if let ValueKind::PyInstance(rc) = v.kind() {
+        let mut h = DefaultHasher::new();
+        (std::rc::Rc::as_ptr(rc) as usize).hash(&mut h);
+        return Some(h.finish());
+    }
+    // A legacy `BuiltinFunction` type token (`type(iter([]))`): identity hash.
+    if matches!(v.kind(), ValueKind::BuiltinFunction(_))
+        && let Some(function) = v.as_function_rc()
+    {
+        let mut h = DefaultHasher::new();
+        (std::rc::Rc::as_ptr(function) as usize).hash(&mut h);
+        return Some(h.finish());
+    }
     // Tuple of PyClass pointers (the args tuple).
     if let ValueKind::Tuple(items) = v.kind() {
         let mut h = DefaultHasher::new();
@@ -783,7 +840,7 @@ pub fn as_typing_union_args(v: &Value) -> Option<Value> {
 /// `frozenset(a.__args__) == frozenset(b.__args__)`.  The flatten helper
 /// de-dups args, so equal length plus every member of `a` present in `b` is a
 /// faithful set comparison.
-fn union_args_set_eq(a: &Value, b: &Value) -> bool {
+pub fn union_args_set_eq(a: &Value, b: &Value) -> bool {
     match (a.kind(), b.kind()) {
         (ValueKind::Tuple(xs), ValueKind::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| x == y))
@@ -837,7 +894,7 @@ pub fn literal_members_equal(a: &Value, b: &Value) -> bool {
 /// `union_args_set_eq`.  XOR of the per-element hashes is commutative, matching
 /// the `frozenset(args)` hash CPython uses.  Returns `None` if any arg is
 /// unhashable.
-fn union_args_set_hash(args: &Value) -> Option<u64> {
+pub fn union_args_set_hash(args: &Value) -> Option<u64> {
     match args.kind() {
         ValueKind::Tuple(items) => {
             let mut acc: u64 = 0;
@@ -929,6 +986,29 @@ pub fn callable_alias_class_of(v: &Value) -> Option<Rc<RefCell<PyClass>>> {
         return None;
     }
     CALLABLE_ALIAS_CLASS.with(|slot| slot.borrow().as_ref().and_then(std::rc::Weak::upgrade))
+}
+
+// Thread-local justification:
+// (a) Why `thread_local!`: Stores the `!Send` `Weak<RefCell<PyClass>>`
+//     identity of `typing._UnionGenericAlias`, so `type(Union[int, str])` can
+//     report it without this crate importing `typing`.
+// (b) Multi-interpreter / multi-threaded impact: the newest `typing` import
+//     on a thread owns the class; separate threads register their own.
+pyrust_core::gil_local! {
+    static UNION_ALIAS_CLASS: RefCell<Option<std::rc::Weak<RefCell<PyClass>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Record the class `type()` reports for a `typing.Union[...]` alias.
+pub fn register_union_alias_class(class: &Rc<RefCell<PyClass>>) {
+    UNION_ALIAS_CLASS.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(class)));
+}
+
+/// The registered `typing._UnionGenericAlias` class when `v` is a
+/// `typing.Union[...]` / `typing.Optional[...]` alias.
+pub fn union_alias_class_of(v: &Value) -> Option<Rc<RefCell<PyClass>>> {
+    as_typing_union_args(v)?;
+    UNION_ALIAS_CLASS.with(|slot| slot.borrow().as_ref().and_then(std::rc::Weak::upgrade))
 }
 
 /// CPython's `_collections_abc._is_param_expr` for the data-only cases the

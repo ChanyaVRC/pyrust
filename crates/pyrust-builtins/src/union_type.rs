@@ -8,8 +8,6 @@
 //! implementation backed by `UnionTypeState { args }`.
 
 use std::any::Any;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 use pyrust_core::{
     BuiltinState, BuiltinTypeOps, CanonicalClassTag, PyKey, Value, ValueKind, builtin_ops_is,
@@ -24,6 +22,11 @@ pub struct UnionTypeOps;
 
 pub const UNION_TYPE_OPS: &UnionTypeOps = &UnionTypeOps;
 pub const TYPE_NAME: &str = "types.UnionType";
+
+/// `types.UnionType.__doc__` (CPython 3.12).
+pub const DOC: &str = "Represent a PEP 604 union type
+
+E.g. for int | str";
 
 impl BuiltinTypeOps for UnionTypeOps {
     fn type_name(&self) -> &'static str {
@@ -56,44 +59,42 @@ impl BuiltinTypeOps for UnionTypeOps {
         let s = borrow.downcast_ref::<UnionTypeState>()?;
         match name {
             "__args__" => Some(s.args.clone()),
+            // `_Py_make_parameters(__args__)`: the de-duplicated type
+            // variables of the members (`(list[T] | int).__parameters__`).
+            "__parameters__" => Some(crate::generic_alias::collect_parameters(&s.args)),
+            // Class attributes of `types.UnionType` seen through an instance.
+            "__module__" => Some(Value::string("types")),
+            "__doc__" => Some(Value::string(DOC)),
             _ => None,
         }
     }
 
-    /// Two `UnionType` values are equal iff they contain the same set of types,
-    /// regardless of order (CPython semantics: `int | str == str | int` is `True`).
+    /// Two unions are equal iff they contain the same set of types,
+    /// regardless of order (`int | str == str | int`).  `==` against a
+    /// `typing.Union[...]` alias is decided by the alias's reflected
+    /// `_UnionGenericAlias.__eq__`, which compares the same member sets, so
+    /// the operator result is symmetric.
     fn eq(&self, state: &BuiltinState, other: &Value) -> bool {
-        let borrow = state.borrow();
-        let s = match borrow.downcast_ref::<UnionTypeState>() {
-            Some(s) => s,
-            None => return false,
-        };
-        if let ValueKind::BuiltinObject {
-            ops: other_ops,
-            state: other_state,
-        } = other.kind()
-        {
-            if !builtin_ops_is::<UnionTypeOps>(other_ops) {
-                return false;
-            }
-            let other_borrow = other_state.borrow();
-            let other_s = match other_borrow.downcast_ref::<UnionTypeState>() {
-                Some(s) => s,
+        let args = {
+            let borrow = state.borrow();
+            match borrow.downcast_ref::<UnionTypeState>() {
+                Some(s) => s.args.clone(),
                 None => return false,
-            };
-            // Compare as sets: same elements, regardless of order.
-            args_eq_as_set(&s.args, &other_s.args)
-        } else {
-            false
+            }
+        };
+        match union_type_args(other).or_else(|| crate::generic_alias::as_typing_union_args(other)) {
+            Some(other_args) => crate::generic_alias::union_args_set_eq(&args, &other_args),
+            None => false,
         }
     }
 
-    /// `hash(int | str)` — CPython computes this as `hash(frozenset(__args__))`.
-    /// We approximate by hashing the XOR of sorted component hashes.
+    /// `hash(int | str)` is `hash(frozenset(__args__))` in CPython; share the
+    /// order-independent member hash with `typing.Union[...]` so equal unions
+    /// of either spelling hash equal.
     fn hash(&self, state: &BuiltinState) -> Option<u64> {
         let borrow = state.borrow();
         let s = borrow.downcast_ref::<UnionTypeState>()?;
-        hash_args(&s.args)
+        crate::generic_alias::union_args_set_hash(&s.args)
     }
 
     fn to_key(&self, state: &BuiltinState) -> Option<PyKey> {
@@ -135,64 +136,6 @@ pub fn repr_type_component(v: &Value) -> String {
     }
 }
 
-/// Compare two `__args__` tuples as unordered sets.
-fn args_eq_as_set(a: &Value, b: &Value) -> bool {
-    let a_items = match a.kind() {
-        ValueKind::Tuple(items) => items.to_vec(),
-        _ => return a == b,
-    };
-    let b_items = match b.kind() {
-        ValueKind::Tuple(items) => items.to_vec(),
-        _ => return false,
-    };
-    if a_items.len() != b_items.len() {
-        return false;
-    }
-    // Check that every item in a appears in b (O(n^2) but unions are tiny).
-    for ai in &a_items {
-        if !b_items.iter().any(|bi| ai == bi) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Hash the args tuple as a set (order-independent).
-fn hash_args(args: &Value) -> Option<u64> {
-    let items = match args.kind() {
-        ValueKind::Tuple(items) => items.to_vec(),
-        _ => return None,
-    };
-    // Sort hashes and XOR-accumulate so the result is order-independent.
-    let mut hashes: Vec<u64> = items.iter().map(component_hash).collect::<Option<_>>()?;
-    hashes.sort_unstable();
-    let mut xor: u64 = 0;
-    for v in hashes {
-        xor ^= v;
-    }
-    // Mix to spread bits.
-    let mut hasher = DefaultHasher::new();
-    xor.hash(&mut hasher);
-    Some(hasher.finish())
-}
-
-/// Stable hash for a single union component (type value).
-fn component_hash(v: &Value) -> Option<u64> {
-    if let ValueKind::PyClass(rc) = v.kind() {
-        let ptr = std::rc::Rc::as_ptr(rc) as u64;
-        let mut h = DefaultHasher::new();
-        ptr.hash(&mut h);
-        return Some(h.finish());
-    }
-    if matches!(v.kind(), ValueKind::BuiltinFunction(_)) {
-        let mut h = DefaultHasher::new();
-        let function = v.as_function_rc()?;
-        (std::rc::Rc::as_ptr(function) as usize).hash(&mut h);
-        return Some(h.finish());
-    }
-    None
-}
-
 /// Construct a `UnionType` value by combining `lhs` and `rhs`.
 ///
 /// Flattens any `UnionType` components so `(int | str) | float` becomes
@@ -204,7 +147,9 @@ pub fn make_union_type(lhs: Value, rhs: Value) -> Value {
     let mut components: Vec<Value> = Vec::new();
     collect_union_components(lhs, &mut components);
     collect_union_components(rhs, &mut components);
-    // Deduplicate: keep only the first occurrence of each type identity.
+    // Deduplicate: keep only the first occurrence of each type identity
+    // (`types.GenericAlias` members compare by value, CPython's
+    // `dedup_and_flatten_args`).
     let mut deduped: Vec<Value> = Vec::with_capacity(components.len());
     for v in components {
         if !deduped.iter().any(|u| same_type_identity(u, &v)) {
@@ -227,6 +172,9 @@ pub fn make_union_type(lhs: Value, rhs: Value) -> Value {
 /// - `PyClass` identity: same `Rc` pointer (same class object).
 /// - `BuiltinFunction` identity: same concrete function-object Rc.
 fn same_type_identity(a: &Value, b: &Value) -> bool {
+    if crate::generic_alias::is_generic_alias(a) && crate::generic_alias::is_generic_alias(b) {
+        return a == b;
+    }
     match (a.kind(), b.kind()) {
         (ValueKind::PyClass(ra), ValueKind::PyClass(rb)) => std::rc::Rc::ptr_eq(ra, rb),
         (ValueKind::BuiltinFunction(_), ValueKind::BuiltinFunction(_)) => {

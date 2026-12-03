@@ -258,10 +258,19 @@ fn private_types(interp: &mut Interpreter) -> Result<Vec<(&'static str, Value)>>
         ("dict_items", value_class(&items)),
         ("mappingproxy", value_class(&type_dict)),
         // Generator, coroutine, and async-generator objects report these
-        // name tokens as their type.
-        ("generator", builtin("generator")),
-        ("coroutine", builtin("coroutine")),
-        ("async_generator", builtin("async_generator")),
+        // class objects as their type (issue #3753).
+        (
+            "generator",
+            crate::interpreter::type_token_value("generator"),
+        ),
+        (
+            "coroutine",
+            crate::interpreter::type_token_value("coroutine"),
+        ),
+        (
+            "async_generator",
+            crate::interpreter::type_token_value("async_generator"),
+        ),
     ])
 }
 

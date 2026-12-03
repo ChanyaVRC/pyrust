@@ -184,9 +184,20 @@ fn isinstance_check(
     // of its `__args__`.  Detect the alias by its origin being the `Union`
     // special form and recurse over its members.
     if let Some(args) = pyrust_builtins::generic_alias::as_typing_union_args(cls) {
+        // `_UnionGenericAlias.__instancecheck__(obj)` is
+        // `__subclasscheck__(type(obj))`, i.e. `issubclass(type(obj), arg)`
+        // per member, so a `TypeVar` member reports the issubclass() error.
+        // Types still modelled as name tokens keep the per-member isinstance.
+        let obj_type = crate::interpreter::value_class(obj);
+        let type_is_class = matches!(obj_type.kind(), ValueKind::PyClass(_));
         if let ValueKind::Tuple(items) = args.kind() {
             for item in items.iter() {
-                if isinstance_check(fn_name, obj, item, interp)? {
+                let matched = if type_is_class {
+                    issubclass_check("issubclass", &obj_type, item, interp)?
+                } else {
+                    isinstance_check(fn_name, obj, item, interp)?
+                };
+                if matched {
                     return Ok(true);
                 }
             }

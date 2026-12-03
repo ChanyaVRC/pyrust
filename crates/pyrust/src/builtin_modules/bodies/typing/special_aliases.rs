@@ -991,3 +991,196 @@ fn substitute(
     };
     interp.eval_index(value, index)
 }
+
+// ── _UnionGenericAlias / types.UnionType ─────────────────────────────────────
+
+/// The `typing.Union[...]` alias receiver of a `_UnionGenericAlias` method and
+/// its `__args__`.
+fn union_alias_receiver(args: &[ExpandedCallArg], method: &str) -> Result<(Value, Value)> {
+    let this = positional_arg(args, 0);
+    match pyrust_builtins::generic_alias::as_typing_union_args(&this) {
+        Some(members) => Ok((this, members)),
+        None => Err(pyrust_core::type_err!(
+            "_UnionGenericAlias.{method}() requires a typing.Union alias"
+        )),
+    }
+}
+
+/// Whether `value` is either union spelling (`int | str` or `Union[...]`).
+fn union_members(value: &Value) -> Option<Value> {
+    pyrust_builtins::union_type::union_type_args(value)
+        .or_else(|| pyrust_builtins::generic_alias::as_typing_union_args(value))
+}
+
+/// `_Py_subs_parameters` / `_GenericAlias._determine_new_args` for the two
+/// union spellings: substitute `subscript` for the type parameters collected
+/// from `members` and return the new member list.
+pub(crate) fn union_substituted_members(
+    interp: &mut Interpreter,
+    self_value: &Value,
+    members: &Value,
+    subscript: &Value,
+) -> Result<Vec<Value>> {
+    let parameters =
+        super::support::tuple_items(&pyrust_builtins::generic_alias::collect_parameters(members));
+    let self_repr = crate::interpreter::render_value_repr(interp, self_value)?;
+    if parameters.is_empty() {
+        return Err(pyrust_core::type_err!("{self_repr} is not a generic class"));
+    }
+    let raw = super::support::tuple_items(subscript);
+    if raw.len() != parameters.len() {
+        let quantity = if raw.len() > parameters.len() {
+            "many"
+        } else {
+            "few"
+        };
+        return Err(pyrust_core::type_err!(
+            "Too {quantity} arguments for {self_repr}; actual {}, expected {}",
+            raw.len(),
+            parameters.len()
+        ));
+    }
+    // `TypeVar.__typing_subst__`: `_type_check(arg, msg, is_argument=True)`.
+    let mut replacements = Vec::with_capacity(raw.len());
+    for value in raw {
+        replacements.push(type_check(interp, value, PARAMETERS_MUST_BE_TYPES)?);
+    }
+    let mut substituted = Vec::new();
+    for member in super::support::tuple_items(members) {
+        substituted.push(substitute(interp, &member, &parameters, &replacements)?);
+    }
+    Ok(substituted)
+}
+
+/// `_UnionGenericAlias.copy_with(self, params)`: `Union[params]`.
+pub(super) fn union_alias_copy_with(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let mut bound = super::args::bind(&super::args::UNION_COPY_WITH, args)?;
+    let this = bound.or_none(0);
+    let params = bound.or_none(1);
+    union_alias_receiver(
+        &[ExpandedCallArg {
+            name: None,
+            value: this,
+        }],
+        "copy_with",
+    )?;
+    let params = interp.collect_iterable(&params)?;
+    union_of(interp, Value::tuple(params))
+}
+
+/// `_UnionGenericAlias.__getitem__`: substitute the type parameters, then
+/// `copy_with` (`Union[int, T][str]` → `typing.Union[int, str]`).
+pub(super) fn union_alias_getitem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let (this, members) = union_alias_receiver(args, "__getitem__")?;
+    let subscript = positional_arg(&args[1..], 0);
+    let substituted = union_substituted_members(interp, &this, &members, &subscript)?;
+    union_of(interp, Value::tuple(substituted))
+}
+
+/// `_UnionGenericAlias.__eq__`: `set(self.__args__) == set(other.__args__)`
+/// against either union spelling, `NotImplemented` otherwise.
+pub(super) fn union_alias_eq(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let (_, members) = union_alias_receiver(args, "__eq__")?;
+    let other = positional_arg(&args[1..], 0);
+    Ok(match union_members(&other) {
+        Some(other_members) => Value::bool_(pyrust_builtins::generic_alias::union_args_set_eq(
+            &members,
+            &other_members,
+        )),
+        None => Value::not_implemented(),
+    })
+}
+
+/// `_UnionGenericAlias.__hash__`: `hash(frozenset(self.__args__))`, the
+/// same value the `hash()` builtin reports for the alias.
+pub(super) fn union_alias_hash(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let (this, _) = union_alias_receiver(args, "__hash__")?;
+    let hash = crate::interpreter::hash_value_with_interp(interp, &this)?;
+    Ok(Value::int(hash))
+}
+
+/// `_UnionGenericAlias.__repr__`.
+pub(super) fn union_alias_repr(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let (this, _) = union_alias_receiver(args, "__repr__")?;
+    Ok(Value::string(crate::interpreter::render_value_repr(
+        interp, &this,
+    )?))
+}
+
+/// `_UnionGenericAlias.__reduce__`: `(operator.getitem, (Union, args))`,
+/// even for an `Optional[...]` alias.
+pub(super) fn union_alias_reduce(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let (this, members) = union_alias_receiver(args, "__reduce__")?;
+    let origin = interp.get_attr(&this, "__origin__")?;
+    let operator = interp.load_module("operator")?;
+    let getitem = interp.get_attr(&operator, "getitem")?;
+    Ok(Value::tuple(vec![
+        getitem,
+        Value::tuple(vec![origin, members]),
+    ]))
+}
+
+/// `_GenericAlias.__or__` / `__ror__` for a union alias.
+pub(super) fn union_alias_or(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    reflected: bool,
+) -> Result<Value> {
+    let (this, _) = union_alias_receiver(args, if reflected { "__ror__" } else { "__or__" })?;
+    union_with(interp, this, positional_arg(&args[1..], 0), reflected)
+}
+
+/// `_GenericAlias.__mro_entries__` with a `_SpecialForm` origin.
+pub(super) fn union_alias_mro_entries(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let (this, _) = union_alias_receiver(args, "__mro_entries__")?;
+    let rendered = crate::interpreter::render_value_repr(interp, &this)?;
+    Err(pyrust_core::type_err!("Cannot subclass {rendered}"))
+}
+
+/// `_UnionGenericAlias.__subclasscheck__(cls)`: `True` when
+/// `issubclass(cls, arg)` holds for any member, otherwise the method falls
+/// off its loop and returns `None`; `__instancecheck__(obj)` checks
+/// `type(obj)`.
+pub(super) fn union_alias_check(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    instance: bool,
+) -> Result<Value> {
+    let method = if instance {
+        "__instancecheck__"
+    } else {
+        "__subclasscheck__"
+    };
+    let (_, members) = union_alias_receiver(args, method)?;
+    let subject = positional_arg(&args[1..], 0);
+    let cls = if instance {
+        crate::interpreter::value_class(&subject)
+    } else {
+        subject
+    };
+    for member in super::support::tuple_items(&members) {
+        let result = issubclass(interp, cls.clone(), member)?;
+        if result.truthy_raw() {
+            return Ok(Value::bool_(true));
+        }
+    }
+    Ok(Value::none())
+}

@@ -485,7 +485,13 @@ impl Interpreter {
         if Rc::ptr_eq(class, &object_class_singleton())
             || crate::interpreter::is_primitive_class(class)
         {
-            let n = class.borrow().name.clone();
+            // CPython names the type by its `tp_name` (`types.UnionType`).
+            let n = {
+                let class = class.borrow();
+                class
+                    .non_subclassable_name
+                    .map_or_else(|| class.name.clone(), str::to_string)
+            };
             return Err(pyrust_core::type_err!(
                 "cannot set '{name}' attribute of immutable type '{n}'"
             ));

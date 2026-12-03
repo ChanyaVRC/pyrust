@@ -24,6 +24,26 @@ fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'stat
     }
 }
 
+/// A class-level method of either union spelling, bound to `target`: the
+/// native `types.UnionType` slots for `int | str`, or the own methods of
+/// `typing._UnionGenericAlias` for `typing.Union[...]` (issue #3753).
+fn union_class_method(target: &Value, name: &str) -> Option<Value> {
+    let descriptor = if pyrust_builtins::union_type::is_union_type(target) {
+        crate::interpreter::union_type_class_method(name)?
+    } else {
+        let class = pyrust_builtins::generic_alias::union_alias_class_of(target)?;
+        class.borrow().attrs.get(name).cloned()?
+    };
+    let ValueKind::BuiltinFunction(registry_name) = descriptor.kind() else {
+        return None;
+    };
+    Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+        name,
+        target.clone(),
+        registry_name,
+    ))
+}
+
 /// Bind class-level attributes whose behavior is specific to a concrete
 /// built-in rather than to Python's generic descriptor protocol.
 pub(crate) fn bind_builtin_class_special(
@@ -686,6 +706,12 @@ impl Interpreter {
                     method.name(),
                     target.clone(),
                 ));
+            }
+            // Issue #3753: the class-level methods of both union spellings
+            // (`types.UnionType.__or__`, `_UnionGenericAlias.copy_with`, …)
+            // bind to the union value before any origin forwarding.
+            if let Some(method) = union_class_method(target, name) {
+                return Ok(method);
             }
             // Issue #2133: a `GenericAlias` (`list[int]`) proxies
             // attribute access to its `__origin__`, so `list[int].

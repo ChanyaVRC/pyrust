@@ -301,3 +301,4 @@ pub(super) const SPECIAL_FORM_INIT: Sig = sig("_SpecialForm.__init__", &["self",
 pub(super) const ANNOTATED_CLASS_GETITEM: Sig =
     sig("Annotated.__class_getitem__", &["cls", "params"], 0);
 pub(super) const COPY_WITH: Sig = sig("_GenericAlias.copy_with", &["self", "args"], 0);
+pub(super) const UNION_COPY_WITH: Sig = sig("_UnionGenericAlias.copy_with", &["self", "params"], 0);

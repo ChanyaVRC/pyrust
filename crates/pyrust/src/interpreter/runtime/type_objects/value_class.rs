@@ -24,7 +24,7 @@ pub(crate) fn value_class(value: &Value) -> Value {
             Value::py_class(method_type_singleton())
         }
         ValueKind::BuiltinFunction(name) => {
-            Value::builtin_function(pyrust_core::builtin_callable_presentation(name).type_name())
+            type_token_value(pyrust_core::builtin_callable_presentation(name).type_name())
         }
         ValueKind::PyModule(_) => Value::py_class(module_type_singleton()),
         ValueKind::SuperProxy { .. }
@@ -37,7 +37,7 @@ pub(crate) fn value_class(value: &Value) -> Value {
             // body (`type(g)` via a callback), because the resume path holds
             // the cell mutably checked out for the whole of it (#2978).
             if let Some(name) = cell.kind().frame_type_name() {
-                return Value::builtin_function(name);
+                return type_token_value(name);
             }
             // Built-in iterators drop the cell before running user code, so
             // their concrete cursor type is always readable here.
@@ -50,7 +50,7 @@ pub(crate) fn value_class(value: &Value) -> Value {
                 iterator
                     .class()
                     .map(Value::py_class)
-                    .unwrap_or_else(|| Value::builtin_function(iterator.fallback_class_name()))
+                    .unwrap_or_else(|| type_token_value(iterator.fallback_class_name()))
             } else if state.downcast_ref::<EnumerateIter>().is_some() {
                 Value::py_class(BuiltinTypeClass::Enumerate.singleton())
             } else if state.downcast_ref::<ZipIter>().is_some() {
@@ -78,30 +78,35 @@ pub(crate) fn value_class(value: &Value) -> Value {
                     .map(NativeIteratorClass::singleton)
                     .or_else(|| builtin_type_class_by_name(native.type_name))
                     .map(Value::py_class)
-                    .unwrap_or_else(|| Value::builtin_function(native.type_name))
+                    .unwrap_or_else(|| type_token_value(native.type_name))
             } else if state.downcast_ref::<AsyncGenASend>().is_some() {
                 Value::builtin_function("async_generator_asend")
             } else if state.downcast_ref::<AnextAwaitable>().is_some() {
                 Value::builtin_function("anext_awaitable")
             } else {
-                Value::builtin_function("generator")
+                type_token_value("generator")
             }
         }
         ValueKind::BuiltinObject { ops, .. } => {
             if pyrust_builtins::super_bound_builtin::as_super_bound_builtin(value).is_some() {
-                return Value::builtin_function("builtin_function_or_method");
+                return type_token_value("builtin_function_or_method");
             }
             if pyrust_builtins::classmethod::as_class_bound_any(value).is_some() {
                 return Value::py_class(method_type_singleton());
             }
             if pyrust_builtins::bound_method::is_method_wrapper(value) {
-                return Value::builtin_function("method-wrapper");
+                return type_token_value("method-wrapper");
             }
             if pyrust_builtins::generic_alias::is_generic_alias(value) {
                 // `collections.abc.Callable[...]` is CPython's
                 // `_CallableGenericAlias` subclass of `types.GenericAlias`.
                 if let Some(class) = pyrust_builtins::generic_alias::callable_alias_class_of(value)
                 {
+                    return Value::py_class(class);
+                }
+                // `typing.Union[...]` / `Optional[...]` are `_UnionGenericAlias`
+                // instances once `typing` has registered that class.
+                if let Some(class) = pyrust_builtins::generic_alias::union_alias_class_of(value) {
                     return Value::py_class(class);
                 }
                 return Value::py_class(generic_alias_class_singleton());
@@ -114,7 +119,7 @@ pub(crate) fn value_class(value: &Value) -> Value {
             if pyrust_builtins::memoryview::is_memoryview_ops(ops) {
                 return Value::py_class(BuiltinTypeClass::MemoryView.singleton());
             }
-            Value::builtin_function(ops.type_name())
+            type_token_value(ops.type_name())
         }
         ValueKind::Bool(_)
         | ValueKind::Int(_)

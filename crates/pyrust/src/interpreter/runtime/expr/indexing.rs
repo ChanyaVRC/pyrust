@@ -275,6 +275,20 @@ impl Interpreter {
                     } else {
                         ops.get_item(state, &index)
                     }
+                } else if pyrust_builtins::union_type::is_union_type(target)
+                    || pyrust_builtins::generic_alias::union_alias_class_of(target).is_some()
+                {
+                    // Issue #3753: both union spellings substitute their type
+                    // parameters through their class's `__getitem__`
+                    // (`(list[T] | int)[str]`, `Union[int, T][str]`).
+                    let method = self.get_attr(target, "__getitem__")?;
+                    self.call_function_expanded(
+                        method,
+                        &[ExpandedCallArg {
+                            name: None,
+                            value: index,
+                        }],
+                    )
                 } else {
                     // Built-in object types opt in to subscripting via
                     // `BuiltinTypeOps::get_item`. The default implementation
