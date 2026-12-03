@@ -65,6 +65,213 @@ fn oserror_remap_errno(value: &Value) -> Option<i64> {
     value_to_bigint(&integer).and_then(|integer| integer.to_i64())
 }
 
+/// The structured state `OSError`'s constructor derives from its positional
+/// arguments (CPython 3.12 `oserror_parse_args` + `oserror_init`).
+pub(crate) struct OsErrorFields {
+    /// `errno` / `strerror` are set together, only for 2..=5 arguments;
+    /// `None` here is the C `NULL` (an absent native slot), not Python `None`.
+    errno_and_strerror: Option<(Value, Value)>,
+    /// A real (non-`None`) `filename`, and then the optional `filename2`.
+    filename: Option<Value>,
+    filename2: Option<Value>,
+    /// The final `args` tuple contents.
+    args: Vec<Value>,
+}
+
+/// Parse `OSError(*args)` the way `OSError_new` / `OSError_init` do.
+///
+/// Two to five positional arguments populate `errno`, `strerror`, `filename`
+/// and `filename2` (the fourth, `winerror`, is ignored off Windows).  Whenever a
+/// real `filename` is supplied, `args` shrinks to `(errno, strerror)`; any other
+/// argument count (0, 1, or more than 5) leaves every field unset and `args`
+/// untouched.  A `None` filename also keeps `args` whole and drops `filename2`.
+pub(crate) fn oserror_parse_constructor_args(args: &[Value]) -> OsErrorFields {
+    let mut fields = OsErrorFields {
+        errno_and_strerror: None,
+        filename: None,
+        filename2: None,
+        args: args.to_vec(),
+    };
+    if !(2..=5).contains(&args.len()) {
+        return fields;
+    }
+    fields.errno_and_strerror = Some((args[0].clone(), args[1].clone()));
+    if let Some(filename) = args.get(2).filter(|filename| !filename.is_none()) {
+        fields.filename = Some(filename.clone());
+        fields.filename2 = args
+            .get(4)
+            .filter(|filename2| !filename2.is_none())
+            .cloned();
+        fields.args.truncate(2);
+    }
+    fields
+}
+
+impl OsErrorFields {
+    /// Write the parsed state onto an instance's native slots, as
+    /// `oserror_init` does: `args`, `errno` and `strerror` are always
+    /// replaced (cleared when the arguments carried none), while `filename`
+    /// and `filename2` are only ever set — re-initialising with fewer
+    /// arguments keeps the earlier ones.
+    pub(crate) fn store(self, attrs: &mut InstanceAttrs) {
+        attrs.insert_slot("args", Value::tuple(self.args));
+        match self.errno_and_strerror {
+            Some((errno, strerror)) => {
+                attrs.insert_slot("errno", errno);
+                attrs.insert_slot("strerror", strerror);
+            }
+            None => {
+                attrs.shift_remove_slot("errno");
+                attrs.shift_remove_slot("strerror");
+            }
+        }
+        if let Some(filename) = self.filename {
+            attrs.insert_slot("filename", filename);
+        }
+        if let Some(filename2) = self.filename2 {
+            attrs.insert_slot("filename2", filename2);
+        }
+    }
+}
+
+/// The constructor arguments that rebuild `exception` (`BaseException.__reduce__`,
+/// `copy`, `pickle`): its `args` tuple, except that an `OSError` with a
+/// `filename` gets it (and `filename2`) re-attached, since the constructor
+/// strips both from `args` (CPython `OSError_reduce`).
+pub(crate) fn exception_reduce_args(exception: &Rc<RefCell<PyInstance>>) -> Value {
+    let inst = exception.borrow();
+    let args = inst
+        .attrs
+        .get_slot("args")
+        .cloned()
+        .unwrap_or_else(|| Value::tuple(Vec::new()));
+    let Some(items) = args.as_tuple() else {
+        return args;
+    };
+    let Some(filename) = inst
+        .attrs
+        .get_slot("filename")
+        .filter(|filename| !filename.is_none())
+    else {
+        return args;
+    };
+    if items.len() < 2 || !classify_exception_class(&inst.class).os_error {
+        return args;
+    }
+    let mut rebuilt = vec![items[0].clone(), items[1].clone(), filename.clone()];
+    if let Some(filename2) = inst
+        .attrs
+        .get_slot("filename2")
+        .filter(|filename2| !filename2.is_none())
+    {
+        rebuilt.push(Value::none());
+        rebuilt.push(filename2.clone());
+    }
+    Value::tuple(rebuilt)
+}
+
+/// The native-slot state CPython's `AttributeError.__getstate__` and
+/// `ImportError.__getstate__` add to an exception's pickled `__dict__`:
+/// `name` and `args` for `AttributeError` (never `obj`, which may not be
+/// picklable), and whichever of `name` / `path` / `name_from` are set for
+/// `ImportError`.  An unset (`None`) field is left out, as in CPython where the
+/// C member is `NULL`.
+pub(crate) fn exception_native_reduce_state(
+    exception: &Rc<RefCell<PyInstance>>,
+) -> Vec<(&'static str, Value)> {
+    let inst = exception.borrow();
+    let kinds = classify_exception_class(&inst.class);
+    let fields: &[&'static str] = if kinds.attribute_error {
+        &["name", "args"]
+    } else if kinds.import_error {
+        &["name", "path", "name_from"]
+    } else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|field| {
+            let value = inst.attrs.get_slot(field)?;
+            // `args` is always present; the keyword fields only when set.
+            (*field == "args" || !value.is_none()).then(|| (*field, value.clone()))
+        })
+        .collect()
+}
+
+/// Whether `OSError` leaves argument parsing to `__init__` for this class:
+/// CPython's `oserror_use_init` is true when a subclass overrides `__init__`
+/// without also overriding `__new__`.  Such classes allocate an empty
+/// instance in `__new__`; only `OSError.__init__` (reached through
+/// `super().__init__(...)`) ever parses.
+pub(crate) fn oserror_uses_init(kinds: &ExcClassKinds) -> bool {
+    kinds.has_user_init && !kinds.has_user_new
+}
+
+/// Allocate an `OSError`-family instance whose arguments are parsed later by
+/// `OSError.__init__` (see [`oserror_uses_init`]): empty `args`, every
+/// structured field unset (reads as `None`).
+pub(crate) fn instantiate_unparsed_os_error(class: Rc<RefCell<PyClass>>) -> Value {
+    let attrs = base_exception_attrs(Value::tuple(Vec::new()), 6);
+    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+}
+
+/// The keyword-only constructor fields of the built-in exception families that
+/// accept any (`NameError`, `ImportError`, `AttributeError`), with the base
+/// class name CPython quotes in diagnostics.  `None` for every other class.
+pub(crate) fn exception_keyword_schema(
+    kinds: &ExcClassKinds,
+) -> Option<(&'static str, &'static [&'static str])> {
+    if kinds.name_error {
+        Some(("NameError", &["name"]))
+    } else if kinds.import_error {
+        Some(("ImportError", &["name", "path", "name_from"]))
+    } else if kinds.attribute_error {
+        Some(("AttributeError", &["name", "obj"]))
+    } else {
+        None
+    }
+}
+
+/// Parse keyword-only constructor arguments the way CPython's
+/// `PyArg_ParseTupleAndKeywords(empty_tuple, kwds, "|$OO:Name", ...)` does in
+/// `AttributeError_init`, `NameError_init` and `ImportError_init`.
+///
+/// `owner` is the base class name CPython puts in every diagnostic (even for a
+/// subclass).  Returns one slot per `allowed` name, in `allowed` order; a
+/// positional argument entry in `args` is skipped.
+pub(crate) fn parse_exception_keywords(
+    owner: &str,
+    allowed: &[&str],
+    args: &[ExpandedCallArg],
+) -> Result<Vec<Option<Value>>> {
+    let given = args.iter().filter(|arg| arg.name.is_some()).count();
+    let mut found: Vec<Option<Value>> = vec![None; allowed.len()];
+    if given == 0 {
+        return Ok(found);
+    }
+    if given > allowed.len() {
+        return Err(pyrust_core::type_err!(
+            "{owner}() takes at most {} keyword argument{} ({given} given)",
+            allowed.len(),
+            if allowed.len() == 1 { "" } else { "s" }
+        ));
+    }
+    for arg in args {
+        let Some(name) = arg.name.as_deref() else {
+            continue;
+        };
+        match allowed.iter().position(|candidate| *candidate == name) {
+            Some(slot) => found[slot] = Some(arg.value.clone()),
+            None => {
+                return Err(pyrust_core::type_err!(
+                    "'{name}' is an invalid keyword argument for {owner}()"
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
 // Thread-local justification:
 // (a) Why `gil_local!`: holds `!Send` `Rc<str>` key handles that every
 //     exception constructed under the GIL clones without atomic refcounts.
@@ -238,33 +445,14 @@ pub(crate) fn instantiate_exception_with_kinds(
         // user-constructed instances; only set by the C compile-phase injector).
         attrs.insert_slot("print_file_and_line", Value::none());
     } else if is_os_error {
-        // CPython 3.12 OSError.__init__: populate errno/strerror/filename/filename2.
-        // With 0 or 1 args: all None.  With 2 args: errno=args[0], strerror=args[1].
-        // With 3 args: additionally filename=args[2].
-        // With 5 args: args[3]=winerror (ignored on non-Windows), args[4]=filename2.
-        if args.len() >= 2 {
-            attrs.insert_slot("errno", args[0].clone());
-            attrs.insert_slot("strerror", args[1].clone());
-            // CPython 3.12: OSError.__init__ always sets self.args = (errno, strerror)
-            // regardless of how many positional arguments were supplied.  The filename
-            // (and filename2) are stored as dedicated instance attributes, not in args.
-            attrs.insert_slot("args", Value::tuple(vec![args[0].clone(), args[1].clone()]));
-        } else {
-            attrs.insert_slot("errno", Value::none());
-            attrs.insert_slot("strerror", Value::none());
-        }
-        attrs.insert_slot("filename", args.get(2).cloned().unwrap_or_else(Value::none));
-        // filename2 is set by the 5-arg form: OSError(errno, strerror, fname, winerror, fname2)
-        attrs.insert_slot(
-            "filename2",
-            args.get(4).cloned().unwrap_or_else(Value::none),
-        );
-        // CPython 3.12 OSError.__new__ remaps to an errno-specific subclass when
-        // called as exactly OSError(errno, strerror[, ...]) where there are at
-        // least 2 args and the first is an integer.  Single-arg calls (e.g.
-        // OSError(2)) are NOT remapped.  Subclasses (FileNotFoundError, …) are
-        // also not remapped — only the plain OSError call triggers the lookup.
-        if args.len() >= 2
+        // CPython 3.12 `OSError_new` + `oserror_init` for a class that parses
+        // its arguments in `__new__` (see `oserror_parse_constructor_args`).
+        oserror_parse_constructor_args(&args).store(&mut attrs);
+        // `OSError.__new__` remaps to an errno-specific subclass when called
+        // as exactly `OSError(errno, strerror[, ...])` with 2..=5 arguments
+        // and an integer errno.  Single-arg calls (e.g. `OSError(2)`) are NOT
+        // remapped, and neither are subclasses (FileNotFoundError, ...).
+        if (2..=5).contains(&args.len())
             && class.borrow().builtin_exception_name == Some("OSError")
             && let Some(errno_int) = oserror_remap_errno(&args[0])
             && let Some(subclass) = oserror_subclass_for_errno(errno_int)
@@ -296,9 +484,15 @@ pub(crate) fn instantiate_exception_with_kinds(
         // CPython 3.12: user-constructed ImportError (and ModuleNotFoundError) instances
         // always have `.name` and `.path` attributes, both defaulting to `None`.
         // Interpreter-raised instances set them via `instantiate_import_error`.
-        attrs.insert_slot("msg", args.first().cloned().unwrap_or_else(Value::none));
+        // `ImportError_init` records `msg` only for the one-argument form.
+        let msg = match args.as_slice() {
+            [only] => only.clone(),
+            _ => Value::none(),
+        };
+        attrs.insert_slot("msg", msg);
         attrs.insert_slot("name", Value::none());
         attrs.insert_slot("path", Value::none());
+        attrs.insert_slot("name_from", Value::none());
     }
     if is_attribute_error {
         // CPython 3.12: user-constructed AttributeError instances always have `.name`
@@ -602,6 +796,10 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
         "__init__".to_string(),
         Value::builtin_function("BaseException.__init__"),
     );
+    base_exception.borrow_mut().attrs.insert(
+        "__setstate__".to_string(),
+        Value::builtin_function("BaseException.__setstate__"),
+    );
     // Issue #1441: install `with_traceback` on BaseException so every exception
     // subclass inherits it.  Sets __traceback__ and returns self.
     base_exception.borrow_mut().attrs.insert(
@@ -620,6 +818,16 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
         Value::builtin_function("BaseException.__reduce_ex__"),
     );
     let exception = mk("Exception", Some(Rc::clone(&base_exception)));
+    // The built-in families whose constructors take keyword-only fields or
+    // split parsing between `__new__` and `__init__` own those slots, so
+    // `super().__init__(...)` / `OSError.__new__(cls, ...)` in user subclasses
+    // follow CPython 3.12 rather than `BaseException`'s.
+    let install_slot = |class: &Rc<RefCell<PyClass>>, slot: &str, builtin: &'static str| {
+        class
+            .borrow_mut()
+            .attrs
+            .insert(slot.to_string(), Value::builtin_function(builtin));
+    };
     let arithmetic_error = mk("ArithmeticError", Some(Rc::clone(&exception)));
     let lookup_error = mk("LookupError", Some(Rc::clone(&exception)));
     let runtime_error = mk("RuntimeError", Some(Rc::clone(&exception)));
@@ -633,6 +841,11 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
     let memory_error = mk("MemoryError", Some(Rc::clone(&exception)));
     let import_error = mk("ImportError", Some(Rc::clone(&exception)));
     let os_error = mk("OSError", Some(Rc::clone(&exception)));
+    install_slot(&name_error, "__init__", "NameError.__init__");
+    install_slot(&attribute_error, "__init__", "AttributeError.__init__");
+    install_slot(&import_error, "__init__", "ImportError.__init__");
+    install_slot(&os_error, "__init__", "OSError.__init__");
+    install_slot(&os_error, "__new__", "OSError.__new__");
     let overflow_error = mk("OverflowError", Some(Rc::clone(&arithmetic_error)));
     let zero_division_error = mk("ZeroDivisionError", Some(Rc::clone(&arithmetic_error)));
     let floating_point_error = mk("FloatingPointError", Some(Rc::clone(&arithmetic_error)));

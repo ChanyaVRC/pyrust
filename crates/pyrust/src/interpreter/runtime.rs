@@ -62,13 +62,16 @@ mod exceptions {
     use super::{
         ExcClassKinds, ExpandedCallArg, Interpreter, PyClass, PyError, PyInstance, PyToPrimitive,
         Rc, RefCell, Result, Value, ValueKind, builtin_data_backing, canonical_class_by_tag,
-        class_is_builtin_exception_subclass, class_is_subclass_of, instantiate_attribute_error,
-        instantiate_base_layout_exception, instantiate_exception, instantiate_exception_with_arg,
-        instantiate_exception_with_kinds, instantiate_import_error, instantiate_name_error,
-        instantiate_os_error, instantiate_unicode_decode_error, instantiate_unicode_encode_error,
-        invoke_class_method, is_exception_class, is_stop_iteration_error, lookup_class_attr,
-        lookup_exc_class, lookup_value_special_method, reject_keyword_args_expanded,
-        render_key_repr, render_value_repr, value_to_bigint, value_type_name_str,
+        class_is_builtin_exception_subclass, class_is_subclass_of, classify_exception_class,
+        exception_keyword_schema, instantiate_attribute_error, instantiate_base_layout_exception,
+        instantiate_exception, instantiate_exception_with_arg, instantiate_exception_with_kinds,
+        instantiate_import_error, instantiate_name_error, instantiate_os_error,
+        instantiate_unicode_decode_error, instantiate_unicode_encode_error,
+        instantiate_unparsed_os_error, invoke_class_method, is_exception_class,
+        is_stop_iteration_error, lookup_class_attr, lookup_exc_class, lookup_value_special_method,
+        oserror_parse_constructor_args, oserror_uses_init, parse_exception_keywords,
+        reject_keyword_args_expanded, render_key_repr, render_value_repr, value_to_bigint,
+        value_type_name_str,
     };
     include!("runtime/exceptions.rs");
 }

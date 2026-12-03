@@ -325,7 +325,7 @@ pub(super) fn exception_slot_policy(
                     || is("OSError")
                         && (matches!(name, "errno" | "strerror" | "filename" | "filename2")
                             || cfg!(windows) && name == "winerror")
-                    || is("ImportError") && matches!(name, "msg" | "name" | "path")
+                    || is("ImportError") && matches!(name, "msg" | "name" | "path" | "name_from")
                     || is("NameError") && name == "name"
                     || is("AttributeError") && matches!(name, "name" | "obj")
                     || (is("UnicodeDecodeError")

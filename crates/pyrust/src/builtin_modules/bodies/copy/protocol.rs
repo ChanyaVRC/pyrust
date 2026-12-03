@@ -291,12 +291,7 @@ pub(super) fn copy_exception(
     on_constructed: impl FnOnce(&Value),
 ) -> Result<Value> {
     let cls = crate::interpreter::value_class(&Value::py_instance(Rc::clone(rc)));
-    let args_tuple = rc
-        .borrow()
-        .attrs
-        .get_slot("args")
-        .cloned()
-        .unwrap_or_else(|| Value::tuple(Vec::new()));
+    let args_tuple = crate::interpreter::exception_reduce_args(rc);
     let arg_values: Vec<Value> = match args_tuple.kind() {
         ValueKind::Tuple(items) => items.to_vec(),
         _ => Vec::new(),
@@ -311,12 +306,17 @@ pub(super) fn copy_exception(
     let new_val = interp.call_function_expanded(cls, &ctor_args)?;
     on_constructed(&new_val);
     let state = pyrust_builtins::instance_dict::exception_dict_state(rc);
-    if !state.is_empty()
-        && let ValueKind::PyInstance(new_rc) = new_val.kind()
-    {
+    let native_state = crate::interpreter::exception_native_reduce_state(rc);
+    if let ValueKind::PyInstance(new_rc) = new_val.kind() {
         for (k, v) in state {
             let copied = copy_val(v, interp)?;
             new_rc.borrow_mut().attrs.insert(&k, copied);
+        }
+        // Native fields (`AttributeError.name`, `ImportError.path`, ...) are
+        // restored into their slots, as CPython's `__setstate__` does.
+        for (k, v) in native_state {
+            let copied = copy_val(v, interp)?;
+            new_rc.borrow_mut().attrs.insert_slot(k, copied);
         }
     }
     Ok(new_val)

@@ -149,13 +149,13 @@ fn base_exception_reduce_value(self_val: &Value) -> Value {
         return Value::tuple(vec![cls, Value::tuple(Vec::new())]);
     };
     // `self.args` is stored as the "args" attr (a tuple); default to ().
-    let args_val = inst_rc
-        .borrow()
-        .attrs
-        .get_slot("args")
-        .cloned()
-        .unwrap_or_else(|| Value::tuple(Vec::new()));
-    let state = pyrust_builtins::instance_dict::exception_dict_state(inst_rc);
+    let args_val = crate::interpreter::exception_reduce_args(inst_rc);
+    let mut state = pyrust_builtins::instance_dict::exception_dict_state(inst_rc);
+    state.extend(
+        crate::interpreter::exception_native_reduce_state(inst_rc)
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value)),
+    );
     if state.is_empty() {
         return Value::tuple(vec![cls, args_val]);
     }

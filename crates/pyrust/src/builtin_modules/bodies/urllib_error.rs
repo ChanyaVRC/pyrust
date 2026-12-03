@@ -131,18 +131,6 @@ fn all_list() -> Value {
     )
 }
 
-/// CPython skips `OSError`'s own argument parsing when a subclass overrides
-/// `__init__` (`oserror_use_init`), leaving `args == ()` and `errno`,
-/// `strerror` and `filename2` unset.  The shared allocator here always parses
-/// the constructor arguments, so undo that before the `__init__` body runs.
-fn reset_os_error_state(interp: &mut Interpreter, self_val: &Value) -> Result<()> {
-    interp.assign_attr(self_val.clone(), "args", Value::tuple(Vec::new()))?;
-    for name in ["errno", "strerror", "filename2"] {
-        interp.assign_attr(self_val.clone(), name, Value::none())?;
-    }
-    Ok(())
-}
-
 /// `URLError.__init__` body: `self.args = reason,`, `self.reason = reason`,
 /// and `self.filename = filename` when given.
 fn url_error_init(
@@ -151,7 +139,6 @@ fn url_error_init(
     reason: &Value,
     filename: Option<&Value>,
 ) -> Result<()> {
-    reset_os_error_state(interp, self_val)?;
     interp.assign_attr(self_val.clone(), "args", Value::tuple(vec![reason.clone()]))?;
     interp.assign_attr(self_val.clone(), "reason", reason.clone())?;
     if let Some(filename) = filename
@@ -203,7 +190,6 @@ pyrust_module! {
             let msg = b.take_or_none(3);
             let hdrs = b.take_or_none(4);
             let fp = b.take_or_none(5);
-            reset_os_error_state(_interp, &this)?;
             _interp.assign_attr(this.clone(), "code", code.clone())?;
             _interp.assign_attr(this.clone(), "msg", msg)?;
             _interp.assign_attr(this.clone(), "hdrs", hdrs.clone())?;
