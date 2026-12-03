@@ -577,6 +577,15 @@ pub enum Insn {
     /// per-iteration facts, proven by `JumpIfNotInt` side exits after the
     /// unpack.
     JumpIfIterNotPairCursor(u8, i32),
+    /// Jump when iterator slot `slot` does not currently hold a guarded native
+    /// `enumerate` pair cursor (`IterState::EnumerateElements`).
+    ///
+    /// Stricter sibling of `JumpIfIterNotPairCursor` (#3727): `EnumerateIter`
+    /// normalizes its starting index through `__index__` (converting `bool` to
+    /// exact `int`) and increments via exact `int`/`BigInt`, so the first
+    /// unpacked element is proven to be an exact `int` on every iteration and
+    /// needs no per-iteration `JumpIfNotInt` side exit.
+    JumpIfIterNotEnumerate(u8, i32),
     /// Jump unless the iterator slot holds the canonical machine-int `range`
     /// cursor in *exactly* the state the descriptor guard describes — same
     /// `stop`, same `step`, and a cursor still parked at `start`.

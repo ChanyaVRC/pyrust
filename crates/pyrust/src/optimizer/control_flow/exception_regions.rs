@@ -71,6 +71,7 @@ fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>
             | Insn::JumpIfIterNotIntRange(_, offset)
             | Insn::JumpIfIterNotIndexedSeq(_, offset)
             | Insn::JumpIfIterNotPairCursor(_, offset)
+            | Insn::JumpIfIterNotEnumerate(_, offset)
             | Insn::JumpIfIterNotIntRangeExact(_, offset)
             | Insn::JumpIfNotBuiltinLen(_, offset)
             | Insn::LenSeqOrExit(_, _, offset)

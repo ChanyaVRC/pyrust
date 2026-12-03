@@ -465,6 +465,7 @@ fn insn_reg_access(
         | Insn::JumpIfIterNotIntRange(..)
         | Insn::JumpIfIterNotIndexedSeq(..)
         | Insn::JumpIfIterNotPairCursor(..)
+        | Insn::JumpIfIterNotEnumerate(..)
         | Insn::JumpIfIterNotIntRangeExact(..)
         | Insn::ReturnNone
         | Insn::RaiseReRaise
@@ -542,6 +543,7 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
         | Insn::JumpIfIterNotIntRange(_, off)
         | Insn::JumpIfIterNotIndexedSeq(_, off)
         | Insn::JumpIfIterNotPairCursor(_, off)
+        | Insn::JumpIfIterNotEnumerate(_, off)
         | Insn::JumpIfIterNotIntRangeExact(_, off)
         | Insn::JumpIfNotBuiltinLen(_, off)
         | Insn::LenSeqOrExit(_, _, off)
@@ -664,7 +666,8 @@ fn iter_slot_liveness(
             | Insn::ForIterBack(_, slot, _)
             | Insn::JumpIfIterNotIntRange(slot, _)
             | Insn::JumpIfIterNotIndexedSeq(slot, _)
-            | Insn::JumpIfIterNotPairCursor(slot, _) => uses[pc] |= bit(*slot),
+            | Insn::JumpIfIterNotPairCursor(slot, _)
+            | Insn::JumpIfIterNotEnumerate(slot, _) => uses[pc] |= bit(*slot),
             Insn::JumpIfIterNotIntRangeExact(desc_idx, _) => {
                 uses[pc] |= code
                     .descs

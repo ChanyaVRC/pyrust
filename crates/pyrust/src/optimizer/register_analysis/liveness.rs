@@ -17,6 +17,7 @@ fn insn_is_back_edge(insn: &Insn) -> bool {
         | Insn::JumpIfIterNotIntRange(_, k)
         | Insn::JumpIfIterNotIndexedSeq(_, k)
         | Insn::JumpIfIterNotPairCursor(_, k)
+        | Insn::JumpIfIterNotEnumerate(_, k)
         | Insn::JumpIfIterNotIntRangeExact(_, k)
         | Insn::JumpIfNotBuiltinLen(_, k)
         | Insn::LenSeqOrExit(_, _, k)

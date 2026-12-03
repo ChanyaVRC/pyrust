@@ -120,6 +120,16 @@ pub(super) fn iter_slot_is_indexed_sequence(state: Option<&IterState>) -> bool {
     }
 }
 
+/// Whether an iterator slot currently holds `IterState::EnumerateElements`:
+/// an unguarded native `enumerate` cursor whose first element is always an
+/// exact `int` (`ValueKind::Int` or `ValueKind::BigInt`, never `bool` or an
+/// `int` subclass), allowing versioned pair loops to omit the per-iteration
+/// `JumpIfNotInt` on the counter register (#3727).
+#[inline(always)]
+pub(super) fn iter_slot_is_enumerate(state: Option<&IterState>) -> bool {
+    matches!(state, Some(IterState::EnumerateElements(_)))
+}
+
 /// Whether an iterator slot currently holds a guarded native pair cursor
 /// admitted by the int-loop versioning pair guard (#3683):
 /// - `IterState::EnumerateElements`: `enumerate` over an unguarded built-in

@@ -805,6 +805,7 @@ impl Interpreter {
                 | Insn::JumpIfIterNotIntRangeExact(_, offset)
                 | Insn::JumpIfIterNotIndexedSeq(_, offset)
                 | Insn::JumpIfIterNotPairCursor(_, offset)
+                | Insn::JumpIfIterNotEnumerate(_, offset)
                 | Insn::JumpIfNotBuiltinLen(_, offset) => Some(*offset),
                 _ => None,
             };
@@ -827,6 +828,9 @@ impl Interpreter {
             }
             Insn::JumpIfIterNotPairCursor(slot, offset) => {
                 (!iter_slot_is_pair_cursor(iters[*slot as usize].as_ref())).then_some(*offset)
+            }
+            Insn::JumpIfIterNotEnumerate(slot, offset) => {
+                (!iter_slot_is_enumerate(iters[*slot as usize].as_ref())).then_some(*offset)
             }
             Insn::JumpIfNotBuiltinLen(reg, offset) => {
                 (!value_is_builtin_len(&regs[*reg as usize])).then_some(*offset)

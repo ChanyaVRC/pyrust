@@ -54,6 +54,7 @@ fn insn_reads_reg(insn: &Insn, descs: &[InsnDesc], r: u32) -> bool {
         | JumpIfIterNotIntRange(..)
         | JumpIfIterNotIndexedSeq(..)
         | JumpIfIterNotPairCursor(..)
+        | JumpIfIterNotEnumerate(..)
         | JumpIfIterNotIntRangeExact(..)
         | SetupExcept(..)
         | PopExcept
@@ -262,6 +263,7 @@ fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | JumpIfIterNotIntRange(..)
         | JumpIfIterNotIndexedSeq(..)
         | JumpIfIterNotPairCursor(..)
+        | JumpIfIterNotEnumerate(..)
         | JumpIfIterNotIntRangeExact(..)
         | SetupExcept(..)
         | PopExcept
