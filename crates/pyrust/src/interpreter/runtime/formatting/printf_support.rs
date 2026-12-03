@@ -115,15 +115,16 @@ fn str_printf_to_int(v: &Value, conv: char, bytes_mode: bool) -> Result<PrintfIn
         _ => {
             // CPython uses "a real number is required" for %d/%i/%u,
             // and "an integer is required" for %o/%x/%X.
+            // The operand's `tp_name` (`decimal.Decimal`, `Fraction`, ...).
             let msg = if matches!(conv, 'o' | 'x' | 'X') {
                 format!(
                     "%{disp} format: an integer is required, not {}",
-                    pyrust_core::builtin_type_name(v)
+                    pyrust_core::error_type_name(v)
                 )
             } else {
                 format!(
                     "%{disp} format: a real number is required, not {}",
-                    pyrust_core::builtin_type_name(v)
+                    pyrust_core::error_type_name(v)
                 )
             };
             Err(pyrust_core::type_err!(msg))
