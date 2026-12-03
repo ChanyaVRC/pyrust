@@ -171,6 +171,31 @@ fn bottom_break_inverts_a_test_that_skips_over_the_back_edge() {
 }
 
 #[test]
+fn bottom_break_past_another_exit_block_retargets_the_back_edge_jump() {
+    // while True: i += 1; if a > c: a = -a; break; if i >= c: break
+    // The earlier exit block sits between the back-edge and the final exit.
+    let insns = vec![
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::CmpJumpIfTrueConst(1, BinaryOp::Gt, 0, 2),
+        Insn::CmpJumpIfTrueConst(0, BinaryOp::Ge, 1, 2),
+        Insn::Jump(-4),
+        Insn::UnaryOp(1, crate::ast::UnaryOp::Neg, 1),
+        Insn::ReturnNone,
+    ];
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns),
+        vec![
+            Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+            Insn::CmpJumpIfTrueConst(1, BinaryOp::Gt, 0, 2),
+            Insn::CmpJumpIfFalseConst(0, BinaryOp::Ge, 1, -3),
+            Insn::Jump(1),
+            Insn::UnaryOp(1, crate::ast::UnaryOp::Neg, 1),
+            Insn::ReturnNone,
+        ]
+    );
+}
+
+#[test]
 fn skipped_back_edge_that_other_jumps_reach_is_kept() {
     // The `continue`-style jump at index 1 also lands on the back-edge `Jump`,
     // so it cannot be dropped and the skipping test stays as it is.

@@ -65,7 +65,10 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// [i+2] X
 /// ```
 /// becomes `[i] CmpJumpIf*'(c, → L); [i+1] X` — the opposite sense loops
-/// back directly — provided nothing else jumps to the dropped `Jump`.
+/// back directly — provided nothing else jumps to the dropped `Jump`.  When
+/// another exit block sits between the back-edge and the test's target
+/// (`if a: …; break` earlier in the body), the `Jump` is kept and retargeted
+/// at that forward exit instead, so the loop still closes in one dispatch.
 ///
 /// ## Top break (`while True: if c: break; body`)
 ///
@@ -112,6 +115,23 @@ fn loop_opens_with_exit_header(insns: &[Insn], l: usize, test: usize, back: usiz
             insn_jump_off(&insns[j])
                 .is_some_and(|off| off > 0 && (j as i64 + 1 + i64::from(off)) as usize > back)
         })
+}
+
+/// Whether the loop at `l` opens with exactly one of the header shapes that
+/// `pass_loop_inversion` and the int-loop versioning shapes close themselves
+/// (a test or `ForIter` at `l`, or a test right after a `len(seq)` call
+/// triple) and that exits past the back-edge at `back`.  Unlike
+/// [`loop_opens_with_exit_header`] this does not mistake an early `break`
+/// test a few instructions into the body for such a header.
+fn loop_has_exit_header(insns: &[Insn], l: usize, back: usize) -> bool {
+    let exits_past = |j: usize| {
+        insns
+            .get(j)
+            .and_then(insn_jump_off)
+            .is_some_and(|off| off > 0 && j as i64 + 1 + i64::from(off) > back as i64)
+    };
+    exits_past(l)
+        || (matches!(insns[l], Insn::LoadGlobal(..)) && exits_past(l + INT_LOOP_LEN_HEADER_TRIPLE))
 }
 
 fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
@@ -187,18 +207,21 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
             keep[t] = false;
         }
     }
-    // A comparison that skips exactly over the back-edge `Jump` loops back
-    // itself with the opposite sense; the `Jump` it no longer falls into goes.
+    // A comparison that jumps forward over the back-edge `Jump` it would
+    // otherwise fall into loops back itself with the opposite sense, and the
+    // `Jump` takes over its forward exit (or goes, when the exit is next).
     let mut inverted = false;
     for i in 0..n.saturating_sub(2) {
-        if insn_jump_off(&out[i]) != Some(1) || !is_cmp_cond_jump(&out[i]) {
+        let Some(off) = insn_jump_off(&out[i]).filter(|off| *off >= 1) else {
             continue;
-        }
+        };
         let Insn::Jump(kb) = out[i + 1] else {
             continue;
         };
+        let exit = i + 1 + off as usize;
         let target = i as i64 + 2 + i64::from(kb);
-        if kb >= 0 || target < 0 || target as usize >= i {
+        if !is_cmp_cond_jump(&out[i]) || exit >= n || kb >= 0 || target < 0 || target as usize >= i
+        {
             continue;
         }
         let l = target as usize;
@@ -206,12 +229,16 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
             || stacks[i].is_none()
             || stacks[i] != stacks[i + 1]
             || stacks[i] != stacks[l]
-            || loop_opens_with_exit_header(&insns, l, i, i + 1)
+            || loop_has_exit_header(&insns, l, i + 1)
         {
             continue;
         }
         out[i] = invert_cmp_cond_jump(&out[i], (l as i64 - i as i64 - 1) as i32);
-        keep[i + 1] = false;
+        if exit == i + 2 {
+            keep[i + 1] = false;
+        } else {
+            out[i + 1] = Insn::Jump((exit - i - 2) as i32);
+        }
         inverted = true;
     }
     if retargeted.is_empty() && !inverted {
