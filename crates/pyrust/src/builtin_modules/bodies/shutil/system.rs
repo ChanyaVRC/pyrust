@@ -2,13 +2,11 @@
 //! `_get_gid` / `_get_uid`, `chown`, `get_terminal_size`, `_access_check`,
 //! `_win_path_needs_curdir` and `which`.
 
-use std::collections::HashSet;
-
 use crate::ast::BinaryOp;
 use crate::builtin_modules::json::args::{self, Sig};
 use crate::error::Result;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyKey, Value};
+use crate::value::{PySet, Value};
 
 use super::support::{
     audit, binary, builtin, builtin_exc, call_kw, collect, dep, getitem, global, is_bytes,
@@ -541,7 +539,7 @@ fn which(interp: &mut Interpreter, cmd: &Value, mode: &Value, path: Value) -> Re
         vec![cmd]
     };
 
-    let mut seen: HashSet<PyKey> = HashSet::new();
+    let mut seen = PySet::default();
     for dir in dirs {
         let normdir = path_call(interp, "normcase", std::slice::from_ref(&dir))?;
         let key = interp.value_to_pykey(&normdir)?;

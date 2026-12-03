@@ -126,17 +126,17 @@ impl Interpreter {
                     //
                     // Object-detection rules per op, mirroring the eq-aware
                     // membership the existing dict/set machinery already
-                    // implements (a *primitive* key never dispatches `__eq__`
-                    // against object keys — `set_lookup_in` only scans object
-                    // buckets for object/None/nested-tuple probe keys):
+                    // implements:
                     //
-                    //  - `|=` inserts RHS keys into the LHS. Raw insertion of a
-                    //    primitive RHS key is exact regardless of the LHS, so we
-                    //    only need to dispatch `__eq__` when the *RHS* holds an
-                    //    object key. The LHS is never scanned, and the per-key
-                    //    object check is folded into the single insert pass (no
-                    //    separate full RHS pre-scan) — this is what keeps the
-                    //    `s |= t` hot loop scan-neutral vs the pre-#2244 path.
+                    //  - `|=` inserts RHS keys into the LHS. Raw insertion is
+                    //    exact unless the LHS may hold a Python-equal entry of
+                    //    another representation: an Object/nested RHS key, or a
+                    //    primitive RHS key such as `1` once the LHS holds an
+                    //    Object such as `Decimal(1)` (#3714). The LHS's live key
+                    //    counters answer that in O(1) per key, folded into the
+                    //    single insert pass (no separate pre-scan) — this is what
+                    //    keeps the `s |= t` hot loop scan-neutral vs the
+                    //    pre-#2244 path.
                     //  - `&=` / `^=` test LHS keys against the RHS (and, for
                     //    `^=`, vice versa), so an object key on *either* side
                     //    means raw `contains` would compare by identity and miss
@@ -155,7 +155,7 @@ impl Interpreter {
                                     // are re-inserted idempotently by the slow
                                     // path, so a partial in-place insert is safe.
                                     for k in &rhs_items {
-                                        if key_contains_object(k) {
+                                        if lhs.probe_may_cross_representation(k) {
                                             return true;
                                         }
                                         lhs.insert(k.clone());
@@ -211,49 +211,8 @@ impl Interpreter {
                     }
                     // Slow path (issue #2244): a user instance is present on
                     // either side, so membership and dedup must dispatch user
-                    // `__hash__`/`__eq__`.  Running user code can re-enter and
-                    // mutate the receiver, so the backing borrow must not be
-                    // held across it: snapshot the LHS, compute the result with
-                    // the eq-aware helpers (`set_lookup_in`/`set_insert`), then
-                    // replace the receiver's contents in place so aliases see
-                    // the update.
-                    let lhs = left
-                        .set_with(|s| s.clone())
-                        .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
-                    let mut out: PySet = PySet::default();
-                    match op {
-                        BinaryOp::BitOr => {
-                            for k in lhs.iter().chain(rhs_items.iter()) {
-                                self.set_insert(&mut out, k.clone())?;
-                            }
-                        }
-                        BinaryOp::BitAnd => {
-                            let (scan, probe) = intersection_scan_order(&lhs, &rhs_items);
-                            for k in scan.iter() {
-                                if self.set_lookup_in(probe, k)?.is_some() {
-                                    self.set_insert(&mut out, k.clone())?;
-                                }
-                            }
-                        }
-                        BinaryOp::Sub => {
-                            unreachable!("set subtraction is owned by collection_ops")
-                        }
-                        BinaryOp::BitXor => {
-                            for k in lhs.iter() {
-                                if self.set_lookup_in(&rhs_items, k)?.is_none() {
-                                    self.set_insert(&mut out, k.clone())?;
-                                }
-                            }
-                            for k in rhs_items.iter() {
-                                if self.set_lookup_in(&lhs, k)?.is_none() {
-                                    self.set_insert(&mut out, k.clone())?;
-                                }
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                    left.set_with_mut(|s| *s = out)
-                        .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
+                    // `__hash__`/`__eq__`.
+                    self.set_inplace_eq_aware(left, &rhs_items, op)?;
                     return Ok(Some(left.clone()));
                 }
                 _ => {}
@@ -435,6 +394,9 @@ impl Interpreter {
                             match op {
                                 BinaryOp::BitOr => {
                                     for k in &rhs_items {
+                                        if lhs.probe_may_cross_representation(k) {
+                                            return true;
+                                        }
                                         lhs.insert(k.clone());
                                     }
                                 }
@@ -456,6 +418,9 @@ impl Interpreter {
                                     unreachable!("set subtraction is owned by collection_ops")
                                 }
                                 BinaryOp::BitXor => {
+                                    if set_has_object_key(lhs) || set_has_object_key(&rhs_items) {
+                                        return true;
+                                    }
                                     let mut to_add: Vec<PyKey> = Vec::new();
                                     for k in &rhs_items {
                                         if !lhs.contains(k) {
@@ -473,9 +438,9 @@ impl Interpreter {
                         })
                         .unwrap_or(false);
                     if needs_eq {
-                        // `rhs_items` is untouched on this branch: the bail
+                        // `rhs_items` is untouched on this branch: every bail
                         // happens before the `mem::take` above.
-                        self.set_iand_eq_aware(&backing, &rhs_items)?;
+                        self.set_inplace_eq_aware(&backing, &rhs_items, op)?;
                     }
                     return Ok(Some(left.clone()));
                 }
@@ -711,26 +676,54 @@ impl Interpreter {
         }
     }
 
-    /// `&=` against a set backing that holds user-instance keys.
-    ///
-    /// Membership and insertion have to dispatch user `__hash__`/`__eq__`, and
-    /// that user code can re-enter and mutate the receiver, so the backing
-    /// borrow must not be held across it: snapshot, compute, then write the
-    /// result back in place so aliases observe it.  The smaller table is
-    /// scanned and its elements kept, so the surviving representatives match
-    /// CPython's `set_iand` (issue #2955).
-    fn set_iand_eq_aware(&mut self, backing: &Value, rhs_items: &PySet) -> Result<()> {
-        let lhs = backing
+    /// Eq-aware in-place `|=` / `&=` / `^=` on a live set backing (a plain
+    /// set or a set subclass's backing) when an operand holds keys that need
+    /// user `__hash__`/`__eq__` (issues #2244, #3714).  Running user code can
+    /// re-enter and mutate the receiver, so the backing borrow must not be
+    /// held across it: snapshot, compute with the eq-aware helpers
+    /// (`set_lookup_in`/`set_insert`), then write the result back in place so
+    /// aliases observe it.  `&=` scans the smaller table and keeps its
+    /// elements, so the surviving representatives match CPython's `set_iand`
+    /// (issue #2955).
+    fn set_inplace_eq_aware(
+        &mut self,
+        target: &Value,
+        rhs_items: &PySet,
+        op: BinaryOp,
+    ) -> Result<()> {
+        let lhs = target
             .set_with(|s| s.clone())
             .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))?;
         let mut out: PySet = PySet::default();
-        let (scan, probe) = intersection_scan_order(&lhs, rhs_items);
-        for k in scan.iter() {
-            if self.set_lookup_in(probe, k)?.is_some() {
-                self.set_insert(&mut out, k.clone())?;
+        match op {
+            BinaryOp::BitOr => {
+                for k in lhs.iter().chain(rhs_items.iter()) {
+                    self.set_insert(&mut out, k.clone())?;
+                }
             }
+            BinaryOp::BitAnd => {
+                let (scan, probe) = intersection_scan_order(&lhs, rhs_items);
+                for k in scan.iter() {
+                    if self.set_lookup_in(probe, k)?.is_some() {
+                        self.set_insert(&mut out, k.clone())?;
+                    }
+                }
+            }
+            BinaryOp::BitXor => {
+                for k in lhs.iter() {
+                    if self.set_lookup_in(rhs_items, k)?.is_none() {
+                        self.set_insert(&mut out, k.clone())?;
+                    }
+                }
+                for k in rhs_items.iter() {
+                    if self.set_lookup_in(&lhs, k)?.is_none() {
+                        self.set_insert(&mut out, k.clone())?;
+                    }
+                }
+            }
+            _ => unreachable!("set subtraction is owned by collection_ops"),
         }
-        backing
+        target
             .set_with_mut(|s| *s = out)
             .ok_or_else(|| PyError::runtime("internal: expected set".to_string()))
     }

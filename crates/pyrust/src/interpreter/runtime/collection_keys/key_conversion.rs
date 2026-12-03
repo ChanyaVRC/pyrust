@@ -343,17 +343,13 @@ impl Interpreter {
         Err(pyrust_core::type_err!("unhashable type: '{type_name}'"))
     }
 
-    /// Compare a stored dict key with a same-Python-hash probe using Python
-    /// equality.  Keeping `stored` on the left matches dict lookup's rich
-    /// comparison direction and lets `values_user_eq` handle NotImplemented
-    /// fallback, nested objects, and user exceptions.
+    /// Compare a stored dict/set key with a same-Python-hash probe using
+    /// Python equality.  Keeping `stored` on the left matches CPython's
+    /// lookup rich-comparison direction and lets `values_user_eq` handle
+    /// NotImplemented fallback, nested objects, and user exceptions.
     fn pykeys_user_eq(&mut self, stored: &PyKey, probe: &PyKey) -> Result<bool> {
         let stored_val = crate::interpreter::key_to_value(stored.clone());
         let probe_val = crate::interpreter::key_to_value(probe.clone());
         self.values_user_eq(&stored_val, &probe_val)
-    }
-
-    fn nested_object_keys_eq(&mut self, stored: &PyKey, probe: &PyKey) -> Result<bool> {
-        self.pykeys_user_eq(stored, probe)
     }
 }

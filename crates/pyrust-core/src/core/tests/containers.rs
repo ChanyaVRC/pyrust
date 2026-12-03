@@ -451,3 +451,94 @@ fn dict_clone_preserves_identity() {
     });
     assert_ne!(a.value_id(), c.value_id());
 }
+
+/// A set's live Object/dynamic key counters and its lazy Python-hash side
+/// index stay exact across every mutation path (#3714): the runtime trusts
+/// them to skip Python equality on homogeneous sets and to find the
+/// primitive entries an Object probe must compare against.
+#[test]
+fn set_cross_representation_metadata_tracks_mutations() {
+    let class = Rc::new(RefCell::new(PyClass::new(
+        "Key",
+        "Key",
+        None,
+        IndexMap::new(),
+    )));
+    let object_key = |hash: u64| PyKey::Object {
+        hash,
+        value: plain_instance(Rc::clone(&class)),
+    };
+    let nested_key = |hash: u64| PyKey::Tuple(vec![object_key(hash)].into_boxed_slice());
+
+    let mut set = PySet::default();
+    for i in 0..4 {
+        set.insert(PyKey::Int(i));
+    }
+    set.insert(PyKey::str_from("x"));
+    assert!(!set.may_have_object_key());
+    assert!(!set.may_have_dynamic_key());
+    assert!(!set.probe_may_cross_representation(&PyKey::Int(1)));
+    assert!(
+        !set.probe_may_cross_representation(&PyKey::Tuple(vec![PyKey::Int(1)].into_boxed_slice()))
+    );
+    assert!(set.probe_may_cross_representation(&object_key(1)));
+    assert!(!PySet::default().probe_may_cross_representation(&object_key(1)));
+
+    // Materialize the side index, then keep mutating: it must follow.
+    assert_eq!(set.python_hash_candidates(2), [PyKey::Int(2)]);
+    let one = object_key(1);
+    set.insert(one.clone());
+    let nested = nested_key(7);
+    set.insert(nested.clone());
+    assert!(set.may_have_object_key());
+    assert!(set.may_have_nested_object_key());
+    assert!(set.may_have_non_object_key());
+    assert!(set.probe_may_cross_representation(&PyKey::Int(9)));
+    assert_eq!(set.python_hash_candidates(1), [PyKey::Int(1), one.clone()]);
+    let nested_hash = py_hash_pykey(&nested) as u64;
+    assert_eq!(
+        set.python_hash_candidates(nested_hash),
+        std::slice::from_ref(&nested)
+    );
+
+    // Middle removal renumbers later positions.
+    assert!(set.shift_remove(&PyKey::Int(1)));
+    assert_eq!(set.python_hash_candidates(1), std::slice::from_ref(&one));
+    assert_eq!(set.python_hash_candidates(3), [PyKey::Int(3)]);
+    assert_eq!(
+        set.python_hash_candidates(nested_hash),
+        std::slice::from_ref(&nested)
+    );
+
+    // `pop` removes the last entry (the nested tuple).
+    assert_eq!(set.pop(), Some(nested));
+    assert!(!set.may_have_nested_object_key());
+    assert!(set.python_hash_candidates(nested_hash).is_empty());
+
+    // A clone starts without the side index and rebuilds it on demand.
+    let copy = set.clone();
+    assert_eq!(copy.python_hash_candidates(1), std::slice::from_ref(&one));
+    assert!(copy.may_have_object_key());
+
+    // Bulk retain drops the index and the removed Object from the counters.
+    set.retain(|key| !matches!(key, PyKey::Object { .. }));
+    assert!(!set.may_have_object_key());
+    assert!(!set.may_have_dynamic_key());
+    assert!(set.python_hash_candidates(1).is_empty());
+    assert_eq!(set.python_hash_candidates(0), [PyKey::Int(0)]);
+
+    set.insert(object_key(5));
+    set.clear();
+    assert!(set.is_empty());
+    assert!(!set.may_have_object_key());
+    assert!(set.python_hash_candidates(5).is_empty());
+
+    // A homogeneous Object set never needs the side index.
+    let mut objects = PySet::default();
+    objects.insert(object_key(1));
+    objects.insert(object_key(2));
+    assert!(!objects.may_have_non_object_key());
+    assert!(!objects.may_have_non_dynamic_key());
+    // ...but a primitive probe must still be compared against its Objects.
+    assert!(objects.probe_may_cross_representation(&PyKey::Int(1)));
+}

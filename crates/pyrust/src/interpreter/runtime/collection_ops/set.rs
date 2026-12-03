@@ -78,10 +78,11 @@ pub(super) fn set_items_from_value(v: &Value) -> Option<(PySet, bool)> {
 /// raw `IndexSet` identity comparison (issue #1907).  All-primitive sets take
 /// the fast raw path.
 pub(super) fn set_has_object_key(s: &PySet) -> bool {
-    // Recurse into Tuple/FrozenSet element keys so a user object nested inside
+    // Counts Tuple/FrozenSet element keys too, so a user object nested inside
     // a tuple key also forces the eq-aware path (issue #2059); a set of
-    // primitive (or primitive-tuple) keys stays on the raw fast path.
-    s.iter().any(key_contains_object)
+    // primitive (or primitive-tuple) keys stays on the raw fast path. The set
+    // keeps this count live, so the check is O(1) rather than a scan.
+    s.may_have_dynamic_key()
 }
 
 /// Subtract `rhs` from a live mutable set backing in place.

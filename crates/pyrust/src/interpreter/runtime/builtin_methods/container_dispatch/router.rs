@@ -130,13 +130,18 @@ impl Interpreter {
             && pyrust_builtins::set::method_spec(method)
                 .is_some_and(|spec| matches!(spec.method(), pyrust_builtins::set::Method::Add))
         {
+            // A set holding an Object key (`Decimal(1)`, user `__eq__`) may
+            // already contain a Python-equal entry; such sets take the general
+            // deduplicating path (#3714).
             if let Some(i) = arg.as_int() {
-                receiver.set_add(PyKey::Int(i))?;
-                return Ok(Ok(Value::none()));
-            }
-            if arg.is_str() {
-                receiver.set_add(PyKey::Str(arg))?;
-                return Ok(Ok(Value::none()));
+                if receiver.set_add_unless_crossing(PyKey::Int(i))?.is_none() {
+                    return Ok(Ok(Value::none()));
+                }
+            } else if arg.is_str() {
+                return Ok(match receiver.set_add_unless_crossing(PyKey::Str(arg))? {
+                    None => Ok(Value::none()),
+                    Some(key) => Err(crate::interpreter::key_to_value(key)),
+                });
             }
         }
         Ok(Err(arg))

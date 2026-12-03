@@ -224,7 +224,7 @@ impl Value {
             return Ok(0);
         }
 
-        let keys: HashSet<PyKey, FxBuildHasher> = keys.into_iter().collect();
+        let keys: IndexSet<PyKey, FxBuildHasher> = keys.into_iter().collect();
         let remove = |dict: &mut PyDict| {
             let old_len = dict.len();
             dict.retain(|key, _| !keys.contains(key));

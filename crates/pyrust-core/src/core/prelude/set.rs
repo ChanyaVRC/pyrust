@@ -4,11 +4,129 @@
 /// operations. The two provenance fields retain enough construction/mutation
 /// history to reconstruct CPython's slot table only when frozenset equality
 /// can make its probe order observable through user `__eq__`.
-#[derive(Clone, Debug)]
+///
+/// `PyKey` hashes each representation into its own native bucket, so a
+/// `PyKey::Object` (a `Fraction`, a `Decimal`, an `int` subclass with
+/// `__eq__`, or any user `__hash__`/`__eq__` class) never meets an equal
+/// primitive key such as `0.5` or `1` through an ordinary probe. The live key
+/// counters make the cross-representation checks O(1), so homogeneous sets
+/// never pay for them, and [`Self::python_hash_candidates`] lazily builds a
+/// Python-hash side index only once a probe actually crosses representations
+/// (#3714).
+#[derive(Debug)]
 pub struct PySet {
     entries: IndexSet<PyKey, PyHasher>,
     python_hash_initial_table_size: usize,
     python_hash_mutation_journal: Option<Box<SetMutationJournal>>,
+    /// Live top-level `PyKey::Object` entries.
+    live_object_key_count: usize,
+    /// Live entries that are, or transitively nest, a `PyKey::Object`.
+    live_dynamic_key_count: usize,
+    /// Python hash -> live entry positions, built on first use by
+    /// [`Self::python_hash_candidates`] and maintained by every mutation
+    /// afterwards. Clones start without it.
+    python_hash_index: std::cell::OnceCell<Box<SetPythonHashIndex>>,
+}
+
+/// Representation class of a set key, deciding which counters it feeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetKeyClass {
+    /// Compared structurally by `PyKey` equality; never runs Python code.
+    Plain,
+    /// A top-level `PyKey::Object`.
+    Object,
+    /// A tuple/frozenset that nests a `PyKey::Object`.
+    Nested,
+}
+
+impl SetKeyClass {
+    #[inline(always)]
+    fn of(key: &PyKey) -> Self {
+        match key {
+            PyKey::Object { .. } => Self::Object,
+            PyKey::Tuple(_) | PyKey::FrozenSet(_) if pykey_contains_object(key) => Self::Nested,
+            _ => Self::Plain,
+        }
+    }
+}
+
+/// Whether `key` can be a non-[`SetKeyClass::Plain`] key: an Object, or an
+/// aggregate that might nest one. A single discriminant test.
+#[inline(always)]
+fn may_be_dynamic_key(key: &PyKey) -> bool {
+    matches!(
+        key,
+        PyKey::Object { .. } | PyKey::Tuple(_) | PyKey::FrozenSet(_)
+    )
+}
+
+/// Python-hash side index over a set's live keys (#3714).
+///
+/// Every key is indexed under `py_hash_pykey`, so the keys Python would
+/// compare against a probe, whatever their `PyKey` representation, are found
+/// in one map lookup instead of a whole-set scan. Keys sharing one hash stay
+/// in insertion order. Buckets hold key clones rather than entry positions so
+/// a removal touches only its own bucket instead of renumbering every later
+/// position.
+#[derive(Debug, Default)]
+struct SetPythonHashIndex {
+    buckets: HashMap<u64, smallvec::SmallVec<[PyKey; 1]>, FxBuildHasher>,
+}
+
+impl SetPythonHashIndex {
+    fn from_entries(entries: &IndexSet<PyKey, PyHasher>) -> Self {
+        let mut index = Self {
+            buckets: HashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher),
+        };
+        for key in entries {
+            index.record_inserted(key);
+        }
+        index
+    }
+
+    #[inline]
+    fn record_inserted(&mut self, key: &PyKey) {
+        self.buckets
+            .entry(py_hash_pykey(key) as u64)
+            .or_default()
+            .push(key.clone());
+    }
+
+    /// Forget `removed`. Live set keys are pairwise unequal under `PyKey`
+    /// equality, so the first equal bucket entry is the removed one.
+    fn record_removed(&mut self, removed: &PyKey) {
+        let python_hash = py_hash_pykey(removed) as u64;
+        if let Some(bucket) = self.buckets.get_mut(&python_hash) {
+            if let Some(slot) = bucket.iter().position(|stored| stored == removed) {
+                bucket.remove(slot);
+            }
+            if bucket.is_empty() {
+                self.buckets.remove(&python_hash);
+            }
+        }
+    }
+
+    #[inline]
+    fn candidates(&self, python_hash: u64) -> &[PyKey] {
+        self.buckets
+            .get(&python_hash)
+            .map_or(&[], |bucket| bucket.as_slice())
+    }
+}
+
+impl Clone for PySet {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            python_hash_initial_table_size: self.python_hash_initial_table_size,
+            python_hash_mutation_journal: self.python_hash_mutation_journal.clone(),
+            live_object_key_count: self.live_object_key_count,
+            live_dynamic_key_count: self.live_dynamic_key_count,
+            // Rebuilt lazily if the copy ever needs a cross-representation
+            // probe; most snapshots never do.
+            python_hash_index: std::cell::OnceCell::new(),
+        }
+    }
 }
 
 impl PartialEq for PySet {
@@ -25,6 +143,9 @@ impl PySet {
             entries: IndexSet::with_capacity_and_hasher(capacity, hasher),
             python_hash_initial_table_size: SET_PROBE_MINSIZE,
             python_hash_mutation_journal: None,
+            live_object_key_count: 0,
+            live_dynamic_key_count: 0,
+            python_hash_index: std::cell::OnceCell::new(),
         }
     }
 
@@ -33,6 +154,9 @@ impl PySet {
             entries: IndexSet::with_capacity_and_hasher(capacity, PyHasher::default()),
             python_hash_initial_table_size: table_size.max(SET_PROBE_MINSIZE),
             python_hash_mutation_journal: None,
+            live_object_key_count: 0,
+            live_dynamic_key_count: 0,
+            python_hash_index: std::cell::OnceCell::new(),
         }
     }
 
@@ -100,11 +224,123 @@ impl PySet {
 
     #[inline]
     pub fn insert_full(&mut self, key: PyKey) -> (usize, bool) {
+        // Scalar keys never change the key counters, so a homogeneous
+        // int/str set pays one discriminant test plus one pointer check.
+        let needs_bookkeeping = may_be_dynamic_key(&key) || self.python_hash_index.get().is_some();
         let (index, inserted) = self.entries.insert_full(key);
-        if inserted && let Some(journal) = self.python_hash_mutation_journal.as_mut() {
-            journal.record_inserted();
+        if inserted {
+            if let Some(journal) = self.python_hash_mutation_journal.as_mut() {
+                journal.record_inserted();
+            }
+            if needs_bookkeeping {
+                self.note_inserted(index);
+            }
         }
         (index, inserted)
+    }
+
+    /// Key-kind accounting for an aggregate/Object insertion or an active
+    /// side index. Kept out of line so the scalar insert path stays compact.
+    #[cold]
+    #[inline(never)]
+    fn note_inserted(&mut self, position: usize) {
+        match SetKeyClass::of(&self.entries[position]) {
+            SetKeyClass::Plain => {}
+            SetKeyClass::Object => {
+                self.live_object_key_count += 1;
+                self.live_dynamic_key_count += 1;
+            }
+            SetKeyClass::Nested => self.live_dynamic_key_count += 1,
+        }
+        if let Some(index) = self.python_hash_index.get_mut() {
+            index.record_inserted(&self.entries[position]);
+        }
+    }
+
+    /// Undo [`Self::note_inserted`] for a key just removed from the set.
+    #[inline]
+    fn note_removed(&mut self, removed: &PyKey) {
+        if may_be_dynamic_key(removed) || self.python_hash_index.get().is_some() {
+            self.note_removed_slow(removed);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_removed_slow(&mut self, removed: &PyKey) {
+        match SetKeyClass::of(removed) {
+            SetKeyClass::Plain => {}
+            SetKeyClass::Object => {
+                self.live_object_key_count -= 1;
+                self.live_dynamic_key_count -= 1;
+            }
+            SetKeyClass::Nested => self.live_dynamic_key_count -= 1,
+        }
+        if let Some(index) = self.python_hash_index.get_mut() {
+            index.record_removed(removed);
+        }
+    }
+
+    /// Whether a top-level `PyKey::Object` entry is live. Primitive probes
+    /// need Python equality only against such entries.
+    #[inline]
+    pub fn may_have_object_key(&self) -> bool {
+        self.live_object_key_count != 0
+    }
+
+    /// Whether any entry is not a top-level `PyKey::Object`. An Object probe
+    /// can reach those only through [`Self::python_hash_candidates`].
+    #[inline]
+    pub fn may_have_non_object_key(&self) -> bool {
+        self.entries.len() > self.live_object_key_count
+    }
+
+    /// Whether a tuple/frozenset entry nests a `PyKey::Object`.
+    #[inline]
+    pub fn may_have_nested_object_key(&self) -> bool {
+        self.live_dynamic_key_count > self.live_object_key_count
+    }
+
+    /// Whether any entry is, or nests, a `PyKey::Object`.
+    #[inline]
+    pub fn may_have_dynamic_key(&self) -> bool {
+        self.live_dynamic_key_count != 0
+    }
+
+    /// Whether any entry neither is nor nests a `PyKey::Object`.
+    #[inline]
+    pub fn may_have_non_dynamic_key(&self) -> bool {
+        self.entries.len() > self.live_dynamic_key_count
+    }
+
+    /// Whether looking `key` up may need Python equality against a live entry
+    /// of another `PyKey` representation, i.e. one that the native probe
+    /// cannot reach. Homogeneous primitive sets answer `false` from the
+    /// counters alone.
+    #[inline]
+    pub fn probe_may_cross_representation(&self, key: &PyKey) -> bool {
+        match key {
+            PyKey::Object { .. } => !self.entries.is_empty(),
+            PyKey::Tuple(_) | PyKey::FrozenSet(_) => {
+                self.may_have_dynamic_key()
+                    || (!self.entries.is_empty() && pykey_contains_object(key))
+            }
+            _ => self.may_have_object_key(),
+        }
+    }
+
+    /// Every live key whose Python hash is `python_hash`, in insertion order,
+    /// whatever its `PyKey` representation (#3714).
+    ///
+    /// Builds the side index on first use (O(n) once); every later mutation
+    /// keeps it current, so repeated cross-representation probes stay
+    /// O(bucket). Keys are cloned so callers can drop the set borrow before
+    /// dispatching Python `__eq__`.
+    pub fn python_hash_candidates(&self, python_hash: u64) -> Vec<PyKey> {
+        let index = self
+            .python_hash_index
+            .get_or_init(|| Box::new(SetPythonHashIndex::from_entries(&self.entries)));
+        index.candidates(python_hash).to_vec()
     }
 
     #[inline]
@@ -173,6 +409,7 @@ impl PySet {
             .as_mut()
             .expect("set removal must retain probe history")
             .record_removed(index, &removed);
+        self.note_removed(&removed);
         Some(removed)
     }
 
@@ -182,6 +419,8 @@ impl PySet {
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&PyKey) -> bool) {
+        let mut removed_objects = 0usize;
+        let mut removed_dynamic = 0usize;
         let removals: Vec<(usize, u64)> = self
             .entries
             .iter()
@@ -190,6 +429,14 @@ impl PySet {
                 if keep(key) {
                     None
                 } else {
+                    match SetKeyClass::of(key) {
+                        SetKeyClass::Plain => {}
+                        SetKeyClass::Object => {
+                            removed_objects += 1;
+                            removed_dynamic += 1;
+                        }
+                        SetKeyClass::Nested => removed_dynamic += 1,
+                    }
                     Some((index, py_hash_pykey(key) as u64))
                 }
             })
@@ -197,6 +444,10 @@ impl PySet {
         if removals.is_empty() {
             return;
         }
+        self.live_object_key_count -= removed_objects;
+        self.live_dynamic_key_count -= removed_dynamic;
+        // Bulk removal renumbers most positions; rebuild lazily on demand.
+        self.python_hash_index = std::cell::OnceCell::new();
 
         // Preserve the existing descending-removal replay order, but compact
         // the live IndexSet in one linear pass. Repeated shift_remove_index()
@@ -230,6 +481,9 @@ impl PySet {
         self.entries.clear();
         self.python_hash_initial_table_size = SET_PROBE_MINSIZE;
         self.python_hash_mutation_journal = None;
+        self.live_object_key_count = 0;
+        self.live_dynamic_key_count = 0;
+        self.python_hash_index = std::cell::OnceCell::new();
     }
 
     #[inline]

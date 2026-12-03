@@ -35,8 +35,11 @@ impl Interpreter {
     /// of the object-bearing keys never needs `dict_insert`'s `__eq__` dedup
     /// scan, so those go straight to `PyDict::insert` (CPython's table-kind
     /// preparation, first key position kept on duplicates). Anything else takes
-    /// the general path. The dict body is recycled from the thread-local pool
-    /// when possible (#3589).
+    /// the general path. Once an earlier pair stored a top-level Object key
+    /// (`Decimal(1)`, `Fraction(1, 2)`, user `__eq__`), later primitive keys
+    /// deduplicate through `dict_insert` as well, so `{Decimal(1): 'a', 1:
+    /// 'b'}` keeps one entry (#3714). The dict body is recycled from the
+    /// thread-local pool when possible (#3589).
     pub(crate) fn dict_from_value_pairs<I>(
         &mut self,
         capacity: usize,
@@ -63,6 +66,10 @@ impl Interpreter {
                         }
                     }
                 };
+                if dict.may_have_object_key() {
+                    self.dict_insert(dict, pykey, value)?;
+                    continue;
+                }
                 dict.insert(pykey, value);
             }
             Ok(())
@@ -242,37 +249,14 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Insert `key` into a set, dispatching user `__eq__` for dedup.
-    /// Handles both `Object` keys and `None` keys for cross-variant dedup
-    /// (issue #906): inserting None into a set that already holds an Object
-    /// with hash py_hash_none() that __eq__-matches None must not create a
-    /// duplicate.
+    /// Insert `key` into a set, dispatching user `__eq__` for dedup whenever
+    /// an entry of another `PyKey` representation may be Python-equal to it:
+    /// Object/Object, nested-object, `None`/Object (#906), and primitive/Object
+    /// such as `0.5` vs `Fraction(1, 2)` or `1` vs `Decimal(1)` (#3714).
+    /// The set's live key counters keep homogeneous primitive insertion on the
+    /// raw `IndexSet` path.
     pub(crate) fn set_insert(&mut self, set: &mut PySet, key: PyKey) -> Result<()> {
-        // Same fast pre-check as `dict_insert` (issue #934): for `PyKey::None`,
-        // only call `set_lookup_in` when the set contains a `PyKey::Object` with
-        // hash `py_hash_none()` (rare cross-variant case, issue #906).
-        let needs_dedup = match &key {
-            PyKey::Object { .. } => true,
-            // Issue #2059: dedup a tuple/frozenset key nesting a user object
-            // against an `__eq__`-equal-but-distinct existing element.
-            PyKey::Tuple(_) | PyKey::FrozenSet(_) if nested_object_tuple_key(&key) => true,
-            PyKey::None => {
-                let none_hash = pyrust_core::py_hash_none() as u64;
-                set.iter()
-                    .any(|k| matches!(k, PyKey::Object { hash, .. } if *hash == none_hash))
-            }
-            PyKey::Bytes(_) => {
-                let py_hash = pyrust_core::py_hash_pykey(&key) as u64;
-                !collect_object_hash_bucket_keys_set(
-                    set,
-                    py_hash,
-                    |k| matches!(k, PyKey::Object { hash, .. } if *hash == py_hash),
-                )
-                .is_empty()
-            }
-            _ => false,
-        };
-        if needs_dedup && self.set_lookup_in(set, &key)?.is_some() {
+        if set.probe_may_cross_representation(&key) && self.set_lookup_in(set, &key)?.is_some() {
             return Ok(());
         }
         set.insert(key);
@@ -352,33 +336,30 @@ impl Interpreter {
                 | ValueKind::BuiltinObject { .. }
         ) && let Some(probe) = pyrust_core::ValueKeyRef::try_new(&value)
         {
-            if receiver.as_set().is_some_and(|set| set.contains(&probe)) {
+            // `None` = already present; otherwise whether an entry of another
+            // representation may still be Python-equal (#3714).
+            let may_cross = receiver.as_set().map_or(Some(false), |set| {
+                (!set.contains(&probe))
+                    .then(|| pure_value_probe_may_cross_representation(&set, &value))
+            });
+            let Some(may_cross) = may_cross else {
                 return Ok(());
-            }
+            };
             let key = value
                 .to_key()
                 .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
+            if may_cross && self.set_lookup(receiver, &key)?.is_some() {
+                return Ok(());
+            }
             return receiver.set_add(key).map(|_| ());
         }
         let key = self.value_to_pykey(&value)?;
-        let needs_dedup = match &key {
-            PyKey::Object { .. } => true,
-            PyKey::Tuple(_) | PyKey::FrozenSet(_) if nested_object_tuple_key(&key) => true,
-            PyKey::None => {
-                let none_hash = pyrust_core::py_hash_none() as u64;
-                receiver
-                    .as_set()
-                    .map(|set| {
-                        set.iter().any(|stored| {
-                            matches!(stored,
-                                PyKey::Object { hash, .. } if *hash == none_hash)
-                        })
-                    })
-                    .unwrap_or(false)
-            }
-            _ => false,
+        // One borrow decides and inserts for keys no other representation can
+        // equal; the rest deduplicate through Python equality first (#3714).
+        let Some(key) = receiver.set_add_unless_crossing(key)? else {
+            return Ok(());
         };
-        if needs_dedup && self.set_lookup(receiver, &key)?.is_some() {
+        if self.set_lookup(receiver, &key)?.is_some() {
             return Ok(());
         }
         receiver.set_add(key).map(|_| ())
