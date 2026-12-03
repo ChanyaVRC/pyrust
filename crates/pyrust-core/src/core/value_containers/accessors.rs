@@ -140,12 +140,7 @@ impl Value {
 
     /// Register a live iterator against this set's backing storage.
     pub fn set_iteration_mutation_state(&self) -> Option<CollectionMutationState> {
-        self.set_rc().map(|set| {
-            collection_mutation_state(
-                set_container_key(set),
-                MutableContainerTarget::Set(Rc::downgrade(set)),
-            )
-        })
+        self.set_rc().map(set_iteration_mutation_state)
     }
 
     /// Borrow the list's `Rc<ListInner>`.  Returns `None` when `self`

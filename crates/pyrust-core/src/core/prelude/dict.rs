@@ -34,6 +34,10 @@ pub struct PyDict {
     /// Stored in the struct's tail padding, so ordinary dictionaries pay one
     /// byte test on mutation and no extra size. Never copied by `Clone`.
     module_namespace: bool,
+    /// Weak memo of this dict's live-iterator mutation registration, so a
+    /// repeated `for k in d` skips the registry probe (#3731). Never copied by
+    /// `Clone` and revalidated against the backing `Rc` on every read.
+    mutation_state_memo: MutationStateMemo,
 }
 
 impl PartialEq for PyDict {
@@ -59,6 +63,7 @@ impl Clone for PyDict {
                 python_hash_initial_table_kind: DictKeyTableKind::Unicode,
                 python_key_table_kind: DictKeyTableKind::Unicode,
                 module_namespace: false,
+                mutation_state_memo: MutationStateMemo::default(),
             };
         }
         let metadata_was_precise = self.live_object_key_count != POISONED_OBJECT_KEY_COUNT;
@@ -163,6 +168,7 @@ impl Clone for PyDict {
             python_hash_initial_table_kind,
             python_key_table_kind,
             module_namespace: false,
+            mutation_state_memo: MutationStateMemo::default(),
         }
     }
 }
@@ -186,6 +192,7 @@ impl PyDict {
             python_hash_initial_table_kind: initial_kind,
             python_key_table_kind: initial_kind,
             module_namespace: false,
+            mutation_state_memo: MutationStateMemo::default(),
         }
     }
 
@@ -252,6 +259,7 @@ impl PyDict {
         self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
         self.python_key_table_kind = DictKeyTableKind::Unicode;
         self.module_namespace = false;
+        self.mutation_state_memo.clear();
         true
     }
 

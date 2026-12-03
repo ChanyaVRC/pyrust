@@ -36,4 +36,6 @@ pub struct TupleInner {
 pub struct SetInner {
     pub items: RefCell<PySet>,
     pub obj_id: u64,
+    /// Weak memo of this set's live-iterator mutation registration (#3731).
+    pub(crate) mutation_state_memo: MutationStateMemo,
 }

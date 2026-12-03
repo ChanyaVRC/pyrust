@@ -215,6 +215,10 @@ impl Interpreter {
             BuiltinIterator,
             MappingProxy(Value),
             IndexedValue,
+            /// Plain `set` with its length and, for a small set of
+            /// round-tripping keys, its frozen key order, both read under
+            /// the classification borrow.
+            PlainSet(usize, Option<Vec<Value>>),
             Other,
         }
 
@@ -241,6 +245,9 @@ impl Interpreter {
             }
             ValueKind::BuiltinObject { ops, .. } if ops.is_iterator() => IterKind::BuiltinIterator,
             ValueKind::List(_) | ValueKind::Tuple(_) => IterKind::IndexedValue,
+            ValueKind::Set(set) => {
+                IterKind::PlainSet(set.len(), initial_set_frozen_keys_from_ref(&set))
+            }
             _ => IterKind::Other,
         };
 
@@ -275,6 +282,13 @@ impl Interpreter {
                 value: source,
                 pos: 0,
             }),
+            IterKind::PlainSet(len, Some(frozen_keys)) => {
+                let cursor = LiveKeyCursor::plain_set(&source, len, frozen_keys);
+                Ok(IterState::LiveKeysGuarded(LiveKeysGuardedBox::new(
+                    source, cursor,
+                )))
+            }
+            IterKind::PlainSet(_, None) => self.make_builtin_loop_state(source),
             IterKind::Instance(instance) => self.make_instance_loop_state(source, instance),
             IterKind::Metaclass(class) => match resolve_metaclass_iter_slot(self, &class)? {
                 ResolvedIterSlot::Iterator(iterator) => Ok(classify_generator_loop_cursor(

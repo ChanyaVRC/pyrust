@@ -77,7 +77,7 @@ pub use object_model::{
     cesu8_codepoints, cesu8_encode_codepoint, cesu8_next_codepoint, cesu8_prev_codepoint,
     check_int_parse_digits, check_int_str_conversion, class_chain_contains_builtin_exception,
     class_chain_contains_exception, classify_sort, compare_values_via_registry, cp_is_printable,
-    dict_iteration_mutation_state, dict_iteration_mutation_state_with_len, disarm_finalizers,
+    dict_iteration_mutation_state, dict_iteration_mutation_state_borrowed, disarm_finalizers,
     error_type_name, finalizers_armed, find_existing_plain_ref, format_unicode_decode_str,
     format_unicode_encode_str, format_unicode_translate_str, get_int_max_str_digits,
     get_weakref_count, get_weakrefs, has_live_weakref_callbacks, has_live_weakrefs,
