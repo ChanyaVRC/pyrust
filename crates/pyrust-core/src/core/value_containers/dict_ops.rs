@@ -195,16 +195,19 @@ impl Value {
         let Some(probe) = ValueKeyRef::try_new(key) else {
             return false;
         };
-        if active_collection_mutation_state(dict_container_key(rc)).is_some() {
-            return self.dict_store_pure_key_tracked(rc, key, value);
-        }
         let key_is_str = key.is_str();
         let (replaced, module) = {
             let Ok(mut dict) = rc.try_borrow_mut() else {
                 return false;
             };
+            // The table counter first: a declined store must not also pay the
+            // mutation-registry lookup that the caller's generic insert repeats.
             if dict.may_have_dynamic_key() {
                 return false;
+            }
+            if active_collection_mutation_state(dict_container_key(rc)).is_some() {
+                drop(dict);
+                return self.dict_store_pure_key_tracked(rc, key, value);
             }
             dict.prepare_python_insert_is_str(key_is_str);
             let replaced = match dict.get_mut(&probe) {
