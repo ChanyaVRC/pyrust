@@ -21,8 +21,8 @@ use crate::ast::BinaryOp;
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, builtin_data_backing, class_is_subclass_of,
-    is_stop_iteration_error, lookup_exc_class, render_value_repr, value_type_name_str,
+    ExpandedCallArg, Interpreter, builtin_data_backing, class_is_subclass_of, lookup_exc_class,
+    render_value_repr, value_type_name_str,
 };
 use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyModule, Value, ValueKind};
 
@@ -327,11 +327,7 @@ fn render_repr(interp: &mut Interpreter, value: &Value) -> Result<String> {
 }
 
 fn next_item(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(item) => Ok(Some(item)),
-        Err(err) if is_stop_iteration_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
+    interp.try_call_next(iterator)
 }
 
 fn error_is(err: &PyError, name: &str) -> bool {

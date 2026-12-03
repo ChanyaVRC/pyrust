@@ -13,7 +13,7 @@
 use indexmap::IndexMap;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, is_stop_iteration_error};
+use crate::interpreter::Interpreter;
 use crate::value::{Value, ValueKind};
 
 fn contains(interp: &mut Interpreter, container: &Value, item: &str) -> Result<bool> {
@@ -632,12 +632,7 @@ pub(super) fn has_header(interp: &mut Interpreter, this: &Value, sample: &Value)
         (0..columns).map(|i| (i, ColumnType::Unset)).collect();
 
     let mut checked = 0;
-    loop {
-        let row = match interp.call_next(&rdr, None) {
-            Ok(row) => row,
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(row) = interp.try_call_next(&rdr)? {
         // arbitrary number of rows to check, to keep it sane
         if checked > 20 {
             break;

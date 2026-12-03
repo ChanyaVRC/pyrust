@@ -135,9 +135,9 @@ fn advance_chain_from_iterable(
                 continue;
             }
 
-            match interp.call_next(&inner, None) {
-                Ok(value) => return Ok(Some(value)),
-                Err(error) if super::is_stop_iteration(&error) => {
+            match interp.try_call_next(&inner) {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {
                     chain_state_mut(state_rc)?.inner = None;
                     continue;
                 }
@@ -162,9 +162,9 @@ fn advance_chain_from_iterable(
             chain_state_mut(state_rc)?.done = true;
             return Ok(None);
         };
-        let next_iterable = match interp.call_next(&outer, None) {
-            Ok(value) => value,
-            Err(error) if super::is_stop_iteration(&error) => {
+        let next_iterable = match interp.try_call_next(&outer) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
                 let mut state = chain_state_mut(state_rc)?;
                 state.done = true;
                 state.outer = None;
@@ -424,11 +424,11 @@ fn advance_tee(
         shared.source.clone()
     };
 
-    let next = interp.call_next(&source, None);
+    let next = interp.try_call_next(&source);
     let mut shared = shared_rc.borrow_mut();
     shared.advancing = false;
     match next {
-        Ok(value) => {
+        Ok(Some(value)) => {
             let position = shared
                 .positions
                 .get(slot)
@@ -439,7 +439,7 @@ fn advance_tee(
             shared.reclaim_consumed_prefix();
             Ok(Some(value))
         }
-        Err(error) if super::is_stop_iteration(&error) => {
+        Ok(None) => {
             shared.exhausted = true;
             Ok(None)
         }

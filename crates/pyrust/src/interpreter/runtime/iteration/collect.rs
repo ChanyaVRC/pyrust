@@ -144,6 +144,7 @@ impl Interpreter {
 
             // GeneratorFrame path: drive the generator to exhaustion.
             if tid == TypeId::of::<GeneratorFrame>() {
+                let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
                 loop {
                     let mut borrow = state_rc
@@ -167,6 +168,7 @@ impl Interpreter {
                         Err(error) => return Err(error),
                     }
                 }
+                pyrust_core::restore_captured_error_frames(saved);
                 return Ok(items);
             }
 
@@ -177,6 +179,7 @@ impl Interpreter {
             // cleanly without latching the iterator exhausted (issue #2983).
             macro_rules! collect_steps {
                 ($step:ident) => {{
+                    let saved = pyrust_core::take_captured_error_frames();
                     let mut items = Vec::new();
                     loop {
                         match self.$step(&state_rc) {
@@ -186,11 +189,13 @@ impl Interpreter {
                             Err(error) => return Err(error),
                         }
                     }
+                    pyrust_core::restore_captured_error_frames(saved);
                     return Ok(items);
                 }};
             }
 
             if tid == TypeId::of::<AsyncGenASend>() {
+                let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
                 loop {
                     match self.step_async_gen_asend(&state_rc, Value::none(), true) {
@@ -199,9 +204,11 @@ impl Interpreter {
                         Err(error) => return Err(error),
                     }
                 }
+                pyrust_core::restore_captured_error_frames(saved);
                 return Ok(items);
             }
             if tid == TypeId::of::<AnextAwaitable>() {
+                let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
                 loop {
                     match self.step_anext_awaitable_send(&state_rc, Value::none()) {
@@ -210,6 +217,7 @@ impl Interpreter {
                         Err(error) => return Err(error),
                     }
                 }
+                pyrust_core::restore_captured_error_frames(saved);
                 return Ok(items);
             }
             if tid == TypeId::of::<CallableIter>() {
@@ -371,6 +379,7 @@ impl Interpreter {
                         iter_class.borrow().name
                     ));
                 };
+                let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
                 loop {
                     match invoke_class_method(self, next_method.clone(), iterator.clone(), &[]) {
@@ -379,6 +388,7 @@ impl Interpreter {
                         Err(error) => return Err(error),
                     }
                 }
+                pyrust_core::restore_captured_error_frames(saved);
                 Ok(items)
             }
             _ => Err(pyrust_core::type_err!(

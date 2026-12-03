@@ -4,7 +4,7 @@
 
 use super::helpers::{
     attr_bool, attr_cloned, attr_i64, check_not_exhausted, expect_self, init_binary_func_iter,
-    internal, is_stop_iteration, make_iter,
+    internal, make_iter,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
@@ -389,15 +389,14 @@ pub(super) fn zip_longest_next(
                 ValueKind::List(lst) => lst.get(i).cloned().ok_or_else(|| internal(fn_name))?,
                 _ => return Err(internal(fn_name)),
             };
-            match interp.call_next(&iter, None) {
-                Ok(v) => tuple.push(v),
-                Err(e) if is_stop_iteration(&e) => {
+            match interp.try_call_next(&iter)? {
+                Some(v) => tuple.push(v),
+                None => {
                     tuple.push(fillvalue.clone());
                     *done = Value::bool_(true);
                     cleared_indices.push(i);
                     new_active -= 1;
                 }
-                Err(e) => return Err(e),
             }
         }
     }

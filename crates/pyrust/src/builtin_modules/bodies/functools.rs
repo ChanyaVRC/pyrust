@@ -105,26 +105,20 @@ pyrust_module! {
         } else {
             // No initializer → first item is the seed.  Empty iterable
             // is a hard error (mirrors CPython's TypeError text).
-            match _interp.call_next(&iterator, None) {
-                Ok(value) => value,
-                Err(ref error) if crate::interpreter::is_stop_iteration_error(error) => {
+            match _interp.try_call_next(&iterator)? {
+                Some(value) => value,
+                None => {
                     return Err(PyError::named(
-                    "TypeError",
-                    // CPython's C `reduce` uses the bare `reduce()` here, with
-                    // no `functools.` module prefix (unlike most other arity
-                    // errors in this module, which carry the qualified name).
+                        "TypeError",
+                        // CPython's C `reduce` uses the bare `reduce()` here, with
+                        // no `functools.` module prefix (unlike most other arity
+                        // errors in this module, which carry the qualified name).
                         "reduce() of empty iterable with no initial value".to_string(),
-                    ))
+                    ));
                 }
-                Err(error) => return Err(error),
             }
         };
-        loop {
-            let item = match _interp.call_next(&iterator, None) {
-                Ok(value) => value,
-                Err(ref error) if crate::interpreter::is_stop_iteration_error(error) => break,
-                Err(error) => return Err(error),
-            };
+        while let Some(item) = _interp.try_call_next(&iterator)? {
             acc = _interp.call_function_expanded(
                 func.clone(),
                 &[

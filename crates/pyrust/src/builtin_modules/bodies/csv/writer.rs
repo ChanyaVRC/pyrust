@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use crate::error::Result;
-use crate::interpreter::{Interpreter, is_stop_iteration_error, make_iterator};
+use crate::interpreter::{Interpreter, make_iterator};
 use crate::value::Value;
 
 use super::dialect::{DialectCfg, Quoting};
@@ -151,12 +151,7 @@ pub(super) fn writerow(interp: &mut Interpreter, this: &Value, seq: &Value) -> R
         num_fields: 0,
     };
     let mut null_field = false;
-    loop {
-        let field = match interp.call_next(&iter, None) {
-            Ok(field) => field,
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(field) = interp.try_call_next(&iter)? {
         let quoted = match cfg.quoting {
             Quoting::NonNumeric => !is_number(&field),
             Quoting::All => true,
@@ -194,12 +189,7 @@ pub(super) fn writerow(interp: &mut Interpreter, this: &Value, seq: &Value) -> R
 /// `csv_writerows(self, seqseq)`.
 pub(super) fn writerows(interp: &mut Interpreter, this: &Value, rows: &Value) -> Result<Value> {
     let iter = make_iterator(interp, rows)?;
-    loop {
-        let row = match interp.call_next(&iter, None) {
-            Ok(row) => row,
-            Err(err) if is_stop_iteration_error(&err) => break,
-            Err(err) => return Err(err),
-        };
+    while let Some(row) = interp.try_call_next(&iter)? {
         writerow(interp, this, &row)?;
     }
     Ok(Value::none())

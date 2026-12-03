@@ -76,11 +76,7 @@ impl ConsumerIterator {
                 pos,
                 exhausted,
             } => Ok(advance_indexed(source, pos, exhausted)),
-            ConsumerIteratorBackend::Protocol(iterator) => match interp.call_next(iterator, None) {
-                Ok(value) => Ok(Some(value)),
-                Err(ref error) if is_stop_iteration_error(error) => Ok(None),
-                Err(error) => Err(error),
-            },
+            ConsumerIteratorBackend::Protocol(iterator) => interp.try_call_next(iterator),
         }
     }
 }

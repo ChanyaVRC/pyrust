@@ -254,11 +254,18 @@ pub(super) fn next_record(interp: &mut Interpreter, this: &Value) -> Result<Valu
         super::with_reader_state(this, |st| Ok((st.input_iter.clone(), Rc::clone(&st.cfg))))?;
     let mut parser = Parser::new(&cfg);
     loop {
+        let saved = pyrust_core::take_captured_error_frames();
         let line = match interp.call_next(&input_iter, None) {
-            Ok(line) => line,
+            Ok(line) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                line
+            }
             Err(err) if is_stop_iteration_error(&err) => {
                 // End of input inside a record.
                 if parser.field_len != 0 || parser.state == State::InQuotedField {
+                    pyrust_core::restore_captured_error_frames(saved);
                     if cfg.strict {
                         return Err(super::csv_error("unexpected end of data"));
                     }

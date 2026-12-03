@@ -35,8 +35,8 @@ use crate::builtin_modules::_string::{
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyValue, PyValueRef};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, c3_linearize_classes, is_stop_iteration_error, lookup_class_attr,
-    lookup_exc_class, make_iterator, render_instance_str, render_value_repr,
+    ExpandedCallArg, Interpreter, c3_linearize_classes, lookup_class_attr, lookup_exc_class,
+    make_iterator, render_instance_str, render_value_repr,
 };
 use crate::value::{
     InstanceAttrs, PyClass, PyDict, PyInstance, PyKey, PyModule, PySet, Value, ValueKind,
@@ -262,11 +262,7 @@ fn py_str(interp: &mut Interpreter, value: &Value) -> Result<Value> {
 
 /// Pull the next item of `iterator`, or `None` once it is exhausted.
 fn next_item(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(item) => Ok(Some(item)),
-        Err(err) if is_stop_iteration_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// Decompose a generic `'T' object is not iterable` TypeError into `T`.

@@ -112,12 +112,7 @@ pyrust_module! {
 
         let iter = make_iterator(_interp, iterable.0)?;
 
-        loop {
-            let item = match _interp.call_next(&iter, None) {
-                Ok(item) => item,
-                Err(ref e) if crate::interpreter::is_stop_iteration_error(e) => break,
-                Err(e) => return Err(e),
-            };
+        while let Some(item) = _interp.try_call_next(&iter)? {
             acc.add(_interp, item)?;
         }
 
@@ -137,15 +132,9 @@ pyrust_module! {
             Value::builtin_function("iter"),
             &[ExpandedCallArg { name: None, value: iterable.0 }],
         )?;
-        loop {
-            match _interp.call_next(&iter, None) {
-                Ok(item) => {
-                    if _interp.truthy_value(&item)? {
-                        return Ok(Value::bool_(true));
-                    }
-                }
-                Err(ref e) if crate::interpreter::is_stop_iteration_error(e) => break,
-                Err(e) => return Err(e),
+        while let Some(item) = _interp.try_call_next(&iter)? {
+            if _interp.truthy_value(&item)? {
+                return Ok(Value::bool_(true));
             }
         }
         Ok(Value::bool_(false))
@@ -163,15 +152,9 @@ pyrust_module! {
             Value::builtin_function("iter"),
             &[ExpandedCallArg { name: None, value: iterable.0 }],
         )?;
-        loop {
-            match _interp.call_next(&iter, None) {
-                Ok(item) => {
-                    if !_interp.truthy_value(&item)? {
-                        return Ok(Value::bool_(false));
-                    }
-                }
-                Err(ref e) if crate::interpreter::is_stop_iteration_error(e) => break,
-                Err(e) => return Err(e),
+        while let Some(item) = _interp.try_call_next(&iter)? {
+            if !_interp.truthy_value(&item)? {
+                return Ok(Value::bool_(false));
             }
         }
         Ok(Value::bool_(true))

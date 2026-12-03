@@ -26,6 +26,30 @@ pub(crate) fn is_stop_iteration_error(err: &PyError) -> bool {
     }
 }
 
+/// Run `f`, swallowing `StopIteration` (and its subclasses) as `Ok(None)`.
+///
+/// Any unwind traceback frames recorded while the swallowed `StopIteration`
+/// propagated are dropped, while any outer captured frames that were already
+/// present before `f` ran are preserved unchanged. Non-`StopIteration` errors
+/// propagate verbatim with their own captured traceback frames intact.
+#[inline]
+pub(crate) fn swallow_stop_iteration<T>(f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let saved = pyrust_core::take_captured_error_frames();
+    match f() {
+        Ok(value) => {
+            if saved.is_some() {
+                pyrust_core::restore_captured_error_frames(saved);
+            }
+            Ok(Some(value))
+        }
+        Err(err) if is_stop_iteration_error(&err) => {
+            pyrust_core::restore_captured_error_frames(saved);
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Extract the `value` attribute from a `StopIteration` error (PEP 380 §3).
 ///
 /// In CPython, `StopIteration.value` is the first positional argument: when

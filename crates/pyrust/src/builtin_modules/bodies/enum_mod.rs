@@ -34,9 +34,8 @@ use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, ProviderIterator, c3_linearize_classes, class_is_subclass_of,
-    invoke_class_method, is_stop_iteration_error, key_ref_to_value, lookup_class_attr,
-    lookup_exc_class, make_iterator, primitive_class_by_name, render_value_repr, value_class,
-    value_type_name_str,
+    invoke_class_method, key_ref_to_value, lookup_class_attr, lookup_exc_class, make_iterator,
+    primitive_class_by_name, render_value_repr, value_class, value_type_name_str,
 };
 use crate::value::{
     InstanceAttrs, PyBigInt, PyClass, PyDict, PyInstance, PyModule, Value, ValueKind,

@@ -16,7 +16,7 @@ use super::tokenize::lexer::{
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyIndex, PyPath, PyStr, PyValue, PyValueRef};
-use crate::interpreter::{ExpandedCallArg, Interpreter, is_stop_iteration_error, make_iterator};
+use crate::interpreter::{ExpandedCallArg, Interpreter, make_iterator};
 use crate::value::{Value, ValueKind};
 
 // ── Exact CPython `Whitespace` indentation model ─────────────────────────────
@@ -546,9 +546,9 @@ pyrust_module! {
         let mut items = Vec::new();
         let mut tab_error = None;
         loop {
-            match _interp.call_next(&iterator, None) {
-                Ok(item) => items.push(item),
-                Err(err) if is_stop_iteration_error(&err) => break,
+            match _interp.try_call_next(&iterator) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => break,
                 Err(err) if err.class_name_is("TabError") => {
                     tab_error = Some(err);
                     break;

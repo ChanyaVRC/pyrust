@@ -646,10 +646,7 @@ impl Interpreter {
             let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
             self.report_unraisable(err, &frames, None, method);
         }
-        pyrust_core::reset_captured_error_frames();
-        for frame in outer_frames.into_iter().flatten().rev() {
-            pyrust_core::record_traceback_frame(frame);
-        }
+        pyrust_core::restore_captured_error_frames(outer_frames);
         pyrust_core::set_current_vm_line(outer_line);
         pyrust_core::set_current_vm_pc(outer_pc);
         pyrust_core::set_current_vm_col_span(outer_span);

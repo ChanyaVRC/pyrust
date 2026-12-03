@@ -292,9 +292,13 @@ impl Interpreter {
             name: None,
             value: Value::int(index),
         };
+        let saved = pyrust_core::take_captured_error_frames();
         let result = invoke_class_method(self, method, obj, &[arg]);
         match result {
             Ok(v) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
                 if let Some(it) = state_rc.borrow_mut().downcast_mut::<GetItemIter>() {
                     it.index = it.index.saturating_add(step);
                     if let Some(remaining) = &mut it.remaining {
@@ -304,6 +308,7 @@ impl Interpreter {
                 Ok(Some(v))
             }
             Err(e) if is_sequence_iter_terminator(self, &e) => {
+                pyrust_core::restore_captured_error_frames(saved);
                 if let Some(it) = state_rc.borrow_mut().downcast_mut::<GetItemIter>() {
                     it.exhausted = true;
                     it.obj = Value::tuple(Vec::new());
@@ -660,7 +665,7 @@ impl Interpreter {
         }
         if stopped_at.is_none() {
             for i in row.len()..n_sources {
-                match self.zip_advance_source(state_rc, i)? {
+                match self.zip_advance_source(state_rc, i, false)? {
                     Some(v) => row.push(v),
                     None => {
                         stopped_at = Some(i);
@@ -676,12 +681,16 @@ impl Interpreter {
                 .unwrap()
                 .done = true;
             if strict && n_sources > 1 {
+                // CPython clears the exhausted source's StopIteration before
+                // probing the remaining sources so neither a strict-mode
+                // ValueError nor a clean StopIteration inherits its frames.
+                pyrust_core::reset_captured_error_frames();
                 let check_start = if short_idx == 0 { 1 } else { 0 };
                 for j in check_start..n_sources {
                     if j == short_idx {
                         continue;
                     }
-                    if self.zip_advance_source(state_rc, j)?.is_some() {
+                    if self.zip_advance_source(state_rc, j, true)?.is_some() {
                         if short_idx == 0 {
                             return Err(pyrust_core::value_err!(zip_longer_message(j)));
                         } else {
@@ -724,6 +733,7 @@ impl Interpreter {
         &mut self,
         state_rc: &Rc<GeneratorCell>,
         i: usize,
+        clear_stop_frames: bool,
     ) -> Result<Option<Value>> {
         let iter_val = {
             let borrow = state_rc.borrow();
@@ -734,6 +744,9 @@ impl Interpreter {
                 PlainStep::NotPlain => src.clone(),
             }
         };
+        if clear_stop_frames {
+            return self.try_call_next(&iter_val);
+        }
         match self.call_next(&iter_val, None) {
             Ok(v) => Ok(Some(v)),
             Err(e) if is_stop_iteration_error(&e) => Ok(None),

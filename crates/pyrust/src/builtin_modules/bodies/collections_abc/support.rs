@@ -7,8 +7,7 @@ use std::rc::Rc;
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, ProviderIterator, is_stop_iteration_error, lookup_exc_class,
-    make_iterator,
+    ExpandedCallArg, Interpreter, ProviderIterator, lookup_exc_class, make_iterator,
 };
 use crate::value::Value;
 
@@ -133,7 +132,7 @@ pub(super) fn iter(interp: &mut Interpreter, obj: &Value) -> Result<Value> {
 
 /// `next(it)`, mapping exhaustion to `None`.
 pub(super) fn next(interp: &mut Interpreter, iterator: &Value) -> Result<Option<Value>> {
-    Ok(try_except(is_stop_iteration_error, || interp.call_next(iterator, None))?.ok())
+    interp.try_call_next(iterator)
 }
 
 /// `a, b = item` with CPython's unpacking errors.

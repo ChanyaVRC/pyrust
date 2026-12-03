@@ -118,40 +118,27 @@ fn reduction_pair(entry: &Value, interp: &mut Interpreter) -> Result<[Value; 2]>
             }
             None => error,
         })?;
-    let first = match interp.call_next(&iterator, None) {
-        Ok(value) => value,
-        Err(error) if crate::interpreter::is_stop_iteration_error(&error) => {
-            return Err(pyrust_core::value_err!(
-                "not enough values to unpack (expected 2, got 0)"
-            ));
-        }
-        Err(error) => return Err(error),
+    let Some(first) = interp.try_call_next(&iterator)? else {
+        return Err(pyrust_core::value_err!(
+            "not enough values to unpack (expected 2, got 0)"
+        ));
     };
-    let second = match interp.call_next(&iterator, None) {
-        Ok(value) => value,
-        Err(error) if crate::interpreter::is_stop_iteration_error(&error) => {
-            return Err(pyrust_core::value_err!(
-                "not enough values to unpack (expected 2, got 1)"
-            ));
-        }
-        Err(error) => return Err(error),
+    let Some(second) = interp.try_call_next(&iterator)? else {
+        return Err(pyrust_core::value_err!(
+            "not enough values to unpack (expected 2, got 1)"
+        ));
     };
-    match interp.call_next(&iterator, None) {
-        Err(error) if crate::interpreter::is_stop_iteration_error(&error) => Ok([first, second]),
-        Ok(_) => Err(pyrust_core::value_err!(
+    match interp.try_call_next(&iterator)? {
+        None => Ok([first, second]),
+        Some(_) => Err(pyrust_core::value_err!(
             "too many values to unpack (expected 2)"
         )),
-        Err(error) => Err(error),
     }
 }
 
 /// Pull the next item of `iterator`, or `None` once it is exhausted.
 fn next_item(iterator: &Value, interp: &mut Interpreter) -> Result<Option<Value>> {
-    match interp.call_next(iterator, None) {
-        Ok(item) => Ok(Some(item)),
-        Err(error) if crate::interpreter::is_stop_iteration_error(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    interp.try_call_next(iterator)
 }
 
 /// Split the reduction value into at most five positional parts

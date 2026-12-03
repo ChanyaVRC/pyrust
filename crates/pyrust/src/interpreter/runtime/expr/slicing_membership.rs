@@ -739,21 +739,12 @@ impl Interpreter {
                 // requesting indices as soon as equality succeeds, and only
                 // IndexError/StopIteration terminate the fallback.
                 if let Some(iter_val) = iter_val {
-                    loop {
-                        match self.call_next(&iter_val, None) {
-                            Ok(elem) => {
-                                if self.values_richcompare_eq(&elem, &item)? {
-                                    return Ok(Value::bool_(true));
-                                }
-                            }
-                            Err(ref e) if is_stop_iteration_error(e) => {
-                                return Ok(Value::bool_(false));
-                            }
-                            // Any remaining error is not the canonical
-                            // StopIteration class or a real subclass.
-                            Err(e) => return Err(e),
+                    while let Some(elem) = self.try_call_next(&iter_val)? {
+                        if self.values_richcompare_eq(&elem, &item)? {
+                            return Ok(Value::bool_(true));
                         }
                     }
+                    return Ok(Value::bool_(false));
                 }
                 Err(pyrust_core::type_err!(
                     "argument of type '{}' is not iterable",
@@ -770,21 +761,12 @@ impl Interpreter {
             ValueKind::Generator(_)
                 if !is_coroutine_value(&container) && !is_async_generator_value(&container) =>
             {
-                loop {
-                    match self.call_next(&container, None) {
-                        Ok(elem) => {
-                            if self.values_richcompare_eq(&elem, &item)? {
-                                return Ok(Value::bool_(true));
-                            }
-                        }
-                        Err(ref e) if is_stop_iteration_error(e) => {
-                            return Ok(Value::bool_(false));
-                        }
-                        // Only the canonical class and real subclasses terminate;
-                        // any other exception propagates.
-                        Err(e) => return Err(e),
+                while let Some(elem) = self.try_call_next(&container)? {
+                    if self.values_richcompare_eq(&elem, &item)? {
+                        return Ok(Value::bool_(true));
                     }
                 }
+                Ok(Value::bool_(false))
             }
             // A class whose metaclass defines `__contains__` (e.g. an `Enum`
             // subclass under `EnumMeta`): `member in Color` dispatches the
@@ -840,18 +822,12 @@ impl Interpreter {
                     }
                     Err(error) => return Err(error),
                 };
-                loop {
-                    match self.call_next(&iter_val, None) {
-                        Ok(element) if self.values_richcompare_eq(&element, &item)? => {
-                            return Ok(Value::bool_(true));
-                        }
-                        Ok(_) => {}
-                        Err(ref error) if is_stop_iteration_error(error) => {
-                            return Ok(Value::bool_(false));
-                        }
-                        Err(error) => return Err(error),
+                while let Some(element) = self.try_call_next(&iter_val)? {
+                    if self.values_richcompare_eq(&element, &item)? {
+                        return Ok(Value::bool_(true));
                     }
                 }
+                Ok(Value::bool_(false))
             }
             // Scalar non-iterables (int/float/bool/bigint/complex/None …) reach
             // here.  CPython raises `TypeError: argument of type '<type>' is not

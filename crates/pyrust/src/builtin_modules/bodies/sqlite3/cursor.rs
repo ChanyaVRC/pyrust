@@ -665,14 +665,7 @@ impl ParamSets {
     fn next(&mut self, interp: &mut Interpreter) -> Result<Option<Value>> {
         match self {
             ParamSets::One(params) => Ok(params.take()),
-            ParamSets::Iter(iter) => match interp.call_next(iter, None) {
-                Ok(value) => Ok(Some(value)),
-                Err(err) if crate::interpreter::is_stop_iteration_error(&err) => {
-                    pyrust_core::reset_captured_error_frames();
-                    Ok(None)
-                }
-                Err(err) => Err(err),
-            },
+            ParamSets::Iter(iter) => interp.try_call_next(iter),
         }
     }
 }

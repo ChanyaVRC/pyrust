@@ -174,13 +174,13 @@ mod builtin_methods {
         extract_optional_string, format_dunder_owner, format_dunder_spec_arg, full_type_name_str,
         hash_value_with_interp, invoke_class_method, is_getitem_iterator,
         is_mutable_container_builtin_type_name, is_ordered_dict_class_or_subclass,
-        is_primitive_class, is_reversed_iterator, is_stop_iteration_error,
-        is_subclassable_builtin_type_name, is_unhashable_builtin_type_name, lookup_class_attr,
-        make_iterator, native_iterator_class, native_iterator_object_method_arity,
-        object_class_singleton, ordered_dict_owner, primitive_class_by_name, primitive_class_kind,
-        reject_keyword_args_expanded, render_builtin_subclass_repr, render_instance_repr,
-        type_class_singleton, value_class, value_from_bigint, value_is_canonical_slot,
-        value_to_bigint, value_type_name_str, values_are_identical,
+        is_primitive_class, is_reversed_iterator, is_subclassable_builtin_type_name,
+        is_unhashable_builtin_type_name, lookup_class_attr, make_iterator, native_iterator_class,
+        native_iterator_object_method_arity, object_class_singleton, ordered_dict_owner,
+        primitive_class_by_name, primitive_class_kind, reject_keyword_args_expanded,
+        render_builtin_subclass_repr, render_instance_repr, type_class_singleton, value_class,
+        value_from_bigint, value_is_canonical_slot, value_to_bigint, value_type_name_str,
+        values_are_identical,
     };
     include!("runtime/builtin_methods.rs");
 }
@@ -259,12 +259,12 @@ mod expressions {
         coerce_operand_backing, coerce_str_subclass_arg, compare_values_with_op,
         effective_builtin_receiver, invoke_class_method, is_async_generator_value,
         is_builtin_class_getitem_sentinel, is_coroutine_value, is_not_implemented,
-        is_stop_iteration_error, is_type_alias_class, key_contains_object, lookup_class_attr,
-        make_builtin_generic_alias, make_getitem_iterator, make_slice_value, metaclass_dunder,
-        metaclass_dunder_for_call, normalize_index, normalize_index_write, range_len,
-        resolve_iter_fallback, resolve_metaclass_iter_slot, resolve_value_iter_slot,
-        slot_is_dispatchable, type_class_singleton, validate_iterator_result, value_type_name_str,
-        values_are_identical, vm_read,
+        is_type_alias_class, key_contains_object, lookup_class_attr, make_builtin_generic_alias,
+        make_getitem_iterator, make_slice_value, metaclass_dunder, metaclass_dunder_for_call,
+        normalize_index, normalize_index_write, range_len, resolve_iter_fallback,
+        resolve_metaclass_iter_slot, resolve_value_iter_slot, slot_is_dispatchable,
+        type_class_singleton, validate_iterator_result, value_type_name_str, values_are_identical,
+        vm_read,
     };
     include!("runtime/expr.rs");
 }
@@ -359,7 +359,8 @@ mod iteration {
         is_inherited_builtin_iter_sentinel, is_sequence_iter_terminator, is_stop_iteration_error,
         key_ref_to_value, key_to_value, lookup_class_attr, lookup_value_special_method,
         metaclass_dunder, metaclass_dunder_for_call, range_len, slot_supports_descriptor_get,
-        value_class, value_from_bigint, value_to_bigint, value_type_name_str,
+        swallow_stop_iteration, value_class, value_from_bigint, value_to_bigint,
+        value_type_name_str,
     };
     include!("runtime/iteration.rs");
 }
@@ -465,7 +466,8 @@ mod generator_protocols {
 }
 use generator_protocols::extract_stop_iteration_value;
 pub(crate) use generator_protocols::{
-    is_async_generator_value, is_coroutine_value, is_generator_send_method, is_stop_iteration_error,
+    is_async_generator_value, is_coroutine_value, is_generator_send_method,
+    is_stop_iteration_error, swallow_stop_iteration,
 };
 
 mod introspection {

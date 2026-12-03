@@ -42,7 +42,7 @@ mod reducers;
 #[path = "itertools/slicing.rs"]
 mod slicing;
 
-use helpers::{internal, is_stop_iteration};
+use helpers::internal;
 
 pyrust_module! {
     class chain {

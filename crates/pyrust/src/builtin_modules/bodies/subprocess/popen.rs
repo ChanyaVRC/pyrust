@@ -276,19 +276,7 @@ fn resolve_ids(
 
 /// `next(it)`, `None` at exhaustion.
 pub(super) fn next_item(interp: &mut Interpreter, iter: &Value) -> Result<Option<Value>> {
-    let saved = (pyrust_core::captured_error_frames_len() > 0)
-        .then(pyrust_core::clone_captured_error_frames);
-    match interp.call_next(iter, None) {
-        Ok(value) => Ok(Some(value)),
-        Err(err) if crate::interpreter::is_stop_iteration_error(&err) => {
-            pyrust_core::reset_captured_error_frames();
-            for frame in saved.into_iter().flatten().rev() {
-                pyrust_core::record_traceback_frame(frame);
-            }
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
+    interp.try_call_next(iter)
 }
 
 /// `list(iterable)`.

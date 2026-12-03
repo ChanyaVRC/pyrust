@@ -201,17 +201,15 @@ impl GenBody for IterDump {
                         self.tables_loaded = true;
                     }
                     if let Some(rows) = self.rows.clone() {
-                        match interp.call_next(&rows, None) {
-                            Ok(row) => {
+                        match interp.try_call_next(&rows)? {
+                            Some(row) => {
                                 let first = interp.eval_index(&row, Value::int(0))?;
                                 let line = text(interp, &first)?;
                                 return Ok(Some(Value::string(format!("{line};"))));
                             }
-                            Err(err) if crate::interpreter::is_stop_iteration_error(&err) => {
-                                pyrust_core::reset_captured_error_frames();
+                            None => {
                                 self.rows = None;
                             }
-                            Err(err) => return Err(err),
                         }
                         continue;
                     }

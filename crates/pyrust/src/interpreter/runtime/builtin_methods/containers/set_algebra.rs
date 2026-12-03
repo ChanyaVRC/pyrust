@@ -8,35 +8,23 @@ impl Interpreter {
     /// values).
     fn iterable_is_disjoint(&mut self, receiver: Value, other: Value) -> Result<Value> {
         let iterator = make_iterator(self, &other)?;
-        loop {
-            let item = match self.call_next(&iterator, None) {
-                Ok(item) => item,
-                Err(ref error) if is_stop_iteration_error(error) => {
-                    return Ok(Value::bool_(true));
-                }
-                Err(error) => return Err(error),
-            };
+        while let Some(item) = self.try_call_next(&iterator)? {
             if self.eval_in(receiver.clone(), item)?.truthy_raw() {
                 return Ok(Value::bool_(false));
             }
         }
+        Ok(Value::bool_(true))
     }
 
     /// Incremental implementation of `set`/`frozenset.issuperset`.
     fn iterable_is_superset(&mut self, receiver: Value, other: Value) -> Result<Value> {
         let iterator = make_iterator(self, &other)?;
-        loop {
-            let item = match self.call_next(&iterator, None) {
-                Ok(item) => item,
-                Err(ref error) if is_stop_iteration_error(error) => {
-                    return Ok(Value::bool_(true));
-                }
-                Err(error) => return Err(error),
-            };
+        while let Some(item) = self.try_call_next(&iterator)? {
             if !self.eval_in(receiver.clone(), item)?.truthy_raw() {
                 return Ok(Value::bool_(false));
             }
         }
+        Ok(Value::bool_(true))
     }
 
     /// True when a set-algebra method form (`union`/`intersection`/…) needs
@@ -125,12 +113,7 @@ impl Interpreter {
         }
 
         let iterator = make_iterator(self, arg)?;
-        loop {
-            let item = match self.call_next(&iterator, None) {
-                Ok(item) => item,
-                Err(ref error) if is_stop_iteration_error(error) => break,
-                Err(error) => return Err(error),
-            };
+        while let Some(item) = self.try_call_next(&iterator)? {
             let key = self.value_to_pykey(&item)?;
             if self.set_lookup_in(current, &key)?.is_some() {
                 self.set_insert(&mut result, key)?;
@@ -160,12 +143,7 @@ impl Interpreter {
 
         let iterator = make_iterator(self, arg)?;
         let mut result = PySet::default();
-        loop {
-            let item = match self.call_next(&iterator, None) {
-                Ok(item) => item,
-                Err(ref error) if is_stop_iteration_error(error) => break,
-                Err(error) => return Err(error),
-            };
+        while let Some(item) = self.try_call_next(&iterator)? {
             let key = self.value_to_pykey(&item)?;
             self.set_insert(&mut result, key)?;
         }
@@ -208,12 +186,7 @@ impl Interpreter {
             }
         } else {
             let iterator = make_iterator(self, arg)?;
-            loop {
-                let item = match self.call_next(&iterator, None) {
-                    Ok(item) => item,
-                    Err(ref error) if is_stop_iteration_error(error) => break,
-                    Err(error) => return Err(error),
-                };
+            while let Some(item) = self.try_call_next(&iterator)? {
                 let key = self.value_to_pykey(&item)?;
                 self.set_discard_key_eq(receiver, &key)?;
             }
@@ -350,12 +323,7 @@ impl Interpreter {
                     // temporary set here: doing so would deduplicate and then
                     // reorder the source before it reaches the result table.
                     let iterator = make_iterator(self, arg)?;
-                    loop {
-                        let item = match self.call_next(&iterator, None) {
-                            Ok(item) => item,
-                            Err(ref error) if is_stop_iteration_error(error) => break,
-                            Err(error) => return Err(error),
-                        };
+                    while let Some(item) = self.try_call_next(&iterator)? {
                         let key = self.value_to_pykey(&item)?;
                         self.set_insert(&mut acc, key)?;
                     }

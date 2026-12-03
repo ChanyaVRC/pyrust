@@ -16,7 +16,7 @@ use super::{
     call_pos, instantiate_exception, lookup_exc_class, module_global, token_error,
     token_info_class, type_error,
 };
-use crate::interpreter::{ProviderIterator, builtin_data_backing, is_stop_iteration_error};
+use crate::interpreter::{ProviderIterator, builtin_data_backing, swallow_stop_iteration};
 
 /// Where the physical lines come from.
 enum Source {
@@ -208,10 +208,9 @@ fn read_line(
         Source::Bytes(bytes) if !bytes.consumed.is_empty() => {
             bytes.consumed.pop_front().unwrap_or_else(Value::none)
         }
-        _ => match call_pos(interp, readline.clone(), &[]) {
-            Ok(value) => value,
-            Err(err) if is_stop_iteration_error(&err) => return Ok(None),
-            Err(err) => return Err(err),
+        _ => match swallow_stop_iteration(|| call_pos(interp, readline.clone(), &[]))? {
+            Some(value) => value,
+            None => return Ok(None),
         },
     };
     match source {
