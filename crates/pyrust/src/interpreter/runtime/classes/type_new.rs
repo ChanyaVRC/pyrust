@@ -143,6 +143,17 @@ impl Interpreter {
         }
         {
             let all_bases: Vec<_> = base.iter().chain(extra_bases.iter()).cloned().collect();
+            for (index, class) in all_bases.iter().enumerate() {
+                if all_bases[..index]
+                    .iter()
+                    .any(|seen| Rc::ptr_eq(seen, class))
+                {
+                    return Err(pyrust_core::type_err!(
+                        "duplicate base class {}",
+                        class.borrow().name
+                    ));
+                }
+            }
             if crate::interpreter::bases_have_layout_conflict(&all_bases) {
                 return Err(pyrust_core::type_err!(
                     "multiple bases have instance lay-out conflict"

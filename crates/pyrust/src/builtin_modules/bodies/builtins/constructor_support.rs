@@ -1,3 +1,85 @@
+/// CPython's `tp_name` for error text: the exact static stdlib spelling when the
+/// class carries one, otherwise the plain class name.
+fn object_new_type_name(class_rc: &Rc<RefCell<PyClass>>) -> String {
+    let borrowed = class_rc.borrow();
+    borrowed
+        .error_name
+        .map(str::to_owned)
+        .unwrap_or_else(|| borrowed.name.clone())
+}
+
+/// True when `class_rc` (or an ancestor) is a built-in type whose C layout is
+/// incompatible with a bare `object` allocation: the scalar/immutable
+/// primitives with a dedicated `__new__`, `type`, and the interpreter-owned
+/// iterator/slice/view classes.
+fn class_has_object_incompatible_layout(class_rc: &Rc<RefCell<PyClass>>) -> bool {
+    use pyrust_core::CanonicalClassTag as Tag;
+    if class_has_native_builtin_type_ancestor(class_rc) {
+        return true;
+    }
+    if Rc::ptr_eq(class_rc, &type_class_singleton()) {
+        return true;
+    }
+    let borrowed = class_rc.borrow();
+    if matches!(
+        borrowed.canonical_tag,
+        Some(
+            Tag::Int
+                | Tag::Bool
+                | Tag::Float
+                | Tag::Str
+                | Tag::Bytes
+                | Tag::Tuple
+                | Tag::Frozenset
+                | Tag::NoneType
+                | Tag::Ellipsis
+                | Tag::NotImplementedType
+        )
+    ) {
+        return true;
+    }
+    borrowed
+        .base
+        .as_ref()
+        .is_some_and(class_has_object_incompatible_layout)
+        || borrowed
+            .extra_bases
+            .iter()
+            .any(class_has_object_incompatible_layout)
+}
+
+/// CPython's `tp_new_wrapper` safety check for `object.__new__(cls)`: walk up
+/// to the first class whose `__new__` is not a Python-level `slot_tp_new` (the
+/// "static base"); when that class's C layout is not `object`'s, allocating it
+/// through `object.__new__` would build a bogus instance, so CPython raises
+/// `object.__new__(<cls>) is not safe, use <staticbase>.__new__()`.
+///
+/// Returns the static base's name when unsafe.  A `__new__` defined in Python
+/// (a user function, or a module-qualified native such as `enum.Enum.__new__`
+/// / `collections._namedtuple.__new__`) is skipped just like `slot_tp_new`.
+fn object_new_unsafe_static_base(class_rc: &Rc<RefCell<PyClass>>) -> Option<String> {
+    let mut current = Rc::clone(class_rc);
+    loop {
+        let python_defined_new =
+            lookup_class_attr(&current, "__new__").is_some_and(|new| match new.kind() {
+                ValueKind::UserFunction(_) => true,
+                ValueKind::BuiltinFunction(name) => name
+                    .strip_suffix(".__new__")
+                    .is_some_and(|owner| owner.contains('.')),
+                _ => false,
+            });
+        if !python_defined_new {
+            break;
+        }
+        let next = current.borrow().base.clone();
+        match next {
+            Some(base) => current = base,
+            None => break,
+        }
+    }
+    class_has_object_incompatible_layout(&current).then(|| object_new_type_name(&current))
+}
+
 /// Issue #2623: the `tp_new` subtype guard for primitive `__new__` slots.
 ///
 /// CPython's `int_new` / `str_new` / `tuple_new` / … all start by validating

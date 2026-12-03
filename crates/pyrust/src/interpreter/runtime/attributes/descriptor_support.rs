@@ -523,9 +523,20 @@ pub(super) fn class_mro_items(class: &Rc<RefCell<PyClass>>) -> Result<Vec<Value>
             let chosen = match chosen {
                 Some(c) => c,
                 None => {
-                    // No consistent linearization exists.
-                    let base_names: Vec<String> =
-                        all_bases.iter().map(|b| b.borrow().name.clone()).collect();
+                    // No consistent linearization exists.  CPython's
+                    // `set_mro_error` names the heads of the sequences still
+                    // left to merge (deduplicated, in sequence order), not the
+                    // class's direct bases.
+                    let mut head_ptrs: Vec<*const RefCell<PyClass>> = Vec::new();
+                    let mut base_names: Vec<String> = Vec::new();
+                    for list in &lists {
+                        let head = &list[0];
+                        let ptr = Rc::as_ptr(head);
+                        if !head_ptrs.contains(&ptr) {
+                            head_ptrs.push(ptr);
+                            base_names.push(head.borrow().name.clone());
+                        }
+                    }
                     let bases_str = base_names.join(", ");
                     return Err(pyrust_core::type_err!(
                         "Cannot create a consistent method resolution\norder (MRO) for bases {bases_str}"

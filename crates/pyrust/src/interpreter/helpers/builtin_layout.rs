@@ -181,6 +181,46 @@ pub(crate) fn solid_base(class: &Rc<RefCell<PyClass>>) -> Option<Rc<RefCell<PyCl
     base.and_then(|b| solid_base(&b))
 }
 
+/// True when `class` descends from a built-in type whose instances are
+/// variable-size (`tp_itemsize != 0` in CPython 3.12): `int`, `bytes`, `tuple`
+/// and `type`.  `str`, `float`, `list`, `dict`, `set`, `bytearray`, `complex`
+/// and the exception types are fixed-size.
+fn class_has_variable_size_layout(class: &Rc<RefCell<PyClass>>) -> bool {
+    let ptr = Rc::as_ptr(class);
+    if PRIMITIVE_CLASSES.with(|c| {
+        ptr == Rc::as_ptr(&c.int_class)
+            || ptr == Rc::as_ptr(&c.bytes_class)
+            || ptr == Rc::as_ptr(&c.tuple_class)
+    }) || ptr == Rc::as_ptr(&type_class_singleton())
+    {
+        return true;
+    }
+    let borrowed = class.borrow();
+    borrowed
+        .base
+        .as_ref()
+        .is_some_and(class_has_variable_size_layout)
+        || borrowed
+            .extra_bases
+            .iter()
+            .any(class_has_variable_size_layout)
+}
+
+/// CPython's `type_new` rejects a non-empty `__slots__` when the winning base
+/// has a variable-size layout (`nonempty __slots__ not supported for subtype of
+/// '<base>'`).  Returns the offending base's name: the first direct base whose
+/// ancestry carries such a layout, which is the `best_base` winner because a
+/// fixed-size layout can never outrank it.
+pub(crate) fn variable_size_slots_base_name(
+    base: Option<&Rc<RefCell<PyClass>>>,
+    extra_bases: &[Rc<RefCell<PyClass>>],
+) -> Option<String> {
+    base.into_iter()
+        .chain(extra_bases.iter())
+        .find(|candidate| class_has_variable_size_layout(candidate))
+        .map(|winner| winner.borrow().name.clone())
+}
+
 /// CPython's `best_base` layout-conflict guard: given the resolved list of
 /// direct bases, returns `true` when two of them have incompatible instance
 /// layouts (neither base's solid base is a subtype of the other's).  Raising

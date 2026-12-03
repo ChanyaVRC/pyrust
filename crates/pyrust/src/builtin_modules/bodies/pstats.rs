@@ -128,6 +128,7 @@ fn pykey_to_value(k: &PyKey) -> Value {
         }
         PyKey::Bool(b) => Value::bool_(*b),
         PyKey::Ellipsis => Value::ellipsis(),
+        PyKey::NotImplemented => Value::not_implemented(),
         PyKey::Complex(re, im) => Value::complex(*re, *im),
         PyKey::Object { value, .. } => value.clone(),
     }

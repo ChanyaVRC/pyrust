@@ -38,6 +38,7 @@ impl<'a> ValueKeyRef<'a> {
             | ValueKind::Str(_)
             | ValueKind::None
             | ValueKind::Ellipsis
+            | ValueKind::NotImplemented
             | ValueKind::Bytes(_)
             | ValueKind::Complex(_, _) => true,
             ValueKind::Tuple(items) => {
@@ -69,6 +70,9 @@ impl<'a> ValueKeyRef<'a> {
             }
             ValueKind::Ellipsis => {
                 (py_hash_ellipsis() as u64).hash(state);
+            }
+            ValueKind::NotImplemented => {
+                (py_hash_not_implemented() as u64).hash(state);
             }
             ValueKind::Bytes(b) => {
                 6u8.hash(state);
@@ -134,6 +138,7 @@ impl<'a> ValueKeyRef<'a> {
             (ValueKind::Str(a), PyKey::Str(b)) => b.as_str() == Some(a),
             (ValueKind::None, PyKey::None) => true,
             (ValueKind::Ellipsis, PyKey::Ellipsis) => true,
+            (ValueKind::NotImplemented, PyKey::NotImplemented) => true,
             (ValueKind::Bytes(a), PyKey::Bytes(b)) => a.as_ref() == b.as_ref(),
 
             (ValueKind::Complex(ar, ai), PyKey::Complex(br, bi)) => {

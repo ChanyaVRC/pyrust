@@ -122,6 +122,7 @@ fn key_round_trips_through_value(key: &PyKey) -> bool {
             | PyKey::Bool(_)
             | PyKey::None
             | PyKey::Ellipsis
+            | PyKey::NotImplemented
             | PyKey::Float(_)
             | PyKey::BigInt(_)
             | PyKey::Bytes(_)

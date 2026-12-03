@@ -224,6 +224,7 @@ fn isinstance_check(
             return interp.truthy_value(&result);
         }
     }
+    reject_parameterized_generic(fn_name, cls)?;
     if !is_class_like(cls) {
         return Err(PyError::named(
             "TypeError",
@@ -316,6 +317,45 @@ fn isinstance_check(
         }
     }
     Ok(false)
+}
+
+/// `types.GenericAlias.__instancecheck__` / `__subclasscheck__` (CPython 3.12
+/// `ga_instancecheck` / `ga_subclasscheck`) always refuse the check, so a
+/// parameterized builtin generic such as `list[int]` is never a valid
+/// `classinfo` leaf.  `typing.Union[...]` aliases are unwrapped before this
+/// point and `typing.Literal[...]` reports the typing module's own
+/// "Subscripted generics" error.
+fn reject_parameterized_generic(fn_name: &str, classinfo: &Value) -> Result<()> {
+    // `typing.List[int]`, `typing.Callable[[int], int]` and `typing.Literal[1]`
+    // are `typing._GenericAlias` objects in CPython, whose `__instancecheck__` /
+    // `__subclasscheck__` raise the typing module's own wording.  They are
+    // modelled as alias values whose origin is the legacy typing alias class (or
+    // the `Literal` special form).
+    let is_literal = pyrust_builtins::generic_alias::is_typing_literal_alias(classinfo);
+    if is_literal || pyrust_builtins::generic_alias::is_generic_alias(classinfo) {
+        let typing_alias = is_literal
+            || pyrust_builtins::generic_alias::as_generic_alias_origin(classinfo).is_some_and(
+                |origin| {
+                    matches!(
+                        origin.kind(),
+                        ValueKind::PyClass(class)
+                            if crate::builtin_modules::typing::legacy_alias_delegate(class)
+                                .is_some()
+                    )
+                },
+            );
+        if typing_alias {
+            return Err(PyError::named(
+                "TypeError",
+                "Subscripted generics cannot be used with class and instance checks".to_string(),
+            ));
+        }
+        return Err(PyError::named(
+            "TypeError",
+            format!("{fn_name}() argument 2 cannot be a parameterized generic"),
+        ));
+    }
+    Ok(())
 }
 
 /// Backing tuple of a `class T(tuple)` instance used as `classinfo`.  Only
@@ -650,6 +690,7 @@ fn issubclass_check(
     // above so a custom hook on `type(classinfo)` can accept a non-class
     // `cls` (issue #2525); it is reached per tuple/union leaf, matching
     // CPython's lazy per-leaf validation.
+    reject_parameterized_generic(fn_name, classinfo)?;
     if !is_class_like(cls) {
         return Err(PyError::named(
             "TypeError",
