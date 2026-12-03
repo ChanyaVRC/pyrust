@@ -40,6 +40,7 @@ use std::rc::{Rc, Weak};
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::ExpandedCallArg;
+use crate::interpreter::builtin_args::PyValueRef;
 use crate::interpreter::reject_keyword_args_expanded;
 use crate::interpreter::{Interpreter, lookup_class_attr, object_class_singleton, value_class};
 use crate::value::{
@@ -137,51 +138,8 @@ pyrust_module! {
     /// matches CPython's `partial.__call__` semantics).
     /// <https://docs.python.org/3/library/functools.html#functools.partial>
     class partial {
-        fn __init__(args) -> Result<Value> {
-            let inst = expect_self(args, FN_NAME)?;
-            let user = &args[1..];
-            // First positional is `func`; remaining positional+keyword are
-            // the pre-bound args/kwargs.  `func` itself is positional-only
-            // in CPython (the `/` in the signature) so we don't accept
-            // `func=` as a keyword.
-            let func = match user.first() {
-                Some(a) if a.name.is_none() => a.value.clone(),
-                Some(a) => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "{FN_NAME}() got an unexpected keyword argument '{}' \
-                             ('func' is positional-only)",
-                            a.name.as_deref().unwrap_or(""),
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!("{FN_NAME} expected at least 1 argument, got 0"),
-                    ));
-                }
-            };
-            let mut bound_args: Vec<Value> = Vec::new();
-            let mut bound_kwargs: PyDict = PyDict::default();
-            for a in &user[1..] {
-                match &a.name {
-                    Some(n) => {
-                        bound_kwargs.insert(PyKey::str_from(n.as_str()), a.value.clone());
-                    }
-                    None => bound_args.push(a.value.clone()),
-                }
-            }
-            let mut attrs = inst.borrow_mut();
-            attrs.attrs.insert("func", func);
-            attrs
-                .attrs
-                .insert("args", Value::tuple(bound_args));
-            attrs
-                .attrs
-                .insert("keywords", Value::dict(bound_kwargs));
-            Ok(Value::none())
+        fn __new__(args) -> Result<Value> {
+            partial_new(_interp, args)
         }
 
         /// `p(*args, **kwargs)` — pre-bind, then dispatch.  Pre-bound
@@ -221,28 +179,57 @@ pyrust_module! {
         }
 
         /// `repr(partial(f, ...))` — `functools.partial(<func repr>, arg, kw=val)`.
-        /// The embedded `func` repr carries an address in CPython
-        /// (`<function f at 0x...>`).  Positional args and keyword values are
-        /// each rendered via the interpreter-aware repr so user `__repr__`
-        /// is honoured; keyword args keep their insertion order.
         fn __repr__(args) -> Result<Value> {
-            let inst = expect_self(args, FN_NAME)?;
-            let (func, bound_pos, bound_kw) = read_partial_state(&inst, FN_NAME)?;
-            let mut parts: Vec<String> =
-                Vec::with_capacity(1 + bound_pos.len() + bound_kw.len());
-            parts.push(crate::interpreter::render_value_repr(_interp, &func)?);
-            for v in &bound_pos {
-                parts.push(crate::interpreter::render_value_repr(_interp, v)?);
-            }
-            for (k, v) in &bound_kw {
-                let name = match k {
-                    PyKey::Str(s) => s.as_str().unwrap_or("").to_owned(),
-                    _ => continue,
-                };
-                let val_repr = crate::interpreter::render_value_repr(_interp, v)?;
-                parts.push(format!("{name}={val_repr}"));
-            }
-            Ok(Value::string(format!("functools.partial({})", parts.join(", "))))
+            partial_repr(_interp, args, FN_NAME)
+        }
+
+        /// `(type(self), (func,), (func, args, keywords, __dict__ or None))`.
+        fn __reduce__(args) -> Result<Value> {
+            partial_reduce(args, FN_NAME)
+        }
+
+        /// Restore `(func, args, keywords, namespace)` produced by `__reduce__`.
+        fn __setstate__(args) -> Result<Value> {
+            partial_setstate(_interp, args, FN_NAME)
+        }
+
+        #[classmethod]
+        fn __class_getitem__(
+            #[positional_only] cls: PyValueRef<'_>,
+            #[varargs] rest: &[Value],
+        ) -> Result<Value> {
+            let _ = _interp;
+            partial_class_getitem(cls.0, rest)
+        }
+
+        #[getter("func")]
+        fn get_func(args) -> Result<Value> {
+            partial_get_member(args, PARTIAL_FUNC_SLOT, FN_NAME)
+        }
+
+        #[setter("func")]
+        fn set_func(_args) -> Result<Value> {
+            Err(partial_readonly_attribute())
+        }
+
+        #[getter("args")]
+        fn get_args(args) -> Result<Value> {
+            partial_get_member(args, PARTIAL_ARGS_SLOT, FN_NAME)
+        }
+
+        #[setter("args")]
+        fn set_args(_args) -> Result<Value> {
+            Err(partial_readonly_attribute())
+        }
+
+        #[getter("keywords")]
+        fn get_keywords(args) -> Result<Value> {
+            partial_get_member(args, PARTIAL_KEYWORDS_SLOT, FN_NAME)
+        }
+
+        #[setter("keywords")]
+        fn set_keywords(_args) -> Result<Value> {
+            Err(partial_readonly_attribute())
         }
     }
 
@@ -256,82 +243,7 @@ pyrust_module! {
     /// <https://docs.python.org/3/library/functools.html#functools.lru_cache>
     fn lru_cache(args) -> Result<Value> {
         let (generation, args) = split_generation_arg(args, FN_NAME)?;
-        // Reject any unknown kwargs.
-        for a in args.iter() {
-            if let Some(name) = a.name.as_deref()
-                && name != "maxsize"
-                && name != "typed"
-            {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!("{FN_NAME}() got an unexpected keyword argument '{name}'"),
-                ));
-            }
-        }
-        let positional: Vec<&ExpandedCallArg> = args.iter().filter(|a| a.name.is_none()).collect();
-        let maxsize_kw = args.iter().find(|a| a.name.as_deref() == Some("maxsize"));
-        let typed_kw = args.iter().find(|a| a.name.as_deref() == Some("typed"));
-
-        // Bare-`@lru_cache` form: one positional callable, no kwargs.
-        // CPython's heuristic — if the first arg is callable and no
-        // configuration was passed, treat it as the function.
-        if positional.len() == 1
-            && maxsize_kw.is_none()
-            && typed_kw.is_none()
-            && is_callable(&positional[0].value)
-        {
-            let (wrapper_class, cache_info_class) = lru_wrapper_classes(_interp, generation)?;
-            return make_updated_lru_wrapper(
-                _interp,
-                wrapper_class,
-                cache_info_class,
-                positional[0].value.clone(),
-                Some(128),
-                false,
-            );
-        }
-        if positional.len() > 1 {
-            return Err(PyError::named(
-                "TypeError",
-                format!("{FN_NAME}() takes at most 1 positional argument"),
-            ));
-        }
-        // Factory form.  `maxsize` may be an int, `None` (unbounded), or
-        // absent (default 128).  `typed` may be a bool / int / absent.
-        let maxsize_val = positional
-            .first()
-            .map(|a| a.value.clone())
-            .or_else(|| maxsize_kw.map(|a| a.value.clone()));
-        let maxsize: Option<i64> = match maxsize_val.as_ref().map(|v| v.kind()) {
-            None => Some(128),
-            Some(ValueKind::None) => None,
-            Some(ValueKind::Int(n)) if n >= 0 => Some(n),
-            Some(ValueKind::Int(_)) => return Err(PyError::named(
-                "ValueError",
-                format!("{FN_NAME}() maxsize must be non-negative"),
-            )),
-            Some(ValueKind::Bool(b)) => Some(b as i64),
-            _ => return Err(PyError::named(
-                "TypeError",
-                format!("{FN_NAME}() maxsize must be an integer or None"),
-            )),
-        };
-        let typed = match typed_kw.map(|a| a.value.kind()) {
-            None => false,
-            Some(ValueKind::Bool(b)) => b,
-            Some(ValueKind::Int(n)) => n != 0,
-            _ => return Err(PyError::named(
-                "TypeError",
-                format!("{FN_NAME}() typed must be a bool"),
-            )),
-        };
-        let factory_class = lru_factory_class(_interp, generation)?;
-        Ok(make_lru_factory(
-            generation,
-            factory_class,
-            maxsize,
-            typed,
-        ))
+        lru_cache_entry(_interp, generation, args, "lru_cache")
     }
 
     /// Wrapper class produced by `lru_cache(func)` (or
@@ -458,12 +370,12 @@ pyrust_module! {
                 let borrow = inst.borrow();
                 let maxsize = borrow
                     .attrs
-                    .get("_maxsize")
+                    .get("_maxsize_param")
                     .cloned()
                     .unwrap_or_else(Value::none);
                 let typed = borrow
                     .attrs
-                    .get("_typed")
+                    .get("_typed_param")
                     .cloned()
                     .unwrap_or_else(|| Value::bool_(false));
                 (maxsize, typed)
@@ -497,7 +409,7 @@ pyrust_module! {
                     format!("{FN_NAME}() takes exactly 1 argument"),
                 ));
             }
-            let (generation, maxsize, typed) = {
+            let (generation, maxsize, typed, params) = {
                 let borrow = inst.borrow();
                 let generation = borrow
                     .attrs
@@ -513,7 +425,19 @@ pyrust_module! {
                     borrow.attrs.get("_typed").map(|v| v.kind()),
                     Some(ValueKind::Bool(true))
                 );
-                (generation, maxsize, typed)
+                let params = LruParams {
+                    maxsize: borrow
+                        .attrs
+                        .get("_maxsize_param")
+                        .cloned()
+                        .ok_or_else(|| internal(FN_NAME))?,
+                    typed: borrow
+                        .attrs
+                        .get("_typed_param")
+                        .cloned()
+                        .ok_or_else(|| internal(FN_NAME))?,
+                };
+                (generation, maxsize, typed, params)
             };
             let (wrapper_class, cache_info_class) =
                 lru_wrapper_classes(_interp, &generation)?;
@@ -524,6 +448,7 @@ pyrust_module! {
                 user[0].value.clone(),
                 maxsize,
                 typed,
+                params,
             )
         }
     }
@@ -631,7 +556,18 @@ pyrust_module! {
         let func = args[0].value.clone();
         // Unbounded memo == lru_cache with maxsize=None, typed=False.
         let (wrapper_class, cache_info_class) = lru_wrapper_classes(_interp, generation)?;
-        make_updated_lru_wrapper(_interp, wrapper_class, cache_info_class, func, None, false)
+        make_updated_lru_wrapper(
+            _interp,
+            wrapper_class,
+            cache_info_class,
+            func,
+            None,
+            false,
+            LruParams {
+                maxsize: Value::none(),
+                typed: Value::bool_(false),
+            },
+        )
     }
 
     /// CPython: functools.cmp_to_key(mycmp).
@@ -771,6 +707,63 @@ pyrust_module! {
         )
     }
 
+    /// `functools._find_impl(cls, registry)`: best registered implementation for
+    /// `cls`, composing its MRO with the registered ABCs.
+    fn _find_impl(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        let [cls, registry] = args else {
+            return Err(sd_arity_error(FN_NAME, 2, args.len()));
+        };
+        sd_find_impl(_interp, &cls.value, &registry.value)
+    }
+
+    /// `functools._compose_mro(cls, types)`.
+    fn _compose_mro(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        let [cls, types] = args else {
+            return Err(sd_arity_error(FN_NAME, 2, args.len()));
+        };
+        let types = sd_call_builtin(_interp, "list", std::slice::from_ref(&types.value))?;
+        let types = sd_list_items(&types)?;
+        Ok(Value::list(sd_compose_mro(_interp, &cls.value, types)?))
+    }
+
+    /// `functools._c3_mro(cls, abcs=None)`.
+    fn _c3_mro(args) -> Result<Value> {
+        let cls = args
+            .iter()
+            .find(|argument| argument.name.is_none())
+            .ok_or_else(|| sd_arity_error(FN_NAME, 1, 0))?;
+        let abcs = args
+            .iter()
+            .filter(|argument| argument.name.is_none())
+            .nth(1)
+            .or_else(|| args.iter().find(|argument| argument.name.as_deref() == Some("abcs")));
+        let abcs = match abcs {
+            Some(argument) if !argument.value.is_none() => {
+                let listed = sd_call_builtin(_interp, "list", std::slice::from_ref(&argument.value))?;
+                sd_list_items(&listed)?
+            }
+            _ => Vec::new(),
+        };
+        Ok(Value::list(sd_c3_mro(_interp, &cls.value, abcs)?))
+    }
+
+    /// `functools._c3_merge(sequences)`.
+    fn _c3_merge(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        let [sequences] = args else {
+            return Err(sd_arity_error(FN_NAME, 1, args.len()));
+        };
+        let outer = sd_call_builtin(_interp, "list", std::slice::from_ref(&sequences.value))?;
+        let mut merged: Vec<Vec<Value>> = Vec::new();
+        for sequence in sd_list_items(&outer)? {
+            let listed = sd_call_builtin(_interp, "list", &[sequence])?;
+            merged.push(sd_list_items(&listed)?);
+        }
+        Ok(Value::list(sd_c3_merge(merged)?))
+    }
+
     /// CPython: functools.total_ordering(cls).
     /// Class decorator that fills in the missing rich-comparison methods given
     /// at least one of `__lt__` / `__le__` / `__gt__` / `__ge__`.  Raises
@@ -805,6 +798,7 @@ pyrust_module! {
 include!("functools/common.inc.rs");
 include!("functools/class_registry.inc.rs");
 include!("functools/partial.inc.rs");
+include!("functools/singledispatch_mro.inc.rs");
 include!("functools/lru_key.inc.rs");
 include!("functools/lru_links.inc.rs");
 include!("functools/lru_cache.inc.rs");

@@ -1,17 +1,4 @@
-// Callable detection and Python-semantic cache key construction.
-
-/// Decide whether `lru_cache` should interpret its first positional argument
-/// as the function to wrap for the bare `@lru_cache` form.
-fn is_callable(value: &Value) -> bool {
-    matches!(
-        value.kind(),
-        ValueKind::UserFunction(_)
-            | ValueKind::BuiltinFunction(_)
-            | ValueKind::BoundMethod { .. }
-            | ValueKind::ClassBoundMethod { .. }
-            | ValueKind::PyClass(_)
-    )
-}
+// Python-semantic cache key construction.
 
 /// Build the same logical key shape as CPython's private `_make_key`.
 fn build_key(interp: &mut Interpreter, args: &[ExpandedCallArg], typed: bool) -> Result<PyKey> {

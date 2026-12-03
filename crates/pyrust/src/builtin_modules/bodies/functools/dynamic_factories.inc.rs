@@ -54,6 +54,10 @@ class CacheInfo(tuple):
 fn build_singledispatch_factory(interp: &mut Interpreter, update_wrapper: Value) -> Result<Value> {
     let namespace = Value::dict(PyDict::default());
     namespace.dict_insert(PyKey::str_from("_update_wrapper"), update_wrapper)?;
+    namespace.dict_insert(
+        PyKey::str_from("_find_impl"),
+        Value::builtin_function("functools._find_impl"),
+    )?;
     interp.exec_source(SINGLEDISPATCH_SOURCE, Some(namespace.clone()), None)?;
     namespace
         .as_dict()
@@ -121,50 +125,50 @@ fn singledispatch_factory(interp: &mut Interpreter, generation: &Value) -> Resul
     Ok(factory)
 }
 
-/// Pure-Python `singledispatch`, faithfully supporting CPython 3.11+ UnionType
-/// (`int | str`), `typing.Union[int, str]`, `None` annotations, descriptors
-/// (`classmethod`/`staticmethod`), and `MappingProxyType` registry views.
+/// Pure-Python `singledispatch` registry/dispatch glue, a line-for-line port of
+/// CPython 3.12.3's `functools.singledispatch`. The class resolution itself
+/// (`_find_impl` / `_compose_mro` / `_c3_mro`) is native Rust, see
+/// `singledispatch_mro.inc.rs`.
 const SINGLEDISPATCH_SOURCE: &str = "\
-import types as _types
-
-def _is_valid_dispatch_type(cls):
-    return isinstance(cls, type)
-
-def _is_union_type(cls):
-    if isinstance(cls, _types.UnionType):
-        return True
-    origin = getattr(cls, '__origin__', None)
-    return (
-        origin is not None
-        and getattr(origin, '__name__', None) == 'Union'
-        and getattr(origin, '__module__', None) == 'typing'
-    )
+import types, weakref
+from abc import get_cache_token
 
 def singledispatch(func):
     registry = {}
-    dispatch_cache = {}
+    dispatch_cache = weakref.WeakKeyDictionary()
+    cache_token = None
 
     def dispatch(cls):
+        nonlocal cache_token
+        if cache_token is not None:
+            current_token = get_cache_token()
+            if cache_token != current_token:
+                dispatch_cache.clear()
+                cache_token = current_token
         try:
-            return dispatch_cache[cls]
+            impl = dispatch_cache[cls]
         except KeyError:
-            pass
-        try:
-            impl = registry[cls]
-        except KeyError:
-            impl = registry[object]
-            for t in cls.__mro__:
-                if t in registry:
-                    impl = registry[t]
-                    break
-        dispatch_cache[cls] = impl
+            try:
+                impl = registry[cls]
+            except KeyError:
+                impl = _find_impl(cls, registry)
+            dispatch_cache[cls] = impl
         return impl
 
-    def _is_valid_arg(cls):
-        return _is_valid_dispatch_type(cls) or _is_union_type(cls)
+    def _is_union_type(cls):
+        from typing import get_origin, Union
+        return get_origin(cls) in {Union, types.UnionType}
+
+    def _is_valid_dispatch_type(cls):
+        if isinstance(cls, type):
+            return True
+        from typing import get_args
+        return (_is_union_type(cls) and
+                all(isinstance(arg, type) for arg in get_args(cls)))
 
     def register(cls, func=None):
-        if _is_valid_arg(cls):
+        nonlocal cache_token
+        if _is_valid_dispatch_type(cls):
             if func is None:
                 return lambda f: register(cls, f)
         else:
@@ -173,8 +177,7 @@ def singledispatch(func):
                     f'Invalid first argument to `register()`. '
                     f'{cls!r} is not a class or union type.'
                 )
-            target = getattr(cls, '__func__', cls)
-            ann = getattr(target, '__annotations__', None)
+            ann = getattr(cls, '__annotations__', {})
             if not ann:
                 raise TypeError(
                     f'Invalid first argument to `register()`: {cls!r}. '
@@ -182,43 +185,45 @@ def singledispatch(func):
                     f'on an annotated function.'
                 )
             func = cls
-            argname, cls = next(iter(ann.items()))
-            if cls is None:
-                cls = type(None)
-            if not _is_valid_arg(cls):
+
+            from typing import get_type_hints
+            argname, cls = next(iter(get_type_hints(func).items()))
+            if not _is_valid_dispatch_type(cls):
                 if _is_union_type(cls):
-                    pass
+                    raise TypeError(
+                        f'Invalid annotation for {argname!r}. '
+                        f'{cls!r} not all arguments are classes.'
+                    )
                 else:
                     raise TypeError(
                         f'Invalid annotation for {argname!r}. '
                         f'{cls!r} is not a class.'
                     )
+
         if _is_union_type(cls):
-            args = getattr(cls, '__args__', ())
-            for arg in args:
-                if not _is_valid_dispatch_type(arg):
-                    raise TypeError(
-                        f'Invalid annotation in union: {arg!r} is not a class.'
-                    )
-            for arg in args:
+            from typing import get_args
+
+            for arg in get_args(cls):
                 registry[arg] = func
         else:
             registry[cls] = func
+        if cache_token is None and hasattr(cls, '__abstractmethods__'):
+            cache_token = get_cache_token()
         dispatch_cache.clear()
         return func
 
     def wrapper(*args, **kw):
         if not args:
-            raise TypeError(
-                f'{funcname} requires at least 1 positional argument'
-            )
+            raise TypeError(f'{funcname} requires at least '
+                            '1 positional argument')
+
         return dispatch(args[0].__class__)(*args, **kw)
 
     funcname = getattr(func, '__name__', 'singledispatch function')
     registry[object] = func
     wrapper.register = register
     wrapper.dispatch = dispatch
-    wrapper.registry = _types.MappingProxyType(registry)
+    wrapper.registry = types.MappingProxyType(registry)
     wrapper._clear_cache = dispatch_cache.clear
     _update_wrapper(wrapper, func)
     return wrapper
@@ -249,9 +254,6 @@ class singledispatchmethod:
 
     def __get__(self, obj, cls=None):
         def _method(*args, **kwargs):
-            if not args:
-                funcname = getattr(self.func, '__name__', 'singledispatchmethod method')
-                raise TypeError(f'{funcname} requires at least 1 positional argument')
             method = self.dispatcher.dispatch(args[0].__class__)
             bound = _bind_descriptor(method, obj, cls)
             return bound(*args, **kwargs)
