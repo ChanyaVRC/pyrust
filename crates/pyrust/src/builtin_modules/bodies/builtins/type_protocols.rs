@@ -68,130 +68,45 @@ pyrust_module! {
         // The 4 positional args are mcs + name + bases + namespace; any extra
         // keyword args are the PEP 487 class kwargs that get forwarded to
         // `__init_subclass__` (CPython's type.__new__ accepts **kwds).
-        let positional: Vec<&ExpandedCallArg> =
-            args.iter().filter(|a| a.name.is_none()).collect();
-        let init_subclass_kwargs: Vec<ExpandedCallArg> = args
-            .iter()
-            .filter(|a| a.name.is_some())
-            .cloned()
-            .collect();
-        if positional.len() != 4 {
-            // CPython counts positional args excluding the implicit cls arg, so
-            // the error says "3 arguments" (name, bases, dict) not "4".
-            // With 0 args (no cls at all), CPython uses a different message.
-            if positional.is_empty() {
-                return Err(PyError::named(
-                    "TypeError",
-                    "type.__new__(): not enough arguments".to_string(),
-                ));
-            }
+        let Some(first) = args.iter().find(|a| a.name.is_none()) else {
             return Err(PyError::named(
                 "TypeError",
-                format!(
-                    "type.__new__() takes exactly 3 arguments ({} given)",
-                    positional.len() - 1,
-                ),
+                "type.__new__(): not enough arguments".to_string(),
             ));
-        }
-        let mcs_val = positional[0].value.clone();
-        let name_val = positional[1].value.clone();
-        let bases_val = positional[2].value.clone();
-        let namespace_val = positional[3].value.clone();
-
-        let mcs_rc = match mcs_val.kind() {
+        };
+        let mcs_rc = match first.value.kind() {
             ValueKind::PyClass(c) => Rc::clone(c),
             _ => {
                 return Err(PyError::named(
                     "TypeError",
-                    "type.__new__(): first argument must be a type".to_string(),
+                    format!(
+                        "type.__new__(X): X is not a type object ({})",
+                        pyrust_core::builtin_type_name(&first.value),
+                    ),
                 ));
             }
         };
-        let name = match name_val.as_str() {
-            Some(s) => s.to_string(),
-            None => {
-                return Err(PyError::named(
-                    "TypeError",
-                    "type.__new__(): second argument must be a str".to_string(),
-                ));
-            }
-        };
-        // Parse bases tuple/list into Vec<Rc<RefCell<PyClass>>>.
-        let bases: Vec<Value> = if let Some(tuple) = bases_val.as_tuple() {
-            tuple.to_vec()
-        } else {
-            bases_val
-                .as_list()
-                .map(|list| list.to_vec())
-                .unwrap_or_default()
-        };
-        let mut base: Option<Rc<RefCell<PyClass>>> = None;
-        let mut extra_bases: Vec<Rc<RefCell<PyClass>>> = Vec::new();
-        for (i, b) in bases.iter().enumerate() {
-            match b.kind() {
-                ValueKind::PyClass(c) => {
-                    if i == 0 {
-                        base = Some(Rc::clone(c));
-                    } else {
-                        extra_bases.push(Rc::clone(c));
-                    }
-                }
-                _ => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        "type.__new__(): bases must be types".to_string(),
-                    ));
-                }
-            }
+        if !crate::interpreter::class_is_subclass_of(&mcs_rc, &type_class_singleton()) {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "type.__new__({0}): {0} is not a subtype of type",
+                    mcs_rc.borrow().name,
+                ),
+            ));
         }
-        // Issue #1677 / #2109: reject bases with incompatible instance layouts
-        // (two C-level primitive bases, or two non-empty `__slots__` bases).
-        {
-            let all_bases: Vec<_> = base.iter().chain(extra_bases.iter()).cloned().collect();
-            if crate::interpreter::bases_have_layout_conflict(&all_bases) {
-                return Err(PyError::named(
-                    "TypeError",
-                    "multiple bases have instance lay-out conflict".to_string(),
-                ));
-            }
-        }
-        // Build attrs from the namespace dict (a `dict` subclass returned by a
-        // metaclass `__prepare__` contributes its backing dict).
-        let mut attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
-        let namespace_val = if namespace_val.as_dict().is_none()
-            && let Some(backing) = crate::interpreter::builtin_data_backing(&namespace_val)
-            && backing.as_dict().is_some()
-        {
-            backing
-        } else {
-            namespace_val
-        };
-        if let Some(map) = namespace_val.as_dict() {
-            for (k, v) in map.iter() {
-                if let PyKey::Str(s) = k
-                    && let Some(key_str) = s.as_str() {
-                        attrs.insert(key_str.to_string(), v.clone());
-                    }
-            }
-        }
-        // Issue #1626: record the actual metatype on the class so that
-        // `type(Foo)` returns the metaclass and `isinstance(Foo, Meta)` works.
-        // `type` itself is the default metatype and is represented as `None`
-        // to avoid a circular Rc; only a custom metaclass is stored explicitly.
-        let metatype = {
-            let type_class = type_class_singleton();
-            if Rc::ptr_eq(&mcs_rc, &type_class) {
-                None
-            } else {
-                Some(mcs_rc)
-            }
-        };
-        // Issues #2129 / #2130: run the full class-creation finalization
-        // (__module__, __slots__, __set_name__, __init_subclass__) so a class
-        // built via a metaclass / `type.__new__` matches the `class` statement.
-        // The `class`-statement metaclass path now also routes here exactly
-        // once (via `exec_make_class_meta`), so hooks fire once, not twice.
-        _interp.build_class_via_type(name, base, extra_bases, attrs, metatype, &init_subclass_kwargs)
+        // `type_new`: the remaining positional `name, bases, ns` plus keyword
+        // arguments (PEP 487 class kwargs forwarded to `__init_subclass__`, or
+        // to a more derived metaclass `__new__`).  Metaclass calculation,
+        // delegation and class finalization all live in the runtime.
+        let first_index = args.iter().position(|a| a.name.is_none()).unwrap_or(0);
+        let rest: Vec<ExpandedCallArg> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != first_index)
+            .map(|(_, a)| a.clone())
+            .collect();
+        _interp.type_new_dispatch(mcs_rc, &rest)
     }
 
     /// Issue #1385: `type.__init__(cls, name, bases, namespace)` — the

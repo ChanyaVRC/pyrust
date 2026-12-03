@@ -70,4 +70,5 @@ include!("classes/annotation_scopes.rs");
 include!("classes/entry.rs");
 include!("classes/metaclass.rs");
 include!("classes/bases.rs");
+include!("classes/type_new.rs");
 include!("classes/finalization.rs");

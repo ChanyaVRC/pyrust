@@ -32,6 +32,7 @@ pub(crate) enum CanonicalSlot {
     BaseExceptionReduce,
     BaseExceptionReduceEx,
     TypeInit,
+    TypeNew,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,7 @@ enum CanonicalSlotOwner {
 }
 
 impl CanonicalSlot {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::ObjectInitSubclass,
         Self::ObjectSubclassHook,
         Self::ObjectGetAttribute,
@@ -67,6 +68,7 @@ impl CanonicalSlot {
         Self::BaseExceptionReduce,
         Self::BaseExceptionReduceEx,
         Self::TypeInit,
+        Self::TypeNew,
     ];
 
     const fn owner(self) -> CanonicalSlotOwner {
@@ -95,7 +97,7 @@ impl CanonicalSlot {
             Self::BaseExceptionReduce | Self::BaseExceptionReduceEx => {
                 CanonicalSlotOwner::BaseException
             }
-            Self::TypeInit => CanonicalSlotOwner::Type,
+            Self::TypeInit | Self::TypeNew => CanonicalSlotOwner::Type,
         }
     }
 
@@ -125,6 +127,7 @@ impl CanonicalSlot {
             Self::BaseExceptionReduce => "__reduce__",
             Self::BaseExceptionReduceEx => "__reduce_ex__",
             Self::TypeInit => "__init__",
+            Self::TypeNew => "__new__",
         }
     }
 
@@ -195,6 +198,13 @@ pyrust_core::gil_local! {
         .cloned()
         .expect("canonical type.__init__ slot must exist");
 
+    static CANONICAL_TYPE_NEW_VALUE: Value = type_class_singleton()
+        .borrow()
+        .attrs
+        .get(CanonicalSlot::TypeNew.name())
+        .cloned()
+        .expect("canonical type.__new__ slot must exist");
+
     /// PyRust supplies exception-specialised `__reduce__` and `__reduce_ex__`
     /// sentinels on `BaseException`. Keep their identities typed so protocol
     /// consumers can recognise the canonical fallbacks without decoding a
@@ -232,6 +242,9 @@ pub(crate) fn value_is_canonical_slot(value: &Value, slot: CanonicalSlot) -> boo
             .with(|canonical| values_are_identical(canonical, value)),
         CanonicalSlot::TypeInit => {
             CANONICAL_TYPE_INIT_VALUE.with(|canonical| values_are_identical(canonical, value))
+        }
+        CanonicalSlot::TypeNew => {
+            CANONICAL_TYPE_NEW_VALUE.with(|canonical| values_are_identical(canonical, value))
         }
         _ => CANONICAL_OBJECT_SLOT_VALUES
             .with(|values| values_are_identical(&values[slot as usize], value)),
