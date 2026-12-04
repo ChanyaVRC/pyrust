@@ -2,11 +2,12 @@
 
 mod program_execution {
     use super::{
-        CallDepthGuard, CellSlice, CellsBuf, EnvRef, Environment, HashMap,
+        CallDepthGuard, CellSlice, CellsBuf, EnvRef, Environment, ExpandedCallArg, HashMap,
         IntMaxStrDigitsExecutionGuard, Interpreter, PyDict, PyError, PyKey, Rc, RegSlice, RegsBuf,
         Result, Stmt, StrKey, Value, ValueKind, VmFrameView, cached_builtins_module,
-        exception_str_with_dispatch, format_exc_chain_prefix, format_exception_group_traceback,
-        intern_string, is_exception_group_value, module_env, render_instance_repr, smallvec,
+        chained_exc_frames, exception_str_with_dispatch, format_exc_chain_prefix,
+        format_exception_group_traceback, intern_string, is_exception_group_value, module_env,
+        render_instance_repr, smallvec,
     };
     include!("runtime/program_execution.rs");
 }

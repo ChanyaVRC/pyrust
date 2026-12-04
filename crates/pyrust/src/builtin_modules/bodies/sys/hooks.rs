@@ -274,25 +274,29 @@ pub(super) fn excepthook(
     if args.len() != 3 {
         return Err(PyError::named(
             "TypeError",
-            format!(
-                "excepthook() takes exactly 3 arguments ({} given)",
-                args.len()
-            ),
+            format!("excepthook expected 3 arguments, got {}", args.len()),
         ));
     }
-    let exctype = &args[0].value;
+    // Like CPython's `PyErr_Display`, the `type` argument is ignored and
+    // `traceback` is used only when `value` carries none of its own.
     let value = &args[1].value;
-    let type_name = match exctype.kind() {
-        ValueKind::PyClass(c) => c.borrow().name.clone(),
-        _ => value_type_name_str(value).to_string(),
-    };
-    let msg = value.to_py_str();
-    let line = if msg.is_empty() {
-        format!("{type_name}\n")
+    let is_exception = matches!(
+        value.kind(),
+        ValueKind::PyInstance(inst)
+            if pyrust_core::class_chain_contains_builtin_exception(
+                &inst.borrow().class,
+                "BaseException",
+            )
+    );
+    let text = if is_exception {
+        interp.render_exception_for_display(value, &args[2].value)
     } else {
-        format!("{type_name}: {msg}\n")
+        format!(
+            "TypeError: print_exception(): Exception expected for value, {} found",
+            value_type_name_str(value)
+        )
     };
-    write_to_sys_stream(interp, "stderr", line, false)?;
+    write_to_sys_stream(interp, "stderr", format!("{text}\n"), false)?;
     Ok(Value::none())
 }
 
