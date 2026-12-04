@@ -568,9 +568,10 @@ fn dying_exact_memory_stream(this: &Value) -> bool {
         return false;
     };
     instance.attrs.is_finalized()
-        && instance.class.try_borrow().is_ok_and(|class| {
-            matches!(class.error_name, Some("_io.BytesIO" | "_io.StringIO"))
-        })
+        && instance
+            .class
+            .try_borrow()
+            .is_ok_and(|class| matches!(class.error_name, Some("_io.BytesIO" | "_io.StringIO")))
 }
 
 /// `__del__()`: `iobase_finalize` — close a stream that is still open,
