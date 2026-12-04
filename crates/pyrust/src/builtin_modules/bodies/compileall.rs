@@ -8,7 +8,10 @@
 //
 // Reference: <https://docs.python.org/3.12/library/compileall.html>
 
-use std::path::{Path, PathBuf};
+#[path = "compileall/cli.rs"]
+mod compileall_cli;
+
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use pyrust_derive::pyrust_module;
@@ -525,49 +528,9 @@ pyrust_module! {
         Ok(Value::bool_(success))
     }
 
+    /// `compileall.main()`: the command line of `python -m compileall`.
+    /// Returns whether every file compiled.
     fn main() -> Result<Value> {
-        let sys_mod = _interp.load_module("sys")?;
-        let argv = _interp.get_attr(&sys_mod, "argv")?;
-        let items = _interp.collect_iterable(&argv)?;
-        let targets: Vec<String> = items
-            .into_iter()
-            .skip(1)
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .filter(|s| !s.starts_with('-'))
-            .collect();
-        let mut ok = true;
-        if targets.is_empty() {
-            let res = compile_dir_impl(
-                _interp,
-                ".",
-                10,
-                None,
-                false,
-                None,
-                0,
-                false,
-                &[-1],
-                None,
-                None,
-                None,
-                None,
-            )?;
-            ok &= res;
-        } else {
-            for t in targets {
-                let p = PathBuf::from(&t);
-                if p.is_dir() {
-                    ok &= compile_dir_impl(
-                        _interp, &t, 10, None, false, None, 0, false, &[-1], None, None, None,
-                        None,
-                    )?;
-                } else {
-                    ok &= compile_file_impl(
-                        _interp, &t, None, false, None, 0, false, &[-1], None, None, None, None,
-                    )?;
-                }
-            }
-        }
-        Ok(Value::bool_(ok))
+        compileall_cli::main(_interp)
     }
 }

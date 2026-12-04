@@ -207,6 +207,14 @@ pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
     docs::callable_doc(registry_key)
 }
 
+/// The `if __name__ == '__main__':` block of `Lib/http/server.py`
+/// (`python -m http.server`), run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    // The module state (`post_load_init`) is set up by importing it.
+    interp.load_module("http.server")?;
+    server::main(interp)
+}
+
 /// A class of the module, by name.
 fn class_rc(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<Rc<RefCell<PyClass>>> {
     match module
@@ -303,6 +311,16 @@ pub(crate) fn post_load_init(
         ],
     );
     finish_class(&threading_server, Vec::new(), &THREADING_SERVER_ORDER);
+    // class DualStackServer(ThreadingHTTPServer): defined inside the
+    // `__main__` block, so it is not a module attribute.
+    let dual_stack = class_rc(module, "DualStackServer")?;
+    link_class_bases(&dual_stack, vec![Rc::clone(&threading_server)]);
+    finish_class(
+        &dual_stack,
+        Vec::new(),
+        &["__module__", "server_bind", "finish_request"],
+    );
+    module.borrow_mut().attrs.shift_remove("DualStackServer");
 
     // class BaseHTTPRequestHandler(socketserver.StreamRequestHandler)
     let stream_handler = interp.get_attr(&socketserver, "StreamRequestHandler")?;
@@ -400,6 +418,7 @@ pub(crate) fn post_load_init(
 
     support::install(support::State {
         module: Rc::clone(module),
+        dual_stack_server: Value::py_class(dual_stack),
         test_defaults: (
             Value::py_class(Rc::clone(&base_handler)),
             Value::py_class(Rc::clone(&threading_server)),
@@ -434,6 +453,18 @@ pyrust_module! {
 
     fn test(args) -> Result<Value> {
         server::test(_interp, args)
+    }
+
+    /// `class DualStackServer(ThreadingHTTPServer)` of that block: bound by
+    /// `post_load_init` and kept out of the module namespace.
+    class DualStackServer {
+        fn server_bind(args) -> Result<Value> {
+            server::dual_stack_server_bind(_interp, args)
+        }
+
+        fn finish_request(args) -> Result<Value> {
+            server::dual_stack_finish_request(_interp, args)
+        }
     }
 
     class HTTPServer {

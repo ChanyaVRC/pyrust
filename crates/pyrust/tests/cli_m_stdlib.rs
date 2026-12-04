@@ -913,3 +913,34 @@ fn standard_streams_expose_binary_buffers() {
     assert_exit(&run, 0);
     assert_eq!(run.stdout, "BINARY \u{fffd}\u{fffd} OK");
 }
+
+// ── the same command lines through direct `<module>.main()` calls ───────────
+
+#[test]
+fn native_mains_can_be_called_directly() {
+    let dir = TempDir::new("direct_main");
+    dir.write("hello.py", "x = 1\n");
+    dir.write("pkg/mod.py", "VALUE = 1\n");
+    dir.write("app/__main__.py", "print('hi')\n");
+
+    let script = "\
+import sys, ast, compileall, py_compile, tabnanny, zipapp
+sys.argv = ['ast', 'hello.py']
+ast.main()
+sys.argv = ['compileall', '-q', 'pkg']
+print(compileall.main())
+sys.argv = ['py_compile', 'hello.py']
+py_compile.main()
+sys.argv = ['tabnanny', '-q', 'hello.py']
+tabnanny.main()
+zipapp.main(['app', '-o', 'app.pyz'])
+print('done')
+";
+    let run = run_in(dir.path(), &["-c", script], b"");
+    assert_exit(&run, 0);
+    assert!(run.stdout.starts_with("Module(\n"), "{}", run.stdout);
+    assert!(run.stdout.ends_with("True\ndone\n"), "{}", run.stdout);
+    assert!(dir.join("app.pyz").is_file());
+    assert!(has_pyc(dir.path(), "hello"));
+    assert!(has_pyc(&dir.join("pkg"), "mod"));
+}

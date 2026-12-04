@@ -480,7 +480,7 @@ impl Interpreter {
             }
         };
 
-        let (src, resolved_path, package_name, define_file_dunder) = match target {
+        let (src, resolved_path, package_name, define_file_dunder, argv0) = match target {
             crate::interpreter::namespaces::MainModuleTarget::File {
                 file_path,
                 package_name,
@@ -489,12 +489,23 @@ impl Interpreter {
                     PyError::runtime(format!("failed to read '{}': {e}", file_path.display()))
                 })?;
                 let resolved_path = file_path.to_string_lossy().into_owned();
-                (src, resolved_path, package_name, true)
+                let argv0 = resolved_path.clone();
+                (src, resolved_path, package_name, true, argv0)
             }
             crate::interpreter::namespaces::MainModuleTarget::Builtin {
                 virtual_path,
                 source,
-            } => (source.to_string(), virtual_path, String::new(), false),
+                argv0,
+            } => {
+                let argv0 = argv0.unwrap_or_else(|| virtual_path.clone());
+                (
+                    source.to_string(),
+                    virtual_path,
+                    String::new(),
+                    false,
+                    argv0,
+                )
+            }
         };
         let (program, linenos) = self.parse_source_to_stmts_with_warnings(&src, &resolved_path)?;
 
@@ -502,11 +513,11 @@ impl Interpreter {
         self.cold.script_define_file_dunder = define_file_dunder;
         self.cold.script_package = Some(package_name);
         if let Some(arg0) = self.cold.script_argv.first_mut() {
-            *arg0 = resolved_path.clone();
+            *arg0 = argv0.clone();
         } else {
-            self.cold.script_argv.push(resolved_path.clone());
+            self.cold.script_argv.push(argv0.clone());
         }
-        self.update_sys_argv0(&resolved_path)?;
+        self.update_sys_argv0(&argv0)?;
 
         self.exec_program_with_linenos(&program, &linenos, &src, false)
     }

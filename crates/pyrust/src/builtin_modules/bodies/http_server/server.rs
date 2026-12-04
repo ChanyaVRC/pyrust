@@ -105,6 +105,144 @@ pub(super) fn test(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     Ok(Value::none())
 }
 
+/// `class DualStackServer(ThreadingHTTPServer).server_bind` of the
+/// `python -m http.server` block: suppress the error of turning `IPV6_V6ONLY`
+/// off (an IPv4 socket), then `super().server_bind()`.
+pub(super) fn dual_stack_server_bind(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let this = bind(&SERVER_BIND, args)?.req(0);
+    try_except(
+        interp,
+        |interp| {
+            let sock = attr(interp, &this, "socket")?;
+            let level = global_path(interp, &["socket", "IPPROTO_IPV6"])?;
+            let option = global_path(interp, &["socket", "IPV6_V6ONLY"])?;
+            method(interp, &sock, "setsockopt", &[level, option, Value::int(0)]).map(|_| ())
+        },
+        |_, exc| Ok(super::support::exc_is_builtin(exc, "Exception")),
+        |_, _| Ok(()),
+    )?;
+    server_bind(interp, args)
+}
+
+const FINISH_REQUEST: Sig = sig(
+    "DualStackServer.finish_request",
+    &["self", "request", "client_address"],
+    0,
+);
+
+/// `DualStackServer.finish_request`: hand the handler the served directory.
+pub(super) fn dual_stack_finish_request(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let mut b = bind(&FINISH_REQUEST, args)?;
+    let this = b.req(0);
+    let request = b.req(1);
+    let client_address = b.req(2);
+    let handler_class = attr(interp, &this, "RequestHandlerClass")?;
+    let directory = attr(interp, &this, "_directory")?;
+    super::support::call_kw(
+        interp,
+        handler_class,
+        &[request, client_address, this],
+        &[("directory", directory)],
+    )?;
+    Ok(Value::none())
+}
+
+/// The `if __name__ == '__main__':` block of `Lib/http/server.py`
+/// (`python -m http.server [--cgi] [-b ADDRESS] [-d DIRECTORY]
+/// [-p VERSION] [port]`).
+pub(super) fn main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{Parser, field, flag, text};
+
+    let parser = Parser::new(interp, &[])?;
+    parser.add(
+        interp,
+        &["--cgi"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("run as CGI server")),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-b", "--bind"],
+        &[
+            ("metavar", text("ADDRESS")),
+            (
+                "help",
+                text("bind to this address (default: all interfaces)"),
+            ),
+        ],
+    )?;
+    let cwd = call_global(interp, &["os", "getcwd"], &[])?;
+    parser.add(
+        interp,
+        &["-d", "--directory"],
+        &[
+            ("default", cwd),
+            (
+                "help",
+                text("serve this directory (default: current directory)"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-p", "--protocol"],
+        &[
+            ("metavar", text("VERSION")),
+            ("default", text("HTTP/1.0")),
+            (
+                "help",
+                text("conform to this HTTP version (default: %(default)s)"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["port"],
+        &[
+            ("default", Value::int(8000)),
+            ("type", Value::builtin_function("int")),
+            ("nargs", text("?")),
+            ("help", text("bind to this port (default: %(default)s)")),
+        ],
+    )?;
+    let args = parser.parse(interp, None)?;
+    let handler_class = if flag(interp, &args, "cgi")? {
+        global(interp, "CGIHTTPRequestHandler")?
+    } else {
+        global(interp, "SimpleHTTPRequestHandler")?
+    };
+
+    let server_class = super::support::dual_stack_server()?;
+    let directory = field(interp, &args, "directory")?;
+    set_attr(interp, &server_class, "_directory", directory)?;
+    let port = field(interp, &args, "port")?;
+    let bind_address = field(interp, &args, "bind")?;
+    let protocol = field(interp, &args, "protocol")?;
+    let call_args: Vec<ExpandedCallArg> = [
+        ("HandlerClass", handler_class),
+        ("ServerClass", server_class),
+        ("port", port),
+        ("bind", bind_address),
+        ("protocol", protocol),
+    ]
+    .into_iter()
+    .map(|(name, value)| ExpandedCallArg {
+        name: Some(name.to_string()),
+        value,
+    })
+    .collect();
+    test(interp, &call_args)?;
+    Ok(Value::none())
+}
+
 /// An f-string `{value}` field: `format(value, '')`.
 fn format_field(interp: &mut Interpreter, value: &Value) -> Result<String> {
     let formatted = match value.kind() {

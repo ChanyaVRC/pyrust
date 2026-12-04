@@ -509,51 +509,79 @@ pyrust_module! {
         )
     }
 
-    fn main(#[default(None)] args: Option<PyValue>) -> Result<Value> {
-        let files: Vec<String> = match args {
-            Some(v) if !v.0.is_none() => {
-                let items = _interp.collect_iterable(&v.0)?;
-                items
-                    .into_iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            }
-            _ => {
-                let sys_mod = _interp.load_module("sys")?;
-                let argv = _interp.get_attr(&sys_mod, "argv")?;
-                let items = _interp.collect_iterable(&argv)?;
-                items
-                    .into_iter()
-                    .skip(1)
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            }
+    fn main() -> Result<Value> {
+        use crate::builtin_modules::bz2::support::{call_kw, is_exception, method};
+        use crate::builtin_modules::cli_support::{
+            Parser, field, flag, is_instance, str_of, sys_attr, text,
         };
-        let mut rv = 0i64;
-        let mut quiet = 0i64;
-        let mut targets: Vec<String> = Vec::new();
-        for f in files {
-            if f == "-q" {
-                quiet = 1;
+
+        let parser = Parser::new(
+            _interp,
+            &[(
+                "description",
+                text("A simple command-line interface for py_compile module."),
+            )],
+        )?;
+        parser.add(
+            _interp,
+            &["-q", "--quiet"],
+            &[
+                ("action", text("store_true")),
+                ("help", text("Suppress error output")),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["filenames"],
+            &[("nargs", text("+")), ("help", text("Files to compile"))],
+        )?;
+        let args = parser.parse(_interp, None)?;
+        let quiet = flag(_interp, &args, "quiet")?;
+        let names = field(_interp, &args, "filenames")?;
+        let mut filenames = _interp.collect_iterable(&names)?;
+        if filenames.len() == 1 && filenames[0].as_str() == Some("-") {
+            // [filename.rstrip('\n') for filename in sys.stdin.readlines()]
+            let stdin = sys_attr(_interp, "stdin")?;
+            let lines = method(_interp, &stdin, "readlines", &[])?;
+            let lines = _interp.collect_iterable(&lines)?;
+            filenames = lines
+                .into_iter()
+                .map(|line| {
+                    let line = line.as_str().unwrap_or_default();
+                    Value::string(line.trim_end_matches('\n'))
+                })
+                .collect();
+        }
+
+        let module = _interp.load_module("py_compile")?;
+        let compile = _interp.get_attr(&module, "compile")?;
+        let compile_error = _interp.get_attr(&module, "PyCompileError")?;
+        for filename in filenames {
+            let Err(err) = call_kw(
+                _interp,
+                compile.clone(),
+                &[filename],
+                &[("doraise", Value::bool_(true))],
+            ) else {
+                continue;
+            };
+            let message = if is_exception(_interp, &err, "OSError") {
+                let exc = _interp.materialize_pyerror(err)?;
+                str_of(_interp, &exc)?
             } else {
-                targets.push(f);
-            }
-        }
-        for filename in targets {
-            match compile_impl(_interp, &filename, None, None, true, -1, None, quiet) {
-                Ok(_) => {}
-                Err(err) => {
-                    rv = 1;
-                    if quiet == 0 {
-                        let msg = match _interp.materialize_pyerror(err) {
-                            Ok(exc) => _interp.render_value_as_str(&exc).unwrap_or_default(),
-                            Err(e) => format!("{e}"),
-                        };
-                        write_stderr(_interp, &format!("{msg}\n"));
-                    }
+                let exc = _interp.materialize_pyerror(err.clone())?;
+                if !is_instance(_interp, &exc, &compile_error)? {
+                    return Err(err);
                 }
-            }
+                let msg = field(_interp, &exc, "msg")?;
+                str_of(_interp, &msg)?
+            };
+            return if quiet {
+                parser.exit(_interp, 1, None)
+            } else {
+                parser.exit(_interp, 1, Some(&message))
+            };
         }
-        Ok(Value::int(rv))
+        Ok(Value::none())
     }
 }

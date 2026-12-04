@@ -638,15 +638,56 @@ pyrust_module! {
         Ok(Value::none())
     }
 
+    /// `tabnanny.main()`: the command line of `python -m tabnanny`.
     fn main() -> Result<Value> {
-        let sys_mod = _interp.load_module("sys")?;
-        let argv = _interp.get_attr(&sys_mod, "argv")?;
-        let items = _interp.collect_iterable(&argv)?;
-        for arg in items.into_iter().skip(1) {
-            if let Some(s) = arg.as_str()
-                && !s.starts_with('-')
-            {
-                check_path_recursive(_interp, Path::new(s))?;
+        use crate::builtin_modules::bz2::support::call;
+        use crate::builtin_modules::cli_support::{is_instance, str_of, sys_attr};
+
+        let argv = sys_attr(_interp, "argv")?;
+        let argv = _interp.collect_iterable(&argv)?;
+        let argv0 = argv.first().cloned().unwrap_or_else(|| Value::string(""));
+        let tail = Value::list(argv.iter().skip(1).cloned().collect());
+        let getopt = _interp.load_module("getopt")?;
+        let getopt_fn = _interp.get_attr(&getopt, "getopt")?;
+        let parsed = match call(_interp, getopt_fn, &[tail, Value::string("qv")]) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let exc = _interp.materialize_pyerror(err.clone())?;
+                let error_class = _interp.get_attr(&getopt, "error")?;
+                if !is_instance(_interp, &exc, &error_class)? {
+                    return Err(err);
+                }
+                let message = str_of(_interp, &exc)?;
+                errprint_exit(_interp, &message)?;
+                return Ok(Value::none());
+            }
+        };
+        let parsed = _interp.collect_iterable(&parsed)?;
+        let opts = _interp.collect_iterable(&parsed[0])?;
+        let paths = _interp.collect_iterable(&parsed[1])?;
+
+        let module = _interp.load_module("tabnanny")?;
+        for opt in opts {
+            let pair = _interp.collect_iterable(&opt)?;
+            let flag_name = pair.first().and_then(|v| v.as_str().map(str::to_owned));
+            let counter = match flag_name.as_deref() {
+                Some("-q") => "filename_only",
+                Some("-v") => "verbose",
+                _ => continue,
+            };
+            let count = get_module_int_flag(_interp, counter);
+            _interp.assign_attr(module.clone(), counter, Value::int(count + 1))?;
+        }
+        if paths.is_empty() {
+            let argv0 = str_of(_interp, &argv0)?;
+            errprint_exit(
+                _interp,
+                &format!("Usage: {argv0} [-v] file_or_directory ..."),
+            )?;
+        }
+        for path in paths {
+            if let Some(path) = path.as_str() {
+                check_path_recursive(_interp, Path::new(path))?;
             }
         }
         Ok(Value::none())

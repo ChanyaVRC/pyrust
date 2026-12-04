@@ -30,6 +30,9 @@ pub(super) struct State {
     /// `ServerClass=ThreadingHTTPServer` defaults of `test()`, bound when the
     /// `def` ran.
     pub(super) test_defaults: (Value, Value),
+    /// The `DualStackServer(ThreadingHTTPServer)` class of the
+    /// `python -m http.server` block (not a module attribute).
+    pub(super) dual_stack_server: Value,
 }
 
 pyrust_core::gil_local! {
@@ -57,6 +60,11 @@ pub(super) fn module() -> Result<Rc<RefCell<PyModule>>> {
 /// The defaults of `test(HandlerClass=..., ServerClass=...)`.
 pub(super) fn test_defaults() -> Result<(Value, Value)> {
     with_state(|state| state.test_defaults.clone())
+}
+
+/// The `DualStackServer` class `python -m http.server` serves with.
+pub(super) fn dual_stack_server() -> Result<Value> {
+    with_state(|state| state.dual_stack_server.clone())
 }
 
 /// A global of the `http.server` module, read when the source reads it

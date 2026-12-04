@@ -19,6 +19,7 @@
 pub(crate) mod macros;
 pub(crate) mod asyncio_rt;
 pub(crate) mod asyncio_submodules;
+pub(crate) mod cli_support;
 pub(crate) mod ctypes_rt;
 #[cfg(any(unix, test))]
 pub(crate) mod curses_engine;
@@ -1276,6 +1277,10 @@ pyrust_builtin_modules! {
     "json.decoder" as json_decoder,
     "json.encoder" as json_encoder,
     "json.tool" as json_tool,
+    // `_pyrust_cli`: the private entry points of `python -m code` and
+    // `python -m http.server`, whose CPython `__main__` blocks have no
+    // `main()` to call (and whose modules' namespaces must stay CPython's).
+    _pyrust_cli,
     "sqlite3.dump" as sqlite3_dump,
     // `_symtable`, `symtable`, `py_compile`, `compileall`, `zipimport`, `zipapp`,
     // `modulefinder`, `pyclbr`, and `tabnanny` (issue #3249): 100% native-Rust
