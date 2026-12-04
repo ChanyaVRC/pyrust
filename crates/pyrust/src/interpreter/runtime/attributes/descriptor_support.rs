@@ -38,14 +38,6 @@ pub(crate) fn call_descriptor_get(
         )?;
         return member_descriptor_get(&instance, info.slot_id, &info.attr_name);
     }
-    if let Some(info) =
-        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(descriptor)
-    {
-        if instance.is_none() {
-            return Ok(descriptor.clone());
-        }
-        return native_field_get(interp, info, &instance);
-    }
     // Native read-only getset descriptors bind through their concrete owner.
     // Wrong-owner errors are consumed by iteration/hash slot acquisition, while
     // a valid numeric-subclass receiver returns the backing numeric attribute.
@@ -126,6 +118,16 @@ pub(crate) fn call_descriptor_get(
                 }],
             )
         };
+    }
+    // Issue #3816: `property.fget`, `staticmethod.__func__`, ... member /
+    // getset descriptors.  Checked after the far more common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(descriptor)
+    {
+        if instance.is_none() {
+            return Ok(descriptor.clone());
+        }
+        return native_field_get(interp, info, &instance);
     }
     // Tuple item descriptor on a tuple receiver: `instance[index]` straight
     // from the storage (anything else takes the descriptor's own `__get__`).
@@ -222,11 +224,6 @@ fn call_descriptor_set(
         }
         return Ok(Some(Ok(())));
     }
-    if let Some(info) =
-        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
-    {
-        return Ok(Some(native_field_store(info, &instance, Some(value))));
-    }
     // property special-case.
     if let Some((fset, partial_slot, prop_name)) =
         pyrust_builtins::property::with_property(class_val, |s| {
@@ -258,6 +255,13 @@ fn call_descriptor_set(
             )?;
             Ok(())
         }));
+    }
+    // Issue #3816: `property.fget`, `staticmethod.__func__`, ... member /
+    // getset descriptors.  Checked after the far more common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
+    {
+        return Ok(Some(native_field_store(info, &instance, Some(value))));
     }
     // General user-defined data descriptor: look up __set__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {
@@ -325,11 +329,6 @@ fn call_descriptor_delete(
         }
         return Ok(Some(Ok(())));
     }
-    if let Some(info) =
-        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
-    {
-        return Ok(Some(native_field_store(info, &instance, None)));
-    }
     // property special-case.
     if let Some((fdel, partial_slot, prop_name)) =
         pyrust_builtins::property::with_property(class_val, |s| {
@@ -358,6 +357,12 @@ fn call_descriptor_delete(
             )?;
             Ok(())
         }));
+    }
+    // Issue #3816: member / getset descriptors, after the common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
+    {
+        return Ok(Some(native_field_store(info, &instance, None)));
     }
     // General user-defined data descriptor: look up __delete__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {
