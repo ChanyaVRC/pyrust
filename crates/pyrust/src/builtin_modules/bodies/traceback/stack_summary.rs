@@ -129,7 +129,18 @@ pub(super) fn walk_tb(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Res
 struct WalkTbFull {
     tb: Value,
     yielded: bool,
+    /// The PEP 657 anchors the runtime recorded for each node of the chain
+    /// (`(tb_lineno, col_span)`), read once from the first node.  PyRust
+    /// tracebacks report `tb_lasti == -1`, so `co_positions` cannot locate
+    /// the raising instruction; these spans stand in for its positions.
+    spans: Option<Vec<(i64, Option<ColSpan>)>>,
+    /// Index of the node `tb` points at within `spans`.
+    index: usize,
 }
+
+/// `(full_start, prim_start, prim_end, full_end)`: 0-based character offsets
+/// into the source line (`u32::MAX` as `full_end` marks a multi-line anchor).
+type ColSpan = (u32, u32, u32, u32);
 
 impl GenBody for WalkTbFull {
     fn step(&mut self, interp: &mut Interpreter) -> Result<Option<Value>> {
@@ -148,7 +159,21 @@ impl WalkTbFull {
         let frame = interp.get_attr(&self.tb, "tb_frame")?;
         let code = interp.get_attr(&frame, "f_code")?;
         let lasti = interp.get_attr(&self.tb, "tb_lasti")?;
-        let positions = code_position(interp, &code, &lasti)?;
+        let mut positions = code_position(interp, &code, &lasti)?;
+        let spans = self.spans.get_or_insert_with(|| {
+            pyrust_builtins::traceback::walk_frames_with_loc(&self.tb)
+                .into_iter()
+                .map(|(_, _, lineno, span)| (lineno, span))
+                .collect()
+        });
+        let recorded = spans.get(self.index).copied();
+        self.index += 1;
+        if let Some((tb_lineno, Some(span))) = recorded
+            && getitem(interp, &positions, Value::int(2))?.is_none()
+            && let Some(found) = span_positions(interp, &code, tb_lineno, span)?
+        {
+            positions = found;
+        }
         let first = getitem(interp, &positions, Value::int(0))?;
         self.yielded = true;
         let frame = interp.get_attr(&self.tb, "tb_frame")?;
@@ -167,7 +192,54 @@ impl WalkTbFull {
 /// The traceback walk the source runs for `extract_tb` and
 /// `TracebackException`.
 pub(super) fn walk_tb_full(tb: Value) -> Value {
-    generator(WalkTbFull { tb, yielded: false })
+    generator(WalkTbFull {
+        tb,
+        yielded: false,
+        spans: None,
+        index: 0,
+    })
+}
+
+/// The `(lineno, end_lineno, colno, end_colno)` of a recorded caret anchor,
+/// with the columns as UTF-8 byte offsets into the source line, as in
+/// `co_positions`.  `None` when the source line is unavailable.
+fn span_positions(
+    interp: &mut Interpreter,
+    code: &Value,
+    tb_lineno: i64,
+    (full_start, _, _, full_end): ColSpan,
+) -> Result<Option<Value>> {
+    let getline = global_attr(interp, "linecache", "getline")?;
+    let filename = interp.get_attr(code, "co_filename")?;
+    let fetched = call(interp, getline, &[filename, Value::int(tb_lineno)])?;
+    let Some(line) = fetched.as_str().and_then(plain) else {
+        return Ok(None);
+    };
+    let line = line.trim_end_matches(['\n', '\r']);
+    let to_byte = |chars: u32| -> i64 {
+        let chars = usize::try_from(chars).unwrap_or(usize::MAX);
+        let mut bytes = 0usize;
+        let mut seen = 0usize;
+        for c in line.chars().take(chars) {
+            bytes += c.len_utf8();
+            seen += 1;
+        }
+        // Offsets past the end of the line count one byte per character.
+        i64::try_from(bytes + (chars - seen)).unwrap_or(i64::MAX)
+    };
+    let (end_lineno, end_colno) = if full_end == u32::MAX {
+        // The expression runs on to a later line: only its first line is
+        // shown, underlined up to the end of that line.
+        (tb_lineno + 1, i64::try_from(line.len()).unwrap_or(i64::MAX))
+    } else {
+        (tb_lineno, to_byte(full_end))
+    };
+    Ok(Some(Value::tuple(vec![
+        Value::int(tb_lineno),
+        Value::int(end_lineno),
+        Value::int(to_byte(full_start)),
+        Value::int(end_colno),
+    ])))
 }
 
 pub(super) fn walk_tb_with_full_positions(

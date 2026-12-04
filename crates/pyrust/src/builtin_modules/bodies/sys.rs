@@ -43,6 +43,11 @@ pub(crate) use version_info::deferred_flags;
 #[cfg(test)]
 pub(crate) use namespace::deferred_slot_builds;
 
+/// `sys.version`: CPython 3.12.3's `"<version> (<build>) [<compiler>]"` shape (so
+/// `platform` and `sys.version.split()[0]` parse it) with this runtime as the
+/// "compiler".
+const PYRUST_VERSION: &str = "3.12.3 (main) [PyRust 0.2]";
+
 const PYRUST_COPYRIGHT: &str = "Copyright (c) 2001-2023 Python Software Foundation.\nAll Rights Reserved.\n\nPyRust 0.2 (Python 3.12 compatible runtime).";
 
 /// The `sys` callables and their registry entries.

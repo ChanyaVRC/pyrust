@@ -18,7 +18,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{MODULE_NAME, PYRUST_COPYRIGHT, exports, monitoring, platform_info, version_info};
+use super::{
+    MODULE_NAME, PYRUST_COPYRIGHT, PYRUST_VERSION, exports, monitoring, platform_info, version_info,
+};
 use crate::value::{LazyModuleAttrSource, LazyModuleSlotVisitor, ModuleAttrs, PyModule, Value};
 
 /// How one startup slot gets its value.
@@ -44,7 +46,7 @@ const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("__package__", Slot::Eager(|| Value::string(""))),
     ("__loader__", Slot::Eager(Value::none)),
     ("__spec__", Slot::Eager(Value::none)),
-    ("version", Slot::Eager(|| Value::string("PyRust 0.2"))),
+    ("version", Slot::Eager(|| Value::string(PYRUST_VERSION))),
     ("argv", Slot::Eager(|| Value::list(Vec::new()))),
     ("maxsize", Slot::Eager(|| Value::int(i64::MAX))),
     (
@@ -74,8 +76,8 @@ const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("exec_prefix", Slot::Eager(default_prefix)),
     ("base_prefix", Slot::Eager(default_prefix)),
     ("base_exec_prefix", Slot::Eager(default_prefix)),
-    // 3.12.0 final → 0x030c00f0
-    ("hexversion", Slot::Eager(|| Value::int(0x030c_00f0))),
+    // 3.12.3 final → 0x030c03f0
+    ("hexversion", Slot::Eager(|| Value::int(0x030c_03f0))),
     ("copyright", Slot::Eager(|| Value::string(PYRUST_COPYRIGHT))),
     #[cfg(windows)]
     ("winver", Slot::Eager(|| Value::string("3.12"))),

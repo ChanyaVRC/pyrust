@@ -242,6 +242,22 @@ pyrust_core::gil_local! {
     static VERSION_INFO_CLASS: Rc<RefCell<PyClass>> = {
         let mut attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
         attrs.insert("__module__".to_string(), Value::string("sys"));
+        // The struct-sequence class attributes of CPython's `version_info`.
+        for (name, count) in [
+            ("n_sequence_fields", 5),
+            ("n_fields", 5),
+            ("n_unnamed_fields", 0),
+        ] {
+            attrs.insert(name.to_string(), Value::int(count));
+        }
+        attrs.insert(
+            "__match_args__".to_string(),
+            Value::tuple(
+                ["major", "minor", "micro", "releaselevel", "serial"]
+                    .map(Value::string)
+                    .to_vec(),
+            ),
+        );
         // Rich-comparison dunders — registered as `"sys.version_info.__*__"` in
         // the `pyrust_module!` facade.
         for (dunder, reg_name) in [
@@ -326,7 +342,7 @@ pub(super) fn make_version_info() -> Value {
         attrs.insert("major", Value::int(3));
         // pyrust emulates Python 3.12 semantics.
         attrs.insert("minor", Value::int(12));
-        attrs.insert("micro", Value::int(0));
+        attrs.insert("micro", Value::int(3));
         attrs.insert("releaselevel", Value::string("final"));
         attrs.insert("serial", Value::int(0));
         Value::py_instance(Rc::new(RefCell::new(PyInstance {
