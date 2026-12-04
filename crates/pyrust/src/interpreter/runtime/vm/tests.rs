@@ -1112,6 +1112,7 @@ mod vm_tests {
             let expected_tag = class.borrow().builtin_type_tag;
             let is_range =
                 std::rc::Rc::ptr_eq(&class, &crate::interpreter::range_class_singleton());
+            let is_type = std::rc::Rc::ptr_eq(&class, &crate::interpreter::type_class_singleton());
             let expected_registration_name = expected_canonical_tag
                 .filter(|tag| tag.is_primitive())
                 .map(|tag| tag.canonical_name())
@@ -1122,16 +1123,18 @@ mod vm_tests {
                 .or(is_range.then_some("range"));
             let dispatch = crate::interpreter::primitive_class_dispatch(&class)
                 .unwrap_or_else(|| panic!("{name} is missing from the primitive dispatch table"));
-            let expected_fast = expected_registration_name.and_then(|registration_name| {
-                crate::builtin_registry::lookup_registration(registration_name).and_then(
-                    |registration| {
-                        std::ptr::fn_addr_eq(registration.dispatch, dispatch)
-                            .then_some(registration.fast)
-                            .flatten()
-                            .map(|_| (registration.min_arity, registration.max_arity))
-                    },
-                )
-            });
+            let expected_fast = expected_registration_name
+                .and_then(|registration_name| {
+                    crate::builtin_registry::lookup_registration(registration_name).and_then(
+                        |registration| {
+                            std::ptr::fn_addr_eq(registration.dispatch, dispatch)
+                                .then_some(registration.fast)
+                                .flatten()
+                                .map(|_| (registration.min_arity, registration.max_arity))
+                        },
+                    )
+                })
+                .or_else(|| is_type.then_some((1, 1)));
             let code = call_code(0);
             let _ = execute_call(
                 &code,

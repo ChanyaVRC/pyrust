@@ -166,3 +166,34 @@ print(
     pair.value,
     pair._fields,
 )
+
+
+# Warm 1-arg `type(x)` loops over mixed value kinds followed by 3-arg class
+# creation at the same call site (issue #3821).
+import sys
+
+
+class TypeCacheSample:
+    pass
+
+
+def _type_sample_gen():
+    yield 1
+
+
+def warm_type_mixed():
+    vals = [1, TypeCacheSample(), TypeCacheSample, identity, _type_sample_gen(), sys, None]
+    out = []
+    for _ in range(3):
+        out = [type(v).__name__ for v in vals]
+    return out
+
+
+def call_type_varargs(*args):
+    return type(*args)
+
+
+for _ in range(4):
+    assert call_type_varargs(1) is int
+dyn_cls = call_type_varargs("DynFromSameSite", (), {"k": 5})
+print("type-warm-mixed", warm_type_mixed(), dyn_cls.__name__, dyn_cls.k, call_type_varargs(dyn_cls()) is dyn_cls)
