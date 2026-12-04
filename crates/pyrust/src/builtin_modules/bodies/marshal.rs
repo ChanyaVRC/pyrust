@@ -10,6 +10,15 @@
 // small), `list`, `dict`, `set`, `frozenset`, `FLAG_REF` / `TYPE_REF`
 // reference interning (v3/v4), and `CodeType` objects (CPython 3.12 layout).
 //
+// `dumps` reproduces CPython's bytes for the objects whose sharing the object
+// graph decides: `FLAG_REF` goes on constants (numbers, strings, bytes), on
+// interned strings (`TYPE_INTERNED` / `TYPE_SHORT_ASCII_INTERNED` for
+// identifier-like text) and on any container the graph reaches twice, and a
+// later mention is a `TYPE_REF`. CPython also skips the flag of an object
+// only its container holds (`Py_REFCNT(v) == 1`), which PyRust's temporaries
+// make unobservable; there a container is flagged when it is the object
+// `dumps()` was given or is reached twice, and not otherwise.
+//
 // Reference: <https://docs.python.org/3.12/library/marshal.html>
 
 use std::collections::HashMap;
@@ -55,7 +64,6 @@ const TYPE_LIST: u8 = b'[';
 const TYPE_DICT: u8 = b'{';
 const TYPE_CODE: u8 = b'c';
 const TYPE_UNICODE: u8 = b'u';
-const TYPE_UNKNOWN: u8 = b'?';
 const TYPE_SET: u8 = b'<';
 const TYPE_FROZENSET: u8 = b'>';
 const TYPE_ASCII: u8 = b'a';
@@ -76,9 +84,34 @@ const CO_FAST_FREE: u8 = 0x80;
 enum RefKey {
     ObjId(i64),
     Int(i64),
+    BigInt(BigInt),
     Float(u64),
     Complex(u64, u64),
     Str(String),
+    /// The empty and the one-byte `bytes` objects are shared singletons.
+    SmallBytes(Vec<u8>),
+    /// The empty tuple is a single shared object.
+    EmptyTuple,
+}
+
+/// How the sharing of the object being written is decided. CPython's `w_ref`
+/// skips the `FLAG_REF` of an object nothing but its container refers to
+/// (`Py_REFCNT(v) == 1`); PyRust's own temporaries inflate reference counts,
+/// so a container is told shared by how often the graph reaches it instead.
+#[derive(Clone, Copy)]
+enum RefMode {
+    /// The object `dumps()` / `dump()` was given: a caller holds it as well.
+    Top,
+    /// An item of a container: shared only when the graph reaches it twice.
+    Nested,
+    /// Kept alive elsewhere (the names of a code object).
+    Shared,
+}
+
+/// Whether CPython's compiler interns the string constant `s`
+/// (`all_name_chars`: ASCII letters, digits and underscore only).
+fn is_interned_const(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 struct MarshalWriter {
@@ -90,6 +123,9 @@ struct MarshalWriter {
     /// temporary allocations (e.g. inside `write_code_object`) cannot be freed
     /// and have their heap address / `ObjId` recycled by a later allocation.
     pinned: Vec<Value>,
+    /// How often the object graph reaches each container (by identity).
+    reach: HashMap<i64, u32>,
+    scan_depth: usize,
 }
 
 impl MarshalWriter {
@@ -100,6 +136,8 @@ impl MarshalWriter {
             depth: 0,
             refs: HashMap::new(),
             pinned: Vec::new(),
+            reach: HashMap::new(),
+            scan_depth: 0,
         }
     }
 
@@ -120,7 +158,13 @@ impl MarshalWriter {
     }
 
     fn write_f64_le(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        // PyRust's NaNs carry boxing payload bits; CPython's are the quiet NaN.
+        let bits = if v.is_nan() {
+            0x7ff8_0000_0000_0000 | (u64::from(v.is_sign_negative()) << 63)
+        } else {
+            v.to_bits()
+        };
+        self.buf.extend_from_slice(&bits.to_le_bytes());
     }
 
     fn write_short_ascii_float(&mut self, f: f64) {
@@ -130,17 +174,20 @@ impl MarshalWriter {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Check reference table (versions >= 3). If `key` was already written,
-    /// emits `TYPE_REF` and returns `Ok(true)`. Otherwise reserves a ref slot
-    /// and returns `Ok(false)` along with the `FLAG_REF` bit to OR onto the
-    /// type byte.
-    fn try_write_ref(&mut self, val: &Value, key: Option<RefKey>) -> (bool, u8) {
+    /// CPython's `w_ref` (versions >= 3). An object that is not `shared` gets
+    /// neither a flag nor a table slot. If the object's `key` was already
+    /// written, emits `TYPE_REF` and returns `(true, 0)`. Otherwise reserves a
+    /// ref slot and returns `(false, FLAG_REF)` to OR onto the type byte.
+    fn try_write_ref(&mut self, val: &Value, key: Option<RefKey>, shared: bool) -> (bool, u8) {
         if self.version < 3 {
             return (false, 0);
         }
         let Some(k) = key else {
             return (false, 0);
         };
+        if !shared {
+            return (false, 0);
+        }
         if let Some(&idx) = self.refs.get(&k) {
             self.write_u8(TYPE_REF);
             self.write_u32_le(idx);
@@ -154,21 +201,80 @@ impl MarshalWriter {
         (false, FLAG_REF)
     }
 
-    fn ref_key_for(val: &Value) -> Option<RefKey> {
+    /// The table key of `val` and whether the object is shared whatever the
+    /// graph looks like: constants (ints, floats, complex numbers, strings,
+    /// bytes) and CPython's singletons sit in a code object's constants or an
+    /// intern table, so a second mention is always a back-reference. Ints,
+    /// floats and complex numbers are told apart by value, strings by content,
+    /// the rest by identity (containers are shared by how often the graph
+    /// reaches them, see [`MarshalWriter::scan`]).
+    fn ref_key_for(val: &Value) -> Option<(RefKey, bool)> {
         match val.kind() {
-            ValueKind::Int(n) => Some(RefKey::Int(n)),
-            ValueKind::Float(f) => Some(RefKey::Float(f.to_bits())),
-            ValueKind::Complex(re, im) => Some(RefKey::Complex(re.to_bits(), im.to_bits())),
-            ValueKind::Str(s) => Some(RefKey::Str(s.to_owned())),
-            ValueKind::BigInt(_)
-            | ValueKind::Bytes(_)
-            | ValueKind::Tuple(_)
+            ValueKind::Int(n) => Some((RefKey::Int(n), true)),
+            ValueKind::BigInt(bi) => Some((RefKey::BigInt(bi.clone()), true)),
+            ValueKind::Float(f) => Some((RefKey::Float(f.to_bits()), true)),
+            ValueKind::Complex(re, im) => Some((RefKey::Complex(re.to_bits(), im.to_bits()), true)),
+            ValueKind::Str(s) => Some((RefKey::Str(s.to_owned()), true)),
+            ValueKind::Bytes(b) if b.len() <= 1 => {
+                Some((RefKey::SmallBytes(b.as_slice().to_vec()), true))
+            }
+            ValueKind::Tuple([]) => Some((RefKey::EmptyTuple, true)),
+            ValueKind::Bytes(_) => val.object_id().as_int().map(|id| (RefKey::ObjId(id), true)),
+            ValueKind::Tuple(_)
             | ValueKind::List(_)
             | ValueKind::Dict(_)
             | ValueKind::Set(_)
-            | ValueKind::BuiltinObject { .. } => val.object_id().as_int().map(RefKey::ObjId),
+            | ValueKind::BuiltinObject { .. } => val
+                .object_id()
+                .as_int()
+                .map(|id| (RefKey::ObjId(id), false)),
             _ => None,
         }
+    }
+
+    /// Count how often the graph below `val` reaches each container, so the
+    /// writer knows which ones a second reference shares (`FLAG_REF`) before
+    /// it writes the first. Children of an already counted container are
+    /// not visited again, which also ends cycles.
+    fn scan(&mut self, val: &Value) {
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.scan_inner(val));
+    }
+
+    fn scan_inner(&mut self, val: &Value) {
+        if self.scan_depth > MAX_MARSHAL_STACK_DEPTH {
+            return;
+        }
+        let children: Vec<Value> = match val.kind() {
+            ValueKind::Tuple(items) if !items.is_empty() => items.to_vec(),
+            ValueKind::List(items) => items.clone(),
+            ValueKind::Dict(dict) => dict
+                .iter()
+                .flat_map(|(k, v)| [key_to_value(k.clone()), v.clone()])
+                .collect(),
+            ValueKind::Set(set) => set.iter().map(|k| key_to_value(k.clone())).collect(),
+            ValueKind::BuiltinObject { .. } => match pyrust_builtins::frozenset::as_items(val) {
+                Some(items) => items.iter().map(|k| key_to_value(k.clone())).collect(),
+                None => Vec::new(),
+            },
+            _ => return,
+        };
+        let Some(id) = val.object_id().as_int() else {
+            return;
+        };
+        let seen = self.reach.entry(id).or_insert(0);
+        *seen += 1;
+        if *seen > 1 {
+            return;
+        }
+        // Keep the temporaries below alive: the writer must see the same
+        // identities, not recycled addresses.
+        self.pinned.push(val.clone());
+        self.scan_depth += 1;
+        for child in &children {
+            self.scan_inner(child);
+        }
+        self.scan_depth -= 1;
+        self.pinned.extend(children);
     }
 
     fn write_bigint_body(&mut self, bi: &BigInt) {
@@ -206,17 +312,33 @@ impl MarshalWriter {
 
     fn write_str_val(&mut self, s: &str, flag: u8) {
         let bytes = s.as_bytes();
+        let interned = s.is_ascii() && is_interned_const(s);
         if self.version >= 4 && s.is_ascii() {
             if bytes.len() < 256 {
-                self.write_u8(TYPE_SHORT_ASCII | flag);
+                let tag = if interned {
+                    TYPE_SHORT_ASCII_INTERNED
+                } else {
+                    TYPE_SHORT_ASCII
+                };
+                self.write_u8(tag | flag);
                 self.write_u8(bytes.len() as u8);
             } else {
-                self.write_u8(TYPE_ASCII | flag);
+                let tag = if interned {
+                    TYPE_ASCII_INTERNED
+                } else {
+                    TYPE_ASCII
+                };
+                self.write_u8(tag | flag);
                 self.write_u32_le(bytes.len() as u32);
             }
             self.buf.extend_from_slice(bytes);
         } else {
-            self.write_u8(TYPE_UNICODE | flag);
+            let tag = if self.version >= 3 && interned {
+                TYPE_INTERNED
+            } else {
+                TYPE_UNICODE
+            };
+            self.write_u8(tag | flag);
             self.write_u32_le(bytes.len() as u32);
             self.buf.extend_from_slice(bytes);
         }
@@ -243,9 +365,9 @@ impl MarshalWriter {
         self.write_object(&Value::bytes(lp_kinds))?;
 
         // co_filename, co_name, co_qualname
-        self.write_object(&Value::string(&cs.filename))?;
-        self.write_object(&Value::string(&cs.name))?;
-        self.write_object(&Value::string(&cs.qualname))?;
+        self.write_object_as(&Value::string(&cs.filename), RefMode::Shared)?;
+        self.write_object_as(&Value::string(&cs.name), RefMode::Shared)?;
+        self.write_object_as(&Value::string(&cs.qualname), RefMode::Shared)?;
 
         // co_firstlineno
         self.write_i32_le(cs.firstlineno as i32);
@@ -256,10 +378,16 @@ impl MarshalWriter {
     }
 
     fn write_object(&mut self, val: &Value) -> Result<()> {
-        stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.write_object_inner(val))
+        self.write_object_as(val, RefMode::Nested)
     }
 
-    fn write_object_inner(&mut self, val: &Value) -> Result<()> {
+    fn write_object_as(&mut self, val: &Value, mode: RefMode) -> Result<()> {
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+            self.write_object_inner(val, mode)
+        })
+    }
+
+    fn write_object_inner(&mut self, val: &Value, mode: RefMode) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_MARSHAL_STACK_DEPTH {
             self.depth -= 1;
@@ -268,12 +396,12 @@ impl MarshalWriter {
                 "object too deeply nested to marshal",
             ));
         }
-        let res = self.write_object_body(val);
+        let res = self.write_object_body(val, mode);
         self.depth -= 1;
         res
     }
 
-    fn write_object_body(&mut self, val: &Value) -> Result<()> {
+    fn write_object_body(&mut self, val: &Value, mode: RefMode) -> Result<()> {
         // Singletons (never tracked in refs table).
         match val.kind() {
             ValueKind::None => {
@@ -311,7 +439,19 @@ impl MarshalWriter {
             return Err(PyError::named("ValueError", "unmarshallable object"));
         }
 
-        let (already_ref, flag) = self.try_write_ref(val, Self::ref_key_for(val));
+        let (key, singleton) = match Self::ref_key_for(val) {
+            Some((key, singleton)) => (Some(key), singleton),
+            None => (None, false),
+        };
+        let shared = singleton
+            || match mode {
+                RefMode::Top | RefMode::Shared => true,
+                RefMode::Nested => match &key {
+                    Some(RefKey::ObjId(id)) => self.reach.get(id).is_some_and(|&n| n > 1),
+                    _ => false,
+                },
+            };
+        let (already_ref, flag) = self.try_write_ref(val, key, shared);
         if already_ref {
             return Ok(());
         }
@@ -381,7 +521,7 @@ impl MarshalWriter {
                 self.write_u8(TYPE_LIST | flag);
                 self.write_u32_le(snapshot.len() as u32);
                 for item in &snapshot {
-                    self.write_object(item)?;
+                    self.write_object_as(item, RefMode::Nested)?;
                 }
             }
             ValueKind::Dict(dict) => {
@@ -392,8 +532,8 @@ impl MarshalWriter {
                 drop(dict);
                 self.write_u8(TYPE_DICT | flag);
                 for (k, v) in &pairs {
-                    self.write_object(k)?;
-                    self.write_object(v)?;
+                    self.write_object_as(k, RefMode::Nested)?;
+                    self.write_object_as(v, RefMode::Nested)?;
                 }
                 self.write_u8(TYPE_NULL);
             }
@@ -403,7 +543,7 @@ impl MarshalWriter {
                 self.write_u8(TYPE_SET | flag);
                 self.write_u32_le(items.len() as u32);
                 for item in &items {
-                    self.write_object(item)?;
+                    self.write_object_as(item, RefMode::Nested)?;
                 }
             }
             ValueKind::BuiltinObject { .. } => {
@@ -411,7 +551,7 @@ impl MarshalWriter {
                     self.write_u8(TYPE_FROZENSET | flag);
                     self.write_u32_le(items_rc.len() as u32);
                     for k in items_rc.iter() {
-                        self.write_object(&key_to_value(k.clone()))?;
+                        self.write_object_as(&key_to_value(k.clone()), RefMode::Nested)?;
                     }
                 } else if let Some(raw) = pyrust_builtins::bytearray::as_bytearray_snapshot(val) {
                     self.write_u8(TYPE_STRING | flag);
@@ -480,9 +620,52 @@ fn format_float_v0(f: f64) -> String {
             "inf".to_string()
         }
     } else {
-        let s = format!("{f:?}");
-        s
+        format_g17(f)
     }
+}
+
+/// `PyOS_double_to_string(f, 'g', 17, 0, NULL)`: C's `%.17g` (what marshal
+/// versions 0 and 1 write floats with): 17 significant digits, fixed notation
+/// for decimal exponents -4..16 and exponent notation otherwise, trailing zeros
+/// and a bare decimal point removed.
+fn format_g17(f: f64) -> String {
+    const PRECISION: i32 = 17;
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    if f == 0.0 {
+        return format!("{sign}0");
+    }
+    // `{:e}` with 16 decimals is the correctly rounded 17-digit mantissa.
+    let sci = format!("{:.16e}", f.abs());
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let body = if (-4..PRECISION).contains(&exponent) {
+        if exponent >= 0 {
+            let split = exponent as usize + 1;
+            let (int_part, frac_part) = digits.split_at(split);
+            let frac_part = frac_part.trim_end_matches('0');
+            if frac_part.is_empty() {
+                int_part.to_string()
+            } else {
+                format!("{int_part}.{frac_part}")
+            }
+        } else {
+            let zeros = "0".repeat((-exponent - 1) as usize);
+            let frac_part = format!("{zeros}{digits}");
+            format!("0.{}", frac_part.trim_end_matches('0'))
+        }
+    } else {
+        let digits = digits.trim_end_matches('0');
+        let (first, rest) = digits.split_at(1);
+        let mantissa = if rest.is_empty() {
+            first.to_string()
+        } else {
+            format!("{first}.{rest}")
+        };
+        let exp_sign = if exponent < 0 { '-' } else { '+' };
+        format!("{mantissa}e{exp_sign}{:02}", exponent.abs())
+    };
+    format!("{sign}{body}")
 }
 
 fn build_localsplus(cs: &CodeState) -> (Vec<Value>, Vec<u8>) {
@@ -531,6 +714,11 @@ fn build_localsplus(cs: &CodeState) -> (Vec<Value>, Vec<u8>) {
 // ── Decoder ──────────────────────────────────────────────────────────────────
 
 trait ByteSource {
+    /// Whether the in-memory source is exhausted (file sources report EOF
+    /// from `read_byte` itself).
+    fn at_end(&self) -> bool {
+        false
+    }
     fn read_byte(&mut self, interp: &mut Interpreter) -> Result<u8>;
     fn read_exact(&mut self, interp: &mut Interpreter, n: usize) -> Result<Vec<u8>>;
 }
@@ -541,6 +729,10 @@ struct SliceSource<'a> {
 }
 
 impl<'a> ByteSource for SliceSource<'a> {
+    fn at_end(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
     fn read_byte(&mut self, _interp: &mut Interpreter) -> Result<u8> {
         if self.pos >= self.data.len() {
             return Err(PyError::named("EOFError", "marshal data too short"));
@@ -600,8 +792,17 @@ impl ByteSource for FileSource {
                 ));
             }
         };
+        if raw.len() > n {
+            return Err(PyError::named(
+                "ValueError",
+                format!(
+                    "read() returned too much data: {n} bytes requested, {} returned",
+                    raw.len()
+                ),
+            ));
+        }
         if raw.len() < n {
-            return Err(PyError::named("EOFError", "marshal data too short"));
+            return Err(PyError::named("EOFError", "EOF read where object expected"));
         }
         Ok(raw)
     }
@@ -705,7 +906,11 @@ impl<S: ByteSource> MarshalReader<S> {
     }
 
     fn read_object_body(&mut self, interp: &mut Interpreter) -> Result<Option<Value>> {
-        let code = self.read_u8(interp)?;
+        let code = if self.src.at_end() {
+            return Err(PyError::named("EOFError", "EOF read where object expected"));
+        } else {
+            self.read_u8(interp)?
+        };
         let is_ref = (code & FLAG_REF) != 0;
         let tag = code & !FLAG_REF;
 
@@ -1040,13 +1245,9 @@ impl<S: ByteSource> MarshalReader<S> {
                 .build();
                 Ok(Some(self.finish_ref(slot, co)))
             }
-            TYPE_UNKNOWN => Err(PyError::named(
+            _ => Err(PyError::named(
                 "ValueError",
                 "bad marshal data (unknown type code)",
-            )),
-            other => Err(PyError::named(
-                "ValueError",
-                format!("bad marshal data (unknown type code 0x{other:02x})"),
             )),
         }
     }
@@ -1054,7 +1255,8 @@ impl<S: ByteSource> MarshalReader<S> {
 
 pub(crate) fn marshal_dumps_impl(val: &Value, version: i64) -> Result<Vec<u8>> {
     let mut writer = MarshalWriter::new(version);
-    writer.write_object(val)?;
+    writer.scan(val);
+    writer.write_object_as(val, RefMode::Top)?;
     Ok(writer.buf)
 }
 

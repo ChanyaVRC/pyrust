@@ -199,7 +199,9 @@ pub(super) fn get_user_defined_method(
         getattr_static_str(interp, cls, method_name, Value::none())?
     };
     if meth.is_none()
-        || (is_non_user_defined_callable(interp, &meth)? && !has_native_signature(interp, &meth)?)
+        || (is_non_user_defined_callable(interp, &meth)?
+            && !has_native_signature(interp, &meth)?
+            && crate::builtin_modules::collections::generated_new(&meth).is_none())
     {
         // Once '__signature__' will be added to 'C'-level
         // callables, this check won't be necessary
@@ -1023,6 +1025,68 @@ pub(super) fn signature_from_function(
     )
 }
 
+/// The signature text of the two native factories CPython defines in Python
+/// (`collections.namedtuple`, `typing.NamedTuple`), whose native stand-ins
+/// have no code object to derive it from.
+fn namedtuple_factory_signature(
+    interp: &mut Interpreter,
+    obj: &Value,
+) -> Result<Option<&'static str>> {
+    let module = getattr_or(interp, obj, "__module__", Value::none())?;
+    let name = getattr_or(interp, obj, "__name__", Value::none())?;
+    let (Some(module), Some(name)) = (text_of(&module), text_of(&name)) else {
+        return Ok(None);
+    };
+    Ok(match (module.as_str(), name.as_str()) {
+        ("collections", "namedtuple") if !isclass(interp, obj)? => {
+            Some("(typename, field_names, *, rename=False, defaults=None, module=None)")
+        }
+        ("typing", "NamedTuple") if isclass(interp, obj)? => {
+            Some("(typename, fields=None, /, **kwargs)")
+        }
+        _ => None,
+    })
+}
+
+/// The signature CPython derives from the `eval`'d `__new__(_cls, x, y=...)`
+/// lambda of a `namedtuple()` class: `_cls` and the fields as
+/// positional-or-keyword parameters with the function's `__defaults__` (which
+/// align to the last parameters) and `__annotations__`.
+fn signature_from_generated_new(
+    interp: &mut Interpreter,
+    cls: &Value,
+    parts: crate::builtin_modules::collections::GeneratedNew,
+) -> Result<Value> {
+    let parameter = interp.get_attr(cls, "_parameter_cls")?;
+    let empty = empty()?;
+    let kind = super::support::generation()?.kinds[POSITIONAL_OR_KEYWORD].clone();
+    let first_default = parts.params.len().saturating_sub(parts.defaults.len());
+    let mut parameters = Vec::with_capacity(parts.params.len());
+    for (index, name) in parts.params.iter().enumerate() {
+        let name = Value::string(name.as_str());
+        let annotation = call_method(
+            interp,
+            &parts.annotations,
+            "get",
+            &[name.clone(), empty.clone()],
+        )?;
+        let mut keywords = vec![("annotation", annotation), ("kind", kind.clone())];
+        if index >= first_default {
+            keywords.push(("default", parts.defaults[index - first_default].clone()));
+        }
+        parameters.push(call_kw(interp, parameter.clone(), &[name], &keywords)?);
+    }
+    call_kw(
+        interp,
+        cls.clone(),
+        &[Value::list(parameters)],
+        &[
+            ("return_annotation", empty),
+            ("__validate_parameters__", Value::bool_(false)),
+        ],
+    )
+}
+
 /// Whether `obj` is a `builtins` type that defines its own `__new__` or
 /// `__init__` in CPython.  A few of them (`range`, `bytearray`) resolve both
 /// to `object`'s here, which must not make their signature `object`'s.
@@ -1084,6 +1148,22 @@ fn signature_of(interp: &mut Interpreter, target: Callable, opts: &Options) -> R
         } else {
             Ok(sig)
         };
+    }
+
+    // The `__new__` a `namedtuple()` call generated stands in for CPython's
+    // Python function.
+    if let Some(parts) = crate::builtin_modules::collections::generated_new(&obj) {
+        return signature_from_generated_new(interp, &opts.sigcls, parts);
+    }
+
+    if let Some(text) = namedtuple_factory_signature(interp, &obj)? {
+        return signature_fromstr(
+            interp,
+            &opts.sigcls,
+            &obj,
+            &Value::string(text),
+            opts.skip_bound_arg,
+        );
     }
 
     if has_native_signature(interp, &obj)? {
