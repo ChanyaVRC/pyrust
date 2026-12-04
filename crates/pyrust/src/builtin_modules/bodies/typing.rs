@@ -76,6 +76,8 @@ mod protocols;
 mod special_aliases;
 #[path = "typing/structural.rs"]
 mod structural;
+#[path = "typing/subst.rs"]
+mod subst;
 #[path = "typing/support.rs"]
 mod support;
 #[cfg(test)]
@@ -85,7 +87,9 @@ mod tests;
 pub(crate) use aliases::legacy_alias_delegate;
 pub(crate) use generation::{is_protocol_marker_class, is_protocol_subclass};
 pub(crate) use members::post_load_init;
+pub(crate) use special_aliases::is_typing_generic_alias;
 pub(crate) use special_aliases::union_substituted_members;
+pub(crate) use subst::generic_alias_getitem;
 
 enum MappingProxySubscriptPolicy {
     Accept,

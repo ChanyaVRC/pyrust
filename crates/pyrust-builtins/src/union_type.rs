@@ -132,6 +132,17 @@ pub fn repr_type_component(v: &Value) -> String {
         ValueKind::BuiltinObject { ops, state } if builtin_ops_is::<UnionTypeOps>(ops) => {
             ops.repr(state)
         }
+        // A PEP 695 `TypeAliasType` member reprs as its name.
+        ValueKind::PyInstance(instance)
+            if instance.borrow().class.borrow().canonical_tag
+                == Some(CanonicalClassTag::TypeAliasType) =>
+        {
+            instance
+                .borrow()
+                .attrs
+                .get("__name__")
+                .map_or_else(|| v.repr_raw(), |name| name.to_py_str())
+        }
         _ => v.repr_raw(),
     }
 }
@@ -177,6 +188,8 @@ fn same_type_identity(a: &Value, b: &Value) -> bool {
     }
     match (a.kind(), b.kind()) {
         (ValueKind::PyClass(ra), ValueKind::PyClass(rb)) => std::rc::Rc::ptr_eq(ra, rb),
+        // PEP 695 aliases are distinct objects: identity decides.
+        (ValueKind::PyInstance(ra), ValueKind::PyInstance(rb)) => std::rc::Rc::ptr_eq(ra, rb),
         (ValueKind::BuiltinFunction(_), ValueKind::BuiltinFunction(_)) => {
             match (a.as_function_rc(), b.as_function_rc()) {
                 (Some(ra), Some(rb)) => std::rc::Rc::ptr_eq(ra, rb),

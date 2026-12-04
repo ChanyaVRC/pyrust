@@ -299,9 +299,9 @@ mod attributes {
         lookup_class_attr, metaclass_dunder, metaclass_of, mro_has_unslotted_ancestor,
         mro_slot_allows, native_iterator_class, object_class_singleton,
         paramspec_proxy_readonly_attr_error, paramspec_readonly_attr_error,
-        primitive_owned_object_dunder, replace_instance_dict, type_alias_readonly_attr_error,
-        type_class_singleton, typevar_readonly_attr_error, typevartuple_readonly_attr_error,
-        value_class, value_type_name_str,
+        primitive_owned_object_dunder, replace_instance_dict, type_alias_parameters,
+        type_alias_readonly_attr_error, type_class_singleton, typevar_readonly_attr_error,
+        typevartuple_readonly_attr_error, value_class, value_type_name_str,
     };
     include!("runtime/attributes.rs");
 }
@@ -423,9 +423,9 @@ pub(crate) use type_objects::{
     make_type_alias_from_syntax, make_type_param_from_syntax, make_typevar_instance,
     paramspec_args_class_singleton, paramspec_class_singleton, paramspec_kwargs_class_singleton,
     paramspec_proxy_readonly_attr_error, paramspec_readonly_attr_error, type_alias_class_singleton,
-    type_alias_readonly_attr_error, typevar_class_singleton, typevar_readonly_attr_error,
-    typevartuple_class_singleton, typevartuple_readonly_attr_error, value_class,
-    value_class_object,
+    type_alias_parameters, type_alias_readonly_attr_error, type_alias_union,
+    typevar_class_singleton, typevar_readonly_attr_error, typevartuple_class_singleton,
+    typevartuple_readonly_attr_error, value_class, value_class_object,
 };
 
 #[inline]

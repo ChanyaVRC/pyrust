@@ -293,11 +293,16 @@ fn is_generic_or_protocol_class(value: &Value) -> bool {
 
 /// The special-form class name (`"Union"`, `"ClassVar"`, …) of `value`, if it
 /// is one of `typing`'s subscriptable special forms.
-fn special_form_name(value: &Value) -> Option<String> {
+pub(super) fn special_form_name(value: &Value) -> Option<String> {
     let ValueKind::PyClass(class) = value.kind() else {
         return None;
     };
     generation::is_special_form_class(class).then(|| class.borrow().name.clone())
+}
+
+/// Whether `origin` is the `typing.Callable` special-form class.
+pub(super) fn is_typing_callable_form(origin: &Value) -> bool {
+    special_form_name(origin).as_deref() == Some("Callable")
 }
 
 /// The origin of a subscripted typing alias (`Generic[T]`, `ClassVar[int]`).
@@ -547,7 +552,7 @@ pub(super) fn base_call(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
 /// Whether `value` is a `types.GenericAlias` that stands for a `typing`
 /// alias (`List[int]`, `Optional[int]`, `ClassVar[int]`, `Literal[1]`,
 /// `Callable[[int], str]`) rather than a PEP 585 `list[int]`.
-fn is_typing_generic_alias(value: &Value) -> bool {
+pub(crate) fn is_typing_generic_alias(value: &Value) -> bool {
     // Bare `typing.List` / `typing.ClassVar` / `typing.Union` classes.
     if let ValueKind::PyClass(class) = value.kind() {
         return generation::is_legacy_alias_class(class)

@@ -409,6 +409,21 @@ pub(crate) fn mapping_proxy_typing_subscript_policy(value: &Value) -> Option<boo
 pub(crate) fn mapping_proxy_typing_rejection_type_name(value: &Value) -> Option<&'static str> {
     crate::builtin_modules::typing::mapping_proxy_rejection_type_name(value)
 }
+/// `types.GenericAlias.__getitem__` (type-parameter substitution), owned by
+/// the native `typing` module.
+pub(crate) fn typing_generic_alias_getitem(
+    interp: &mut Interpreter,
+    target: &Value,
+    item: Value,
+) -> Result<Value> {
+    crate::builtin_modules::typing::generic_alias_getitem(interp, target, item)
+}
+
+/// Whether `value` is a `typing` alias (`List[int]`, `Optional[int]`) rather
+/// than a PEP 585 alias.
+pub(crate) fn typing_is_typing_generic_alias(value: &Value) -> bool {
+    crate::builtin_modules::typing::is_typing_generic_alias(value)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuiltinTypeInstanceProbe {

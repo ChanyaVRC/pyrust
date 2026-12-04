@@ -142,6 +142,33 @@ pyrust_module! {
         ))
     }
 
+    /// `TypeAliasType.__or__` / `__ror__` (CPython's `_Py_union_type_or`):
+    /// `A | None`, `None | A`, `A | int` build a `types.UnionType`; any other
+    /// operand answers `NotImplemented`.
+    #[py_name = "builtins.TypeAliasType.__or__"]
+    fn type_alias_or(args) -> Result<Value> {
+        let _ = _interp;
+        let self_val = args.first().map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::descriptor_needs_arg!("__or__", "TypeAliasType")
+        })?;
+        let other = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::type_err!("expected 1 argument, got 0")
+        })?;
+        Ok(crate::interpreter::type_alias_union(self_val, other, false))
+    }
+
+    #[py_name = "builtins.TypeAliasType.__ror__"]
+    fn type_alias_ror(args) -> Result<Value> {
+        let _ = _interp;
+        let self_val = args.first().map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::descriptor_needs_arg!("__ror__", "TypeAliasType")
+        })?;
+        let other = args.get(1).map(|a| a.value.clone()).ok_or_else(|| {
+            pyrust_core::type_err!("expected 1 argument, got 0")
+        })?;
+        Ok(crate::interpreter::type_alias_union(self_val, other, true))
+    }
+
     /// `TypeVar.__repr__`: PEP 695 inferred-variance parameters use the bare
     /// name, while manually-created TypeVars use `~`, `+`, or `-`.
     #[py_name = "builtins.TypeVar.__repr__"]
