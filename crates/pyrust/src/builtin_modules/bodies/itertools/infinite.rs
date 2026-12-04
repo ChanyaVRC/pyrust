@@ -133,6 +133,31 @@ pub(super) fn repeat_repr(
     }
 }
 
+/// `repeat.__length_hint__()`: the remaining count of a bounded repeat; an
+/// unbounded `repeat(x)` has no length, so CPython raises the same
+/// `TypeError` as `len()` of an unsized object (which `operator.length_hint`
+/// then swallows into its default).
+pub(super) fn repeat_length_hint(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    if args.len() != 1 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "repeat.__length_hint__() takes no arguments ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
+    let remaining = attr_cloned(&inst, "_remaining", fn_name)?;
+    match remaining.kind() {
+        ValueKind::Int(n) => Ok(Value::int(n.max(0))),
+        _ => Err(PyError::named(
+            "TypeError",
+            "len() of unsized object".to_string(),
+        )),
+    }
+}
+
 pub(super) fn cycle_init(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],

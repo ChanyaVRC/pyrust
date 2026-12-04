@@ -189,3 +189,61 @@ fn defaultdict_reduce(
         item_iter,
     ]))
 }
+
+/// Shared body of `defaultdict.__or__` / `__ror__` (CPython's `defdict_or`).
+///
+/// The result is built by calling `type(self)(self.default_factory, seed)` —
+/// so the left operand's class and factory survive, subclass constructors run,
+/// and key order starts from the *left* operand — and then merging the other
+/// operand in without going through any `__setitem__` override
+/// (`PyDict_Update`).  Anything that is not a `dict` yields `NotImplemented`.
+fn defaultdict_or_impl(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    reflected: bool,
+) -> Result<Value> {
+    if args.len() != 2 || args.iter().any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!("expected 1 argument, got {}", args.len().saturating_sub(1)),
+        ));
+    }
+    let this = args[0].value.clone();
+    let other = args[1].value.clone();
+    if !protocol::is_builtin_instance(&other, "dict") {
+        return Ok(Value::not_implemented());
+    }
+    let factory = expect_self(args, "defaultdict.__or__")?
+        .borrow()
+        .attrs
+        .get_slot("default_factory")
+        .cloned()
+        .unwrap_or_else(Value::none);
+    let (seed, merged) = if reflected {
+        (other, this.clone())
+    } else {
+        (this.clone(), other)
+    };
+    let class = protocol::class_of(interp, &this)?;
+    let result = protocol::call(interp, class, &[factory, seed])?;
+    let items: Vec<(PyKey, Value)> = Some(merged.clone())
+        .filter(Value::is_dict)
+        .or_else(|| coerce_subclass_backing(&merged, &[]))
+        .and_then(|backing| {
+            backing.dict_with(|dict| {
+                dict.iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let backing = coerce_subclass_backing(&result, &[])
+        .filter(Value::is_dict)
+        .ok_or_else(|| {
+            PyError::runtime("defaultdict result is missing its internal dict backing".to_string())
+        })?;
+    for (key, value) in items {
+        interp.dict_set_value(&backing, key_to_value(key), value)?;
+    }
+    Ok(result)
+}
