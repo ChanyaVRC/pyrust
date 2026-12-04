@@ -99,6 +99,10 @@ pyrust_module! {
         fn __repr__(args) -> Result<Value> {
             infinite::repeat_repr(_interp, args, FN_NAME)
         }
+
+        fn __length_hint__(args) -> Result<Value> {
+            infinite::repeat_length_hint(args, FN_NAME)
+        }
     }
 
     class cycle {

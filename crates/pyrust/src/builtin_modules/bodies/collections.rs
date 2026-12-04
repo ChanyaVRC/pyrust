@@ -30,8 +30,8 @@ use crate::interpreter::ExpandedCallArg;
 use crate::interpreter::builtin_args::{PyValue, PyValueRef};
 use crate::interpreter::{
     Interpreter, IterSrcBuf, MapIter, NativeIterFrame, NativeIteratorClass, class_is_subclass_of,
-    coerce_subclass_backing, invoke_class_method, lookup_class_attr, value_from_bigint,
-    value_type_name_str,
+    coerce_subclass_backing, invoke_class_method, key_to_value, lookup_class_attr,
+    value_from_bigint, value_type_name_str,
 };
 use crate::value::{
     InstanceAttrs, PyBigInt, PyClass, PyDict, PyInstance, PyKey, Value, ValueKind, key_repr,
@@ -508,6 +508,14 @@ pyrust_module! {
 
         fn __reduce__(args) -> Result<Value> {
             defaultdict_reduce(_interp, args, FN_NAME)
+        }
+
+        fn __or__(args) -> Result<Value> {
+            defaultdict_or_impl(_interp, args, false)
+        }
+
+        fn __ror__(args) -> Result<Value> {
+            defaultdict_or_impl(_interp, args, true)
         }
     }
 
