@@ -23,6 +23,12 @@ impl Interpreter {
         if let ValueKind::Int(n) = value.kind() {
             return Ok(Value::int_string(n));
         }
+        // Fast path (#3822): `format(s, "")` for an exact `str` is `s` itself
+        // (CPython's FORMAT_VALUE returns the same object for `type(s) is str`).
+        // `str` subclasses are `PyInstance`s and keep their `__format__`.
+        if value.is_str() {
+            return Ok(value.clone());
+        }
         if matches!(value.kind(), ValueKind::PyInstance(_))
             || native_iterator_class(value).is_some()
         {
