@@ -152,6 +152,13 @@ pub enum BuiltinTypeClassTag {
     Slice,
     Reversed,
     MemoryView,
+    /// Issue #3816: the descriptor types `property`, `staticmethod`,
+    /// `classmethod` and `super`.  Exact instances keep their native
+    /// representation; Python subclasses carry one as their backing.
+    Property,
+    StaticMethod,
+    ClassMethod,
+    Super,
 }
 
 #[derive(Debug, Clone)]

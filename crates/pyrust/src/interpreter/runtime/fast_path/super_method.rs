@@ -44,13 +44,17 @@ impl Interpreter {
     ) -> Option<(Value, Value)> {
         use crate::bytecode::SuperMethodProbe;
 
-        // A builtin callable dispatches purely by the name its value kind
-        // carries, so this is the identity of the real `super`: a module-level
-        // rebinding, a `builtins.super` patch, or a shadowing local all load
+        // `super` is a real class (issue #3816); only this thread's exact
+        // singleton is the real `super`: a module-level rebinding, a
+        // `builtins.super` patch, a subclass, or a shadowing local all load
         // some other value.
-        if !matches!(callee.kind(), ValueKind::BuiltinFunction("super"))
-            || self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0
-        {
+        let is_builtin_super = match callee.kind() {
+            ValueKind::PyClass(class) => {
+                crate::interpreter::BuiltinTypeClass::Super.is_singleton(class)
+            }
+            _ => false,
+        };
+        if !is_builtin_super || self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
             return None;
         }
         // One cache borrow covers the whole hit path. Nothing below runs

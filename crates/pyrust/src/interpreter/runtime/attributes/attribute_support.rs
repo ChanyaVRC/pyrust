@@ -260,9 +260,46 @@ pub(crate) fn class_descriptor_display_name(class: &Rc<RefCell<PyClass>>) -> Str
 fn func_attrs_rc(func: &UserFunction) -> Rc<RefCell<Value>> {
     let mut slot = func.attrs.borrow_mut();
     if slot.is_none() {
-        *slot = Some(Rc::new(RefCell::new(Value::dict(PyDict::default()))));
+        let dict = Value::dict(PyDict::default());
+        if is_method_wrapper_function(func) {
+            // CPython `sm_init` / `cm_init` run `functools_wraps`, copying
+            // these into the wrapper's own `__dict__` (issue #3816).
+            let annotations = func.wrapped_func.as_ref().map_or_else(
+                || func.annotations_value(),
+                |inner| inner.annotations_value(),
+            );
+            for (key, value) in [
+                ("__module__", func.module_value()),
+                ("__name__", Value::string(func.effective_name())),
+                ("__qualname__", Value::string(func.effective_qualname())),
+                ("__doc__", func.doc.borrow().clone()),
+                ("__annotations__", annotations),
+            ] {
+                let _ = dict.dict_insert(PyKey::str_from(key), value);
+            }
+        }
+        *slot = Some(Rc::new(RefCell::new(dict)));
     }
     Rc::clone(slot.as_ref().unwrap())
+}
+
+/// Whether `func` is an exact `staticmethod` / `classmethod` object.
+#[inline]
+fn is_method_wrapper_function(func: &UserFunction) -> bool {
+    matches!(
+        func.kind,
+        UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+    )
+}
+
+/// The `functools.wraps` names a staticmethod / classmethod keeps in its own
+/// `__dict__`.
+#[inline]
+fn is_method_wrapper_dict_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__module__" | "__name__" | "__qualname__" | "__doc__" | "__annotations__"
+    )
 }
 
 /// Handle attribute lookup on a bound method for attributes that are shared
@@ -275,6 +312,13 @@ fn bound_method_common_attr(
     function: &UserFunction,
     name: &str,
 ) -> Option<crate::error::Result<Value>> {
+    // A method bound from a classmethod forwards to the function it wraps
+    // (`method.__func__`), not to the classmethod object's own `__dict__`.
+    if is_method_wrapper_function(function)
+        && let Some(inner) = function.wrapped_func.as_ref()
+    {
+        return bound_method_common_attr(inner, name);
+    }
     match name {
         "__name__" => Some(Ok(Value::string(function.effective_name()))),
         "__qualname__" => Some(Ok(Value::string(function.effective_qualname()))),

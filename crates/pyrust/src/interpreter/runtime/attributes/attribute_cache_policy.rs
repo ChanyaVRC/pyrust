@@ -12,8 +12,7 @@ enum DescriptorCacheKind {
 fn descriptor_cache_kind(value: &Value) -> DescriptorCacheKind {
     if let Some(info) = pyrust_builtins::member_descriptor::as_member_descriptor_full(value) {
         DescriptorCacheKind::Slot(info.slot_id)
-    } else if pyrust_builtins::cached_property::with_cached_property(value, |_| ()).is_some()
-        || pyrust_builtins::property::with_property(value, |_| ()).is_some()
+    } else if pyrust_builtins::property::with_property(value, |_| ()).is_some()
         || pyrust_builtins::classmethod::as_class_method_any(value).is_some()
         || pyrust_builtins::classmethod::as_static_method_any(value).is_some()
     {

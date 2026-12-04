@@ -416,7 +416,14 @@ impl Value {
             name_overrides: RefCell::new(f.name_overrides.borrow().clone()),
             module: RefCell::new(f.module.borrow().clone()),
             doc: RefCell::new(f.doc.borrow().clone()),
-            attrs: RefCell::new(f.attrs.borrow().as_ref().map(Rc::clone)),
+            // A staticmethod / classmethod object owns its `__dict__` (issue
+            // #3816): it starts as the `functools.wraps` copies, filled in
+            // lazily on first access, never as the wrapped function's dict.
+            attrs: RefCell::new(if is_wrapper_kind {
+                None
+            } else {
+                f.attrs.borrow().as_ref().map(Rc::clone)
+            }),
             annotations: RefCell::new(f.annotations.borrow().clone()),
             // Carry over any per-object defaults override (#2395) so a
             // staticmethod/classmethod wrapper observes the same `__defaults__`

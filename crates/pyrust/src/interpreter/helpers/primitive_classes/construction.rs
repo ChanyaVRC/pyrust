@@ -502,6 +502,16 @@ fn builtin_type_instance_probe(obj: &Value) -> BuiltinTypeInstanceProbe {
         {
             BuiltinTypeInstanceProbe::Exact(BuiltinTypeClass::MemoryView)
         }
+        // Issue #3816: exact descriptor-type objects keep their native
+        // representations (tagged functions, super proxies, wrapper objects).
+        ValueKind::BuiltinObject { .. }
+        | ValueKind::UserFunction(_)
+        | ValueKind::SuperProxy { .. }
+        | ValueKind::SuperProxyClass { .. }
+        | ValueKind::SuperProxyUnbound { .. } => match exact_descriptor_type(obj) {
+            Some(kind) => BuiltinTypeInstanceProbe::Exact(kind),
+            None => BuiltinTypeInstanceProbe::FixedOther,
+        },
         _ => BuiltinTypeInstanceProbe::FixedOther,
     }
 }

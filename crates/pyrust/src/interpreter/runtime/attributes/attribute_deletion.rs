@@ -330,6 +330,9 @@ impl Interpreter {
                 }
             }
             _ => {
+                if let Some(result) = descriptor_type_field_store(&target, name, None) {
+                    return result;
+                }
                 let type_name = pyrust_core::error_type_name(&target);
                 let data_descriptor_owner = dict_view_mapping_descriptor_owner(&target, name);
                 // CPython distinguishes "attribute does not exist" from

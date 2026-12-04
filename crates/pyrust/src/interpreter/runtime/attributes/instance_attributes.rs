@@ -213,22 +213,11 @@ impl Interpreter {
         }
 
         // Step 3: Non-data descriptor or plain class attribute.
-        // `cached_property` and user-defined non-data descriptors
-        // (has __get__ but NOT __set__/__delete__) fire here;
+        // User-defined non-data descriptors (`functools.cached_property`
+        // included) have __get__ but NOT __set__/__delete__ and fire here;
         // regular UserFunction / BuiltinFunction attrs bind to the
         // instance as before.
         if let Some(value) = lookup_class_attr(&class, name) {
-            // cached_property: non-data descriptor with caching.
-            // Delegate to the single shared helper so `__set_name__` and
-            // `__slots__` / `__dict__` checks stay identical across attribute
-            // access, dunder slots, and explicit `__get__` calls (issue #2987).
-            if pyrust_builtins::cached_property::is_cached_property(&value) {
-                return eval_cached_property(
-                    self,
-                    &value,
-                    Value::py_instance(Rc::clone(&instance)),
-                );
-            }
             // General non-data descriptor: has __get__ but no __set__/__delete__.
             // Same AttributeError fallthrough to __getattr__ applies.
             if is_non_data_descriptor(&value) {
@@ -326,10 +315,14 @@ impl Interpreter {
                         // name (`__reduce_ex__ = enum.pickle_by_enum_name`)
                         // binds to its exact registration, like CPython's
                         // `method_descriptor.__get__`; re-resolving the
-                        // declared name on the receiver would miss it.
+                        // declared name on the receiver would miss it.  So
+                        // does a descriptor type's own method inherited by a
+                        // Python subclass (issue #3816), which keeps its
+                        // `method-wrapper` presentation.
                         if metadata.descriptor_owner_tag().is_none()
-                            && metadata.python_name() != name
                             && let ValueKind::BuiltinFunction(target) = value.kind()
+                            && (metadata.python_name() != name
+                                || is_descriptor_type_registry_name(target))
                         {
                             return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
                                 metadata.python_name(),

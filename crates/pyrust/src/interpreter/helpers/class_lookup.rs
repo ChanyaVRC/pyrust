@@ -4,11 +4,110 @@
 /// (`pyrust_module!`) registers its override as a `module.Class.method`
 /// builtin (two dots or more), whereas the builtin types' own slot wrappers
 /// are `type.method` (`object.__getattribute__`, `list_iterator.__getattribute__`).
+///
+/// `super.__getattribute__` is the one built-in slot that is not generic
+/// attribute access: a Python subclass of `super` (issue #3816) must resolve
+/// names through the proxied MRO first, so it counts as an override.
 pub(crate) fn is_custom_getattribute(value: &Value) -> bool {
     match value.kind() {
         ValueKind::UserFunction(_) => true,
-        ValueKind::BuiltinFunction(name) => name.matches('.').count() >= 2,
+        ValueKind::BuiltinFunction(name) => {
+            name.matches('.').count() >= 2 || name == "super.__getattribute__"
+        }
         _ => false,
+    }
+}
+
+/// The native methods a descriptor type's class dictionary binds after
+/// `__new__`, in CPython 3.12's `vars(type)` order (issue #3816).
+const fn descriptor_type_methods(kind: BuiltinTypeClass) -> &'static [&'static str] {
+    match kind {
+        BuiltinTypeClass::Property => &[
+            "__getattribute__",
+            "__get__",
+            "__set__",
+            "__delete__",
+            "__init__",
+            "getter",
+            "setter",
+            "deleter",
+            "__set_name__",
+        ],
+        BuiltinTypeClass::StaticMethod => &["__repr__", "__call__", "__get__", "__init__"],
+        BuiltinTypeClass::ClassMethod => &["__repr__", "__get__", "__init__"],
+        BuiltinTypeClass::Super => &["__repr__", "__getattribute__", "__get__", "__init__"],
+        _ => &[],
+    }
+}
+
+/// Append a descriptor type's member / getset fields and `__doc__` to its
+/// class dictionary (issue #3816).  The field descriptors are what a Python
+/// subclass instance resolves `fget`, `__func__`, `__thisclass__`, … through;
+/// each reads the instance's native backing.
+fn install_descriptor_type_fields(kind: BuiltinTypeClass, class: &Rc<RefCell<PyClass>>) {
+    use pyrust_builtins::native_field_descriptor::{NativeFieldKind, native_field_descriptor};
+    let owner_name = kind.class_name();
+    let member = |attr: &'static str, doc: Option<&'static str>| {
+        native_field_descriptor(NativeFieldKind::Member, attr, owner_name, class, doc)
+    };
+    let getset = |attr: &'static str| {
+        native_field_descriptor(NativeFieldKind::Getset, attr, owner_name, class, None)
+    };
+    let mut fields: Vec<(&'static str, Value)> = Vec::with_capacity(6);
+    match kind {
+        BuiltinTypeClass::Property => {
+            for attr in ["fget", "fset", "fdel", "__doc__"] {
+                fields.push((attr, member(attr, None)));
+            }
+            fields.push(("__isabstractmethod__", getset("__isabstractmethod__")));
+        }
+        BuiltinTypeClass::StaticMethod | BuiltinTypeClass::ClassMethod => {
+            for attr in ["__func__", "__wrapped__"] {
+                fields.push((attr, member(attr, None)));
+            }
+            fields.push(("__isabstractmethod__", getset("__isabstractmethod__")));
+            // Instances keep a real `__dict__`, which generic attribute
+            // access serves before any class descriptor; this entry is the
+            // introspection surface only.
+            fields.push((
+                "__dict__",
+                pyrust_builtins::numeric_attrs_descriptor::owned_getset_descriptor(
+                    "__dict__", owner_name, class, None,
+                ),
+            ));
+        }
+        BuiltinTypeClass::Super => {
+            fields.push((
+                "__thisclass__",
+                member("__thisclass__", Some("the class invoking super()")),
+            ));
+            fields.push((
+                "__self__",
+                member(
+                    "__self__",
+                    Some("the instance invoking super(); may be None"),
+                ),
+            ));
+            fields.push((
+                "__self_class__",
+                member(
+                    "__self_class__",
+                    Some("the type of the instance invoking super(); may be None"),
+                ),
+            ));
+        }
+        _ => {}
+    }
+    // `property.__doc__` is a member of the instance layout; the other three
+    // types store their docstring in the class dictionary itself.
+    if kind != BuiltinTypeClass::Property
+        && let Some(doc) = builtin_class_doc(owner_name)
+    {
+        fields.push(("__doc__", Value::string(doc)));
+    }
+    let mut borrowed = class.borrow_mut();
+    for (name, value) in fields {
+        borrowed.attrs.insert(name.to_string(), value);
     }
 }
 
@@ -453,7 +552,16 @@ pyrust_core::gil_local! {
             // non-subclassable, but still exposes its native `__new__` slot.
             let qualified = registered_builtin_method_name(name, "__new__");
             attrs.insert("__new__".to_string(), Value::builtin_function(qualified));
-            if kind == BuiltinTypeClass::MemoryView {
+            if kind.is_descriptor_type() {
+                // Issue #3816: CPython's slot wrappers and methods, in the
+                // order `vars(type)` lists them.  The member / getset fields
+                // need the finished class as their `__objclass__` and are
+                // appended below.
+                for method in descriptor_type_methods(kind) {
+                    let qualified = registered_builtin_method_name(name, method);
+                    attrs.insert(method.to_string(), Value::builtin_function(qualified));
+                }
+            } else if kind == BuiltinTypeClass::MemoryView {
                 for method in ["__buffer__", "__release_buffer__"] {
                     let qualified = registered_builtin_method_name(name, method);
                     attrs.insert(method.to_string(), Value::builtin_function(qualified));
@@ -498,6 +606,9 @@ pyrust_core::gil_local! {
             class.builtin_type_tag = Some(kind.tag());
             class.non_subclassable_name = kind.non_subclassable_name();
             let cls = Rc::new(RefCell::new(class));
+            if kind.is_descriptor_type() {
+                install_descriptor_type_fields(kind, &cls);
+            }
             obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
             cls
         })

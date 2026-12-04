@@ -12,12 +12,10 @@
 //   finds `__call__` on the class and invokes it with `self`
 //   prepended.
 //
-// - `cached_property` is a `BuiltinObject` (state lives in
-//   `pyrust-builtins/src/cached_property.rs`) because the descriptor
-//   protocol — `__get__` lookup from `Interpreter::get_attr` — runs
-//   before the user-class fallback.  Plugging into the same hook as
-//   `property` keeps the hot attribute-lookup path tight; see the runtime
-//   environment descriptor domain.
+// - `cached_property` is a real class too, like CPython's pure-Python one
+//   (issue #3816): instances keep `func` / `attrname` / `__doc__` in their
+//   `__dict__`, and as a non-data descriptor the cached value in the owner
+//   instance's `__dict__` shadows it after the first access.
 //
 // - `wraps(orig)` returns a `_wraps_partial` callable.  Calling it with
 //   the wrapper function mutates that wrapper in place — copying the
@@ -518,25 +516,38 @@ pyrust_module! {
         }
     }
 
-    /// CPython: functools.cached_property(func).
+    /// CPython: functools.cached_property(func) — a plain Python class in
+    /// CPython 3.12, so a real subclassable class here (issue #3816).
     /// Transforms a method into a property whose value is computed once
     /// per instance and stashed in the instance's `__dict__` so the
-    /// next access bypasses the descriptor.  Implemented as a
-    /// `BuiltinObject` (`pyrust_builtins::cached_property`) so the
-    /// descriptor dispatch shares the same hot path as `property` in
-    /// `env.rs::get_attr`.
+    /// next access bypasses the (non-data) descriptor.
     /// <https://docs.python.org/3/library/functools.html#functools.cached_property>
-    fn cached_property(args) -> Result<Value> {
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if args.len() != 1 {
-            return Err(PyError::named(
-                "TypeError",
-                format!("{FN_NAME}() takes exactly 1 argument"),
-            ));
+    class cached_property {
+        fn __init__(args) -> Result<Value> {
+            cached_property_init(_interp, args)
         }
-        let func = args[0].value.clone();
-        let _ = _interp;
-        Ok(pyrust_builtins::cached_property::cached_property(func))
+
+        fn __set_name__(args) -> Result<Value> {
+            cached_property_set_name(_interp, args)
+        }
+
+        fn __get__(args) -> Result<Value> {
+            cached_property_get(_interp, args)
+        }
+
+        /// `__class_getitem__ = classmethod(GenericAlias)`.
+        #[classmethod]
+        fn __class_getitem__(
+            #[positional_only] cls: PyValueRef<'_>,
+            #[positional_only] item: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let args = match item.0.kind() {
+                ValueKind::Tuple(_) => item.0.clone(),
+                _ => Value::tuple(vec![item.0.clone()]),
+            };
+            Ok(pyrust_builtins::generic_alias::generic_alias(cls.0.clone(), args))
+        }
     }
 
     /// CPython: functools.cache(user_function).
@@ -806,3 +817,4 @@ include!("functools/dynamic_factories.inc.rs");
 include!("functools/wrapper_metadata.inc.rs");
 include!("functools/cmp_to_key.inc.rs");
 include!("functools/total_ordering.inc.rs");
+include!("functools/cached_property.inc.rs");

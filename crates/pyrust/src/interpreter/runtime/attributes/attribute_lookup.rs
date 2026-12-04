@@ -89,6 +89,16 @@ impl Interpreter {
                 // A), so super() must walk D's full MRO rather than just B.base.
                 let instance_class = Rc::clone(&instance.borrow().class);
                 let Some(value) = super_instance_mro_lookup(&instance_class, &class, name)? else {
+                    // CPython `super_getattro` falls back to the super object's
+                    // own type (issue #3816): `super(B, b).__get__`, ...
+                    if is_descriptor_type_method(crate::interpreter::BuiltinTypeClass::Super, name)
+                    {
+                        return Ok(bind_descriptor_type_slot(
+                            target,
+                            crate::interpreter::BuiltinTypeClass::Super,
+                            name,
+                        ));
+                    }
                     return Err(pyrust_core::py_err!(
                         "AttributeError",
                         "'super' object has no attribute '{name}'"
@@ -307,6 +317,13 @@ impl Interpreter {
                         });
                     }
                 }
+                if is_descriptor_type_method(crate::interpreter::BuiltinTypeClass::Super, name) {
+                    return Ok(bind_descriptor_type_slot(
+                        target,
+                        crate::interpreter::BuiltinTypeClass::Super,
+                        name,
+                    ));
+                }
                 Err(pyrust_core::py_err!(
                     "AttributeError",
                     "'super' object has no attribute '{name}'"
@@ -319,10 +336,17 @@ impl Interpreter {
                 match name {
                     "__thisclass__" => Ok(Value::py_class(Rc::clone(class))),
                     "__self__" | "__self_class__" => Ok(Value::none()),
-                    "__get__" => Ok(pyrust_builtins::bound_method::bound_method(
-                        "super.__get__",
-                        target.clone(),
-                    )),
+                    _ if is_descriptor_type_method(
+                        crate::interpreter::BuiltinTypeClass::Super,
+                        name,
+                    ) =>
+                    {
+                        Ok(bind_descriptor_type_slot(
+                            target,
+                            crate::interpreter::BuiltinTypeClass::Super,
+                            name,
+                        ))
+                    }
                     _ => Err(pyrust_core::py_err!(
                         "AttributeError",
                         "'super' object has no attribute '{name}'"

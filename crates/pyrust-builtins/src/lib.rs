@@ -2,7 +2,6 @@ pub mod abc_marker;
 pub mod bound_method;
 pub mod bytearray;
 pub mod bytes;
-pub mod cached_property;
 pub mod cell;
 pub mod cjk;
 pub mod classmethod;
@@ -26,6 +25,7 @@ pub mod memoryview;
 pub mod method_signature;
 pub mod mutable_sequence;
 pub mod native_builtin_callable;
+pub mod native_field_descriptor;
 pub mod numeric_attrs_descriptor;
 pub mod ordered_mapping;
 pub mod primitive_class_attrs;
@@ -63,7 +63,6 @@ pub fn lookup_ops(type_name: &str) -> Option<&'static dyn pyrust_core::BuiltinTy
         dict_views::DICT_ITEMS_TYPE_NAME => Some(dict_views::DICT_ITEMS_OPS),
         deque_storage::TYPE_NAME => Some(deque_storage::DEQUE_STORAGE_OPS),
         property::TYPE_NAME => Some(property::PROPERTY_OPS),
-        cached_property::TYPE_NAME => Some(cached_property::CACHED_PROPERTY_OPS),
         cell::TYPE_NAME => Some(cell::CELL_OPS),
         bound_method::TYPE_NAME => Some(bound_method::BOUND_METHOD_OPS),
         instance_dict::TYPE_NAME => Some(instance_dict::INSTANCE_DICT_OPS),

@@ -16,6 +16,11 @@ pub(super) fn is_data_descriptor(val: &Value) -> bool {
     if pyrust_builtins::member_descriptor::as_member_descriptor(val).is_some() {
         return true;
     }
+    // Issue #3816: `property.fget`, `staticmethod.__func__`, … are member /
+    // getset descriptors over the native backing of a subclass instance.
+    if pyrust_builtins::native_field_descriptor::is_native_field_descriptor(val) {
+        return true;
+    }
     if let ValueKind::PyInstance(inst) = val.kind() {
         let class = Rc::clone(&inst.borrow().class);
         return lookup_class_attr(&class, "__set__").is_some()
@@ -49,11 +54,8 @@ pub(super) fn is_data_descriptor_with_get(val: &Value) -> bool {
 
 /// Returns `true` if `val` is a non-data descriptor: defines `__get__` on
 /// its type but NOT `__set__` or `__delete__`.  Non-data descriptors are
-/// checked after instance `__dict__` in CPython's lookup order.
-///
-/// `cached_property` is already handled before this path so we don't need
-/// to special-case it here — it would return `true` but is intercepted
-/// earlier.
+/// checked after instance `__dict__` in CPython's lookup order
+/// (`functools.cached_property` is one).
 fn is_non_data_descriptor(val: &Value) -> bool {
     // The one-argument `super(cls)` is an unbound super object whose type
     // defines `tp_descr_get` but no `__set__`/`__delete__` — a non-data
@@ -228,4 +230,292 @@ fn member_descriptor_get(
         ));
     }
     Ok(Value::none())
+}
+
+/// The callable a native `staticmethod` / `classmethod` value wraps
+/// (`__func__` / `__wrapped__`), or `None` for any other value (issue #3816).
+pub(crate) fn descriptor_wrapped_callable(backing: &Value) -> Option<Value> {
+    if let ValueKind::UserFunction(function) = backing.kind() {
+        if !matches!(
+            function.kind,
+            UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+        ) {
+            return None;
+        }
+        return Some(match function.wrapped_func.as_ref() {
+            Some(inner) => Value::user_function(Rc::clone(inner)),
+            None => Value::with_function_kind(Rc::clone(function), UserFunctionKind::Regular),
+        });
+    }
+    pyrust_builtins::classmethod::as_static_method_any(backing).or_else(|| {
+        pyrust_builtins::classmethod::with_class_method_any(backing, |state| state.wrapped.clone())
+    })
+}
+
+/// CPython `_PyObject_IsAbstract`: a missing `__isabstractmethod__` is false.
+pub(crate) fn callable_is_abstract(interp: &mut Interpreter, callable: &Value) -> Result<bool> {
+    if callable.is_none() {
+        return Ok(false);
+    }
+    match interp.get_attr(callable, "__isabstractmethod__") {
+        Ok(flag) => interp.truthy_value(&flag),
+        Err(error) if error.class_name_is("AttributeError") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read the field a descriptor type's member / getset descriptor exposes from
+/// an exact native `backing` value (issue #3816).  Each arm reads the native
+/// representation directly so no lookup re-enters the class dictionary.
+pub(crate) fn read_descriptor_type_field(
+    interp: &mut Interpreter,
+    backing: &Value,
+    kind: crate::interpreter::BuiltinTypeClass,
+    attr: &str,
+) -> Result<Value> {
+    use crate::interpreter::BuiltinTypeClass as K;
+    match kind {
+        // The property attribute path answers every field explicitly.
+        K::Property => interp.get_attr(backing, attr),
+        K::StaticMethod | K::ClassMethod => {
+            let callable = descriptor_wrapped_callable(backing).unwrap_or_else(Value::none);
+            if attr == "__isabstractmethod__" {
+                return callable_is_abstract(interp, &callable).map(Value::bool_);
+            }
+            Ok(callable)
+        }
+        K::Super => Ok(match (backing.kind(), attr) {
+            (ValueKind::SuperProxy { class, .. }, "__thisclass__")
+            | (ValueKind::SuperProxyClass { class, .. }, "__thisclass__")
+            | (ValueKind::SuperProxyUnbound { class }, "__thisclass__") => {
+                Value::py_class(Rc::clone(class))
+            }
+            (ValueKind::SuperProxy { instance, .. }, "__self__") => {
+                Value::py_instance(Rc::clone(instance))
+            }
+            (ValueKind::SuperProxy { instance, .. }, "__self_class__") => {
+                Value::py_class(Rc::clone(&instance.borrow().class))
+            }
+            (ValueKind::SuperProxyClass { obj_class, .. }, "__self__" | "__self_class__") => {
+                Value::py_class(Rc::clone(obj_class))
+            }
+            _ => Value::none(),
+        }),
+        _ => Err(PyError::runtime(format!(
+            "internal: {} has no native fields",
+            kind.class_name()
+        ))),
+    }
+}
+
+/// The descriptor type owning a native field descriptor.
+fn native_field_owner(
+    info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+) -> Result<crate::interpreter::BuiltinTypeClass> {
+    crate::interpreter::BuiltinTypeClass::from_class_name(info.owner_name).ok_or_else(|| {
+        PyError::runtime(format!(
+            "internal: unknown native field owner '{}'",
+            info.owner_name
+        ))
+    })
+}
+
+fn native_field_wrong_receiver(
+    info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+    instance: &Value,
+) -> PyError {
+    let actual = value_type_name_str(instance);
+    pyrust_core::type_err!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        info.attr_name,
+        info.owner_name,
+        actual
+    )
+}
+
+/// Whether `instance` is a Python subclass instance of `kind` (whatever its
+/// initialisation state).
+fn is_descriptor_subclass_instance(
+    instance: &Value,
+    kind: crate::interpreter::BuiltinTypeClass,
+) -> bool {
+    match instance.kind() {
+        ValueKind::PyInstance(inst) => {
+            let class = Rc::clone(&inst.borrow().class);
+            class_is_subclass_of(&class, &kind.singleton())
+        }
+        _ => false,
+    }
+}
+
+/// `member.__get__(instance)` / `getset.__get__(instance)` for a descriptor
+/// type's native field (issue #3816).
+pub(crate) fn native_field_get(
+    interp: &mut Interpreter,
+    info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+    instance: &Value,
+) -> Result<Value> {
+    let kind = native_field_owner(info)?;
+    if let Some(backing) = crate::interpreter::descriptor_type_backing(instance, kind) {
+        return read_descriptor_type_field(interp, &backing, kind, info.attr_name);
+    }
+    if is_descriptor_subclass_instance(instance, kind) {
+        // An instance whose `__init__` never ran reads CPython's NULL fields.
+        return Ok(match info.kind {
+            pyrust_builtins::native_field_descriptor::NativeFieldKind::Member => Value::none(),
+            pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset => {
+                Value::bool_(false)
+            }
+        });
+    }
+    Err(native_field_wrong_receiver(info, instance))
+}
+
+/// `__set__` (`value` is `Some`) / `__delete__` (`None`) of a descriptor
+/// type's native field.  Only `property.__doc__` is writable.
+pub(crate) fn native_field_store(
+    info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+    instance: &Value,
+    value: Option<Value>,
+) -> Result<()> {
+    use pyrust_builtins::native_field_descriptor::NativeFieldKind;
+    let kind = native_field_owner(info)?;
+    let backing = crate::interpreter::descriptor_type_backing(instance, kind);
+    if backing.is_none() && !is_descriptor_subclass_instance(instance, kind) {
+        return Err(native_field_wrong_receiver(info, instance));
+    }
+    match info.kind {
+        NativeFieldKind::Member
+            if kind == crate::interpreter::BuiltinTypeClass::Property
+                && info.attr_name == "__doc__" =>
+        {
+            if let Some(backing) = backing {
+                let doc = value.unwrap_or_else(Value::none);
+                pyrust_builtins::property::with_property_mut(&backing, |state| {
+                    state.doc = Some(doc);
+                });
+            }
+            Ok(())
+        }
+        NativeFieldKind::Member => {
+            Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+        }
+        NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+            "AttributeError",
+            "attribute '{}' of '{}' objects is not writable",
+            info.attr_name,
+            info.owner_name
+        )),
+    }
+}
+
+impl Interpreter {
+    /// `__get__` / `__set__` / `__delete__` called on a descriptor type's
+    /// native member / getset descriptor (CPython `wrap_descr_get`,
+    /// `wrap_descr_set`, `wrap_descr_delete`).
+    pub(crate) fn native_field_protocol_call(
+        &mut self,
+        descriptor: &Value,
+        info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+        method: &str,
+        args: &[Value],
+        has_kw: bool,
+    ) -> Result<Value> {
+        if has_kw {
+            return Err(pyrust_core::type_err!(
+                "wrapper {method}() takes no keyword arguments"
+            ));
+        }
+        match method {
+            "__get__" => {
+                if args.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        " expected at least 1 argument, got 0"
+                    ));
+                }
+                if args.len() > 2 {
+                    return Err(pyrust_core::type_err!(
+                        " expected at most 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                if args[0].is_none() {
+                    if args.get(1).is_none_or(Value::is_none) {
+                        return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+                    }
+                    return Ok(descriptor.clone());
+                }
+                native_field_get(self, info, &args[0])
+            }
+            "__set__" => {
+                if args.len() != 2 {
+                    return Err(pyrust_core::type_err!(
+                        " expected 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                native_field_store(info, &args[0], Some(args[1].clone()))?;
+                Ok(Value::none())
+            }
+            _ => {
+                if args.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                native_field_store(info, &args[0], None)?;
+                Ok(Value::none())
+            }
+        }
+    }
+}
+
+impl Interpreter {
+    /// Members of a `staticmethod` / `classmethod` wrapping a non-function
+    /// callable (`staticmethod(len)`), issue #3816.  `None` for every other
+    /// value or name.
+    pub(crate) fn method_wrapper_any_attribute(
+        &mut self,
+        target: &Value,
+        name: &str,
+    ) -> Result<Option<Value>> {
+        use crate::interpreter::BuiltinTypeClass as K;
+        let kind = match crate::interpreter::descriptor_type_of_builtin_object(target) {
+            Some(kind @ (K::StaticMethod | K::ClassMethod)) => kind,
+            _ => return Ok(None),
+        };
+        let Some(callable) = descriptor_wrapped_callable(target) else {
+            return Ok(None);
+        };
+        match name {
+            "__func__" | "__wrapped__" => Ok(Some(callable)),
+            "__isabstractmethod__" => {
+                callable_is_abstract(self, &callable).map(|flag| Some(Value::bool_(flag)))
+            }
+            // `functools.wraps` copies, read through to the callable.
+            "__module__" | "__name__" | "__qualname__" | "__doc__" | "__annotations__" => {
+                self.get_attr(&callable, name).map(Some)
+            }
+            _ if is_descriptor_type_method(kind, name) => {
+                Ok(Some(bind_descriptor_type_slot(target, kind, name)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// `obj.name = value` / `del obj.name` on an exact native `property` /
+/// `super` / `staticmethod` / `classmethod` value whose type declares `name`
+/// as a member or getset (issue #3816).  `None` when the type has no such
+/// field, so the caller's generic error path applies.
+pub(crate) fn descriptor_type_field_store(
+    target: &Value,
+    name: &str,
+    value: Option<Value>,
+) -> Option<Result<()>> {
+    let kind = crate::interpreter::exact_descriptor_type(target)?;
+    let field = kind.singleton().borrow().attrs.get(name).cloned()?;
+    let info = pyrust_builtins::native_field_descriptor::as_native_field_descriptor(&field)?;
+    Some(native_field_store(info, target, value))
 }

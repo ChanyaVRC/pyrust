@@ -16,7 +16,7 @@
 /// A name that a builtin family also registers as a constructor function keeps
 /// that function's position in the namespace; the rest follow the constants in
 /// this order.
-const BUILTIN_TYPE_NAMES: [&str; 22] = [
+const BUILTIN_TYPE_NAMES: [&str; 26] = [
     "bool",
     "bytearray",
     "bytes",
@@ -39,6 +39,11 @@ const BUILTIN_TYPE_NAMES: [&str; 22] = [
     "zip",
     "type",
     "object",
+    // Issue #3816: the descriptor types are real classes too.
+    "property",
+    "staticmethod",
+    "classmethod",
+    "super",
 ];
 
 /// Eagerly stored slots: flat functions that are not constructors, plus the
@@ -105,6 +110,7 @@ fn visit_startup_namespace(visit: &mut dyn FnMut(&'static str, BuiltinsSlot)) {
     exception_protocols::for_each_function_export(&mut family_export);
     importing::for_each_function_export(&mut family_export);
     typing_protocols::for_each_function_export(&mut family_export);
+    descriptor_types::for_each_function_export(&mut family_export);
 
     // These objects are namespace data, not callable registry entries.  They
     // are part of the module at construction time so every builtins provider

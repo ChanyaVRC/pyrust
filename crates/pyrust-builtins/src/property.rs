@@ -49,7 +49,8 @@ impl BuiltinTypeOps for PropertyOps {
         if borrow_state(state).is_some_and(|s| s.partial_slot.is_some()) {
             "<property accessor partial>".to_string()
         } else {
-            "<property object>".to_string()
+            // `object.__repr__`: the state cell is the object identity.
+            format!("<property object at 0x{:x}>", Rc::as_ptr(state) as i64)
         }
     }
 
@@ -205,6 +206,48 @@ pub fn set_property_name(value: &Value, name: &str) {
 /// no `Rc::clone` calls on the accessor slots.
 pub fn property_partial_slot(value: &Value) -> Option<Option<u8>> {
     with_property(value, |s| s.partial_slot)
+}
+
+/// Run `f` with a mutable borrow of a full (non-partial) property's state.
+/// Returns `None` when `value` is not such a property.
+pub fn with_property_mut<R>(value: &Value, f: impl FnOnce(&mut PropertyState) -> R) -> Option<R> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<PropertyOps>(ops) {
+        return None;
+    }
+    let mut borrow = state.borrow_mut();
+    let s = borrow.downcast_mut::<PropertyState>()?;
+    if s.partial_slot.is_some() {
+        return None;
+    }
+    Some(f(s))
+}
+
+/// CPython `property.__init__` on an existing object (issue #3816): replace
+/// the three accessors and the explicit doc in place.  The recorded
+/// `__set_name__` name survives, exactly like CPython's `property_init_impl`.
+/// Returns `false` when `value` is not a full property.
+pub fn reinit_property(
+    value: &Value,
+    fget: Value,
+    fset: Value,
+    fdel: Value,
+    doc: Option<Value>,
+) -> bool {
+    with_property_mut(value, |s| {
+        s.fget = Rc::new(fget);
+        s.fset = Rc::new(fset);
+        s.fdel = Rc::new(fdel);
+        s.doc = doc;
+    })
+    .is_some()
+}
+
+/// Record the `__set_name__` name object on a full property (issue #3816).
+pub fn set_property_name_value(value: &Value, name: Option<Value>) -> bool {
+    with_property_mut(value, |s| s.name = name).is_some()
 }
 
 fn borrow_state(state: &BuiltinState) -> Option<std::cell::Ref<'_, PropertyState>> {

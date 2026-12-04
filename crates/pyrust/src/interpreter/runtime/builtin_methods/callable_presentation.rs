@@ -115,6 +115,23 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     ) {
         return None;
     }
+    // Issue #3816: the descriptor types own these slots
+    // (`<slot wrapper '__get__' of 'property' objects>`).
+    if matches!(
+        type_name,
+        "property" | "staticmethod" | "classmethod" | "super"
+    ) && matches!(
+        dunder,
+        "__get__"
+            | "__set__"
+            | "__delete__"
+            | "__init__"
+            | "__getattribute__"
+            | "__repr__"
+            | "__call__"
+    ) {
+        return Some((type_name, dunder));
+    }
     // Issue #2399: `range` owns `__hash__`/`__bool__`/`__repr__` as its own slot
     // wrappers (`<slot wrapper '__repr__' of 'range' objects>`), unlike the other
     // primitives where these are inherited from `object` or synthesised via the
@@ -251,6 +268,11 @@ fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
     // `range` is not in `PRIMITIVE_TYPE_NAMES` (it is a VM-native type), so the
     // guard below would otherwise reject it.
     if (type_name, method) == ("range", "__reversed__") {
+        return Some((type_name, method));
+    }
+    // Issue #3816: `<method 'setter' of 'property' objects>`.
+    if type_name == "property" && matches!(method, "getter" | "setter" | "deleter" | "__set_name__")
+    {
         return Some((type_name, method));
     }
     // Issue #2433: `object.__reduce__`/`__reduce_ex__`/`__sizeof__`/`__dir__`/
