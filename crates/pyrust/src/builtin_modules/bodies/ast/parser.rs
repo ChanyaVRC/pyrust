@@ -507,6 +507,68 @@ impl<'a> AstParser<'a> {
         }
     }
 
+    /// CPython's `CHECK_VERSION` failure (`ast.parse(..., feature_version=...)`).
+    ///
+    /// `feature_version` is a parse-time gate: the PEG action raises
+    /// `"<what> only supported in Python 3.<min> and greater"` at the furthest
+    /// token it has fetched.  That is the token right after the construct when
+    /// the rule peeked at a lookahead (`at_prev == false`), or the construct's
+    /// own last token when the rule ended without one (`at_prev == true`).
+    fn version_err(&self, what: &str, min_minor: u32, at_prev: bool) -> AstSyntaxError {
+        let idx = if at_prev {
+            self.pos.saturating_sub(1)
+        } else {
+            self.pos
+        }
+        .min(self.tokens.len() - 1);
+        let t = &self.tokens[idx];
+        let msg = format!("{what} only supported in Python 3.{min_minor} and greater");
+        if matches!(t.exact_type, TOK_DEDENT | TOK_ENDMARKER) {
+            // Virtual tokens carry no column: CPython reports the tokenizer
+            // cursor instead (indentation of the next line, or the end of the
+            // last physical line at EOF) with an unknown end offset.
+            let mut j = idx;
+            while self.tokens[j].exact_type == TOK_DEDENT && j + 1 < self.tokens.len() {
+                j += 1;
+            }
+            let next = &self.tokens[j];
+            let (lineno, offset) = if next.exact_type == TOK_ENDMARKER {
+                let mut count = 0u32;
+                let mut last = "";
+                for piece in self.source.split_inclusive('\n') {
+                    count += 1;
+                    last = piece;
+                }
+                let chars = last.chars().count() as u32 + u32::from(!last.ends_with('\n'));
+                (count.max(1), chars)
+            } else {
+                (next.start_line.max(1), next.start_col)
+            };
+            return AstSyntaxError {
+                kind: "SyntaxError",
+                msg,
+                lineno,
+                offset,
+                text: source_line_at(self.source, lineno),
+                end_lineno: lineno,
+                end_offset: u32::MAX,
+            };
+        }
+        AstSyntaxError {
+            kind: "SyntaxError",
+            msg,
+            lineno: t.start_line.max(1),
+            offset: t.start_col + 1,
+            text: if t.line.is_empty() {
+                source_line_at(self.source, t.start_line)
+            } else {
+                t.line.clone()
+            },
+            end_lineno: t.end_line.max(1),
+            end_offset: t.end_col + 1,
+        }
+    }
+
     fn err_at_span(&self, span: Span, msg: &str) -> AstSyntaxError {
         AstSyntaxError {
             kind: "SyntaxError",
@@ -611,7 +673,7 @@ impl<'a> AstParser<'a> {
                 self.peek(1).tok_type == TOK_NAME
                     && matches!(self.peek(1).string.as_str(), "def" | "for" | "with")
             }
-            "match" => self.feature_minor >= 10 && self.looks_like_match_stmt(),
+            "match" => self.looks_like_match_stmt(),
             _ => false,
         }
     }
@@ -655,7 +717,7 @@ impl<'a> AstParser<'a> {
     }
 
     fn looks_like_type_alias(&self) -> bool {
-        if self.feature_minor < 12 || !self.is_kw("type") {
+        if !self.is_kw("type") {
             return false;
         }
         let next = self.peek(1);
@@ -1029,6 +1091,9 @@ impl<'a> AstParser<'a> {
         };
         self.expect_exact(TOK_EQUAL, "'='")?;
         let val = self.parse_expr()?;
+        if self.feature_minor < 12 {
+            return Err(self.version_err("Type statement is", 12, false));
+        }
         let sp = start.merge(val.span);
         Ok(ParsedStmt {
             node: self.classes.make(
@@ -1045,9 +1110,6 @@ impl<'a> AstParser<'a> {
     }
 
     fn parse_type_params(&mut self) -> Result<Vec<Value>, AstSyntaxError> {
-        if self.feature_minor < 12 {
-            return Err(self.err_here("invalid syntax"));
-        }
         self.expect_exact(TOK_LSQB, "'['")?;
         let mut params = Vec::new();
         while !self.is_exact(TOK_RSQB) {
@@ -1096,6 +1158,9 @@ impl<'a> AstParser<'a> {
             return Err(self.err_here("invalid syntax"));
         }
         self.expect_exact(TOK_RSQB, "']'")?;
+        if self.feature_minor < 12 {
+            return Err(self.version_err("Type parameter lists are", 12, true));
+        }
         Ok(params)
     }
 
@@ -1120,6 +1185,17 @@ impl<'a> AstParser<'a> {
             } else {
                 (Value::none(), ann.span)
             };
+            if self.feature_minor < 6 {
+                return Err(self.version_err(
+                    if is_simple {
+                        "Variable annotation syntax is"
+                    } else {
+                        "Variable annotations syntax is"
+                    },
+                    6,
+                    false,
+                ));
+            }
             let sp = first.span.merge(end_sp);
             let target = self.convert_target_ctx(first, "Store")?;
             return Ok(ParsedStmt {
@@ -1147,7 +1223,11 @@ impl<'a> AstParser<'a> {
                     self.err_at_span(first.span, "illegal expression for augmented assignment")
                 );
             }
+            let is_matmul_assign = self.is_exact(TOK_ATEQUAL);
             self.bump();
+            if is_matmul_assign && self.feature_minor < 5 {
+                return Err(self.version_err("The '@' operator is", 5, true));
+            }
             let rhs = self.parse_yield_or_star_tuple()?;
             let sp = first.span.merge(rhs.span);
             let target = self.convert_target_ctx(first, "Store")?;
@@ -1223,7 +1303,7 @@ impl<'a> AstParser<'a> {
         let mut decorators = Vec::new();
         while self.is_exact(TOK_AT) {
             self.bump();
-            let dec = self.parse_expr()?;
+            let dec = self.parse_named_expr()?;
             self.expect_exact(TOK_NEWLINE, "newline")?;
             self.skip_newlines();
             decorators.push(dec.node);
@@ -1307,6 +1387,9 @@ impl<'a> AstParser<'a> {
                 }
             }
         }
+        if is_async && self.feature_minor < 5 {
+            return Err(self.version_err("Async functions are", 5, true));
+        }
         let body: Vec<Value> = body_stmts.into_iter().map(|s| s.node).collect();
         let sp = start.merge(end_sp);
         let cls = if is_async {
@@ -1374,7 +1457,7 @@ impl<'a> AstParser<'a> {
                         tok.string
                     )));
                 }
-                let (arg_node, _) = self.finish_arg(tok, allow_annotations)?;
+                let (arg_node, _) = self.finish_arg(tok, allow_annotations, false)?;
                 kwarg = arg_node;
                 seen_kwarg = true;
             } else if self.is_exact(TOK_STAR) {
@@ -1391,7 +1474,8 @@ impl<'a> AstParser<'a> {
                             tok.string
                         )));
                     }
-                    let (arg_node, _) = self.finish_arg(tok, allow_annotations)?;
+                    // PEP 646: `*args: *Ts` accepts a starred annotation.
+                    let (arg_node, _) = self.finish_arg(tok, allow_annotations, true)?;
                     vararg = arg_node;
                 } else {
                     bare_star_pending = true;
@@ -1404,7 +1488,7 @@ impl<'a> AstParser<'a> {
                         tok.string
                     )));
                 }
-                let (arg_node, _) = self.finish_arg(tok, allow_annotations)?;
+                let (arg_node, _) = self.finish_arg(tok, allow_annotations, false)?;
                 let default_opt = if self.is_exact(TOK_EQUAL) {
                     self.bump();
                     Some(self.parse_expr()?.node)
@@ -1439,6 +1523,9 @@ impl<'a> AstParser<'a> {
         if bare_star_pending {
             return Err(self.err_here("named arguments must follow bare *"));
         }
+        if seen_slash && self.feature_minor < 8 {
+            return Err(self.version_err("Positional-only parameters are", 8, false));
+        }
 
         Ok(self.classes.make(
             "arguments",
@@ -1459,11 +1546,16 @@ impl<'a> AstParser<'a> {
         &mut self,
         tok: LexToken,
         allow_annotation: bool,
+        star_annotation: bool,
     ) -> Result<(Value, Span), AstSyntaxError> {
         let start = Span::from_tok(&tok);
         let (ann, end_sp) = if allow_annotation && self.is_exact(TOK_COLON) {
             self.bump();
-            let e = self.parse_expr()?;
+            let e = if star_annotation && self.is_exact(TOK_STAR) {
+                self.parse_star_or_expr()?
+            } else {
+                self.parse_expr()?
+            };
             (e.node, e.span)
         } else {
             (Value::none(), start)
@@ -1520,7 +1612,7 @@ impl<'a> AstParser<'a> {
 
     fn parse_if(&mut self) -> Result<ParsedStmt, AstSyntaxError> {
         let start = Span::from_tok(&self.bump()); // `if` or `elif`
-        let test = self.parse_expr()?;
+        let test = self.parse_named_expr()?;
         self.expect_exact(TOK_COLON, "':'")?;
         let (body_stmts, mut end_sp) = self.parse_suite()?;
         let body: Vec<Value> = body_stmts.into_iter().map(|s| s.node).collect();
@@ -1554,7 +1646,7 @@ impl<'a> AstParser<'a> {
 
     fn parse_while(&mut self) -> Result<ParsedStmt, AstSyntaxError> {
         let start = Span::from_tok(&self.bump()); // while
-        let test = self.parse_expr()?;
+        let test = self.parse_named_expr()?;
         self.expect_exact(TOK_COLON, "':'")?;
         let (body_stmts, mut end_sp) = self.parse_suite()?;
         let body: Vec<Value> = body_stmts.into_iter().map(|s| s.node).collect();
@@ -1607,6 +1699,9 @@ impl<'a> AstParser<'a> {
         } else {
             Vec::new()
         };
+        if is_async && self.feature_minor < 5 {
+            return Err(self.version_err("Async for loops are", 5, false));
+        }
         let sp = start.merge(end_sp);
         let cls = if is_async { "AsyncFor" } else { "For" };
         Ok(ParsedStmt {
@@ -1719,6 +1814,9 @@ impl<'a> AstParser<'a> {
         let colon = self.expect_exact(TOK_COLON, "':'")?;
         let tc = self.take_type_comment(colon.start_line);
         let (body_stmts, end_sp) = self.parse_suite()?;
+        if is_async && self.feature_minor < 5 {
+            return Err(self.version_err("Async with statements are", 5, true));
+        }
         let body: Vec<Value> = body_stmts.into_iter().map(|s| s.node).collect();
         let sp = start.merge(end_sp);
         let cls = if is_async { "AsyncWith" } else { "With" };
@@ -1756,6 +1854,8 @@ impl<'a> AstParser<'a> {
                     depth = depth.saturating_sub(1);
                 }
                 TOK_COMMA if depth == 0 => saw_as_or_comma = true,
+                // `with (a := b, c):` is one tuple expression, not with-items.
+                TOK_COLONEQUAL if depth == 0 => return false,
                 TOK_NAME if depth == 0 && self.tokens[i].string == "as" => saw_as_or_comma = true,
                 TOK_ENDMARKER => return false,
                 _ => {}
@@ -1794,9 +1894,6 @@ impl<'a> AstParser<'a> {
         while self.is_kw("except") {
             let h_start = Span::from_tok(&self.bump());
             let is_star = if self.is_exact(TOK_STAR) {
-                if self.feature_minor < 11 {
-                    return Err(self.err_here("invalid syntax"));
-                }
                 self.bump();
                 true
             } else {
@@ -1878,6 +1975,9 @@ impl<'a> AstParser<'a> {
             return Err(self.err_here("expected 'except' or 'finally' block"));
         }
 
+        if is_star_mode == Some(true) && self.feature_minor < 11 {
+            return Err(self.version_err("Exception groups are", 11, false));
+        }
         let sp = start.merge(end_sp);
         let cls = if is_star_mode == Some(true) {
             "TryStar"
@@ -1949,6 +2049,9 @@ impl<'a> AstParser<'a> {
             return Err(self.err_here("expected 'case' block"));
         }
         self.expect_exact(TOK_DEDENT, "dedent")?;
+        if self.feature_minor < 10 {
+            return Err(self.version_err("Pattern matching is", 10, true));
+        }
         let sp = start.merge(end_sp);
         Ok(ParsedStmt {
             node: self.classes.make(
@@ -2614,9 +2717,6 @@ impl<'a> AstParser<'a> {
     fn parse_named_expr(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
         let expr = self.parse_expr()?;
         if self.is_exact(TOK_COLONEQUAL) {
-            if self.feature_minor < 8 {
-                return Err(self.err_here("invalid syntax"));
-            }
             if expr.kind != ExprTag::Name || expr.parenthesized {
                 return Err(self.err_at_span(
                     expr.span,
@@ -2625,6 +2725,9 @@ impl<'a> AstParser<'a> {
             }
             self.bump();
             let rhs = self.parse_expr()?;
+            if self.feature_minor < 8 {
+                return Err(self.version_err("Assignment expressions are", 8, false));
+            }
             let sp = expr.span.merge(rhs.span);
             let target = self.convert_target_ctx(expr, "Store")?;
             return Ok(ParsedExpr {
@@ -2935,6 +3038,9 @@ impl<'a> AstParser<'a> {
             };
             self.bump();
             let right = self.parse_factor()?;
+            if op == "MatMult" && self.feature_minor < 5 {
+                return Err(self.version_err("The '@' operator is", 5, false));
+            }
             left = self.make_binop(left, op, right);
         }
         Ok(left)
@@ -3000,6 +3106,9 @@ impl<'a> AstParser<'a> {
         if self.is_kw("await") {
             let start = Span::from_tok(&self.bump());
             let val = self.parse_primary()?;
+            if self.feature_minor < 5 {
+                return Err(self.version_err("Await expressions are", 5, false));
+            }
             let sp = start.merge(val.span);
             return Ok(ParsedExpr {
                 node: self.classes.make("Await", &[("value", val.node)], Some(sp)),
@@ -3164,7 +3273,26 @@ impl<'a> AstParser<'a> {
     fn parse_slices(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
         let first = self.parse_slice_item()?;
         if !self.is_exact(TOK_COMMA) {
-            return Ok(first);
+            if first.kind != ExprTag::Starred {
+                return Ok(first);
+            }
+            // PEP 646: a lone `a[*b]` is a one-element tuple in CPython's AST
+            // (`slices: ','.(slice | starred_expression)+ [',']` builds a Tuple
+            // whenever a starred item is present), spanning just the item.
+            let sp = first.span;
+            return Ok(ParsedExpr {
+                node: self.classes.make(
+                    "Tuple",
+                    &[
+                        ("elts", Value::list(vec![first.node])),
+                        ("ctx", self.classes.singleton("Load")),
+                    ],
+                    Some(sp),
+                ),
+                span: sp,
+                parenthesized: false,
+                kind: ExprTag::Tuple,
+            });
         }
         let start = first.span;
         let mut elts = vec![first.node];
@@ -3328,6 +3456,9 @@ impl<'a> AstParser<'a> {
     fn parse_number_constant(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
         let tok = self.bump();
         let sp = Span::from_tok(&tok);
+        if self.feature_minor < 6 && tok.string.contains('_') {
+            return Err(self.version_err("Underscores in numeric literals are", 6, true));
+        }
         let val = decode_number(&tok.string).map_err(|msg| self.err_at_span(sp, &msg))?;
         Ok(ParsedExpr {
             node: self.classes.make(
@@ -4046,6 +4177,9 @@ impl<'a> AstParser<'a> {
                 let cond = self.parse_or()?;
                 end_sp = cond.span;
                 ifs.push(cond.node);
+            }
+            if is_async == 1 && self.feature_minor < 6 {
+                return Err(self.version_err("Async comprehensions are", 6, false));
             }
             gens.push(self.classes.make(
                 "comprehension",

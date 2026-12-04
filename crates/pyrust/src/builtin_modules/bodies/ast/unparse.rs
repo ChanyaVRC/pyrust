@@ -87,18 +87,40 @@ fn list_items(interp: &mut Interpreter, val: &Value) -> Result<Vec<Value>> {
     interp.collect_iterable(val)
 }
 
+pyrust_core::gil_local! {
+    /// `compile(ast_object)` reads a tree CPython's `PyAST_obj2mod` accepted:
+    /// absent sequences are empty and absent optional fields are `None`.
+    static LENIENT_MISSING_FIELDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `node.<attr>`; while compiling an AST object a missing sequence/optional
+/// field reads as its CPython default instead of raising `AttributeError`.
+fn uattr(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<Value> {
+    if !LENIENT_MISSING_FIELDS.with(std::cell::Cell::get) {
+        return interp.get_attr(node, attr);
+    }
+    if let Some(value) = try_getattr(interp, node, attr)? {
+        return Ok(value);
+    }
+    match super::validate::missing_default(node, attr) {
+        Some(super::validate::MissingDefault::None) => Ok(Value::none()),
+        Some(super::validate::MissingDefault::EmptyList) => Ok(Value::list(Vec::new())),
+        None => interp.get_attr(node, attr),
+    }
+}
+
 fn attr_list(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<Vec<Value>> {
-    let val = interp.get_attr(node, attr)?;
+    let val = uattr(interp, node, attr)?;
     list_items(interp, &val)
 }
 
 fn attr_truthy(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<bool> {
-    let val = interp.get_attr(node, attr)?;
+    let val = uattr(interp, node, attr)?;
     interp.truthy_value(&val)
 }
 
 fn str_attr(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<String> {
-    let v = interp.get_attr(node, attr)?;
+    let v = uattr(interp, node, attr)?;
     if is_str_or_str_subclass(&v) {
         return Ok(extract_str_value(&v));
     }
@@ -417,7 +439,7 @@ impl Unparser {
         {
             return Ok(None);
         }
-        let body = interp.get_attr(node, "body")?;
+        let body = uattr(interp, node, "body")?;
         let items = list_items(interp, &body)?;
         let Some(first) = items.first() else {
             return Ok(None);
@@ -425,9 +447,9 @@ impl Unparser {
         if !state.is_instance_of(first, "Expr") {
             return Ok(None);
         }
-        let val_node = interp.get_attr(first, "value")?;
+        let val_node = uattr(interp, first, "value")?;
         if state.is_instance_of(&val_node, "Constant") {
-            let v = interp.get_attr(&val_node, "value")?;
+            let v = uattr(interp, &val_node, "value")?;
             if is_str_or_str_subclass(&v) {
                 return Ok(Some(val_node));
             }
@@ -454,7 +476,7 @@ impl Unparser {
         {
             self.write("u");
         }
-        let val = interp.get_attr(doc_node, "value")?;
+        let val = uattr(interp, doc_node, "value")?;
         let text = extract_str_value(&val);
         self.write_str_avoiding_backslashes(interp, &text, MULTI_QUOTES)
     }
@@ -465,7 +487,7 @@ impl Unparser {
         state: &AstState,
         node: &Value,
     ) -> Result<()> {
-        let body = interp.get_attr(node, "body")?;
+        let body = uattr(interp, node, "body")?;
         let items = list_items(interp, &body)?;
         if let Some(doc) = self.get_raw_docstring(interp, state, node)? {
             self.write_docstring(interp, &doc)?;
@@ -571,10 +593,10 @@ impl Unparser {
         self.fill(&format!("{fill_suffix} {name}"));
         self.type_params_helper(interp, state, node)?;
         self.write("(");
-        let args = interp.get_attr(node, "args")?;
+        let args = uattr(interp, node, "args")?;
         self.traverse_node(interp, state, &args)?;
         self.write(")");
-        let returns = interp.get_attr(node, "returns")?;
+        let returns = uattr(interp, node, "returns")?;
         if is_truthy_node(interp, &returns)? {
             self.write(" -> ");
             self.traverse_node(interp, state, &returns)?;
@@ -593,11 +615,11 @@ impl Unparser {
         node: &Value,
     ) -> Result<()> {
         self.fill(prefix);
-        let target = interp.get_attr(node, "target")?;
+        let target = uattr(interp, node, "target")?;
         self.set_precedence(Prec::Tuple, &target);
         self.traverse_node(interp, state, &target)?;
         self.write(" in ");
-        let iter_node = interp.get_attr(node, "iter")?;
+        let iter_node = uattr(interp, node, "iter")?;
         self.traverse_node(interp, state, &iter_node)?;
         let tc = self.get_type_comment(interp, node)?;
         let body = attr_list(interp, node, "body")?;
@@ -651,7 +673,7 @@ impl Unparser {
             return Ok(());
         }
         if state.is_instance_of(node, "Constant") {
-            let v = interp.get_attr(node, "value")?;
+            let v = uattr(interp, node, "value")?;
             if is_str_or_str_subclass(&v) {
                 let mut text = extract_str_value(&v).replace('{', "{{").replace('}', "}}");
                 if is_format_spec {
@@ -682,7 +704,7 @@ impl Unparser {
         node: &Value,
     ) -> Result<()> {
         self.write("{");
-        let inner_node = interp.get_attr(node, "value")?;
+        let inner_node = uattr(interp, node, "value")?;
         let mut inner_unparser = Unparser::new(false);
         inner_unparser.set_precedence(Prec::Test.next(), &inner_node);
         let expr = inner_unparser.visit(interp, &inner_node)?;
@@ -690,14 +712,14 @@ impl Unparser {
             self.write(" ");
         }
         self.write(expr);
-        let conv = interp.get_attr(node, "conversion")?.as_int().unwrap_or(-1);
+        let conv = uattr(interp, node, "conversion")?.as_int().unwrap_or(-1);
         if conv != -1
             && let Ok(code) = u32::try_from(conv)
             && let Some(ch) = char::from_u32(code)
         {
             self.write(format!("!{ch}"));
         }
-        let format_spec = interp.get_attr(node, "format_spec")?;
+        let format_spec = uattr(interp, node, "format_spec")?;
         if is_truthy_node(interp, &format_spec)? {
             self.write(":");
             self.write_fstring_inner(interp, state, &format_spec, true)?;
@@ -772,13 +794,20 @@ impl Unparser {
         state: &AstState,
         node: &Value,
     ) -> Result<()> {
-        let cls_name = value_type_name_str(node);
+        let mut cls_name = value_type_name_str(node);
+        if LENIENT_MISSING_FIELDS.with(std::cell::Cell::get)
+            && let Some(canonical) = super::validate::canonical_class_name(node)
+        {
+            // `compile()` of a user subclass (`class MyPass(ast.Pass)`) is
+            // judged by the AST class it derives from.
+            cls_name = canonical.into();
+        }
         match cls_name.as_ref() {
             "Module" => {
                 let ignores = attr_list(interp, node, "type_ignores")?;
                 self.type_ignores.clear();
                 for ig in &ignores {
-                    if let Some(ln) = interp.get_attr(ig, "lineno")?.as_int() {
+                    if let Some(ln) = uattr(interp, ig, "lineno")?.as_int() {
                         let tag = str_attr(interp, ig, "tag")?;
                         self.type_ignores.insert(ln, format!("ignore{tag}"));
                     }
@@ -792,7 +821,7 @@ impl Unparser {
                 self.traverse_list(interp, state, &body)
             }
             "Expression" => {
-                let body = interp.get_attr(node, "body")?;
+                let body = uattr(interp, node, "body")?;
                 self.traverse_node(interp, state, &body)
             }
             "FunctionType" => {
@@ -800,18 +829,18 @@ impl Unparser {
                 let argtypes = attr_list(interp, node, "argtypes")?;
                 self.interleave_nodes(interp, state, ", ", &argtypes)?;
                 self.write(") -> ");
-                let returns = interp.get_attr(node, "returns")?;
+                let returns = uattr(interp, node, "returns")?;
                 self.traverse_node(interp, state, &returns)
             }
             "Expr" => {
                 self.fill("");
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.set_precedence(Prec::Yield, &value);
                 self.traverse_node(interp, state, &value)
             }
             "NamedExpr" => {
-                let target = interp.get_attr(node, "target")?;
-                let value = interp.get_attr(node, "value")?;
+                let target = uattr(interp, node, "target")?;
+                let value = uattr(interp, node, "value")?;
                 self.require_parens(Prec::NamedExpr, node, |u| {
                     u.set_precedence(Prec::Atom, &target);
                     u.set_precedence(Prec::Atom, &value);
@@ -849,7 +878,7 @@ impl Unparser {
                     self.traverse_node(interp, state, target)?;
                     self.write(" = ");
                 }
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &value)?;
                 if let Some(tc) = self.get_type_comment(interp, node)? {
                     self.write(tc);
@@ -858,26 +887,26 @@ impl Unparser {
             }
             "AugAssign" => {
                 self.fill("");
-                let target = interp.get_attr(node, "target")?;
+                let target = uattr(interp, node, "target")?;
                 self.traverse_node(interp, state, &target)?;
-                let op = interp.get_attr(node, "op")?;
+                let op = uattr(interp, node, "op")?;
                 let op_name = value_type_name_str(&op);
                 let sym = binop_symbol(&op_name)
                     .ok_or_else(|| PyError::named("KeyError", format!("'{op_name}'")))?;
                 self.write(format!(" {sym}= "));
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &value)
             }
             "AnnAssign" => {
                 self.fill("");
-                let target = interp.get_attr(node, "target")?;
+                let target = uattr(interp, node, "target")?;
                 let simple = attr_truthy(interp, node, "simple")?;
                 let parens = !simple && state.is_instance_of(&target, "Name");
                 self.with_parens(parens, |u| u.traverse_node(interp, state, &target))?;
                 self.write(": ");
-                let annotation = interp.get_attr(node, "annotation")?;
+                let annotation = uattr(interp, node, "annotation")?;
                 self.traverse_node(interp, state, &annotation)?;
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 if is_truthy_node(interp, &value)? {
                     self.write(" = ");
                     self.traverse_node(interp, state, &value)?;
@@ -886,7 +915,7 @@ impl Unparser {
             }
             "Return" => {
                 self.fill("return");
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 if is_truthy_node(interp, &value)? {
                     self.write(" ");
                     self.traverse_node(interp, state, &value)?;
@@ -912,9 +941,9 @@ impl Unparser {
             }
             "Assert" => {
                 self.fill("assert ");
-                let test = interp.get_attr(node, "test")?;
+                let test = uattr(interp, node, "test")?;
                 self.traverse_node(interp, state, &test)?;
-                let msg = interp.get_attr(node, "msg")?;
+                let msg = uattr(interp, node, "msg")?;
                 if is_truthy_node(interp, &msg)? {
                     self.write(", ");
                     self.traverse_node(interp, state, &msg)?;
@@ -944,7 +973,7 @@ impl Unparser {
                 Ok(())
             }
             "Await" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.require_parens(Prec::Await, node, |u| {
                     u.write("await");
                     if is_truthy_node(interp, &value)? {
@@ -956,7 +985,7 @@ impl Unparser {
                 })
             }
             "Yield" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.require_parens(Prec::Yield, node, |u| {
                     u.write("yield");
                     if is_truthy_node(interp, &value)? {
@@ -968,7 +997,7 @@ impl Unparser {
                 })
             }
             "YieldFrom" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.require_parens(Prec::Yield, node, |u| {
                     u.write("yield from ");
                     if !is_truthy_node(interp, &value)? {
@@ -983,8 +1012,8 @@ impl Unparser {
             }
             "Raise" => {
                 self.fill("raise");
-                let exc = interp.get_attr(node, "exc")?;
-                let cause = interp.get_attr(node, "cause")?;
+                let exc = uattr(interp, node, "exc")?;
+                let cause = uattr(interp, node, "cause")?;
                 if !is_truthy_node(interp, &exc)? {
                     if is_truthy_node(interp, &cause)? {
                         return Err(PyError::named(
@@ -1022,7 +1051,7 @@ impl Unparser {
                 } else {
                     "except"
                 });
-                let typ = interp.get_attr(node, "type")?;
+                let typ = uattr(interp, node, "type")?;
                 if is_truthy_node(interp, &typ)? {
                     self.write(" ");
                     self.traverse_node(interp, state, &typ)?;
@@ -1077,7 +1106,7 @@ impl Unparser {
             "TypeVar" => {
                 let name = str_attr(interp, node, "name")?;
                 self.write(name);
-                let bound = interp.get_attr(node, "bound")?;
+                let bound = uattr(interp, node, "bound")?;
                 if is_truthy_node(interp, &bound)? {
                     self.write(": ");
                     self.traverse_node(interp, state, &bound)?;
@@ -1096,18 +1125,18 @@ impl Unparser {
             }
             "TypeAlias" => {
                 self.fill("type ");
-                let name = interp.get_attr(node, "name")?;
+                let name = uattr(interp, node, "name")?;
                 self.traverse_node(interp, state, &name)?;
                 self.type_params_helper(interp, state, node)?;
                 self.write(" = ");
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &value)
             }
             "For" => self.for_helper(interp, state, "for ", node),
             "AsyncFor" => self.for_helper(interp, state, "async for ", node),
             "If" => {
                 self.fill("if ");
-                let test = interp.get_attr(node, "test")?;
+                let test = uattr(interp, node, "test")?;
                 self.traverse_node(interp, state, &test)?;
                 let body = attr_list(interp, node, "body")?;
                 self.with_block(None, |u| u.traverse_list(interp, state, &body))?;
@@ -1115,7 +1144,7 @@ impl Unparser {
                 while orelse.len() == 1 && state.is_instance_of(&orelse[0], "If") {
                     let elif_node = orelse.pop().unwrap();
                     self.fill("elif ");
-                    let elif_test = interp.get_attr(&elif_node, "test")?;
+                    let elif_test = uattr(interp, &elif_node, "test")?;
                     self.traverse_node(interp, state, &elif_test)?;
                     let elif_body = attr_list(interp, &elif_node, "body")?;
                     self.with_block(None, |u| u.traverse_list(interp, state, &elif_body))?;
@@ -1129,7 +1158,7 @@ impl Unparser {
             }
             "While" => {
                 self.fill("while ");
-                let test = interp.get_attr(node, "test")?;
+                let test = uattr(interp, node, "test")?;
                 self.traverse_node(interp, state, &test)?;
                 let body = attr_list(interp, node, "body")?;
                 self.with_block(None, |u| u.traverse_list(interp, state, &body))?;
@@ -1164,7 +1193,7 @@ impl Unparser {
                 Ok(())
             }
             "Constant" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 if let ValueKind::Tuple(t) = value.kind() {
                     self.write_constant_tuple_items(interp, t)
                 } else if matches!(value.kind(), ValueKind::Ellipsis) {
@@ -1188,7 +1217,7 @@ impl Unparser {
             }
             "ListComp" => {
                 self.write("[");
-                let elt = interp.get_attr(node, "elt")?;
+                let elt = uattr(interp, node, "elt")?;
                 self.traverse_node(interp, state, &elt)?;
                 let gens = attr_list(interp, node, "generators")?;
                 self.traverse_list(interp, state, &gens)?;
@@ -1197,7 +1226,7 @@ impl Unparser {
             }
             "GeneratorExp" => {
                 self.write("(");
-                let elt = interp.get_attr(node, "elt")?;
+                let elt = uattr(interp, node, "elt")?;
                 self.traverse_node(interp, state, &elt)?;
                 let gens = attr_list(interp, node, "generators")?;
                 self.traverse_list(interp, state, &gens)?;
@@ -1206,7 +1235,7 @@ impl Unparser {
             }
             "SetComp" => {
                 self.write("{");
-                let elt = interp.get_attr(node, "elt")?;
+                let elt = uattr(interp, node, "elt")?;
                 self.traverse_node(interp, state, &elt)?;
                 let gens = attr_list(interp, node, "generators")?;
                 self.traverse_list(interp, state, &gens)?;
@@ -1215,8 +1244,8 @@ impl Unparser {
             }
             "DictComp" => {
                 self.write("{");
-                let key = interp.get_attr(node, "key")?;
-                let value = interp.get_attr(node, "value")?;
+                let key = uattr(interp, node, "key")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &key)?;
                 self.write(": ");
                 self.traverse_node(interp, state, &value)?;
@@ -1228,11 +1257,11 @@ impl Unparser {
             "comprehension" => {
                 let is_async = attr_truthy(interp, node, "is_async")?;
                 self.write(if is_async { " async for " } else { " for " });
-                let target = interp.get_attr(node, "target")?;
+                let target = uattr(interp, node, "target")?;
                 self.set_precedence(Prec::Tuple, &target);
                 self.traverse_node(interp, state, &target)?;
                 self.write(" in ");
-                let iter_node = interp.get_attr(node, "iter")?;
+                let iter_node = uattr(interp, node, "iter")?;
                 let ifs = attr_list(interp, node, "ifs")?;
                 let next_p = Prec::Test.next();
                 self.set_precedence(next_p, &iter_node);
@@ -1247,9 +1276,9 @@ impl Unparser {
                 Ok(())
             }
             "IfExp" => {
-                let body = interp.get_attr(node, "body")?;
-                let test = interp.get_attr(node, "test")?;
-                let orelse = interp.get_attr(node, "orelse")?;
+                let body = uattr(interp, node, "body")?;
+                let test = uattr(interp, node, "test")?;
+                let orelse = uattr(interp, node, "orelse")?;
                 self.require_parens(Prec::Test, node, |u| {
                     let next_p = Prec::Test.next();
                     u.set_precedence(next_p, &body);
@@ -1300,11 +1329,11 @@ impl Unparser {
                 self.with_parens(parens, |u| u.items_view_nodes(interp, state, &elts))
             }
             "UnaryOp" => {
-                let op = interp.get_attr(node, "op")?;
+                let op = uattr(interp, node, "op")?;
                 let op_name = value_type_name_str(&op);
                 let (sym, op_prec) = unop_info(&op_name)
                     .ok_or_else(|| PyError::named("KeyError", format!("'{op_name}'")))?;
-                let operand = interp.get_attr(node, "operand")?;
+                let operand = uattr(interp, node, "operand")?;
                 self.require_parens(op_prec, node, |u| {
                     u.write(sym);
                     if op_prec != Prec::Factor {
@@ -1315,13 +1344,13 @@ impl Unparser {
                 })
             }
             "BinOp" => {
-                let op = interp.get_attr(node, "op")?;
+                let op = uattr(interp, node, "op")?;
                 let op_name = value_type_name_str(&op);
                 let sym = binop_symbol(&op_name)
                     .ok_or_else(|| PyError::named("KeyError", format!("'{op_name}'")))?;
                 let op_prec = binop_prec(sym);
-                let left = interp.get_attr(node, "left")?;
-                let right = interp.get_attr(node, "right")?;
+                let left = uattr(interp, node, "left")?;
+                let right = uattr(interp, node, "right")?;
                 self.require_parens(op_prec, node, |u| {
                     let (left_p, right_p) = if sym == "**" {
                         (op_prec.next(), op_prec)
@@ -1336,7 +1365,7 @@ impl Unparser {
                 })
             }
             "Compare" => {
-                let left = interp.get_attr(node, "left")?;
+                let left = uattr(interp, node, "left")?;
                 let ops = attr_list(interp, node, "ops")?;
                 let comparators = attr_list(interp, node, "comparators")?;
                 self.require_parens(Prec::Cmp, node, |u| {
@@ -1357,7 +1386,7 @@ impl Unparser {
                 })
             }
             "BoolOp" => {
-                let op = interp.get_attr(node, "op")?;
+                let op = uattr(interp, node, "op")?;
                 let op_name = value_type_name_str(&op);
                 let (sym, mut op_prec) = boolop_info(&op_name)
                     .ok_or_else(|| PyError::named("KeyError", format!("'{op_name}'")))?;
@@ -1376,14 +1405,14 @@ impl Unparser {
                 })
             }
             "Attribute" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.set_precedence(Prec::Atom, &value);
                 self.traverse_node(interp, state, &value)?;
                 // Special case: `3.__abs__()` is a SyntaxError; CPython checks
                 // `isinstance(node.value, Constant) and isinstance(node.value.value, int)`
                 // (which includes `bool` in Python!).
                 if state.is_instance_of(&value, "Constant") {
-                    let cv = interp.get_attr(&value, "value")?;
+                    let cv = uattr(interp, &value, "value")?;
                     if matches!(
                         cv.kind(),
                         ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
@@ -1396,7 +1425,7 @@ impl Unparser {
                 Ok(())
             }
             "Call" => {
-                let func = interp.get_attr(node, "func")?;
+                let func = uattr(interp, node, "func")?;
                 self.set_precedence(Prec::Atom, &func);
                 self.traverse_node(interp, state, &func)?;
                 self.write("(");
@@ -1423,8 +1452,8 @@ impl Unparser {
                 Ok(())
             }
             "Subscript" => {
-                let value = interp.get_attr(node, "value")?;
-                let slice_val = interp.get_attr(node, "slice")?;
+                let value = uattr(interp, node, "value")?;
+                let slice_val = uattr(interp, node, "slice")?;
                 self.set_precedence(Prec::Atom, &value);
                 self.traverse_node(interp, state, &value)?;
                 self.write("[");
@@ -1443,7 +1472,7 @@ impl Unparser {
             }
             "Starred" => {
                 self.write("*");
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.set_precedence(Prec::Expr, &value);
                 self.traverse_node(interp, state, &value)
             }
@@ -1452,16 +1481,16 @@ impl Unparser {
                 Ok(())
             }
             "Slice" => {
-                let lower = interp.get_attr(node, "lower")?;
+                let lower = uattr(interp, node, "lower")?;
                 if is_truthy_node(interp, &lower)? {
                     self.traverse_node(interp, state, &lower)?;
                 }
                 self.write(":");
-                let upper = interp.get_attr(node, "upper")?;
+                let upper = uattr(interp, node, "upper")?;
                 if is_truthy_node(interp, &upper)? {
                     self.traverse_node(interp, state, &upper)?;
                 }
-                let step = interp.get_attr(node, "step")?;
+                let step = uattr(interp, node, "step")?;
                 if is_truthy_node(interp, &step)? {
                     self.write(":");
                     self.traverse_node(interp, state, &step)?;
@@ -1470,7 +1499,7 @@ impl Unparser {
             }
             "Match" => {
                 self.fill("match ");
-                let subject = interp.get_attr(node, "subject")?;
+                let subject = uattr(interp, node, "subject")?;
                 self.traverse_node(interp, state, &subject)?;
                 let cases = attr_list(interp, node, "cases")?;
                 self.with_block(None, |u| u.traverse_list(interp, state, &cases))
@@ -1478,7 +1507,7 @@ impl Unparser {
             "arg" => {
                 let arg_name = str_attr(interp, node, "arg")?;
                 self.write(arg_name);
-                let ann = interp.get_attr(node, "annotation")?;
+                let ann = uattr(interp, node, "annotation")?;
                 if is_truthy_node(interp, &ann)? {
                     self.write(": ");
                     self.traverse_node(interp, state, &ann)?;
@@ -1491,8 +1520,8 @@ impl Unparser {
                 let defaults_raw = attr_list(interp, node, "defaults")?;
                 let kwonly = attr_list(interp, node, "kwonlyargs")?;
                 let kw_defaults = attr_list(interp, node, "kw_defaults")?;
-                let vararg = interp.get_attr(node, "vararg")?;
-                let kwarg = interp.get_attr(node, "kwarg")?;
+                let vararg = uattr(interp, node, "vararg")?;
+                let kwarg = uattr(interp, node, "kwarg")?;
 
                 let mut all_args = Vec::with_capacity(posonly.len() + args.len());
                 all_args.extend(posonly.iter().cloned());
@@ -1533,7 +1562,7 @@ impl Unparser {
                     if has_vararg {
                         let vname = str_attr(interp, &vararg, "arg")?;
                         self.write(vname);
-                        let vann = interp.get_attr(&vararg, "annotation")?;
+                        let vann = uattr(interp, &vararg, "annotation")?;
                         if is_truthy_node(interp, &vann)? {
                             self.write(": ");
                             self.traverse_node(interp, state, &vann)?;
@@ -1556,7 +1585,7 @@ impl Unparser {
                     }
                     let kname = str_attr(interp, &kwarg, "arg")?;
                     self.write(format!("**{kname}"));
-                    let kann = interp.get_attr(&kwarg, "annotation")?;
+                    let kann = uattr(interp, &kwarg, "annotation")?;
                     if is_truthy_node(interp, &kann)? {
                         self.write(": ");
                         self.traverse_node(interp, state, &kann)?;
@@ -1570,12 +1599,12 @@ impl Unparser {
                 } else {
                     self.write("**");
                 }
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &value)
             }
             "Lambda" => {
-                let args = interp.get_attr(node, "args")?;
-                let body = interp.get_attr(node, "body")?;
+                let args = uattr(interp, node, "args")?;
+                let body = uattr(interp, node, "body")?;
                 self.require_parens(Prec::Test, node, |u| {
                     u.write("lambda");
                     let buf = u.buffered(|u2| u2.traverse_node(interp, state, &args))?;
@@ -1601,9 +1630,9 @@ impl Unparser {
                 Ok(())
             }
             "withitem" => {
-                let ctx = interp.get_attr(node, "context_expr")?;
+                let ctx = uattr(interp, node, "context_expr")?;
                 self.traverse_node(interp, state, &ctx)?;
-                let opt = interp.get_attr(node, "optional_vars")?;
+                let opt = uattr(interp, node, "optional_vars")?;
                 if is_truthy_node(interp, &opt)? {
                     self.write(" as ");
                     self.traverse_node(interp, state, &opt)?;
@@ -1612,9 +1641,9 @@ impl Unparser {
             }
             "match_case" => {
                 self.fill("case ");
-                let pat = interp.get_attr(node, "pattern")?;
+                let pat = uattr(interp, node, "pattern")?;
                 self.traverse_node(interp, state, &pat)?;
-                let guard = interp.get_attr(node, "guard")?;
+                let guard = uattr(interp, node, "guard")?;
                 if is_truthy_node(interp, &guard)? {
                     self.write(" if ");
                     self.traverse_node(interp, state, &guard)?;
@@ -1623,11 +1652,11 @@ impl Unparser {
                 self.with_block(None, |u| u.traverse_list(interp, state, &body))
             }
             "MatchValue" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.traverse_node(interp, state, &value)
             }
             "MatchSingleton" => {
-                let value = interp.get_attr(node, "value")?;
+                let value = uattr(interp, node, "value")?;
                 self.write_constant(interp, &value)
             }
             "MatchSequence" => {
@@ -1670,7 +1699,7 @@ impl Unparser {
                 Ok(())
             }
             "MatchClass" => {
-                let cls = interp.get_attr(node, "cls")?;
+                let cls = uattr(interp, node, "cls")?;
                 self.set_precedence(Prec::Atom, &cls);
                 self.traverse_node(interp, state, &cls)?;
                 self.write("(");
@@ -1703,7 +1732,7 @@ impl Unparser {
             }
             "MatchAs" => {
                 let name = opt_str_attr(interp, node, "name")?;
-                let pattern = interp.get_attr(node, "pattern")?;
+                let pattern = uattr(interp, node, "pattern")?;
                 match name {
                     None => {
                         self.write("_");
@@ -1743,6 +1772,15 @@ pub(super) fn unparse_impl(interp: &mut Interpreter, ast_obj: &Value) -> Result<
     let mut unparser = Unparser::new(false);
     let out = unparser.visit(interp, ast_obj)?;
     Ok(Value::string(out))
+}
+
+/// `unparse_impl` for `compile(ast_object)`: tolerate the absent fields
+/// CPython's tree conversion defaults.
+pub(super) fn unparse_lenient(interp: &mut Interpreter, ast_obj: &Value) -> Result<Value> {
+    let previous = LENIENT_MISSING_FIELDS.with(|flag| flag.replace(true));
+    let result = unparse_impl(interp, ast_obj);
+    LENIENT_MISSING_FIELDS.with(|flag| flag.set(previous));
+    result
 }
 
 /// `_Unparser.visit(self, node)`.

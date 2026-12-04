@@ -697,20 +697,10 @@ pyrust_module! {
                     ),
                 ));
             }
+            _interp.load_module("ast")?;
             let explicit_linenos = extract_ast_linenos(_interp, source_val, mode_str);
-            let ast_mod = _interp.load_module("ast")?;
-            let unparse_fn = _interp.get_attr(&ast_mod, "unparse")?;
-            let unparsed = _interp.call_function_expanded(
-                unparse_fn,
-                &[ExpandedCallArg {
-                    name: None,
-                    value: source_val.clone(),
-                }],
-            )?;
-            let text = unparsed
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| PyError::runtime("ast.unparse() did not return str".to_string()))?;
+            let text =
+                crate::builtin_modules::ast::unparse_for_compile(_interp, source_val, mode_str)?;
             (text, explicit_linenos)
         } else {
             let text =

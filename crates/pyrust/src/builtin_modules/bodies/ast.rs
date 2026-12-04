@@ -43,6 +43,25 @@ mod literals;
 mod parser;
 #[path = "ast/unparse.rs"]
 mod unparse;
+#[path = "ast/validate.rs"]
+mod validate;
+
+/// `compile(ast_object, ...)`: reject trees CPython's `PyAST_obj2mod` /
+/// `PyAST_Validate` refuse (missing required fields or locations, ill-typed
+/// fields, malformed shapes) before they are unparsed and compiled.
+///
+/// Returns the tree unparsed to source text.
+pub(crate) fn unparse_for_compile(
+    interp: &mut Interpreter,
+    root: &Value,
+    mode: &str,
+) -> Result<String> {
+    validate::validate_for_compile(interp, root, mode)?;
+    let text = unparse::unparse_lenient(interp, root)?;
+    text.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| PyError::runtime("ast.unparse() did not return str".to_string()))
+}
 
 /// The docstring of a native `ast` callable, by registry key.
 pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
