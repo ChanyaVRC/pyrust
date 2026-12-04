@@ -102,6 +102,11 @@ fn collect_pattern_captures(
             bind_capture(name, seen)?;
         }
         Pattern::Sequence(elements) => {
+            if elements.iter().filter(|(_, is_star)| *is_star).count() > 1 {
+                return Err(PyError::parse(
+                    "multiple starred names in sequence pattern".to_string(),
+                ));
+            }
             for (elem, _is_star) in elements {
                 collect_pattern_captures(elem, seen)?;
             }

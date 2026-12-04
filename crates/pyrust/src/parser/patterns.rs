@@ -164,7 +164,7 @@ impl Parser {
                     )));
                 }
             }
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_case_patterns()?;
             validate_pattern(&pattern)?;
             let guard = if self.is(&Token::If) {
                 self.bump();
@@ -229,6 +229,53 @@ impl Parser {
         } else {
             Ok(or_pat)
         }
+    }
+
+    /// The top-level pattern of a `case` clause (`patterns` in the grammar): a
+    /// single pattern, or an *open* (unparenthesised) sequence pattern
+    /// `maybe_star_pattern ',' [maybe_sequence_pattern]`.  A trailing comma
+    /// makes even a single element a sequence (`case x,:`); a bare `*name`
+    /// without a comma is `invalid syntax`.  `as` binds tighter than `,`, so
+    /// `case 1, 2 as x:` captures only the second element.
+    fn parse_case_patterns(&mut self) -> Result<Pattern> {
+        let (first, is_star) = self.parse_maybe_star_pattern()?;
+        if !self.is(&Token::Comma) {
+            if is_star {
+                return Err(PyError::parse("invalid syntax".to_string()));
+            }
+            return Ok(first);
+        }
+        let mut elements = vec![(first, is_star)];
+        while self.is(&Token::Comma) {
+            self.bump();
+            if self.is(&Token::Colon) || self.is(&Token::If) || self.is(&Token::Newline) {
+                break;
+            }
+            elements.push(self.parse_maybe_star_pattern()?);
+        }
+        Ok(Pattern::Sequence(elements))
+    }
+
+    /// `maybe_star_pattern`: `'*' (NAME | '_')` or a regular pattern.  The bool
+    /// is true for a star element; `*_` is a non-binding wildcard (PEP 634).
+    fn parse_maybe_star_pattern(&mut self) -> Result<(Pattern, bool)> {
+        if !self.is(&Token::Star) {
+            return Ok((self.parse_pattern()?, false));
+        }
+        self.bump();
+        let name = match self.current().cloned() {
+            Some(Token::Ident(name)) => {
+                self.bump();
+                name
+            }
+            _ => return Err(PyError::parse("invalid syntax".to_string())),
+        };
+        let pat = if name == "_" {
+            Pattern::Wildcard
+        } else {
+            Pattern::Capture(name)
+        };
+        Ok((pat, true))
     }
 
     /// Like `expect`, but a stray token inside a pattern is CPython's plain
@@ -500,19 +547,7 @@ impl Parser {
                 self.bump();
                 let mut elements: Vec<(Pattern, bool)> = Vec::new();
                 while !self.is(&Token::RBracket) && !self.is(&Token::Eof) {
-                    if self.is(&Token::Star) {
-                        self.bump();
-                        let name = self.expect_ident("star pattern name")?;
-                        // `*_` is a non-binding wildcard star (PEP 634).
-                        let pat = if name == "_" {
-                            Pattern::Wildcard
-                        } else {
-                            Pattern::Capture(name)
-                        };
-                        elements.push((pat, true));
-                    } else {
-                        elements.push((self.parse_pattern()?, false));
-                    }
+                    elements.push(self.parse_maybe_star_pattern()?);
                     if self.is(&Token::Comma) {
                         self.bump();
                     } else {
@@ -560,19 +595,7 @@ impl Parser {
                     return Ok(Pattern::Sequence(vec![]));
                 }
                 // Parse the first sub-pattern.
-                let first = if self.is(&Token::Star) {
-                    self.bump();
-                    let name = self.expect_ident("star pattern name")?;
-                    // `*_` is a non-binding wildcard star (PEP 634).
-                    let pat = if name == "_" {
-                        Pattern::Wildcard
-                    } else {
-                        Pattern::Capture(name)
-                    };
-                    (pat, true)
-                } else {
-                    (self.parse_pattern()?, false)
-                };
+                let first = self.parse_maybe_star_pattern()?;
                 // If a comma follows, this is a sequence pattern.
                 if self.is(&Token::Comma) {
                     let mut elements = vec![first];
@@ -581,24 +604,15 @@ impl Parser {
                         if self.is(&Token::RParen) || self.is(&Token::Eof) {
                             break;
                         }
-                        if self.is(&Token::Star) {
-                            self.bump();
-                            let name = self.expect_ident("star pattern name")?;
-                            // `*_` is a non-binding wildcard star (PEP 634).
-                            let pat = if name == "_" {
-                                Pattern::Wildcard
-                            } else {
-                                Pattern::Capture(name)
-                            };
-                            elements.push((pat, true));
-                        } else {
-                            elements.push((self.parse_pattern()?, false));
-                        }
+                        elements.push(self.parse_maybe_star_pattern()?);
                     }
                     self.expect_in_pattern(&Token::RParen)?;
                     Ok(Pattern::Sequence(elements))
                 } else {
                     // No comma → plain grouping; return the inner pattern.
+                    if first.1 {
+                        return Err(PyError::parse("invalid syntax".to_string()));
+                    }
                     self.expect_in_pattern(&Token::RParen)?;
                     Ok(first.0)
                 }
