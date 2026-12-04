@@ -3,17 +3,20 @@
 //! `datetime_from_timet_and_us` and `local_timezone_from_timestamp` of
 //! `Modules/_datetimemodule.c`.
 //!
-//! Local time follows pyrust's `time.localtime` model (the platform standard
-//! offset, see `time::local_gmtoff_and_zone`), so `datetime` and `time` give
-//! consistent answers.
+//! Broken-down time goes through the platform C library exactly like
+//! CPython's `_PyTime_localtime` / `_PyTime_gmtime` (`time::localtz`, shared
+//! with `time.localtime` / `time.gmtime`), so DST, `fold` and per-platform
+//! range errors (Windows rejects local timestamps before 1970) match
+//! CPython 3.12.3.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::builtin_modules::time::localtz::{self, time_t_overflow};
 use crate::error::{PyError, Result};
 use crate::interpreter::Interpreter;
 use crate::value::Value;
 
-use super::calendar::{MAX_YEAR, MIN_YEAR, ord_to_ymd, ymd_to_ord};
+use super::calendar::{MAX_YEAR, MIN_YEAR, ymd_to_ord};
 use super::delta::{float_of, int_of};
 use super::state::{Ymd, new_datetime_subclass, new_delta, new_timezone};
 
@@ -21,13 +24,6 @@ use super::state::{Ymd, new_datetime_subclass, new_delta, new_timezone};
 pub(super) const EPOCH_SECONDS: i64 = 719_163 * 86_400;
 /// The largest fold in the IANA database (23 hours) rounded up to a day.
 const MAX_FOLD_SECONDS: i64 = 24 * 3600;
-
-fn time_t_overflow() -> PyError {
-    PyError::named(
-        "OverflowError",
-        "timestamp out of range for platform time_t",
-    )
-}
 
 /// Broken-down time (`struct tm` fields used by the module).
 #[derive(Clone, Copy)]
@@ -40,28 +36,20 @@ pub(super) struct Tm {
     pub(super) second: i64,
 }
 
-/// `(gmtoff, zone)` of local time.
-fn local_zone() -> (i64, String) {
-    crate::builtin_modules::time::local_gmtoff_and_zone()
-}
-
 /// `_PyTime_gmtime(t)` / `_PyTime_localtime(t)`.
 pub(super) fn broken_down(t: i64, local: bool) -> Result<Tm> {
-    let secs = if local {
-        t.checked_add(local_zone().0).ok_or_else(time_t_overflow)?
+    let b = if local {
+        localtz::localtime(t)?
     } else {
-        t
+        localtz::gmtime(t)?
     };
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = ord_to_ymd(days + 719_163);
     Ok(Tm {
-        year,
-        month,
-        day,
-        hour: rem / 3600,
-        minute: (rem % 3600) / 60,
-        second: rem % 60,
+        year: b.year,
+        month: b.mon,
+        day: b.mday,
+        hour: b.hour,
+        minute: b.min,
+        second: b.sec,
     })
 }
 
@@ -262,13 +250,13 @@ pub(super) fn datetime_from_timet_and_us(
 }
 
 /// `local_timezone_from_timestamp(timestamp)`: the local `timezone` (with
-/// its zone name) in effect at `t`.
+/// its zone name) in effect at `t` — `tm_gmtoff` / `tm_zone` on Unix, the
+/// local-minus-UTC wall time and `strftime("%Z")` on Windows.
 pub(super) fn local_timezone_from_timestamp(interp: &mut Interpreter, t: i64) -> Result<Value> {
-    // Validate the timestamp like `_PyTime_localtime`.
-    broken_down(t, true)?;
-    let (gmtoff, zone) = local_zone();
+    let lt = localtz::localtime(t)?;
+    let gmtoff = localtz::utc_offset(t, &lt)?;
     let delta = new_delta(0, gmtoff, 0)?;
-    new_timezone(interp, &delta, Some(Value::string(zone)))
+    new_timezone(interp, &delta, Some(Value::string(lt.zone)))
 }
 
 /// `time.time()` through the `time` module (CPython's `time_time()`).

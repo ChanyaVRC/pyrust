@@ -5,13 +5,12 @@
 // `pyrust_builtin_modules!` invocation in `builtin_modules/mod.rs`.
 //
 // The clock / sleep functions are pure Rust (`std::time` + a process-wide
-// monotonic epoch).  Calendar conversion (`gmtime` / `localtime` / `mktime` /
-// `strftime` / `asctime` / `ctime`) is implemented in pure Rust
-// (proleptic-Gregorian integer math),
-// so it builds and behaves identically on every platform, including MSVC
-// Windows where the Unix-only `libc` crate is unavailable.  The timezone
-// constants and `process_time` still consult the platform on Unix and fall
-// back to UTC / monotonic time elsewhere.
+// monotonic epoch).  UTC calendar conversion (`gmtime`) and the
+// `strftime` / `asctime` formatting are pure Rust (proleptic-Gregorian
+// integer math).  Local time (`localtime` / `mktime` / `ctime`, `%z` / `%Z`
+// and the `timezone` / `altzone` / `daylight` / `tzname` constants, plus
+// `tzset` on Unix) goes through the platform C library exactly like CPython
+// 3.12.3 — see `time/localtz.rs`, which `datetime` shares (issue #3795).
 //
 // `struct_time` — the 9-field sequence (plus the `tm_zone` / `tm_gmtoff`
 // extra attributes) returned by `gmtime` / `localtime` — is a native
@@ -27,6 +26,9 @@ use crate::interpreter::{ExpandedCallArg, Interpreter, reject_keyword_args_expan
 use crate::value::{Value, ValueKind};
 use num_traits::ToPrimitive;
 use pyrust_derive::pyrust_module;
+
+#[path = "time/localtz.rs"]
+pub(crate) mod localtz;
 
 pyrust_struct_seq! {
     pub(crate) struct_time in "time" {
@@ -45,16 +47,13 @@ static MONO_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 pyrust_module! {
     constants {
         "struct_time" => struct_time::class(),
-        // Timezone constants, computed once at module load from the libc
-        // timezone database (CPython sets these in `init_timezone`).  `west`
-        // is positive, matching CPython.
-        "timezone" => Value::int(tz_info().timezone),
-        "altzone"  => Value::int(tz_info().altzone),
-        "daylight" => Value::int(tz_info().daylight as i64),
-        "tzname"   => {
-            let tz = tz_info();
-            Value::tuple(vec![Value::string(&tz.std_name), Value::string(&tz.dst_name)])
-        },
+        // Timezone constants, read from the C library at module load like
+        // CPython's `init_timezone` (and refreshed by `tzset` on Unix).
+        // Offsets are seconds *west* of UTC, as in CPython.
+        "timezone" => Value::int(localtz::init_timezone().timezone),
+        "altzone"  => Value::int(localtz::init_timezone().altzone),
+        "daylight" => Value::int(localtz::init_timezone().daylight),
+        "tzname"   => tzname_value(&localtz::init_timezone()),
     }
 
     /// CPython: time.time() → float.  Seconds since the Unix epoch (UTC).
@@ -228,13 +227,13 @@ pyrust_module! {
     }
 
     /// CPython: time.gmtime([secs]) → struct_time.  Convert `secs` (default:
-    /// now) to a `struct_time` in UTC.
+    /// now) to a `struct_time` in UTC (`_PyTime_gmtime`: `gmtime_r` /
+    /// `gmtime_s`, with their per-platform range errors).
     /// <https://docs.python.org/3/library/time.html#time.gmtime>
     fn gmtime(args) -> Result<Value> {
         reject_keyword_args_expanded(FN_NAME, args)?;
-        let secs = optional_secs(FN_NAME, args)?;
-        let tm = broken_down(secs, false)?;
-        Ok(make_struct_time(&tm, false))
+        let t = optional_time_t(_interp, FN_NAME, args)?;
+        Ok(make_struct_time(&tm_from_c(localtz::gmtime(t)?)))
     }
 
     /// CPython: time.localtime([secs]) → struct_time.  Convert `secs` (default:
@@ -242,9 +241,8 @@ pyrust_module! {
     /// <https://docs.python.org/3/library/time.html#time.localtime>
     fn localtime(args) -> Result<Value> {
         reject_keyword_args_expanded(FN_NAME, args)?;
-        let secs = optional_secs(FN_NAME, args)?;
-        let tm = broken_down(secs, true)?;
-        Ok(make_struct_time(&tm, true))
+        let t = optional_time_t(_interp, FN_NAME, args)?;
+        Ok(make_struct_time(&local_tm(t)?))
     }
 
     /// CPython: time.asctime([t]) → str.  Format the `struct_time` `t`
@@ -258,11 +256,14 @@ pyrust_module! {
                 format!("asctime expected at most 1 argument, got {}", args.len()),
             ));
         }
-        let mut tm = match args.first() {
-            Some(arg) => struct_time_to_tm(_interp, FN_NAME, &arg.value)?,
-            None => broken_down(unix_time_secs(), true)?,
+        let tm = match args.first() {
+            Some(arg) => {
+                let mut tm = struct_time_to_tm(_interp, FN_NAME, &arg.value)?;
+                check_tm(&mut tm)?;
+                tm
+            }
+            None => local_tm(now_time_t())?,
         };
-        check_tm(&mut tm)?;
         Ok(Value::string(asctime_text(&tm)))
     }
 
@@ -276,13 +277,13 @@ pyrust_module! {
                 format!("ctime expected at most 1 argument, got {}", args.len()),
             ));
         }
-        let secs = optional_secs(FN_NAME, args)?;
-        let tm = broken_down(secs, true)?;
-        Ok(Value::string(asctime_text(&tm)))
+        let t = optional_time_t(_interp, FN_NAME, args)?;
+        Ok(Value::string(asctime_text(&local_tm(t)?)))
     }
 
     /// CPython: time.mktime(t) → float.  Inverse of `localtime`: interpret the
-    /// `struct_time` `t` as local time and return seconds since the epoch.
+    /// `struct_time` `t` as local time (honouring `tm_isdst` -1 / 0 / 1) and
+    /// return seconds since the epoch, via the C library's `mktime`.
     /// <https://docs.python.org/3/library/time.html#time.mktime>
     fn mktime(args) -> Result<Value> {
         reject_keyword_args_expanded(FN_NAME, args)?;
@@ -293,8 +294,26 @@ pyrust_module! {
             ));
         }
         let tm = struct_time_to_tm(_interp, FN_NAME, &args[0].value)?;
-        let secs = mktime_local(&tm)?;
-        Ok(Value::float(secs as f64))
+        // `gettmarg` stores C ints and decrements the month / day of year
+        // in place (wrapping like the C code); `mktime` ignores `tm_wday`.
+        let c_int = |n: i64| n as i32;
+        let input = localtz::MktimeInput {
+            tm_year: c_int(tm.year - 1900),
+            tm_mon: c_int(tm.mon).wrapping_sub(1),
+            tm_mday: c_int(tm.mday),
+            tm_hour: c_int(tm.hour),
+            tm_min: c_int(tm.min),
+            tm_sec: c_int(tm.sec),
+            tm_yday: c_int(tm.yday).wrapping_sub(1),
+            tm_isdst: c_int(tm.isdst),
+        };
+        match localtz::mktime(&input) {
+            Some(t) => Ok(Value::float(t as f64)),
+            None => Err(PyError::named(
+                "OverflowError",
+                "mktime argument out of range".to_string(),
+            )),
+        }
     }
 
     /// CPython: time.strftime(format[, t]) → str.  Format the `struct_time` `t`
@@ -324,24 +343,46 @@ pyrust_module! {
             }
         };
         let mut tm = if args.len() == 2 {
-            struct_time_to_tm(_interp, FN_NAME, &args[1].value)?
+            let mut tm = struct_time_to_tm(_interp, FN_NAME, &args[1].value)?;
+            check_tm(&mut tm)?;
+            tm
         } else {
-            broken_down(unix_time_secs(), true)?
+            local_tm(now_time_t())?
         };
-        check_tm(&mut tm)?;
+        // CPython normalizes `tm_isdst` into [-1, 1] before formatting.
+        tm.isdst = tm.isdst.clamp(-1, 1);
         Ok(Value::string(&strftime_impl(&fmt, &tm)?))
+    }
+
+    /// CPython: time.tzset().  Re-read the `TZ` environment variable and
+    /// reset `timezone`, `altzone`, `daylight` and `tzname` (Unix only:
+    /// CPython defines it only with a working `tzset(3)`).
+    /// <https://docs.python.org/3/library/time.html#time.tzset>
+    #[cfg(unix)]
+    fn tzset(args) -> Result<Value> {
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        require_no_args(FN_NAME, args)?;
+        let module = _interp.load_module("time")?;
+        localtz::tzset();
+        let tz = localtz::init_timezone();
+        for (name, value) in [
+            ("timezone", Value::int(tz.timezone)),
+            ("altzone", Value::int(tz.altzone)),
+            ("daylight", Value::int(tz.daylight)),
+            ("tzname", tzname_value(&tz)),
+        ] {
+            _interp.assign_attr(module.clone(), name, value)?;
+        }
+        Ok(Value::none())
     }
 }
 
-// ── clock helpers ────────────────────────────────────────────────────────────
-
-/// The local UTC offset (seconds east of UTC) and zone name that `localtime`
-/// reports; `datetime` derives its local-time conversions from the same
-/// model so the two modules agree.
-pub(crate) fn local_gmtoff_and_zone() -> (i64, String) {
-    let tz = tz_info();
-    (-tz.timezone, tz.std_name)
+/// `time.tzname`: the `(standard, daylight)` zone name pair.
+fn tzname_value(tz: &localtz::TzConstants) -> Value {
+    Value::tuple(tz.tzname.iter().map(Value::string).collect())
 }
+
+// ── clock helpers ────────────────────────────────────────────────────────────
 
 /// Wall-clock seconds since the Unix epoch as `f64`.
 fn unix_time_secs() -> f64 {
@@ -568,10 +609,19 @@ fn require_no_args(fn_name: &str, args: &[ExpandedCallArg]) -> Result<()> {
     }
 }
 
-/// Resolve the optional `secs` argument of `gmtime` / `localtime`.  `None` or an
-/// omitted argument means "now"; a numeric value is truncated toward zero like
-/// CPython (which passes `(time_t)secs` to the libc routine).
-fn optional_secs(fn_name: &str, args: &[ExpandedCallArg]) -> Result<f64> {
+/// `time(NULL)`: the current time in whole seconds since the epoch.
+fn now_time_t() -> i64 {
+    unix_time_secs().floor() as i64
+}
+
+/// CPython's `parse_time_t_args`: resolve the optional `secs` argument of
+/// `gmtime` / `localtime` / `ctime`.  `None` or an omitted argument means
+/// "now"; anything else goes through `_PyTime_ObjectToTime_t(ROUND_FLOOR)`.
+fn optional_time_t(
+    interp: &mut Interpreter,
+    fn_name: &str,
+    args: &[ExpandedCallArg],
+) -> Result<i64> {
     if args.len() > 1 {
         // CPython's Argument Clinic functions (`gmtime` / `localtime`) report
         // the bare name here, not the `time.`-prefixed one used by the niladic
@@ -583,27 +633,56 @@ fn optional_secs(fn_name: &str, args: &[ExpandedCallArg]) -> Result<f64> {
         ));
     }
     match args.first().map(|a| a.value.kind()) {
-        None | Some(ValueKind::None) => Ok(unix_time_secs()),
-        Some(_) => {
-            let secs = arg_to_f64(&args[0].value)?;
-            if secs.is_nan() {
-                // CPython: gmtime(nan) / localtime(nan) raise ValueError.
-                return Err(PyError::named(
-                    "ValueError",
-                    "Invalid value NaN (not a number)".to_string(),
-                ));
-            }
-            Ok(secs)
-        }
+        None | Some(ValueKind::None) => Ok(now_time_t()),
+        Some(_) => object_to_time_t(interp, &args[0].value),
     }
+}
+
+/// `_PyTime_ObjectToTime_t(obj, &t, _PyTime_ROUND_FLOOR)`: floats are
+/// floored and range-checked, anything else must be an integer (via
+/// `__index__`) that fits a 64-bit `time_t`.
+fn object_to_time_t(interp: &mut Interpreter, value: &Value) -> Result<i64> {
+    let int_value = |v: &Value| match v.kind() {
+        ValueKind::Int(i) => Some(Ok(i)),
+        ValueKind::Bool(b) => Some(Ok(i64::from(b))),
+        ValueKind::BigInt(b) => Some(b.to_i64().ok_or_else(localtz::time_t_overflow)),
+        _ => None,
+    };
+    if let ValueKind::Float(d) = value.kind() {
+        if d.is_nan() {
+            return Err(PyError::named(
+                "ValueError",
+                "Invalid value NaN (not a number)".to_string(),
+            ));
+        }
+        let floored = d.floor();
+        // `_Py_InIntegralTypeRange(time_t, intpart)`: -2**63 <= x < 2**63.
+        if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&floored) {
+            return Err(localtz::time_t_overflow());
+        }
+        return Ok(floored as i64);
+    }
+    if let Some(n) = int_value(value) {
+        return n;
+    }
+    let index = interp.value_to_index(value, |v| {
+        PyError::named(
+            "TypeError",
+            format!(
+                "'{}' object cannot be interpreted as an integer",
+                crate::interpreter::value_type_name_str(v)
+            ),
+        )
+    })?;
+    int_value(&index).unwrap_or_else(|| Err(localtz::time_t_overflow()))
 }
 
 // ── calendar conversion ──────────────────────────────────────────────────────
 
-/// Broken-down calendar time, holding exactly the nine CPython `struct_time`
-/// fields (already in CPython's conventions: full year, 1-based month/day-of-
-/// year, 0=Monday weekday).  Replaces the platform `libc::tm` so the calendar
-/// code is pure Rust and portable.
+/// Broken-down calendar time, holding the nine CPython `struct_time` fields
+/// (already in CPython's conventions: full year, 1-based month/day-of-year,
+/// 0=Monday weekday) plus the `tm_zone` / `tm_gmtoff` a C `struct tm`
+/// carries on Unix.
 struct Tm {
     year: i64,
     mon: i64,  // 1..=12
@@ -614,6 +693,33 @@ struct Tm {
     wday: i64, // 0=Monday..6=Sunday
     yday: i64, // 1-based day of year
     isdst: i64,
+    /// `tm_zone`: set by `gmtime` / `localtime`, or (on Unix) from a
+    /// `struct_time` argument whose `tm_zone` is not `None`.
+    zone: Option<String>,
+    /// `tm_gmtoff` (seconds east of UTC), 0 when unknown.
+    gmtoff: i64,
+}
+
+/// A C library `struct tm` (with its zone extras) as a `Tm`.
+fn tm_from_c(b: localtz::BrokenDown) -> Tm {
+    Tm {
+        year: b.year,
+        mon: b.mon,
+        mday: b.mday,
+        hour: b.hour,
+        min: b.min,
+        sec: b.sec,
+        wday: b.wday,
+        yday: b.yday,
+        isdst: b.isdst,
+        zone: Some(b.zone),
+        gmtoff: b.gmtoff,
+    }
+}
+
+/// `_PyTime_localtime(t)` through the C library, as a `Tm`.
+fn local_tm(t: i64) -> Result<Tm> {
+    Ok(tm_from_c(localtz::localtime(t)?))
 }
 
 /// CPython's `_asctime`: `"%s %s%3d %.2d:%.2d:%.2d %d"` of the weekday and
@@ -631,119 +737,13 @@ fn asctime_text(tm: &Tm) -> String {
     )
 }
 
-/// Convert `secs` (seconds since the epoch) into broken-down time, either UTC
-/// (`local == false`) or local time (`local == true`).  Local time applies the
-/// platform standard-time offset; both `localtime` and `mktime` use the same
-/// offset so they remain exact inverses regardless of platform.
-fn broken_down(secs: f64, local: bool) -> Result<Tm> {
-    let mut total = secs.floor() as i64;
-    if local {
-        // `timezone` is the standard-time offset west of UTC (positive west);
-        // local = UTC - timezone.
-        total -= tz_info().timezone;
-    }
-    Ok(tm_from_unix(total, local))
-}
-
-/// Pure-Rust Unix-seconds → broken-down conversion.  `isdst` is reported as 0
-/// for UTC and -1 ("unknown") for local time, matching what the fixture's
-/// round-trip relies on.
-fn tm_from_unix(total: i64, local: bool) -> Tm {
-    let days = total.div_euclid(86_400);
-    let rem = total.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    let (year, mon, mday) = civil_from_days(days);
-    // 1970-01-01 was a Thursday; Unix day 0 → weekday Thursday.  CPython's
-    // weekday is 0=Monday..6=Sunday, and Thursday = 3.
-    let wday = (days.rem_euclid(7) + 3).rem_euclid(7);
-    let yday = day_of_year(year, mon, mday);
-
-    Tm {
-        year,
-        mon,
-        mday,
-        hour,
-        min,
-        sec,
-        wday,
-        yday,
-        isdst: if local { -1 } else { 0 },
-    }
-}
-
-/// Civil date `(year, month, day)` from a count of days since 1970-01-01.
-/// Algorithm: <https://howardhinnant.github.io/date_algorithms.html>.
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
-/// Count of days since 1970-01-01 for a civil date.  Inverse of
-/// `civil_from_days`; same reference algorithm.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// 1-based day of year for a civil date.
-fn day_of_year(year: i64, mon: i64, mday: i64) -> i64 {
-    days_from_civil(year, mon, mday) - days_from_civil(year, 1, 1) + 1
-}
-
-/// Inverse of `localtime`: interpret `tm`'s fields as local time and return
-/// seconds since the epoch.  Uses the same standard-time offset as
-/// `broken_down(.., true)`, so `mktime(localtime(t)) == t`.
-fn mktime_local(tm: &Tm) -> Result<i64> {
-    let days = days_from_civil(tm.year, tm.mon, tm.mday);
-    let local_secs = days
-        .checked_mul(86_400)
-        .and_then(|d| d.checked_add(tm.hour * 3600 + tm.min * 60 + tm.sec))
-        .ok_or_else(|| {
-            PyError::named("OverflowError", "mktime argument out of range".to_string())
-        })?;
-    local_secs
-        .checked_add(tz_info().timezone)
-        .ok_or_else(|| PyError::named("OverflowError", "mktime argument out of range".to_string()))
-}
-
-/// `tm_zone` reported by `gmtime`: glibc names the UTC zone "GMT", every other
-/// supported platform (macOS, Windows) "UTC" — matching CPython on each.
-const GMT_ZONE_NAME: &str = if cfg!(target_os = "linux") {
-    "GMT"
-} else {
-    "UTC"
-};
-
-/// Build a `time.struct_time` instance from broken-down time.  `local`
-/// selects the `tm_zone` / `tm_gmtoff` extras: the platform standard-time zone
-/// name and offset for local time, `UTC` / 0 for `gmtime`.
-fn make_struct_time(tm: &Tm, local: bool) -> Value {
-    let (zone, gmtoff) = if local {
-        let tz = tz_info();
-        (tz.std_name, -tz.timezone)
-    } else {
-        (GMT_ZONE_NAME.to_string(), 0)
-    };
+/// Build a `time.struct_time` instance (with the `tm_zone` / `tm_gmtoff`
+/// extras) from broken-down time.
+fn make_struct_time(tm: &Tm) -> Value {
+    let zone = tm.zone.as_deref().map_or_else(Value::none, Value::string);
     struct_time::make_with_extra(
         tm_to_fields(tm).iter().map(|&n| Value::int(n)).collect(),
-        vec![Value::string(&zone), Value::int(gmtoff)],
+        vec![zone, Value::int(tm.gmtoff)],
     )
 }
 
@@ -755,9 +755,10 @@ fn tm_to_fields(tm: &Tm) -> [i64; 9] {
 }
 
 /// Convert a `struct_time` (or any other `tuple` / `tuple` subclass) into a
-/// broken-down `Tm` for `mktime` / `strftime`.  CPython's `gettmarg` requires a
-/// genuine tuple (or `struct_time`) here — a `list` or `str` is rejected even
-/// though it is iterable — so we gate on `PyTuple_Check` semantics first.
+/// broken-down `Tm` for `mktime` / `strftime` / `asctime` — CPython's
+/// `gettmarg`.  A `list` or `str` is rejected even though it is iterable
+/// (`PyTuple_Check`), each field goes through the `i` converter, and on Unix
+/// an exact `struct_time` also supplies `tm_zone` / `tm_gmtoff`.
 fn struct_time_to_tm(interp: &mut Interpreter, fn_name: &str, val: &Value) -> Result<Tm> {
     // CPython reports the wrong-length tuple error with the bare function name
     // (`mktime(): illegal time tuple argument`), not the `time.`-prefixed one.
@@ -775,7 +776,21 @@ fn struct_time_to_tm(interp: &mut Interpreter, fn_name: &str, val: &Value) -> Re
             format!("{bare}(): illegal time tuple argument"),
         ));
     }
-    let f: Vec<i64> = items.iter().map(field_to_i64).collect::<Result<Vec<_>>>()?;
+    let mut f = [0i64; 9];
+    for (slot, item) in f.iter_mut().zip(&items) {
+        *slot = i64::from(c_int_arg(interp, item)?);
+    }
+    if f[0] < i64::from(i32::MIN) + 1900 {
+        return Err(PyError::named(
+            "OverflowError",
+            "year out of range".to_string(),
+        ));
+    }
+    let (zone, gmtoff) = if cfg!(unix) && is_exact_struct_time(val) {
+        struct_time_zone_fields(interp, val)?
+    } else {
+        (None, 0)
+    };
     Ok(Tm {
         year: f[0],
         mon: f[1],
@@ -786,6 +801,95 @@ fn struct_time_to_tm(interp: &mut Interpreter, fn_name: &str, val: &Value) -> Re
         wday: f[6],
         yday: f[7],
         isdst: f[8],
+        zone,
+        gmtoff,
+    })
+}
+
+/// `Py_IS_TYPE(args, state->struct_time_type)`.
+fn is_exact_struct_time(val: &Value) -> bool {
+    match val.kind() {
+        ValueKind::PyInstance(inst) => {
+            std::rc::Rc::ptr_eq(&inst.borrow().class, &struct_time::class_rc())
+        }
+        _ => false,
+    }
+}
+
+/// `gettmarg`'s `HAVE_STRUCT_TM_TM_ZONE` branch: `tm_zone` from a non-`None`
+/// item 9 (`PyUnicode_AsUTF8`) and `tm_gmtoff` from a non-`None` item 10
+/// (`PyLong_AsLong`).
+fn struct_time_zone_fields(interp: &mut Interpreter, val: &Value) -> Result<(Option<String>, i64)> {
+    let zone_item = interp.get_attr(val, "tm_zone")?;
+    let zone = match zone_item.kind() {
+        ValueKind::None => None,
+        ValueKind::Str(s) => Some(s.to_string()),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                "bad argument type for built-in operation".to_string(),
+            ));
+        }
+    };
+    let gmtoff_item = interp.get_attr(val, "tm_gmtoff")?;
+    let gmtoff = if gmtoff_item.is_none() {
+        0
+    } else {
+        c_long_arg(interp, &gmtoff_item)?
+    };
+    Ok((zone, gmtoff))
+}
+
+/// `PyLong_AsLong(v)`: an integer (via `__index__`) that fits a C `long`
+/// (32-bit on Windows, 64-bit on LP64 Unix).
+fn c_long_arg(interp: &mut Interpreter, v: &Value) -> Result<i64> {
+    let int_value = |v: &Value| match v.kind() {
+        ValueKind::Int(i) => Some(Some(i)),
+        ValueKind::Bool(b) => Some(Some(i64::from(b))),
+        ValueKind::BigInt(b) => Some(b.to_i64()),
+        _ => None,
+    };
+    let n = match int_value(v) {
+        Some(n) => n,
+        None => {
+            let index = interp.value_to_index(v, |v| {
+                PyError::named(
+                    "TypeError",
+                    format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        crate::interpreter::value_type_name_str(v)
+                    ),
+                )
+            })?;
+            int_value(&index).flatten()
+        }
+    };
+    n.filter(|&n| !cfg!(windows) || i32::try_from(n).is_ok())
+        .ok_or_else(|| {
+            PyError::named(
+                "OverflowError",
+                "Python int too large to convert to C long".to_string(),
+            )
+        })
+}
+
+/// `PyArg_ParseTuple`'s `i` converter (`Python/getargs.c`): floats are
+/// rejected outright, then `PyLong_AsLong` and the C `int` range check.
+fn c_int_arg(interp: &mut Interpreter, v: &Value) -> Result<i32> {
+    if matches!(v.kind(), ValueKind::Float(_)) {
+        return Err(PyError::named(
+            "TypeError",
+            "'float' object cannot be interpreted as an integer".to_string(),
+        ));
+    }
+    let n = c_long_arg(interp, v)?;
+    i32::try_from(n).map_err(|_| {
+        let msg = if n > 0 {
+            "signed integer is greater than maximum"
+        } else {
+            "signed integer is less than minimum"
+        };
+        PyError::named("OverflowError", msg.to_string())
     })
 }
 
@@ -826,27 +930,6 @@ fn check_tm(tm: &mut Tm) -> Result<()> {
         return Err(out_of_range("day of year"));
     }
     Ok(())
-}
-
-/// Coerce one `struct_time` field to `i64`, accepting int / bool.
-fn field_to_i64(v: &Value) -> Result<i64> {
-    match v.kind() {
-        ValueKind::Int(i) => Ok(i),
-        ValueKind::Bool(b) => Ok(b as i64),
-        ValueKind::BigInt(b) => b.to_i64().ok_or_else(|| {
-            PyError::named(
-                "OverflowError",
-                "Python int too large to convert".to_string(),
-            )
-        }),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "an integer is required (got type {})",
-                crate::interpreter::value_type_name_str(v)
-            ),
-        )),
-    }
 }
 
 const WEEKDAY_FULL: [&str; 7] = [
@@ -920,6 +1003,10 @@ fn strftime_impl(fmt: &str, tm: &Tm) -> Result<String> {
             Some('A') => out.push_str(WEEKDAY_FULL[wday]),
             Some('b') | Some('h') => out.push_str(MONTH_ABBR[mon]),
             Some('B') => out.push_str(MONTH_FULL[mon]),
+            // The C library's zone directives (Unix: `tm_gmtoff` / `tm_zone`
+            // of the struct; Windows: the UCRT's `_timezone` / `_tzname`).
+            Some('z') => out.push_str(&localtz::strftime_offset(tm.gmtoff, tm.isdst)),
+            Some('Z') => out.push_str(&localtz::strftime_zone(tm.zone.as_deref(), tm.isdst)),
             Some('%') => out.push('%'),
             Some(other) => {
                 // Unknown directive: emit verbatim (`%` + the char).
@@ -930,125 +1017,6 @@ fn strftime_impl(fmt: &str, tm: &Tm) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-// ── timezone constants ───────────────────────────────────────────────────────
-
-/// The four CPython timezone values: `timezone` (UTC offset of standard time,
-/// west positive), `altzone` (UTC offset of DST), `daylight` (1 if a DST rule
-/// exists), and the `(std, dst)` name pair.
-struct TzInfo {
-    timezone: i64,
-    altzone: i64,
-    daylight: i32,
-    std_name: String,
-    dst_name: String,
-}
-
-/// Derive the timezone constants from the libc timezone database.  CPython's
-/// `init_timezone` reads the libc `timezone` / `altzone` / `daylight` / `tzname`
-/// globals after `tzset()`; those globals are not exposed by the `libc` crate on
-/// every platform, so we compute the equivalent values directly from
-/// `localtime_r`'s `tm_gmtoff` for a winter (January) and summer (July) instant
-/// of the current year — the same quantities CPython ultimately reports.
-#[cfg(unix)]
-fn tz_info() -> TzInfo {
-    use std::ffi::CStr;
-
-    // `tzset(3)` is not exposed by the `libc` crate on Linux, so declare it
-    // directly.  It refreshes libc's internal timezone state from the `TZ`
-    // environment variable / system configuration.
-    unsafe extern "C" {
-        fn tzset();
-    }
-    // SAFETY: `tzset` takes no arguments and only refreshes libc's internal
-    // timezone state from the environment; it has no preconditions.
-    unsafe { tzset() };
-
-    // Current year (computed in pure Rust to avoid recursing into the timezone
-    // lookup), to sample a winter and a summer instant within it.
-    let year = civil_from_days(unix_time_secs().floor() as i64 / 86_400).0;
-
-    // Approximate Jan 15 and Jul 15 of `year` as UTC instants (good enough to
-    // land on standard vs DST in both hemispheres).
-    let jan = days_from_civil(year, 1, 15) * 86_400;
-    let jul = days_from_civil(year, 7, 15) * 86_400;
-
-    // Read libc's `localtime_r` directly (not `broken_down`, which would recurse
-    // back into `tz_info`) to recover the UTC offset, DST flag and zone name.
-    let off = |secs: i64| -> Option<(i64, i32, String)> {
-        let t: libc::time_t = secs as libc::time_t;
-        // SAFETY: `localtime_r` takes a pointer to a `time_t` input and a
-        // pointer to a caller-allocated `tm` output; both are valid stack
-        // values and we check the (nullable) return before reading the result.
-        let mut out: libc::tm = unsafe { std::mem::zeroed() };
-        let ret = unsafe { libc::localtime_r(&t, &mut out) };
-        if ret.is_null() {
-            return None;
-        }
-        let name = if out.tm_zone.is_null() {
-            String::new()
-        } else {
-            // SAFETY: `tm_zone` is a NUL-terminated string owned by libc's
-            // timezone database, valid for the process lifetime.
-            unsafe { CStr::from_ptr(out.tm_zone) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        Some((out.tm_gmtoff, out.tm_isdst as i32, name))
-    };
-
-    let winter = off(jan);
-    let summer = off(jul);
-
-    // `timezone` is the standard-time offset (west positive == -gmtoff).  Prefer
-    // the sample that is not in DST for the standard name/offset.
-    let (std_off, std_name) = match (&winter, &summer) {
-        (Some((wo, wd, wn)), Some((so, sd, sn))) => {
-            if *wd <= 0 {
-                (*wo, wn.clone())
-            } else if *sd <= 0 {
-                (*so, sn.clone())
-            } else {
-                (*wo, wn.clone())
-            }
-        }
-        (Some((wo, _, wn)), None) => (*wo, wn.clone()),
-        (None, Some((so, _, sn))) => (*so, sn.clone()),
-        (None, None) => (0, "UTC".to_string()),
-    };
-
-    // The DST offset/name, when a DST rule exists.
-    let dst = match (&winter, &summer) {
-        (_, Some((so, sd, sn))) if *sd > 0 => Some((*so, sn.clone())),
-        (Some((wo, wd, wn)), _) if *wd > 0 => Some((*wo, wn.clone())),
-        _ => None,
-    };
-
-    let timezone = -std_off;
-    let (altzone, dst_name, daylight) = match dst {
-        Some((doff, dname)) => (-doff, dname, 1),
-        None => (timezone, std_name.clone(), 0),
-    };
-
-    TzInfo {
-        timezone,
-        altzone,
-        daylight,
-        std_name,
-        dst_name,
-    }
-}
-
-#[cfg(not(unix))]
-fn tz_info() -> TzInfo {
-    TzInfo {
-        timezone: 0,
-        altzone: 0,
-        daylight: 0,
-        std_name: "UTC".to_string(),
-        dst_name: "UTC".to_string(),
-    }
 }
 
 #[cfg(test)]
