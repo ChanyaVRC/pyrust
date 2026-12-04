@@ -113,7 +113,7 @@ pub(super) fn origin_of(interp: &mut Interpreter, tp: &Value) -> Result<Value> {
 }
 
 /// CPython's `_is_param_expr(arg)`.
-fn is_param_expr(value: &Value) -> bool {
+pub(super) fn is_param_expr(value: &Value) -> bool {
     matches!(
         value.kind(),
         ValueKind::Ellipsis | ValueKind::Tuple(_) | ValueKind::List(_)

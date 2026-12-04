@@ -289,6 +289,10 @@ impl Interpreter {
                             value: index,
                         }],
                     )
+                } else if pyrust_builtins::generic_alias::is_generic_alias(target) {
+                    // `types.GenericAlias.__getitem__` substitutes type
+                    // parameters (`list[T][int]`, `typing.List[T][int]`).
+                    crate::interpreter::typing_generic_alias_getitem(self, target, index)
                 } else {
                     // Built-in object types opt in to subscripting via
                     // `BuiltinTypeOps::get_item`. The default implementation

@@ -115,6 +115,11 @@ impl Interpreter {
                 return Ok(value);
             }
         }
+        // `TypeAliasType.__parameters__` is computed from `__type_params__`
+        // (a `TypeVarTuple` is reported unpacked, `typing.Unpack[Ts]`).
+        if name == "__parameters__" && is_type_alias_class(&instance.borrow().class) {
+            return type_alias_parameters(self, &instance);
+        }
         if name == "__evaluate_value__" && is_type_alias_class(&instance.borrow().class) {
             let class_name = instance.borrow().class.borrow().name.clone();
             return Err(pyrust_core::py_err!(

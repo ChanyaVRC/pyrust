@@ -66,12 +66,24 @@ fn build_type_alias_class() -> Rc<RefCell<PyClass>> {
         "__init__".to_string(),
         Value::builtin_function("builtins.TypeAliasType.__init__"),
     );
+    // PEP 604: `A | None` / `None | A` build a `types.UnionType`
+    // (`_Py_union_type_or`).
+    attrs.insert(
+        "__or__".to_string(),
+        Value::builtin_function("builtins.TypeAliasType.__or__"),
+    );
+    attrs.insert(
+        "__ror__".to_string(),
+        Value::builtin_function("builtins.TypeAliasType.__ror__"),
+    );
     // CPython exposes `TypeAliasType` from `typing`, so
     // `type(my_alias).__module__ == "typing"` and the bare class reprs as
     // `<class 'typing.TypeAliasType'>` (issue #2779).
     attrs.insert("__module__".to_string(), Value::string("typing"));
     let mut class = PyClass::new("TypeAliasType", "TypeAliasType", None, attrs);
     class.canonical_tag = Some(pyrust_core::CanonicalClassTag::TypeAliasType);
+    // `tp_name` is the dotted `typing.TypeAliasType` in operand errors.
+    class.error_name = Some("typing.TypeAliasType");
     class.non_subclassable_name = Some("typing.TypeAliasType");
     Rc::new(RefCell::new(class))
 }
@@ -440,7 +452,7 @@ pub(crate) fn typing_class_singletons_initialized() -> [(&'static str, bool); 6]
 pub(crate) fn type_alias_readonly_attr_error(name: &str) -> Option<String> {
     match name {
         "__name__" => Some("readonly attribute".to_string()),
-        "__value__" | "__type_params__" | "__module__" => Some(format!(
+        "__value__" | "__type_params__" | "__module__" | "__parameters__" => Some(format!(
             "attribute '{name}' of 'typing.TypeAliasType' objects is not writable"
         )),
         _ => None,
@@ -480,6 +492,75 @@ pub(crate) fn make_type_alias_from_syntax(
         type_params,
         module,
     ))
+}
+
+/// `_Py_union_type_or` for a `TypeAliasType` operand: `A | None`,
+/// `None | A`, `A | int`, `A | list[int]` build a `types.UnionType`.
+/// `typing` aliases (`List[int]`, `Optional[int]`) and every other operand
+/// answer `NotImplemented` so the reflected / `typing` hooks decide.
+pub(crate) fn type_alias_union(this: Value, other: Value, reflected: bool) -> Value {
+    if crate::interpreter::typing_is_typing_generic_alias(&other) {
+        return Value::not_implemented();
+    }
+    let unionable = match other.kind() {
+        ValueKind::None | ValueKind::PyClass(_) | ValueKind::BuiltinFunction(_) => true,
+        ValueKind::PyInstance(instance) => is_type_alias_class(&instance.borrow().class),
+        _ => {
+            pyrust_builtins::union_type::is_union_type(&other)
+                || pyrust_builtins::generic_alias::is_generic_alias(&other)
+        }
+    };
+    if !unionable {
+        return Value::not_implemented();
+    }
+    let none_type = || {
+        Value::py_class(crate::interpreter::canonical_class_by_tag(
+            pyrust_core::CanonicalClassTag::NoneType,
+        ))
+    };
+    let other = if other.is_none() { none_type() } else { other };
+    if reflected {
+        pyrust_builtins::union_type::make_union_type(other, this)
+    } else {
+        pyrust_builtins::union_type::make_union_type(this, other)
+    }
+}
+
+/// `TypeAliasType.__parameters__`: the declared type parameters, with each
+/// `TypeVarTuple` unpacked to `typing.Unpack[Ts]` (CPython's
+/// `unpack_typevartuples`).
+pub(crate) fn type_alias_parameters(
+    interp: &mut Interpreter,
+    instance: &Rc<RefCell<PyInstance>>,
+) -> Result<Value> {
+    let declared = instance.borrow().attrs.get("__type_params__").cloned();
+    let items: Vec<Value> = match declared.as_ref().map(Value::kind) {
+        Some(ValueKind::Tuple(items)) => items.to_vec(),
+        _ => return Ok(Value::tuple(vec![])),
+    };
+    let mut unpack: Option<Value> = None;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let is_tvt = matches!(
+            item.kind(),
+            ValueKind::PyInstance(param) if is_typevartuple_class(&param.borrow().class)
+        );
+        if !is_tvt {
+            out.push(item);
+            continue;
+        }
+        let unpack = match &unpack {
+            Some(unpack) => unpack.clone(),
+            None => {
+                let typing = interp.load_module("typing")?;
+                let resolved = interp.get_attr(&typing, "Unpack")?;
+                unpack = Some(resolved.clone());
+                resolved
+            }
+        };
+        out.push(interp.eval_index(&unpack, item)?);
+    }
+    Ok(Value::tuple(out))
 }
 
 /// Populate a freshly-created TypeVar's lazy bound/constraint storage.

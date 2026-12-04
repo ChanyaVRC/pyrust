@@ -692,9 +692,23 @@ pub fn collect_parameters(args: &Value) -> Value {
                     }
                 }
             }
-            // A TypeVar / ParamSpec / TypeVarTuple is a PyInstance with a `__name__` attribute.
-            ValueKind::PyInstance(inst_rc) if inst_rc.borrow().attrs.get("__name__").is_some() => {
+            // A TypeVar / ParamSpec / TypeVarTuple is a type parameter.
+            ValueKind::PyInstance(inst_rc) if is_type_parameter_class(&inst_rc.borrow().class) => {
                 push_unique(&mut out, item.clone());
+            }
+            // A generic PEP 695 alias (`type B[T] = ...`) contributes its
+            // declared type parameters (`list[B].__parameters__ == (T,)`).
+            ValueKind::PyInstance(inst_rc)
+                if inst_rc.borrow().class.borrow().canonical_tag
+                    == Some(CanonicalClassTag::TypeAliasType) =>
+            {
+                if let Some(params) = inst_rc.borrow().attrs.get("__type_params__")
+                    && let ValueKind::Tuple(nested) = params.kind()
+                {
+                    for p in nested.iter() {
+                        push_unique(&mut out, p.clone());
+                    }
+                }
             }
             // Wrapper aliases such as `typing._UnpackGenericAlias` expose their
             // collected parameters via `__parameters__`.
@@ -711,6 +725,18 @@ pub fn collect_parameters(args: &Value) -> Value {
         }
     }
     Value::tuple(out)
+}
+
+/// True for the classes of `TypeVar`, `ParamSpec` and `TypeVarTuple`.
+fn is_type_parameter_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    matches!(
+        class.borrow().canonical_tag,
+        Some(
+            CanonicalClassTag::TypeVar
+                | CanonicalClassTag::ParamSpec
+                | CanonicalClassTag::TypeVarTuple
+        )
+    )
 }
 
 /// Append `v` to `out` only if no element already equal to it is present

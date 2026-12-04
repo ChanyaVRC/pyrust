@@ -202,7 +202,7 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
     if matches!(name, "__bound__" | "__constraints__") && is_typevar_class(&instance.class) {
         return ReadAttributeCachePlan::Uncacheable;
     }
-    if name == "__value__" && is_type_alias_class(&instance.class) {
+    if matches!(name, "__value__" | "__parameters__") && is_type_alias_class(&instance.class) {
         return ReadAttributeCachePlan::Uncacheable;
     }
 
