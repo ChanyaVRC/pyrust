@@ -8,9 +8,10 @@
 //! over unchanged:
 //!
 //! * Unix (glibc, musl, macOS): `localtime_r`, `gmtime_r`, `mktime`,
-//!   `tzset` and the `timezone` / `daylight` / `tzname` globals.  The zone
-//!   name and UTC offset of a broken-down time are its `tm_zone` /
-//!   `tm_gmtoff`.
+//!   `tzset` and the `tzname` global.  The zone name and UTC offset of a
+//!   broken-down time are its `tm_zone` / `tm_gmtoff`, and `time.timezone`
+//!   / `altzone` / `daylight` / `tzname` come from probing January and July
+//!   of the current year.
 //! * Windows (UCRT): `_localtime64_s` (which rejects timestamps before 1970
 //!   or past year 3000 with `EINVAL`), `_gmtime64_s` (12 hours before 1970
 //!   at the earliest), `_mktime64`, `_tzset` and `_get_timezone` /
@@ -104,19 +105,17 @@ fn format_utc_offset(gmtoff: i64) -> String {
 #[cfg(unix)]
 #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
 mod platform {
-    use std::ffi::{CStr, c_char, c_int, c_long};
+    use std::ffi::{CStr, c_char};
 
     use super::{BrokenDown, MktimeInput, TzConstants, time_t_overflow};
     use crate::error::{PyError, Result};
 
-    // `tzset(3)` and the XSI timezone globals.  The `libc` crate exposes
-    // none of them on every Unix, so declare them directly (they exist in
-    // glibc, musl and macOS libSystem).
+    // `tzset(3)` and the `tzname` global (read by `strftime("%Z")`).  The
+    // `libc` crate does not expose them on every Unix, so declare them
+    // directly (they exist in glibc, musl and macOS libSystem).
     #[allow(non_upper_case_globals)]
     unsafe extern "C" {
         fn tzset();
-        static mut timezone: c_long;
-        static mut daylight: c_int;
         static mut tzname: [*mut c_char; 2];
     }
 
@@ -175,25 +174,62 @@ mod platform {
         decode(names[index.min(1)])
     }
 
+    /// `init_timezone()` without `HAVE_DECL_TZNAME`: `struct tm` has
+    /// `tm_zone` on glibc, musl and macOS, so autoconf never checks for the
+    /// `tzname` declaration and CPython probes the zone in effect at the
+    /// start of the current (Julian) year and half a year later instead of
+    /// reading the C globals.  It does not call `tzset()` itself.
     pub(crate) fn init_timezone() -> TzConstants {
-        tzset_now();
-        // SAFETY: plain reads of the C library's timezone globals, which
-        // `tzset` has just initialised.
-        let (tz, dl) = unsafe {
-            (
-                std::ptr::addr_of!(timezone).read(),
-                std::ptr::addr_of!(daylight).read(),
-            )
-        };
-        let timezone_secs = i64::from(tz);
-        TzConstants {
-            timezone: timezone_secs,
-            // Neither glibc nor macOS has an `altzone` global, so CPython
-            // reports `timezone - 3600` (`#ifndef HAVE_ALTZONE`).
-            altzone: timezone_secs - 3600,
-            daylight: i64::from(dl),
-            tzname: [tzname_at(0), tzname_at(1)],
+        const YEAR: libc::time_t = (365 * 24 + 6) * 3600;
+        // SAFETY: `time(NULL)` only returns the current time.
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        let jan = now / YEAR * YEAR;
+        let (janzone, janname) = probe_zone(jan);
+        let (julyzone, julyname) = probe_zone(jan + YEAR / 2);
+        if janzone < julyzone {
+            // DST is reversed in the southern hemisphere.
+            TzConstants {
+                timezone: julyzone,
+                altzone: janzone,
+                daylight: i64::from(janzone != julyzone),
+                tzname: [julyname, janname],
+            }
+        } else {
+            TzConstants {
+                timezone: janzone,
+                altzone: julyzone,
+                daylight: i64::from(janzone != julyzone),
+                tzname: [janname, julyname],
+            }
         }
+    }
+
+    /// `_PyTime_localtime(t)` then `get_zone` / `get_gmtoff`: seconds west
+    /// of UTC and the zone name (`tm_zone`, or three spaces when it is
+    /// null), cut to 9 bytes like CPython's `char name[10]` buffers.
+    fn probe_zone(t: libc::time_t) -> (i64, String) {
+        // SAFETY: an all-zero `tm` is a valid value (null `tm_zone`).
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers refer to live stack values.  CPython ignores
+        // a failure here as well and reads the (zeroed) `tm`.
+        unsafe { libc::localtime_r(&t, &mut tm) };
+        let zone: *const c_char = tm.tm_zone;
+        let name: Vec<u8> = if zone.is_null() {
+            b"   ".to_vec()
+        } else {
+            // SAFETY: `tm_zone` points at a NUL-terminated name owned by the
+            // C library.
+            unsafe { CStr::from_ptr(zone) }
+                .to_bytes()
+                .iter()
+                .take(9)
+                .copied()
+                .collect()
+        };
+        (
+            -i64::from(tm.tm_gmtoff),
+            String::from_utf8_lossy(&name).into_owned(),
+        )
     }
 
     /// `localtime_r` (`local`) or `gmtime_r` of `t`.
@@ -548,8 +584,9 @@ mod platform {
     }
 }
 
-/// `init_timezone()`: run `tzset()` and read `time.timezone`,
-/// `time.altzone`, `time.daylight` and `time.tzname` the way CPython does.
+/// `init_timezone()`: `time.timezone`, `time.altzone`, `time.daylight` and
+/// `time.tzname` the way CPython computes them (the C globals after
+/// `tzset()` on Windows, a January / July `localtime` probe on Unix).
 pub(crate) fn init_timezone() -> TzConstants {
     platform::init_timezone()
 }
@@ -653,6 +690,19 @@ mod tests {
                 civil_seconds(tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec) - offset,
                 t
             );
+        }
+    }
+
+    #[test]
+    fn init_timezone_orders_standard_before_daylight() {
+        let tz = init_timezone();
+        // Unix sorts the January / July probes so `timezone` is the larger
+        // (standard) offset; Windows reports `timezone - 3600`.
+        assert!(tz.altzone <= tz.timezone, "{tz:?}");
+        if cfg!(unix) {
+            assert_eq!(tz.daylight, i64::from(tz.altzone != tz.timezone), "{tz:?}");
+        } else {
+            assert_eq!(tz.altzone, tz.timezone - 3600, "{tz:?}");
         }
     }
 
