@@ -1124,7 +1124,9 @@ impl Interpreter {
         // `call_user_function_expanded` and are no longer on the stack here
         // (they were popped before returning the error).  The call-site frames
         // were captured into the CAPTURED_ERROR_FRAMES thread-local by calls.rs.
-        let maybe_tb: Option<String> = if error_mode == ScriptErrorMode::FormatUncaught {
+        let maybe_report: Option<(String, Vec<pyrust_core::FrameInfo>)> = if error_mode
+            == ScriptErrorMode::FormatUncaught
+        {
             if let (Err(e), Some(filename)) = (&vm_result, &self.cold.script_filename) {
                 // CPython does not emit a traceback for SystemExit (the process
                 // exits cleanly).  Skip traceback formatting when the error is a
@@ -1274,30 +1276,8 @@ impl Interpreter {
                             }
                         }
                     }
-                    let error_line = self.format_error_line(e);
-                    // PEP 3134: walk __cause__ / __context__ and prepend each
-                    // chained exception's line with the appropriate connecting
-                    // banner ("The above exception was the direct cause of..."
-                    // or "During handling of the above exception...").
-                    let chain_prefix = if let pyrust_core::PyErrorKind::Raised(exc_val) = e.kind() {
-                        format_exc_chain_prefix(self, exc_val, &owned_filename, src)
-                    } else {
-                        String::new()
-                    };
-                    let main_tb = if let pyrust_core::PyErrorKind::Raised(exc_val) = e.kind()
-                        && is_exception_group_value(exc_val)
-                    {
-                        format_exception_group_traceback(
-                            self,
-                            exc_val,
-                            Some(&frames),
-                            &owned_filename,
-                            src,
-                        )
-                    } else {
-                        pyrust_core::format_traceback(&frames, &error_line)
-                    };
-                    Some(format!("{chain_prefix}{main_tb}"))
+                    let text = self.render_uncaught_text(e, &frames, &owned_filename, src, false);
+                    Some((text, frames))
                 }
             } else {
                 None
@@ -1313,12 +1293,21 @@ impl Interpreter {
         // the script-frame view (#520), so the write-back naturally carries
         // the correct value.
         self.write_back_script_locals(&local_index, &mut regs);
-        // If a traceback was formatted, return it as a pre-formatted Runtime
-        // error.  The `run_file` thread boundary extracts the raw message from
-        // `PyError::Runtime` (without the "Runtime error: " prefix) so the
-        // formatted traceback reaches `main`'s `eprintln!` unchanged.
-        if let Some(tb) = maybe_tb {
-            return Some(Err(PyError::runtime(tb)));
+        // If a traceback was formatted, hand it to the `sys.excepthook`
+        // dispatch (CPython's `PyErr_PrintEx`).  With the default hook it comes
+        // back as a pre-formatted Runtime error: the `run_file` thread boundary
+        // extracts the raw message from `PyError::Runtime` (without the
+        // "Runtime error: " prefix) so the formatted traceback reaches `main`'s
+        // `eprintln!` unchanged.  A replaced hook reports the exception itself,
+        // so the returned error only carries the already-reported marker.
+        if let Some((text, frames)) = maybe_report {
+            let uncaught_filename = self.cold.script_filename.clone();
+            return Some(Err(match (&vm_result, uncaught_filename) {
+                (Err(e), Some(filename)) => {
+                    self.dispatch_uncaught_exception(e, frames, text, &filename, src)
+                }
+                _ => PyError::runtime(text),
+            }));
         }
         Some(vm_result.map(|_| ()))
     }

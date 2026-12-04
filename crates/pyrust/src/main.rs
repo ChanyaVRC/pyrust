@@ -788,10 +788,7 @@ fn finish_cli_interpreter(
 ) -> Result<()> {
     if inspect {
         if let Err(err) = result {
-            match err.kind() {
-                crate::error::PyErrorKind::Runtime(msg) => eprintln!("{msg}"),
-                other => eprintln!("{other}"),
-            }
+            crate::error::print_escaped_error(&err);
             let _ = std::io::Write::flush(&mut std::io::stderr());
         }
         run_repl_loop(interp)?;
@@ -807,10 +804,7 @@ fn finish_cli_interpreter(
             || pyrust_core::finalizers_armed()
             || pyrust_core::live_finalizable_instances() != 0
         {
-            match err.kind() {
-                crate::error::PyErrorKind::Runtime(msg) => eprintln!("{msg}"),
-                other => eprintln!("{other}"),
-            }
+            crate::error::print_escaped_error(&err);
             let _ = std::io::Write::flush(&mut std::io::stderr());
             interp.run_atexit_callbacks();
             interp.run_exit_finalizers();
@@ -1078,10 +1072,7 @@ fn main() {
         // PyError::Runtime already carries a fully-formatted message (e.g.
         // "SyntaxError: …" from the interpreter); print it raw so that we
         // don't prepend an extra "Runtime error: " prefix via Display.
-        match e.kind() {
-            crate::error::PyErrorKind::Runtime(msg) => eprintln!("{msg}"),
-            other => eprintln!("{other}"),
-        }
+        crate::error::print_escaped_error(&e);
         std::process::exit(1);
     }
     builtin_registry::report_stats_if_requested();

@@ -394,7 +394,7 @@ fn format_chained_exc_block(
 /// materialising the deferred placeholder (cold path) and walking the tb nodes.
 /// Returns `None` when the exception has no `__traceback__` (never raised) or
 /// the chain walks to an empty node list.
-fn chained_exc_frames(
+pub(crate) fn chained_exc_frames(
     interp: &mut crate::Interpreter,
     exc: &Value,
     filename: &std::sync::Arc<str>,
