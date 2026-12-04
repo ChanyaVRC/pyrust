@@ -441,12 +441,13 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         for i in 0..nparams {
             let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -506,12 +507,13 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         for i in 0..nparams {
             let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -574,7 +576,8 @@ impl Interpreter {
         let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         if let pyrust_core::ParamBind::Reg(r) = f.param_binds[0] {
             self.tramp_arena[base + r as usize] = recv;
         }
@@ -582,7 +585,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -662,12 +665,13 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let instance_slot = base + num_regs;
-        self.tramp_arena.resize(instance_slot + 1, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs + 1);
         for i in 0..argc as u32 {
             let v = match vm_read(st.regs, func_reg + 1 + i, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -889,7 +893,8 @@ impl Interpreter {
         let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         let first_arg = usize::from(recv.is_some());
         if let Some(recv) = recv
             && let pyrust_core::ParamBind::Reg(r) = f.param_binds[0]
@@ -900,7 +905,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, args_base + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -913,7 +918,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -926,7 +931,7 @@ impl Interpreter {
             // for, since no `__defaults__` override is installed; decline
             // defensively rather than leave the parameter unbound.
             let Some(default) = &f.params[pi as usize].default else {
-                self.tramp_arena.truncate(base);
+                Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };
             if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
@@ -1014,7 +1019,8 @@ impl Interpreter {
         let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         let mut star_items: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
         let mut pi = 0usize;
         if let Some(recv) = recv {
@@ -1029,7 +1035,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -1124,7 +1130,8 @@ impl Interpreter {
         let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
-        self.tramp_arena.resize(base + num_regs, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs);
         let nfixed = plan.nfixed as usize;
         let mut star_items: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
         let mut pi = 0usize;
@@ -1141,7 +1148,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -1160,7 +1167,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -1186,7 +1193,7 @@ impl Interpreter {
                     vm_tramp_bind_param(&mut self.tramp_arena, base, f, varkw as usize, dict);
                 }
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             }
@@ -1195,7 +1202,7 @@ impl Interpreter {
             // Present while no `__defaults__` override is installed (see
             // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
             let Some(default) = &f.params[omitted as usize].default else {
-                self.tramp_arena.truncate(base);
+                Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };
             vm_tramp_bind_param(
@@ -1290,12 +1297,13 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let instance_slot = base + num_regs;
-        self.tramp_arena.resize(instance_slot + 1, Value::unset());
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        Value::extend_unset(&mut self.tramp_arena, num_regs + 1);
         for i in 0..npos_args {
             let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -1308,7 +1316,7 @@ impl Interpreter {
             let v = match vm_read(st.regs, kw_base + i as u32, *st.num_locals) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.tramp_arena.truncate(base);
+                    Value::truncate_values(&mut self.tramp_arena, base);
                     return Ok(TrampEnter::VmErr(e));
                 }
             };
@@ -1320,7 +1328,7 @@ impl Interpreter {
             // Present while no `__defaults__` override is installed (see
             // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
             let Some(default) = &f.params[pi as usize].default else {
-                self.tramp_arena.truncate(base);
+                Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };
             if let pyrust_core::ParamBind::Reg(r) = f.param_binds[pi as usize] {
@@ -1615,7 +1623,7 @@ impl Interpreter {
             let saved = self.tramp_stack.pop().unwrap();
             let detached_view = self.detach_vm_frame_view();
             let memo_key = saved.memo_key;
-            self.tramp_arena.truncate(*st.tramp_active_base);
+            Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
             *st.tramp_active_base = saved.saved_base;
             *st.regs = saved.saved_regs;
             *st.cells = saved.saved_cells;
@@ -1651,7 +1659,7 @@ impl Interpreter {
         }
         debug_assert!(saved.memo_key.is_none());
         let detached_view = self.detach_vm_frame_view();
-        self.tramp_arena.truncate(*st.tramp_active_base);
+        Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
         *st.tramp_active_base = saved.saved_base;
         *st.regs = saved.saved_regs;
         *st.cells = saved.saved_cells;
@@ -1755,7 +1763,7 @@ impl Interpreter {
         debug_assert_eq!(self.tramp_arena.len(), instance_slot + 1);
         let instance = std::mem::replace(&mut self.tramp_arena[instance_slot], Value::unset());
         let detached_view = self.detach_vm_frame_view();
-        self.tramp_arena.truncate(*st.tramp_active_base);
+        Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
         *st.tramp_active_base = saved.saved_base;
         *st.regs = saved.saved_regs;
         *st.cells = saved.saved_cells;

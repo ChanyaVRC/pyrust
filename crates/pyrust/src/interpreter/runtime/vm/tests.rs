@@ -3806,4 +3806,262 @@ call_count = len(calls)
             Some(Value::int(9))
         );
     }
+
+    /// Direct low-level coverage for `Value::extend_unset` and
+    /// `Value::truncate_values` (#3819): every primitive/inline tag is skipped,
+    /// every heap tag (`TAG_STR` heap Layout A & B, `TAG_TUPLE`, `TAG_LIST`,
+    /// `TAG_OPAQUE`) is dropped exactly once, prefix elements are preserved,
+    /// and pre-reserved capacity is never reallocated.
+    #[test]
+    fn bulk_extend_unset_and_truncate_values_exact_drop_3819() {
+        use pyrust_core::{InstanceAttrs, PyBigInt, PyClass, PyInstance};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut arena: Vec<Value> = Vec::with_capacity(64);
+        let initial_ptr = arena.as_ptr();
+
+        let tracked_class = Rc::new(RefCell::new(PyClass::new(
+            "Tracked",
+            "Tracked",
+            None,
+            Default::default(),
+        )));
+        let make_tracked = || {
+            Rc::new(RefCell::new(PyInstance {
+                class: Rc::clone(&tracked_class),
+                attrs: InstanceAttrs::new(),
+            }))
+        };
+
+        // Prefix slot that must survive truncation to `base = 1`.
+        let prefix_inst = make_tracked();
+        arena.push(Value::list(vec![Value::py_instance(Rc::clone(
+            &prefix_inst,
+        ))]));
+        let base = arena.len();
+
+        // Extend with zero slots is a no-op.
+        Value::extend_unset(&mut arena, 0);
+        assert_eq!(arena.len(), base);
+
+        // Bulk extend within pre-reserved capacity must not reallocate.
+        Value::extend_unset(&mut arena, 20);
+        assert_eq!(arena.as_ptr(), initial_ptr);
+        assert_eq!(arena.len(), base + 20);
+        assert!(arena[base..].iter().all(Value::is_unset));
+
+        // Populate every NaN-box family in the tail window, embedding tracked
+        // `PyInstance`s inside each heap container so refcounts verify exact
+        // single-drop of every heap tag.
+        let list_inst = make_tracked();
+        let tuple_inst = make_tracked();
+        let small_tuple_inst = make_tracked();
+        let direct_inst = make_tracked();
+        let heap_str = Value::string("a_heap_allocated_string_payload");
+        let heap_slice = heap_str.string_slice(2, 18);
+
+        arena[base] = Value::none();
+        arena[base + 1] = Value::bool_(true);
+        arena[base + 2] = Value::int(-123_456);
+        arena[base + 3] = Value::float(3.5);
+        arena[base + 4] = Value::float(f64::NAN);
+        arena[base + 5] = Value::not_implemented();
+        arena[base + 6] = Value::ellipsis();
+        arena[base + 7] = Value::string(""); // inline SSO len 0
+        arena[base + 8] = Value::string("hello"); // inline SSO len 5
+        arena[base + 9] = heap_str; // TAG_STR Layout A
+        arena[base + 10] = heap_slice; // TAG_STR Layout B
+        arena[base + 11] = Value::tuple(vec![
+            Value::py_instance(Rc::clone(&tuple_inst)),
+            Value::int(2),
+            Value::int(3),
+            Value::int(4),
+        ]); // TAG_TUPLE
+        arena[base + 12] = Value::list(vec![Value::py_instance(Rc::clone(&list_inst))]); // TAG_LIST
+        arena[base + 13] = Value::py_instance(Rc::clone(&direct_inst)); // TAG_OPAQUE (PyInstance)
+        arena[base + 14] = Value::tuple_from_slice(&[
+            Value::py_instance(Rc::clone(&small_tuple_inst)),
+            Value::int(8),
+        ]); // TAG_OPAQUE (SmallTuple2)
+        arena[base + 15] = Value::bigint(PyBigInt::from(1u8) << 100); // TAG_OPAQUE (BigInt)
+        // Slots `base + 16..base + 20` remain UNSET.
+
+        assert_eq!(Rc::strong_count(&prefix_inst), 2);
+        assert_eq!(Rc::strong_count(&list_inst), 2);
+        assert_eq!(Rc::strong_count(&tuple_inst), 2);
+        assert_eq!(Rc::strong_count(&small_tuple_inst), 2);
+        assert_eq!(Rc::strong_count(&direct_inst), 2);
+
+        // Truncating to >= len is a no-op.
+        let cur_len = arena.len();
+        Value::truncate_values(&mut arena, cur_len);
+        Value::truncate_values(&mut arena, cur_len + 5);
+        assert_eq!(arena.len(), base + 20);
+        assert_eq!(Rc::strong_count(&direct_inst), 2);
+
+        // Truncate back to `base`: every heap slot in the tail drops once.
+        Value::truncate_values(&mut arena, base);
+        assert_eq!(arena.len(), base);
+        assert_eq!(arena.as_ptr(), initial_ptr);
+        assert_eq!(Rc::strong_count(&list_inst), 1);
+        assert_eq!(Rc::strong_count(&tuple_inst), 1);
+        assert_eq!(Rc::strong_count(&small_tuple_inst), 1);
+        assert_eq!(Rc::strong_count(&direct_inst), 1);
+        assert_eq!(Rc::strong_count(&prefix_inst), 2);
+
+        // Growing past capacity works safely too.
+        Value::extend_unset(&mut arena, 128);
+        assert_eq!(arena.len(), base + 128);
+        assert!(arena[base..].iter().all(Value::is_unset));
+        Value::truncate_values(&mut arena, 0);
+        assert!(arena.is_empty());
+        assert_eq!(Rc::strong_count(&prefix_inst), 1);
+    }
+
+    /// End-to-end trampoline frame register teardown (#3819):
+    /// 1. Heap locals & expression temps drop exactly once on plain, method,
+    ///    constructor, keyword, and variadic trampolined returns (checked via
+    ///    `weakref` callback counts).
+    /// 2. Recursion-limit unwind drops every live trampolined frame's heap
+    ///    locals/temps cleanly and leaves `tramp_arena` empty.
+    /// 3. Exception unwind through nested trampolined frames holding lists and
+    ///    weakref-tracked objects drops every temporary exactly once.
+    #[test]
+    fn trampoline_register_teardown_exact_drop_and_unwind_3819() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+import sys
+import weakref
+
+class Token:
+    def __init__(self, tag):
+        self.tag = tag
+
+dead = []
+refs = []
+
+def track(tag):
+    obj = Token(tag)
+    refs.append(weakref.ref(obj, lambda _r, t=tag: dead.append(t)))
+    return obj
+
+# 1. Plain trampolined function with many locals, unexecuted branches,
+#    inline primitives, heap containers, and anonymous expression temps.
+def plain_with_temps(flag, x):
+    a = 1
+    b = 2.5
+    c = "abc"
+    d = "heap_allocated_string_value"
+    t1 = track("plain_local_1")
+    tmp_list = [track("plain_list_elem"), "another_heap_string", (1, 2, 3, 4)]
+    # Anonymous expression temp holding a heap Token:
+    _ = track("plain_expr_temp").tag
+    if flag:
+        u1 = u2 = u3 = u4 = u5 = u6 = u7 = u8 = 0
+        u9 = u10 = u11 = u12 = u13 = u14 = u15 = u16 = 0
+        return u1 + u16
+    t2 = track("plain_local_2")
+    return x + a + len(tmp_list) + len(c) + len(d) + int(b) + (1 if t1 is not t2 else 0)
+
+res = plain_with_temps(False, 10)
+assert res == 10 + 1 + 3 + 3 + 27 + 2 + 1
+assert sorted(dead) == [
+    "plain_expr_temp",
+    "plain_list_elem",
+    "plain_local_1",
+    "plain_local_2",
+], dead
+assert len(dead) == 4
+
+# Method, constructor, keyword, and variadic trampolined calls.
+dead.clear()
+class Holder:
+    def __init__(self, label):
+        self.label = label
+        local_tok = track("ctor_" + label)
+        self.seen = local_tok.tag
+
+    def compute(self, k, extra="default_heap_string"):
+        m_tok = track("meth_" + self.label)
+        return len(m_tok.tag) + len(extra) + k
+
+def kw_fn(a, b=1, c=2):
+    k_tok = track("kw_local")
+    return a + b + c + len(k_tok.tag)
+
+def var_fn(head, *rest, **kw):
+    v_tok = track("var_local")
+    return head + len(rest) + len(kw) + len(v_tok.tag)
+
+for _ in range(3):
+    h = Holder("x")
+    assert h.compute(1) > 0
+    assert kw_fn(1, c=5, b=2) == 16
+    assert var_fn(1, 2, 3) == 12
+    assert var_fn(1, 2, extra=9) == 12
+
+assert dead.count("ctor_x") == 3, dead
+assert dead.count("meth_x") == 3, dead
+assert dead.count("kw_local") == 3, dead
+assert dead.count("var_local") == 6, dead
+assert len(dead) == 15
+
+# 2. Exception unwind across nested trampolined frames with live lists & temps.
+dead.clear()
+def boom(depth):
+    local_list = [track(f"exc_list_{depth}"), track(f"exc_list2_{depth}")]
+    local_tok = track(f"exc_local_{depth}")
+    local_str = f"heap_string_at_depth_{depth}"
+    if depth == 0:
+        raise ValueError(f"{local_tok.tag}:{len(local_list)}:{len(local_str)}")
+    return boom(depth - 1)
+
+try:
+    boom(5)
+    assert False, "expected ValueError"
+except ValueError as exc:
+    assert exc.args[0].startswith("exc_local_0:2:")
+
+# 6 frames (depth 5..0) * 3 tracked objects each = 18 exact drops.
+assert len(dead) == 18, (len(dead), dead)
+assert len(set(dead)) == 18, dead
+
+# 3. Recursion-limit unwind with live heap temps on every trampolined frame.
+dead.clear()
+created = 0
+old_limit = sys.getrecursionlimit()
+sys.setrecursionlimit(45)
+try:
+    def recurse_to_limit(n):
+        global created
+        tag = f"rec_{n}"
+        tok = track(tag)
+        created += 1
+        buf = [tok, "heap_payload_for_recursion_frame"]
+        return 1 + recurse_to_limit(n + 1) + len(buf)
+
+    try:
+        recurse_to_limit(0)
+        assert False, "expected RecursionError"
+    except RecursionError:
+        pass
+finally:
+    sys.setrecursionlimit(old_limit)
+
+assert created > 5, created
+assert len(dead) == created, (len(dead), created)
+assert len(set(dead)) == created, (len(set(dead)), created)
+"#,
+                None,
+                None,
+            )
+            .expect("trampoline register teardown must drop every heap slot exactly once");
+
+        assert!(interp.tramp_stack.is_empty());
+        assert!(interp.tramp_arena.is_empty());
+        assert!(interp.gen_drive_stack.is_empty());
+    }
 }
