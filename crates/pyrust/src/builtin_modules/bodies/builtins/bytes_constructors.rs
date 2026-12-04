@@ -237,7 +237,7 @@ pyrust_module! {
                 } else {
                     "strict".to_string()
                 };
-                encode_str_to_bytes(&source, &encoding, &errors)
+                _interp.encode_str_via_codecs(&source, &encoding, &errors)
             }
             _ => Err(PyError::named(
                 "TypeError",
@@ -373,7 +373,7 @@ pyrust_module! {
                     "strict".to_string()
                 };
                 // Reuse the string encoding logic from bytes, then wrap as bytearray.
-                let bytes_val = encode_str_to_bytes(&source, &encoding, &errors)?;
+                let bytes_val = _interp.encode_str_via_codecs(&source, &encoding, &errors)?;
                 let data = match bytes_val.kind() {
                     ValueKind::Bytes(rc) => (**rc).clone(),
                     _ => unreachable!("encode_str_to_bytes returns bytes"),

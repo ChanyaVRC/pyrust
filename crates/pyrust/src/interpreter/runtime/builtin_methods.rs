@@ -37,6 +37,7 @@ include!("builtin_methods/sequences.rs");
 include!("builtin_methods/iterables.rs");
 include!("builtin_methods/containers.rs");
 include!("builtin_methods/text_bytes.rs");
+include!("builtin_methods/codec_registry.rs");
 include!("builtin_methods/str_kwargs.rs");
 include!("builtin_methods/bound.rs");
 include!("builtin_methods/bound_objects.rs");

@@ -255,6 +255,9 @@ impl Interpreter {
         } else {
             coerced_kw.as_ref().unwrap_or(kw)
         };
+        if bytearray && method == "decode" {
+            return self.call_bytearray_decode(receiver, &args_vec, kw);
+        }
         // Thread any keyword arguments through to the builtin object
         // (e.g. `bytearray.split(maxsplit=1)`); `call_method` keeps its
         // kwargs `String`-keyed.

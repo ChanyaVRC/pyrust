@@ -155,7 +155,7 @@ mod bytes_constructors {
     use super::{
         ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, Result, Value,
         ValueKind, bind_bytes_like_slots, bytes_count_via_index, bytes_element_to_u8,
-        bytes_from_items, effective_builtin_receiver, encode_str_to_bytes, invoke_class_method,
+        bytes_from_items, effective_builtin_receiver, invoke_class_method,
         lookup_value_special_method, try_fast_bytes_elems, value_type_name_str,
     };
     include!("builtins/bytes_constructors.rs");

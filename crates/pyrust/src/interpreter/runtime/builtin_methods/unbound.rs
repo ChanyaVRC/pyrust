@@ -901,6 +901,9 @@ impl Interpreter {
                         } else {
                             coerced_kw.as_ref().unwrap_or(&kw)
                         };
+                        if method == "decode" {
+                            return self.call_bytearray_decode(&self_val, &args_vec, kw);
+                        }
                         let kw_str: indexmap::IndexMap<String, Value> = kw
                             .iter()
                             .map(|(k, v)| {

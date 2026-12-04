@@ -112,7 +112,7 @@ pyrust_module! {
                 }
             },
         };
-        pyrust_builtins::bytes::decode_bytes(&bytes, &encoding, &errors)
+        _interp.decode_bytes_via_codecs(&bytes, &encoding, &errors)
     }
 
 }
