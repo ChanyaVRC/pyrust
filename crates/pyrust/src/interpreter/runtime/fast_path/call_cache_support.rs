@@ -476,8 +476,9 @@ impl Interpreter {
                     };
                 // Resolve canonical primitive classes (`str`, `int`, `float`,
                 // `bool`, `list`, `tuple`, ...), the six `BuiltinTypeClass`
-                // singletons, and untagged `range` to their registry vectorcall
-                // entry when its dispatch matches `PRIMITIVE_CLASS_DISPATCH`.
+                // singletons, untagged `range`, and exact `type` (1-arg
+                // `type(x)` vectorcall, issue #3821) to their fast entry when
+                // their dispatch matches `PRIMITIVE_CLASS_DISPATCH`.
                 let registration_name = canonical_tag
                     .filter(|tag| tag.is_primitive())
                     .map(|tag| tag.canonical_name())
@@ -489,14 +490,30 @@ impl Interpreter {
                         std::rc::Rc::ptr_eq(&class, &crate::interpreter::range_class_singleton())
                             .then_some("range")
                     });
-                let fast = registration_name.and_then(|name| {
-                    crate::builtin_registry::lookup_registration(name).and_then(|registration| {
-                        std::ptr::fn_addr_eq(registration.dispatch, dispatch)
-                            .then_some(registration.fast)
-                            .flatten()
-                            .map(|fast| (fast, registration.min_arity, registration.max_arity))
+                let fast = registration_name
+                    .and_then(|name| {
+                        crate::builtin_registry::lookup_registration(name).and_then(
+                            |registration| {
+                                std::ptr::fn_addr_eq(registration.dispatch, dispatch)
+                                    .then_some(registration.fast)
+                                    .flatten()
+                                    .map(|fast| {
+                                        (fast, registration.min_arity, registration.max_arity)
+                                    })
+                            },
+                        )
                     })
-                });
+                    .or_else(|| {
+                        (std::rc::Rc::ptr_eq(&class, &crate::interpreter::type_class_singleton())
+                            && crate::builtin_registry::lookup("type").is_some_and(
+                                |reg_dispatch| std::ptr::fn_addr_eq(reg_dispatch, dispatch),
+                            ))
+                        .then_some((
+                            type_one_arg_vectorcall as BuiltinVectorcallDispatch,
+                            1,
+                            1,
+                        ))
+                    });
                 code.call_builtin_cache.borrow_mut().set_or_init(
                     &code.insns,
                     call_site,
@@ -789,8 +806,232 @@ impl Interpreter {
     }
 }
 
+/// 1-argument vectorcall fast entry for exact `type(x)` (issue #3821).
+///
+/// Mirrors CPython's `CALL_NO_KW_TYPE_1`: returns the actual runtime class
+/// (`value_class(&args[0])`) without allocating an expanded argument slice or
+/// consulting `__class__`. Other arities (including 3-argument class creation
+/// `type(name, bases, ns)`) and keyword calls miss the `1..=1` vectorcall
+/// guard and stay on the cached Expanded `dispatch` path.
+fn type_one_arg_vectorcall(_interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    debug_assert_eq!(args.len(), 1);
+    Ok(crate::interpreter::value_class(&args[0]))
+}
+
 #[inline]
 fn should_lend_builtin_call_arguments(function: &Value, arguments: &[Value]) -> bool {
     matches!(function.kind(), ValueKind::BuiltinFunction(_))
         && arguments.iter().any(Value::is_heap_tuple)
+}
+
+#[cfg(test)]
+mod type_one_arg_vectorcall_tests {
+    use super::{
+        BuiltinCallCacheMiss, BuiltinCallProbe, BuiltinVectorcallDispatch, CallBuiltinCacheEntry,
+        Interpreter, PyDict, Rc, RegSlice, Result, Value, ValueKind, type_one_arg_vectorcall,
+    };
+    use crate::bytecode::{FnCode, Insn};
+
+    fn make_call_code(argc: u8) -> FnCode {
+        FnCode {
+            insns: vec![Insn::Call(0, argc), Insn::Return(0)],
+            descs: Vec::new(),
+            filename: std::sync::Arc::from("<test>"),
+            qualname: std::sync::Arc::from("<module>"),
+            lineno_table: crate::bytecode::LinenoTable::empty(),
+            col_table: crate::bytecode::ColTable::empty(),
+            first_lineno: 0,
+            consts: vec![],
+            names: vec![],
+            num_regs: crate::bytecode::Reg::from(argc) + 1,
+            num_iters: 0,
+            num_locals: crate::bytecode::Reg::from(argc) + 1,
+            fn_protos: vec![],
+            cell_slots: smallvec::smallvec![],
+            own_cell_count: 0,
+            free_var_candidates: std::cell::OnceCell::new(),
+            is_generator: false,
+            is_coroutine: false,
+            is_class_method: false,
+            is_function_scope: false,
+            is_nested: false,
+            is_inlined_comp: false,
+            comp_enclosing_locals: None,
+            attr_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            global_cache: std::cell::RefCell::new(Vec::new()),
+            global_store_cache: std::cell::RefCell::new(Vec::new()),
+            global_cache_interest_masks: Vec::new(),
+            binop_cache: std::cell::RefCell::new(Vec::new()),
+            kwcall_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            fmt_spec_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            call_builtin_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            builtin_method_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            user_dunder_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            super_method_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            cached_code_object: std::cell::RefCell::new(None),
+            exc_table: Vec::new(),
+            has_exc_handlers: false,
+            dead_temps: Default::default(),
+        }
+    }
+
+    fn run_site(code: &FnCode, function: Value, args: Vec<Value>) -> Result<Value> {
+        let mut interp = Interpreter::default();
+        let mut regs = Vec::with_capacity(args.len() + 1);
+        regs.push(function);
+        regs.extend(args);
+        let regs_slice = unsafe { RegSlice::from_raw(regs.as_mut_ptr(), regs.len()) };
+        interp.run_bytecode(code, regs_slice)
+    }
+
+    #[test]
+    fn type_one_arg_populates_vectorcall_fast_entry() {
+        let type_cls = crate::interpreter::type_class_singleton();
+        let type_val = Value::py_class(Rc::clone(&type_cls));
+        let code = make_call_code(1);
+
+        let first = run_site(&code, type_val.clone(), vec![Value::int(42)])
+            .expect("cold type(42) must succeed");
+        let int_cls = crate::interpreter::primitive_class_by_name("int").expect("int class");
+        assert!(matches!(first.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, &int_cls)));
+
+        match code.call_builtin_cache.borrow().get(0) {
+            Some(CallBuiltinCacheEntry::Cached(entry)) => {
+                assert!(matches!(
+                    &entry.key,
+                    crate::interpreter::formatting::CallBuiltinCacheKey::PrimitiveClass(cached)
+                        if cached.as_ptr() == Rc::as_ptr(&type_cls)
+                ));
+                let Some((fast, min_arity, max_arity)) = entry.fast else {
+                    panic!("type cache entry must install 1-arg vectorcall fast entry");
+                };
+                assert_eq!((min_arity, max_arity), (1, 1));
+                assert!(std::ptr::fn_addr_eq(
+                    fast,
+                    type_one_arg_vectorcall as BuiltinVectorcallDispatch
+                ));
+            }
+            other => panic!("expected cached primitive entry for type, got {other:?}"),
+        }
+
+        let probe =
+            Interpreter::probe_builtin_vectorcall(&code, 0, &type_val, &[Value::string("a")]);
+        let BuiltinCallProbe::Vector(fast) = probe else {
+            panic!("warm 1-arg type(x) probe must return Vector");
+        };
+        let mut interp = Interpreter::default();
+        let str_result = fast(&mut interp, &[Value::string("a")]).expect("vectorcall must succeed");
+        let str_cls = crate::interpreter::primitive_class_by_name("str").expect("str class");
+        assert!(matches!(str_result.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, &str_cls)));
+    }
+
+    #[test]
+    fn type_vectorcall_falls_back_for_other_arities_unset_and_subclasses() {
+        let type_cls = crate::interpreter::type_class_singleton();
+        let type_val = Value::py_class(Rc::clone(&type_cls));
+        let code = make_call_code(1);
+        run_site(&code, type_val.clone(), vec![Value::none()])
+            .expect("warm-up type(None) must succeed");
+
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&code, 0, &type_val, &[]),
+            BuiltinCallProbe::Expanded(_)
+        ));
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(
+                &code,
+                0,
+                &type_val,
+                &[Value::int(1), Value::int(2)]
+            ),
+            BuiltinCallProbe::Expanded(_)
+        ));
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(
+                &code,
+                0,
+                &type_val,
+                &[
+                    Value::string("Dyn"),
+                    Value::tuple(Vec::new()),
+                    Value::dict(PyDict::default()),
+                ],
+            ),
+            BuiltinCallProbe::Expanded(_)
+        ));
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&code, 0, &type_val, &[Value::unset()]),
+            BuiltinCallProbe::Expanded(_)
+        ));
+        assert!(matches!(
+            Interpreter::probe_builtin_call_cache(&code, 0, &type_val, None),
+            BuiltinCallProbe::Expanded(_)
+        ));
+
+        let sub_meta = pyrust_core::PyClass::new(
+            "SubMeta".to_string(),
+            "SubMeta".to_string(),
+            Some(Rc::clone(&type_cls)),
+            indexmap::IndexMap::new(),
+        );
+        let sub_meta_val = Value::py_class(Rc::new(std::cell::RefCell::new(sub_meta)));
+        assert!(matches!(
+            Interpreter::probe_builtin_vectorcall(&code, 0, &sub_meta_val, &[Value::int(1)]),
+            BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::Class)
+        ));
+    }
+
+    #[test]
+    fn type_one_arg_vectorcall_returns_actual_class_and_respects_profile_hook() {
+        let mut interp = Interpreter::default();
+        let source = r#"
+import sys
+
+class Fake:
+    @property
+    def __class__(self):
+        return int
+
+def get_type(x):
+    return type(x)
+
+# Warm up the call site to install the 1-arg vectorcall entry.
+out = [get_type(i) for i in (1, "a", None, Fake())]
+assert out[0] is int and out[1] is str and out[2] is type(None) and out[3] is Fake
+assert Fake().__class__ is int
+
+events = []
+def prof(frame, event, arg):
+    if event in ("call", "return"):
+        events.append((event, frame.f_code.co_name))
+    elif event in ("c_call", "c_return"):
+        events.append((event, getattr(arg, "__name__", str(arg))))
+
+def call_one(fn, arg):
+    return fn(arg)
+
+# Warm call_one with type(x) before enabling profiling.
+for v in (1, 2, 3):
+    assert call_one(type, v) is int
+
+sys.setprofile(prof)
+try:
+    t1 = get_type(99)
+    t2 = call_one(type, Fake())
+    n = call_one(len, [1, 2])
+finally:
+    sys.setprofile(None)
+
+assert t1 is int
+assert t2 is Fake
+assert n == 2
+assert ("call", "get_type") in events
+assert ("return", "get_type") in events
+assert ("c_call", "len") in events
+assert ("c_return", "len") in events
+"#;
+        interp
+            .exec_source(source, None, None)
+            .expect("profiling + __class__ test must pass");
+    }
 }
