@@ -52,6 +52,11 @@ pub(crate) struct FileIoState {
     seekable: i8,
     closefd: bool,
     pub(super) blksize: i64,
+    /// Whether the handle is a character device: `-1` until `isatty()`
+    /// first asks (a handle's file type never changes, like the CRT's
+    /// `FDEV` flag `_Py_isatty` reads on Windows).
+    #[cfg(windows)]
+    char_device: i8,
 }
 
 impl FileIoState {
@@ -67,6 +72,8 @@ impl FileIoState {
             seekable: -1,
             closefd: true,
             blksize: 0,
+            #[cfg(windows)]
+            char_device: -1,
         }
     }
 
@@ -207,10 +214,34 @@ impl FileIoState {
         }
     }
 
-    pub(crate) fn isatty(&self) -> Result<bool> {
-        use std::io::IsTerminal;
+    /// `isatty()`, with `os.isatty`'s rule: on Windows a console handle (only
+    /// character devices are asked, and a file's type is probed once).
+    pub(crate) fn isatty(&mut self) -> Result<bool> {
         let file = self.file.as_ref().ok_or_else(err_closed)?;
-        Ok(file.is_terminal())
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+            use windows_sys::Win32::System::Console::GetConsoleMode;
+
+            let handle = file.as_raw_handle();
+            if self.char_device < 0 {
+                // SAFETY: `handle` belongs to the open `file`.
+                let file_type = unsafe { GetFileType(handle) };
+                self.char_device = i8::from(file_type == FILE_TYPE_CHAR);
+            }
+            if self.char_device == 0 {
+                return Ok(false);
+            }
+            let mut mode: u32 = 0;
+            // SAFETY: as above; `mode` is a valid out pointer.
+            Ok(unsafe { GetConsoleMode(handle, &mut mode) } != 0)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::IsTerminal;
+            Ok(file.is_terminal())
+        }
     }
 
     /// `internal_close()`: release the handle (and the descriptor when the
@@ -626,6 +657,8 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
             seekable: -1,
             closefd,
             blksize,
+            #[cfg(windows)]
+            char_device: -1,
         };
         Ok(())
     })?;
