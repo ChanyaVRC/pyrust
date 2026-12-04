@@ -5,11 +5,73 @@ pub(super) fn try_scalar_truthiness_fast(value: &Value) -> Option<bool> {
     value.try_scalar_truthiness()
 }
 
+/// Truth value of `a <op> b` for two plain floats, as consumed by the fused
+/// `CmpJumpIf*` instructions.
+///
+/// IEEE-754 comparisons match CPython 3.12.3 exactly: `NaN` yields `false` for
+/// `<, <=, >, >=, ==` and `true` for `!=`; `-0.0 == 0.0` is `true` and
+/// `-0.0 < 0.0` is `false`; `±inf` compares in natural order.
+#[inline(always)]
+fn float_cmp(a: f64, b: f64, op: BinaryOp) -> Option<bool> {
+    match op {
+        BinaryOp::Eq => Some(a == b),
+        BinaryOp::Ne => Some(a != b),
+        BinaryOp::Lt => Some(a < b),
+        BinaryOp::Le => Some(a <= b),
+        BinaryOp::Gt => Some(a > b),
+        BinaryOp::Ge => Some(a >= b),
+        _ => None,
+    }
+}
+
+/// Map a partial ordering (`None` for unordered `NaN`) to the truth value of a
+/// comparison operator.
+#[inline(always)]
+fn ordering_matches_cmp(ord: Option<std::cmp::Ordering>, op: BinaryOp) -> Option<bool> {
+    use std::cmp::Ordering;
+    match op {
+        BinaryOp::Eq => Some(ord == Some(Ordering::Equal)),
+        BinaryOp::Ne => Some(ord != Some(Ordering::Equal)),
+        BinaryOp::Lt => Some(ord == Some(Ordering::Less)),
+        BinaryOp::Le => Some(matches!(ord, Some(Ordering::Less | Ordering::Equal))),
+        BinaryOp::Gt => Some(ord == Some(Ordering::Greater)),
+        BinaryOp::Ge => Some(matches!(ord, Some(Ordering::Greater | Ordering::Equal))),
+        _ => None,
+    }
+}
+
+/// Exact comparison between a machine `int` (`i64`) and an exact `float`
+/// (`f64`).  Integers with `|i| <= 2^53` convert to `f64` with zero rounding
+/// error so IEEE-754 comparison is exact (including `NaN`, `-0.0`, and `±inf`);
+/// larger `i64` magnitudes delegate to [`pyrust_core::int_float_cmp`] so
+/// precision past `2^53` matches CPython 3.12.3.
+#[inline]
+fn int_float_cmp_op(i: i64, f: f64, op: BinaryOp) -> Option<bool> {
+    if i.unsigned_abs() <= (1u64 << 53) {
+        return float_cmp(i as f64, f, op);
+    }
+    ordering_matches_cmp(pyrust_core::int_float_cmp(i, f), op)
+}
+
+/// Exact comparison between an exact `float` (`f64`) and a machine `int`
+/// (`i64`).  See [`int_float_cmp_op`].
+#[inline]
+fn float_int_cmp_op(f: f64, i: i64, op: BinaryOp) -> Option<bool> {
+    if i.unsigned_abs() <= (1u64 << 53) {
+        return float_cmp(f, i as f64, op);
+    }
+    ordering_matches_cmp(
+        pyrust_core::int_float_cmp(i, f).map(std::cmp::Ordering::reverse),
+        op,
+    )
+}
+
 /// Truth value of the fused `left <op> right` for a `CmpJumpIf*` test, when it
 /// is decidable without protocol dispatch: int-int comparison / bitwise /
-/// arithmetic (see `int_cmp`), float / mixed int-float `+ - * %`, whose
-/// result is truth-tested as `!= 0.0`, or `in` / `not in` an exact dict or
-/// set.  Everything else (including any operand pair that could raise)
+/// arithmetic (see `int_cmp`), exact float and mixed int-float comparisons
+/// (#3800), float / mixed int-float `+ - * %`, whose result is truth-tested as
+/// `!= 0.0`, or `in` / `not in` an exact dict or set.  Everything else
+/// (including any operand pair that could raise or invoke subclass dunders)
 /// returns `None` for the slow path.
 #[inline]
 pub(super) fn try_integer_compare_fast(left: &Value, right: &Value, op: BinaryOp) -> Option<bool> {
@@ -22,20 +84,42 @@ pub(super) fn try_integer_compare_fast(left: &Value, right: &Value, op: BinaryOp
 }
 
 /// Fused-jump tests past the int-int case that still run no Python code:
-/// membership in an exact dict or set (#3722), and the truthiness of a float /
-/// mixed-numeric arithmetic result (`bool(float)` is `x != 0.0`: NaN is
-/// truthy, `-0.0` falsy; the produced value is a plain float).
+/// exact float / mixed int-float comparisons (#3800), membership in an exact
+/// dict or set (#3722), and the truthiness of a float / mixed-numeric
+/// arithmetic result (`bool(float)` is `x != 0.0`: NaN is truthy, `-0.0`
+/// falsy; the produced value is a plain float).
 #[inline(never)]
 fn try_non_int_compare_fast(left: &Value, right: &Value, op: BinaryOp) -> Option<bool> {
     if left.is_unset() || right.is_unset() {
         return None;
     }
     match op {
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            if let Some(a) = left.as_float() {
+                if let Some(b) = right.as_float() {
+                    return float_cmp(a, b, op);
+                }
+                if let Some(b) = right.as_int() {
+                    return float_int_cmp_op(a, b, op);
+                }
+                return None;
+            }
+            if let Some(b) = right.as_float()
+                && let Some(a) = left.as_int()
+            {
+                return int_float_cmp_op(a, b, op);
+            }
+            None
+        }
         BinaryOp::In => try_exact_membership(left, right),
         BinaryOp::NotIn => try_exact_membership(left, right).map(|found| !found),
         _ => {
             let result = num_binop_fast(left, right, op)?;
-            result.is_float().then(|| result.as_float_raw() != 0.0)
+            if result.is_bool() {
+                Some(result.as_bool())
+            } else {
+                result.is_float().then(|| result.as_float_raw() != 0.0)
+            }
         }
     }
 }
@@ -49,7 +133,10 @@ pub(super) fn try_constant_compare_fast(left: &Value, right: &Value, op: BinaryO
     // singleton constant is decided by the operand's own tag, with no
     // protocol dispatch.  An unset register still takes the slow path, which
     // owns the unbound-local diagnostic.
-    if matches!(op, BinaryOp::Is | BinaryOp::IsNot) && !left.is_unset() {
+    if left.is_unset() {
+        return None;
+    }
+    if matches!(op, BinaryOp::Is | BinaryOp::IsNot) {
         let identical = match (left.kind(), right.kind()) {
             (ValueKind::None, ValueKind::None) => true,
             (ValueKind::Bool(left), ValueKind::Bool(right)) => left == right,
