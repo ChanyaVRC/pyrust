@@ -71,7 +71,16 @@ impl Interpreter {
             return None;
         };
         let stream = module.borrow().get_attr_value(name)?;
-        if pyrust_builtins::file::default_stdio_kind(&stream).is_some() {
+        // `sys.stdout = sys.stderr` (and the reverse) keeps a native stream,
+        // but not the one this name normally owns, so output must follow the
+        // reassignment instead of the console fast path.
+        let is_own_default = matches!(
+            (name, pyrust_builtins::file::default_stdio_kind(&stream)),
+            ("stdin", Some(pyrust_builtins::file::StdioKind::Stdin))
+                | ("stdout", Some(pyrust_builtins::file::StdioKind::Stdout))
+                | ("stderr", Some(pyrust_builtins::file::StdioKind::Stderr))
+        );
+        if is_own_default {
             return None;
         }
         Some(stream)

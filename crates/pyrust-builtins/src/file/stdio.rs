@@ -80,8 +80,209 @@ impl BuiltinTypeOps for StdioOps {
             })),
             "encoding" => Some(Value::string("utf-8")),
             "closed" => Some(Value::bool_(false)),
+            "buffer" => Some(make_stdio_buffer(s.kind)),
             _ => None,
         }
+    }
+}
+
+/// Binary layer under a standard stream (`sys.stdin.buffer`,
+/// `sys.stdout.buffer`, `sys.stderr.buffer`): the same process handles as the
+/// text wrappers, but exchanging `bytes` with no decoding or newline
+/// translation.
+pub struct StdioBufferOps {
+    type_name: &'static str,
+}
+
+const STDIN_BUFFER_OPS: &StdioBufferOps = &StdioBufferOps {
+    type_name: "_io.BufferedReader",
+};
+const STDOUT_BUFFER_OPS: &StdioBufferOps = &StdioBufferOps {
+    type_name: "_io.BufferedWriter",
+};
+
+fn make_stdio_buffer(kind: StdioKind) -> Value {
+    let ops = match kind {
+        StdioKind::Stdin => STDIN_BUFFER_OPS,
+        StdioKind::Stdout | StdioKind::Stderr => STDOUT_BUFFER_OPS,
+    };
+    Value::builtin_object(ops, Box::new(StdioState { kind }))
+}
+
+fn stdio_kind_of(state: &BuiltinState) -> StdioKind {
+    state
+        .borrow()
+        .downcast_ref::<StdioState>()
+        .expect("StdioBufferOps: bad state")
+        .kind
+}
+
+impl BuiltinTypeOps for StdioBufferOps {
+    fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+
+    fn repr(&self, state: &BuiltinState) -> String {
+        let name = match stdio_kind_of(state) {
+            StdioKind::Stdin => "<stdin>",
+            StdioKind::Stdout => "<stdout>",
+            StdioKind::Stderr => "<stderr>",
+        };
+        format!("<{} name='{name}'>", self.type_name)
+    }
+
+    fn truthy(&self, _state: &BuiltinState) -> bool {
+        true
+    }
+
+    fn has_method(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "write"
+                | "flush"
+                | "fileno"
+                | "read"
+                | "readline"
+                | "readlines"
+                | "readable"
+                | "writable"
+                | "seekable"
+                | "isatty"
+                | "close"
+                | "__enter__"
+                | "__exit__"
+        )
+    }
+
+    fn call_method(
+        &self,
+        state: &BuiltinState,
+        name: &str,
+        args: Vec<Value>,
+        _kwargs: &IndexMap<String, Value>,
+    ) -> Result<Value> {
+        call_stdio_buffer_method(stdio_kind_of(state), name, &args)
+    }
+
+    fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
+        let kind = stdio_kind_of(state);
+        match name {
+            "name" => Some(Value::string(match kind {
+                StdioKind::Stdin => "<stdin>",
+                StdioKind::Stdout => "<stdout>",
+                StdioKind::Stderr => "<stderr>",
+            })),
+            "mode" => Some(Value::string(match kind {
+                StdioKind::Stdin => "rb",
+                StdioKind::Stdout | StdioKind::Stderr => "wb",
+            })),
+            "closed" => Some(Value::bool_(false)),
+            _ => None,
+        }
+    }
+}
+
+fn unsupported(what: &str) -> PyError {
+    PyError::named("io.UnsupportedOperation", what.to_string())
+}
+
+fn call_stdio_buffer_method(kind: StdioKind, method: &str, args: &[Value]) -> Result<Value> {
+    use std::io::{BufRead, Read, Write};
+    let readable = matches!(kind, StdioKind::Stdin);
+    match method {
+        "write" => {
+            if readable {
+                return Err(unsupported("not writable"));
+            }
+            let data = args
+                .first()
+                .and_then(super::extract_bytes_like)
+                .ok_or_else(|| {
+                    let type_name = args
+                        .first()
+                        .map(|v| pyrust_core::builtin_type_name(v).into_owned())
+                        .unwrap_or_else(|| "NoneType".to_string());
+                    PyError::named(
+                        "TypeError",
+                        format!("a bytes-like object is required, not '{type_name}'"),
+                    )
+                })?;
+            if matches!(kind, StdioKind::Stdout) {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(&data);
+                let _ = out.flush();
+            } else {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(&data);
+                let _ = err.flush();
+            }
+            Ok(Value::int(data.len() as i64))
+        }
+        "flush" => {
+            match kind {
+                StdioKind::Stdout => {
+                    let _ = std::io::stdout().flush();
+                }
+                StdioKind::Stderr => {
+                    let _ = std::io::stderr().flush();
+                }
+                StdioKind::Stdin => {}
+            }
+            Ok(Value::none())
+        }
+        "fileno" => Ok(Value::int(match kind {
+            StdioKind::Stdin => 0,
+            StdioKind::Stdout => 1,
+            StdioKind::Stderr => 2,
+        })),
+        "readable" => Ok(Value::bool_(readable)),
+        "writable" => Ok(Value::bool_(!readable)),
+        "seekable" | "isatty" => Ok(Value::bool_(false)),
+        // The process handles outlive `with sys.stdin.buffer:` blocks (as
+        // `argparse.FileType('rb')('-')` hands them out); closing is a no-op.
+        "close" | "__exit__" => Ok(Value::none()),
+        "__enter__" => Ok(make_stdio_buffer(kind)),
+        "read" | "readline" | "readlines" => {
+            if !readable {
+                return Err(unsupported("not readable"));
+            }
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            match method {
+                "read" => {
+                    let limit = args.first().and_then(|v| match v.kind() {
+                        ValueKind::Int(n) if n >= 0 => Some(n as u64),
+                        _ => None,
+                    });
+                    let mut buf = Vec::new();
+                    let _ = match limit {
+                        Some(n) => lock.by_ref().take(n).read_to_end(&mut buf),
+                        None => lock.read_to_end(&mut buf),
+                    };
+                    Ok(Value::bytes(buf))
+                }
+                "readline" => {
+                    let mut buf = Vec::new();
+                    let _ = lock.read_until(b'\n', &mut buf);
+                    Ok(Value::bytes(buf))
+                }
+                _ => {
+                    let mut lines = Vec::new();
+                    loop {
+                        let mut buf = Vec::new();
+                        match lock.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => lines.push(Value::bytes(buf)),
+                        }
+                    }
+                    Ok(Value::list(lines))
+                }
+            }
+        }
+        _ => Err(PyError::named(
+            "AttributeError",
+            format!("'_io.BufferedIOBase' object has no attribute '{method}'"),
+        )),
     }
 }
 

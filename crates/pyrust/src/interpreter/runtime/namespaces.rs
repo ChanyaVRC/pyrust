@@ -2,6 +2,7 @@
 
 include!("namespaces/cache_versions.rs");
 include!("namespaces/module_registry.rs");
+include!("namespaces/main_module_sources.rs");
 include!("namespaces/modules.rs");
 include!("namespaces/module_attributes.rs");
 include!("namespaces/names.rs");

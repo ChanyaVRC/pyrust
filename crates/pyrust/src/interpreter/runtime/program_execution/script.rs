@@ -407,18 +407,34 @@ impl Interpreter {
         {
             let class = Rc::clone(&inst.borrow().class);
             if pyrust_core::class_chain_contains_builtin_exception(&class, "SystemExit") {
+                // CPython's `handle_system_exit`: an integer code is the exit
+                // status, `None` is 0, and any other single argument is
+                // printed (`str(code)`) to stderr with status 1.
+                let mut message = None;
                 let code = match inst.borrow().attrs.get_slot("args") {
                     Some(args_val) => match args_val.kind() {
                         ValueKind::Tuple(args) if !args.is_empty() => match args[0].kind() {
                             ValueKind::Int(n) => n as i32,
                             ValueKind::Bool(b) => b as i32,
                             ValueKind::None => 0,
-                            _ => 1,
+                            _ => {
+                                if args.len() == 1 {
+                                    message = Some(args[0].clone());
+                                }
+                                1
+                            }
                         },
                         _ => 0,
                     },
                     None => 0,
                 };
+                if let Some(value) = message {
+                    let text = self
+                        .render_value_as_str(&value)
+                        .unwrap_or_else(|_| value.repr_raw());
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    eprintln!("{text}");
+                }
                 // As in CPython's `Py_FinalizeEx`: `threading._shutdown()`
                 // waits for the non-daemon threads before atexit callbacks.
                 self.join_non_daemon_threads();

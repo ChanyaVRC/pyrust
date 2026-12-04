@@ -1660,7 +1660,7 @@ impl Interpreter {
             "ensurepip._uninstall" => {
                 Some("import sys, ensurepip._uninstall\nsys.exit(ensurepip._uninstall._main())\n")
             }
-            _ => None,
+            _ => stdlib_cli_main_source(module_name),
         } {
             return Ok(MainModuleTarget::Builtin {
                 virtual_path: format!("<frozen {module_name}>"),
