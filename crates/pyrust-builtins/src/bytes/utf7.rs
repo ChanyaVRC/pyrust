@@ -58,6 +58,30 @@ fn decode_utf7(bytes: &[u8], errors: &str) -> Result<Value> {
     while i < bytes.len() {
         let b = bytes[i];
         if b != b'+' {
+            if b >= 0x80 {
+                // A raw non-ASCII byte outside a shifted section is invalid.
+                match errors {
+                    "strict" => {
+                        return Err(PyError::new(pyrust_core::PyErrorKind::UnicodeDecodeError {
+                            encoding: "utf7".to_string(),
+                            object: bytes.to_vec(),
+                            start: i,
+                            end: i + 1,
+                            reason: "unexpected special character".to_string(),
+                        }));
+                    }
+                    "ignore" => {}
+                    "replace" => cps.push(0xFFFD),
+                    other => {
+                        return Err(PyError::named(
+                            "LookupError",
+                            format!("unknown error handler name '{other}'"),
+                        ));
+                    }
+                }
+                i += 1;
+                continue;
+            }
             cps.push(b as u32);
             i += 1;
             continue;

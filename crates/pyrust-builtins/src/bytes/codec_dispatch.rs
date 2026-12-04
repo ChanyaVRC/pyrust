@@ -34,7 +34,7 @@ pub fn decode_bytes(bytes: &[u8], encoding: &str, errors: &str) -> Result<Value>
             };
             match std::str::from_utf8(payload) {
                 Ok(s) => Ok(Value::string(s)),
-                Err(_) => decode_utf8_with_errors(payload, errors, "utf-8-sig"),
+                Err(_) => decode_utf8_with_errors(payload, errors, "utf-8"),
             }
         }
         // Latin-1 and its many aliases: byte N → Unicode code point N.
@@ -165,4 +165,33 @@ fn parse_hex_escape(bytes: &[u8], start: usize, n: usize) -> std::result::Result
         }
     }
     Ok(v)
+}
+
+/// True when `err` is the built-in codec tables' `LookupError: unknown
+/// encoding: <encoding>` — i.e. the name is not one of the natively
+/// implemented encodings and the interpreter should consult the `codecs`
+/// registry before giving up.  Shared by the encode and decode fallbacks.
+pub fn is_unknown_encoding_error(err: &PyError, encoding: &str) -> bool {
+    matches!(
+        err.kind(),
+        pyrust_core::PyErrorKind::Named(cls, msg)
+            if cls.as_ref() == "LookupError"
+                && msg.strip_prefix("unknown encoding: ") == Some(encoding)
+    )
+}
+
+/// The `(encoding, errors)` pair of a `bytes.decode()` / `bytearray.decode()`
+/// call whose arguments `bytes_decode` already validated.  Used only on the
+/// cold registry-fallback path, so it does not re-validate.
+pub fn decode_call_codec_names<'a>(args: &'a [Value], kwargs: &'a PyDict) -> (&'a str, &'a str) {
+    let pick = |pos: usize, key: &str, default: &'static str| -> &'a str {
+        args.get(pos)
+            .or_else(|| kwargs.get(&StrKey(key)))
+            .and_then(|v| match v.kind() {
+                ValueKind::Str(s) => Some(s),
+                _ => None,
+            })
+            .unwrap_or(default)
+    };
+    (pick(0, "encoding", "utf-8"), pick(1, "errors", "strict"))
 }

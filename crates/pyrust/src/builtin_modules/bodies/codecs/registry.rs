@@ -141,7 +141,7 @@ pub(super) fn decode_impl(
     };
     let res = call_pos(interp, decoder, &[obj, errors])?;
     let Some((decoded, _)) = as_pair(&res) else {
-        return Err(type_error("decoder must return a tuple (object, integer)"));
+        return Err(type_error("decoder must return a tuple (object,integer)"));
     };
     Ok(decoded)
 }

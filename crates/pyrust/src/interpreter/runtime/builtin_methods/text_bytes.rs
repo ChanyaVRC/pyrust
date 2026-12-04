@@ -250,7 +250,12 @@ impl Interpreter {
             }
             return Ok(Value::string(out));
         }
-        pyrust_builtins::string::call_prevalidated(method, &receiver, &args)
+        match pyrust_builtins::string::call_prevalidated(method, &receiver, &args) {
+            // A name the native tables do not know is resolved through the
+            // `codecs` registry (idna, punycode, user codecs, non-text codecs).
+            Err(e) if method == "encode" => self.str_encode_registry_fallback(e, &receiver, &args),
+            other => other,
+        }
     }
 
     /// Interpreter-aware bytes adapter.  Signature validation stays with the
@@ -289,7 +294,27 @@ impl Interpreter {
                 &PyDict::default(),
             );
         }
+        if method == "decode" {
+            return self.call_bytes_decode(receiver, &args, kw);
+        }
         call_bytes_method_coerced_prevalidated(method, receiver, args, kw)
+    }
+
+    /// `bytes.decode()` with the `codecs` registry behind the native tables.
+    /// `decode` takes only `str` arguments, so no bytes-like coercion applies.
+    pub(crate) fn call_bytes_decode(
+        &mut self,
+        receiver: &Value,
+        args: &[Value],
+        kw: &PyDict,
+    ) -> Result<Value> {
+        match pyrust_builtins::bytes::call_prevalidated("decode", receiver, args, kw) {
+            Err(e) => match receiver.kind() {
+                ValueKind::Bytes(data) => self.bytes_decode_registry_fallback(e, data, args, kw),
+                _ => Err(e),
+            },
+            ok => ok,
+        }
     }
 
     /// Dispatch `bytes.join()` with support for generators and arbitrary iterables.

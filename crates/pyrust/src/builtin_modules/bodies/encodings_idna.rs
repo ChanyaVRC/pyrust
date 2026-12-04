@@ -34,13 +34,43 @@ use crate::value::{PyModule, Value, ValueKind};
 const ACE_PREFIX: &[u8] = b"xn--";
 const SACE_PREFIX: &str = "xn--";
 
+/// Byte length of the IDNA label separator (`.`, U+3002, U+FF0E, U+FF61) that
+/// starts at `bytes[i]`, or `None` when no separator starts there.
 #[inline]
-fn is_idna_dot(ch: char) -> bool {
-    matches!(ch, '\u{002E}' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
+fn idna_dot_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'.' => Some(1),
+        0xE3 if bytes[i..].starts_with(&[0xE3, 0x80, 0x82]) => Some(3),
+        0xEF if bytes[i..].starts_with(&[0xEF, 0xBC, 0x8E])
+            || bytes[i..].starts_with(&[0xEF, 0xBD, 0xA1]) =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
 }
 
+/// Split on the IDNA label separators (the regexp `[.。．｡]`).
+///
+/// Works on the raw bytes, not `char`s: pyrust strings are CESU-8 and may hold
+/// lone surrogates, which `str::chars` (and so `str::split(char_pred)`) must
+/// never see.  The separators are self-synchronising byte sequences, so a
+/// match can never start inside another code point's encoding.
 fn split_idna_dots(s: &str) -> Vec<&str> {
-    s.split(is_idna_dot).collect()
+    let bytes = s.as_bytes();
+    let mut labels = Vec::new();
+    let (mut start, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(len) = idna_dot_len_at(bytes, i) {
+            labels.push(&s[start..i]);
+            i += len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    labels.push(&s[start..]);
+    labels
 }
 
 /// Pure-Rust RFC 3491 Nameprep implementation.
@@ -144,6 +174,22 @@ pub(crate) fn to_ascii_rust(label: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// `UnicodeError("IDNA does not round-trip", label, label2)` with its three
+/// `args`, as `encodings.idna.ToUnicode` raises it.
+fn round_trip_error(label: &[u8], label2: &[u8]) -> PyError {
+    let Some(class) = crate::interpreter::lookup_exc_class("UnicodeError") else {
+        return PyError::named("UnicodeError", "IDNA does not round-trip");
+    };
+    PyError::raised(crate::interpreter::instantiate_exception(
+        class,
+        vec![
+            Value::string("IDNA does not round-trip"),
+            Value::bytes(label.to_vec()),
+            Value::bytes(label2.to_vec()),
+        ],
+    ))
+}
+
 /// Pure-Rust RFC 3490 ToUnicode accepting either `bytes` or `str`.
 fn to_unicode_bytes_rust(label_bytes: &[u8]) -> Result<String> {
     if label_bytes.len() > 1024 {
@@ -160,7 +206,8 @@ fn to_unicode_bytes_rust(label_bytes: &[u8]) -> Result<String> {
     let l1 = label_str.as_str().unwrap_or("").to_ascii_lowercase();
     let l2 = std::str::from_utf8(&label2).unwrap_or("");
     if l1 != l2 {
-        return Err(PyError::named("UnicodeError", "IDNA does not round-trip"));
+        // CPython raises `UnicodeError("IDNA does not round-trip", label, label2)`.
+        return Err(round_trip_error(label_bytes, &label2));
     }
     Ok(result)
 }
@@ -247,6 +294,17 @@ fn idna_decode_rust(
         return Err(PyError::named(
             "UnicodeError",
             format!("Unsupported error handling {errors}"),
+        ));
+    }
+    // `if not input: return "", 0` precedes the `bytes(input)` coercion, which
+    // rejects a non-empty `str`.
+    if input_val.is_none() || input_val.as_str().is_some_and(str::is_empty) {
+        return Ok((String::new(), 0));
+    }
+    if input_val.as_str().is_some() {
+        return Err(PyError::named(
+            "TypeError",
+            "string argument without an encoding",
         ));
     }
     let bytes_owned =

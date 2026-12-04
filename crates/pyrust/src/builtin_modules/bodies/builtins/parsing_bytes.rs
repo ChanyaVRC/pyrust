@@ -89,12 +89,6 @@ fn chr_from_code_point(code_point: i64) -> Result<Value> {
     )))
 }
 
-/// Encode a Python `str` to `bytes` for `bytes(source, encoding[, errors])`.
-/// Delegates to `pyrust_builtins::string::encode_str_to_bytes`.
-fn encode_str_to_bytes(source: &str, encoding: &str, errors: &str) -> Result<Value> {
-    pyrust_builtins::string::encode_str_to_bytes(source, encoding, errors)
-}
-
 /// If `v` is a bytes-like object (`bytes` or `bytearray`), return its byte
 /// contents plus its Python `repr()`, for the `float()` bytes-like parse path
 /// (#2077).  `float()`'s `could not convert string to float` message uses the
