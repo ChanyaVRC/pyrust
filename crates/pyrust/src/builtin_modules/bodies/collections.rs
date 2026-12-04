@@ -48,6 +48,7 @@ mod docs;
 mod most_common;
 #[path = "collections/namedtuple.rs"]
 mod namedtuple;
+pub(crate) use namedtuple::{GeneratedNew, generated_new, set_generated_new_annotations};
 #[path = "collections/native_iterators.rs"]
 mod native_iterators;
 #[path = "collections/ordered_dict.rs"]

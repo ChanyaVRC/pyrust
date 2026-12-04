@@ -262,6 +262,74 @@ fn method_function(name: &'static str, short: &str, qualname: &str, doc: Option<
     function
 }
 
+/// The attribute dict of the native function `function` (created on demand),
+/// where the generated `__new__` keeps the function attributes CPython's
+/// `eval`'d lambda has (`__annotations__`, `__kwdefaults__`, `__module__`).
+fn function_attr_dict(function: &Value) -> Option<Value> {
+    let rc = function.as_function_rc()?;
+    let cell = rc
+        .attrs
+        .borrow_mut()
+        .get_or_insert_with(|| Rc::new(RefCell::new(Value::dict(PyDict::default()))))
+        .clone();
+    let dict = cell.borrow().clone();
+    Some(dict)
+}
+
+/// What `inspect.signature` needs of a generated `__new__`: the parameter
+/// names (`_cls` first), its `__defaults__` and its `__annotations__`.
+pub(crate) struct GeneratedNew {
+    pub(crate) params: Vec<String>,
+    pub(crate) defaults: Vec<Value>,
+    pub(crate) annotations: Value,
+}
+
+/// The [`GeneratedNew`] description of `function` when it is the `__new__` a
+/// `namedtuple()` call generated, else `None`.
+pub(crate) fn generated_new(function: &Value) -> Option<GeneratedNew> {
+    let rc = function.as_function_rc()?;
+    let spec = SPECS.with(|specs| {
+        specs
+            .borrow()
+            .values()
+            .filter(|(weak, _)| weak.strong_count() > 0)
+            .find(|(_, spec)| {
+                spec.new_fn
+                    .as_function_rc()
+                    .is_some_and(|candidate| Rc::ptr_eq(candidate, rc))
+            })
+            .map(|(_, spec)| Rc::clone(spec))
+    })?;
+    let defaults = rc.defaults_value();
+    let annotations = function_attr_dict(function)
+        .and_then(|dict| {
+            dict.as_dict()
+                .and_then(|d| d.get(&PyKey::str_from("__annotations__")).cloned())
+        })
+        .unwrap_or_else(|| Value::dict(PyDict::default()));
+    Some(GeneratedNew {
+        params: spec.params.clone(),
+        defaults: defaults
+            .as_tuple()
+            .map(<[Value]>::to_vec)
+            .unwrap_or_default(),
+        annotations,
+    })
+}
+
+/// `new.__annotations__ = annotations` for a generated `__new__` (which
+/// `typing.NamedTuple` does); `false` when `function` is not one.
+pub(crate) fn set_generated_new_annotations(function: &Value, annotations: Value) -> bool {
+    if generated_new(function).is_none() {
+        return false;
+    }
+    let Some(dict) = function_attr_dict(function) else {
+        return false;
+    };
+    dict.dict_insert(PyKey::str_from("__annotations__"), annotations)
+        .is_ok()
+}
+
 /// The module name of the Python frame calling `namedtuple()`
 /// (`sys._getframemodulename(1) or '__main__'`).
 fn caller_module_name(interp: &mut Interpreter) -> Result<Value> {
@@ -396,8 +464,27 @@ pub(super) fn namedtuple(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
         &new_qualname,
         Some(format!("Create new instance of {typename}({arg_list})")),
     );
-    if let (Some(defaults), Some(function)) = (&defaults, new_fn.as_function_rc()) {
-        function.set_defaults_override(Value::tuple(defaults.clone()));
+    if let Some(function) = new_fn.as_function_rc() {
+        // `__defaults__` is `None` without `defaults=` and a tuple (possibly
+        // empty) with it.
+        function.set_defaults_override(match &defaults {
+            Some(defaults) => Value::tuple(defaults.clone()),
+            None => Value::none(),
+        });
+    }
+    // The attributes of CPython's `eval`'d `__new__` lambda: its annotations
+    // (`typing.NamedTuple` fills them in), no keyword-only defaults and the
+    // `namedtuple_<typename>` module of the scratch namespace it runs in.
+    if let Some(attrs) = function_attr_dict(&new_fn) {
+        attrs.dict_insert(
+            PyKey::str_from("__annotations__"),
+            Value::dict(PyDict::default()),
+        )?;
+        attrs.dict_insert(PyKey::str_from("__kwdefaults__"), Value::none())?;
+        attrs.dict_insert(
+            PyKey::str_from("__module__"),
+            Value::string(format!("namedtuple_{typename}")),
+        )?;
     }
     let make_qualname = format!("{typename}._make");
     let make_fn = method_function(

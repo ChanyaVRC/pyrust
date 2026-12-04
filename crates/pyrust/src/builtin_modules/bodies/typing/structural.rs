@@ -18,7 +18,7 @@ use super::args::{self, bind};
 use super::generation::{self, NativeClass};
 use super::support::{
     ClassRc, call, call_builtin, call_kw, call_method, caller_module, caller_module_or_main,
-    getattr_opt, global, mapping_items, new_dict, try_except, tuple_items, type_error,
+    getattr_opt, global, mapping_items, new_dict, tuple_items, type_error,
 };
 
 // ── NamedTuple ───────────────────────────────────────────────────────────────
@@ -69,11 +69,10 @@ fn make_nmtuple(
         &[("defaults", Value::list(defaults)), ("module", module)],
     )?;
     interp.assign_attr(nm_tpl.clone(), "__annotations__", annotations.clone())?;
+    // `nm_tpl.__new__.__annotations__ = types`: the generated `__new__` is a
+    // native function whose attributes only its own module can store.
     if let Some(new) = getattr_opt(interp, &nm_tpl, "__new__")? {
-        let attempt = try_except(interp, "Exception", |interp| {
-            interp.assign_attr(new, "__annotations__", annotations)
-        })?;
-        let _ = attempt;
+        crate::builtin_modules::collections::set_generated_new_annotations(&new, annotations);
     }
     Ok(nm_tpl)
 }
