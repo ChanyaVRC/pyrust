@@ -236,6 +236,18 @@ pyrust_module! {
         {
             return _interp.input_via_streams(prompt.as_value());
         }
+        // The native streams: the prompt and the line go through their
+        // encodings, and the line comes after any read-ahead of `sys.stdin`.
+        if let (Some(stdin), Some(stdout)) = (
+            _interp.loaded_std_stream("stdin"),
+            _interp.loaded_std_stream("stdout"),
+        ) {
+            let prompt_str = match prompt.as_value() {
+                Some(prompt_val) => Some(render_instance_str(_interp, prompt_val)?),
+                None => None,
+            };
+            return _interp.input_via_native_streams(&stdin, &stdout, prompt_str.as_deref());
+        }
         // Print the prompt (if any) to stdout without a trailing newline, then flush.
         if let Some(prompt_val) = prompt.as_value() {
             let prompt_str = render_instance_str(_interp, prompt_val)?;
@@ -277,7 +289,32 @@ pyrust_module! {
         // the native console fast path below.
         let file = print_options
             .file
-            .or_else(|| _interp.redirected_std_stream("stdout"));
+            .or_else(|| _interp.loaded_std_stream("stdout"));
+        // CPython: `sys.stdout` may be None when no stdout is connected, and
+        // print() then does nothing.
+        if file.as_ref().is_some_and(Value::is_none) {
+            return Ok(Value::none());
+        }
+        // A native standard stream (`sys.stdout`, `sys.stderr`, either one
+        // reassigned to the other, or passed as `file=`) takes every piece in
+        // one call: the same writes `file.write()` would see, without a bound
+        // method call per piece.
+        if let Some(stream) = file
+            .as_ref()
+            .filter(|f| pyrust_builtins::file::default_stdio_kind(f).is_some())
+        {
+            let sep = print_options.sep.as_str();
+            let mut pieces: Vec<&str> = Vec::with_capacity(rendered.len() * 2 + 1);
+            for (i, text) in rendered.iter().enumerate() {
+                if i > 0 {
+                    pieces.push(sep);
+                }
+                pieces.push(text.as_str());
+            }
+            pieces.push(print_options.end.as_str());
+            _interp.write_std_stream_text(stream, &pieces, print_options.flush)?;
+            return Ok(Value::none());
+        }
         if let Some(file_val) = file {
             // CPython calls file.write() once per item separated by sep,
             // then calls file.write(end), then file.flush() if flush=True.

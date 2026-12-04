@@ -320,6 +320,7 @@ impl Interpreter {
         let _ = self.insert_import_registry("builtins", builtins_val);
 
         let _ = self.load_module("sys")?;
+        self.initialize_std_stream_encodings();
         self.initialize_script_argv()?;
 
         if !self.cold.runtime_config.warnoptions.is_empty()

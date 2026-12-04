@@ -157,7 +157,7 @@ impl Interpreter {
     /// `_PyCodec_LookupTextEncoding`: `codecs.lookup(encoding)`, rejecting a
     /// codec whose `CodecInfo._is_text_encoding` is false.  A raw tuple, or
     /// an object without the private attribute, counts as a text encoding.
-    fn lookup_text_codec(&mut self, encoding: &str, alternate: &str) -> Result<Value> {
+    pub(crate) fn lookup_text_codec(&mut self, encoding: &str, alternate: &str) -> Result<Value> {
         reject_embedded_nul(encoding)?;
         let codecs = self.load_module("codecs")?;
         let lookup = self.get_attr(&codecs, "lookup")?;
