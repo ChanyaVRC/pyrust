@@ -74,10 +74,41 @@ pub(crate) struct WarningsState {
     startup_options_applied: Cell<bool>,
 }
 
+/// CPython 3.12.3's startup `warnings.filters` (`init_filters` in
+/// `Python/_warnings.c`, non-debug build): the plain-string `"__main__"` module
+/// field is matched by equality, not as a regular expression.  `-X dev` adds
+/// its `default` entry through `sys.warnoptions`.
+fn default_filters() -> Vec<Value> {
+    const DEFAULTS: [(&str, &str, bool); 5] = [
+        ("default", "DeprecationWarning", true),
+        ("ignore", "DeprecationWarning", false),
+        ("ignore", "PendingDeprecationWarning", false),
+        ("ignore", "ImportWarning", false),
+        ("ignore", "ResourceWarning", false),
+    ];
+    DEFAULTS
+        .iter()
+        .filter_map(|&(action, category, main_only)| {
+            let class = built_in_warning_class(category).ok()?;
+            Some(Value::tuple(vec![
+                Value::string(action),
+                Value::none(),
+                Value::py_class(class),
+                if main_only {
+                    Value::string("__main__")
+                } else {
+                    Value::none()
+                },
+                Value::int(0),
+            ]))
+        })
+        .collect()
+}
+
 impl Default for WarningsState {
     fn default() -> Self {
         Self {
-            filters: RefCell::new(Value::list(Vec::new())),
+            filters: RefCell::new(Value::list(default_filters())),
             onceregistry: RefCell::new(Value::dict(PyDict::default())),
             filters_version: Cell::new(0),
             record_sinks: RefCell::new(Vec::new()),
@@ -806,6 +837,11 @@ fn regex_field_matches(
     if matcher.is_none() {
         return Ok(true);
     }
+    // CPython's `check_matched`: an exact `str` (the internal plain-text
+    // default filters) must match exactly; anything else is a pattern.
+    if let Some(text) = matcher.as_str() {
+        return Ok(text == target);
+    }
     let match_fn = interp.get_attr(matcher, "match")?;
     let res = interp.call_function_expanded(
         match_fn,
@@ -1304,7 +1340,7 @@ pyrust_module! {
         // CPython 3.12: `hasattr(warnings, 'UserWarning')` is False.
 
         // Replaced with this interpreter's live list/dict by `prepare_module`.
-        "filters"                   => Value::list(Vec::new()),
+        "filters"                   => Value::list(default_filters()),
         "onceregistry"              => Value::dict(PyDict::default()),
         "defaultaction"             => Value::string("default"),
 

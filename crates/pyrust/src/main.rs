@@ -21,7 +21,7 @@ use parser::Parser;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
-const PYRUST_VERSION_SHORT: &str = "Python 3.12.0 (PyRust 0.2)";
+const PYRUST_VERSION_SHORT: &str = "Python 3.12.3 (PyRust 0.2)";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {

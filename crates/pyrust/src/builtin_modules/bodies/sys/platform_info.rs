@@ -281,24 +281,16 @@ pub(crate) fn detect_pyvenv_startup(arg0: Option<&str>) -> Option<VenvStartupInf
 /// The classes of the struct-sequence style `sys` values.
 #[derive(Clone, Copy)]
 enum InfoClass {
-    FloatInfo,
-    IntInfo,
-    HashInfo,
     Implementation,
-    ThreadInfo,
     AsyncgenHooks,
 }
 
 impl InfoClass {
-    const COUNT: usize = 6;
+    const COUNT: usize = 2;
 
     const fn display_name(self) -> &'static str {
         match self {
-            Self::FloatInfo => "sys.float_info",
-            Self::IntInfo => "sys.int_info",
-            Self::HashInfo => "sys.hash_info",
             Self::Implementation => "sys.implementation",
-            Self::ThreadInfo => "sys.thread_info",
             Self::AsyncgenHooks => "asyncgen_hooks",
         }
     }
@@ -306,7 +298,7 @@ impl InfoClass {
     /// Tuple-backed classes support sequence operations and
     /// `isinstance(..., tuple)`, matching CPython's `PyStructSequence`.
     const fn is_tuple_backed(self) -> bool {
-        matches!(self, Self::ThreadInfo | Self::AsyncgenHooks)
+        matches!(self, Self::AsyncgenHooks)
     }
 }
 
@@ -356,7 +348,7 @@ fn make_named_struct(kind: InfoClass, fields: Vec<(&str, Value)>) -> Value {
 /// Build a tuple-backed struct-sequence `PyInstance` supporting both named
 /// attribute access and sequence operations (`len`, indexing, unpacking,
 /// tuple equality, `isinstance(..., tuple)`), matching CPython's
-/// `PyStructSequence` for `sys.thread_info` and `sys.get_asyncgen_hooks()`.
+/// `PyStructSequence` for `sys.get_asyncgen_hooks()`.
 fn make_struct_seq(kind: InfoClass, fields: Vec<(&str, Value)>) -> Value {
     debug_assert!(kind.is_tuple_backed());
     let mut attrs = InstanceAttrs::new();
@@ -370,56 +362,98 @@ fn make_struct_seq(kind: InfoClass, fields: Vec<(&str, Value)>) -> Value {
     Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
 }
 
+crate::pyrust_struct_seq! {
+    pub(super) float_info in "sys" {
+        fields: [
+            max,
+            max_exp,
+            max_10_exp,
+            min,
+            min_exp,
+            min_10_exp,
+            dig,
+            mant_dig,
+            epsilon,
+            radix,
+            rounds,
+        ],
+    }
+}
+
+crate::pyrust_struct_seq! {
+    pub(super) int_info in "sys" {
+        fields: [
+            bits_per_digit,
+            sizeof_digit,
+            default_max_str_digits,
+            str_digits_check_threshold,
+        ],
+    }
+}
+
+crate::pyrust_struct_seq! {
+    pub(super) hash_info in "sys" {
+        fields: [
+            width,
+            modulus,
+            inf,
+            nan,
+            imag,
+            algorithm,
+            hash_bits,
+            seed_bits,
+            cutoff,
+        ],
+    }
+}
+
+crate::pyrust_struct_seq! {
+    pub(super) thread_info in "sys" {
+        fields: [name, lock, version],
+    }
+}
+
 /// Build `sys.float_info` — IEEE-754 double-precision limits.
 pub(super) fn make_float_info() -> Value {
-    make_named_struct(
-        InfoClass::FloatInfo,
-        vec![
-            ("max", Value::float(f64::MAX)),
-            ("max_exp", Value::int(1024)),
-            ("max_10_exp", Value::int(308)),
-            ("min", Value::float(f64::MIN_POSITIVE)),
-            ("min_exp", Value::int(-1021)),
-            ("min_10_exp", Value::int(-307)),
-            ("dig", Value::int(15)),
-            ("mant_dig", Value::int(53)),
-            ("epsilon", Value::float(f64::EPSILON)),
-            ("radix", Value::int(2)),
-            ("rounds", Value::int(1)),
-        ],
-    )
+    float_info::make([
+        Value::float(f64::MAX),
+        Value::int(1024),
+        Value::int(308),
+        Value::float(f64::MIN_POSITIVE),
+        Value::int(-1021),
+        Value::int(-307),
+        Value::int(15),
+        Value::int(53),
+        Value::float(f64::EPSILON),
+        Value::int(2),
+        Value::int(1),
+    ])
 }
 
 /// Build `sys.int_info`.
 pub(super) fn make_int_info() -> Value {
-    make_named_struct(
-        InfoClass::IntInfo,
-        vec![
-            ("bits_per_digit", Value::int(30)),
-            ("sizeof_digit", Value::int(4)),
-            ("default_max_str_digits", Value::int(4300)),
-            ("str_digits_check_threshold", Value::int(640)),
-        ],
-    )
+    int_info::make([
+        Value::int(30),
+        Value::int(4),
+        Value::int(4300),
+        Value::int(640),
+    ])
 }
 
 /// Build `sys.hash_info` — 64-bit CPython hashing parameters.  Matches the
 /// CPython 3.12 64-bit build (`modulus = 2**61 - 1`, SipHash-1-3).
 pub(super) fn make_hash_info() -> Value {
-    make_named_struct(
-        InfoClass::HashInfo,
-        vec![
-            ("width", Value::int(64)),
-            ("modulus", Value::int(2_305_843_009_213_693_951)),
-            ("inf", Value::int(314_159)),
-            ("nan", Value::int(0)),
-            ("imag", Value::int(1_000_003)),
-            ("algorithm", Value::string("siphash13")),
-            ("hash_bits", Value::int(64)),
-            ("seed_bits", Value::int(128)),
-            ("cutoff", Value::int(0)),
-        ],
-    )
+    hash_info::make([
+        Value::int(64),
+        Value::int(2_305_843_009_213_693_951),
+        Value::int(314_159),
+        Value::int(0),
+        Value::int(1_000_003),
+        Value::string("siphash13"),
+        Value::int(64),
+        Value::int(128),
+        Value::int(0),
+    ])
 }
 
 /// Build `sys.implementation`.  Reports `cpython` (pyrust emulates the
@@ -431,7 +465,7 @@ pub(super) fn make_implementation() -> Value {
         vec![
             ("name", Value::string("cpython")),
             ("version", version),
-            ("hexversion", Value::int(0x030c_00f0)),
+            ("hexversion", Value::int(0x030c_03f0)),
             ("cache_tag", Value::string("cpython-312")),
         ],
     )
@@ -545,10 +579,7 @@ pub(super) fn make_thread_info() -> Value {
     } else {
         (Value::string("pthread"), Value::string("semaphore"))
     };
-    make_struct_seq(
-        InfoClass::ThreadInfo,
-        vec![("name", name), ("lock", lock), ("version", Value::none())],
-    )
+    thread_info::make([name, lock, Value::none()])
 }
 
 /// Build `sys.asyncgen_hooks(firstiter, finalizer)`.

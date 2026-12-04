@@ -703,6 +703,34 @@ fn flags_b_e_i_p_s_site_u_d_and_env_isolation() {
 }
 
 #[test]
+fn warnings_default_filters_and_w_options_are_prepended() {
+    // CPython 3.12.3's startup filters (L17), with `-W` entries in front.
+    let code = concat!(
+        "import warnings\n",
+        "for f in warnings.filters:\n",
+        "    print(f[0], f[2].__name__, f[3])\n",
+    );
+    let plain = run_cli_with_env(None, &["-c", code], &[]);
+    assert!(plain.status.success(), "{}", stderr_str(&plain));
+    assert_eq!(
+        stdout_str(&plain),
+        concat!(
+            "default DeprecationWarning __main__\n",
+            "ignore DeprecationWarning None\n",
+            "ignore PendingDeprecationWarning None\n",
+            "ignore ImportWarning None\n",
+            "ignore ResourceWarning None\n",
+        )
+    );
+
+    let with_w = run_cli_with_env(None, &["-W", "error", "-c", code], &[]);
+    assert!(with_w.status.success(), "{}", stderr_str(&with_w));
+    let out = stdout_str(&with_w);
+    assert!(out.starts_with("error Warning None\ndefault DeprecationWarning __main__\n"));
+    assert_eq!(out.lines().count(), 6);
+}
+
+#[test]
 fn warnings_flags_w_and_pythonwarnings() {
     // -W error turns warnings.warn into an exception.
     let w_err = run_cli_with_env(

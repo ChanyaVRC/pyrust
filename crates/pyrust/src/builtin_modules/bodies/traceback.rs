@@ -29,9 +29,13 @@
 // and the `StackSummary.extract` frames, which do not exist natively: the
 // caller of `extract` when native `extract` drives it, three frames further
 // out when Python code advances it, as in CPython).  PyRust tracebacks
-// report `tb_lasti == -1`, so frames extracted from them carry no column
-// positions (as for any CPython frame without one); explicit
-// `FrameSummary` columns are rendered with the source's carets and anchors.
+// report `tb_lasti == -1`, so `co_positions` cannot locate the raising
+// instruction; `_walk_tb_with_full_positions` instead takes the PEP 657 span
+// the runtime recorded on each traceback node (the one the uncaught-exception
+// printer renders), so extracted frames carry `colno` / `end_colno` and
+// render the source's carets and `~^~` anchors.  A node without a recorded
+// span (and every live-stack frame) has no column positions, as for any
+// CPython frame without one.
 //
 // Layout of `bodies/traceback/`: `args` (CPython `def` argument binding),
 // `support` (interpreter plumbing, text primitives, lazy generators),
