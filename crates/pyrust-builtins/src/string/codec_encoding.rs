@@ -331,10 +331,13 @@ pub fn encode_str_to_bytes(source: &str, encoding: &str, errors: &str) -> Result
             |cp| cp.to_be_bytes().to_vec(),
             errors,
         ),
-        _ => Err(PyError::named(
-            "LookupError",
-            format!("unknown encoding: {encoding}"),
-        )),
+        _ => match crate::single_byte::find(encoding) {
+            Some(idx) => crate::single_byte::encode(idx, source, encoding, errors),
+            None => Err(PyError::named(
+                "LookupError",
+                format!("unknown encoding: {encoding}"),
+            )),
+        },
     }
 }
 

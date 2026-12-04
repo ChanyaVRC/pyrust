@@ -31,6 +31,7 @@ pub mod primitive_class_attrs;
 pub mod property;
 pub mod sequence;
 pub mod set;
+pub mod single_byte;
 pub mod slice;
 pub mod string;
 pub mod super_bound_builtin;
