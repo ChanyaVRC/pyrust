@@ -25,6 +25,34 @@ use crate::interpreter::builtin_args::{PyBool, PyIndex, PyPath, PyStr, PyValue, 
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
 use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyModule, Value, ValueKind};
 
+const CDLL_DOC: &str = "An instance of this class represents a loaded dll/shared
+    library, exporting functions using the standard C calling
+    convention (named 'cdecl' on Windows).
+
+    The exported functions can be accessed as attributes, or by
+    indexing with the function name.  Examples:
+
+    <obj>.qsort -> callable object
+    <obj>['qsort'] -> callable object
+
+    Calling the functions releases the Python GIL during the call and
+    reacquires it afterwards.
+    ";
+const PYDLL_DOC: &str = "This class represents the Python library itself.  It allows
+    accessing Python API functions.  The GIL is not released, and
+    Python exceptions are handled correctly.
+    ";
+#[cfg(windows)]
+const WINDLL_DOC: &str = "This class represents a dll exporting functions using the
+        Windows stdcall calling convention.
+        ";
+#[cfg(windows)]
+const OLEDLL_DOC: &str = "This class represents a dll exporting functions using the
+        Windows stdcall calling convention, and returning HRESULT.
+        HRESULT error values are automatically raised as OSError
+        exceptions.
+        ";
+
 fn make_prim_class(
     interp: &mut Interpreter,
     name: &str,
@@ -34,6 +62,7 @@ fn make_prim_class(
 ) -> Result<Rc<RefCell<PyClass>>> {
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("ctypes"));
+    attrs.insert("__doc__".to_string(), Value::none());
     attrs.insert("_type_".to_string(), Value::string(kind.code()));
     let mut cls = PyClass::new(name, name, Some(Rc::clone(simple_base)), attrs);
     cls.metatype = Some(Rc::clone(simple_meta));
@@ -975,6 +1004,27 @@ pub(crate) fn post_load_init(
         Rc::clone(&c_int32)
     };
     let c_time_t = Rc::clone(&c_int64);
+
+    // Docstrings of the Python-level classes of CPython's `ctypes/__init__.py`.
+    for (name, doc) in [
+        ("CDLL", Some(CDLL_DOC)),
+        ("PyDLL", Some(PYDLL_DOC)),
+        #[cfg(windows)]
+        ("WinDLL", Some(WINDLL_DOC)),
+        #[cfg(windows)]
+        ("OleDLL", Some(OLEDLL_DOC)),
+        ("LibraryLoader", None),
+    ] {
+        let found = module.borrow().get_attr_value(name);
+        if let Some(cls_val) = found
+            && let ValueKind::PyClass(cls) = cls_val.kind()
+        {
+            cls.borrow_mut().attrs.insert(
+                "__doc__".to_string(),
+                doc.map_or_else(Value::none, Value::string),
+            );
+        }
+    }
 
     // Attach default `_func_restype_ = c_int` on `CDLL` (and `HRESULT` on `OleDLL`)
     if let Some(cdll_val) = module.borrow().get_attr_value("CDLL")

@@ -19,10 +19,11 @@ use crate::builtin_modules::ctypes_rt::{
     FUNCFLAG_PYTHONAPI, FUNCFLAG_STDCALL, FUNCFLAG_USE_ERRNO, FUNCFLAG_USE_LASTERROR, FuncPtrMeta,
     classify_restype, create_carg_instance, create_cdata_instance, ensure_ctype_info,
     ensure_struct_layout, extract_memory_address, extract_pointer_or_cdata_addr,
-    finalize_struct_fields, make_array_type, make_pointer_type, marshal_ffi_arg, read_c_string,
-    read_c_wstring, read_prim_value, read_ptr_usize, read_typed_at, read_wchar_array_value,
-    u64_to_py_value, unmarshal_ffi_return, value_to_u64_wrapping, write_prim_value,
-    write_ptr_usize, write_typed_at, write_wchar_array_value,
+    finalize_struct_fields, make_array_type_for_caller, make_pointer_type,
+    make_pointer_type_for_caller, marshal_ffi_arg, read_c_string, read_c_wstring, read_prim_value,
+    read_ptr_usize, read_typed_at, read_wchar_array_value, u64_to_py_value, unmarshal_ffi_return,
+    value_to_u64_wrapping, write_prim_value, write_ptr_usize, write_typed_at,
+    write_wchar_array_value,
 };
 use crate::builtin_modules::macros::native_state::{
     set_native_state, with_native_state, with_native_state_mut,
@@ -35,6 +36,21 @@ use crate::interpreter::{
 use crate::value::{PyClass, PyDict, PyModule, Value, ValueKind};
 
 const BUF_WRITABLE: i64 = 0x1;
+
+/// CPython's `GenericPyCData_new` rejects the un-finalised abstract bases
+/// (`Structure`, `Union`, `Array`, `_SimpleCData`, `CFuncPtr`) before any
+/// argument handling.
+fn reject_abstract_base(
+    self_val: &Value,
+    base: impl FnOnce(&CoreCtypesClasses) -> &Rc<RefCell<PyClass>>,
+) -> Result<()> {
+    let cls = extract_cdata_class(self_val)?;
+    let core = core_classes()?;
+    if Rc::ptr_eq(&cls, base(&core)) {
+        return Err(PyError::named("TypeError", "abstract class"));
+    }
+    Ok(())
+}
 
 fn extract_cdata_class(val: &Value) -> Result<Rc<RefCell<PyClass>>> {
     let ValueKind::PyInstance(inst) = val.kind() else {
@@ -66,7 +82,7 @@ fn ctype_mul_impl(interp: &mut Interpreter, cls_val: &Value, count_val: &Value) 
             format!("Array length must be >= 0, not {n_i64}"),
         ));
     }
-    let arr_cls = make_array_type(interp, cls, n_i64 as usize)?;
+    let arr_cls = make_array_type_for_caller(interp, cls, n_i64 as usize)?;
     Ok(Value::py_class(arr_cls))
 }
 
@@ -251,6 +267,7 @@ pyrust_module! {
 
     exception ArgumentError;
     #[cfg(windows)]
+    /// Raised when a COM method call failed.
     exception COMError;
 
     // ── Metaclasses ──────────────────────────────────────────────────────────
@@ -707,6 +724,11 @@ pyrust_module! {
             Ok(self_val.0.clone())
         }
 
+        /// `PyCData_nohash`: every ctypes data instance is unhashable (types stay hashable).
+        fn __hash__(#[positional_only] _self_val: PyValueRef<'_>) -> Result<Value> {
+            Err(PyError::named("TypeError", "unhashable type"))
+        }
+
         #[getter]
         fn _b_needsfree_(#[state] st: &CDataState) -> Result<Value> {
             let owns = matches!(st.storage, CDataStorage::Managed { offset: 0, .. });
@@ -721,6 +743,7 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             #[varargs] args: &[Value],
         ) -> Result<Value> {
+            reject_abstract_base(self_val.0, |c| &c.simple_base)?;
             if args.len() > 1 {
                 return Err(PyError::named(
                     "TypeError",
@@ -801,6 +824,32 @@ pyrust_module! {
             let CTypeInfo::Simple { kind, byte_order } = info else {
                 return Ok(Value::string(format!("{cls_name}()")));
             };
+            if matches!(kind, PrimKind::CharP | PrimKind::WCharP) {
+                // `c_char_p` / `c_wchar_p` define `__repr__` in `ctypes/__init__.py`:
+                // `"%s(%s)" % (cls.__name__, c_void_p.from_buffer(self).value)`, i.e.
+                // the pointer address (never the pointed-to text), `None` when NULL.
+                let addr = with_native_state::<CDataState, _>(self_val.0, "_SimpleCData", |st| {
+                    read_ptr_usize(&st.storage, 0, byte_order)
+                })?;
+                if addr == 0 {
+                    return Ok(Value::string(format!("{cls_name}(None)")));
+                }
+                return Ok(Value::string(format!("{cls_name}({})", addr as u64)));
+            }
+            // `Simple_repr`: only direct `_SimpleCData` subclasses print their value.
+            let simple_base = core_classes()?.simple_base;
+            let direct_simple = cls
+                .borrow()
+                .base
+                .as_ref()
+                .is_some_and(|b| Rc::ptr_eq(b, &simple_base));
+            if !direct_simple {
+                let addr = match self_val.0.object_id().kind() {
+                    ValueKind::Int(id) => id as usize,
+                    _ => 0,
+                };
+                return Ok(Value::string(format!("<{cls_name} object at {addr:#x}>")));
+            }
             if kind == PrimKind::PyObject {
                 let id = with_native_state::<CDataState, _>(self_val.0, "_SimpleCData", |st| {
                     read_ptr_usize(&st.storage, 0, byte_order)
@@ -838,6 +887,7 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             #[varargs] args: &[Value],
         ) -> Result<Value> {
+            reject_abstract_base(self_val.0, |c| &c.array_base)?;
             let cls = extract_cdata_class(self_val.0)?;
             let info = ensure_ctype_info(_interp, &cls)?;
             let CTypeInfo::Array {
@@ -1315,6 +1365,12 @@ pyrust_module! {
                 ));
             }
             let cls = extract_cdata_class(self_val.0)?;
+            if Rc::ptr_eq(&cls, &core_classes()?.pointer_base) {
+                return Err(PyError::named(
+                    "TypeError",
+                    "Cannot create instance: has no _type_",
+                ));
+            }
             let info = ensure_ctype_info(_interp, &cls)?;
             let CTypeInfo::Pointer { target_cls } = info else {
                 return Err(PyError::named("TypeError", "invalid _Pointer subtype"));
@@ -1596,6 +1652,7 @@ pyrust_module! {
             #[varargs] args: &[Value],
             #[varkwargs] kwargs: IndexMap<String, Value>,
         ) -> Result<Value> {
+            reject_abstract_base(self_val.0, |c| &c.struct_base)?;
             let cls = extract_cdata_class(self_val.0)?;
             let layout = ensure_struct_layout(_interp, &cls)?;
             let state = CDataState::new(CDataStorage::allocate_zeroed(layout.size));
@@ -1641,6 +1698,7 @@ pyrust_module! {
             #[varargs] args: &[Value],
             #[varkwargs] kwargs: IndexMap<String, Value>,
         ) -> Result<Value> {
+            reject_abstract_base(self_val.0, |c| &c.union_base)?;
             let cls = extract_cdata_class(self_val.0)?;
             let layout = ensure_struct_layout(_interp, &cls)?;
             let state = CDataState::new(CDataStorage::allocate_zeroed(layout.size));
@@ -1687,6 +1745,7 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             #[varargs] args: &[Value],
         ) -> Result<Value> {
+            reject_abstract_base(self_val.0, |c| &c.funcptr_base)?;
             let cls = extract_cdata_class(self_val.0)?;
             let (cls_rt, cls_at, cls_flags) = match lookup_ctype(&cls) {
                 Some(CTypeInfo::FuncPtr {
@@ -2024,13 +2083,13 @@ pyrust_module! {
         let ValueKind::PyClass(target_cls) = cls.0.kind() else {
             return Err(PyError::named("TypeError", "must have storage info"));
         };
-        let ptr_cls = make_pointer_type(_interp, Some(target_cls))?;
+        let ptr_cls = make_pointer_type_for_caller(_interp, target_cls)?;
         Ok(Value::py_class(ptr_cls))
     }
 
     fn pointer(#[positional_only] obj: PyValue) -> Result<Value> {
         let cls = extract_cdata_class(&obj.0)?;
-        let ptr_cls = make_pointer_type(_interp, Some(&cls))?;
+        let ptr_cls = make_pointer_type_for_caller(_interp, &cls)?;
         let addr = with_native_state::<CDataState, _>(&obj.0, "_CData", |st| {
             Ok(st.storage.address())
         })?;
@@ -2329,6 +2388,33 @@ pub(crate) fn post_load_init(
     let carg_cls = get_class_attr(module, "CArgObject")?;
     let cfield_cls = get_class_attr(module, "CField")?;
     let arg_error_cls = get_class_attr(module, "ArgumentError")?;
+
+    // The C types carry their own docstrings; the metaclasses' docs are not
+    // reachable through the public `_ctypes` namespace.
+    for (cls, doc) in [
+        (&cdata_base, None),
+        (&simple_base, Some("XXX to be provided")),
+        (&array_base, Some("XXX to be provided")),
+        (&pointer_base, Some("XXX to be provided")),
+        (&struct_base, Some("Structure base class")),
+        (&union_base, Some("Union base class")),
+        (&funcptr_base, Some("Function Pointer")),
+        (&cdata_meta, None),
+        (&simple_meta, Some("metatype for the PyCSimpleType Objects")),
+        (&array_meta, Some("metatype for the Array Objects")),
+        (&pointer_meta, Some("metatype for the Pointer Objects")),
+        (&struct_meta, Some("metatype for the CData Objects")),
+        (&union_meta, Some("metatype for the CData Objects")),
+        (&funcptr_meta, Some("metatype for C function pointers")),
+        (&carg_cls, None),
+        (&cfield_cls, None),
+        (&arg_error_cls, None),
+    ] {
+        cls.borrow_mut().attrs.insert(
+            "__doc__".to_string(),
+            doc.map_or_else(Value::none, Value::string),
+        );
+    }
 
     // Assign metatypes matching CPython's type hierarchy so `c_type * n`,
     // `Structure`/`Union` subclass `_fields_` finalization, etc. work natively.

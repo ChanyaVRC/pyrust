@@ -12,7 +12,7 @@ use crate::builtin_modules::ctypes_rt::types::{
     ByteOrder, C_LONG_SIZE, CTypeInfo, PTR_SIZE, PrimKind, core_classes, register_ctype,
 };
 use crate::builtin_modules::ctypes_rt::{
-    finalize_struct_fields, make_array_type, make_pointer_type,
+    finalize_struct_fields, make_array_type_in_module, make_pointer_type_in_module,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::PyIndex;
@@ -44,6 +44,10 @@ fn get_cls(val: &Value, name: &str) -> Result<Rc<RefCell<PyClass>>> {
     }
 }
 
+fn wintypes_module() -> Value {
+    Value::string("ctypes.wintypes")
+}
+
 fn make_wintypes_struct(
     interp: &mut Interpreter,
     name: &str,
@@ -52,6 +56,7 @@ fn make_wintypes_struct(
     let core = core_classes()?;
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("ctypes.wintypes"));
+    attrs.insert("__doc__".to_string(), Value::none());
     let mut cls = PyClass::new(name, name, Some(Rc::clone(&core.struct_base)), attrs);
     cls.metatype = Some(Rc::clone(&core.struct_meta));
     let cls_rc = Rc::new(RefCell::new(cls));
@@ -104,6 +109,7 @@ pub(crate) fn post_load_init(
     let variant_bool = {
         let mut attrs = IndexMap::new();
         attrs.insert("__module__".to_string(), Value::string("ctypes.wintypes"));
+        attrs.insert("__doc__".to_string(), Value::none());
         attrs.insert("_type_".to_string(), Value::string("v"));
         let mut cls = PyClass::new(
             "VARIANT_BOOL",
@@ -189,10 +195,12 @@ pub(crate) fn post_load_init(
         ],
     )?;
 
-    let char_max_path = make_array_type(interp, &c_char, MAX_PATH as usize)?;
-    let char_14 = make_array_type(interp, &c_char, 14)?;
-    let wchar_max_path = make_array_type(interp, &c_wchar, MAX_PATH as usize)?;
-    let wchar_14 = make_array_type(interp, &c_wchar, 14)?;
+    let char_max_path =
+        make_array_type_in_module(interp, &c_char, MAX_PATH as usize, wintypes_module())?;
+    let char_14 = make_array_type_in_module(interp, &c_char, 14, wintypes_module())?;
+    let wchar_max_path =
+        make_array_type_in_module(interp, &c_wchar, MAX_PATH as usize, wintypes_module())?;
+    let wchar_14 = make_array_type_in_module(interp, &c_wchar, 14, wintypes_module())?;
 
     let find_data_a = make_wintypes_struct(
         interp,
@@ -228,31 +236,31 @@ pub(crate) fn post_load_init(
     )?;
 
     // Pointer types
-    let pbool = make_pointer_type(interp, Some(&bool_t))?;
-    let pboolean = make_pointer_type(interp, Some(&boolean))?;
-    let pbyte = make_pointer_type(interp, Some(&byte))?;
-    let pchar = make_pointer_type(interp, Some(&c_char))?;
-    let pdword = make_pointer_type(interp, Some(&dword))?;
-    let pfiletime = make_pointer_type(interp, Some(&filetime))?;
-    let pfloat = make_pointer_type(interp, Some(&c_float))?;
-    let phandle = make_pointer_type(interp, Some(&handle))?;
-    let pint = make_pointer_type(interp, Some(&c_int))?;
-    let plarge_integer = make_pointer_type(interp, Some(&large_integer))?;
-    let plong = make_pointer_type(interp, Some(&long))?;
-    let pmsg = make_pointer_type(interp, Some(&msg))?;
-    let ppoint = make_pointer_type(interp, Some(&point))?;
-    let prect = make_pointer_type(interp, Some(&rect))?;
-    let pshort = make_pointer_type(interp, Some(&short))?;
-    let psize = make_pointer_type(interp, Some(&size))?;
-    let psmall_rect = make_pointer_type(interp, Some(&small_rect))?;
-    let puint = make_pointer_type(interp, Some(&c_uint))?;
-    let pularge_integer = make_pointer_type(interp, Some(&ularge_integer))?;
-    let pulong = make_pointer_type(interp, Some(&ulong))?;
-    let pushort = make_pointer_type(interp, Some(&ushort))?;
-    let pwchar = make_pointer_type(interp, Some(&c_wchar))?;
-    let pfind_data_a = make_pointer_type(interp, Some(&find_data_a))?;
-    let pfind_data_w = make_pointer_type(interp, Some(&find_data_w))?;
-    let pword = make_pointer_type(interp, Some(&word))?;
+    let pbool = make_pointer_type_in_module(interp, &bool_t, wintypes_module())?;
+    let pboolean = make_pointer_type_in_module(interp, &boolean, wintypes_module())?;
+    let pbyte = make_pointer_type_in_module(interp, &byte, wintypes_module())?;
+    let pchar = make_pointer_type_in_module(interp, &c_char, wintypes_module())?;
+    let pdword = make_pointer_type_in_module(interp, &dword, wintypes_module())?;
+    let pfiletime = make_pointer_type_in_module(interp, &filetime, wintypes_module())?;
+    let pfloat = make_pointer_type_in_module(interp, &c_float, wintypes_module())?;
+    let phandle = make_pointer_type_in_module(interp, &handle, wintypes_module())?;
+    let pint = make_pointer_type_in_module(interp, &c_int, wintypes_module())?;
+    let plarge_integer = make_pointer_type_in_module(interp, &large_integer, wintypes_module())?;
+    let plong = make_pointer_type_in_module(interp, &long, wintypes_module())?;
+    let pmsg = make_pointer_type_in_module(interp, &msg, wintypes_module())?;
+    let ppoint = make_pointer_type_in_module(interp, &point, wintypes_module())?;
+    let prect = make_pointer_type_in_module(interp, &rect, wintypes_module())?;
+    let pshort = make_pointer_type_in_module(interp, &short, wintypes_module())?;
+    let psize = make_pointer_type_in_module(interp, &size, wintypes_module())?;
+    let psmall_rect = make_pointer_type_in_module(interp, &small_rect, wintypes_module())?;
+    let puint = make_pointer_type_in_module(interp, &c_uint, wintypes_module())?;
+    let pularge_integer = make_pointer_type_in_module(interp, &ularge_integer, wintypes_module())?;
+    let pulong = make_pointer_type_in_module(interp, &ulong, wintypes_module())?;
+    let pushort = make_pointer_type_in_module(interp, &ushort, wintypes_module())?;
+    let pwchar = make_pointer_type_in_module(interp, &c_wchar, wintypes_module())?;
+    let pfind_data_a = make_pointer_type_in_module(interp, &find_data_a, wintypes_module())?;
+    let pfind_data_w = make_pointer_type_in_module(interp, &find_data_w, wintypes_module())?;
+    let pword = make_pointer_type_in_module(interp, &word, wintypes_module())?;
 
     let mut m = module.borrow_mut();
     m.insert_attr("ctypes".to_string(), ctypes_mod);

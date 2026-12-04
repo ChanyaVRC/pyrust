@@ -28,11 +28,13 @@ pyrust_module! {
 
 fn make_swapped_base(
     name: &str,
+    doc: &str,
     base: &Rc<RefCell<PyClass>>,
     meta: &Rc<RefCell<PyClass>>,
 ) -> Rc<RefCell<PyClass>> {
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("ctypes._endian"));
+    attrs.insert("__doc__".to_string(), Value::string(doc));
     attrs.insert("_swappedbytes_".to_string(), Value::none());
     let mut cls = PyClass::new(name, name, Some(Rc::clone(base)), attrs);
     cls.metatype = Some(Rc::clone(meta));
@@ -53,8 +55,18 @@ pub(crate) fn post_load_init(
     let core = core_classes()?;
 
     let (le_struct, be_struct, le_union, be_union, other_attr) = if cfg!(target_endian = "little") {
-        let be_s = make_swapped_base("BigEndianStructure", &core.struct_base, &core.struct_meta);
-        let be_u = make_swapped_base("BigEndianUnion", &core.union_base, &core.union_meta);
+        let be_s = make_swapped_base(
+            "BigEndianStructure",
+            "Structure with big endian byte order",
+            &core.struct_base,
+            &core.struct_meta,
+        );
+        let be_u = make_swapped_base(
+            "BigEndianUnion",
+            "Union with big endian byte order",
+            &core.union_base,
+            &core.union_meta,
+        );
         (
             Rc::clone(&core.struct_base),
             be_s,
@@ -65,10 +77,16 @@ pub(crate) fn post_load_init(
     } else {
         let le_s = make_swapped_base(
             "LittleEndianStructure",
+            "Structure with little endian byte order",
             &core.struct_base,
             &core.struct_meta,
         );
-        let le_u = make_swapped_base("LittleEndianUnion", &core.union_base, &core.union_meta);
+        let le_u = make_swapped_base(
+            "LittleEndianUnion",
+            "Union with little endian byte order",
+            &core.union_base,
+            &core.union_meta,
+        );
         (
             le_s,
             Rc::clone(&core.struct_base),

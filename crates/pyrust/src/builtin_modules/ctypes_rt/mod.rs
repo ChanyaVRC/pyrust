@@ -20,7 +20,7 @@ use num_traits::ToPrimitive;
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, class_is_subclass_of, value_type_name_str};
-use crate::value::{InstanceAttrs, PyClass, PyInstance, Value, ValueKind};
+use crate::value::{InstanceAttrs, PyClass, PyInstance, PyKey, Value, ValueKind};
 
 use abi::{AbiRet, AbiRetKind, AbiVal, CallbackSlotHandle};
 use types::{
@@ -1406,6 +1406,7 @@ pub(crate) fn other_endian_type(
             let core = core_classes()?;
             let mut attrs = IndexMap::new();
             attrs.insert("__module__".to_string(), Value::string("ctypes"));
+            attrs.insert("__doc__".to_string(), Value::none());
             attrs.insert("_type_".to_string(), Value::string(kind.code()));
             let mut new_cls = PyClass::new(
                 &new_name,
@@ -1491,6 +1492,7 @@ pub(crate) fn make_array_type(
 
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("ctypes"));
+    attrs.insert("__doc__".to_string(), Value::none());
     attrs.insert("_type_".to_string(), Value::py_class(Rc::clone(elem_cls)));
     attrs.insert("_length_".to_string(), Value::int(length as i64));
 
@@ -1521,6 +1523,95 @@ pub(crate) fn make_array_type(
     Ok(cls_rc)
 }
 
+/// `__name__` of the innermost Python frame's globals.  CPython creates the
+/// `c_type * n` / `POINTER(c_type)` classes through `type(...)`, so a *new* class
+/// takes the `__module__` of whoever triggered its creation.
+fn caller_module_name(interp: &mut Interpreter) -> Result<Value> {
+    let frame = interp.build_frame_object(0, pyrust_core::get_current_vm_line() as i64);
+    if frame.is_none() {
+        return Ok(Value::string("__main__"));
+    }
+    let globals = interp.get_attr(&frame, "f_globals")?;
+    if let Some(dict) = globals.as_dict()
+        && let Some(name) = dict.get(&PyKey::str_from("__name__"))
+        && name.as_str().is_some_and(|name| !name.is_empty())
+    {
+        return Ok(name.clone());
+    }
+    Ok(Value::string("__main__"))
+}
+
+/// `make_array_type` for a user-level `c_type * n`: a class created by this call
+/// reports the calling module as its `__module__` (cache hits keep the module of
+/// the first creator, like CPython's `_array_type_cache`).
+pub(crate) fn make_array_type_for_caller(
+    interp: &mut Interpreter,
+    elem_cls: &Rc<RefCell<PyClass>>,
+    length: usize,
+) -> Result<Rc<RefCell<PyClass>>> {
+    if lookup_array_cache(elem_cls, length).is_some() {
+        return make_array_type(interp, elem_cls, length);
+    }
+    let module = caller_module_name(interp)?;
+    make_array_type_in_module(interp, elem_cls, length, module)
+}
+
+/// `make_array_type` with an explicit `__module__` for a newly created class
+/// (a native stdlib module standing in for Python code that does `c_type * n`).
+pub(crate) fn make_array_type_in_module(
+    interp: &mut Interpreter,
+    elem_cls: &Rc<RefCell<PyClass>>,
+    length: usize,
+    module: Value,
+) -> Result<Rc<RefCell<PyClass>>> {
+    let cached = lookup_array_cache(elem_cls, length).is_some();
+    let cls = make_array_type(interp, elem_cls, length)?;
+    if !cached {
+        cls.borrow_mut()
+            .attrs
+            .insert("__module__".to_string(), module);
+    }
+    Ok(cls)
+}
+
+/// `make_pointer_type` for a user-level `POINTER(t)` / `pointer(obj)`; see
+/// [`make_array_type_for_caller`].  CPython's own `ctypes` package pre-creates
+/// `POINTER(c_char)` and `POINTER(c_wchar)`, so those stay in `ctypes`.
+pub(crate) fn make_pointer_type_for_caller(
+    interp: &mut Interpreter,
+    target_cls: &Rc<RefCell<PyClass>>,
+) -> Result<Rc<RefCell<PyClass>>> {
+    if lookup_pointer_cache(target_cls).is_some() {
+        return make_pointer_type(interp, Some(target_cls));
+    }
+    let module = caller_module_name(interp)?;
+    make_pointer_type_in_module(interp, target_cls, module)
+}
+
+/// `make_pointer_type` with an explicit `__module__` for a newly created class.
+pub(crate) fn make_pointer_type_in_module(
+    interp: &mut Interpreter,
+    target_cls: &Rc<RefCell<PyClass>>,
+    module: Value,
+) -> Result<Rc<RefCell<PyClass>>> {
+    let cached = lookup_pointer_cache(target_cls).is_some();
+    let cls = make_pointer_type(interp, Some(target_cls))?;
+    let pre_created = {
+        let t = target_cls.borrow();
+        matches!(t.name.as_str(), "c_char" | "c_wchar")
+            && t.attrs
+                .get("__module__")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "ctypes")
+    };
+    if !cached && !pre_created {
+        cls.borrow_mut()
+            .attrs
+            .insert("__module__".to_string(), module);
+    }
+    Ok(cls)
+}
+
 /// Dynamically create or return cached `POINTER(target_cls)` subclass.
 pub(crate) fn make_pointer_type(
     interp: &mut Interpreter,
@@ -1549,6 +1640,7 @@ pub(crate) fn make_pointer_type(
         let ptr_name = format!("LP_{target_name}");
         let mut attrs = IndexMap::new();
         attrs.insert("__module__".to_string(), Value::string("ctypes"));
+        attrs.insert("__doc__".to_string(), Value::none());
         attrs.insert("_type_".to_string(), Value::py_class(Rc::clone(tcls)));
         let mut cls = PyClass::new(
             &ptr_name,
@@ -1576,6 +1668,7 @@ pub(crate) fn make_pointer_type(
         // Incomplete pointer `POINTER(None)` / `POINTER("name")`
         let mut attrs = IndexMap::new();
         attrs.insert("__module__".to_string(), Value::string("ctypes"));
+        attrs.insert("__doc__".to_string(), Value::none());
         let mut cls = PyClass::new(
             "LP_None",
             "LP_None",
@@ -1603,6 +1696,7 @@ pub(crate) fn make_functype_class(
     let core = core_classes()?;
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("ctypes"));
+    attrs.insert("__doc__".to_string(), Value::none());
     attrs.insert(
         "_restype_".to_string(),
         restype.clone().unwrap_or_else(Value::none),
