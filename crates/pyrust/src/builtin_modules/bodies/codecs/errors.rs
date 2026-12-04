@@ -404,17 +404,30 @@ pub(super) fn invoke_encode_error(
     obj_len: usize,
     encode_str_fn: impl FnOnce(&mut Interpreter, &str) -> Result<Vec<u8>>,
 ) -> Result<(Vec<u8>, usize)> {
+    invoke_encode_error_msg(interp, errors, exc, obj_len, None, encode_str_fn)
+}
+
+/// [`invoke_encode_error`] with a fixed `TypeError` message for an invalid
+/// handler result (the multibyte codecs always say `(str, int)`).
+pub(super) fn invoke_encode_error_msg(
+    interp: &mut Interpreter,
+    errors: &str,
+    exc: Value,
+    obj_len: usize,
+    fixed_msg: Option<&str>,
+    encode_str_fn: impl FnOnce(&mut Interpreter, &str) -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, usize)> {
     let handler = lookup_error_by_name(errors)?;
     let res = call_pos(interp, handler, &[exc])?;
     let Some((rep, pos_val)) = as_pair(&res) else {
-        return Err(type_error(
+        return Err(type_error(fixed_msg.unwrap_or(
             "encoding error handler must return (str/bytes, int) tuple",
-        ));
+        )));
     };
     let Some(mut new_pos) = extract_int(&pos_val) else {
-        return Err(type_error(
+        return Err(type_error(fixed_msg.unwrap_or(
             "encoding error handler must return (str/bytes, int) tuple",
-        ));
+        )));
     };
     let len_i64 = obj_len as i64;
     if new_pos < 0 {
@@ -434,10 +447,13 @@ pub(super) fn invoke_encode_error(
         let encoded = encode_str_fn(interp, &s)?;
         return Ok((encoded, pos));
     }
-    Err(type_error(format!(
-        "encoding error handler must return (str/bytes, int) tuple, not {}",
-        value_type_name_str(&rep)
-    )))
+    Err(type_error(match fixed_msg {
+        Some(msg) => msg.to_string(),
+        None => format!(
+            "encoding error handler must return (str/bytes, int) tuple, not {}",
+            value_type_name_str(&rep)
+        ),
+    }))
 }
 
 /// Invoke a decoding error handler and validate its `(str, int)` return value.

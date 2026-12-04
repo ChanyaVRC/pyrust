@@ -24,7 +24,7 @@ mod tables;
 pub use tables::{CODECS, COUNT, SingleByteEntry, UNDEFINED, find_normalized};
 
 /// `encodings.normalize_encoding` (plus lower-casing, as `codecs.lookup` does).
-fn normalize(encoding: &str) -> String {
+pub(crate) fn normalize(encoding: &str) -> String {
     let mut out = String::with_capacity(encoding.len());
     let mut punct = false;
     for c in encoding.chars() {

@@ -31,6 +31,8 @@ pub(super) enum StatelessCodecKind {
     Cp1252,
     /// Built-in single-byte charmap code page (index into `single_byte_tables::CODECS`).
     SingleByte(u8),
+    /// Built-in CJK multibyte codec (index into `pyrust_builtins::cjk`).
+    Cjk(u8),
     UnicodeEscape,
     RawUnicodeEscape,
     Utf7,
@@ -47,6 +49,16 @@ pub(super) struct SingleByteSupport {
     pub(super) codec_class: ClassRc,
     pub(super) stateless_enc_base: ClassRc,
     pub(super) stateless_dec_base: ClassRc,
+    pub(super) sr_base: ClassRc,
+    pub(super) sw_base: ClassRc,
+}
+
+/// Hidden classes needed to build CJK multibyte `CodecInfo` objects lazily.
+#[derive(Clone)]
+pub(super) struct CjkSupport {
+    pub(super) codec_class: ClassRc,
+    pub(super) stateless_enc_base: ClassRc,
+    pub(super) inc_dec_base: ClassRc,
     pub(super) sr_base: ClassRc,
     pub(super) sw_base: ClassRc,
 }
@@ -76,6 +88,8 @@ pub(super) struct CodecsState {
     pub(super) utf_32_be_decode_fn: Option<Value>,
     pub(super) single_byte: Option<SingleByteSupport>,
     pub(super) single_byte_infos: HashMap<usize, Value>,
+    pub(super) cjk: Option<CjkSupport>,
+    pub(super) cjk_infos: HashMap<usize, Value>,
 }
 
 impl Default for CodecsState {
@@ -103,6 +117,8 @@ impl Default for CodecsState {
             utf_32_be_decode_fn: None,
             single_byte: None,
             single_byte_infos: HashMap::new(),
+            cjk: None,
+            cjk_infos: HashMap::new(),
         }
     }
 }
