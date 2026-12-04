@@ -347,6 +347,10 @@ pyrust_module! {
             objects::copy_self(args, "__deepcopy__")
         }
 
+        fn __reduce_ex__(args) -> Result<Value> {
+            objects::reduce_ex(_interp, args)
+        }
+
         fn __repr__(args) -> Result<Value> {
             objects::pattern_repr(_interp, args)
         }
@@ -460,6 +464,10 @@ pyrust_module! {
         fn __deepcopy__(args) -> Result<Value> {
             let _ = _interp;
             objects::copy_self(args, "__deepcopy__")
+        }
+
+        fn __reduce_ex__(args) -> Result<Value> {
+            objects::reduce_ex(_interp, args)
         }
 
         fn __repr__(args) -> Result<Value> {

@@ -44,6 +44,7 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
         "re.Pattern.__class_getitem__" => "See PEP 585",
         "re.Pattern.__copy__" => return Some(None),
         "re.Pattern.__deepcopy__" => return Some(None),
+        "re.Pattern.__reduce_ex__" => "Helper for pickle.",
         "re.Pattern.findall" => {
             "Return a list of all non-overlapping matches of pattern in string."
         }
@@ -66,6 +67,7 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
         "re.Match.__class_getitem__" => "See PEP 585",
         "re.Match.__copy__" => return Some(None),
         "re.Match.__deepcopy__" => return Some(None),
+        "re.Match.__reduce_ex__" => "Helper for pickle.",
         "re.Match.end" => "Return index of the end of the substring matched by group.",
         "re.Match.expand" => {
             "Return the string obtained by doing backslash substitution on the string template, as done by the sub() method."

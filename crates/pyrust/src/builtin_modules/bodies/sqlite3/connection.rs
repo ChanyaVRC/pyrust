@@ -1296,6 +1296,29 @@ pub(super) fn config(
     Ok(Value::bool_(actual != 0))
 }
 
+/// `PRAGMA "<schema>".page_count`, or `None` when the schema does not exist
+/// or the pragma cannot be evaluated.
+fn schema_page_count(db: *mut ffi::sqlite3, schema: &str) -> Option<i64> {
+    let sql = CString::new(format!(
+        "PRAGMA \"{}\".page_count",
+        schema.replace('"', "\"\"")
+    ))
+    .ok()?;
+    let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
+    // SAFETY: `db` is live and `sql` is NUL-terminated.
+    let rc = unsafe { ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+    if rc != ffi::SQLITE_OK || stmt.is_null() {
+        return None;
+    }
+    // SAFETY: `stmt` is a prepared statement that is finalized exactly once.
+    unsafe {
+        let count = (ffi::sqlite3_step(stmt) == ffi::SQLITE_ROW)
+            .then(|| ffi::sqlite3_column_int64(stmt, 0));
+        ffi::sqlite3_finalize(stmt);
+        count
+    }
+}
+
 /// `Connection.serialize(*, name='main')`.
 pub(super) fn serialize(this: &Value, args: &[ExpandedCallArg]) -> Result<Value> {
     const SIG: Clinic = Clinic {
@@ -1309,6 +1332,16 @@ pub(super) fn serialize(this: &Value, args: &[ExpandedCallArg]) -> Result<Value>
     let name = name_arg("serialize", "'name'", b.opt(0))?;
     let (_, db) = checked(this)?;
     let c_name = c_string(&name)?;
+    // Older SQLite releases (the 3.45 CPython 3.12.3 ships with) return NULL
+    // for a database without any page, which CPython reports as an error.
+    // The bundled SQLite materializes an empty page 1 instead, and does so as
+    // a side effect, so look at the page count before serializing.
+    if schema_page_count(db, &name) == Some(0) {
+        return Err(sqlite_exc(
+            Exc::OperationalError,
+            format!("unable to serialize '{name}'"),
+        ));
+    }
     let mut size: ffi::sqlite3_int64 = 0;
     let mut flags = ffi::SQLITE_SERIALIZE_NOCOPY as std::ffi::c_uint;
     // SAFETY: `db` is live.

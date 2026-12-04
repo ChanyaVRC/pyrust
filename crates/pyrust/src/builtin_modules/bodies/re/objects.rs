@@ -974,6 +974,44 @@ pub(super) fn copy_self(args: &[ExpandedCallArg], method: &str) -> Result<Value>
     Ok(this.clone())
 }
 
+/// `__reduce_ex__` of patterns and matches.  Neither type has a state to
+/// reduce, so `object.__reduce_ex__` refuses protocol 2 and later with
+/// `cannot pickle 're.<Type>' object`; the legacy protocols fall back to
+/// `copyreg._reconstructor`.  (`pickle.dumps(pattern)` never gets here: a
+/// `Pattern` has a `copyreg` entry that wins over `__reduce_ex__`.)
+pub(super) fn reduce_ex(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let (this, rest) = receiver(args)?;
+    let tp_name = if pattern_data(this).is_some() {
+        "Pattern"
+    } else {
+        "Match"
+    };
+    if rest.iter().any(|arg| arg.name.is_some()) {
+        return Err(type_error(
+            "object.__reduce_ex__() takes no keyword arguments".to_string(),
+        ));
+    }
+    if rest.len() != 1 {
+        return Err(type_error(format!(
+            "{tp_name}.__reduce_ex__() takes exactly one argument ({} given)",
+            rest.len()
+        )));
+    }
+    let overflow = || {
+        PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C int".to_string(),
+        )
+    };
+    let protocol =
+        interp.value_to_isize(&rest[0].value, "Python int too large to convert to C int")?;
+    let protocol = i32::try_from(protocol).map_err(|_| overflow())?;
+    if protocol >= 2 {
+        return Err(type_error(format!("cannot pickle 're.{tp_name}' object")));
+    }
+    interp.eval_object_reduce(this, Some(protocol))
+}
+
 /// `__class_getitem__`: `types.GenericAlias(cls, item)`.
 pub(super) fn class_getitem(
     interp: &mut Interpreter,

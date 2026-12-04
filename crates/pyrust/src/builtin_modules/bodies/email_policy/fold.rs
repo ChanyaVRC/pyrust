@@ -8,11 +8,21 @@
 //! `max_line_length`.
 
 use crate::builtin_modules::email_parseaddr::support::{code_points, is_blank};
-use crate::error::Result;
+use crate::error::{PyError, Result};
 use crate::interpreter::Interpreter;
 use crate::value::Value;
 
-use super::support::{call_kw, module_attr, s, text_of, to_str, truthy};
+use super::support::{call, call_kw, module_attr, s, text_of, to_str, truthy};
+
+/// `email.errors.HeaderParseError(message)` as a raised error.
+fn header_parse_error(interp: &mut Interpreter, message: &str) -> PyError {
+    let built = module_attr(interp, "email.errors", "HeaderParseError")
+        .and_then(|class| call(interp, class, &[s(message)]));
+    match built {
+        Ok(instance) => PyError::raised(instance),
+        Err(error) => error,
+    }
+}
 
 /// A string value of `value` (`str(value)`) as owned text.
 fn text(interp: &mut Interpreter, value: &Value) -> Result<String> {
@@ -131,8 +141,16 @@ pub(crate) fn fold_header_value(
         text(interp, &encoded)
     };
 
+    if !utf8 && !ascii && !unfolded.contains("=?") {
+        // Encode the non-ASCII words of the header text as RFC 2047 words, as
+        // `_refold_parse_tree` does for unstructured text.
+        let refolded =
+            super::refold::refold_unstructured(&name_text, &unfolded, maxlen, &linesep_text)
+                .map_err(|message| header_parse_error(interp, &message))?;
+        return Ok(s(&refolded));
+    }
     if !utf8 && !ascii {
-        // Encode non-ASCII header text with RFC 2047.
+        // Text that already holds encoded words: left to `email.header`.
         let header = make_header(interp, "utf-8")?;
         let encoded = encode(interp, &header)?;
         return Ok(s(&format!("{name_text}: {encoded}{linesep_text}")));
