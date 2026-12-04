@@ -12,6 +12,8 @@ pub(crate) enum MainModuleTarget {
     Builtin {
         virtual_path: String,
         source: &'static str,
+        /// `sys.argv[0]` when it is not the virtual path.
+        argv0: Option<String>,
     },
 }
 
@@ -1665,6 +1667,14 @@ impl Interpreter {
             return Ok(MainModuleTarget::Builtin {
                 virtual_path: format!("<frozen {module_name}>"),
                 source,
+                argv0: None,
+            });
+        }
+        if let Some((argv0, source)) = stdlib_cli_main(module_name) {
+            return Ok(MainModuleTarget::Builtin {
+                virtual_path: format!("<frozen {module_name}>"),
+                source,
+                argv0: Some(argv0),
             });
         }
         if crate::builtin_modules::is_builtin_module(module_name) {

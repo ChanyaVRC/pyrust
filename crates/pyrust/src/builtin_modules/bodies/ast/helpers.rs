@@ -1351,24 +1351,106 @@ pub(super) fn transformer_generic_visit(
 // ── main() CLI entry point ───────────────────────────────────────────────────
 
 pub(super) fn main_impl(interp: &mut Interpreter) -> Result<Value> {
-    let sys_mod = interp.load_module("sys")?;
-    let stdin = interp.get_attr(&sys_mod, "stdin")?;
-    let src = call_method(interp, &stdin, "read", &[])?;
+    use crate::builtin_modules::bz2::support::{call_kw, method};
+    use crate::builtin_modules::cli_support::{Parser, field, flag, print};
+
+    let argparse = interp.load_module("argparse")?;
+    let parser = Parser::new(interp, &[("prog", Value::string("python -m ast"))])?;
+    let file_type = interp.get_attr(&argparse, "FileType")?;
+    let infile_type = call_kw(interp, file_type, &[], &[("mode", Value::string("rb"))])?;
+    parser.add(
+        interp,
+        &["infile"],
+        &[
+            ("type", infile_type),
+            ("nargs", Value::string("?")),
+            ("default", Value::string("-")),
+            (
+                "help",
+                Value::string("the file to parse; defaults to stdin"),
+            ),
+        ],
+    )?;
+    let modes = ["exec", "single", "eval", "func_type"]
+        .into_iter()
+        .map(Value::string)
+        .collect();
+    parser.add(
+        interp,
+        &["-m", "--mode"],
+        &[
+            ("default", Value::string("exec")),
+            ("choices", Value::tuple(modes)),
+            (
+                "help",
+                Value::string("specify what kind of code must be parsed"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["--no-type-comments"],
+        &[
+            ("default", Value::bool_(true)),
+            ("action", Value::string("store_false")),
+            (
+                "help",
+                Value::string("don't add information about type comments"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-a", "--include-attributes"],
+        &[
+            ("action", Value::string("store_true")),
+            (
+                "help",
+                Value::string("include attributes such as line numbers and column offsets"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-i", "--indent"],
+        &[
+            ("type", Value::builtin_function("int")),
+            ("default", Value::int(3)),
+            (
+                "help",
+                Value::string("indentation of nodes (number of spaces)"),
+            ),
+        ],
+    )?;
+    let args = parser.parse(interp, None)?;
+
+    // with args.infile as infile: source = infile.read()
+    let infile = field(interp, &args, "infile")?;
+    let source = method(interp, &infile, "read", &[]);
+    let closed = method(interp, &infile, "close", &[]);
+    let source = source?;
+    closed?;
+
+    let filename = field(interp, &infile, "name")?;
+    let mode = field(interp, &args, "mode")?;
+    let type_comments = field(interp, &args, "no_type_comments")?;
     let tree = parse_impl(
         interp,
-        &src,
-        &Value::string("<unknown>"),
-        &Value::string("exec"),
-        &Value::bool_(false),
+        &source,
+        &filename,
+        &mode,
+        &type_comments,
         &Value::none(),
     )?;
+    let include_attributes = Value::bool_(flag(interp, &args, "include_attributes")?);
+    let indent = field(interp, &args, "indent")?;
     let dumped = dump_impl(
         interp,
         &tree,
         &Value::bool_(true),
-        &Value::bool_(false),
-        &Value::int(3),
+        &include_attributes,
+        &indent,
     )?;
-    call_pos(interp, Value::builtin_function("print"), &[dumped])?;
+    print(interp, &[dumped])?;
     Ok(Value::none())
 }

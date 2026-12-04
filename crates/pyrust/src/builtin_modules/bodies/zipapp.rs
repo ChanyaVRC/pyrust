@@ -515,8 +515,139 @@ pyrust_module! {
         Ok(Value::string(s.trim()))
     }
 
+    /// `zipapp.main(args=None)`: the command line of `python -m zipapp`.
     fn main(#[default(None)] args: Option<PyValue>) -> Result<Value> {
-        let _ = args;
+        use crate::builtin_modules::bz2::support::{call_kw, method};
+        use crate::builtin_modules::cli_support::{
+            Parser, field, flag, print, str_of, sys_exit, text,
+        };
+
+        let parser = Parser::new(_interp, &[])?;
+        parser.add(
+            _interp,
+            &["--output", "-o"],
+            &[
+                ("default", Value::none()),
+                (
+                    "help",
+                    text("The name of the output archive. Required if SOURCE is an archive."),
+                ),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["--python", "-p"],
+            &[
+                ("default", Value::none()),
+                (
+                    "help",
+                    text(
+                        "The name of the Python interpreter to use (default: no shebang line).",
+                    ),
+                ),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["--main", "-m"],
+            &[
+                ("default", Value::none()),
+                (
+                    "help",
+                    text(
+                        "The main function of the application (default: use an existing \
+                         __main__.py).",
+                    ),
+                ),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["--compress", "-c"],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Compress files with the deflate method. Files are stored \
+                         uncompressed by default.",
+                    ),
+                ),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["--info"],
+            &[
+                ("default", Value::bool_(false)),
+                ("action", text("store_true")),
+                ("help", text("Display the interpreter from the archive.")),
+            ],
+        )?;
+        parser.add(
+            _interp,
+            &["source"],
+            &[("help", text("Source directory (or existing archive)."))],
+        )?;
+        let parsed = parser.parse(_interp, args.map(|value| value.0))?;
+        let source = field(_interp, &parsed, "source")?;
+        let source_is_file = std::path::Path::new(&str_of(_interp, &source)?).is_file();
+        let module = _interp.load_module("zipapp")?;
+
+        // Handle `python -m zipapp archive.pyz --info`.
+        if flag(_interp, &parsed, "info")? {
+            if !source_is_file {
+                return sys_exit(_interp, text("Can only get info for an archive file"));
+            }
+            let get_interpreter = _interp.get_attr(&module, "get_interpreter")?;
+            let found = call_kw(_interp, get_interpreter, &[source], &[])?;
+            let shown = if _interp.truthy_value(&found)? {
+                str_of(_interp, &found)?
+            } else {
+                "<none>".to_string()
+            };
+            print(
+                _interp,
+                &[Value::string(format!("Interpreter: {shown}"))],
+            )?;
+            return sys_exit(_interp, Value::int(0));
+        }
+
+        let output = field(_interp, &parsed, "output")?;
+        if source_is_file {
+            let in_place = if output.is_none() {
+                true
+            } else {
+                let os = _interp.load_module("os")?;
+                let path = _interp.get_attr(&os, "path")?;
+                let exists = method(_interp, &path, "exists", std::slice::from_ref(&output))?;
+                _interp.truthy_value(&exists)? && {
+                    let same = method(_interp, &path, "samefile", &[source.clone(), output.clone()])?;
+                    _interp.truthy_value(&same)?
+                }
+            };
+            if in_place {
+                return sys_exit(_interp, text("In-place editing of archives is not supported"));
+            }
+            if flag(_interp, &parsed, "main")? {
+                return sys_exit(_interp, text("Cannot change the main function when copying"));
+            }
+        }
+
+        let create_archive = _interp.get_attr(&module, "create_archive")?;
+        let interpreter = field(_interp, &parsed, "python")?;
+        let main = field(_interp, &parsed, "main")?;
+        let compressed = field(_interp, &parsed, "compress")?;
+        call_kw(
+            _interp,
+            create_archive,
+            &[source, output],
+            &[
+                ("interpreter", interpreter),
+                ("main", main),
+                ("compressed", compressed),
+            ],
+        )?;
         Ok(Value::none())
     }
 }

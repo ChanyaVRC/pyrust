@@ -277,36 +277,31 @@ fn check_single_file(interp: &mut Interpreter, file_str: &str) -> Result<()> {
     let verbose = get_module_int_flag(interp, "verbose");
     let filename_only = get_module_int_flag(interp, "filename_only");
 
-    if verbose > 0 {
-        write_stream(interp, "stdout", &format!("checking {file_str:?} ...\n"));
-    }
-
+    let file_repr = py_repr(interp, file_str)?;
     let source = match std::fs::read_to_string(file_str) {
         Ok(s) => s,
-        Err(e) => {
-            write_stream(interp, "stderr", &format!("{file_str:?}: I/O Error: {e}\n"));
-            return Ok(());
-        }
+        Err(e) => return errprint_exit(interp, &format!("{file_repr}: I/O Error: {e}")),
     };
+
+    if verbose > 1 {
+        write_stream(interp, "stdout", &format!("checking {file_repr} ...\n"));
+    }
 
     let lex_tokens = match tokenize_source_relaxed(&source) {
         Ok(t) => t,
         Err(LexError::TokenError { msg, line, col }) => {
-            write_stream(
+            let msg_repr = py_repr(interp, &msg)?;
+            return errprint_exit(
                 interp,
-                "stderr",
-                &format!("{file_str:?}: Token Error: ({msg:?}, ({line}, {col}))\n"),
+                &format!("{file_repr}: Token Error: ({msg_repr}, ({line}, {col}))"),
             );
-            return Ok(());
         }
         Err(LexError::IndentationError { msg, line, .. })
         | Err(LexError::TabError { msg, line, .. }) => {
-            write_stream(
+            return errprint_exit(
                 interp,
-                "stderr",
-                &format!("{file_str:?}: Indentation Error: {msg} (line {line})\n"),
+                &format!("{file_repr}: Indentation Error: {msg} (line {line})"),
             );
-            return Ok(());
         }
     };
 
@@ -326,7 +321,7 @@ fn check_single_file(interp: &mut Interpreter, file_str: &str) -> Result<()> {
                 write_stream(
                     interp,
                     "stdout",
-                    &format!("{file_str:?}: Clean bill of health.\n"),
+                    &format!("{file_repr}: Clean bill of health.\n"),
                 );
             }
         }
@@ -345,23 +340,35 @@ fn check_single_file(interp: &mut Interpreter, file_str: &str) -> Result<()> {
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
+                let line_repr = py_repr(interp, &line)?;
                 if verbose > 0 {
+                    let msg = interp
+                        .get_attr(&exc, "msg")
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
                     write_stream(
                         interp,
                         "stdout",
-                        &format!("{file_str:?}: *** Line {lineno}: trouble in tab city! ***\n"),
+                        &format!(
+                            "{file_repr}: *** Line {lineno}: trouble in tab city! ***\n\
+                             offending line: {line_repr}\n{msg}\n"
+                        ),
                     );
-                    write_stream(interp, "stdout", &format!("offending line: {line:?}\n"));
                 } else {
                     let display = if file_str.contains(' ') {
-                        format!("{file_str:?}")
+                        format!("\"{file_str}\"")
                     } else {
                         file_str.to_string()
                     };
                     if filename_only != 0 {
                         write_stream(interp, "stdout", &format!("{display}\n"));
                     } else {
-                        write_stream(interp, "stdout", &format!("{display} {lineno} {line:?}\n"));
+                        write_stream(
+                            interp,
+                            "stdout",
+                            &format!("{display} {lineno} {line_repr}\n"),
+                        );
                     }
                 }
             }
@@ -370,14 +377,40 @@ fn check_single_file(interp: &mut Interpreter, file_str: &str) -> Result<()> {
     Ok(())
 }
 
+/// `repr(text)` as Python renders it.
+fn py_repr(interp: &mut Interpreter, text: &str) -> Result<String> {
+    crate::interpreter::render_value_repr(interp, &Value::string(text))
+}
+
+/// `tabnanny.errprint(msg)`: write `msg` and a newline to stderr, then
+/// `sys.exit(1)`.
+fn errprint_exit(interp: &mut Interpreter, msg: &str) -> Result<()> {
+    write_stream(interp, "stderr", &format!("{msg}\n"));
+    sys_exit_one(interp).map(|_| ())
+}
+
+/// `sys.exit(1)`; always returns the `SystemExit` error.
+fn sys_exit_one(interp: &mut Interpreter) -> Result<Value> {
+    let sys_mod = interp.load_module("sys")?;
+    let exit_fn = interp.get_attr(&sys_mod, "exit")?;
+    interp.call_function_expanded(
+        exit_fn,
+        &[ExpandedCallArg {
+            name: None,
+            value: Value::int(1),
+        }],
+    )
+}
+
 fn check_path_recursive(interp: &mut Interpreter, path: &Path) -> Result<()> {
     let verbose = get_module_int_flag(interp, "verbose");
     if path.is_dir() && !path.is_symlink() {
+        let path_repr = py_repr(interp, &path.to_string_lossy())?;
         if verbose > 0 {
             write_stream(
                 interp,
                 "stdout",
-                &format!("{:?}: listing directory\n", path.to_string_lossy()),
+                &format!("{path_repr}: listing directory\n"),
             );
         }
         let mut names: Vec<String> = match std::fs::read_dir(path) {
@@ -385,14 +418,7 @@ fn check_path_recursive(interp: &mut Interpreter, path: &Path) -> Result<()> {
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect(),
-            Err(e) => {
-                write_stream(
-                    interp,
-                    "stderr",
-                    &format!("{:?}: I/O Error: {e}\n", path.to_string_lossy()),
-                );
-                return Ok(());
-            }
+            Err(e) => return errprint_exit(interp, &format!("{path_repr}: I/O Error: {e}")),
         };
         names.sort();
         for name in names {
@@ -535,7 +561,8 @@ pyrust_module! {
         let mut out = parts.join(" ");
         out.push('\n');
         write_stream(_interp, "stderr", &out);
-        Ok(Value::none())
+        // CPython's `errprint` ends with `sys.exit(1)`.
+        sys_exit_one(_interp)
     }
 
     fn process_tokens(tokens: PyValue) -> Result<Value> {
@@ -611,15 +638,56 @@ pyrust_module! {
         Ok(Value::none())
     }
 
+    /// `tabnanny.main()`: the command line of `python -m tabnanny`.
     fn main() -> Result<Value> {
-        let sys_mod = _interp.load_module("sys")?;
-        let argv = _interp.get_attr(&sys_mod, "argv")?;
-        let items = _interp.collect_iterable(&argv)?;
-        for arg in items.into_iter().skip(1) {
-            if let Some(s) = arg.as_str()
-                && !s.starts_with('-')
-            {
-                check_path_recursive(_interp, Path::new(s))?;
+        use crate::builtin_modules::bz2::support::call;
+        use crate::builtin_modules::cli_support::{is_instance, str_of, sys_attr};
+
+        let argv = sys_attr(_interp, "argv")?;
+        let argv = _interp.collect_iterable(&argv)?;
+        let argv0 = argv.first().cloned().unwrap_or_else(|| Value::string(""));
+        let tail = Value::list(argv.iter().skip(1).cloned().collect());
+        let getopt = _interp.load_module("getopt")?;
+        let getopt_fn = _interp.get_attr(&getopt, "getopt")?;
+        let parsed = match call(_interp, getopt_fn, &[tail, Value::string("qv")]) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let exc = _interp.materialize_pyerror(err.clone())?;
+                let error_class = _interp.get_attr(&getopt, "error")?;
+                if !is_instance(_interp, &exc, &error_class)? {
+                    return Err(err);
+                }
+                let message = str_of(_interp, &exc)?;
+                errprint_exit(_interp, &message)?;
+                return Ok(Value::none());
+            }
+        };
+        let parsed = _interp.collect_iterable(&parsed)?;
+        let opts = _interp.collect_iterable(&parsed[0])?;
+        let paths = _interp.collect_iterable(&parsed[1])?;
+
+        let module = _interp.load_module("tabnanny")?;
+        for opt in opts {
+            let pair = _interp.collect_iterable(&opt)?;
+            let flag_name = pair.first().and_then(|v| v.as_str().map(str::to_owned));
+            let counter = match flag_name.as_deref() {
+                Some("-q") => "filename_only",
+                Some("-v") => "verbose",
+                _ => continue,
+            };
+            let count = get_module_int_flag(_interp, counter);
+            _interp.assign_attr(module.clone(), counter, Value::int(count + 1))?;
+        }
+        if paths.is_empty() {
+            let argv0 = str_of(_interp, &argv0)?;
+            errprint_exit(
+                _interp,
+                &format!("Usage: {argv0} [-v] file_or_directory ..."),
+            )?;
+        }
+        for path in paths {
+            if let Some(path) = path.as_str() {
+                check_path_recursive(_interp, Path::new(path))?;
             }
         }
         Ok(Value::none())

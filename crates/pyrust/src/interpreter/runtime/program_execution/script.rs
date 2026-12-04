@@ -407,18 +407,34 @@ impl Interpreter {
         {
             let class = Rc::clone(&inst.borrow().class);
             if pyrust_core::class_chain_contains_builtin_exception(&class, "SystemExit") {
+                // CPython's `handle_system_exit`: an integer code is the exit
+                // status, `None` is 0, and any other single argument is
+                // printed (`str(code)`) to stderr with status 1.
+                let mut message = None;
                 let code = match inst.borrow().attrs.get_slot("args") {
                     Some(args_val) => match args_val.kind() {
                         ValueKind::Tuple(args) if !args.is_empty() => match args[0].kind() {
                             ValueKind::Int(n) => n as i32,
                             ValueKind::Bool(b) => b as i32,
                             ValueKind::None => 0,
-                            _ => 1,
+                            _ => {
+                                if args.len() == 1 {
+                                    message = Some(args[0].clone());
+                                }
+                                1
+                            }
                         },
                         _ => 0,
                     },
                     None => 0,
                 };
+                if let Some(value) = message {
+                    let text = self
+                        .render_value_as_str(&value)
+                        .unwrap_or_else(|_| value.repr_raw());
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    eprintln!("{text}");
+                }
                 // As in CPython's `Py_FinalizeEx`: `threading._shutdown()`
                 // waits for the non-daemon threads before atexit callbacks.
                 self.join_non_daemon_threads();
@@ -464,7 +480,7 @@ impl Interpreter {
             }
         };
 
-        let (src, resolved_path, package_name, define_file_dunder) = match target {
+        let (src, resolved_path, package_name, define_file_dunder, argv0) = match target {
             crate::interpreter::namespaces::MainModuleTarget::File {
                 file_path,
                 package_name,
@@ -473,12 +489,23 @@ impl Interpreter {
                     PyError::runtime(format!("failed to read '{}': {e}", file_path.display()))
                 })?;
                 let resolved_path = file_path.to_string_lossy().into_owned();
-                (src, resolved_path, package_name, true)
+                let argv0 = resolved_path.clone();
+                (src, resolved_path, package_name, true, argv0)
             }
             crate::interpreter::namespaces::MainModuleTarget::Builtin {
                 virtual_path,
                 source,
-            } => (source.to_string(), virtual_path, String::new(), false),
+                argv0,
+            } => {
+                let argv0 = argv0.unwrap_or_else(|| virtual_path.clone());
+                (
+                    source.to_string(),
+                    virtual_path,
+                    String::new(),
+                    false,
+                    argv0,
+                )
+            }
         };
         let (program, linenos) = self.parse_source_to_stmts_with_warnings(&src, &resolved_path)?;
 
@@ -486,11 +513,11 @@ impl Interpreter {
         self.cold.script_define_file_dunder = define_file_dunder;
         self.cold.script_package = Some(package_name);
         if let Some(arg0) = self.cold.script_argv.first_mut() {
-            *arg0 = resolved_path.clone();
+            *arg0 = argv0.clone();
         } else {
-            self.cold.script_argv.push(resolved_path.clone());
+            self.cold.script_argv.push(argv0.clone());
         }
-        self.update_sys_argv0(&resolved_path)?;
+        self.update_sys_argv0(&argv0)?;
 
         self.exec_program_with_linenos(&program, &linenos, &src, false)
     }

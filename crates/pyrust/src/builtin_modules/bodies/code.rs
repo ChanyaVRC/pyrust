@@ -20,7 +20,7 @@
 // traceback entry that `showtraceback` strips (`last_tb.tb_next`) is the frame
 // that called `runcode`/`runsource`, not `runcode` itself; the formatted
 // traceback is the same.  The `if __name__ == "__main__"` block (`python -m
-// code`) is not part of the native module.
+// code`) is `run_main()`, reached through the private `_pyrust_cli` module.
 //
 // Reference: <https://docs.python.org/3.12/library/code.html>
 
@@ -571,6 +571,32 @@ fn run_interact(
     }
     call_method(interp, &console, "interact", &[banner, exitmsg])?;
     Ok(())
+}
+
+/// The `if __name__ == "__main__":` block of `Lib/code.py`
+/// (`python -m code [-q]`), run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{Parser, flag, sys_attr, text};
+
+    let parser = Parser::new(interp, &[])?;
+    parser.add(
+        interp,
+        &["-q"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("don't print version and copyright messages")),
+        ],
+    )?;
+    let args = parser.parse(interp, None)?;
+    let flags = sys_attr(interp, "flags")?;
+    let sys_quiet = interp.get_attr(&flags, "quiet")?;
+    let banner = if flag(interp, &args, "q")? || interp.truthy_value(&sys_quiet)? {
+        Value::string("")
+    } else {
+        Value::none()
+    };
+    run_interact(interp, banner, Value::none(), Value::none(), Value::none())?;
+    Ok(Value::none())
 }
 
 // ---------------------------------------------------------------------------

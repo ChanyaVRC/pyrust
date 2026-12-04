@@ -1,0 +1,60 @@
+// Dispatchers for `pyrust -m <stdlib module>` (issue #3817).
+//
+// Every natively ported stdlib module that ships a command line implements it
+// in Rust (`main()` of the module body); the entry here is only the
+// `if __name__ == "__main__":` line of the CPython module that calls it.
+// `http.server` and `code` have no `main()` in CPython (their block is bare
+// module code), so theirs go through the private native `_pyrust_cli` module,
+// which keeps `code` and `http.server` namespaces identical to CPython's.
+
+/// The `__main__` source and `sys.argv[0]` to run `-m <module_name>` with, for
+/// a natively ported stdlib module that has a command line.
+///
+/// `sys.argv[0]` is CPython's file name for the module (`<module>.py`,
+/// `__main__.py` for the `zipfile` package), so `argparse`'s default `prog`
+/// (the basename of `sys.argv[0]`) reads like CPython's.
+fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
+    let (argv0, source) = match module_name {
+        "calendar" => (
+            "calendar.py",
+            "import sys, calendar\ncalendar.main(sys.argv)\n",
+        ),
+        "gzip" => ("gzip.py", "import gzip\ngzip.main()\n"),
+        "base64" => ("base64.py", "import base64\nbase64.main()\n"),
+        "zipfile" | "zipfile.__main__" => ("__main__.py", "import zipfile\nzipfile.main()\n"),
+        "tarfile" => ("tarfile.py", "import tarfile\ntarfile.main()\n"),
+        "ast" => ("ast.py", "import ast\nast.main()\n"),
+        "compileall" => (
+            "compileall.py",
+            "import sys, compileall\nsys.exit(int(not compileall.main()))\n",
+        ),
+        "py_compile" => ("py_compile.py", "import py_compile\npy_compile.main()\n"),
+        "doctest" => (
+            "doctest.py",
+            "import sys, doctest\nsys.exit(doctest._test())\n",
+        ),
+        "http.server" => (
+            "server.py",
+            "import _pyrust_cli\n_pyrust_cli.http_server()\n",
+        ),
+        "quopri" => ("quopri.py", "import quopri\nquopri.main()\n"),
+        "code" => ("code.py", "import _pyrust_cli\n_pyrust_cli.code()\n"),
+        "tabnanny" => ("tabnanny.py", "import tabnanny\ntabnanny.main()\n"),
+        "filecmp" => ("filecmp.py", "import filecmp\nfilecmp.demo()\n"),
+        "zipapp" => ("zipapp.py", "import zipapp\nzipapp.main()\n"),
+        // `unittest/__main__.py` names its prog `<python> -m unittest` and
+        // hides the frames of `__main__` from failure tracebacks.
+        "unittest" | "unittest.__main__" => {
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "pyrust".to_string());
+            return Some((
+                format!("{exe} -m unittest"),
+                "__unittest = True\nimport unittest\nunittest.main(module=None)\n",
+            ));
+        }
+        _ => return None,
+    };
+    Some((argv0.to_string(), source))
+}
