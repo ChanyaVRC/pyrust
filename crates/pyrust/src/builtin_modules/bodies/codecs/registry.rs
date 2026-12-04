@@ -16,9 +16,9 @@ use crate::interpreter::{Interpreter, ProviderGenOp, ProviderIterator, value_typ
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
 use super::support::{
-    ClassRc, StatelessCodecKind, as_pair, as_quad, call_method, call_pos, call_with_kw,
-    extract_str, is_callable, lookup_error_exc, normalize_encoding, set_attr, staticmethod_wrap,
-    type_error, with_state, with_state_mut,
+    ClassRc, SingleByteSupport, StatelessCodecKind, as_pair, as_quad, call_method, call_pos,
+    call_with_kw, extract_str, is_callable, lookup_error_exc, normalize_encoding, set_attr,
+    staticmethod_wrap, type_error, with_state, with_state_mut,
 };
 
 // ── Registry API ─────────────────────────────────────────────────────────────
@@ -62,6 +62,9 @@ pub(super) fn builtin_search_function_impl(
     let enc_str = extract_str(encoding).unwrap_or_default();
     if let Some(info) = with_state(|st| st.builtin_codecs.get(&enc_str).cloned()) {
         return Ok(info);
+    }
+    if let Some(idx) = super::single_byte::find(&enc_str) {
+        return super::single_byte::codec_info_for(interp, idx);
     }
     let should_load = with_state_mut(|st| {
         if !st.encodings_loaded {
@@ -464,7 +467,11 @@ pub(super) fn encoded_file_impl(
 
 // ── Dynamic class builders & post_load_init ──────────────────────────────────
 
-fn make_subclass(name: &str, base: &ClassRc, extra_attrs: Vec<(&str, Value)>) -> ClassRc {
+pub(super) fn make_subclass(
+    name: &str,
+    base: &ClassRc,
+    extra_attrs: Vec<(&str, Value)>,
+) -> ClassRc {
     let mut attrs = IndexMap::new();
     attrs.insert("__module__".to_string(), Value::string("codecs"));
     attrs.insert("__qualname__".to_string(), Value::string(name));
@@ -504,7 +511,7 @@ fn get_public(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<Value> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_codec_info(
+pub(super) fn build_codec_info(
     interp: &mut Interpreter,
     ci_cls: &ClassRc,
     name: &str,
@@ -617,6 +624,22 @@ pub(crate) fn post_load_init(
                 "codecs: _StatelessIncDecoder not a class".into(),
             ));
         }
+    };
+
+    let single_byte_codec_cls = match take_hidden(module, "_SingleByteCodec")?.kind() {
+        ValueKind::PyClass(rc) => Rc::clone(rc),
+        _ => {
+            return Err(PyError::runtime(
+                "codecs: _SingleByteCodec not a class".into(),
+            ));
+        }
+    };
+    let single_byte_support = SingleByteSupport {
+        codec_class: single_byte_codec_cls,
+        stateless_enc_base: Rc::clone(&stateless_enc_base),
+        stateless_dec_base: Rc::clone(&stateless_dec_base),
+        sr_base: Rc::clone(&sr_base),
+        sw_base: Rc::clone(&sw_base),
     };
 
     let utf_8_decode_final = take_hidden(module, "_utf_8_decode_final")?;
@@ -1256,6 +1279,7 @@ pub(crate) fn post_load_init(
         st.utf_32_le_decode_fn = Some(utf_32_le_decode);
         st.utf_32_be_decode_fn = Some(utf_32_be_decode);
         st.builtin_codecs = builtins_map;
+        st.single_byte = Some(single_byte_support);
         if st.search_path.is_empty() {
             st.search_path.push(builtin_search_fn);
         }

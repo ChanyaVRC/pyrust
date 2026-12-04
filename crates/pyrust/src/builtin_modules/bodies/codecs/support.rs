@@ -29,6 +29,8 @@ pub(super) enum StatelessCodecKind {
     Ascii,
     Latin1,
     Cp1252,
+    /// Built-in single-byte charmap code page (index into `single_byte_tables::CODECS`).
+    SingleByte(u8),
     UnicodeEscape,
     RawUnicodeEscape,
     Utf7,
@@ -37,6 +39,16 @@ pub(super) enum StatelessCodecKind {
     Base64,
     Quopri,
     Uu,
+}
+
+/// Hidden classes needed to build single-byte `CodecInfo` objects lazily.
+#[derive(Clone)]
+pub(super) struct SingleByteSupport {
+    pub(super) codec_class: ClassRc,
+    pub(super) stateless_enc_base: ClassRc,
+    pub(super) stateless_dec_base: ClassRc,
+    pub(super) sr_base: ClassRc,
+    pub(super) sw_base: ClassRc,
 }
 
 /// Per-interpreter codec registry, error handler table, lookup cache, and
@@ -62,6 +74,8 @@ pub(super) struct CodecsState {
     pub(super) utf_32_be_encode_fn: Option<Value>,
     pub(super) utf_32_le_decode_fn: Option<Value>,
     pub(super) utf_32_be_decode_fn: Option<Value>,
+    pub(super) single_byte: Option<SingleByteSupport>,
+    pub(super) single_byte_infos: HashMap<usize, Value>,
 }
 
 impl Default for CodecsState {
@@ -87,6 +101,8 @@ impl Default for CodecsState {
             utf_32_be_encode_fn: None,
             utf_32_le_decode_fn: None,
             utf_32_be_decode_fn: None,
+            single_byte: None,
+            single_byte_infos: HashMap::new(),
         }
     }
 }

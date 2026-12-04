@@ -22,6 +22,7 @@ use super::lowlevel::{
     utf_8_sig_encode_impl, utf_16_encode_impl, utf_16_ex_decode_raw, utf_32_encode_impl,
     utf_32_ex_decode_raw, uu_decode_impl, uu_encode_impl,
 };
+use super::single_byte::{single_byte_decode_impl, single_byte_encode_impl};
 use super::support::{
     StatelessCodecKind, as_pair, call_method, call_method_kw, call_pos, check_errors_arg, del_attr,
     extract_bytes_like, extract_int, extract_str, find_stateless_codec_kind, is_big_endian_host,
@@ -1448,6 +1449,9 @@ pub(super) fn stateless_inc_encode(
         StatelessCodecKind::Ascii => ascii_encode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Latin1 => latin_1_encode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Cp1252 => cp1252_encode_impl(interp, &input, &errors)?,
+        StatelessCodecKind::SingleByte(idx) => {
+            single_byte_encode_impl(interp, &input, &errors, usize::from(idx))?
+        }
         StatelessCodecKind::UnicodeEscape => unicode_escape_encode_impl(&input)?,
         StatelessCodecKind::RawUnicodeEscape => raw_unicode_escape_encode_impl(&input)?,
         StatelessCodecKind::Utf7 => utf_7_encode_impl(&input)?,
@@ -1482,6 +1486,9 @@ pub(super) fn stateless_inc_decode(
         StatelessCodecKind::Ascii => ascii_decode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Latin1 => latin_1_decode_impl(interp, &input)?,
         StatelessCodecKind::Cp1252 => cp1252_decode_impl(interp, &input, &errors)?,
+        StatelessCodecKind::SingleByte(idx) => {
+            single_byte_decode_impl(interp, &input, &errors, usize::from(idx))?
+        }
         StatelessCodecKind::UnicodeEscape => unicode_escape_decode_impl(interp, &input, &errors)?,
         StatelessCodecKind::RawUnicodeEscape => {
             raw_unicode_escape_decode_impl(interp, &input, &errors)?

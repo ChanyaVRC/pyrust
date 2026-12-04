@@ -22,6 +22,8 @@ mod errors;
 mod lowlevel;
 #[path = "codecs/registry.rs"]
 mod registry;
+#[path = "codecs/single_byte.rs"]
+mod single_byte;
 #[path = "codecs/support.rs"]
 mod support;
 
@@ -33,6 +35,7 @@ use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::Value;
 
 pub(crate) use self::registry::post_load_init;
+pub(crate) use pyrust_builtins::single_byte::decoding_table_string;
 
 /// The docstring of a native `codecs` callable, by registry name.
 pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
@@ -634,6 +637,11 @@ pyrust_module! {
 
     class _StatelessIncDecoder("IncrementalDecoder") {
         fn decode(args) -> Result<Value> { classes::stateless_inc_decode(_interp, args) }
+    }
+
+    class _SingleByteCodec("Codec") {
+        fn encode(args) -> Result<Value> { single_byte::codec_encode(_interp, args) }
+        fn decode(args) -> Result<Value> { single_byte::codec_decode(_interp, args) }
     }
 
     // ── Registry & High-Level API Functions ──────────────────────────────────
