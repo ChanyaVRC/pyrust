@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use crate::error::{PyError, Result};
+use crate::interpreter::Interpreter;
 use crate::interpreter::builtin_args::{PyBytesLike, PyPath};
 use crate::value::{Value, ValueKind};
 
@@ -421,7 +422,12 @@ pub(super) fn open_path(path: PyPath, flags: i64, mode: i64) -> Result<Value> {
     }
 }
 
+/// `os.fdopen(fd, mode="r", buffering=-1, encoding=None, ...)`:
+/// `io.open(fd, mode, buffering, encoding, ...)`, with `encoding` passed
+/// through `io.text_encoding()` for text modes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fdopen(
+    interp: &mut Interpreter,
     fd: i64,
     mode: &str,
     buffering: i64,
@@ -430,22 +436,19 @@ pub(super) fn fdopen(
     newline: Option<&str>,
     closefd: bool,
 ) -> Result<Value> {
-    if fd < 0 {
-        return Err(PyError::named(
-            "ValueError",
-            "negative file descriptor".to_string(),
-        ));
-    }
-    let file = clone_fd(fd).map_err(|e| PyError::from_io_error(&e, None))?;
-    let opts = pyrust_builtins::file::FileOpenOptions {
-        mode,
-        buffering,
-        encoding,
-        errors,
-        newline,
-        closefd,
-    };
-    pyrust_builtins::file::open_fd(fd, file, close_fd_raw, opts)
+    crate::builtin_modules::io::open::open(
+        interp,
+        crate::builtin_modules::io::open::OpenArgs {
+            file: Value::int(fd),
+            mode,
+            buffering,
+            encoding,
+            errors,
+            newline,
+            closefd,
+            opener: Value::none(),
+        },
+    )
 }
 
 pub(super) fn close_fd(fd: i64) -> Result<Value> {

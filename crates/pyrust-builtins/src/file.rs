@@ -607,6 +607,60 @@ pyrust_core::gil_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+/// An object with buffered output that [`flush_open_files_at_exit`] writes
+/// natively (the `io` module's buffered and text classes), as CPython's
+/// shutdown finalizes leaked file objects.  Implementations must not run
+/// Python code and must tolerate being called while already borrowed.
+pub trait ExitFlush {
+    fn flush_at_exit(&self);
+}
+
+pyrust_core::gil_local! {
+    /// Weak handles to the [`ExitFlush`] objects, oldest first.
+    static EXIT_FLUSHES: RefCell<Vec<Weak<dyn ExitFlush>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Record `entry` for the shutdown flush; the handle never keeps it alive.
+pub fn register_exit_flush(entry: Weak<dyn ExitFlush>) {
+    let _ = EXIT_FLUSHES.try_with(|entries| {
+        let mut entries = entries.borrow_mut();
+        // Drop dead handles before the Vec would grow (amortized O(1)).
+        if entries.len() == entries.capacity() {
+            entries.retain(|entry| entry.strong_count() > 0);
+        }
+        entries.push(entry);
+    });
+}
+
+/// A synthetic descriptor for a file opened by path (Windows has no CRT
+/// descriptor for it), resolvable by [`try_clone_file_by_fd`] and
+/// [`lookup_open_file_raw_handle`] until [`unregister_path_fd`].
+#[cfg(windows)]
+pub fn register_path_fd(file: &std::fs::File) -> i64 {
+    use std::os::windows::io::AsRawHandle;
+    let fd = NEXT_WIN_FILENO.fetch_add(1, Ordering::Relaxed);
+    WIN_FD_HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fd, file.as_raw_handle() as usize);
+    fd
+}
+
+/// Forget a descriptor from [`register_path_fd`] (before its handle closes).
+pub fn unregister_path_fd(fd: i64) {
+    #[cfg(windows)]
+    {
+        WIN_FD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fd;
+    }
+}
+
 /// Wrap `state` in a file object. Writable files are also recorded for the
 /// shutdown flush; read-only files have nothing to flush and skip it.
 fn into_file_value(state: FileState) -> Value {
@@ -633,6 +687,21 @@ fn into_file_value(state: FileState) -> Value {
 /// and leaving them open means no fd (e.g. a wrapped stderr) is closed
 /// before the caller prints a pending traceback.
 pub fn flush_open_files_at_exit() {
+    // Native `io` objects first, newest first: a text wrapper hands its
+    // pending text to its buffer before the buffer writes to the raw file.
+    let live: Vec<Rc<dyn ExitFlush>> = EXIT_FLUSHES
+        .try_with(|entries| {
+            entries
+                .borrow()
+                .iter()
+                .rev()
+                .filter_map(Weak::upgrade)
+                .collect()
+        })
+        .unwrap_or_default();
+    for entry in live {
+        entry.flush_at_exit();
+    }
     let _ = WRITABLE_FILES.try_with(|files| {
         for file in files.borrow().iter() {
             let Some(state) = file.upgrade() else {

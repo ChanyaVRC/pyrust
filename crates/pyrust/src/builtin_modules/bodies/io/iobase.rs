@@ -285,7 +285,7 @@ pub(super) fn as_ssize(
 }
 
 /// `_Py_convert_optional_to_ssize_t`: `None` is `-1`.
-fn optional_size(interp: &mut Interpreter, value: Option<&Value>) -> Result<i64> {
+pub(super) fn optional_size(interp: &mut Interpreter, value: Option<&Value>) -> Result<i64> {
     let Some(value) = value else {
         return Ok(-1);
     };
@@ -662,9 +662,23 @@ pub(super) fn readlines(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
     let values = fast_args(args, "_IOBase.readlines", "readlines", 1)?;
     let hint = optional_size(interp, values.first())?;
     let mut lines = Vec::new();
-    let mut iterator = ConsumerIterator::new(interp, &this)?;
+    let iterator = crate::interpreter::make_iterator(interp, &this)?;
+    // `iter(self)` returned self: an exact file object's lines come from its
+    // own `tp_iternext`, called directly as CPython's `list.extend` does.
+    let native = if iterator.is_identical_to(&this) {
+        NativeLines::of(&this)
+    } else {
+        None
+    };
     let mut length = 0i64;
-    while let Some(line) = iterator.next(interp)? {
+    loop {
+        let line = match &native {
+            Some(native) => native.next(interp, &this)?,
+            None => interp.try_call_next(&iterator)?,
+        };
+        let Some(line) = line else {
+            break;
+        };
         lines.push(line.clone());
         if hint > 0 {
             let line_length = size_of(interp, &line)?;
@@ -683,10 +697,49 @@ pub(super) fn writelines(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
     let lines = one_arg(args, "_IOBase.writelines")?;
     check_closed(interp, &this)?;
     let mut iterator = ConsumerIterator::new(interp, &lines)?;
+    let native_write = super::open::native_write(&this);
     while let Some(line) = iterator.next(interp)? {
-        retry_eintr(interp, |interp| {
-            method(interp, &this, "write", std::slice::from_ref(&line))
+        retry_eintr(interp, |interp| match native_write {
+            Some(write) => write(
+                interp,
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: this.clone(),
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: line.clone(),
+                    },
+                ],
+            ),
+            None => method(interp, &this, "write", std::slice::from_ref(&line)),
         })?;
     }
     Ok(Value::none())
+}
+
+/// The native `tp_iternext` of an exact, unmodified `TextIOWrapper` or
+/// buffered reader, for loops that would otherwise call `__next__` through
+/// the interpreter.
+enum NativeLines {
+    Text(Rc<super::text_io::TextShared>),
+    Buffered(Rc<super::buffered::Shared>),
+}
+
+impl NativeLines {
+    fn of(this: &Value) -> Option<Self> {
+        if let Some(shared) = super::text_io::exact_line_source(this) {
+            return Some(NativeLines::Text(shared));
+        }
+        super::buffered::exact_line_source(this).map(NativeLines::Buffered)
+    }
+
+    /// The next line, `None` at the end.
+    fn next(&self, interp: &mut Interpreter, this: &Value) -> Result<Option<Value>> {
+        match self {
+            NativeLines::Text(shared) => super::text_io::exact_next_line(interp, this, shared),
+            NativeLines::Buffered(shared) => super::buffered::exact_next_line(interp, this, shared),
+        }
+    }
 }

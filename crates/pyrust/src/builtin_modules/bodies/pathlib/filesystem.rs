@@ -410,7 +410,11 @@ pub(super) fn path_read_text(args: &[ExpandedCallArg], fn_name: &str) -> Result<
     Ok(decoded_val)
 }
 
-pub(super) fn path_write_text(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_write_text(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let mut data_arg: Option<&Value> = None;
     let mut encoding: Option<String> = None;
@@ -466,24 +470,30 @@ pub(super) fn path_write_text(args: &[ExpandedCallArg], fn_name: &str) -> Result
         }
     };
     let path = get_path(&inst, fn_name)?;
-    let file_obj = pyrust_builtins::file::open_with_options(
-        &path,
-        pyrust_builtins::file::FileOpenOptions {
+    // `with self.open(mode='w', ...) as f: return f.write(data)`.
+    let file_obj = crate::builtin_modules::io::open::open(
+        interp,
+        crate::builtin_modules::io::open::OpenArgs {
+            file: Value::string(&path),
             mode: "w",
             buffering: -1,
             encoding: encoding.as_deref(),
             errors: errors.as_deref(),
             newline: newline.as_deref(),
             closefd: true,
+            opener: Value::none(),
         },
     )?;
-    if let ValueKind::BuiltinObject { ops, state } = file_obj.kind() {
-        let empty = indexmap::IndexMap::new();
-        let written = ops.call_method(state, "write", vec![Value::string(data)], &empty)?;
-        ops.call_method(state, "close", Vec::new(), &empty)?;
-        return Ok(written);
-    }
-    unreachable!("file::open_with_options always returns a BuiltinObject")
+    let written = crate::builtin_modules::bz2::support::method(
+        interp,
+        &file_obj,
+        "write",
+        &[Value::string(data)],
+    );
+    let closed = crate::builtin_modules::bz2::support::method(interp, &file_obj, "close", &[]);
+    let written = written?;
+    closed?;
+    Ok(written)
 }
 
 /// `Path.mkdir(mode=0o777, parents=False, exist_ok=False)`.
@@ -1334,7 +1344,11 @@ pub(super) fn path_write_bytes(args: &[ExpandedCallArg], fn_name: &str) -> Resul
     Ok(Value::int(len as i64))
 }
 
-pub(super) fn path_open(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_open(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let path = get_path(&inst, fn_name)?;
     let mut mode = "r".to_string();
@@ -1393,15 +1407,17 @@ pub(super) fn path_open(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value
             }
         }
     }
-    pyrust_builtins::file::open_with_options(
-        &path,
-        pyrust_builtins::file::FileOpenOptions {
+    crate::builtin_modules::io::open::open(
+        interp,
+        crate::builtin_modules::io::open::OpenArgs {
+            file: Value::string(&path),
             mode: &mode,
             buffering,
             encoding: encoding.as_deref(),
             errors: errors.as_deref(),
             newline: newline.as_deref(),
             closefd: true,
+            opener: Value::none(),
         },
     )
 }

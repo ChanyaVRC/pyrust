@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pyrust_builtins::file::{FileName, FileOpenOptions};
+use pyrust_builtins::file::FileOpenOptions;
 
 use crate::builtin_modules::json::args::{self, Sig};
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
@@ -514,36 +514,46 @@ impl OpenArgs {
     }
 }
 
-/// `raw.name = name`: the name the opened file object reports.
-fn file_name(name: &Value) -> FileName {
-    match name.kind() {
-        ValueKind::Str(text) => FileName::Path(text.to_string()),
-        ValueKind::Bytes(raw) => FileName::Bytes(raw.to_vec()),
-        ValueKind::Int(fd) => FileName::Fd(fd),
-        _ => FileName::Path(name.repr_raw()),
-    }
-}
-
-/// `_io.open(fd, mode, ...)` with the file reporting `name`.  The descriptor
-/// is closed when the file object cannot be built.
-fn open_descriptor(fd: i64, open: &OpenArgs, name: &Value) -> Result<Value> {
-    let file = match crate::builtin_modules::os::clone_fd(fd) {
-        Ok(file) => file,
-        Err(err) => {
-            let _ = crate::builtin_modules::os::close_fd_raw(fd);
-            return Err(PyError::from_io_error(&err, None));
-        }
-    };
-    pyrust_builtins::file::open_fd_named(
+/// `_io.open(fd, mode, ...)` followed by `raw.name = name` (the source opens
+/// through an `opener` returning `fd`).  The descriptor is closed when the
+/// file object cannot be built.
+fn open_descriptor(
+    interp: &mut Interpreter,
+    fd: i64,
+    open: &OpenArgs,
+    name: &Value,
+) -> Result<Value> {
+    let file = crate::builtin_modules::io::open::open_owned_fd(
+        interp,
         fd,
-        file,
-        crate::builtin_modules::os::close_fd_raw,
-        open.options(),
-        file_name(name),
-    )
-    .inspect_err(|_| {
-        let _ = crate::builtin_modules::os::close_fd_raw(fd);
-    })
+        crate::builtin_modules::io::open::OpenArgs {
+            file: Value::int(fd),
+            mode: &open.mode,
+            buffering: open.buffering,
+            encoding: open.encoding.as_deref(),
+            errors: open.errors.as_deref(),
+            newline: open.newline.as_deref(),
+            closefd: true,
+            opener: Value::none(),
+        },
+    )?;
+    // raw = getattr(file, 'buffer', file); raw = getattr(raw, 'raw', raw)
+    let named = (|| -> Result<()> {
+        let mut raw = file.clone();
+        for attr in ["buffer", "raw"] {
+            if let Some(inner) =
+                crate::builtin_modules::_pickle::support::lookup_attr(interp, &raw, attr)?
+            {
+                raw = inner;
+            }
+        }
+        interp.assign_attr(raw, "name", name.clone())
+    })();
+    if let Err(err) = named {
+        let _ = method(interp, &file, "close", &[]);
+        return Err(err);
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -589,7 +599,7 @@ pub(super) fn named_temporary_file(
 
     let open = OpenArgs::parse(&mode, &buffering, &encoding, &errors, &newline)?;
     let (fd, name) = mkstemp_inner(interp, &s.dir, &s.prefix, &s.suffix, flags, s.output)?;
-    let file = match open_descriptor(fd, &open, &name) {
+    let file = match open_descriptor(interp, fd, &open, &name) {
         Ok(file) => file,
         Err(err) => {
             if !os_deletes {
@@ -645,5 +655,5 @@ pub(super) fn temporary_file(interp: &mut Interpreter, args: &[ExpandedCallArg])
         let _ = crate::builtin_modules::os::close_fd_raw(fd);
         return Err(err);
     }
-    open_descriptor(fd, &open, &Value::int(fd))
+    open_descriptor(interp, fd, &open, &Value::int(fd))
 }
