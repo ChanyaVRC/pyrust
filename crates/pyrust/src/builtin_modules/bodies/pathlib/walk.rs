@@ -17,6 +17,7 @@ use super::class_registry::{
     PathFlavor, expect_self, flavor_for_instance, get_path, make_path_instance_for_class,
 };
 use super::filesystem::{MethodSig, bind_method_args, method_qualname};
+use super::glob::child_relpath;
 use super::lexical::parse_path;
 
 /// One explicit-stack entry: a directory still to scan, or a bottom-up
@@ -212,21 +213,13 @@ fn push_children(state: &mut WalkState, parent: &str, names: &[String]) {
     };
     let has_tail = !parse_path(parent, state.flavor).tail.is_empty();
     for name in names.iter().rev() {
-        // `_make_child_relpath`: join with the separator after a tail, append
-        // directly to a bare anchor, and replace an empty (`.`) path.
-        let child = if has_tail {
-            format!("{parent}{sep}{name}")
-        } else if parent != "." {
-            format!("{parent}{name}")
-        } else {
-            name.clone()
-        };
+        let child = child_relpath(parent, has_tail, sep, name);
         let value = make_path_instance_for_class(Rc::clone(&state.class), &child);
         state.stack.push(WalkItem::Dir { value, path: child });
     }
 }
 
-enum ScanError {
+pub(super) enum ScanError {
     /// `os.scandir()` itself failed: reported to `on_error`, then skipped.
     Open(PyError),
     /// Reading an entry failed mid-iteration: propagates like CPython.
@@ -235,7 +228,7 @@ enum ScanError {
 
 /// `os.scandir(path)` split into directory and non-directory names using
 /// `DirEntry.is_dir(follow_symlinks=...)` semantics.
-fn scan_directory(
+pub(super) fn scan_directory(
     path: &str,
     follow_symlinks: bool,
 ) -> std::result::Result<(Vec<String>, Vec<String>), ScanError> {

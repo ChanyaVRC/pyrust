@@ -7,8 +7,9 @@
 // - `class_registry`: generation-aware 6-class hierarchy identity and factory;
 // - `lexical`: POSIX/Windows parsing, normalization, components, match, and parents;
 // - `filesystem`: host I/O, stat/lstat and file-kind predicates, permissions,
-//   links, ownership, glob/rglob, absolute/expanduser, cwd, home;
+//   links, ownership, absolute/expanduser, cwd, home;
 // - `presentation`: repr/str, equality/ordering, hashing, and `__fspath__`;
+// - `glob`: the lazy `Path.glob()` / `Path.rglob()` selector-chain generators;
 // - `walk`: the lazy `Path.walk()` directory-tree generator.
 //
 // Reference: <https://docs.python.org/3/library/pathlib.html>
@@ -22,6 +23,8 @@ use pyrust_derive::pyrust_module;
 mod class_registry;
 #[path = "pathlib/filesystem.rs"]
 mod filesystem;
+#[path = "pathlib/glob.rs"]
+mod glob;
 #[path = "pathlib/lexical.rs"]
 mod lexical;
 #[path = "pathlib/presentation.rs"]
@@ -327,7 +330,7 @@ pyrust_module! {
 
     #[py_name = "Path.mkdir"]
     fn path_mkdir(args) -> Result<Value> {
-        filesystem::path_mkdir(args, FN_NAME)
+        filesystem::path_mkdir(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.rmdir"]
@@ -362,12 +365,12 @@ pyrust_module! {
 
     #[py_name = "Path.glob"]
     fn path_glob(args) -> Result<Value> {
-        filesystem::path_glob(_interp, args, FN_NAME)
+        glob::path_glob(args, FN_NAME)
     }
 
     #[py_name = "Path.rglob"]
     fn path_rglob(args) -> Result<Value> {
-        filesystem::path_rglob(_interp, args, FN_NAME)
+        glob::path_rglob(args, FN_NAME)
     }
 
     #[py_name = "Path.resolve"]
@@ -466,12 +469,14 @@ mod boundary_tests {
     const OWNER: &str = include_str!("pathlib.rs");
     const CLASS_REGISTRY: &str = include_str!("pathlib/class_registry.rs");
     const FILESYSTEM: &str = include_str!("pathlib/filesystem.rs");
+    const GLOB: &str = include_str!("pathlib/glob.rs");
     const LEXICAL: &str = include_str!("pathlib/lexical.rs");
     const PRESENTATION: &str = include_str!("pathlib/presentation.rs");
     const WALK: &str = include_str!("pathlib/walk.rs");
     const IMPLEMENTATIONS: &str = concat!(
         include_str!("pathlib/class_registry.rs"),
         include_str!("pathlib/filesystem.rs"),
+        include_str!("pathlib/glob.rs"),
         include_str!("pathlib/lexical.rs"),
         include_str!("pathlib/presentation.rs"),
         include_str!("pathlib/walk.rs"),
@@ -513,6 +518,7 @@ mod boundary_tests {
         assert!(FILESYSTEM.contains("std::fs::"));
         assert!(PRESENTATION.contains("fn fnv1a_hash"));
         assert!(WALK.contains("ProviderIterator::new"));
+        assert!(GLOB.contains("ProviderIterator::new"));
 
         for (name, source) in [
             ("class_registry", CLASS_REGISTRY),

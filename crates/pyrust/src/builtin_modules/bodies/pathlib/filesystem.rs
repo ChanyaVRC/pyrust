@@ -7,16 +7,13 @@ use std::rc::Rc;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{FromValue, PyIndex};
 use crate::interpreter::{ExpandedCallArg, Interpreter, NativeIterFrame};
-use crate::value::{PyClass, Value, ValueKind};
+use crate::value::{Value, ValueKind};
 
 use super::class_registry::{
     PathFlavor, derive_path, derives_natively, expect_self, flavor_for_class, flavor_for_instance,
-    get_path, make_path_classmethod_result, make_path_instance_for_class, make_path_result,
+    get_path, make_path_classmethod_result, make_path_result,
 };
-use super::lexical::{
-    extract_path_segment, glob_component_matches, glob_parts_match_refs, join_segments,
-    normalize_for_flavor, parse_path,
-};
+use super::lexical::{extract_path_segment, join_segments, normalize_for_flavor, parse_path};
 
 fn clean_canonical(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -489,79 +486,91 @@ pub(super) fn path_write_text(args: &[ExpandedCallArg], fn_name: &str) -> Result
     unreachable!("file::open_with_options always returns a BuiltinObject")
 }
 
-pub(super) fn path_mkdir(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+/// `Path.mkdir(mode=0o777, parents=False, exist_ok=False)`.
+pub(super) fn path_mkdir(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    let mut parents = false;
-    let mut exist_ok = false;
-    let mut pos_index: usize = 0;
-    let mut seen_mode_kw = false;
-    let mut seen_parents_kw = false;
-    let mut seen_exist_ok_kw = false;
-    for arg in args.iter().skip(1) {
-        match arg.name.as_deref() {
-            Some("mode") => {
-                if seen_mode_kw {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!("{fn_name}() got multiple values for argument 'mode'"),
-                    ));
-                }
-                seen_mode_kw = true;
-            }
-            Some("parents") => {
-                if seen_parents_kw {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!("{fn_name}() got multiple values for argument 'parents'"),
-                    ));
-                }
-                parents = is_truthy_flag(&arg.value);
-                seen_parents_kw = true;
-            }
-            Some("exist_ok") => {
-                if seen_exist_ok_kw {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!("{fn_name}() got multiple values for argument 'exist_ok'"),
-                    ));
-                }
-                exist_ok = is_truthy_flag(&arg.value);
-                seen_exist_ok_kw = true;
-            }
-            Some(other) => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!("{fn_name}() got an unexpected keyword argument '{other}'"),
-                ));
-            }
-            None => {
-                match pos_index {
-                    0 => {}
-                    1 => parents = is_truthy_flag(&arg.value),
-                    2 => exist_ok = is_truthy_flag(&arg.value),
-                    _ => {
-                        return Err(PyError::named(
-                            "TypeError",
-                            format!("{fn_name}() takes at most 3 arguments"),
-                        ));
-                    }
-                }
-                pos_index += 1;
-            }
-        }
-    }
-    let path = get_path(&inst, fn_name)?;
-    let result = if parents {
-        std::fs::create_dir_all(&path)
-    } else {
-        std::fs::create_dir(&path)
+    let bound = bind_method_args(
+        args,
+        &MethodSig {
+            qualname: method_qualname(fn_name),
+            positional: &["mode", "parents", "exist_ok"],
+            required: 0,
+            keyword_only: &[],
+        },
+    )?;
+    let mode = match bound[0] {
+        Some(value) => mkdir_mode(value)?,
+        None => 0o777,
     };
-    match result {
-        Ok(()) => Ok(Value::none()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && exist_ok => {
-            Ok(Value::none())
+    let mut flag = |slot: Option<&Value>| match slot {
+        Some(value) => interp.truthy_value(value),
+        None => Ok(false),
+    };
+    let parents = flag(bound[1])?;
+    let exist_ok = flag(bound[2])?;
+    let flavor = flavor_for_instance(&inst);
+    mkdir_path(&get_path(&inst, fn_name)?, mode, parents, exist_ok, flavor)?;
+    Ok(Value::none())
+}
+
+/// The `mode` argument as `os.mkdir` converts it.
+fn mkdir_mode(value: &Value) -> Result<u32> {
+    match value.kind() {
+        ValueKind::Int(number) => Ok(number as u32),
+        ValueKind::Bool(flag) => Ok(u32::from(flag)),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "'{}' object cannot be interpreted as an integer",
+                pyrust_core::builtin_type_name(value)
+            ),
+        )),
+    }
+}
+
+/// CPython 3.12's `Path.mkdir`: a missing parent is created recursively with
+/// `parents`, and any other `OSError` (including an existing target) is
+/// swallowed only for `exist_ok` when the target is a directory.
+fn mkdir_path(
+    path: &str,
+    mode: u32,
+    parents: bool,
+    exist_ok: bool,
+    flavor: PathFlavor,
+) -> Result<()> {
+    let error = match create_directory(path, mode) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if error.kind() == std::io::ErrorKind::NotFound {
+        let mut parsed = parse_path(path, flavor);
+        // A path without a name is its own parent.
+        if !parents || parsed.tail.pop().is_none() {
+            return Err(PyError::from_io_error(&error, Some(path)));
         }
-        Err(error) => Err(PyError::from_io_error(&error, Some(&path))),
+        mkdir_path(&parsed.format(flavor), 0o777, true, true, flavor)?;
+        return mkdir_path(path, mode, false, exist_ok, flavor);
+    }
+    if !exist_ok || !Path::new(path).is_dir() {
+        return Err(PyError::from_io_error(&error, Some(path)));
+    }
+    Ok(())
+}
+
+fn create_directory(path: &str, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(mode).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        std::fs::create_dir(path)
     }
 }
 
@@ -1450,109 +1459,6 @@ pub(super) fn path_iterdir(
     ))))
 }
 
-pub(super) fn path_glob(
-    interp: &mut Interpreter,
-    args: &[ExpandedCallArg],
-    fn_name: &str,
-) -> Result<Value> {
-    let inst = expect_self(args, fn_name)?;
-    let (pattern, case_sensitive) = parse_glob_args(interp, args, fn_name)?;
-    let base = get_path(&inst, fn_name)?;
-    let flavor = flavor_for_instance(&inst);
-    let cs = case_sensitive.unwrap_or(flavor == PathFlavor::Posix);
-    let result_class = Rc::clone(&inst.borrow().class);
-    let items = glob_collect(&base, &pattern, &result_class, flavor, cs)?;
-    let items = derive_children(interp, &inst, items)?;
-    Ok(Value::generator(Box::new(NativeIterFrame::generator(
-        items,
-    ))))
-}
-
-pub(super) fn path_rglob(
-    interp: &mut Interpreter,
-    args: &[ExpandedCallArg],
-    fn_name: &str,
-) -> Result<Value> {
-    let inst = expect_self(args, fn_name)?;
-    let (pattern, case_sensitive) = parse_glob_args(interp, args, fn_name)?;
-    let base = get_path(&inst, fn_name)?;
-    let flavor = flavor_for_instance(&inst);
-    let cs = case_sensitive.unwrap_or(flavor == PathFlavor::Posix);
-    let result_class = Rc::clone(&inst.borrow().class);
-    let norm_pat = pattern.replace('\\', "/");
-    if norm_pat.starts_with('/') {
-        return Err(PyError::named(
-            "NotImplementedError",
-            "Non-relative patterns are unsupported".to_string(),
-        ));
-    }
-    let recursive_pattern = if norm_pat.is_empty() || norm_pat == "." {
-        "**".to_string()
-    } else {
-        format!("**/{norm_pat}")
-    };
-    let items = glob_collect(&base, &recursive_pattern, &result_class, flavor, cs)?;
-    let items = derive_children(interp, &inst, items)?;
-    Ok(Value::generator(Box::new(NativeIterFrame::generator(
-        items,
-    ))))
-}
-
-fn parse_glob_args(
-    interp: &mut Interpreter,
-    args: &[ExpandedCallArg],
-    fn_name: &str,
-) -> Result<(String, Option<bool>)> {
-    let mut pattern_arg: Option<&Value> = None;
-    let mut case_sensitive: Option<bool> = None;
-    for arg in args.iter().skip(1) {
-        match arg.name.as_deref() {
-            None => {
-                if pattern_arg.is_some() {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!("{fn_name}() takes 1 positional argument"),
-                    ));
-                }
-                pattern_arg = Some(&arg.value);
-            }
-            Some("pattern") => pattern_arg = Some(&arg.value),
-            Some("case_sensitive") => {
-                case_sensitive = if arg.value.is_none() {
-                    None
-                } else {
-                    Some(interp.truthy_value(&arg.value)?)
-                };
-            }
-            Some(other) => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!("{fn_name}() got an unexpected keyword argument '{other}'"),
-                ));
-            }
-        }
-    }
-    let Some(pat_val) = pattern_arg else {
-        return Err(PyError::named(
-            "TypeError",
-            format!("{fn_name}() missing 1 required positional argument: 'pattern'"),
-        ));
-    };
-    let pattern = match pat_val.kind() {
-        ValueKind::Str(value) => value.to_string(),
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "{fn_name}(): pattern must be str, not {}",
-                    pyrust_core::builtin_type_name(pat_val),
-                ),
-            ));
-        }
-    };
-    Ok((pattern, case_sensitive))
-}
-
 fn opt_str_arg(val: &Value, fn_name: &str, arg_name: &str) -> Result<Option<String>> {
     match val.kind() {
         ValueKind::None => Ok(None),
@@ -1594,108 +1500,4 @@ fn bytes_like_type_error(fn_name: &str, value: &Value) -> PyError {
             pyrust_core::builtin_type_name(value),
         ),
     )
-}
-
-/// Collect paths under `base` matching `pattern` as `result_class` instances.
-fn glob_collect(
-    base: &str,
-    pattern: &str,
-    result_class: &Rc<RefCell<PyClass>>,
-    flavor: PathFlavor,
-    case_sensitive: bool,
-) -> Result<Vec<Value>> {
-    let norm_pattern = pattern.replace('\\', "/");
-    if norm_pattern.starts_with('/') {
-        return Err(PyError::named(
-            "NotImplementedError",
-            "Non-relative patterns are unsupported".to_string(),
-        ));
-    }
-    let dir_only = norm_pattern.ends_with('/');
-    let parts: Vec<&str> = norm_pattern
-        .split('/')
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-    let base_path = Path::new(base);
-    let has_recursive = parts.contains(&"**");
-    let mut results: Vec<PathBuf> = Vec::new();
-
-    if has_recursive {
-        let all = collect_all_descendants(base_path);
-        // Include base_path itself when pattern is purely "**"
-        if parts.iter().all(|p| *p == "**") && base_path.is_dir() {
-            results.push(base_path.to_path_buf());
-        }
-        for candidate in &all {
-            if dir_only && !candidate.is_dir() {
-                continue;
-            }
-            let relative = candidate.strip_prefix(base_path).unwrap_or(candidate);
-            let relative_norm = relative.to_string_lossy().replace('\\', "/");
-            let rel_parts: Vec<&str> = relative_norm.split('/').filter(|p| !p.is_empty()).collect();
-            if glob_parts_match_refs(&parts, &rel_parts, case_sensitive) {
-                results.push(candidate.clone());
-            }
-        }
-    } else if parts.is_empty() {
-        if base_path.is_dir() {
-            results.push(base_path.to_path_buf());
-        }
-    } else {
-        let mut current_dirs: Vec<PathBuf> = vec![base_path.to_path_buf()];
-        for (index, part) in parts.iter().enumerate() {
-            let is_last = index == parts.len() - 1;
-            let mut next: Vec<PathBuf> = Vec::new();
-            for dir in &current_dirs {
-                let entries = match std::fs::read_dir(dir) {
-                    Ok(entries) => entries,
-                    Err(_) => continue,
-                };
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_string = name.to_string_lossy();
-                    if glob_component_matches(part, &name_string, case_sensitive) {
-                        let child = entry.path();
-                        if is_last {
-                            if !dir_only || child.is_dir() {
-                                results.push(child);
-                            }
-                        } else if child.is_dir() {
-                            next.push(child);
-                        }
-                    }
-                }
-            }
-            if !is_last {
-                current_dirs = next;
-            }
-        }
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|path| {
-            let formatted = normalize_for_flavor(&path.to_string_lossy(), flavor);
-            make_path_instance_for_class(Rc::clone(result_class), &formatted)
-        })
-        .collect())
-}
-
-fn collect_all_descendants(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return out,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let sub = collect_all_descendants(&path);
-            out.push(path);
-            out.extend(sub);
-        } else {
-            out.push(path);
-        }
-    }
-    out
 }
