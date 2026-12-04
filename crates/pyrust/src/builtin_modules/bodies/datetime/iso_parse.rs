@@ -21,18 +21,6 @@ pub(super) struct IsoTime {
     pub(super) offset: Option<(i64, i64)>,
 }
 
-/// The value of a non-empty run of ASCII digits (used by `strptime`).
-pub(super) fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut acc = 0i64;
-    for &b in bytes {
-        acc = acc.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
-    }
-    Some(acc)
-}
-
 /// The byte at `i`, or the C string terminator past the end.
 fn at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)

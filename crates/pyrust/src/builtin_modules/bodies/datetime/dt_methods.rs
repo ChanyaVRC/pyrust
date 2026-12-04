@@ -1441,26 +1441,16 @@ pub(super) fn datetime_binary(
     }
 }
 
-/// The values for `cls(*args)` from `_strptime._strptime_datetime`.
-pub(super) fn strptime_args(
+/// The `tzinfo` argument `_strptime._strptime_datetime` appends to
+/// `cls(*args)` when the parsed string carried a UTC offset:
+/// `timezone(timedelta(seconds=gmtoff, microseconds=gmtoff_fraction)[, tzname])`.
+pub(super) fn strptime_tzinfo(
     interp: &mut Interpreter,
-    data: &str,
-    format: &str,
-) -> Result<Vec<Value>> {
-    let (y, mo, d, h, mi, se, us, tz_us, tz_name) = super::strptime::strptime_parse(data, format)?;
-    let mut args = vec![
-        Value::int(y),
-        Value::int(mo),
-        Value::int(d),
-        Value::int(h),
-        Value::int(mi),
-        Value::int(se),
-        Value::int(us),
-    ];
-    if let Some(tz_us) = tz_us {
-        let delta = new_delta(0, 0, tz_us)?;
-        let name = tz_name.filter(|n| !n.is_empty()).map(Value::string);
-        args.push(super::state::new_timezone(interp, &delta, name)?);
-    }
-    Ok(args)
+    gmtoff: i64,
+    gmtoff_fraction: i64,
+    tzname: Option<&str>,
+) -> Result<Value> {
+    let delta = new_delta(0, gmtoff, gmtoff_fraction)?;
+    let name = tzname.filter(|n| !n.is_empty()).map(Value::string);
+    super::state::new_timezone(interp, &delta, name)
 }
