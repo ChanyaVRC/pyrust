@@ -231,27 +231,6 @@ pub(super) fn iso_to_ymd(
     Ok(ord_to_ymd(day_1 + day_offset))
 }
 
-/// `date.fromisocalendar` validation and conversion (used by `strptime`).
-pub(super) fn from_iso_cal(iso_year: i64, iso_week: i64, iso_day: i64) -> Result<(i64, i64, i64)> {
-    if !(MIN_YEAR..=MAX_YEAR).contains(&iso_year) {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Year is out of range: {iso_year}"),
-        ));
-    }
-    match iso_to_ymd(iso_year, iso_week, iso_day) {
-        Ok(ymd) => Ok(ymd),
-        Err(IsoError::Week) => Err(PyError::named(
-            "ValueError",
-            format!("Invalid week: {iso_week}"),
-        )),
-        Err(IsoError::Day) => Err(PyError::named(
-            "ValueError",
-            format!("Invalid day: {iso_day} (range is [1, 7])"),
-        )),
-    }
-}
-
 /// `divmod(x, y)` for `y > 0` with a non-negative remainder.
 pub(super) fn floor_divmod(x: i64, y: i64) -> (i64, i64) {
     (x.div_euclid(y), x.rem_euclid(y))

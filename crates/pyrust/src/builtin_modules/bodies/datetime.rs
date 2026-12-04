@@ -18,13 +18,13 @@
 // CPython's are, and records the classes in a `gil_local!` registry.
 //
 // Submodules: `args` (getargs), `calendar` (ordinal math and normalizers),
-// `iso_parse` (`fromisoformat`), `strftime` / `strptime`, `state`
+// `iso_parse` (`fromisoformat`), `strftime`, `state`
 // (payloads, registry, constructors), `delta` (timedelta), `tz` (tzinfo
 // calls), `local` (timestamps and local time), `methods` / `dt_methods`
 // (method bodies).
 //
-// Deliberate difference: CPython's module also binds the `datetime_CAPI`
-// capsule, which only matters to C extensions and is omitted.
+// `datetime_CAPI` is an opaque `PyCapsule` placeholder: there is no C API to
+// export, but the attribute and its type match CPython's.
 //
 // Reference: <https://docs.python.org/3/library/datetime.html>
 
@@ -56,8 +56,6 @@ mod methods;
 mod state;
 #[path = "datetime/strftime.rs"]
 mod strftime;
-#[path = "datetime/strptime.rs"]
-mod strptime;
 #[path = "datetime/tz.rs"]
 mod tz;
 
@@ -66,14 +64,15 @@ use methods::CmpOp;
 use state::{ClassRc, Delta, Hms, Payload, Ymd};
 use tz::OffsetKind;
 
-/// `cls(*args)` arguments for `_strptime._strptime_datetime(cls, data,
-/// format)`: `(year, month, day, hour, minute, second, microsecond[, tz])`.
-pub(crate) fn strptime_datetime_args(
+/// The `tzinfo` that `_strptime._strptime_datetime` appends to `cls(*args)`
+/// for a parsed UTC offset.
+pub(crate) fn strptime_tzinfo(
     interp: &mut Interpreter,
-    data: &str,
-    format: &str,
-) -> Result<Vec<Value>> {
-    dt_methods::strptime_args(interp, data, format)
+    gmtoff: i64,
+    gmtoff_fraction: i64,
+    tzname: Option<&str>,
+) -> Result<Value> {
+    dt_methods::strptime_tzinfo(interp, gmtoff, gmtoff_fraction, tzname)
 }
 
 /// Construct a `datetime.timedelta(seconds=seconds)` in the current interpreter.
@@ -124,6 +123,7 @@ const MODULE_ORDER: &[&str] = &[
     "timezone",
     "MINYEAR",
     "MAXYEAR",
+    "datetime_CAPI",
     "UTC",
     "__all__",
 ];
@@ -155,6 +155,19 @@ pub(crate) fn post_load_init(
     let tzinfo = module_class(module, "tzinfo")?;
     let timezone = module_class(module, "timezone")?;
     let iso_calendar_date = module_class(module, "IsoCalendarDate")?;
+    let capsule = module_class(module, "PyCapsule")?;
+    {
+        // The hidden `PyCapsule` type of `builtins`: no instance `__dict__`,
+        // not creatable or subclassable from Python.
+        let mut class = capsule.borrow_mut();
+        class.error_name = Some("PyCapsule");
+        class.slots = Some(Default::default());
+        class.non_subclassable_name = Some("PyCapsule");
+        class
+            .attrs
+            .insert("__module__".to_string(), Value::string("builtins"));
+        class.bump_mutation_version();
+    }
 
     for (class, tp_name) in [
         (&date, "datetime.date"),
@@ -294,6 +307,10 @@ pub(crate) fn post_load_init(
 
     let mut module = module.borrow_mut();
     module.attrs.shift_remove("IsoCalendarDate");
+    module.attrs.shift_remove("PyCapsule");
+    module
+        .attrs
+        .insert("datetime_CAPI".to_string(), new_capsule(&capsule));
     module.attrs.insert("UTC".to_string(), utc);
     for name in MODULE_ORDER {
         if let Some(value) = module.attrs.shift_remove(*name) {
@@ -1040,4 +1057,61 @@ pyrust_module! {
             methods::iso_calendar_reduce(args)
         }
     }
+
+    class PyCapsule {
+        constants {
+            "__doc__" => Value::string(docs::CAPSULE_DOC),
+        }
+
+        fn __new__(_args) -> Result<Value> {
+            Err(PyError::named(
+                "TypeError",
+                "cannot create 'PyCapsule' instances".to_string(),
+            ))
+        }
+
+        fn __repr__(args) -> Result<Value> {
+            capsule_repr(args)
+        }
+
+        fn __reduce_ex__(_args) -> Result<Value> {
+            Err(PyError::named(
+                "TypeError",
+                "cannot pickle 'PyCapsule' object".to_string(),
+            ))
+        }
+
+        fn __reduce__(_args) -> Result<Value> {
+            Err(PyError::named(
+                "TypeError",
+                "cannot pickle 'PyCapsule' object".to_string(),
+            ))
+        }
+    }
+}
+
+/// `<capsule object "datetime.datetime_CAPI" at 0x...>`.
+fn capsule_repr(args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = args
+        .first()
+        .map(|arg| &arg.value)
+        .ok_or_else(|| PyError::named("TypeError", "descriptor needs an argument".to_string()))?;
+    let address = match this.object_id().kind() {
+        ValueKind::Int(id) => id as usize,
+        _ => 0,
+    };
+    Ok(Value::string(format!(
+        "<capsule object \"{CAPSULE_NAME}\" at {address:#x}>"
+    )))
+}
+
+/// The `PyCapsule_GetName` of the `datetime_CAPI` capsule.
+const CAPSULE_NAME: &str = "datetime.datetime_CAPI";
+
+/// The opaque `datetime_CAPI` capsule instance.
+fn new_capsule(class: &ClassRc) -> Value {
+    Value::py_instance(Rc::new(RefCell::new(crate::value::PyInstance {
+        class: Rc::clone(class),
+        attrs: crate::value::InstanceAttrs::new(),
+    })))
 }

@@ -9,6 +9,7 @@ pub(super) const TIMEZONE_DOC: &str = "Fixed offset from UTC implementation of t
 pub(super) const TIME_DOC: &str = "time([hour[, minute[, second[, microsecond[, tzinfo]]]]]) --> a time object\n\nAll arguments are optional. tzinfo may be None, or an instance of\na tzinfo subclass. The remaining arguments may be ints.\n";
 pub(super) const DATETIME_DOC: &str = "datetime(year, month, day[, hour[, minute[, second[, microsecond[,tzinfo]]]]])\n\nThe year, month and day arguments are required. tzinfo may be None, or an\ninstance of a tzinfo subclass. The remaining arguments may be ints.\n";
 pub(super) const ISO_CALENDAR_DATE_DOC: &str = "The result of date.isocalendar() or datetime.isocalendar()\n\nThis object may be accessed either as a tuple of\n  ((year, week, weekday)\nor via the object attributes as named in the above tuple.";
+pub(super) const CAPSULE_DOC: &str = "Capsule objects let you wrap a C \"void *\" pointer in a Python\nobject.  They're a way of passing data through the Python interpreter\nwithout creating your own custom type.\n\nCapsules are used for communication between extension modules.\nThey provide a way for an extension module to export a C interface\nto other extension modules, so that extension modules can use the\nPython import mechanism to link to one another.\n";
 
 /// The docstring registered for a native callable, by registry name.
 pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {

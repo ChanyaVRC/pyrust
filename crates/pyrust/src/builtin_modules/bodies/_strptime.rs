@@ -899,8 +899,17 @@ pyrust_module! {
         #[default(DEFAULT_FMT.into())] format: PyStr<'_>,
     ) -> Result<Value> {
         // `cls(*args)`, like `Lib/_strptime.py`.
-        let args =
-            crate::builtin_modules::datetime::strptime_datetime_args(_interp, &data_string, &format)?;
+        let parsed = strptime_core(_interp, &data_string, &format)?;
+        let mut args: Vec<Value> = parsed.time_fields().into_iter().take(6).collect();
+        args.push(Value::int(parsed.fraction));
+        if let Some(gmtoff) = parsed.gmtoff {
+            args.push(crate::builtin_modules::datetime::strptime_tzinfo(
+                _interp,
+                gmtoff,
+                parsed.gmtoff_fraction,
+                parsed.tzname.as_deref(),
+            )?);
+        }
         call_positional(_interp, cls.0.clone(), &args)
     }
 }
