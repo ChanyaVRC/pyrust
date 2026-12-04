@@ -1,79 +1,5 @@
 // Shared descriptor invocation support.
 
-/// Evaluate `functools.cached_property.__get__(instance, owner)` (issue #2987).
-///
-/// Mirrors CPython 3.12's `functools.cached_property.__get__`:
-/// - `instance is None` returns the descriptor itself;
-/// - `attrname is None` raises `TypeError("Cannot use cached_property instance without calling __set_name__ on it.")`;
-/// - instances without a `__dict__` (e.g. `__slots__ = ()` or built-ins) raise
-///   `TypeError("No '__dict__' attribute on '<type>' instance to cache '<name>' property.")`;
-/// - consults `instance.__dict__[attrname]` first so dunder-slot and explicit
-///   `__get__` calls share the same cache without re-running `func`;
-/// - otherwise calls `func(instance)` and stores the result under `attrname`.
-pub(super) fn eval_cached_property(
-    interp: &mut Interpreter,
-    descriptor: &Value,
-    instance: Value,
-) -> Result<Value> {
-    if instance.is_none() {
-        return Ok(descriptor.clone());
-    }
-    let (func, attr_name_opt) =
-        pyrust_builtins::cached_property::with_cached_property(descriptor, |s| {
-            (s.func.clone(), s.attr_name.clone())
-        })
-        .ok_or_else(|| PyError::runtime("invalid cached_property state".to_string()))?;
-    let Some(attr_name) = attr_name_opt else {
-        return Err(pyrust_core::type_err!(
-            "Cannot use cached_property instance without calling __set_name__ on it."
-        ));
-    };
-    let holder = match instance.kind() {
-        ValueKind::PyInstance(inst) => Some(Rc::clone(inst)),
-        _ => None,
-    };
-    if let Some(holder) = holder {
-        let inst_class = Rc::clone(&holder.borrow().class);
-        if class_suppresses_instance_dict(&inst_class) {
-            let class_name = inst_class.borrow().name.clone();
-            let class_repr = Value::string(class_name).repr_raw();
-            let attr_repr = Value::string(attr_name).repr_raw();
-            return Err(pyrust_core::type_err!(
-                "No '__dict__' attribute on {class_repr} instance to cache {attr_repr} property."
-            ));
-        }
-        if let Some(cached) = holder.borrow().attrs.get(attr_name.as_str()) {
-            return Ok(cached.clone());
-        }
-        let result = interp.call_function_expanded(
-            func,
-            &[ExpandedCallArg {
-                name: None,
-                value: instance,
-            }],
-        )?;
-        holder.borrow_mut().attrs.insert(attr_name, result.clone());
-        return Ok(result);
-    }
-    let type_name = value_type_name_str(&instance);
-    let type_repr = Value::string(type_name).repr_raw();
-    let attr_repr = Value::string(attr_name).repr_raw();
-    Err(pyrust_core::type_err!(
-        "No '__dict__' attribute on {type_repr} instance to cache {attr_repr} property."
-    ))
-}
-
-impl Interpreter {
-    /// Dispatch a direct `cached_property.__get__(instance[, owner])` call.
-    pub(crate) fn call_cached_property_get(
-        &mut self,
-        descriptor: &Value,
-        instance: Value,
-    ) -> Result<Value> {
-        eval_cached_property(self, descriptor, instance)
-    }
-}
-
 /// Handles both `property` (BuiltinObject with fget) and user-defined
 /// descriptors (PyInstance with a class `__get__` method).
 pub(crate) fn call_descriptor_get(
@@ -193,11 +119,15 @@ pub(crate) fn call_descriptor_get(
             )
         };
     }
-    // `functools.cached_property`: validate `__set_name__` & instance `__dict__`,
-    // check cache first, then invoke the wrapped accessor and stash the result
-    // (issue #2944 / #2987).
-    if pyrust_builtins::cached_property::is_cached_property(descriptor) {
-        return eval_cached_property(interp, descriptor, instance);
+    // Issue #3816: `property.fget`, `staticmethod.__func__`, ... member /
+    // getset descriptors.  Checked after the far more common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(descriptor)
+    {
+        if instance.is_none() {
+            return Ok(descriptor.clone());
+        }
+        return native_field_get(interp, info, &instance);
     }
     // Tuple item descriptor on a tuple receiver: `instance[index]` straight
     // from the storage (anything else takes the descriptor's own `__get__`).
@@ -326,6 +256,13 @@ fn call_descriptor_set(
             Ok(())
         }));
     }
+    // Issue #3816: `property.fget`, `staticmethod.__func__`, ... member /
+    // getset descriptors.  Checked after the far more common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
+    {
+        return Ok(Some(native_field_store(info, &instance, Some(value))));
+    }
     // General user-defined data descriptor: look up __set__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {
         let desc_class = Rc::clone(&inst.borrow().class);
@@ -420,6 +357,12 @@ fn call_descriptor_delete(
             )?;
             Ok(())
         }));
+    }
+    // Issue #3816: member / getset descriptors, after the common `property`.
+    if let Some(info) =
+        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
+    {
+        return Ok(Some(native_field_store(info, &instance, None)));
     }
     // General user-defined data descriptor: look up __delete__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {

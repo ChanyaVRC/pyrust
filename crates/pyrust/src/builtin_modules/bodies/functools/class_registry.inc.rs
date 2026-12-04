@@ -87,6 +87,16 @@ pub(crate) fn prepare_module_classes(module: &Value) {
             if name == "_cmp_key" {
                 class.slots = Some(["obj".to_string()].into_iter().collect());
             }
+            if name == "cached_property" {
+                // CPython's pure-Python class body: an instance `__dict__` /
+                // `__weakref__` and no docstring (issue #3816).
+                for key in ["__dict__", "__weakref__", "__doc__"] {
+                    class
+                        .attrs
+                        .entry(key.to_string())
+                        .or_insert_with(Value::none);
+                }
+            }
         }
     }
 }

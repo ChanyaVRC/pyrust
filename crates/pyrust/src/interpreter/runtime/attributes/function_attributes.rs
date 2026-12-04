@@ -6,6 +6,26 @@ impl Interpreter {
         func: &Rc<UserFunction>,
         name: &str,
     ) -> Result<Value> {
+        if is_method_wrapper_function(func) && is_method_wrapper_dict_name(name) {
+            // These live in the wrapper's own `__dict__` once it exists.
+            let attrs_rc = func_attrs_rc(func);
+            let stored = attrs_rc
+                .borrow()
+                .as_dict()
+                .and_then(|d| d.get(&StrKey(name)).cloned());
+            return stored.ok_or_else(|| {
+                let type_name = if func.kind == UserFunctionKind::StaticMethod {
+                    pyrust_builtins::classmethod::STATIC_TYPE_NAME
+                } else {
+                    pyrust_builtins::classmethod::CLASS_TYPE_NAME
+                };
+                PyError::attribute_error(
+                    format!("'{type_name}' object has no attribute '{name}'"),
+                    Some(name.to_string()),
+                    Some(target.clone()),
+                )
+            });
+        }
         match name {
             "__name__" => {
                 return Ok(Value::string(func.effective_name()));
@@ -102,20 +122,45 @@ impl Interpreter {
                     ))
                 };
             }
-            "__get__" if func.kind == UserFunctionKind::ClassMethod => {
-                // `classmethod.__get__(instance, owner)` — returns a binder
-                // that, when called, creates a ClassBoundMethod.  The
-                // interpreter's `call_function_expanded` resolves the binder
-                // (see guard arm for `as_class_method_get_binder`).
-                return Ok(pyrust_builtins::classmethod::class_method_get_binder(
-                    Rc::clone(func),
-                ));
+            // Issue #3816: `__wrapped__` is the same member as `__func__`, and
+            // `__isabstractmethod__` forwards to the wrapped callable.
+            "__wrapped__"
+                if matches!(
+                    func.kind,
+                    UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+                ) =>
+            {
+                return Ok(descriptor_wrapped_callable(target).unwrap_or_else(Value::none));
             }
-            "__get__" if func.kind == UserFunctionKind::StaticMethod => {
-                // `staticmethod.__get__(instance, owner)` — returns a binder
-                // that, when called, returns the underlying plain function.
-                return Ok(pyrust_builtins::classmethod::static_method_get_binder(
-                    Rc::clone(func),
+            "__isabstractmethod__"
+                if matches!(
+                    func.kind,
+                    UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+                ) =>
+            {
+                let callable = descriptor_wrapped_callable(target).unwrap_or_else(Value::none);
+                return callable_is_abstract(self, &callable).map(Value::bool_);
+            }
+            // The wrapper types' own slot wrappers, bound to this object
+            // (`<method-wrapper '__get__' of staticmethod object at ...>`).
+            "__get__" | "__init__" | "__repr__"
+                if matches!(
+                    func.kind,
+                    UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+                ) =>
+            {
+                let kind = if func.kind == UserFunctionKind::StaticMethod {
+                    crate::interpreter::BuiltinTypeClass::StaticMethod
+                } else {
+                    crate::interpreter::BuiltinTypeClass::ClassMethod
+                };
+                return Ok(bind_descriptor_type_slot(target, kind, name));
+            }
+            "__call__" if func.kind == UserFunctionKind::StaticMethod => {
+                return Ok(bind_descriptor_type_slot(
+                    target,
+                    crate::interpreter::BuiltinTypeClass::StaticMethod,
+                    name,
                 ));
             }
             "__call__" if !matches!(func.kind, UserFunctionKind::ClassMethod) => {

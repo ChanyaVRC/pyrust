@@ -28,7 +28,8 @@ use crate::interpreter::{
     builtin_type_class_isinstance_fast, class_has_native_builtin_type_ancestor,
     class_is_subclass_of, class_suppresses_instance_dict, classify_exception_class, coerce_numeric,
     coerce_subclass_backing, compare_values, compare_values_with_op, current_locals_value,
-    dir_names, dispatch_numeric_binop, effective_builtin_receiver, extract_str_value,
+    descriptor_type_backing, dir_names, dispatch_numeric_binop, dispatch_property_method,
+    effective_builtin_receiver, exact_descriptor_type, extract_str_value,
     find_immutable_primitive_base, find_mutable_primitive_base, find_scalar_primitive_base,
     float_divmod, float_to_bigint, format_bin_i64, format_oct_i64, full_type_name_str,
     function_type_singleton, getitem_iterator_reduce, hash_value_with_interp,
@@ -108,7 +109,7 @@ mod iteration {
 mod reflection {
     use super::{
         ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, PyValue,
-        PyValueRef, Rc, Result, Value, ValueKind, attr_name_arg,
+        PyValueRef, Rc, Result, UserFunctionKind, Value, ValueKind, attr_name_arg,
         calling_frame_has_future_annotations, class_suppresses_instance_dict, compare_values,
         current_locals_value, dir_names, extract_ast_linenos, extract_compile_filename,
         extract_source_text, inject_builtins_into_globals, instance_is_ast_subclass,
@@ -306,6 +307,16 @@ mod typing_protocols {
     include!("builtins/typing_protocols.rs");
 }
 
+mod descriptor_types {
+    use super::{
+        BuiltinTypeClass, ExpandedCallArg, FN_PREFIX, InstanceAttrs, Interpreter, MODULE_NAME,
+        PyClass, PyError, Rc, RefCell, Result, Value, ValueKind, class_is_subclass_of,
+        descriptor_type_backing, dispatch_property_method, exact_descriptor_type,
+        render_value_repr, value_class, value_type_name_str,
+    };
+    include!("builtins/descriptor_types.rs");
+}
+
 /// The registration slice of every independently maintained builtin family.
 ///
 /// A slice of slices, so composing the families copies nothing: each family's
@@ -339,6 +350,7 @@ pub(crate) static REG_FAMILIES: &[&[crate::builtin_registry::BuiltinReg]] = &[
     exception_protocols::REGS,
     importing::REGS,
     typing_protocols::REGS,
+    descriptor_types::REGS,
 ];
 
 /// Every builtin registration, family by family.
@@ -385,6 +397,7 @@ mod family_boundary_tests {
         include_str!("builtins/exception_protocols.rs"),
         include_str!("builtins/importing.rs"),
         include_str!("builtins/typing_protocols.rs"),
+        include_str!("builtins/descriptor_types.rs"),
     );
 
     /// Issue #3294: the namespace is composed by visiting each family's
@@ -399,7 +412,7 @@ mod family_boundary_tests {
             .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(" {"))
             .filter(|name| *name != "family_boundary_tests")
             .collect::<Vec<_>>();
-        assert_eq!(families.len(), 27, "builtin family list changed");
+        assert_eq!(families.len(), 28, "builtin family list changed");
         for family in families {
             let family_module = format!("{family}::module()");
             assert!(

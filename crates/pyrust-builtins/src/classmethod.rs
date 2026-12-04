@@ -126,6 +126,23 @@ pub fn as_static_method_any(value: &Value) -> Option<Value> {
     with_static_method_any(value, |s| s.wrapped.clone())
 }
 
+/// Whether `value` is a `staticmethod` object wrapping a non-function.
+pub fn is_static_method_any(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<StaticMethodAnyOps>(ops)
+    )
+}
+
+/// Whether `value` is a Python-level `classmethod` object wrapping a
+/// non-function (not a native `classmethod_descriptor`).
+pub fn is_class_method_any(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<ClassMethodAnyOps>(ops)
+    )
+}
+
 /// Run `f` with a borrow of the underlying [`StaticMethodAnyState`].
 pub fn with_static_method_any<R>(
     value: &Value,

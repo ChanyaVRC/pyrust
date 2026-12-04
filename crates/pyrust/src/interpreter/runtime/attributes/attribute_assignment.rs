@@ -267,6 +267,9 @@ impl Interpreter {
                 }
             }
             _ => {
+                if let Some(result) = descriptor_type_field_store(&target, name, Some(value)) {
+                    return result;
+                }
                 let type_name = pyrust_core::builtin_type_name(&target);
                 let data_descriptor_owner = dict_view_mapping_descriptor_owner(&target, name);
                 // CPython distinguishes "attribute does not exist" from
@@ -619,6 +622,34 @@ impl Interpreter {
         // type constraint on these).
         // __dict__ must be set to a dict; any other name goes into
         // the function's dynamic attrs dict.
+        if is_method_wrapper_function(func) {
+            // A staticmethod / classmethod is a plain `__dict__` owner apart
+            // from its read-only members (issue #3816).
+            let type_name = if func.kind == UserFunctionKind::StaticMethod {
+                pyrust_builtins::classmethod::STATIC_TYPE_NAME
+            } else {
+                pyrust_builtins::classmethod::CLASS_TYPE_NAME
+            };
+            match name {
+                "__func__" | "__wrapped__" => {
+                    return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
+                }
+                "__isabstractmethod__" => {
+                    return Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '__isabstractmethod__' of '{type_name}' objects is not writable"
+                    ));
+                }
+                _ if is_method_wrapper_dict_name(name) => {
+                    let attrs_rc = func_attrs_rc(func);
+                    return attrs_rc
+                        .borrow()
+                        .dict_insert(PyKey::str_from(name), value)
+                        .map(|_| ());
+                }
+                _ => {}
+            }
+        }
         match name {
             "__name__" | "__qualname__" => {
                 let as_str: Option<String> = if let ValueKind::Str(s) = value.kind() {

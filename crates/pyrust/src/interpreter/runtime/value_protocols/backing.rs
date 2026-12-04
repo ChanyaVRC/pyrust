@@ -52,8 +52,8 @@ pub(crate) fn slot_is_callable(v: &Value) -> bool {
 /// `invoke_class_method`'s own arms already do, and routing them here would
 /// wrap every ordinary dunder call in a needless `__get__`.
 ///
-/// Only a `BuiltinObject` (`property` / `cached_property`) or a `PyInstance`
-/// can carry `__get__`, so the discriminant test is kept here, `#[inline]`, and
+/// Only a `BuiltinObject` (`property`) or a `PyInstance` (a user descriptor,
+/// `functools.cached_property` included) can carry `__get__`, so the discriminant test is kept here, `#[inline]`, and
 /// the actual probing lives out of line.  Every hot caller — the binary/unary
 /// operator slot gates and the per-instantiation metaclass `__call__` gate —
 /// sees a `UserFunction` or `BuiltinFunction` and folds to `false` with no call
@@ -98,7 +98,6 @@ fn slot_is_descriptor_probe(v: &Value) -> bool {
         // is not a live descriptor; mirror `call_descriptor_get`'s gate.
         ValueKind::BuiltinObject { .. } => {
             pyrust_builtins::property::property_partial_slot(v) == Some(None)
-                || pyrust_builtins::cached_property::with_cached_property(v, |_| ()).is_some()
         }
         ValueKind::PyInstance(inst) => {
             let class = Rc::clone(&inst.borrow().class);

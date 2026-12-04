@@ -542,20 +542,13 @@ impl Interpreter {
             let args_vec: Vec<Value> = std::mem::take(pos);
             return self.member_descriptor_protocol_call(receiver, method, args_vec);
         }
-        if method == "__get__" && pyrust_builtins::cached_property::is_cached_property(&receiver) {
-            if has_kw {
-                return Err(pyrust_core::type_err!(
-                    "cached_property.__get__() takes no keyword arguments"
-                ));
-            }
-            if pos.is_empty() || pos.len() > 2 {
-                return Err(pyrust_core::type_err!(
-                    "cached_property.__get__() takes from 1 to 2 positional arguments ({} given)",
-                    pos.len()
-                ));
-            }
-            let instance = pos[0].clone();
-            return self.call_cached_property_get(&receiver, instance);
+        // Issue #3816: the descriptor types' native fields
+        // (`property.fget.__get__(p)`, `super.__self__.__get__(s)`, ...).
+        if matches!(method, "__get__" | "__set__" | "__delete__")
+            && let Some(info) =
+                pyrust_builtins::native_field_descriptor::as_native_field_descriptor(&receiver)
+        {
+            return self.native_field_protocol_call(&receiver, info, method, pos, has_kw);
         }
         if matches!(method, "__get__" | "__set__" | "__delete__")
             && let Some(attr_name) = base_exception_getset_name(&receiver)

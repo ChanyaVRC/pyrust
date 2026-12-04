@@ -329,15 +329,6 @@ impl Interpreter {
             })
             .expect("guard checked above");
         match name {
-            "setter" => Ok(pyrust_builtins::property::property_setter_partial(
-                fget_val, fdel_val,
-            )),
-            "deleter" => Ok(pyrust_builtins::property::property_deleter_partial(
-                fget_val, fset_val,
-            )),
-            "getter" => Ok(pyrust_builtins::property::property_getter_partial(
-                fset_val, fdel_val,
-            )),
             "fget" => Ok(fget_val),
             "fset" => Ok(fset_val),
             "fdel" => Ok(fdel_val),
@@ -372,31 +363,22 @@ impl Interpreter {
                 }
                 Ok(Value::bool_(false))
             }
-            // Descriptor-protocol dunders.  Accessing `p.__get__` etc.
-            // yields a bound method-wrapper (so `hasattr(p, "__get__")`
-            // is True and `f = p.__get__; f(obj, owner)` works); the
-            // actual dispatch happens when the wrapper is called (see
-            // `calls.rs`).
-            "__get__" => Ok(pyrust_builtins::property::property_method(
-                target.clone(),
-                pyrust_builtins::property::PropertyMethodKind::Get,
-            )),
-            "__set__" => Ok(pyrust_builtins::property::property_method(
-                target.clone(),
-                pyrust_builtins::property::PropertyMethodKind::Set,
-            )),
-            "__delete__" => Ok(pyrust_builtins::property::property_method(
-                target.clone(),
-                pyrust_builtins::property::PropertyMethodKind::Delete,
-            )),
-            "__set_name__" => Ok(pyrust_builtins::bound_method::bound_method(
-                "__set_name__",
-                target.clone(),
-            )),
-            _ => Err(pyrust_core::py_err!(
-                "AttributeError",
-                "property object has no attribute '{name}'"
-            )),
+            // The `property` type's own slot wrappers and methods, bound to
+            // this object (issue #3816): `p.setter` is
+            // `<built-in method setter of property object at ...>` and
+            // `p.__get__` a method-wrapper; both call the registry entry.
+            _ if is_descriptor_type_method(
+                crate::interpreter::BuiltinTypeClass::Property,
+                name,
+            ) =>
+            {
+                Ok(bind_descriptor_type_slot(
+                    target,
+                    crate::interpreter::BuiltinTypeClass::Property,
+                    name,
+                ))
+            }
+            _ => self.get_builtin_object_attribute(target, name),
         }
     }
 
@@ -652,6 +634,9 @@ impl Interpreter {
         {
             return Ok(bound);
         }
+        if let Some(value) = self.method_wrapper_any_attribute(target, name)? {
+            return Ok(value);
+        }
 
         // Builtin bound methods (BuiltinObject with BoundMethodState):
         // expose __name__, __qualname__, __self__, __module__, __doc__
@@ -799,12 +784,6 @@ impl Interpreter {
             {
                 return Ok(pyrust_builtins::bound_method::bound_method(
                     name,
-                    target.clone(),
-                ));
-            }
-            if pyrust_builtins::cached_property::is_cached_property(target) && name == "__get__" {
-                return Ok(pyrust_builtins::bound_method::bound_method(
-                    "__get__",
                     target.clone(),
                 ));
             }

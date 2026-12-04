@@ -52,6 +52,7 @@ pub(crate) fn is_builtin_callable_adapter(value: &Value) -> bool {
             .is_some_and(|slot| slot.is_some())
         || pyrust_builtins::classmethod::as_class_method_get_binder(value).is_some()
         || pyrust_builtins::classmethod::as_static_method_get_binder(value).is_some()
+        || pyrust_builtins::classmethod::as_static_method_any(value).is_some()
         || pyrust_builtins::numeric_attrs_descriptor::as_method_descriptor(value).is_some()
         || pyrust_builtins::generic_alias::as_generic_alias_origin(value).is_some()
 }
@@ -573,6 +574,12 @@ impl Interpreter {
                 Value::with_function_kind(function, pyrust_core::UserFunctionKind::Regular)
             };
             return Ok(Some(value));
+        }
+
+        // `staticmethod` objects are callable since CPython 3.10 (issue
+        // #3816): `staticmethod(len)("ab")` calls the wrapped callable.
+        if let Some(wrapped) = pyrust_builtins::classmethod::as_static_method_any(function) {
+            return self.call_function_expanded(wrapped, args).map(Some);
         }
 
         if let Some((attribute, class_name)) =

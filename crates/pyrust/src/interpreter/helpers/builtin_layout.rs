@@ -343,6 +343,58 @@ pub(crate) fn builtin_data_backing(v: &Value) -> Option<Value> {
     instance_builtin_data(inst_rc)
 }
 
+/// Which descriptor type (issue #3816) a native `BuiltinObject` value is an
+/// exact instance of.  A `prop.setter` accessor partial shares the property
+/// ops but is not itself a property.
+pub(crate) fn descriptor_type_of_builtin_object(value: &Value) -> Option<BuiltinTypeClass> {
+    if !matches!(value.kind(), ValueKind::BuiltinObject { .. }) {
+        return None;
+    }
+    if pyrust_builtins::property::property_partial_slot(value) == Some(None) {
+        Some(BuiltinTypeClass::Property)
+    } else if pyrust_builtins::classmethod::is_static_method_any(value) {
+        Some(BuiltinTypeClass::StaticMethod)
+    } else if pyrust_builtins::classmethod::is_class_method_any(value) {
+        Some(BuiltinTypeClass::ClassMethod)
+    } else {
+        None
+    }
+}
+
+/// Which descriptor type (issue #3816) `value` is an *exact* native instance
+/// of: a tagged staticmethod / classmethod function, a `super` proxy, or a
+/// native property / wrapper object.  Python subclass instances answer `None`.
+pub(crate) fn exact_descriptor_type(value: &Value) -> Option<BuiltinTypeClass> {
+    match value.kind() {
+        ValueKind::UserFunction(function) => match function.kind {
+            UserFunctionKind::StaticMethod => Some(BuiltinTypeClass::StaticMethod),
+            UserFunctionKind::ClassMethod => Some(BuiltinTypeClass::ClassMethod),
+            _ => None,
+        },
+        ValueKind::SuperProxy { .. }
+        | ValueKind::SuperProxyClass { .. }
+        | ValueKind::SuperProxyUnbound { .. } => Some(BuiltinTypeClass::Super),
+        ValueKind::BuiltinObject { .. } => descriptor_type_of_builtin_object(value),
+        _ => None,
+    }
+}
+
+/// The exact native `kind` value acting for `value` (issue #3816): `value`
+/// itself when it is an exact instance, or the backing a Python subclass
+/// instance carries once its `__init__` ran.  `None` for anything else.
+pub(crate) fn descriptor_type_backing(value: &Value, kind: BuiltinTypeClass) -> Option<Value> {
+    if exact_descriptor_type(value) == Some(kind) {
+        return Some(value.clone());
+    }
+    let inst_rc = value.as_py_instance_rc()?;
+    let class = Rc::clone(&inst_rc.borrow().class);
+    if !class_is_subclass_of(&class, &kind.singleton()) {
+        return None;
+    }
+    let backing = instance_builtin_data(inst_rc)?;
+    (exact_descriptor_type(&backing) == Some(kind)).then_some(backing)
+}
+
 /// Return a stored builtin backing only when the instance is genuinely in the
 /// canonical hierarchy represented by that backing value.
 ///

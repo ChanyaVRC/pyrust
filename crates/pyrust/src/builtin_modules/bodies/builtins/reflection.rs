@@ -210,6 +210,15 @@ pyrust_module! {
             ValueKind::PyClass(class) => {
                 Ok(pyrust_builtins::mapping_proxy::mapping_proxy(Rc::clone(class)))
             }
+            // Issue #3816: a staticmethod / classmethod owns a `__dict__`.
+            ValueKind::UserFunction(function)
+                if matches!(
+                    function.kind,
+                    UserFunctionKind::StaticMethod | UserFunctionKind::ClassMethod
+                ) =>
+            {
+                _interp.get_attr(target, "__dict__")
+            }
             _ => Err(PyError::named(
                 "TypeError",
                 format!("{FN_NAME}() argument must have __dict__ attribute"),

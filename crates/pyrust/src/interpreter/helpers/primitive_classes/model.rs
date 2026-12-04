@@ -39,6 +39,14 @@ pub(crate) enum BuiltinTypeClass {
     Slice,
     Reversed,
     MemoryView,
+    /// Issue #3816: `property`, `staticmethod`, `classmethod` and `super`.
+    /// Exact instances keep their native representation (a `property`
+    /// builtin object, a kind-tagged function, a super proxy); a Python
+    /// subclass instance carries one as its `__builtin_data__` backing.
+    Property,
+    StaticMethod,
+    ClassMethod,
+    Super,
 }
 
 /// The six opaque dictionary-view classes in CPython: three plain views and
@@ -235,7 +243,7 @@ impl DictViewClass {
 
 impl BuiltinTypeClass {
     /// Every member, in the order the per-thread singleton array stores them.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Zip,
         Self::Map,
         Self::Filter,
@@ -243,18 +251,40 @@ impl BuiltinTypeClass {
         Self::Slice,
         Self::Reversed,
         Self::MemoryView,
+        Self::Property,
+        Self::StaticMethod,
+        Self::ClassMethod,
+        Self::Super,
     ];
 
-    /// Members whose native iterator layout may be inherited by a Python
-    /// subclass.  `slice` and `memoryview` are deliberately absent because
-    /// CPython does not set `Py_TPFLAGS_BASETYPE` on them.
-    pub(crate) const SUBCLASSABLE: [Self; 5] = [
+    /// Members whose native layout may be inherited by a Python subclass.
+    /// `slice` and `memoryview` are deliberately absent because CPython does
+    /// not set `Py_TPFLAGS_BASETYPE` on them.
+    pub(crate) const SUBCLASSABLE: [Self; 9] = [
         Self::Zip,
         Self::Map,
         Self::Filter,
         Self::Enumerate,
         Self::Reversed,
+        Self::Property,
+        Self::StaticMethod,
+        Self::ClassMethod,
+        Self::Super,
     ];
+
+    /// The descriptor types of issue #3816, whose class dictionaries carry
+    /// native method and member descriptors rather than iterator slots.
+    pub(crate) const fn is_descriptor_type(self) -> bool {
+        matches!(
+            self,
+            Self::Property | Self::StaticMethod | Self::ClassMethod | Self::Super
+        )
+    }
+
+    /// Inverse of [`Self::class_name`].
+    pub(crate) fn from_class_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.class_name() == name)
+    }
 
     /// The Python-visible class name, which is also this type's `builtins`
     /// binding and its constructor's key in the builtin registry.
@@ -267,6 +297,10 @@ impl BuiltinTypeClass {
             Self::Slice => "slice",
             Self::Reversed => "reversed",
             Self::MemoryView => "memoryview",
+            Self::Property => "property",
+            Self::StaticMethod => "staticmethod",
+            Self::ClassMethod => "classmethod",
+            Self::Super => "super",
         }
     }
 
@@ -279,6 +313,10 @@ impl BuiltinTypeClass {
             Self::Slice => pyrust_core::BuiltinTypeClassTag::Slice,
             Self::Reversed => pyrust_core::BuiltinTypeClassTag::Reversed,
             Self::MemoryView => pyrust_core::BuiltinTypeClassTag::MemoryView,
+            Self::Property => pyrust_core::BuiltinTypeClassTag::Property,
+            Self::StaticMethod => pyrust_core::BuiltinTypeClassTag::StaticMethod,
+            Self::ClassMethod => pyrust_core::BuiltinTypeClassTag::ClassMethod,
+            Self::Super => pyrust_core::BuiltinTypeClassTag::Super,
         }
     }
 
@@ -291,6 +329,10 @@ impl BuiltinTypeClass {
             pyrust_core::BuiltinTypeClassTag::Slice => Self::Slice,
             pyrust_core::BuiltinTypeClassTag::Reversed => Self::Reversed,
             pyrust_core::BuiltinTypeClassTag::MemoryView => Self::MemoryView,
+            pyrust_core::BuiltinTypeClassTag::Property => Self::Property,
+            pyrust_core::BuiltinTypeClassTag::StaticMethod => Self::StaticMethod,
+            pyrust_core::BuiltinTypeClassTag::ClassMethod => Self::ClassMethod,
+            pyrust_core::BuiltinTypeClassTag::Super => Self::Super,
         }
     }
 
@@ -309,6 +351,13 @@ impl BuiltinTypeClass {
     /// This thread's `PyClass` singleton.
     pub(crate) fn singleton(self) -> Rc<RefCell<PyClass>> {
         BUILTIN_TYPE_CLASSES.with(|classes| Rc::clone(&classes[self as usize]))
+    }
+
+    /// Whether `class` is exactly this thread's singleton, without touching
+    /// its reference count.
+    #[inline]
+    pub(crate) fn is_singleton(self, class: &Rc<RefCell<PyClass>>) -> bool {
+        BUILTIN_TYPE_CLASSES.with(|classes| Rc::ptr_eq(&classes[self as usize], class))
     }
 }
 

@@ -139,12 +139,18 @@ impl Interpreter {
         // defined) rather than propagating immediately — only
         // non-AttributeError exceptions propagate without __getattr__.
         let class = { Rc::clone(&instance.borrow().class) };
-        if let Some(class_val) = lookup_class_attr(&class, name)
-            && is_data_descriptor_with_get(&class_val)
+        // The class attribute and its data-descriptor classification are
+        // resolved once and reused by Step 3: nothing between the two steps
+        // runs Python code, so the class cannot change in between.
+        let class_attr = lookup_class_attr(&class, name);
+        let class_attr_is_data = class_attr.as_ref().is_some_and(is_data_descriptor);
+        if class_attr_is_data
+            && let Some(class_val) = class_attr.as_ref()
+            && descriptor_defines_get(class_val, true)
         {
             let desc_result = call_descriptor_get(
                 self,
-                &class_val,
+                class_val,
                 Value::py_instance(Rc::clone(&instance)),
                 Value::py_class(Rc::clone(&class)),
                 name,
@@ -213,25 +219,14 @@ impl Interpreter {
         }
 
         // Step 3: Non-data descriptor or plain class attribute.
-        // `cached_property` and user-defined non-data descriptors
-        // (has __get__ but NOT __set__/__delete__) fire here;
+        // User-defined non-data descriptors (`functools.cached_property`
+        // included) have __get__ but NOT __set__/__delete__ and fire here;
         // regular UserFunction / BuiltinFunction attrs bind to the
         // instance as before.
-        if let Some(value) = lookup_class_attr(&class, name) {
-            // cached_property: non-data descriptor with caching.
-            // Delegate to the single shared helper so `__set_name__` and
-            // `__slots__` / `__dict__` checks stay identical across attribute
-            // access, dunder slots, and explicit `__get__` calls (issue #2987).
-            if pyrust_builtins::cached_property::is_cached_property(&value) {
-                return eval_cached_property(
-                    self,
-                    &value,
-                    Value::py_instance(Rc::clone(&instance)),
-                );
-            }
+        if let Some(value) = class_attr {
             // General non-data descriptor: has __get__ but no __set__/__delete__.
             // Same AttributeError fallthrough to __getattr__ applies.
-            if is_non_data_descriptor(&value) {
+            if !class_attr_is_data && descriptor_defines_get(&value, false) {
                 let desc_result = call_descriptor_get(
                     self,
                     &value,
@@ -326,10 +321,14 @@ impl Interpreter {
                         // name (`__reduce_ex__ = enum.pickle_by_enum_name`)
                         // binds to its exact registration, like CPython's
                         // `method_descriptor.__get__`; re-resolving the
-                        // declared name on the receiver would miss it.
+                        // declared name on the receiver would miss it.  So
+                        // does a descriptor type's own method inherited by a
+                        // Python subclass (issue #3816), which keeps its
+                        // `method-wrapper` presentation.
                         if metadata.descriptor_owner_tag().is_none()
-                            && metadata.python_name() != name
                             && let ValueKind::BuiltinFunction(target) = value.kind()
+                            && (metadata.python_name() != name
+                                || is_descriptor_type_registry_name(target))
                         {
                             return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
                                 metadata.python_name(),

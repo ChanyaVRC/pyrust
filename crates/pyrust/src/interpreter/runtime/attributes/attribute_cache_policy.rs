@@ -12,8 +12,7 @@ enum DescriptorCacheKind {
 fn descriptor_cache_kind(value: &Value) -> DescriptorCacheKind {
     if let Some(info) = pyrust_builtins::member_descriptor::as_member_descriptor_full(value) {
         DescriptorCacheKind::Slot(info.slot_id)
-    } else if pyrust_builtins::cached_property::with_cached_property(value, |_| ()).is_some()
-        || pyrust_builtins::property::with_property(value, |_| ()).is_some()
+    } else if pyrust_builtins::property::with_property(value, |_| ()).is_some()
         || pyrust_builtins::classmethod::as_class_method_any(value).is_some()
         || pyrust_builtins::classmethod::as_static_method_any(value).is_some()
     {
@@ -23,12 +22,11 @@ fn descriptor_cache_kind(value: &Value) -> DescriptorCacheKind {
     }
 }
 
-/// Return the `fget` of `class.<name>` when it is an exact built-in `property`
-/// (not a partial `.setter`/`.getter` accessor) whose getter is a regular Python
-/// function and the class defines no `__getattr__`.
-fn plain_property_getter(class: &Rc<RefCell<PyClass>>, name: &str) -> Option<Value> {
-    let class_attr = lookup_class_attr(class, name)?;
-    let fget = pyrust_builtins::property::with_property(&class_attr, |state| {
+/// Return the `fget` of `class_attr` (`class.<name>`) when it is an exact
+/// built-in `property` (not a partial `.setter`/`.getter` accessor) whose getter
+/// is a regular Python function and the class defines no `__getattr__`.
+fn plain_property_getter(class: &Rc<RefCell<PyClass>>, class_attr: &Value) -> Option<Value> {
+    let fget = pyrust_builtins::property::with_property(class_attr, |state| {
         state
             .partial_slot
             .is_none()
@@ -206,9 +204,7 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         return ReadAttributeCachePlan::Uncacheable;
     }
 
-    let has_custom_getattribute = lookup_class_attr(&instance.class, "__getattribute__")
-        .is_some_and(|value| is_custom_getattribute(&value));
-    if has_custom_getattribute {
+    if class_has_custom_getattribute(&instance.class) {
         return ReadAttributeCachePlan::Uncacheable;
     }
 
@@ -219,11 +215,15 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         return ReadAttributeCachePlan::Uncacheable;
     }
 
+    // The class attribute is resolved once for every check below; computing a
+    // plan runs no Python code.
+    let class_attr = lookup_class_attr(&instance.class, name);
+
     // Member cells are not reported by `contains_key()` (which intentionally
     // describes only `__dict__`). Resolve the descriptor first because a
     // visible name is not a physical slot identity.
-    if let Some(class_attr) = lookup_class_attr(&instance.class, name)
-        && let DescriptorCacheKind::Slot(slot_id) = descriptor_cache_kind(&class_attr)
+    if let Some(class_attr) = class_attr.as_ref()
+        && let DescriptorCacheKind::Slot(slot_id) = descriptor_cache_kind(class_attr)
         && instance.attrs.get_member_slot(slot_id).is_some()
     {
         return ReadAttributeCachePlan::Slot(slot_id);
@@ -231,8 +231,8 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
 
     // A tuple item descriptor is a data descriptor (it wins over the instance
     // `__dict__`) whose read never runs Python code.
-    if let Some(class_attr) = lookup_class_attr(&instance.class, name)
-        && let Some(index) = pyrust_builtins::tuple_getter::index_of(&class_attr)
+    if let Some(class_attr) = class_attr.as_ref()
+        && let Some(index) = pyrust_builtins::tuple_getter::index_of(class_attr)
     {
         return ReadAttributeCachePlan::TupleItem(index);
     }
@@ -245,7 +245,9 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
     if !matches!(
         name,
         "real" | "imag" | "numerator" | "denominator" | "__traceback__"
-    ) && let Some(fget) = plain_property_getter(&instance.class, name)
+    ) && let Some(fget) = class_attr
+        .as_ref()
+        .and_then(|class_attr| plain_property_getter(&instance.class, class_attr))
     {
         return ReadAttributeCachePlan::Property(fget);
     }
@@ -257,7 +259,7 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         ) {
             return ReadAttributeCachePlan::Uncacheable;
         }
-        let Some(class_attr) = lookup_class_attr(&instance.class, name) else {
+        let Some(class_attr) = class_attr else {
             return ReadAttributeCachePlan::Instance;
         };
         return match descriptor_cache_kind(&class_attr) {
@@ -270,12 +272,12 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         };
     }
 
-    let Some(class_attr) = lookup_class_attr(&instance.class, name) else {
+    let Some(class_attr) = class_attr else {
         return ReadAttributeCachePlan::Uncacheable;
     };
     match descriptor_cache_kind(&class_attr) {
         DescriptorCacheKind::Plain
-            if !is_data_descriptor(&class_attr) && !is_non_data_descriptor(&class_attr) =>
+            if !is_data_descriptor(&class_attr) && !descriptor_defines_get(&class_attr, false) =>
         {
             ReadAttributeCachePlan::Class(class_attr)
         }

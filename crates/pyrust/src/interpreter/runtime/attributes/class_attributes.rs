@@ -135,7 +135,12 @@ impl Interpreter {
             // example. Prefer only the concrete class's own value here (not an
             // MRO lookup), so an ABC registered as an extra base still cannot
             // leak its `__module__` into a primitive class.
-            if let Some(value) = class.borrow().attrs.get(name).cloned() {
+            // `property.__dict__['__doc__']` is the instance-layout member
+            // (issue #3816); like CPython's `type_get_doc` for a static type,
+            // the class attribute still reads the type's own docstring.
+            if let Some(value) = class.borrow().attrs.get(name).cloned()
+                && !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(&value)
+            {
                 return Ok(value);
             }
             if class_has_builtin_type_metadata(&class) {

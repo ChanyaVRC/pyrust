@@ -16,8 +16,12 @@ pub(crate) fn value_class(value: &Value) -> Value {
             Value::py_class(metatype.unwrap_or_else(type_class_singleton))
         }
         ValueKind::UserFunction(function) => match function.kind {
-            UserFunctionKind::StaticMethod => Value::builtin_function("staticmethod"),
-            UserFunctionKind::ClassMethod => Value::builtin_function("classmethod"),
+            UserFunctionKind::StaticMethod => {
+                Value::py_class(BuiltinTypeClass::StaticMethod.singleton())
+            }
+            UserFunctionKind::ClassMethod => {
+                Value::py_class(BuiltinTypeClass::ClassMethod.singleton())
+            }
             _ => Value::py_class(function_type_singleton()),
         },
         ValueKind::BoundMethod { .. } | ValueKind::ClassBoundMethod { .. } => {
@@ -29,7 +33,9 @@ pub(crate) fn value_class(value: &Value) -> Value {
         ValueKind::PyModule(_) => Value::py_class(module_type_singleton()),
         ValueKind::SuperProxy { .. }
         | ValueKind::SuperProxyClass { .. }
-        | ValueKind::SuperProxyUnbound { .. } => Value::builtin_function("super"),
+        | ValueKind::SuperProxyUnbound { .. } => {
+            Value::py_class(BuiltinTypeClass::Super.singleton())
+        }
         ValueKind::Generator(cell) => {
             // A generator / coroutine / async generator answers from its
             // immutable kind tag.  Reading the state instead used to abort the
@@ -120,6 +126,12 @@ pub(crate) fn value_class(value: &Value) -> Value {
             }
             if pyrust_builtins::memoryview::is_memoryview_ops(ops) {
                 return Value::py_class(BuiltinTypeClass::MemoryView.singleton());
+            }
+            // Issue #3816: exact descriptor-type instances report their real
+            // classes.  A `prop.setter` partial is an internal accessor, not a
+            // property, so it keeps its token.
+            if let Some(kind) = crate::interpreter::descriptor_type_of_builtin_object(value) {
+                return Value::py_class(kind.singleton());
             }
             type_token_value(ops.type_name())
         }
