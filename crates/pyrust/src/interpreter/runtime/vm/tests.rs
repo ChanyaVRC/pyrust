@@ -3435,4 +3435,375 @@ assert prof_out == [0, 1, 2, 0, 1, 2]
             Some(Some(10))
         );
     }
+
+    /// Issue #3800: float and mixed int/float comparisons in `CmpJumpIf*` and
+    /// `CmpJumpIf*Const` stay on the fast path while preserving exact IEEE-754
+    /// and CPython 3.12.3 semantics and declining shapes that need slow-path
+    /// dispatch (`BigInt`, subclasses, `bool`, `Pow`, div-by-zero).
+    #[test]
+    fn float_and_mixed_cmp_jump_fast_path_semantics_3800() {
+        use crate::ast::BinaryOp;
+        use crate::value::{InstanceAttrs, PyBigInt, PyClass, PyInstance};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        assert_eq!(std::mem::size_of::<Insn>(), 16);
+        assert_eq!(std::mem::size_of::<super::TrampFrame>(), 88);
+
+        let all_cmp = |l: &Value, r: &Value| {
+            let ops = [
+                BinaryOp::Eq,
+                BinaryOp::Ne,
+                BinaryOp::Lt,
+                BinaryOp::Le,
+                BinaryOp::Gt,
+                BinaryOp::Ge,
+            ];
+            let reg: Vec<Option<bool>> = ops
+                .iter()
+                .map(|&op| super::try_integer_compare_fast(l, r, op))
+                .collect();
+            let cst: Vec<Option<bool>> = ops
+                .iter()
+                .map(|&op| super::try_constant_compare_fast(l, r, op))
+                .collect();
+            assert_eq!(reg, cst, "reg and const fast paths must agree");
+            reg
+        };
+
+        // Plain float-float: ordering, equality, -0.0, NaN, +-inf.
+        assert_eq!(
+            all_cmp(&Value::float(1.5), &Value::float(2.5)),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::float(2.5), &Value::float(1.5)),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::float(-0.0), &Value::float(0.0)),
+            vec![
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true)
+            ]
+        );
+        for (l, r) in [
+            (Value::float(f64::NAN), Value::float(f64::NAN)),
+            (Value::float(f64::NAN), Value::float(1.0)),
+            (Value::float(1.0), Value::float(f64::NAN)),
+            (Value::float(f64::NAN), Value::float(f64::INFINITY)),
+            (Value::int(1), Value::float(f64::NAN)),
+            (Value::float(f64::NAN), Value::int(1)),
+            (Value::int((1i64 << 53) + 1), Value::float(f64::NAN)),
+            (Value::float(f64::NAN), Value::int((1i64 << 53) + 1)),
+        ] {
+            assert_eq!(
+                all_cmp(&l, &r),
+                vec![
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ]
+            );
+        }
+        assert_eq!(
+            all_cmp(
+                &Value::float(f64::NEG_INFINITY),
+                &Value::float(f64::INFINITY)
+            ),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::float(f64::INFINITY), &Value::float(f64::INFINITY)),
+            vec![
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true)
+            ]
+        );
+
+        // Mixed int-float and float-int, including exact precision past 2^53.
+        assert_eq!(
+            all_cmp(&Value::int(0), &Value::float(-0.0)),
+            vec![
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::float(-0.5), &Value::int(0)),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        let i53_plus_1 = Value::int((1i64 << 53) + 1);
+        let f53 = Value::float((1i64 << 53) as f64);
+        assert_eq!(
+            all_cmp(&i53_plus_1, &f53),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&f53, &i53_plus_1),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        let neg_i53_minus_1 = Value::int(-(1i64 << 53) - 1);
+        let neg_f53 = Value::float((-(1i64 << 53)) as f64);
+        assert_eq!(
+            all_cmp(&neg_i53_minus_1, &neg_f53),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        assert_eq!(
+            all_cmp(
+                &Value::int(i64::MAX),
+                &Value::float(9_223_372_036_854_775_808.0)
+            ),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        assert_eq!(
+            all_cmp(
+                &Value::int(i64::MAX),
+                &Value::float(9_223_372_036_854_774_784.0)
+            ),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::int(i64::MIN), &Value::float(i64::MIN as f64)),
+            vec![
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::int(i64::MAX), &Value::float(f64::INFINITY)),
+            vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false)
+            ]
+        );
+        assert_eq!(
+            all_cmp(&Value::int(i64::MIN), &Value::float(f64::NEG_INFINITY)),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true)
+            ]
+        );
+
+        // Float arithmetic truthiness still works and errors/Pow decline.
+        assert_eq!(
+            super::try_integer_compare_fast(&Value::float(1.5), &Value::float(1.5), BinaryOp::Sub),
+            Some(false)
+        );
+        assert_eq!(
+            super::try_integer_compare_fast(
+                &Value::float(f64::NAN),
+                &Value::float(1.0),
+                BinaryOp::Add
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::try_integer_compare_fast(&Value::float(1.0), &Value::float(0.0), BinaryOp::Mod),
+            None
+        );
+        assert_eq!(
+            super::try_integer_compare_fast(&Value::float(-1.0), &Value::float(0.5), BinaryOp::Pow),
+            None
+        );
+
+        // BigInt beyond i64, bool, and PyInstance (e.g. float subclass) decline to slow path.
+        let huge = Value::bigint(PyBigInt::from(1u8) << 100);
+        assert_eq!(all_cmp(&huge, &Value::float(f64::INFINITY)), vec![None; 6]);
+        assert_eq!(all_cmp(&Value::float(1.0), &huge), vec![None; 6]);
+        assert_eq!(
+            all_cmp(&Value::bool_(true), &Value::float(1.0)),
+            vec![None; 6]
+        );
+        assert_eq!(
+            all_cmp(&Value::float(1.0), &Value::bool_(true)),
+            vec![None; 6]
+        );
+
+        let class = Rc::new(RefCell::new(PyClass::new(
+            "MyFloat",
+            "MyFloat",
+            None,
+            Default::default(),
+        )));
+        let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+            class,
+            attrs: InstanceAttrs::new(),
+        })));
+        assert_eq!(all_cmp(&inst, &Value::float(1.0)), vec![None; 6]);
+        assert_eq!(all_cmp(&Value::float(1.0), &inst), vec![None; 6]);
+        assert_eq!(all_cmp(&inst, &Value::int(1)), vec![None; 6]);
+    }
+
+    /// End-to-end VM execution of fused float `CmpJump` (including subclass
+    /// fallback) via real compiled Python functions (#3800).
+    #[test]
+    fn float_cmp_jump_subclass_and_precision_end_to_end_3800() {
+        let mut interp = Interpreter::default();
+        let src = r#"
+calls = []
+
+class WeirdFloat(float):
+    def __lt__(self, other):
+        calls.append(("lt", float(self), other))
+        return False
+    def __le__(self, other):
+        calls.append(("le", float(self), other))
+        return False
+    def __gt__(self, other):
+        calls.append(("gt", float(self), other))
+        return True
+    def __ge__(self, other):
+        calls.append(("ge", float(self), other))
+        return True
+    def __eq__(self, other):
+        calls.append(("eq", float(self), other))
+        return True
+    def __ne__(self, other):
+        calls.append(("ne", float(self), other))
+        return False
+
+def check_subclass(x, y):
+    out = []
+    out.append(1 if x < y else 0)
+    out.append(1 if x <= y else 0)
+    out.append(1 if x > y else 0)
+    out.append(1 if x >= y else 0)
+    out.append(1 if x == y else 0)
+    out.append(1 if x != y else 0)
+    out.append(1 if x < 10.0 else 0)
+    out.append(1 if x > 10.0 else 0)
+    out.append(1 if x == 10.0 else 0)
+    return out
+
+sub_out = check_subclass(WeirdFloat(1.0), 2.0)
+
+def check_big_precision():
+    i = (1 << 53) + 1
+    f = float(1 << 53)
+    res = []
+    res.append(1 if i > f else 0)
+    res.append(1 if i == f else 0)
+    res.append(1 if f < i else 0)
+    res.append(1 if i != f else 0)
+    return res
+
+prec_out = check_big_precision()
+call_count = len(calls)
+"#;
+        let tokens = crate::lexer::Lexer::new(src).unwrap().into_tokens();
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        interp.exec_program(&program, false).unwrap();
+
+        assert_eq!(
+            interp.lookup_name("sub_out").unwrap(),
+            Some(Value::list(
+                [0, 0, 1, 1, 1, 0, 0, 1, 1]
+                    .into_iter()
+                    .map(Value::int)
+                    .collect()
+            ))
+        );
+        assert_eq!(
+            interp.lookup_name("prec_out").unwrap(),
+            Some(Value::list(
+                [1, 0, 1, 1].into_iter().map(Value::int).collect()
+            ))
+        );
+        assert_eq!(
+            interp.lookup_name("call_count").unwrap(),
+            Some(Value::int(9))
+        );
+    }
 }
