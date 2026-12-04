@@ -101,6 +101,11 @@ impl Interpreter {
         num_locals: crate::bytecode::Reg,
     ) -> Result<Option<Rc<UserFunction>>> {
         use crate::bytecode::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry};
+        // `int ⊕ bool` arithmetic (`x + (k in s)`): same result as int-int, so it
+        // runs before any cache warming and leaves the site's state untouched.
+        if try_store_int_bool_arith(regs, dst, lhs, rhs, op) {
+            return Ok(None);
+        }
         // `item in d` / `item in s` on an exact dict or set (#3722): one
         // native probe, no operand clones. The site's cache state is left
         // as is, since membership never specializes.
