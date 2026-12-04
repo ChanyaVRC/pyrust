@@ -30,7 +30,11 @@ impl Interpreter {
                 // exactly the "customised" case with no overhead on the common path.
                 {
                     let class = { Rc::clone(&instance.borrow().class) };
-                    if let Some(getattribute_val) = lookup_class_attr(&class, "__getattribute__")
+                    // The cached per-class answer skips the MRO walk on the
+                    // common path; only an override is looked up for its value.
+                    if class_has_custom_getattribute(&class)
+                        && let Some(getattribute_val) =
+                            lookup_class_attr(&class, "__getattribute__")
                         && is_custom_getattribute(&getattribute_val)
                     {
                         let result = invoke_class_method(

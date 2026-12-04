@@ -138,117 +138,228 @@ fn cached_property_set_name(interp: &mut Interpreter, args: &[ExpandedCallArg]) 
     Ok(Value::none())
 }
 
-/// The `TypeError` CPython raises when `instance` has no usable `__dict__`.
-fn cached_property_no_dict(
+// `gil_local!` justification:
+// (a) Why: every first access of a `cached_property` asks whether its class
+//     reads `attrname` / `func` plainly; one stamped answer skips two MRO
+//     walks.  The weak handle never keeps a class alive.
+// (b) Isolation: each interpreter thread keeps its own entry, and an entry
+//     whose class or `(mutation_version, class epoch)` stamp differs is
+//     simply recomputed.
+pyrust_core::gil_local! {
+    static PLAIN_FIELDS_CLASS: RefCell<Option<PlainFieldsClass>> = RefCell::new(None);
+}
+
+/// The class last found to read `attrname` / `func` plainly, with its stamp.
+type PlainFieldsClass = (Weak<RefCell<PyClass>>, u64, u64);
+
+/// A `cached_property` whose `attrname` / `func` reads are plain reads of its
+/// own instance `__dict__`: its class defines neither name and no custom
+/// `__getattribute__`, so `object.__getattribute__` resolves both to the
+/// `__dict__` entries.
+///
+/// `__get__` can run Python code between reads (`func` itself, or an owner's
+/// `__getattribute__`), so the answer is held under the class's
+/// `(mutation_version, class epoch)` stamp and rechecked before every read.
+/// The last class found plain is remembered under the same stamp, so repeated
+/// first accesses skip the two MRO walks.
+struct PlainFields {
+    object: Rc<RefCell<PyInstance>>,
+    class: Rc<RefCell<PyClass>>,
+    stamp: (u64, u64),
+}
+
+impl PlainFields {
+    fn of(receiver: &Value) -> Option<Self> {
+        let ValueKind::PyInstance(object) = receiver.kind() else {
+            return None;
+        };
+        let class = Rc::clone(&object.borrow().class);
+        let stamp = pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+        let remembered = PLAIN_FIELDS_CLASS.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|(known, version, epoch)| {
+                    known.as_ptr() == Rc::as_ptr(&class) && (*version, *epoch) == stamp
+                })
+        });
+        if !remembered {
+            // The walks run no Python code, so `stamp` still describes them.
+            let plain = !crate::interpreter::class_has_custom_getattribute(&class)
+                && lookup_class_attr(&class, "attrname").is_none()
+                && lookup_class_attr(&class, "func").is_none();
+            if !plain {
+                return None;
+            }
+            PLAIN_FIELDS_CLASS.with(|slot| {
+                *slot.borrow_mut() = Some((Rc::downgrade(&class), stamp.0, stamp.1));
+            });
+        }
+        Some(Self {
+            object: Rc::clone(object),
+            class,
+            stamp,
+        })
+    }
+
+    /// The `__dict__` entry `name`, while the classification still holds.
+    fn read(&self, name: &str) -> Option<Value> {
+        let version = self.class.borrow().mutation_version.get();
+        if !pyrust_core::class_cache_stamp_matches(version, self.stamp.0, self.stamp.1) {
+            return None;
+        }
+        self.object.borrow().attrs.get_cloned(name)
+    }
+}
+
+/// `receiver.<name>` for a field that `__init__` / `__set_name__` keep in the
+/// instance `__dict__` (`func`, `attrname`); see [`PlainFields`].
+fn cached_property_field(
     interp: &mut Interpreter,
-    instance: &Value,
-    attrname: &Value,
-) -> Result<PyError> {
+    receiver: &Value,
+    plain: Option<&PlainFields>,
+    name: &str,
+) -> Result<Value> {
+    if let Some(value) = plain.and_then(|plain| plain.read(name)) {
+        return Ok(value);
+    }
+    interp.get_attr(receiver, name)
+}
+
+/// The `(self, instance)` arguments of `cached_property.__get__(self,
+/// instance, owner=None)`.  The all-positional shape the descriptor protocol
+/// passes skips the general binder.
+fn cached_property_get_args(args: &[ExpandedCallArg]) -> Result<(Value, Value)> {
+    const QUALNAME: &str = "cached_property.__get__";
+    if let [receiver, instance] | [receiver, instance, _] = args
+        && args.iter().all(|arg| arg.name.is_none())
+    {
+        return Ok((receiver.value.clone(), instance.value.clone()));
+    }
+    let receiver = cached_property_receiver(args, QUALNAME)?;
+    let bound = bind_python_method_args(args, QUALNAME, &["instance", "owner"], 1)?;
+    Ok((receiver, bound[0].clone().unwrap_or_else(Value::none)))
+}
+
+/// Where `cached_property.__get__` caches: the value of `instance.__dict__`.
+enum CachedPropertyStore {
+    /// A plain instance's own attribute storage: its `__dict__` was never
+    /// replaced and its class does not intercept attribute reads, so reading
+    /// and writing the store runs no Python code.
+    Own(Rc<RefCell<PyInstance>>),
+    /// Any other `__dict__` object, driven through `get` / `__setitem__`.
+    Mapping(Value),
+}
+
+/// `instance` when `instance.__dict__` is its own attribute storage.
+fn cached_property_own_store(instance: &Value) -> Option<Rc<RefCell<PyInstance>>> {
+    let ValueKind::PyInstance(holder) = instance.kind() else {
+        return None;
+    };
+    let object = holder.borrow();
+    (object.attrs.dict_ref().is_none()
+        && !crate::interpreter::class_suppresses_instance_dict(&object.class)
+        && !crate::interpreter::class_has_custom_getattribute(&object.class))
+    .then(|| Rc::clone(holder))
+}
+
+/// Call `callable(*args)` positionally.
+fn cached_property_call<const N: usize>(
+    interp: &mut Interpreter,
+    callable: Value,
+    args: [&Value; N],
+) -> Result<Value> {
+    let args = args.map(|value| ExpandedCallArg {
+        name: None,
+        value: value.clone(),
+    });
+    interp.call_function_expanded(callable, &args)
+}
+
+/// `type(instance).__name__!r`, for the caching errors.
+fn cached_property_type_repr(interp: &mut Interpreter, instance: &Value) -> Result<String> {
     let type_name = crate::interpreter::value_type_name_str(instance).to_string();
-    let type_repr = crate::interpreter::render_value_repr(interp, &Value::string(type_name))?;
-    let attr_repr = crate::interpreter::render_value_repr(interp, attrname)?;
-    Ok(PyError::named(
-        "TypeError",
-        format!("No '__dict__' attribute on {type_repr} instance to cache {attr_repr} property."),
-    ))
+    crate::interpreter::render_value_repr(interp, &Value::string(type_name))
 }
 
 /// `cached_property.__get__(self, instance, owner=None)`.
+///
+/// This follows CPython 3.12's Python source read for read: `self.attrname`
+/// is looked up for the `None` check, for `cache.get` and again for the
+/// store (and for each error message), and `self.func` once on a miss.
 fn cached_property_get(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    const QUALNAME: &str = "cached_property.__get__";
-    let receiver = cached_property_receiver(args, QUALNAME)?;
-    let bound = bind_python_method_args(args, QUALNAME, &["instance", "owner"], 1)?;
-    let instance = bound[0].clone().unwrap_or_else(Value::none);
+    let (receiver, instance) = cached_property_get_args(args)?;
     if instance.is_none() {
         return Ok(receiver);
     }
-    let attrname = interp.get_attr(&receiver, "attrname")?;
-    if attrname.is_none() {
+    let plain = PlainFields::of(&receiver);
+    let plain = plain.as_ref();
+    if cached_property_field(interp, &receiver, plain, "attrname")?.is_none() {
         return Err(PyError::named(
             "TypeError",
             "Cannot use cached_property instance without calling __set_name__ on it.",
         ));
     }
-    // Fast lane: a plain instance whose `__dict__` is its own attribute store.
-    if let (ValueKind::PyInstance(holder), Some(key)) = (instance.kind(), attrname.as_str()) {
-        let holder = Rc::clone(holder);
-        let class = Rc::clone(&holder.borrow().class);
-        if crate::interpreter::class_suppresses_instance_dict(&class) {
-            return Err(cached_property_no_dict(interp, &instance, &attrname)?);
-        }
-        if holder.borrow().attrs.dict_ref().is_none() {
-            if let Some(cached) = holder.borrow().attrs.get(key).cloned() {
-                return Ok(cached);
+    // `cache = instance.__dict__`
+    let store = match cached_property_own_store(&instance) {
+        Some(holder) => CachedPropertyStore::Own(holder),
+        None => match interp.get_attr(&instance, "__dict__") {
+            Ok(cache) => CachedPropertyStore::Mapping(cache),
+            Err(error) if error.class_name_is("AttributeError") => {
+                let type_repr = cached_property_type_repr(interp, &instance)?;
+                let attrname = cached_property_field(interp, &receiver, plain, "attrname")?;
+                let attr_repr = crate::interpreter::render_value_repr(interp, &attrname)?;
+                return Err(PyError::named(
+                    "TypeError",
+                    format!(
+                        "No '__dict__' attribute on {type_repr} instance to cache {attr_repr} property."
+                    ),
+                ));
             }
-            let func = interp.get_attr(&receiver, "func")?;
-            let value = interp.call_function_expanded(
-                func,
-                &[ExpandedCallArg {
-                    name: None,
-                    value: instance.clone(),
-                }],
-            )?;
-            holder.borrow_mut().attrs.insert(key, value.clone());
-            return Ok(value);
-        }
-    }
-    // General case: `cache = instance.__dict__`, then `cache.get` /
-    // `cache[attrname] = val`, exactly like the Python source.
-    let cache = match interp.get_attr(&instance, "__dict__") {
-        Ok(cache) => cache,
-        Err(error) if error.class_name_is("AttributeError") => {
-            return Err(cached_property_no_dict(interp, &instance, &attrname)?);
-        }
-        Err(error) => return Err(error),
+            Err(error) => return Err(error),
+        },
     };
-    let not_found = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: object_class_singleton(),
-        attrs: InstanceAttrs::new(),
-    })));
-    let getter = interp.get_attr(&cache, "get")?;
-    let cached = interp.call_function_expanded(
-        getter,
-        &[
-            ExpandedCallArg {
-                name: None,
-                value: attrname.clone(),
-            },
-            ExpandedCallArg {
-                name: None,
-                value: not_found.clone(),
-            },
-        ],
-    )?;
-    if !crate::interpreter::values_are_identical(&cached, &not_found) {
+    // `val = cache.get(self.attrname, _NOT_FOUND)`
+    let attrname = cached_property_field(interp, &receiver, plain, "attrname")?;
+    let cached = match &store {
+        // The own storage only ever holds `str` keys.
+        CachedPropertyStore::Own(holder) => attrname
+            .as_str()
+            .and_then(|key| holder.borrow().attrs.get_cloned(key)),
+        CachedPropertyStore::Mapping(cache) => {
+            let not_found = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+                class: object_class_singleton(),
+                attrs: InstanceAttrs::new(),
+            })));
+            let getter = interp.get_attr(cache, "get")?;
+            let value = cached_property_call(interp, getter, [&attrname, &not_found])?;
+            (!crate::interpreter::values_are_identical(&value, &not_found)).then_some(value)
+        }
+    };
+    if let Some(cached) = cached {
         return Ok(cached);
     }
-    let func = interp.get_attr(&receiver, "func")?;
-    let value = interp.call_function_expanded(
-        func,
-        &[ExpandedCallArg {
-            name: None,
-            value: instance.clone(),
-        }],
-    )?;
+    // `val = self.func(instance)`
+    let func = cached_property_field(interp, &receiver, plain, "func")?;
+    let value = cached_property_call(interp, func, [&instance])?;
+    // `cache[self.attrname] = val`
+    let attrname = cached_property_field(interp, &receiver, plain, "attrname")?;
+    let cache = match store {
+        CachedPropertyStore::Own(holder) => {
+            if let Some(key) = attrname.as_str() {
+                holder.borrow_mut().attrs.insert(key, value.clone());
+                return Ok(value);
+            }
+            // A non-`str` name goes through the `__dict__` mapping itself.
+            interp.get_attr(&instance, "__dict__")?
+        }
+        CachedPropertyStore::Mapping(cache) => cache,
+    };
     let setter = interp.get_attr(&cache, "__setitem__")?;
-    match interp.call_function_expanded(
-        setter,
-        &[
-            ExpandedCallArg {
-                name: None,
-                value: attrname.clone(),
-            },
-            ExpandedCallArg {
-                name: None,
-                value: value.clone(),
-            },
-        ],
-    ) {
+    match cached_property_call(interp, setter, [&attrname, &value]) {
         Ok(_) => Ok(value),
         Err(error) if error.class_name_is("TypeError") => {
-            let type_name = crate::interpreter::value_type_name_str(&instance).to_string();
-            let type_repr =
-                crate::interpreter::render_value_repr(interp, &Value::string(type_name))?;
+            let type_repr = cached_property_type_repr(interp, &instance)?;
+            let attrname = cached_property_field(interp, &receiver, plain, "attrname")?;
             let attr_repr = crate::interpreter::render_value_repr(interp, &attrname)?;
             Err(PyError::named(
                 "TypeError",

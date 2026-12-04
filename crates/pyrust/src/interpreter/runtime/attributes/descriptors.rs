@@ -23,8 +23,8 @@ pub(super) fn is_data_descriptor(val: &Value) -> bool {
     }
     if let ValueKind::PyInstance(inst) = val.kind() {
         let class = Rc::clone(&inst.borrow().class);
-        return lookup_class_attr(&class, "__set__").is_some()
-            || lookup_class_attr(&class, "__delete__").is_some();
+        return class_slot_answer(&class, ClassSlotQuestion::Set)
+            || class_slot_answer(&class, ClassSlotQuestion::Delete);
     }
     false
 }
@@ -40,15 +40,30 @@ pub(super) fn is_data_descriptor(val: &Value) -> bool {
 /// descriptor (`property`, `__slots__` member descriptors, ...) implements
 /// `__get__`, so only user `PyInstance` descriptors need the extra probe.
 pub(super) fn is_data_descriptor_with_get(val: &Value) -> bool {
-    if !is_data_descriptor(val) {
-        return false;
-    }
+    is_data_descriptor(val) && descriptor_defines_get(val, true)
+}
+
+/// Whether `val`'s type defines `__get__`, given its already-computed
+/// [`is_data_descriptor`] answer `is_data`.
+///
+/// Every builtin data descriptor (`property`, `__slots__` members, ...)
+/// implements `__get__`.  Among the remaining values only a user `PyInstance`
+/// (whose class is probed) and the one-argument `super(cls)` can: an unbound
+/// super object's type defines `tp_descr_get` but no `__set__`/`__delete__`,
+/// so stored as a class attribute it binds to the instance on access (#2704)
+/// and must flow through the generic descriptor protocol.
+///
+/// Splitting this from [`is_data_descriptor`] lets the instance lookup
+/// classify a class attribute once for both the data-descriptor step and the
+/// non-data step, instead of repeating the `__set__` / `__delete__` MRO walks.
+pub(super) fn descriptor_defines_get(val: &Value, is_data: bool) -> bool {
     match val.kind() {
         ValueKind::PyInstance(inst) => {
             let class = Rc::clone(&inst.borrow().class);
-            lookup_class_attr(&class, "__get__").is_some()
+            class_slot_answer(&class, ClassSlotQuestion::Get)
         }
-        _ => true,
+        ValueKind::SuperProxyUnbound { .. } => true,
+        _ => is_data,
     }
 }
 
@@ -57,21 +72,9 @@ pub(super) fn is_data_descriptor_with_get(val: &Value) -> bool {
 /// checked after instance `__dict__` in CPython's lookup order
 /// (`functools.cached_property` is one).
 fn is_non_data_descriptor(val: &Value) -> bool {
-    // The one-argument `super(cls)` is an unbound super object whose type
-    // defines `tp_descr_get` but no `__set__`/`__delete__` — a non-data
-    // descriptor.  Stored as a class attribute, it binds to the instance on
-    // access (#2704), so it must flow through the generic descriptor protocol
-    // rather than only via an explicit `__get__` call.
-    if matches!(val.kind(), ValueKind::SuperProxyUnbound { .. }) {
-        return true;
-    }
-    if let ValueKind::PyInstance(inst) = val.kind() {
-        let class = Rc::clone(&inst.borrow().class);
-        return lookup_class_attr(&class, "__get__").is_some()
-            && lookup_class_attr(&class, "__set__").is_none()
-            && lookup_class_attr(&class, "__delete__").is_none();
-    }
-    false
+    // `__get__` first: a plain object stored on a class answers after one
+    // MRO miss instead of probing `__set__` / `__delete__` as well.
+    descriptor_defines_get(val, false) && !is_data_descriptor(val)
 }
 
 /// Call `descriptor.__get__(instance, owner)` and return the result.

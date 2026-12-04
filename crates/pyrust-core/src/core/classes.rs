@@ -223,6 +223,13 @@ pub struct PyClass {
     /// every instance drop when the class defines no `__del__`, while staying
     /// invalidated across any class or ancestor attribute mutation.
     pub del_slot_cache: Cell<Option<(u64, u64, bool)>>,
+    /// Cached `(mutation_version, class_epoch, bits)` stamp for the
+    /// descriptor-slot questions every slow-path attribute read asks about a
+    /// class: whether `__get__` / `__set__` / `__delete__` resolve along its
+    /// MRO and whether its `__getattribute__` is custom (issue #3816).  The
+    /// bits are opaque here: the interpreter packs one answer bit plus one
+    /// "known" bit per question and fills them lazily under the stamp.
+    pub descriptor_slots_cache: Cell<Option<(u64, u64, u8)>>,
     /// Cached `(mutation_version, class_epoch, classification bits)` stamp for
     /// the interpreter's built-in-exception classification of this class
     /// (issue #3426).  The bits are opaque here: the interpreter derives them
@@ -298,6 +305,7 @@ impl Default for PyClass {
             slots: None,
             construction_cache: RefCell::new(None),
             del_slot_cache: Cell::new(None),
+            descriptor_slots_cache: Cell::new(None),
             exception_kinds_cache: Cell::new(None),
             new_slot_wrapped: Cell::new(false),
             override_repr: None,

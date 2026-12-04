@@ -18,6 +18,92 @@ pub(crate) fn is_custom_getattribute(value: &Value) -> bool {
     }
 }
 
+/// One question cached in `PyClass::descriptor_slots_cache`: does a special
+/// method resolve along the class's MRO (issue #3816)?
+#[derive(Clone, Copy)]
+pub(crate) enum ClassSlotQuestion {
+    /// `__get__` resolves.
+    Get = 1,
+    /// `__set__` resolves.
+    Set = 1 << 1,
+    /// `__delete__` resolves.
+    Delete = 1 << 2,
+    /// `__getattribute__` resolves to an override ([`is_custom_getattribute`]).
+    CustomGetattribute = 1 << 3,
+}
+
+/// Answer `question` for `class`, cached on the class.
+///
+/// Descriptor classification and the custom-`__getattribute__` gate run on
+/// every slow-path attribute read, and each answer is an MRO walk that hashes
+/// the name once per class.  The answers are kept in
+/// `PyClass::descriptor_slots_cache` under the class's `(mutation_version,
+/// class epoch)` stamp, like the `__del__` gate: every class attribute write
+/// bumps the written class's version and the global epoch, so a matching stamp
+/// proves no class along the MRO changed.  Each question is filled lazily (the
+/// high nibble marks answered questions), so a stale stamp costs exactly the
+/// one walk the uncached check did.
+#[inline]
+pub(crate) fn class_slot_answer(class: &Rc<RefCell<PyClass>>, question: ClassSlotQuestion) -> bool {
+    let flag = question as u8;
+    let (known, stamp) = {
+        let borrowed = class.borrow();
+        let version = borrowed.mutation_version.get();
+        let known = match borrowed.descriptor_slots_cache.get() {
+            Some((cached_version, cached_epoch, bits))
+                if pyrust_core::class_cache_stamp_matches(
+                    version,
+                    cached_version,
+                    cached_epoch,
+                ) =>
+            {
+                if bits & (flag << 4) != 0 {
+                    return bits & flag != 0;
+                }
+                bits
+            }
+            _ => 0,
+        };
+        (known, pyrust_core::class_cache_stamp(version))
+    };
+    class_slot_answer_slow(class, question, known, stamp)
+}
+
+#[cold]
+#[inline(never)]
+fn class_slot_answer_slow(
+    class: &Rc<RefCell<PyClass>>,
+    question: ClassSlotQuestion,
+    known: u8,
+    stamp: Option<(u64, u64)>,
+) -> bool {
+    // The walk runs no Python code, so `stamp` is still the one the answer is
+    // derived under.
+    let answer = match question {
+        ClassSlotQuestion::Get => lookup_class_attr(class, "__get__").is_some(),
+        ClassSlotQuestion::Set => lookup_class_attr(class, "__set__").is_some(),
+        ClassSlotQuestion::Delete => lookup_class_attr(class, "__delete__").is_some(),
+        ClassSlotQuestion::CustomGetattribute => lookup_class_attr(class, "__getattribute__")
+            .is_some_and(|value| is_custom_getattribute(&value)),
+    };
+    if let Some((version, epoch)) = stamp {
+        let flag = question as u8;
+        let bits = known | (flag << 4) | if answer { flag } else { 0 };
+        class
+            .borrow()
+            .descriptor_slots_cache
+            .set(Some((version, epoch, bits)));
+    }
+    answer
+}
+
+/// Whether `class`'s `__getattribute__` replaces `object`'s default, cached
+/// on the class ([`class_slot_answer`]).
+#[inline]
+pub(crate) fn class_has_custom_getattribute(class: &Rc<RefCell<PyClass>>) -> bool {
+    class_slot_answer(class, ClassSlotQuestion::CustomGetattribute)
+}
+
 /// The native methods a descriptor type's class dictionary binds after
 /// `__new__`, in CPython 3.12's `vars(type)` order (issue #3816).
 const fn descriptor_type_methods(kind: BuiltinTypeClass) -> &'static [&'static str] {

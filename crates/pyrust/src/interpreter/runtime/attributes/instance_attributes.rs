@@ -139,12 +139,18 @@ impl Interpreter {
         // defined) rather than propagating immediately — only
         // non-AttributeError exceptions propagate without __getattr__.
         let class = { Rc::clone(&instance.borrow().class) };
-        if let Some(class_val) = lookup_class_attr(&class, name)
-            && is_data_descriptor_with_get(&class_val)
+        // The class attribute and its data-descriptor classification are
+        // resolved once and reused by Step 3: nothing between the two steps
+        // runs Python code, so the class cannot change in between.
+        let class_attr = lookup_class_attr(&class, name);
+        let class_attr_is_data = class_attr.as_ref().is_some_and(is_data_descriptor);
+        if class_attr_is_data
+            && let Some(class_val) = class_attr.as_ref()
+            && descriptor_defines_get(class_val, true)
         {
             let desc_result = call_descriptor_get(
                 self,
-                &class_val,
+                class_val,
                 Value::py_instance(Rc::clone(&instance)),
                 Value::py_class(Rc::clone(&class)),
                 name,
@@ -217,10 +223,10 @@ impl Interpreter {
         // included) have __get__ but NOT __set__/__delete__ and fire here;
         // regular UserFunction / BuiltinFunction attrs bind to the
         // instance as before.
-        if let Some(value) = lookup_class_attr(&class, name) {
+        if let Some(value) = class_attr {
             // General non-data descriptor: has __get__ but no __set__/__delete__.
             // Same AttributeError fallthrough to __getattr__ applies.
-            if is_non_data_descriptor(&value) {
+            if !class_attr_is_data && descriptor_defines_get(&value, false) {
                 let desc_result = call_descriptor_get(
                     self,
                     &value,

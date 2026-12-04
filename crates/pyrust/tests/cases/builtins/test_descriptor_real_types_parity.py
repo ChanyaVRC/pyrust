@@ -397,3 +397,80 @@ d.total = 99
 print(d.total)
 del d.total
 print(d.total)
+
+# `__get__` reads `self.attrname` / `self.func` exactly like the Python source.
+reads = []
+
+
+class LoudCP(functools.cached_property):
+    def __getattribute__(self, name):
+        if name in ("func", "attrname"):
+            reads.append(name)
+        return super().__getattribute__(name)
+
+
+class E:
+    @LoudCP
+    def v(self):
+        return 5
+
+
+e = E()
+reads.clear()
+print(e.v, reads)
+reads.clear()
+print(e.v, reads)
+
+
+# An owner whose `__getattribute__` intercepts `__dict__` is honoured.
+class Guarded:
+    def __getattribute__(self, name):
+        if name == "__dict__":
+            reads.append("instance.__dict__")
+        return super().__getattribute__(name)
+
+    @functools.cached_property
+    def w(self):
+        return 6
+
+
+g = Guarded()
+reads.clear()
+first, second = g.w, g.w
+print(first, second, reads)
+
+
+# A class attribute added later (even mid-`__get__`) takes over `self.attrname`.
+class Retarget(functools.cached_property):
+    pass
+
+
+class H:
+    @Retarget
+    def r(self):
+        return 8
+
+
+h1 = H()
+print(h1.r, vars(h1))
+Retarget.attrname = property(lambda self: "elsewhere")
+h2 = H()
+print(h2.r, vars(h2))
+del Retarget.attrname
+
+
+class Flip(functools.cached_property):
+    pass
+
+
+class K:
+    @Flip
+    def k(self):
+        Flip.attrname = property(lambda self: "flipped")
+        return 9
+
+
+kk = K()
+print(kk.k, vars(kk))
+del Flip.attrname
+print(K().k, K.k.attrname)
