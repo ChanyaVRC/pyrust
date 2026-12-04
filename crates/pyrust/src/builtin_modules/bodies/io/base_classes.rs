@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 
+use super::classes::{self, IoClass};
 use super::iobase::{Base, register_base_class};
 use crate::interpreter::Interpreter;
 use crate::value::{PySet, Value, ValueKind};
@@ -166,6 +167,48 @@ pub(super) fn prepare_module(interp: &mut Interpreter, module: &Value) {
                 .attrs
                 .insert("__module__".to_string(), Value::string("_io"));
         }
+    }
+    // The concrete C classes (`FileIO`, the buffered classes, `TextIOWrapper`,
+    // `IncrementalNewlineDecoder`): registered for the native fast paths,
+    // named `_io.X`, and their getsets / members are properties whose
+    // deletion goes through the setter (which rejects it as CPython does).
+    for kind in IoClass::ALL {
+        let class = module_rc.borrow().attrs.get(kind.name()).cloned();
+        let Some(class) = class else {
+            continue;
+        };
+        let ValueKind::PyClass(class) = class.kind() else {
+            continue;
+        };
+        {
+            let mut class = class.borrow_mut();
+            class.error_name = Some(kind.tp_name());
+            class
+                .attrs
+                .insert("__module__".to_string(), Value::string("_io"));
+            let rebuilt: Vec<(String, Value)> = class
+                .attrs
+                .iter()
+                .filter_map(|(name, value)| {
+                    let (fget, fset, _, _) = pyrust_builtins::property::as_property(value)?;
+                    Some((
+                        name.to_string(),
+                        pyrust_builtins::property::property(
+                            (*fget).clone(),
+                            (*fset).clone(),
+                            (*fset).clone(),
+                        ),
+                    ))
+                })
+                .collect();
+            for (name, property) in rebuilt {
+                class.attrs.insert(name, property);
+            }
+            class.bump_mutation_version();
+        }
+        // Registered as built: the fast paths that assume the class's own
+        // methods check it has not been modified since.
+        classes::register(kind, class);
     }
     if let Ok(builtins) = interp.load_module("builtins")
         && let Ok(open) = interp.get_attr(&builtins, "open")

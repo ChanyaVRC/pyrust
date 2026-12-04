@@ -213,6 +213,7 @@ pyrust_module! {
         #[default(true.into())] closefd: PyBool,
     ) -> Result<Value> {
         fd_ops::fdopen(
+            _interp,
             fd.expect_i64(FN_NAME, "fd")?,
             &mode,
             buffering.expect_i64(FN_NAME, "buffering")?,

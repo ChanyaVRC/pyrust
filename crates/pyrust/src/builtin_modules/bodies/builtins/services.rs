@@ -281,25 +281,35 @@ pyrust_module! {
         if let Some(file_val) = file {
             // CPython calls file.write() once per item separated by sep,
             // then calls file.write(end), then file.flush() if flush=True.
-            let write_fn = _interp.get_attr(&file_val, "write")?;
+            // A file object from `open()` has a native `write` that is called
+            // directly instead of through a bound method.
+            let native_write = crate::builtin_modules::io::open::native_write(&file_val);
+            let write_fn = match native_write {
+                Some(_) => None,
+                None => Some(_interp.get_attr(&file_val, "write")?),
+            };
+            let write = |interp: &mut crate::interpreter::Interpreter, text: Value| -> crate::error::Result<Value> {
+                if let Some(native_write) = native_write {
+                    return native_write(
+                        interp,
+                        &[
+                            ExpandedCallArg { name: None, value: file_val.clone() },
+                            ExpandedCallArg { name: None, value: text },
+                        ],
+                    );
+                }
+                let write_fn = write_fn.clone().unwrap_or_else(Value::none);
+                interp.call_function_expanded(write_fn, &[ExpandedCallArg { name: None, value: text }])
+            };
             let sep = print_options.sep;
             let end = print_options.end;
             for (i, text) in rendered.into_iter().enumerate() {
                 if i > 0 {
-                    _interp.call_function_expanded(
-                        write_fn.clone(),
-                        &[ExpandedCallArg { name: None, value: Value::string(sep.clone()) }],
-                    )?;
+                    write(_interp, Value::string(&sep))?;
                 }
-                _interp.call_function_expanded(
-                    write_fn.clone(),
-                    &[ExpandedCallArg { name: None, value: Value::string(text) }],
-                )?;
+                write(_interp, Value::string(text))?;
             }
-            _interp.call_function_expanded(
-                write_fn,
-                &[ExpandedCallArg { name: None, value: Value::string(end) }],
-            )?;
+            write(_interp, Value::string(end))?;
             if print_options.flush {
                 let flush_fn = _interp.get_attr(&file_val, "flush")?;
                 _interp.call_function_expanded(flush_fn, &[])?;
@@ -362,166 +372,19 @@ pyrust_module! {
         // false value.  Keeping the bound value as PyValue (rather than
         // Option<PyValue>) preserves that omitted-vs-None distinction.
         let closefd_bool = _interp.truthy_value(&closefd.0)?;
-        let opts = pyrust_builtins::file::FileOpenOptions {
-            mode: &mode,
-            buffering: buffering_i64,
-            encoding: encoding.as_deref(),
-            errors: errors.as_deref(),
-            newline: newline.as_deref(),
-            closefd: closefd_bool,
-        };
-        let active_opener = opener.map(|v| v.0).filter(|v| !v.is_none());
-        if let Some(opener_fn) = active_opener {
-            if matches!(file.0.kind(), ValueKind::Int(_) | ValueKind::Bool(_)) {
-                return Err(PyError::named(
-                    "ValueError",
-                    "Cannot use opener with file descriptor".to_string(),
-                ));
-            }
-            let path_arg = match file.0.kind() {
-                ValueKind::Str(_) | ValueKind::Bytes(_) => file.0.clone(),
-                _ => {
-                    if let Ok(method) = _interp.get_attr(&file.0, "__fspath__") {
-                        let result = _interp.call_function_expanded(method, &[])?;
-                        match result.kind() {
-                            ValueKind::Str(_) | ValueKind::Bytes(_) => result.clone(),
-                            _ => {
-                                return Err(PyError::named(
-                                    "TypeError",
-                                    format!(
-                                        "expected {}.__fspath__() to return str or bytes, not {}",
-                                        pyrust_core::py_value_display_name(&file.0),
-                                        pyrust_core::py_value_display_name(&result),
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(PyError::named(
-                            "TypeError",
-                            format!(
-                                "expected str, bytes or os.PathLike object, not {}",
-                                pyrust_core::builtin_type_name(&file.0),
-                            ),
-                        ));
-                    }
-                }
-            };
-            // Compute platform-native `os.O_*` flags from `mode`.
-            use crate::builtin_modules::os::{
-                O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-            };
-            let has_plus = mode.contains('+');
-            let access = if has_plus { O_RDWR } else { O_WRONLY };
-            let flags: i64 = if mode.contains('w') {
-                access | O_CREAT | O_TRUNC
-            } else if mode.contains('x') {
-                access | O_CREAT | O_EXCL
-            } else if mode.contains('a') {
-                access | O_CREAT | O_APPEND
-            } else if has_plus {
-                O_RDWR
-            } else {
-                O_RDONLY
-            };
-            let fd_val = _interp.call_function_expanded(
-                opener_fn,
-                &[
-                    ExpandedCallArg {
-                        name: None,
-                        value: path_arg,
-                    },
-                    ExpandedCallArg {
-                        name: None,
-                        value: Value::int(flags),
-                    },
-                ],
-            )?;
-            let fd = match fd_val.kind() {
-                ValueKind::Int(n) => n,
-                ValueKind::Bool(b) => i64::from(b),
-                _ => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        "expected integer from opener".to_string(),
-                    ));
-                }
-            };
-            if fd < 0 {
-                return Err(PyError::named("ValueError", format!("opener returned {fd}")));
-            }
-            let os_file = crate::builtin_modules::os::clone_fd(fd)
-                .map_err(|e| PyError::from_io_error(&e, None))?;
-            return pyrust_builtins::file::open_fd(
-                fd,
-                os_file,
-                crate::builtin_modules::os::close_fd_raw,
-                opts,
-            );
-        }
-        match file.0.kind() {
-            ValueKind::Int(fd) => {
-                if fd < 0 {
-                    return Err(PyError::named(
-                        "ValueError",
-                        "negative file descriptor".to_string(),
-                    ));
-                }
-                let os_file = crate::builtin_modules::os::clone_fd(fd)
-                    .map_err(|e| PyError::from_io_error(&e, None))?;
-                pyrust_builtins::file::open_fd(
-                    fd,
-                    os_file,
-                    crate::builtin_modules::os::close_fd_raw,
-                    opts,
-                )
-            }
-            ValueKind::Bool(b) => {
-                let fd = i64::from(b);
-                let os_file = crate::builtin_modules::os::clone_fd(fd)
-                    .map_err(|e| PyError::from_io_error(&e, None))?;
-                pyrust_builtins::file::open_fd(
-                    fd,
-                    os_file,
-                    crate::builtin_modules::os::close_fd_raw,
-                    opts,
-                )
-            }
-            ValueKind::Str(path) => pyrust_builtins::file::open_with_options(path, opts),
-            ValueKind::Bytes(bytes) => {
-                let path = String::from_utf8_lossy(bytes);
-                pyrust_builtins::file::open_with_options(&path, opts)
-            }
-            _ => {
-                // Support os.PathLike objects (e.g. pathlib.Path) via __fspath__().
-                let resolved = if let Ok(method) = _interp.get_attr(&file.0, "__fspath__") {
-                    let result = _interp.call_function_expanded(method, &[])?;
-                    match result.kind() {
-                        ValueKind::Str(s) => s.to_string(),
-                        ValueKind::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        _ => {
-                            return Err(PyError::named(
-                                "TypeError",
-                                format!(
-                                    "expected {}.__fspath__() to return str or bytes, not {}",
-                                    pyrust_core::py_value_display_name(&file.0),
-                                    pyrust_core::py_value_display_name(&result),
-                                ),
-                            ));
-                        }
-                    }
-                } else {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "expected str, bytes or os.PathLike object, not {}",
-                            pyrust_core::builtin_type_name(&file.0),
-                        ),
-                    ));
-                };
-                pyrust_builtins::file::open_with_options(&resolved, opts)
-            }
-        }
+        crate::builtin_modules::io::open::open(
+            _interp,
+            crate::builtin_modules::io::open::OpenArgs {
+                file: file.0,
+                mode: &mode,
+                buffering: buffering_i64,
+                encoding: encoding.as_deref(),
+                errors: errors.as_deref(),
+                newline: newline.as_deref(),
+                closefd: closefd_bool,
+                opener: opener.map_or_else(Value::none, |v| v.0),
+            },
+        )
     }
 
     /// CPython: format(value[, format_spec]).

@@ -828,6 +828,53 @@ fn xoptions_dev_int_max_str_digits_pycache_utf8() {
     assert!(stderr_str(&bad_limit).contains("int_max_str_digits"));
 }
 
+/// `-X warn_default_encoding`: `io.text_encoding(None)`, `open()` in text mode
+/// and `io.TextIOWrapper()` without an `encoding` warn with `EncodingWarning`
+/// (#3791); `-X utf8` makes the default `utf-8`.
+#[test]
+fn x_warn_default_encoding_warns_for_text_io_without_encoding() {
+    let script = concat!(
+        "import io, os, tempfile, warnings\n",
+        "d = tempfile.mkdtemp()\n",
+        "p = os.path.join(d, 'x.txt')\n",
+        "def f():\n",
+        "    return io.text_encoding(None)\n",
+        "with warnings.catch_warnings(record=True) as w:\n",
+        "    warnings.simplefilter('always')\n",
+        "    print(f(), io.text_encoding('latin-1'))\n",
+        "    with open(p, 'w') as a:\n",
+        "        print(a.encoding)\n",
+        "    with open(p, 'w', encoding='ascii') as a:\n",
+        "        pass\n",
+        "    print(io.TextIOWrapper(io.BytesIO()).encoding)\n",
+        "    io.TextIOWrapper(io.BytesIO(), encoding='ascii')\n",
+        "os.remove(p)\n",
+        "os.rmdir(d)\n",
+        "for x in w:\n",
+        "    print(x.category.__name__, x.message, x.lineno)\n",
+    );
+    let out = run_cli_with_env(
+        None,
+        &["-X", "warn_default_encoding", "-X", "utf8", "-c", script],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    assert_eq!(
+        stdout_str(&out),
+        "utf-8 latin-1\n\
+         utf-8\n\
+         utf-8\n\
+         EncodingWarning 'encoding' argument not specified 8\n\
+         EncodingWarning 'encoding' argument not specified 9\n\
+         EncodingWarning 'encoding' argument not specified 13\n"
+    );
+
+    // Without the flag nothing warns.
+    let quiet = run_cli_with_env(None, &["-X", "utf8", "-c", script], &[]);
+    assert!(quiet.status.success(), "{}", stderr_str(&quiet));
+    assert_eq!(stdout_str(&quiet), "utf-8 latin-1\nutf-8\nutf-8\n");
+}
+
 #[test]
 fn flags_bytes_warning_verbose_skip_first_line_quiet_inspect_help_and_pyc() {
     // -bb raises BytesWarning on str(b'abc').

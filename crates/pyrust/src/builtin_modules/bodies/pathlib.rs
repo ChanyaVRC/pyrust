@@ -310,7 +310,7 @@ pyrust_module! {
 
     #[py_name = "Path.write_text"]
     fn path_write_text(args) -> Result<Value> {
-        filesystem::path_write_text(args, FN_NAME)
+        filesystem::path_write_text(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.read_bytes"]
@@ -325,7 +325,7 @@ pyrust_module! {
 
     #[py_name = "Path.open"]
     fn path_open(args) -> Result<Value> {
-        filesystem::path_open(args, FN_NAME)
+        filesystem::path_open(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.mkdir"]
