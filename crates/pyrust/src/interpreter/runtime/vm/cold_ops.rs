@@ -313,6 +313,15 @@ impl Interpreter {
         n: u32,
         num_locals: crate::bytecode::Reg,
     ) -> Result<Value> {
+        // Small tuples (#3822): build the inline `SmallTuple1/2/3` straight
+        // from the register window, without the intermediate `Vec`.
+        if (1..=3).contains(&n) {
+            let all: &[Value] = regs;
+            let window = &all[base as usize..(base + n) as usize];
+            if !window.iter().any(Value::is_unset) {
+                return Ok(Value::tuple_from_slice(window));
+            }
+        }
         let mut items = Vec::with_capacity(n as usize);
         for i in 0..n {
             items.push(vm_read(regs, base + i, num_locals)?);

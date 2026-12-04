@@ -105,9 +105,13 @@ pub(super) fn dict_reserve_hint(src: &Value, view_len: Option<usize>) -> usize {
 
 /// Build the already-formatted fragments of an f-string with one allocation.
 ///
-/// The compiler guarantees that every fragment is a string. Keeping the
-/// capacity scan and representation specialization here leaves the VM with
-/// register decoding and result placement only.
+/// The compiler guarantees that every fragment is a string. Fragments are
+/// borrowed straight from the register window (no per-fragment clone) and the
+/// result is filled in place via `Value::string_from_fill`, so the bytes are
+/// copied once and no intermediate `String` exists. A single fragment is
+/// returned as-is. Keeping the capacity scan and representation
+/// specialization here leaves the VM with register decoding and result
+/// placement only.
 #[inline]
 pub(super) fn build_string_fast(
     regs: &RegSlice,
@@ -116,18 +120,52 @@ pub(super) fn build_string_fast(
     num_locals: crate::bytecode::Reg,
 ) -> Result<Value> {
     let count = crate::bytecode::Reg::from(count);
-    let mut capacity = 0usize;
-    for offset in 0..count {
-        let value = vm_read(regs, base + offset, num_locals)?;
-        capacity += value.as_str().map(str::len).unwrap_or(0);
+    let start = base as usize;
+    let window: &[Value] = regs;
+    let fragments = &window[start..start + count as usize];
+    if count == 1 {
+        return vm_read(regs, base, num_locals);
     }
-
-    let mut output = String::with_capacity(capacity);
-    for offset in 0..count {
-        let value = vm_read(regs, base + offset, num_locals)?;
-        if let Some(fragment) = value.as_str() {
-            output.push_str(fragment);
+    let mut total = 0usize;
+    let mut ascii = Some(true);
+    for (offset, fragment) in fragments.iter().enumerate() {
+        let Some(text) = fragment.as_str() else {
+            // Unset register: the checked read reports the same error the
+            // previous implementation did. (A non-string fragment is a
+            // compiler bug and contributes no bytes, as before.)
+            vm_read(regs, base + offset as crate::bytecode::Reg, num_locals)?;
+            continue;
+        };
+        total += text.len();
+        ascii = match (ascii, fragment.str_is_ascii_known()) {
+            (Some(true), Some(true)) => Some(true),
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => None,
+        };
+    }
+    if total > u32::MAX as usize {
+        let mut output = String::with_capacity(total);
+        for fragment in fragments {
+            if let Some(text) = fragment.as_str() {
+                output.push_str(text);
+            }
         }
+        return Ok(Value::string(output));
     }
-    Ok(Value::string(output))
+    // SAFETY: every fragment is a validated `&str`; exactly `total` bytes are
+    // written, and `ascii` is the exact combination of the fragments' flags
+    // (`None` when any fragment's flag is not yet computed).
+    Ok(unsafe {
+        Value::string_from_fill(total, |buf| {
+            let dst = buf.as_mut_ptr();
+            let mut off = 0usize;
+            for fragment in fragments {
+                if let Some(text) = fragment.as_str() {
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), dst.add(off), text.len());
+                    off += text.len();
+                }
+            }
+            ascii
+        })
+    })
 }
