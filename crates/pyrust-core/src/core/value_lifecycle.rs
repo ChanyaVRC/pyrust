@@ -60,6 +60,8 @@ impl Clone for Value {
 
 // ── Drop ──────────────────────────────────────────────────────────────────────
 
+// NOTE: Keep `Value::bits_need_drop` below in exact lockstep with every arm
+// here that releases memory or decrements a refcount.
 impl Drop for Value {
     fn drop(&mut self) {
         match top16(self.0) {
@@ -161,6 +163,156 @@ impl Drop for Value {
                 }
             },
             _ => unreachable!(),
+        }
+    }
+}
+
+// ── Bulk register-window init & tag-filtered teardown (#3819) ────────────────
+
+#[cold]
+#[inline(never)]
+fn extend_unset_reserve(vec: &mut Vec<Value>, additional: usize) {
+    vec.reserve(additional);
+}
+
+/// Drop `first_heap` and then scan `(first_heap + 1)..end`, dropping every
+/// remaining heap-tagged slot in ascending index order.
+///
+/// If any destructor panics, `RemainingTailGuard` still drops all remaining
+/// heap slots in ascending index order, matching [`Vec::truncate`].
+///
+/// Keeping this as a single exit call out of [`Value::truncate_values`] means
+/// the hot tag-scan loop has zero calls inside its body (avoiding callee-saved
+/// register spills in `vm_tramp_return`) and makes at most one out-of-line call
+/// per frame teardown regardless of how many heap values a frame holds.
+///
+/// # Safety
+/// `first_heap < end`, `first_heap` satisfies `Value::bits_need_drop`, and
+/// every element in `first_heap..end` must be an initialized `Value`
+/// exclusively owned by this teardown (already detached from its owning `Vec`
+/// via `set_len`).
+#[inline(never)]
+unsafe fn drop_heap_tail(first_heap: *mut Value, end: *mut Value) {
+    struct RemainingTailGuard {
+        cur: *mut Value,
+        end: *mut Value,
+    }
+
+    impl Drop for RemainingTailGuard {
+        #[cold]
+        #[inline(never)]
+        fn drop(&mut self) {
+            while self.cur < self.end {
+                // SAFETY: `self.cur < self.end` points to an initialized tail
+                // element exclusively owned by this guard. Advancing `self.cur`
+                // before `drop_in_place` prevents double-drop if a nested drop
+                // panics.
+                unsafe {
+                    let s = self.cur;
+                    self.cur = self.cur.add(1);
+                    if Value::bits_need_drop((*s).0) {
+                        std::ptr::drop_in_place(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // SAFETY: `first_heap < end`, so `first_heap.add(1) <= end` and all
+    // elements in `first_heap..end` belong exclusively to this teardown.
+    let mut guard = RemainingTailGuard {
+        cur: unsafe { first_heap.add(1) },
+        end,
+    };
+    // SAFETY: `first_heap` is valid, aligned, initialized, and exclusively owned.
+    unsafe {
+        std::ptr::drop_in_place(first_heap);
+    }
+    while guard.cur < guard.end {
+        // SAFETY: `guard.cur < guard.end` points to an initialized tail element
+        // exclusively owned by this teardown. Advancing `guard.cur` before
+        // `drop_in_place` ensures an unwind skips `s` and drops only the
+        // remaining slots.
+        unsafe {
+            let s = guard.cur;
+            guard.cur = guard.cur.add(1);
+            if Value::bits_need_drop((*s).0) {
+                std::ptr::drop_in_place(s);
+            }
+        }
+    }
+    std::mem::forget(guard);
+}
+
+impl Value {
+    /// Returns `true` iff `bits` encodes a heap-allocated `Value` whose
+    /// [`Drop`] implementation actually releases memory or decrements a
+    /// refcount.
+    ///
+    /// MUST stay in exact lockstep with `impl Drop for Value` above:
+    /// - `top16 <= TAG_INT` (covers `UNSET_BITS`, `NOT_IMPLEMENTED_BITS`,
+    ///   `ELLIPSIS_BITS`, floats, `None`, `bool`, inline `i48` ints) -> `false`
+    /// - `TAG_STR` with `STR_INLINE_MARK` set (SSO inline string) -> `false`
+    /// - `TAG_STR` (heap Layout A/B), `TAG_TUPLE`, `TAG_LIST`, `TAG_OPAQUE`
+    ///   -> `true`
+    #[inline(always)]
+    fn bits_need_drop(bits: u64) -> bool {
+        bits >= TAG_STR_BITS && !(top16(bits) == TAG_STR && str_is_inline_bits(bits))
+    }
+
+    /// Append `n` `Value::unset()` slots to `vec` without per-slot `Clone`.
+    ///
+    /// When `vec` already has sufficient spare capacity (as guaranteed by the
+    /// VM trampoline gates), this avoids any allocation or `Clone` dispatch
+    /// and compiles to a branch-free fill over `spare_capacity_mut()[..n]`
+    /// followed by `set_len`.
+    #[inline(always)]
+    pub fn extend_unset(vec: &mut Vec<Value>, n: usize) {
+        let old_len = vec.len();
+        if vec.capacity() - old_len < n {
+            extend_unset_reserve(vec, n);
+        }
+        // SAFETY: the capacity check above guarantees `vec.capacity() - old_len >= n`,
+        // so `old_len..old_len + n` lies within `vec`'s allocated buffer.
+        // Writing `Value::from_bits(UNSET_BITS)` to every slot initializes all
+        // `n` elements before `set_len(old_len + n)`.
+        unsafe {
+            let dst = vec.as_mut_ptr().add(old_len);
+            for i in 0..n {
+                dst.add(i).write(Value::from_bits(UNSET_BITS));
+            }
+            vec.set_len(old_len + n);
+        }
+    }
+
+    /// Truncate `vec` to `base`, running [`Drop`] only on tail slots whose
+    /// NaN-box tag refers to a heap allocation.
+    ///
+    /// Shrinks `vec.len()` to `base` before dropping any tail slot so a panic
+    /// in a destructor can never double-drop elements, and drops remaining
+    /// heap tail slots in ascending index order via an unwind guard, matching
+    /// [`Vec::truncate`].
+    #[inline(always)]
+    pub fn truncate_values(vec: &mut Vec<Value>, base: usize) {
+        let old_len = vec.len();
+        if base >= old_len {
+            return;
+        }
+        // SAFETY: `base < old_len`, so `base..old_len` lies strictly inside
+        // `vec`'s initialized prefix. Setting `len = base` first detaches the
+        // tail from `vec`, preventing double-drop if a destructor panics.
+        unsafe {
+            let ptr = vec.as_mut_ptr();
+            vec.set_len(base);
+            let mut cur = ptr.add(base);
+            let end = ptr.add(old_len);
+            while cur < end {
+                if Self::bits_need_drop((*cur).0) {
+                    drop_heap_tail(cur, end);
+                    return;
+                }
+                cur = cur.add(1);
+            }
         }
     }
 }

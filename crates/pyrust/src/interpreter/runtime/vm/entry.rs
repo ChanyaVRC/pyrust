@@ -412,7 +412,7 @@ impl Interpreter {
             "tramp_arena imbalanced across run_bytecode_inner_impl"
         );
         if self.tramp_arena.len() > tramp_arena_entry_len {
-            self.tramp_arena.truncate(tramp_arena_entry_len);
+            Value::truncate_values(&mut self.tramp_arena, tramp_arena_entry_len);
         }
 
         // For `Yielded`, the `Yield` opcode already stripped the generator's
@@ -634,7 +634,7 @@ impl Interpreter {
                         st.iter_next_cache,
                     );
                 }
-                self.tramp_arena.truncate(*st.tramp_active_base);
+                Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
                 *st.tramp_active_base = saved.saved_base;
                 *st.cells = saved.saved_cells;
                 if let Some(saved_env) = saved.saved_env {
