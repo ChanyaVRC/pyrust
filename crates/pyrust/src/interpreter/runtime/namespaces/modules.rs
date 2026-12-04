@@ -1135,6 +1135,13 @@ impl Interpreter {
         Ok(Some(dirs))
     }
 
+    /// Return `true` when `name` is one of PyRust's built-in (native) modules,
+    /// so a class whose `__module__` it is was defined natively rather than
+    /// by user code.
+    pub(crate) fn is_native_module_name(name: &str) -> bool {
+        crate::builtin_modules::is_builtin_module(name)
+    }
+
     /// Return `true` when `err` is a `ModuleNotFoundError` for `expected_name`
     /// itself (not a missing transitive dependency) and `expected_name` is not
     /// explicitly halted via `sys.modules[expected_name] = None`.

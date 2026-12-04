@@ -138,21 +138,7 @@ impl Interpreter {
             if let Some(value) = class.borrow().attrs.get(name).cloned() {
                 return Ok(value);
             }
-            // These tags live only on the concrete interpreter-owned type.
-            // `is_exception_class` deliberately walks the base chain and would
-            // therefore misclassify every Python-defined Exception subclass
-            // (including copy.Error and dataclasses.FrozenInstanceError) as a
-            // built-in type, hiding its own `__module__` / `__doc__`.
-            let has_native_identity = {
-                let borrowed = class.borrow();
-                borrowed.canonical_tag.is_some() || borrowed.builtin_exception_name.is_some()
-            };
-            let has_builtin_type_metadata = has_native_identity
-                || Rc::ptr_eq(&class, &crate::interpreter::method_type_singleton())
-                || Rc::ptr_eq(&class, &crate::interpreter::function_type_singleton())
-                || Rc::ptr_eq(&class, &crate::interpreter::type_class_singleton())
-                || crate::interpreter::is_untagged_builtin_type_class(&class);
-            if has_builtin_type_metadata {
+            if class_has_builtin_type_metadata(&class) {
                 if name == "__module__" {
                     return Ok(Value::string("builtins"));
                 }
@@ -180,6 +166,11 @@ impl Interpreter {
                 Value::py_class(metaclass_of(&class)),
                 name,
             );
+        }
+        // `type.__text_signature__` is a getset (a data descriptor) on the
+        // metatype, so it shadows anything in the class's own MRO (#3796).
+        if name == "__text_signature__" {
+            return Ok(class_text_signature(&class).map_or_else(Value::none, Value::string));
         }
         // Issue #2291: the unhashable built-in types set `__hash__ = None` on
         // the *type* (CPython: `list.__hash__ is None`).  Accessing
@@ -443,4 +434,66 @@ impl Interpreter {
             }],
         ))
     }
+}
+
+/// Whether `class` is one of the interpreter-owned built-in types, whose
+/// `__module__` / `__doc__` / `__text_signature__` `type` supplies virtually.
+///
+/// These tags live only on the concrete interpreter-owned type.
+/// `is_exception_class` deliberately walks the base chain and would therefore
+/// misclassify every Python-defined Exception subclass (including copy.Error
+/// and dataclasses.FrozenInstanceError) as a built-in type, hiding its own
+/// `__module__` / `__doc__`.
+pub(crate) fn class_has_builtin_type_metadata(class: &Rc<RefCell<PyClass>>) -> bool {
+    let has_native_identity = {
+        let borrowed = class.borrow();
+        borrowed.canonical_tag.is_some() || borrowed.builtin_exception_name.is_some()
+    };
+    has_native_identity
+        || Rc::ptr_eq(class, &crate::interpreter::method_type_singleton())
+        || Rc::ptr_eq(class, &crate::interpreter::function_type_singleton())
+        || Rc::ptr_eq(class, &crate::interpreter::type_class_singleton())
+        || crate::interpreter::is_untagged_builtin_type_class(class)
+}
+
+/// `type.__text_signature__` (#3796): CPython's Argument Clinic signature of
+/// a built-in type (`list` → `(iterable=(), /)`), or for any other class the
+/// signature its docstring embeds the way C types do (`"C(a, b)\n--\n\n..."`
+/// → `(a, b)`); `None` otherwise.
+fn class_text_signature(class: &Rc<RefCell<PyClass>>) -> Option<String> {
+    if class_has_builtin_type_metadata(class) {
+        let name = class.borrow().name.clone();
+        return pyrust_builtins::text_signature::type_signature(&name)
+            .flatten()
+            .map(str::to_string);
+    }
+    let borrowed = class.borrow();
+    let doc = borrowed.attrs.get("__doc__")?;
+    signature_from_internal_doc(&borrowed.name, doc.as_str()?).map(str::to_string)
+}
+
+/// `_PyType_GetTextSignatureFromInternalDoc(name, doc)`: the `(...)` after
+/// the type's name at the start of `doc`, when it ends with the `)\n--\n\n`
+/// marker before any blank line.
+fn signature_from_internal_doc<'a>(name: &str, doc: &'a str) -> Option<&'a str> {
+    const END_MARKER: &str = ")\n--\n\n";
+    // For dotted names like classes, only use the last component.
+    let name = name.rsplit('.').next().unwrap_or(name);
+    let start = doc.strip_prefix(name)?;
+    if !start.starts_with('(') {
+        return None;
+    }
+    let bytes = start.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(END_MARKER.as_bytes()) {
+            // Keep the final ')'.
+            return Some(&start[..=index]);
+        }
+        if bytes[index] == b'\n' && bytes.get(index + 1) == Some(&b'\n') {
+            return None;
+        }
+        index += 1;
+    }
+    None
 }

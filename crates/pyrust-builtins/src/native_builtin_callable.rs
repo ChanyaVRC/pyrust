@@ -19,6 +19,35 @@ pub enum NativeBuiltinIntrinsic {
     IndexProtocol,
 }
 
+impl NativeBuiltinIntrinsic {
+    /// The `__text_signature__` CPython reports for this callable.
+    pub fn text_signature(self) -> Option<&'static str> {
+        match self {
+            Self::IndexProtocol => crate::text_signature::function("operator.index").flatten(),
+        }
+    }
+}
+
+/// The module name a module-level native callable presents as its owner
+/// (`_operator` for `operator.index`, `functools` for
+/// `functools.cmp_to_key`): CPython's `__self__` of a module function is that
+/// module.  `None` for descriptor-bound wrappers and for a callable whose
+/// `__module__` is not a string.
+pub fn presented_module_name(value: &Value) -> Option<String> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !has_native_builtin_ops(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let callable = borrow.downcast_ref::<NativeStaticBuiltinState>()?;
+    if !(callable.hide_receiver && callable.display_as_function) {
+        return None;
+    }
+    callable.module.as_str().map(str::to_string)
+}
+
 pub struct NativeStaticBuiltinState {
     pub wrapped: Value,
     intrinsic: Option<NativeBuiltinIntrinsic>,

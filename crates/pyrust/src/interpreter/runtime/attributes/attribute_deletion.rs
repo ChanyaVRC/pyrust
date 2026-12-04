@@ -130,10 +130,12 @@ impl Interpreter {
                         "__name__" => {
                             Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
                         }
-                        "__qualname__" | "__doc__" => Err(pyrust_core::py_err!(
-                            "AttributeError",
-                            "attribute '{name}' of 'method_descriptor' objects is not writable"
-                        )),
+                        "__qualname__" | "__doc__" | "__text_signature__" => {
+                            Err(pyrust_core::py_err!(
+                                "AttributeError",
+                                "attribute '{name}' of 'method_descriptor' objects is not writable"
+                            ))
+                        }
                         _ => Err(pyrust_core::py_err!(
                             "AttributeError",
                             "'method_descriptor' object has no attribute '{name}'"
@@ -148,11 +150,13 @@ impl Interpreter {
                             *function.module.borrow_mut() = Value::none();
                             Ok(())
                         }
-                        "__name__" | "__qualname__" | "__doc__" => Err(pyrust_core::py_err!(
-                            "AttributeError",
-                            "attribute '{name}' of 'builtin_function_or_method' \
+                        "__name__" | "__qualname__" | "__doc__" | "__text_signature__" => {
+                            Err(pyrust_core::py_err!(
+                                "AttributeError",
+                                "attribute '{name}' of 'builtin_function_or_method' \
                                      objects is not writable"
-                        )),
+                            ))
+                        }
                         _ => Err(pyrust_core::py_err!(
                             "AttributeError",
                             "'builtin_function_or_method' object has no attribute '{name}'"
@@ -488,12 +492,12 @@ impl Interpreter {
                 "cannot set '{name}' attribute of immutable type '{class_name}'"
             ));
         }
-        // __dict__ is a read-only descriptor on type objects — CPython
-        // raises AttributeError on `del C.__dict__`.
-        if name == "__dict__" {
+        // __dict__ and __text_signature__ are read-only descriptors on type
+        // objects — CPython raises AttributeError on `del C.__dict__`.
+        if matches!(name, "__dict__" | "__text_signature__") {
             return Err(pyrust_core::py_err!(
                 "AttributeError",
-                "attribute '__dict__' of 'type' objects is not writable"
+                "attribute '{name}' of 'type' objects is not writable"
             ));
         }
         // Class metadata is implemented by type-level descriptors in CPython.
