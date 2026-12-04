@@ -27,6 +27,12 @@ mod base_classes;
 mod bytes_buffer;
 #[path = "io/bytes_io.rs"]
 mod bytes_io;
+#[path = "io/derived_bases.rs"]
+mod derived_bases;
+#[path = "io/docs.rs"]
+mod docs;
+#[path = "io/iobase.rs"]
+mod iobase;
 #[path = "io/open_helpers.rs"]
 mod open_helpers;
 #[path = "io/string_buffer.rs"]
@@ -37,6 +43,11 @@ mod string_io;
 /// Post-build wiring for the `io` module (see `finalization.rs`).
 pub(crate) fn prepare_module(interp: &mut crate::interpreter::Interpreter, module: &Value) {
     base_classes::prepare_module(interp, module);
+}
+
+/// Docstrings of the base classes' native methods (`io.IOBase.close`).
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    docs::callable_doc(registry_key)
 }
 
 use self::open_helpers::{
@@ -54,11 +65,132 @@ pyrust_module! {
         "DEFAULT_BUFFER_SIZE" => Value::int(8192),
     }
 
-    // The abstract base classes.  `prepare_io_module` (finalization.rs) tags
+    // The abstract base classes, carrying the methods of CPython's C-level
+    // `_io._IOBase` family (`iobase.rs`, `derived_bases.rs`).
+    // `base_classes::prepare_module` makes them `abc.ABCMeta` instances, tags
     // them with `__module__ == "io"` and publishes `io.open`.
     class IOBase {
         constants {
             "__doc__" => Value::string(base_classes::IOBASE_DOC),
+        }
+
+        fn seek(args) -> Result<Value> {
+            iobase::seek(_interp, args)
+        }
+
+        fn tell(args) -> Result<Value> {
+            iobase::tell(_interp, args)
+        }
+
+        fn truncate(args) -> Result<Value> {
+            iobase::truncate(_interp, args)
+        }
+
+        fn flush(args) -> Result<Value> {
+            iobase::flush(_interp, args)
+        }
+
+        fn close(args) -> Result<Value> {
+            iobase::close(_interp, args)
+        }
+
+        fn seekable(args) -> Result<Value> {
+            let _ = _interp;
+            iobase::always_false(args, "seekable")
+        }
+
+        fn readable(args) -> Result<Value> {
+            let _ = _interp;
+            iobase::always_false(args, "readable")
+        }
+
+        fn writable(args) -> Result<Value> {
+            let _ = _interp;
+            iobase::always_false(args, "writable")
+        }
+
+        fn _checkClosed(args) -> Result<Value> {
+            iobase::check_closed_method(_interp, args)
+        }
+
+        fn _checkSeekable(args) -> Result<Value> {
+            iobase::check_capability(
+                _interp,
+                args,
+                "_checkSeekable",
+                "seekable",
+                "File or stream is not seekable.",
+            )
+        }
+
+        fn _checkReadable(args) -> Result<Value> {
+            iobase::check_capability(
+                _interp,
+                args,
+                "_checkReadable",
+                "readable",
+                "File or stream is not readable.",
+            )
+        }
+
+        fn _checkWritable(args) -> Result<Value> {
+            iobase::check_capability(
+                _interp,
+                args,
+                "_checkWritable",
+                "writable",
+                "File or stream is not writable.",
+            )
+        }
+
+        fn fileno(args) -> Result<Value> {
+            iobase::fileno(_interp, args)
+        }
+
+        fn isatty(args) -> Result<Value> {
+            iobase::isatty(_interp, args)
+        }
+
+        fn __enter__(args) -> Result<Value> {
+            iobase::enter(_interp, args)
+        }
+
+        fn __exit__(args) -> Result<Value> {
+            iobase::exit(_interp, args)
+        }
+
+        fn readline(args) -> Result<Value> {
+            iobase::readline(_interp, args)
+        }
+
+        fn readlines(args) -> Result<Value> {
+            iobase::readlines(_interp, args)
+        }
+
+        fn writelines(args) -> Result<Value> {
+            iobase::writelines(_interp, args)
+        }
+
+        fn __iter__(args) -> Result<Value> {
+            iobase::iter(_interp, args)
+        }
+
+        fn __next__(args) -> Result<Value> {
+            iobase::next(_interp, args)
+        }
+
+        fn __del__(args) -> Result<Value> {
+            iobase::del(_interp, args)
+        }
+
+        #[getter("closed")]
+        fn get_closed(args) -> Result<Value> {
+            iobase::closed_get(_interp, args)
+        }
+
+        #[setter("closed")]
+        fn set_closed(_args) -> Result<Value> {
+            iobase::not_writable(iobase::Base::Io, "closed")
         }
     }
 
@@ -66,17 +198,108 @@ pyrust_module! {
         constants {
             "__doc__" => Value::string(base_classes::RAWIOBASE_DOC),
         }
+
+        fn read(args) -> Result<Value> {
+            derived_bases::raw_read(_interp, args)
+        }
+
+        fn readall(args) -> Result<Value> {
+            derived_bases::raw_readall(_interp, args)
+        }
+
+        fn readinto(args) -> Result<Value> {
+            let _ = _interp;
+            derived_bases::raw_not_implemented(args, "readinto")
+        }
+
+        fn write(args) -> Result<Value> {
+            let _ = _interp;
+            derived_bases::raw_not_implemented(args, "write")
+        }
     }
 
     class BufferedIOBase : "IOBase" {
         constants {
             "__doc__" => Value::string(base_classes::BUFFEREDIOBASE_DOC),
         }
+
+        fn detach(args) -> Result<Value> {
+            derived_bases::detach(_interp, args, iobase::Base::Buffered)
+        }
+
+        fn read(args) -> Result<Value> {
+            derived_bases::sized_unsupported(_interp, args, iobase::Base::Buffered, "read")
+        }
+
+        fn read1(args) -> Result<Value> {
+            derived_bases::sized_unsupported(_interp, args, iobase::Base::Buffered, "read1")
+        }
+
+        fn readinto(args) -> Result<Value> {
+            derived_bases::buffered_readinto(_interp, args, false)
+        }
+
+        fn readinto1(args) -> Result<Value> {
+            derived_bases::buffered_readinto(_interp, args, true)
+        }
+
+        fn write(args) -> Result<Value> {
+            derived_bases::buffered_write(_interp, args)
+        }
     }
 
     class TextIOBase : "IOBase" {
         constants {
             "__doc__" => Value::string(base_classes::TEXTIOBASE_DOC),
+        }
+
+        fn detach(args) -> Result<Value> {
+            derived_bases::detach(_interp, args, iobase::Base::Text)
+        }
+
+        fn read(args) -> Result<Value> {
+            derived_bases::sized_unsupported(_interp, args, iobase::Base::Text, "read")
+        }
+
+        fn readline(args) -> Result<Value> {
+            derived_bases::sized_unsupported(_interp, args, iobase::Base::Text, "readline")
+        }
+
+        fn write(args) -> Result<Value> {
+            derived_bases::text_write(_interp, args)
+        }
+
+        #[getter("encoding")]
+        fn get_encoding(args) -> Result<Value> {
+            let _ = _interp;
+            derived_bases::text_none_attribute(args, "encoding")
+        }
+
+        #[setter("encoding")]
+        fn set_encoding(_args) -> Result<Value> {
+            iobase::not_writable(iobase::Base::Text, "encoding")
+        }
+
+        #[getter("errors")]
+        fn get_errors(args) -> Result<Value> {
+            let _ = _interp;
+            derived_bases::text_none_attribute(args, "errors")
+        }
+
+        #[setter("errors")]
+        fn set_errors(_args) -> Result<Value> {
+            iobase::not_writable(iobase::Base::Text, "errors")
+        }
+
+        #[getter("newlines")]
+        fn get_newlines(args) -> Result<Value> {
+            let _ = _interp;
+            derived_bases::text_none_attribute(args, "newlines")
+        }
+
+        #[setter("newlines")]
+        fn set_newlines(_args) -> Result<Value> {
+            iobase::not_writable(iobase::Base::Text, "newlines")
         }
     }
 

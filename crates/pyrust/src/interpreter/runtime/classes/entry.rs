@@ -281,6 +281,7 @@ impl Interpreter {
         // Resolve and validate the base classes (already `__mro_entries__`-
         // flattened above).
         let (base, extra_bases_vec) = self.make_class_resolve_bases(&resolved_bases)?;
+        self.arm_finalizers_for_inherited_del(base.as_ref(), &extra_bases_vec);
 
         // PEP 560: when any base went through `__mro_entries__`, record the
         // *original* bases tuple in `__orig_bases__` (set before the class is

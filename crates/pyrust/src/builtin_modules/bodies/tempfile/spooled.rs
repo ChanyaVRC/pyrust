@@ -209,10 +209,12 @@ pub(super) fn rollover(interp: &mut Interpreter, this: &Value) -> Result<Value> 
         let raw = method(interp, &file, "detach", &[])?;
         let data = method(interp, &raw, "getvalue", &[])?;
         method(interp, &buffer, "write", &[data])?;
-    } else if hasattr(interp, &file, "detach")? {
+    } else if hasattr(interp, &file, "buffer")? {
         // This runtime's text files have no `buffer`: put the encoded bytes
         // of the in-memory `TextIOWrapper` straight into the new file's
-        // descriptor, as `newfile.buffer.write(...)` does in CPython.
+        // descriptor, as `newfile.buffer.write(...)` does in CPython. (An
+        // in-memory `BytesIO` has a `detach()` too, inherited from
+        // `io.BufferedIOBase`, but no `buffer`.)
         let raw = method(interp, &file, "detach", &[])?;
         let data = method(interp, &raw, "getvalue", &[])?;
         method(interp, &newfile, "flush", &[])?;
