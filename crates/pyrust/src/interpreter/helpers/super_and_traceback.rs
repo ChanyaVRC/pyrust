@@ -530,6 +530,25 @@ impl Interpreter {
         self.start_finalizer_polling();
     }
 
+    /// A class is being created whose bases may inherit `__del__` from a
+    /// native class that never armed the finalizers itself (`io.IOBase`
+    /// closes a forgotten stream, issue #3790): arm them, as a `__del__` in
+    /// the class body would.
+    pub(crate) fn arm_finalizers_for_inherited_del(
+        &mut self,
+        base: Option<&Rc<RefCell<PyClass>>>,
+        extra_bases: &[Rc<RefCell<PyClass>>],
+    ) {
+        if !pyrust_core::finalizers_armed()
+            && base
+                .into_iter()
+                .chain(extra_bases)
+                .any(|class| resolve_del_slot(class).is_some())
+        {
+            self.arm_finalizers();
+        }
+    }
+
     /// Switch the per-step `__del__` safepoint on. When it was off, dead
     /// temporaries were not being released, so it starts by releasing the
     /// current frame's.

@@ -530,6 +530,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| base64::native_doc(registry_key))
         .or_else(|| textwrap::native_doc(registry_key))
         .or_else(|| bz2::native_doc(registry_key))
+        .or_else(|| io::native_doc(registry_key))
         .or_else(|| _signal::native_doc(registry_key))
         .or_else(|| collections::native_doc(registry_key))
         .or_else(|| mimetypes::native_doc(registry_key))

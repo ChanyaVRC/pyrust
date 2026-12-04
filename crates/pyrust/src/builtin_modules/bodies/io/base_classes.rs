@@ -6,8 +6,11 @@
 //! CPython 3.12 docstrings and [`prepare_module`], which finalizes the module
 //! right after it is built (see `finalization.rs::prepare_builtin_module`).
 
+use std::rc::Rc;
+
+use super::iobase::{Base, register_base_class};
 use crate::interpreter::Interpreter;
-use crate::value::{Value, ValueKind};
+use crate::value::{PySet, Value, ValueKind};
 
 pub(super) const IOBASE_DOC: &str = "The abstract base class for all I/O classes.\n\
 \n\
@@ -66,7 +69,8 @@ are immutable.\n";
 /// * `UnsupportedOperation` is published from the exception registry and
 ///   `closed` becomes a property on the concrete streams,
 /// * the abstract base classes report `__module__ == "io"` like CPython's
-///   `io.py` re-exports,
+///   `io.py` re-exports and are `abc.ABCMeta` instances (#3790),
+/// * their read-only getsets (`closed`, `encoding`, ...) reject deletion,
 /// * the concrete in-memory streams keep CPython's C-level `_io` module name
 ///   (and error-message type name),
 /// * `io.open` is the very same object as the built-in `open`.
@@ -98,15 +102,57 @@ pub(super) fn prepare_module(interp: &mut Interpreter, module: &Value) {
                 .insert("closed".to_string(), property);
         }
     }
-    for name in ["IOBase", "RawIOBase", "BufferedIOBase", "TextIOBase"] {
+    let abc_meta = interp
+        .load_module("abc")
+        .and_then(|abc| interp.get_attr(&abc, "ABCMeta"))
+        .ok()
+        .and_then(|meta| match meta.kind() {
+            ValueKind::PyClass(meta) => Some(Rc::clone(meta)),
+            _ => None,
+        });
+    for (name, base) in [
+        ("IOBase", Base::Io),
+        ("RawIOBase", Base::Raw),
+        ("BufferedIOBase", Base::Buffered),
+        ("TextIOBase", Base::Text),
+    ] {
         let class = module_rc.borrow().attrs.get(name).cloned();
         if let Some(class) = class
             && let ValueKind::PyClass(class) = class.kind()
         {
+            register_base_class(base, class);
+            let mut class = class.borrow_mut();
             class
-                .borrow_mut()
                 .attrs
                 .insert("__module__".to_string(), Value::string("io"));
+            // `class IOBase(_io._IOBase, metaclass=abc.ABCMeta)` in `io.py`.
+            if let Some(abc_meta) = &abc_meta {
+                class.metatype = Some(Rc::clone(abc_meta));
+                class.attrs.insert(
+                    "__abstractmethods__".to_string(),
+                    pyrust_builtins::frozenset::frozenset(PySet::default()),
+                );
+                class.attrs.insert(
+                    "_abc_impl".to_string(),
+                    crate::builtin_modules::abc::new_abc_impl(),
+                );
+            }
+            // The C getsets are read-only: deleting raises the same
+            // `AttributeError` as assigning.
+            for property in ["closed", "encoding", "errors", "newlines"] {
+                let rebuilt = class.attrs.get(property).and_then(|value| {
+                    let (fget, fset, _, _) = pyrust_builtins::property::as_property(value)?;
+                    Some(pyrust_builtins::property::property(
+                        (*fget).clone(),
+                        (*fset).clone(),
+                        (*fset).clone(),
+                    ))
+                });
+                if let Some(rebuilt) = rebuilt {
+                    class.attrs.insert(property.to_string(), rebuilt);
+                }
+            }
+            class.bump_mutation_version();
         }
     }
     for (name, error_name) in [("BytesIO", "_io.BytesIO"), ("StringIO", "_io.StringIO")] {
