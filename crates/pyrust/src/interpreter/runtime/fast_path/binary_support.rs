@@ -68,6 +68,9 @@ impl Interpreter {
                 return Ok(());
             }
         }
+        if try_store_int_bool_arith(regs, dst, lhs, rhs, op) {
+            return Ok(());
+        }
 
         let left = vm_read(regs, lhs, num_locals)?;
         let right = vm_read(regs, rhs, num_locals)?;
@@ -316,6 +319,53 @@ fn try_store_int_int_fast(dst: &mut Value, a: i64, b: i64, op: BinaryOp) -> bool
     }
 }
 
+/// `int` payload of an `int` or `bool` operand (`True` is `1`, `False` is `0`).
+#[inline(always)]
+fn as_int_or_bool(v: &Value) -> Option<i64> {
+    match v.as_int() {
+        Some(n) => Some(n),
+        None if v.is_bool() => Some(v.as_bool() as i64),
+        None => None,
+    }
+}
+
+/// Int lane for a mixed `int` / `bool` operand pair (`x += (k in s)`,
+/// `n * flag`).
+///
+/// `bool` is an `int` subclass with no arithmetic overrides, so for the
+/// arithmetic ops below `int ⊕ bool` and `bool ⊕ int` run `int`'s own slot and
+/// yield an `int`. Stores the result into `regs[dst]` and returns `true`;
+/// returns `false` (nothing stored) when the shape does not qualify, so the
+/// caller's generic path owns it:
+/// - `bool ⊕ bool` (needs a real `int` operand; `True + True` is still handled
+///   generically) and every bitwise op (`True & True` must stay a `bool`);
+/// - `// 0` / `% 0` (`ZeroDivisionError`), and results that leave `i64`
+///   (`BigInt` promotion): `try_store_int_int_fast` declines both.
+#[inline(always)]
+pub(super) fn try_store_int_bool_arith(
+    regs: &mut RegSlice,
+    dst: crate::bytecode::Reg,
+    lhs: crate::bytecode::Reg,
+    rhs: crate::bytecode::Reg,
+    op: BinaryOp,
+) -> bool {
+    if !matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::FloorDiv | BinaryOp::Mod
+    ) {
+        return false;
+    }
+    let (left, right) = (&regs[lhs as usize], &regs[rhs as usize]);
+    let (Some(a), Some(b)) = (as_int_or_bool(left), as_int_or_bool(right)) else {
+        return false;
+    };
+    // At least one operand must be an exact `int`; `bool ⊕ bool` stays generic.
+    if left.is_bool() && right.is_bool() {
+        return false;
+    }
+    try_store_int_int_fast(&mut regs[dst as usize], a, b, op)
+}
+
 /// Float-float fast path for arithmetic and comparison BinOps.
 ///
 /// Returns `None` for:
@@ -555,5 +605,97 @@ fn str_cmp(a: &str, b: &str, op: BinaryOp) -> Option<bool> {
         BinaryOp::Gt => Some(a > b),
         BinaryOp::Ge => Some(a >= b),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod int_bool_arith_lane_tests {
+    use super::{BinaryOp, RegSlice, Value, try_store_int_bool_arith};
+
+    /// Run the lane on `regs = [lhs, rhs, <dst>]`; `Some(result)` when it stored.
+    fn lane(lhs: Value, rhs: Value, op: BinaryOp) -> Option<Value> {
+        let mut slots = vec![lhs, rhs, Value::none()];
+        // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+        let mut regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+        try_store_int_bool_arith(&mut regs, 2, 0, 1, op).then(|| slots[2].clone())
+    }
+
+    fn int_of(v: Option<Value>) -> Option<i64> {
+        v.and_then(|v| v.as_int())
+    }
+
+    #[test]
+    fn int_bool_arithmetic_yields_exact_int() {
+        for (a, b, op, want) in [
+            (5, true, BinaryOp::Add, 6),
+            (5, true, BinaryOp::Sub, 4),
+            (5, true, BinaryOp::Mul, 5),
+            (-7, true, BinaryOp::FloorDiv, -7),
+            (-7, true, BinaryOp::Mod, 0),
+            (5, false, BinaryOp::Add, 5),
+            (5, false, BinaryOp::Mul, 0),
+        ] {
+            let got = lane(Value::int(a), Value::bool_(b), op);
+            assert!(got.as_ref().is_some_and(|v| !v.is_bool()), "{a} {op:?} {b}");
+            assert_eq!(int_of(got), Some(want), "{a} {op:?} {b}");
+            let mirrored = lane(Value::bool_(b), Value::int(a), op);
+            if matches!(op, BinaryOp::FloorDiv | BinaryOp::Mod) && a == 0 {
+                continue;
+            }
+            assert!(mirrored.as_ref().is_none_or(|v| !v.is_bool()));
+        }
+        assert_eq!(
+            int_of(lane(Value::bool_(true), Value::int(-7), BinaryOp::Mod)),
+            Some(-6)
+        );
+        assert_eq!(
+            int_of(lane(Value::bool_(true), Value::int(-7), BinaryOp::FloorDiv)),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn declines_division_by_false_and_bool_pairs_and_bitwise() {
+        for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+            assert!(lane(Value::int(3), Value::bool_(false), op).is_none());
+            assert!(lane(Value::bool_(true), Value::bool_(false), op).is_none());
+        }
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+        ] {
+            assert!(lane(Value::bool_(true), Value::bool_(true), op).is_none());
+        }
+        for op in [
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+            BinaryOp::Eq,
+            BinaryOp::Lt,
+            BinaryOp::Div,
+            BinaryOp::Pow,
+        ] {
+            assert!(lane(Value::int(2), Value::bool_(true), op).is_none());
+        }
+    }
+
+    #[test]
+    fn declines_non_int_operands_and_i64_overflow() {
+        assert!(lane(Value::float(1.5), Value::bool_(true), BinaryOp::Add).is_none());
+        assert!(lane(Value::bool_(true), Value::float(1.5), BinaryOp::Add).is_none());
+        assert!(lane(Value::string("a"), Value::bool_(true), BinaryOp::Add).is_none());
+        // Left to the generic path for BigInt promotion.
+        assert!(lane(Value::int(i64::MAX), Value::bool_(true), BinaryOp::Add).is_none());
+        assert!(lane(Value::int(i64::MIN), Value::bool_(true), BinaryOp::Sub).is_none());
+        // i48 boundary stays an inline int; crossing it boxes but still succeeds.
+        let edge = (1_i64 << 47) - 1;
+        assert_eq!(
+            int_of(lane(Value::int(edge), Value::bool_(true), BinaryOp::Add)),
+            Some(edge + 1)
+        );
     }
 }
