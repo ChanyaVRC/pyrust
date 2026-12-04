@@ -784,13 +784,12 @@ impl Core {
         let len = out.len() as i64;
         let mut remaining = len - written;
         while remaining > 0 {
-            let n: i64;
-            if remaining > self.buffer_size {
+            let n: i64 = if remaining > self.buffer_size {
                 let start = written as usize;
-                n = match self.raw_read(interp, &mut out[start..start + remaining as usize])? {
+                match self.raw_read(interp, &mut out[start..start + remaining as usize])? {
                     Some(n) => n as i64,
                     None => -2,
-                };
+                }
             } else if !(readinto1 && written > 0) {
                 let filled = self.fill_buffer(interp)?;
                 if filled > 0 {
@@ -805,10 +804,10 @@ impl Core {
                     remaining -= take;
                     continue;
                 }
-                n = filled;
+                filled
             } else {
-                n = 0;
-            }
+                0
+            };
             if n == 0 || (n == -2 && written > 0) {
                 break;
             }
@@ -1747,13 +1746,10 @@ pub(super) fn sizeof(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resu
 pub(super) fn repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let this = this_of(args, "__repr__")?;
     let tp_name = classes::tp_name_of(&this);
-    let name =
-        match crate::builtin_modules::bz2::support::try_except(interp, "ValueError", |interp| {
-            lookup_attr(interp, &this, "name")
-        })? {
-            Ok(name) => name,
-            Err(_) => None,
-        };
+    let name = crate::builtin_modules::bz2::support::try_except(interp, "ValueError", |interp| {
+        lookup_attr(interp, &this, "name")
+    })?
+    .unwrap_or_default();
     match name {
         None => Ok(Value::string(format!("<{tp_name}>"))),
         Some(name) => {

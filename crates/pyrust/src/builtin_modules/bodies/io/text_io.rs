@@ -1660,12 +1660,10 @@ pub(super) fn repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     let tp_name = classes::tp_name_of(&this);
     super::open::with_repr_guard(interp, &this, &tp_name, |interp| {
         let mut out = String::from("<_io.TextIOWrapper");
-        let name = match try_except(interp, "ValueError", |interp| {
+        let name = try_except(interp, "ValueError", |interp| {
             lookup_attr(interp, &this, "name")
-        })? {
-            Ok(name) => name,
-            Err(_) => None,
-        };
+        })?
+        .unwrap_or_default();
         if let Some(name) = name {
             let shown = crate::builtin_modules::bz2::support::repr_of(interp, &name)?;
             out.push_str(&format!(" name={shown}"));

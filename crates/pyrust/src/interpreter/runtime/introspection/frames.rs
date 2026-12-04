@@ -273,9 +273,14 @@ fn warns_natively(name: &str) -> bool {
                 )
             );
     }
+    // `open()` warns about `buffering=1` in binary mode and, under
+    // `-X warn_default_encoding`, about a missing text `encoding`, as does
+    // `io.text_encoding(None)`.
     matches!(
         name,
-        "locale.getdefaultlocale"
+        "open"
+            | "io.text_encoding"
+            | "locale.getdefaultlocale"
             | "locale.resetlocale"
             | "locale.getpreferredencoding"
             | "pkgutil.get_loader"
