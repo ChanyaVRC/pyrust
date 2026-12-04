@@ -32,6 +32,8 @@ mod api;
 pub(crate) mod docs;
 #[path = "email_policy/fold.rs"]
 pub(crate) mod fold;
+#[path = "email_policy/refold.rs"]
+pub(crate) mod refold;
 #[path = "email_policy/support.rs"]
 pub(crate) mod support;
 #[cfg(test)]
