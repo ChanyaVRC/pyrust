@@ -4,6 +4,7 @@ pub mod bytearray;
 pub mod bytes;
 pub mod cached_property;
 pub mod cell;
+pub mod cjk;
 pub mod classmethod;
 pub mod code;
 pub mod complex;

@@ -95,10 +95,13 @@ pub fn decode_bytes(bytes: &[u8], encoding: &str, errors: &str) -> Result<Value>
         "utf7" => decode_utf7(bytes, errors),
         _ => match crate::single_byte::find(encoding) {
             Some(idx) => crate::single_byte::decode(idx, bytes, encoding, errors),
-            None => Err(PyError::named(
-                "LookupError",
-                format!("unknown encoding: {encoding}"),
-            )),
+            None => match crate::cjk::find(encoding) {
+                Some(idx) => crate::cjk::decode(idx, bytes, encoding, errors),
+                None => Err(PyError::named(
+                    "LookupError",
+                    format!("unknown encoding: {encoding}"),
+                )),
+            },
         },
     }
 }

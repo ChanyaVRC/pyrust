@@ -117,7 +117,7 @@ pub(super) fn single_byte_decode_impl(
 
 // ── Python-visible bound methods ─────────────────────────────────────────────
 
-fn codec_index(interp: &mut Interpreter, self_val: &Value) -> Result<usize> {
+pub(super) fn codec_index(interp: &mut Interpreter, self_val: &Value) -> Result<usize> {
     let v = interp.get_attr(self_val, "_index")?;
     Ok(usize::try_from(v.as_int().unwrap_or(0)).unwrap_or(0))
 }
@@ -138,7 +138,7 @@ pub(super) fn codec_decode(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
     single_byte_decode_impl(interp, &input, &errors, idx)
 }
 
-fn bind_codec_args(
+pub(super) fn bind_codec_args(
     name: &'static str,
     args: &[ExpandedCallArg],
 ) -> Result<(Value, Value, Option<Value>)> {
