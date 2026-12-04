@@ -124,7 +124,7 @@ pub(super) fn check_capability(
     probe: &str,
     message: &str,
 ) -> Result<()> {
-    let result = method(interp, raw, probe, &[])?;
+    let result = super::open::call_forwarded(interp, raw, probe)?;
     if matches!(result.kind(), ValueKind::Bool(true)) {
         Ok(())
     } else {
@@ -1708,7 +1708,7 @@ pub(super) fn forward(
     clinic_args(args, name, 0, 0)?;
     let shared = initialized(&this)?;
     let raw = shared.raw()?;
-    method(interp, &raw, name, &[])
+    super::open::call_forwarded(interp, &raw, name)
 }
 
 /// `_dealloc_warn(source, /)`: forwarded to `raw._dealloc_warn`.
@@ -1899,11 +1899,11 @@ pub(super) fn pair_isatty(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
     let this = pair_receiver(args, "isatty")?;
     no_args(args, "BufferedRWPair.isatty")?;
     let (reader, writer) = pair_parts(&this)?;
-    let result = method(interp, &writer, "isatty", &[])?;
+    let result = super::open::call_forwarded(interp, &writer, "isatty")?;
     if !matches!(result.kind(), ValueKind::Bool(false)) {
         return Ok(result);
     }
-    method(interp, &reader, "isatty", &[])
+    super::open::call_forwarded(interp, &reader, "isatty")
 }
 
 /// The `closed` getset: `self.writer.closed`.

@@ -698,14 +698,14 @@ impl TextCore {
         errors: &str,
     ) -> Result<()> {
         let buffer = self.buffer()?;
-        let readable = method(interp, &buffer, "readable", &[])?;
+        let readable = super::open::call_forwarded(interp, &buffer, "readable")?;
         if interp.truthy_value(&readable)? {
             let universal = self
                 .readuniversal
                 .then(|| NewlineState::new(self.readtranslate));
             self.decoder = Some(TextDecoder::new(interp, native, info, errors, universal)?);
         }
-        let writable = method(interp, &buffer, "writable", &[])?;
+        let writable = super::open::call_forwarded(interp, &buffer, "writable")?;
         if interp.truthy_value(&writable)? {
             self.encoder = Some(TextEncoder::new(interp, native, info, errors)?);
         }
@@ -843,7 +843,7 @@ fn build(interp: &mut Interpreter, buffer: Value, args: TextArgs) -> Result<Text
         }
         core.fast = Some(fast);
     }
-    let seekable = method(interp, &buffer, "seekable", &[])?;
+    let seekable = super::open::call_forwarded(interp, &buffer, "seekable")?;
     let seekable = interp.truthy_value(&seekable)?;
     core.seekable = seekable;
     core.telling = seekable;
@@ -1220,7 +1220,7 @@ pub(super) fn forward(
     clinic_args(args, name, 0, 0)?;
     let shared = shared(&this)?;
     let buffer = attached(&shared)?;
-    method(interp, &buffer, name, &[])
+    super::open::call_forwarded(interp, &buffer, name)
 }
 
 /// `tell()`.

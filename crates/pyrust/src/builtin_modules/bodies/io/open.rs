@@ -413,6 +413,67 @@ fn close_on_error(interp: &mut Interpreter, result: &Value, error: PyError) -> P
 /// A native `write(self, data)` method body.
 pub(crate) type NativeWrite = fn(&mut Interpreter, &[ExpandedCallArg]) -> Result<Value>;
 
+/// `target.name()` for the argument-less queries the wrappers forward to
+/// their raw stream or buffer (`readable`, `writable`, `seekable`, `fileno`,
+/// `isatty`). On an exact, unmodified `FileIO` / `Buffered*` with no
+/// instance attribute shadowing `name`, the native method runs directly. The
+/// result is the same as the method call, minus the bound-method round trip.
+/// Anything else is looked up and called.
+pub(super) fn call_forwarded(
+    interp: &mut Interpreter,
+    target: &Value,
+    name: &str,
+) -> Result<Value> {
+    if let ValueKind::PyInstance(instance) = target.kind()
+        && instance
+            .try_borrow()
+            .is_ok_and(|instance| !instance.attrs.contains_key(name))
+        && let Some(kind) = classes::exact_unmodified_kind(target)
+    {
+        let args = [ExpandedCallArg {
+            name: None,
+            value: target.clone(),
+        }];
+        match kind {
+            IoClass::FileIO => {
+                let native: Option<NativeWrite> = match name {
+                    "readable" => Some(file_io::readable),
+                    "writable" => Some(file_io::writable),
+                    "seekable" => Some(file_io::seekable),
+                    "fileno" => Some(file_io::fileno),
+                    "isatty" => Some(file_io::isatty),
+                    _ => None,
+                };
+                if let Some(native) = native {
+                    return native(interp, &args);
+                }
+            }
+            // Only the names each class defines itself: a reader inherits
+            // `IOBase.writable` and a writer `IOBase.readable`.
+            IoClass::BufferedReader
+                if matches!(name, "seekable" | "readable" | "fileno" | "isatty") =>
+            {
+                return buffered::forward(interp, &args, name);
+            }
+            IoClass::BufferedWriter
+                if matches!(name, "seekable" | "writable" | "fileno" | "isatty") =>
+            {
+                return buffered::forward(interp, &args, name);
+            }
+            IoClass::BufferedRandom
+                if matches!(
+                    name,
+                    "seekable" | "readable" | "writable" | "fileno" | "isatty"
+                ) =>
+            {
+                return buffered::forward(interp, &args, name);
+            }
+            _ => {}
+        }
+    }
+    method(interp, target, name, &[])
+}
+
 /// `file.write` when it certainly resolves to the native method of an exact,
 /// unmodified `TextIOWrapper` / `BufferedWriter` / `BufferedRandom` (no
 /// instance attribute shadows it): `print()` and `writelines()` call it

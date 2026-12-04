@@ -564,6 +564,71 @@ show("non-str result", lambda: io.IncrementalNewlineDecoder(None, False).decode(
 dec = io.IncrementalNewlineDecoder(None, False)
 print(repr(dec.decode("\r\n\n\r")), repr(dec.newlines))
 
+print("== forwarded queries")
+write_bytes(b"q\n")
+QUERIES = ("readable", "writable", "seekable", "isatty")
+
+
+def queries(obj):
+    return [getattr(obj, name)() for name in QUERIES]
+
+
+def text_over(buffer, fn):
+    # Detached afterwards, so no wrapper closes `buffer` when it is freed.
+    text = io.TextIOWrapper(buffer, encoding="ascii")
+    try:
+        return fn(text)
+    finally:
+        text.detach()
+
+
+# A reader / writer over a read-write raw: the inherited `IOBase.writable` /
+# `IOBase.readable` answer, not the raw stream.
+rdr = io.BufferedReader(io.FileIO(P, "r+"))
+wtr = io.BufferedWriter(io.FileIO(P, "r+"))
+rnd = io.BufferedRandom(io.FileIO(P, "r+"))
+print(queries(rdr), queries(wtr), queries(rnd))
+print(text_over(rdr, queries), text_over(wtr, queries))
+print(rdr.fileno() == rdr.raw.fileno(), wtr.fileno() == wtr.raw.fileno())
+for f in (rdr, wtr, rnd):
+    f.close()
+# Instance attributes on the raw stream / buffer win over the class methods.
+raw = io.FileIO(P, "r")
+raw.isatty = lambda: "raw-isatty"
+raw.seekable = lambda: False
+br = io.BufferedReader(raw)
+print(br.isatty(), br.seekable())
+raw.readable = lambda: False
+print(br.readable())
+show("reader over unreadable raw", lambda: io.BufferedReader(raw))
+raw.fileno = lambda: -7
+print(br.fileno())
+tw = io.TextIOWrapper(io.BufferedReader(io.FileIO(P, "r")), encoding="ascii")
+tw.buffer.readable = lambda: "buffer-readable"
+tw.buffer.isatty = lambda: "buffer-isatty"
+print(tw.readable(), tw.isatty(), tw.seekable())
+tw.close()
+show("text over unseekable buffer", lambda: text_over(br, lambda t: t.tell()))
+br.close()
+
+
+class QuietRaw(io.FileIO):
+    def isatty(self):
+        return "subclass-isatty"
+
+    def writable(self):
+        return True
+
+
+qb = io.BufferedReader(QuietRaw(P, "r"))
+print(qb.isatty(), qb.writable(), text_over(qb, lambda t: t.isatty()))
+qb.close()
+closed_raw = io.FileIO(P, "r")
+cb = io.BufferedReader(closed_raw)
+closed_raw.close()
+for name in QUERIES + ("fileno",):
+    show("closed raw " + name, getattr(cb, name))
+
 print("== class surface")
 for cls in (io.FileIO, io.BufferedReader, io.BufferedWriter, io.BufferedRandom,
             io.BufferedRWPair, io.TextIOWrapper, io.IncrementalNewlineDecoder):

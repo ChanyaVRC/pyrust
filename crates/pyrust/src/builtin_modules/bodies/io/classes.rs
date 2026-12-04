@@ -146,6 +146,22 @@ pub(crate) fn is_exact_unmodified(value: &Value, kind: IoClass) -> bool {
     })
 }
 
+/// The class `value` is an exact instance of, if that class is still as `io`
+/// built it (see [`is_exact_unmodified`]).
+pub(crate) fn exact_unmodified_kind(value: &Value) -> Option<IoClass> {
+    let class = class_of(value)?;
+    let version = class.try_borrow().ok()?.mutation_version.get();
+    CLASSES.with(|classes| {
+        classes
+            .borrow()
+            .iter()
+            .find(|(_, weak, registered)| {
+                weak.as_ptr() == Rc::as_ptr(&class) && *registered == version
+            })
+            .map(|(kind, _, _)| *kind)
+    })
+}
+
 /// `isinstance(value, kind)`; an instance that is currently borrowed (its
 /// own method is running) is accepted, as before the module is finalized.
 pub(crate) fn is_instance(value: &Value, kind: IoClass) -> bool {
