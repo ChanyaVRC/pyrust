@@ -59,7 +59,7 @@ pub(super) fn try_getattr(
     }
 }
 
-fn is_python_list(val: &Value) -> bool {
+pub(super) fn is_python_list(val: &Value) -> bool {
     if matches!(val.kind(), ValueKind::List(_)) {
         return true;
     }
@@ -72,7 +72,7 @@ fn is_python_list(val: &Value) -> bool {
     false
 }
 
-fn extract_list_items(interp: &mut Interpreter, val: &Value) -> Result<Vec<Value>> {
+pub(super) fn extract_list_items(interp: &mut Interpreter, val: &Value) -> Result<Vec<Value>> {
     if let ValueKind::List(list_ref) = val.kind() {
         return Ok(list_ref.iter().cloned().collect());
     }
@@ -261,12 +261,11 @@ pub(super) fn parse_impl(
 
     let tc = interp.truthy_value(type_comments)?;
 
-    let minor: u32 = if feature_version.is_none() {
-        12
-    } else if let Some(n) = feature_version.as_int() {
-        if n < 0 { 12 } else { n.clamp(0, 99) as u32 }
-    } else if let ValueKind::Bool(b) = feature_version.kind() {
-        u32::from(b)
+    // `ast.parse` unpacks a tuple `(major, minor)` (major must equal 3), maps
+    // `None` to -1, and hands the result to `compile(_feature_version=...)`,
+    // which converts it through `__index__` into a C int.
+    let minor_val: Option<Value> = if feature_version.is_none() {
+        None
     } else if let ValueKind::Tuple(t) = feature_version.kind() {
         if t.len() != 2 {
             return Err(PyError::named(
@@ -278,34 +277,37 @@ pub(super) fn parse_impl(
                 },
             ));
         }
-        let major = t[0].as_int().ok_or_else(|| {
-            PyError::named(
-                "TypeError",
-                "feature_version must be a 2-tuple of (major, minor) or an int".to_string(),
-            )
-        })?;
-        if major != 3 {
+        let major_is_3 = match t[0].kind() {
+            ValueKind::Int(n) => n == 3,
+            ValueKind::Float(f) => f == 3.0,
+            _ => false,
+        };
+        if !major_is_3 {
+            let shown = match t[0].as_str() {
+                Some(s) => s.to_string(),
+                None => render_value_repr(interp, &t[0])?,
+            };
             return Err(PyError::named(
                 "ValueError",
-                format!("Unsupported major version: {major}"),
+                format!("Unsupported major version: {shown}"),
             ));
         }
-        let minor_i = t[1].as_int().ok_or_else(|| {
-            PyError::named(
-                "TypeError",
-                "feature_version must be a 2-tuple of (major, minor) or an int".to_string(),
-            )
-        })?;
-        if minor_i < 0 {
-            12
-        } else {
-            minor_i.clamp(0, 99) as u32
-        }
+        Some(t[1].clone())
     } else {
-        return Err(PyError::named(
-            "TypeError",
-            "feature_version must be a 2-tuple of (major, minor) or an int".to_string(),
-        ));
+        Some(feature_version.clone())
+    };
+    let minor: u32 = match minor_val {
+        None => 12,
+        Some(v) => {
+            let n = interp.value_to_isize(&v, "Python int too large to convert to C int")?;
+            if i32::try_from(n).is_err() {
+                return Err(PyError::named(
+                    "OverflowError",
+                    "Python int too large to convert to C int".to_string(),
+                ));
+            }
+            if n < 0 { 12 } else { n.clamp(0, 99) as u32 }
+        }
     };
 
     let state = current_state()?;
@@ -333,7 +335,12 @@ pub(super) fn parse_impl(
             interp.assign_attr(
                 exc.clone(),
                 "end_offset",
-                Value::int(i64::from(err.end_offset)),
+                // `u32::MAX` marks CPython's "unknown end offset" (-1).
+                if err.end_offset == u32::MAX {
+                    Value::int(-1)
+                } else {
+                    Value::int(i64::from(err.end_offset))
+                },
             )?;
             Err(PyError::raised(exc))
         }
