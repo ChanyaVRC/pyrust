@@ -36,6 +36,7 @@ pub mod single_byte;
 pub mod slice;
 pub mod string;
 pub mod super_bound_builtin;
+pub mod text_signature;
 pub mod traceback;
 pub mod tuple;
 pub mod tuple_getter;

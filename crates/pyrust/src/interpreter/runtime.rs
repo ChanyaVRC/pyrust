@@ -172,22 +172,22 @@ mod builtin_methods {
         builtin_iterator_has_length_hint, builtin_iterator_pickle_surface, c3_linearize_classes,
         call_bytes_method_coerced_prevalidated, call_module_init, call_module_repr,
         canonical_class_by_tag, class_descriptor_display_name, class_direct_subclasses,
-        class_is_subclass_of, class_mro_items, class_suppresses_instance_dict,
-        coerce_bytes_join_item, coerce_bytes_subclass_arg, coerce_bytes_subclass_join_iterable,
-        coerce_bytes_subclass_method_args, coerce_bytes_subclass_method_kwargs,
-        coerce_str_subclass_arg, coerce_str_subclass_join_iterable,
-        coerce_str_subclass_method_args, coerce_subclass_backing, dict_view_class_by_name,
-        dispatch_property_method, effective_builtin_receiver, eval_builtin_unary,
-        extract_optional_string, format_dunder_owner, format_dunder_spec_arg, full_type_name_str,
-        hash_value_with_interp, invoke_class_method, is_getitem_iterator,
-        is_mutable_container_builtin_type_name, is_ordered_dict_class_or_subclass,
-        is_primitive_class, is_reversed_iterator, is_subclassable_builtin_type_name,
-        is_unhashable_builtin_type_name, lookup_class_attr, make_iterator, native_iterator_class,
-        native_iterator_object_method_arity, object_class_singleton, ordered_dict_owner,
-        primitive_class_by_name, primitive_class_kind, reject_keyword_args_expanded,
-        render_builtin_subclass_repr, render_instance_repr, type_class_singleton, value_class,
-        value_from_bigint, value_is_canonical_slot, value_to_bigint, value_type_name_str,
-        values_are_identical,
+        class_has_builtin_type_metadata, class_is_subclass_of, class_mro_items,
+        class_suppresses_instance_dict, coerce_bytes_join_item, coerce_bytes_subclass_arg,
+        coerce_bytes_subclass_join_iterable, coerce_bytes_subclass_method_args,
+        coerce_bytes_subclass_method_kwargs, coerce_str_subclass_arg,
+        coerce_str_subclass_join_iterable, coerce_str_subclass_method_args,
+        coerce_subclass_backing, dict_view_class_by_name, dispatch_property_method,
+        effective_builtin_receiver, eval_builtin_unary, extract_optional_string,
+        format_dunder_owner, format_dunder_spec_arg, full_type_name_str, hash_value_with_interp,
+        invoke_class_method, is_getitem_iterator, is_mutable_container_builtin_type_name,
+        is_ordered_dict_class_or_subclass, is_primitive_class, is_reversed_iterator,
+        is_subclassable_builtin_type_name, is_unhashable_builtin_type_name, lookup_class_attr,
+        make_iterator, native_iterator_class, native_iterator_object_method_arity,
+        object_class_singleton, ordered_dict_owner, primitive_class_by_name, primitive_class_kind,
+        reject_keyword_args_expanded, render_builtin_subclass_repr, render_instance_repr,
+        type_class_singleton, value_class, value_from_bigint, value_is_canonical_slot,
+        value_to_bigint, value_type_name_str, values_are_identical,
     };
     include!("runtime/builtin_methods.rs");
 }
@@ -311,7 +311,7 @@ pub(crate) use attributes::{
     instance_write_attribute_plan, read_attribute_cache_plan, read_method_cache_plan,
     super_plain_method, write_attribute_cache_plan,
 };
-use attributes::{class_direct_subclasses, class_mro_items};
+use attributes::{class_direct_subclasses, class_has_builtin_type_metadata, class_mro_items};
 
 mod namespaces {
     use super::{

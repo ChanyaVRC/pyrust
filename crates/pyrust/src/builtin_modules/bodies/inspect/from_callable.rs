@@ -16,8 +16,9 @@
 //! - A native function carrying `__signature__` (generated `dataclasses`
 //!   methods) counts as user-defined, and when bound to an instance its
 //!   signature drops the bound argument like a method's.
-//! - `object` has no `__text_signature__`: its signature is the empty
-//!   `Signature()` CPython parses from `'()'`.
+//! - `range` and `bytearray` resolve `__new__` and `__init__` to `object`'s,
+//!   so a `builtins` type is only given `object`'s signature when CPython's
+//!   type does not define its own constructor either.
 
 use crate::error::{PyError, Result};
 use crate::interpreter::Interpreter;
@@ -845,10 +846,6 @@ pub(super) fn signature_from_builtin(
             "{shown} is not a Python builtin function"
         )));
     }
-    let object_class = builtin(interp, "object")?;
-    if is(func, &object_class) {
-        return call(interp, cls.clone(), &[]);
-    }
     let s = getattr_or(interp, func, "__text_signature__", Value::none())?;
     if !truthy(interp, &s)? {
         let shown = repr_of(interp, func)?;
@@ -1024,6 +1021,23 @@ pub(super) fn signature_from_function(
             ("__validate_parameters__", Value::bool_(is_duck_function)),
         ],
     )
+}
+
+/// Whether `obj` is a `builtins` type that defines its own `__new__` or
+/// `__init__` in CPython.  A few of them (`range`, `bytearray`) resolve both
+/// to `object`'s here, which must not make their signature `object`'s.
+fn builtin_type_defines_constructor(interp: &mut Interpreter, obj: &Value) -> Result<bool> {
+    let Some(name) = getattr_opt(interp, obj, "__name__")?.and_then(|name| text_of(&name)) else {
+        return Ok(false);
+    };
+    let builtins = interp.load_module("builtins")?;
+    if !getattr_opt(interp, &builtins, &name)?.is_some_and(|value| is(&value, obj)) {
+        return Ok(false);
+    }
+    Ok(["__new__", "__init__"].into_iter().any(|method| {
+        pyrust_builtins::text_signature::defining_type(&name, method)
+            .is_some_and(|owner| owner != "object")
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,7 +1287,10 @@ fn signature_of(interp: &mut Interpreter, target: Callable, opts: &Options) -> R
             let object_init = interp.get_attr(&object_class, "__init__")?;
             let obj_new = interp.get_attr(&obj, "__new__")?;
             let object_new = interp.get_attr(&object_class, "__new__")?;
-            if is(&obj_init, &object_init) && is(&obj_new, &object_new) {
+            if is(&obj_init, &object_init)
+                && is(&obj_new, &object_new)
+                && !builtin_type_defines_constructor(interp, &obj)?
+            {
                 // Return a signature of 'object' builtin.
                 return call_method(interp, &opts.sigcls, "from_callable", &[object_class]);
             }

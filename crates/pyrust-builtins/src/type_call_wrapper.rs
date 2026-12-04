@@ -74,6 +74,8 @@ impl BuiltinTypeOps for TypeCallWrapperOps {
             // `C.__call__.__self__` is the bound callable.
             "__self__" => Some(s.callable.clone()),
             "__objclass__" => Some(s.callable.clone()),
+            // Every `__call__` slot wrapper is `(self, /, *args, **kwargs)`.
+            "__text_signature__" => Some(Value::string(crate::text_signature::CALL_WRAPPER)),
             _ => None,
         }
     }

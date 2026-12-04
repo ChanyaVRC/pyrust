@@ -24,6 +24,59 @@ fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'stat
     }
 }
 
+/// A `__text_signature__` as its Python value: the signature string, or
+/// `None` for a C callable without one (#3796).
+fn text_signature_value(signature: Option<&'static str>) -> Value {
+    signature.map_or_else(Value::none, Value::string)
+}
+
+/// `__text_signature__` of the builtin registered as `registry_key`: its
+/// registered native metadata, else CPython's C signature for that name.
+/// `None` when neither knows the callable.
+fn registered_text_signature(registry_key: &str) -> Option<Value> {
+    crate::builtin_registry::native_callable_attr(registry_key, "__text_signature__").or_else(
+        || pyrust_builtins::text_signature::for_key(registry_key).map(text_signature_value),
+    )
+}
+
+/// `__text_signature__` of the native method `method_name` bound to
+/// `receiver` (`"a".split`, `(1).__add__`, `MyList().append`): CPython's
+/// signature of the routine the first built-in type in the receiver's MRO
+/// resolves that name to, past user classes that do not define it.  `None`
+/// when a user class defines the name itself, when a native module's class
+/// comes first (CPython may override the method there: `OrderedDict().pop`
+/// is not `dict.pop`), or when no built-in type defines it; such methods keep
+/// their registered metadata.
+fn native_method_text_signature(
+    receiver: &Value,
+    method_name: &str,
+) -> Option<Option<&'static str>> {
+    let class = value_class(receiver);
+    let ValueKind::PyClass(class) = class.kind() else {
+        return None;
+    };
+    for base in c3_linearize_classes(class) {
+        if class_has_builtin_type_metadata(&base) {
+            let name = base.borrow().name.clone();
+            if pyrust_builtins::text_signature::type_signature(&name).is_some() {
+                // CPython's own MRO of this C type decides the rest.
+                pyrust_builtins::text_signature::defining_type(&name, method_name)?;
+                return pyrust_builtins::text_signature::method(&name, method_name);
+            }
+        }
+        let borrowed = base.borrow();
+        let native_module_class = borrowed
+            .attrs
+            .get("__module__")
+            .and_then(Value::as_str)
+            .is_some_and(Interpreter::is_native_module_name);
+        if native_module_class || borrowed.attrs.contains_key(method_name) {
+            return None;
+        }
+    }
+    None
+}
+
 /// A class-level method of either union spelling, bound to `target`: the
 /// native `types.UnionType` slots for `int | str`, or the own methods of
 /// `typing._UnionGenericAlias` for `typing.Union[...]` (issue #3753).
@@ -411,6 +464,15 @@ impl Interpreter {
         {
             return Ok(Value::py_class(class));
         }
+        // A C type's `__new__` is its `tp_new` wrapper: a builtin bound to the
+        // type (`int.__new__.__self__ is int`), which `inspect` strips like
+        // any bound `$type` argument.
+        if name == "__self__"
+            && let Some((owner, "__new__")) = func_name.rsplit_once('.')
+            && let Some(class) = resolve_builtin_owner_class(owner)
+        {
+            return Ok(Value::py_class(class));
+        }
         if name == "__self__"
             && !is_slot_wrapper
             && !is_method_desc
@@ -500,6 +562,14 @@ impl Interpreter {
         }
         if let Some(value) = crate::builtin_registry::native_callable_attr(func_name, name) {
             return Ok(value);
+        }
+        // CPython's C callables (and the builtin types PyRust spells as
+        // callables, like `property`) expose their Argument Clinic signature,
+        // `None` when they have none (#3796).
+        if name == "__text_signature__"
+            && let Some(signature) = pyrust_builtins::text_signature::for_key(func_name)
+        {
+            return Ok(text_signature_value(signature));
         }
         if func_name == "str" {
             match name {
@@ -595,6 +665,11 @@ impl Interpreter {
             pyrust_builtins::bound_method::as_bound_method(target)
         {
             let is_wrapper = pyrust_builtins::bound_method::is_method_wrapper(target);
+            if name == "__text_signature__"
+                && let Some(signature) = native_method_text_signature(&receiver, &method_name)
+            {
+                return Ok(text_signature_value(signature));
+            }
             match name {
                 "__name__" => return Ok(Value::string(method_name.as_str())),
                 "__qualname__" => {
@@ -653,6 +728,29 @@ impl Interpreter {
             && let Some(doc) = crate::builtin_registry::native_callable_doc(registry_key)
         {
             return Ok(doc.map_or_else(Value::none, Value::string));
+        }
+        if name == "__text_signature__"
+            && let Some(native_call) =
+                pyrust_builtins::native_builtin_callable::as_native_static_builtin(target)
+        {
+            if let Some(intrinsic) = native_call.intrinsic {
+                return Ok(text_signature_value(intrinsic.text_signature()));
+            }
+            // A wrapper over a registered builtin (`dict.fromkeys`,
+            // `str.maketrans`, `functools.cmp_to_key`) shares its signature.
+            if let ValueKind::BuiltinFunction(registry_key) = native_call.wrapped.kind()
+                && let Some(signature) = registered_text_signature(registry_key)
+            {
+                return Ok(signature);
+            }
+        }
+        // A module-level native callable is bound to its module, like every
+        // builtin function (`operator.index.__self__` is `_operator`).
+        if name == "__self__"
+            && let Some(module_name) =
+                pyrust_builtins::native_builtin_callable::presented_module_name(target)
+        {
+            return self.load_module(&module_name);
         }
         if name == "__call__"
             && pyrust_builtins::native_builtin_callable::as_native_static_builtin(target).is_some()
