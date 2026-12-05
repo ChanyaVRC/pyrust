@@ -25,6 +25,449 @@ pub(crate) fn class_is_subclass_of(
         .any(|b| class_is_subclass_of(b, expected))
 }
 
+const ISINSTANCE_PLAIN_TARGET_KNOWN: u8 = 1 << 0;
+const ISINSTANCE_PLAIN_TARGET: u8 = 1 << 1;
+const ISINSTANCE_PLAIN_RECEIVER_KNOWN: u8 = 1 << 2;
+const ISINSTANCE_PLAIN_RECEIVER: u8 = 1 << 3;
+const ISINSTANCE_FAST_MAX_TUPLE_DEPTH: u8 = 8;
+
+/// Merge one `(known, value)` bit pair into `PyClass::isinstance_plan_cache`,
+/// preserving any sibling bits that were recorded under the same
+/// `(mutation_version, class_epoch)` stamp.
+#[inline]
+fn merge_isinstance_plan_bits(class: &Rc<RefCell<PyClass>>, known_mask: u8, value_bits: u8) {
+    let borrowed = class.borrow();
+    let version = borrowed.mutation_version.get();
+    let Some((stamp_version, stamp_epoch)) = pyrust_core::class_cache_stamp(version) else {
+        return;
+    };
+    let existing = match borrowed.isinstance_plan_cache.get() {
+        Some((v, e, bits)) if v == stamp_version && e == stamp_epoch => bits,
+        _ => 0,
+    };
+    let field_mask = known_mask | (known_mask << 1);
+    let updated = (existing & !field_mask) | known_mask | value_bits;
+    borrowed
+        .isinstance_plan_cache
+        .set(Some((stamp_version, stamp_epoch, updated)));
+}
+
+/// Record whether `class` is a plain `isinstance(..., class)` target under its
+/// current `(mutation_version, class_epoch)` stamp (issue #3820).
+///
+/// The slow path (`isinstance_check`) passes `true` only after verifying that
+/// `class` has no metaclass `__instancecheck__`, no class-level
+/// `__instancecheck__` hook, is not a structural `typing.Protocol`, has no
+/// `legacy_alias_delegate`, and is not the `type` singleton.  Any subsequent
+/// class, base, or metaclass mutation bumps the class epoch and invalidates the
+/// stamp.
+#[inline]
+pub(crate) fn record_isinstance_plain_target(class: &Rc<RefCell<PyClass>>, is_plain_target: bool) {
+    let value_bits = if is_plain_target {
+        ISINSTANCE_PLAIN_TARGET
+    } else {
+        0
+    };
+    merge_isinstance_plan_bits(class, ISINSTANCE_PLAIN_TARGET_KNOWN, value_bits);
+}
+
+/// Whether instances of `class` cannot forge `__class__` on an `isinstance`
+/// miss — i.e., `class`'s MRO defines neither a custom `__getattribute__`
+/// (excluding `object`'s default slot wrapper) nor a `__class__` attribute.
+///
+/// Cached directly on `PyClass::isinstance_plan_cache` under the class's
+/// `(mutation_version, class_epoch)` stamp (issue #3820), shared between the
+/// zero-dispatch fast path and the slow-path miss tail.
+#[inline]
+pub(crate) fn class_is_plain_isinstance_receiver(class: &Rc<RefCell<PyClass>>) -> bool {
+    {
+        let borrowed = class.borrow();
+        let version = borrowed.mutation_version.get();
+        if let Some((cached_version, cached_epoch, bits)) = borrowed.isinstance_plan_cache.get()
+            && (bits & ISINSTANCE_PLAIN_RECEIVER_KNOWN) != 0
+            && pyrust_core::class_cache_stamp_matches(version, cached_version, cached_epoch)
+        {
+            return (bits & ISINSTANCE_PLAIN_RECEIVER) != 0;
+        }
+    }
+    class_is_plain_isinstance_receiver_slow(class)
+}
+
+#[cold]
+#[inline(never)]
+fn class_is_plain_isinstance_receiver_slow(class: &Rc<RefCell<PyClass>>) -> bool {
+    let has_override =
+        class_has_custom_getattribute(class) || lookup_class_attr(class, "__class__").is_some();
+    let is_plain = !has_override;
+    let value_bits = if is_plain {
+        ISINSTANCE_PLAIN_RECEIVER
+    } else {
+        0
+    };
+    merge_isinstance_plan_bits(class, ISINSTANCE_PLAIN_RECEIVER_KNOWN, value_bits);
+    is_plain
+}
+
+#[inline]
+fn isinstance_plan_has_plain_target(class: &PyClass) -> bool {
+    let Some((cached_version, cached_epoch, bits)) = class.isinstance_plan_cache.get() else {
+        return false;
+    };
+    (bits & (ISINSTANCE_PLAIN_TARGET_KNOWN | ISINSTANCE_PLAIN_TARGET))
+        == (ISINSTANCE_PLAIN_TARGET_KNOWN | ISINSTANCE_PLAIN_TARGET)
+        && pyrust_core::class_cache_stamp_matches(
+            class.mutation_version.get(),
+            cached_version,
+            cached_epoch,
+        )
+}
+
+/// Non-cloning MRO base-chain search (excludes the universal `object` root,
+/// which callers check via `CanonicalClassTag::Object` without TLS access).
+#[inline]
+fn class_inherits_from_borrowing(
+    class: &Rc<RefCell<PyClass>>,
+    expected: &Rc<RefCell<PyClass>>,
+) -> bool {
+    let borrowed = class.borrow();
+    if let Some(ref base) = borrowed.base
+        && (Rc::ptr_eq(base, expected) || class_inherits_from_borrowing(base, expected))
+    {
+        return true;
+    }
+    for extra in &borrowed.extra_bases {
+        if Rc::ptr_eq(extra, expected) || class_inherits_from_borrowing(extra, expected) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for value kinds whose exact Python type is an immutable canonical
+/// primitive class (`int`, `bool`, `float`, `str`, `bytes`, `list`, `tuple`,
+/// `dict`, `set`, `complex`, `NoneType`, `NotImplementedType`, `ellipsis`),
+/// whose MRO contains only canonical primitive classes and `object`.
+#[inline]
+fn is_exact_primitive_kind(obj_kind: &ValueKind<'_>) -> bool {
+    matches!(
+        obj_kind,
+        ValueKind::Int(_)
+            | ValueKind::BigInt(_)
+            | ValueKind::Bool(_)
+            | ValueKind::Float(_)
+            | ValueKind::Str(_)
+            | ValueKind::Bytes(_)
+            | ValueKind::List(_)
+            | ValueKind::Tuple(_)
+            | ValueKind::Dict(_)
+            | ValueKind::Set(_)
+            | ValueKind::Complex(_, _)
+            | ValueKind::None
+            | ValueKind::NotImplemented
+            | ValueKind::Ellipsis
+    )
+}
+
+#[inline]
+fn primitive_tag_matches_kind(obj_kind: &ValueKind<'_>, tag: PrimitiveClassKind) -> bool {
+    match tag {
+        pyrust_core::CanonicalClassTag::Int => matches!(
+            obj_kind,
+            ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
+        ),
+        pyrust_core::CanonicalClassTag::Bool => matches!(obj_kind, ValueKind::Bool(_)),
+        pyrust_core::CanonicalClassTag::Str => matches!(obj_kind, ValueKind::Str(_)),
+        pyrust_core::CanonicalClassTag::Float => matches!(obj_kind, ValueKind::Float(_)),
+        pyrust_core::CanonicalClassTag::List => matches!(obj_kind, ValueKind::List(_)),
+        pyrust_core::CanonicalClassTag::Tuple => matches!(obj_kind, ValueKind::Tuple(_)),
+        pyrust_core::CanonicalClassTag::Dict => match obj_kind {
+            ValueKind::Dict(_) => true,
+            ValueKind::BuiltinObject { ops, .. } => {
+                ops.canonical_class_tag() == Some(pyrust_core::CanonicalClassTag::Dict)
+            }
+            _ => false,
+        },
+        pyrust_core::CanonicalClassTag::Set => matches!(obj_kind, ValueKind::Set(_)),
+        pyrust_core::CanonicalClassTag::Bytes => matches!(obj_kind, ValueKind::Bytes(_)),
+        pyrust_core::CanonicalClassTag::Bytearray => matches!(
+            obj_kind,
+            ValueKind::BuiltinObject { ops, .. }
+                if ops.canonical_class_tag()
+                    == Some(pyrust_core::CanonicalClassTag::Bytearray)
+        ),
+        pyrust_core::CanonicalClassTag::Complex => matches!(obj_kind, ValueKind::Complex(_, _)),
+        pyrust_core::CanonicalClassTag::Frozenset => matches!(
+            obj_kind,
+            ValueKind::BuiltinObject { ops, .. }
+                if ops.canonical_class_tag()
+                    == Some(pyrust_core::CanonicalClassTag::Frozenset)
+        ),
+        pyrust_core::CanonicalClassTag::MappingProxy => matches!(
+            obj_kind,
+            ValueKind::BuiltinObject { ops, .. }
+                if ops.canonical_class_tag()
+                    == Some(pyrust_core::CanonicalClassTag::MappingProxy)
+        ),
+        pyrust_core::CanonicalClassTag::NoneType => matches!(obj_kind, ValueKind::None),
+        pyrust_core::CanonicalClassTag::NotImplementedType => {
+            matches!(obj_kind, ValueKind::NotImplemented)
+        }
+        pyrust_core::CanonicalClassTag::Ellipsis => matches!(obj_kind, ValueKind::Ellipsis),
+        pyrust_core::CanonicalClassTag::Object
+        | pyrust_core::CanonicalClassTag::GenericAlias
+        | pyrust_core::CanonicalClassTag::TypeAliasType
+        | pyrust_core::CanonicalClassTag::TypeVar
+        | pyrust_core::CanonicalClassTag::ParamSpec
+        | pyrust_core::CanonicalClassTag::ParamSpecArgs
+        | pyrust_core::CanonicalClassTag::ParamSpecKwargs
+        | pyrust_core::CanonicalClassTag::TypeVarTuple => false,
+    }
+}
+
+/// Zero-dispatch `isinstance(obj, cls)` fast path following CPython 3.12's
+/// `object_recursive_isinstance` order (issue #3820).
+///
+/// Uses inline NaN-box tag accessors (`as_opaque`, `as_inline_int`,
+/// `as_py_instance_rc`, `as_tuple`) so primitive-int, user-instance, and
+/// small-tuple hot paths never materialize a full `ValueKind`.
+///
+/// Returns `Some(verdict)` only when the answer is provably identical to the
+/// canonical `isinstance_check` path without running Python code; returns
+/// `None` for any uncached target class, hook-bearing metaclass/class,
+/// `Protocol`, `typing.Union`, `types.UnionType`, custom `__class__` receiver,
+/// or invalid `classinfo` so the caller falls back to the generic builtin path.
+#[inline]
+pub(crate) fn isinstance_fast(obj: &Value, cls: &Value) -> Option<bool> {
+    if let Some(opaque) = cls.as_opaque() {
+        return match opaque {
+            pyrust_core::Opaque::PyClass(cls_rc) => isinstance_fast_class(obj, cls_rc),
+            pyrust_core::Opaque::SmallTuple1 { items, .. } => {
+                isinstance_fast_tuple(obj, items, ISINSTANCE_FAST_MAX_TUPLE_DEPTH)
+            }
+            pyrust_core::Opaque::SmallTuple2 { items, .. } => {
+                isinstance_fast_tuple(obj, items, ISINSTANCE_FAST_MAX_TUPLE_DEPTH)
+            }
+            pyrust_core::Opaque::SmallTuple3 { items, .. } => {
+                isinstance_fast_tuple(obj, items, ISINSTANCE_FAST_MAX_TUPLE_DEPTH)
+            }
+            _ => None,
+        };
+    }
+    if let Some(items) = cls.as_tuple() {
+        return isinstance_fast_tuple(obj, items, ISINSTANCE_FAST_MAX_TUPLE_DEPTH);
+    }
+    None
+}
+
+#[inline]
+fn isinstance_fast_class(obj: &Value, cls_rc: &Rc<RefCell<PyClass>>) -> Option<bool> {
+    if obj.as_inline_int().is_some() {
+        return isinstance_fast_inline_int_class(cls_rc);
+    }
+    if let Some(inst) = obj.as_py_instance_rc() {
+        return isinstance_fast_instance_class(inst, cls_rc);
+    }
+    isinstance_fast_other_class(obj, &obj.kind(), cls_rc)
+}
+
+#[inline]
+fn isinstance_fast_inline_int_class(cls_rc: &Rc<RefCell<PyClass>>) -> Option<bool> {
+    let cls_borrowed = cls_rc.borrow();
+    if let Some(tag) = cls_borrowed.canonical_tag {
+        if tag.is_primitive() || tag == pyrust_core::CanonicalClassTag::Object {
+            return Some(matches!(
+                tag,
+                pyrust_core::CanonicalClassTag::Int | pyrust_core::CanonicalClassTag::Object
+            ));
+        }
+        return None;
+    }
+    if cls_borrowed.builtin_type_tag.is_some() {
+        return Some(false);
+    }
+    isinstance_plan_has_plain_target(&cls_borrowed).then_some(false)
+}
+
+#[inline]
+fn isinstance_fast_instance_class(
+    inst: &Rc<RefCell<PyInstance>>,
+    cls_rc: &Rc<RefCell<PyClass>>,
+) -> Option<bool> {
+    let inst_borrowed = inst.borrow();
+    let inst_class = &inst_borrowed.class;
+    // CPython 3.12 `Py_IS_TYPE(inst, cls)` wins before any
+    // `__instancecheck__` hook.
+    if Rc::ptr_eq(inst_class, cls_rc) {
+        return Some(true);
+    }
+    let target_plain = {
+        let cls_borrowed = cls_rc.borrow();
+        if cls_borrowed.canonical_tag == Some(pyrust_core::CanonicalClassTag::Object) {
+            return Some(true);
+        }
+        isinstance_plan_has_plain_target(&cls_borrowed)
+    };
+    if !target_plain {
+        return None;
+    }
+    if class_inherits_from_borrowing(inst_class, cls_rc) {
+        return Some(true);
+    }
+    class_is_plain_isinstance_receiver(inst_class).then_some(false)
+}
+
+fn isinstance_fast_tuple(obj: &Value, items: &[Value], depth: u8) -> Option<bool> {
+    if obj.as_inline_int().is_some() {
+        return isinstance_fast_tuple_inline_int(items, depth);
+    }
+    if let Some(inst) = obj.as_py_instance_rc() {
+        return isinstance_fast_tuple_instance(inst, items, depth);
+    }
+    let obj_kind = obj.kind();
+    isinstance_fast_tuple_other(obj, &obj_kind, items, depth)
+}
+
+fn isinstance_fast_tuple_inline_int(items: &[Value], depth: u8) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    for item in items {
+        let verdict = if let Some(opaque) = item.as_opaque() {
+            match opaque {
+                pyrust_core::Opaque::PyClass(cls_rc) => isinstance_fast_inline_int_class(cls_rc),
+                pyrust_core::Opaque::SmallTuple1 { items, .. } => {
+                    isinstance_fast_tuple_inline_int(items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple2 { items, .. } => {
+                    isinstance_fast_tuple_inline_int(items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple3 { items, .. } => {
+                    isinstance_fast_tuple_inline_int(items, depth - 1)
+                }
+                _ => None,
+            }
+        } else if let Some(nested) = item.as_tuple() {
+            isinstance_fast_tuple_inline_int(nested, depth - 1)
+        } else {
+            None
+        };
+        match verdict {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    Some(false)
+}
+
+fn isinstance_fast_tuple_instance(
+    inst: &Rc<RefCell<PyInstance>>,
+    items: &[Value],
+    depth: u8,
+) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    for item in items {
+        let verdict = if let Some(opaque) = item.as_opaque() {
+            match opaque {
+                pyrust_core::Opaque::PyClass(cls_rc) => {
+                    isinstance_fast_instance_class(inst, cls_rc)
+                }
+                pyrust_core::Opaque::SmallTuple1 { items, .. } => {
+                    isinstance_fast_tuple_instance(inst, items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple2 { items, .. } => {
+                    isinstance_fast_tuple_instance(inst, items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple3 { items, .. } => {
+                    isinstance_fast_tuple_instance(inst, items, depth - 1)
+                }
+                _ => None,
+            }
+        } else if let Some(nested) = item.as_tuple() {
+            isinstance_fast_tuple_instance(inst, nested, depth - 1)
+        } else {
+            None
+        };
+        match verdict {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    Some(false)
+}
+
+fn isinstance_fast_tuple_other(
+    obj: &Value,
+    obj_kind: &ValueKind<'_>,
+    items: &[Value],
+    depth: u8,
+) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    for item in items {
+        let verdict = if let Some(opaque) = item.as_opaque() {
+            match opaque {
+                pyrust_core::Opaque::PyClass(cls_rc) => {
+                    isinstance_fast_other_class(obj, obj_kind, cls_rc)
+                }
+                pyrust_core::Opaque::SmallTuple1 { items, .. } => {
+                    isinstance_fast_tuple_other(obj, obj_kind, items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple2 { items, .. } => {
+                    isinstance_fast_tuple_other(obj, obj_kind, items, depth - 1)
+                }
+                pyrust_core::Opaque::SmallTuple3 { items, .. } => {
+                    isinstance_fast_tuple_other(obj, obj_kind, items, depth - 1)
+                }
+                _ => None,
+            }
+        } else if let Some(nested) = item.as_tuple() {
+            isinstance_fast_tuple_other(obj, obj_kind, nested, depth - 1)
+        } else {
+            None
+        };
+        match verdict {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    Some(false)
+}
+
+fn isinstance_fast_other_class(
+    obj: &Value,
+    obj_kind: &ValueKind<'_>,
+    cls_rc: &Rc<RefCell<PyClass>>,
+) -> Option<bool> {
+    if matches!(obj_kind, ValueKind::PyClass(_)) {
+        return (cls_rc.borrow().canonical_tag == Some(pyrust_core::CanonicalClassTag::Object))
+            .then_some(true);
+    }
+    let cls_borrowed = cls_rc.borrow();
+    if let Some(tag) = cls_borrowed.canonical_tag {
+        if tag == pyrust_core::CanonicalClassTag::Object {
+            return Some(true);
+        }
+        if tag.is_primitive() {
+            return Some(primitive_tag_matches_kind(obj_kind, tag));
+        }
+        return None;
+    }
+    if cls_borrowed.builtin_type_tag.is_some() {
+        drop(cls_borrowed);
+        return canonical_class_isinstance_fast(obj, cls_rc);
+    }
+    if is_exact_primitive_kind(obj_kind) && isinstance_plan_has_plain_target(&cls_borrowed) {
+        return Some(false);
+    }
+    None
+}
+
 /// Compare an exception class against a canonical built-in exception class.
 ///
 /// Walks the immutable canonical exception tags. Python-visible names are not
@@ -483,5 +926,180 @@ pub(crate) fn replace_instance_dict(
                 "__dict__ must be set to a dictionary, not a '{type_name}'"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod isinstance_fast_tests {
+    use super::*;
+
+    fn make_class(name: &str, base: Option<Rc<RefCell<PyClass>>>) -> Rc<RefCell<PyClass>> {
+        Rc::new(RefCell::new(PyClass::new(
+            name,
+            name,
+            base,
+            IndexMap::new(),
+        )))
+    }
+
+    fn make_instance(class: &Rc<RefCell<PyClass>>) -> Value {
+        Value::py_instance(Rc::new(RefCell::new(PyInstance {
+            class: Rc::clone(class),
+            attrs: InstanceAttrs::default(),
+        })))
+    }
+
+    #[test]
+    fn exact_instance_matches_even_when_target_unstamped_or_non_plain() {
+        let cls = make_class("Hooked", None);
+        let inst = make_instance(&cls);
+        let cls_val = Value::py_class(Rc::clone(&cls));
+
+        // Unstamped target still answers exact-type match immediately.
+        assert_eq!(isinstance_fast(&inst, &cls_val), Some(true));
+
+        // Even when explicitly marked non-plain (e.g. metaclass __instancecheck__
+        // returning False), CPython 3.12 Py_IS_TYPE precedes __instancecheck__.
+        record_isinstance_plain_target(&cls, false);
+        assert_eq!(isinstance_fast(&inst, &cls_val), Some(true));
+
+        // A subclass instance must fall back (`None`) when target is non-plain.
+        let sub = make_class("SubHooked", Some(Rc::clone(&cls)));
+        let sub_inst = make_instance(&sub);
+        assert_eq!(isinstance_fast(&sub_inst, &cls_val), None);
+    }
+
+    #[test]
+    fn stamped_plain_target_mro_and_hierarchy_invalidation() {
+        let base_a = make_class("BaseA", None);
+        let base_b = make_class("BaseB", None);
+        let child = make_class("Child", Some(Rc::clone(&base_a)));
+        let inst = make_instance(&child);
+
+        let a_val = Value::py_class(Rc::clone(&base_a));
+        let b_val = Value::py_class(Rc::clone(&base_b));
+
+        // Unstamped targets fall back to slow path.
+        assert_eq!(isinstance_fast(&inst, &a_val), None);
+        assert_eq!(isinstance_fast(&inst, &b_val), None);
+
+        // Stamp both as plain targets.
+        record_isinstance_plain_target(&base_a, true);
+        record_isinstance_plain_target(&base_b, true);
+        assert_eq!(isinstance_fast(&inst, &a_val), Some(true));
+        assert_eq!(isinstance_fast(&inst, &b_val), Some(false));
+        assert!(child.borrow().isinstance_plan_cache.get().is_some());
+
+        // Simulate `__bases__` reassignment (`Child.__bases__ = (BaseB,)`):
+        // mutating `base` + bumping mutation_version and class epoch must
+        // invalidate cached stamps and immediately reflect the new hierarchy.
+        {
+            let mut c = child.borrow_mut();
+            c.base = Some(Rc::clone(&base_b));
+            c.bump_mutation_version();
+        }
+        pyrust_core::bump_class_epoch();
+
+        // After epoch bump, stale target stamps fall back (`None`).
+        assert_eq!(isinstance_fast(&inst, &a_val), None);
+        assert_eq!(isinstance_fast(&inst, &b_val), None);
+
+        // Re-stamping observes the updated base chain.
+        record_isinstance_plain_target(&base_a, true);
+        record_isinstance_plain_target(&base_b, true);
+        assert_eq!(isinstance_fast(&inst, &a_val), Some(false));
+        assert_eq!(isinstance_fast(&inst, &b_val), Some(true));
+    }
+
+    #[test]
+    fn multiple_inheritance_extra_bases_and_sibling_bits_preserved() {
+        let m1 = make_class("Mixin1", None);
+        let m2 = make_class("Mixin2", None);
+        let cls = make_class("Combined", Some(Rc::clone(&m1)));
+        cls.borrow_mut().extra_bases.push(Rc::clone(&m2));
+
+        let inst = make_instance(&cls);
+        let m2_val = Value::py_class(Rc::clone(&m2));
+        record_isinstance_plain_target(&m2, true);
+        assert_eq!(isinstance_fast(&inst, &m2_val), Some(true));
+
+        // Recording both receiver and target bits on the same class preserves both.
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        record_isinstance_plain_target(&cls, true);
+        let (_, _, bits) = cls.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_TARGET
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+        );
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        assert!(isinstance_plan_has_plain_target(&cls.borrow()));
+    }
+
+    #[test]
+    fn custom_class_attr_receiver_falls_back_on_miss_and_invalidates_on_epoch() {
+        let base = make_class("PlainBase", None);
+        let other = make_class("OtherTarget", None);
+        let sub = make_class("DynamicSub", Some(Rc::clone(&base)));
+        let inst = make_instance(&sub);
+        let other_val = Value::py_class(Rc::clone(&other));
+
+        record_isinstance_plain_target(&other, true);
+        assert_eq!(isinstance_fast(&inst, &other_val), Some(false));
+
+        // Adding `__class__` to ancestor + bumping epoch invalidates receiver bit.
+        base.borrow_mut()
+            .attrs
+            .insert("__class__".to_string(), Value::none());
+        base.borrow().bump_mutation_version();
+        pyrust_core::bump_class_epoch();
+
+        record_isinstance_plain_target(&other, true);
+        assert!(!class_is_plain_isinstance_receiver(&sub));
+        assert_eq!(isinstance_fast(&inst, &other_val), None);
+    }
+
+    #[test]
+    fn saturated_mutation_version_refuses_to_cache() {
+        let cls = make_class("Saturated", None);
+        cls.borrow().mutation_version.set(u64::MAX);
+        record_isinstance_plain_target(&cls, true);
+        assert_eq!(cls.borrow().isinstance_plan_cache.get(), None);
+        assert!(!isinstance_plan_has_plain_target(&cls.borrow()));
+    }
+
+    #[test]
+    fn tuple_fast_path_preserves_order_and_depth_limit() {
+        let a = make_class("TupleA", None);
+        let b = make_class("TupleB", None);
+        let inst = make_instance(&b);
+
+        // `a` is unstamped -> `(a, b)` must return `None` rather than skipping `a`.
+        let pair_ab = Value::tuple(vec![
+            Value::py_class(Rc::clone(&a)),
+            Value::py_class(Rc::clone(&b)),
+        ]);
+        assert_eq!(isinstance_fast(&inst, &pair_ab), None);
+
+        // Once `a` is stamped plain, `(a, b)` settles `Some(true)`.
+        record_isinstance_plain_target(&a, true);
+        assert_eq!(isinstance_fast(&inst, &pair_ab), Some(true));
+
+        // Short-circuit before invalid leaf `(b, 123)` returns `Some(true)`.
+        let pair_b_bad = Value::tuple(vec![Value::py_class(Rc::clone(&b)), Value::int(123)]);
+        assert_eq!(isinstance_fast(&inst, &pair_b_bad), Some(true));
+
+        // Miss before invalid leaf `(a, 123)` returns `None` so TypeError fires.
+        let pair_a_bad = Value::tuple(vec![Value::py_class(Rc::clone(&a)), Value::int(123)]);
+        assert_eq!(isinstance_fast(&inst, &pair_a_bad), None);
+
+        // Nesting beyond `ISINSTANCE_FAST_MAX_TUPLE_DEPTH` falls back to slow path.
+        let mut nested = Value::py_class(Rc::clone(&b));
+        for _ in 0..=ISINSTANCE_FAST_MAX_TUPLE_DEPTH {
+            nested = Value::tuple(vec![nested]);
+        }
+        assert_eq!(isinstance_fast(&inst, &nested), None);
     }
 }

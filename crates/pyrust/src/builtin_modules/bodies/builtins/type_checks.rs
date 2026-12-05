@@ -144,12 +144,21 @@ fn isinstance_check(
             }
             return Ok(false);
         }
-        // Fast path: exact interpreter-owned primitive and iterator/slice
-        // classes settle from immutable tags before the union / typing /
-        // metaclass / Protocol scaffolding below (none of which can match a
-        // `PyClass`). Dynamic subclass, provider and metatype carriers return
-        // `None` and retain the normal typed-class path.
         ValueKind::PyClass(cls_rc) => {
+            // CPython 3.12 `Py_IS_TYPE(inst, cls)` returns True before any
+            // `__instancecheck__` hook (issue #3820): exact instances always
+            // match their own class even if a metaclass `__instancecheck__`
+            // would return False or raise.
+            if let ValueKind::PyInstance(inst) = obj.kind()
+                && Rc::ptr_eq(&inst.borrow().class, cls_rc)
+            {
+                return Ok(true);
+            }
+            // Fast path: exact interpreter-owned primitive and iterator/slice
+            // classes settle from immutable tags before the union / typing /
+            // metaclass / Protocol scaffolding below (none of which can match a
+            // `PyClass`). Dynamic subclass, provider and metatype carriers return
+            // `None` and retain the normal typed-class path.
             if let Some(hit) = crate::interpreter::canonical_class_isinstance_fast(obj, cls_rc) {
                 return Ok(hit);
             }
@@ -248,6 +257,7 @@ fn isinstance_check(
             crate::interpreter::metaclass_dunder_for_call(cls_rc, "__instancecheck__")
                 .transpose()?
         {
+            crate::interpreter::record_isinstance_plain_target(cls_rc, false);
             let call_args = [crate::interpreter::ExpandedCallArg {
                 name: None,
                 value: obj.clone(),
@@ -268,6 +278,7 @@ fn isinstance_check(
             .get("__instancecheck__")
             .is_some_and(is_class_level_check_hook);
         if has_ic {
+            crate::interpreter::record_isinstance_plain_target(cls_rc, false);
             let cls_val = Value::py_class(Rc::clone(cls_rc));
             let ic_fn = interp.get_attr(&cls_val, "__instancecheck__")?;
             let call_args = [crate::interpreter::ExpandedCallArg {
@@ -293,8 +304,16 @@ fn isinstance_check(
             && !crate::builtin_modules::typing::is_protocol_marker_class(cls_rc)
             && class_is_protocol(cls_rc)
         {
+            crate::interpreter::record_isinstance_plain_target(cls_rc, false);
             return protocol_structural_isinstance(obj, cls_rc);
         }
+        // Stamp `cls_rc` for the zero-dispatch `isinstance_fast` path (#3820).
+        // `typing.List`/`typing.Dict` legacy aliases delegate to another class
+        // and `type` uses `PyClass`-only semantics, so exclude both.
+        let is_plain_target = crate::builtin_modules::typing::legacy_alias_delegate(cls_rc)
+            .is_none()
+            && !Rc::ptr_eq(cls_rc, &type_class_singleton());
+        crate::interpreter::record_isinstance_plain_target(cls_rc, is_plain_target);
     }
     if isinstance_single(obj, cls) {
         return Ok(true);
@@ -306,12 +325,11 @@ fn isinstance_check(
     // miss path when the instance's class defines a custom `__getattribute__`
     // (ignoring `object`'s default slot wrapper, which is always present on
     // `object.__dict__`) or a `__class__` attribute (`object` has none here),
-    // cached per `(class, mutation_version, class_epoch)` so ordinary instances
-    // skip both the MRO hash walks and the generic attribute lookup.
+    // cached on `PyClass::isinstance_plan_cache` (#3818 / #3820).
     if let ValueKind::PyInstance(inst) = obj.kind() {
         let has_override = {
             let borrowed = inst.borrow();
-            class_has_dynamic_class_override(&borrowed.class)
+            !crate::interpreter::class_is_plain_isinstance_receiver(&borrowed.class)
         };
         if has_override {
             let actual_cls = Rc::clone(&inst.borrow().class);
@@ -324,71 +342,6 @@ fn isinstance_check(
         }
     }
     Ok(false)
-}
-
-struct DynamicClassOverrideCacheEntry {
-    class: std::rc::Weak<RefCell<PyClass>>,
-    class_version: u64,
-    class_epoch: u64,
-    has_override: bool,
-}
-
-const DYNAMIC_CLASS_OVERRIDE_CACHE_SLOTS: usize = 32;
-
-// Thread-local justification:
-// (a) Why `gil_local!`: caches per `!Send` `PyClass` whether its MRO defines a
-//     custom `__getattribute__` or a `__class__` attribute so the `isinstance`
-//     miss tail avoids two full MRO hash walks on every plain-instance miss.
-// (b) Multi-interpreter / multi-threaded impact: `gil_local!` isolates each
-//     interpreter's table, and each slot holds a `Weak<RefCell<PyClass>>`
-//     validated by `(mutation_version, class_epoch)` via `class_cache_stamp`,
-//     preventing ABA pointer reuse and invalidating on any class/base mutation.
-pyrust_core::gil_local! {
-    static DYNAMIC_CLASS_OVERRIDE_CACHE: RefCell<
-        [Option<DynamicClassOverrideCacheEntry>; DYNAMIC_CLASS_OVERRIDE_CACHE_SLOTS],
-    > = const { RefCell::new([const { None }; DYNAMIC_CLASS_OVERRIDE_CACHE_SLOTS]) };
-}
-
-/// Whether `class`'s MRO defines a custom `__getattribute__` (excluding
-/// `object`'s default slot wrapper) or a `__class__` attribute (`object` has
-/// none in PyRust).  Backed by a fixed-size, epoch-stamped `gil_local!` cache.
-#[inline]
-fn class_has_dynamic_class_override(class: &Rc<RefCell<PyClass>>) -> bool {
-    let ptr = Rc::as_ptr(class);
-    let version = class.borrow().mutation_version.get();
-    let p = ptr as usize;
-    let slot_idx = ((p >> 5) ^ (p >> 10) ^ (p >> 15)) & (DYNAMIC_CLASS_OVERRIDE_CACHE_SLOTS - 1);
-    if let Some(hit) = DYNAMIC_CLASS_OVERRIDE_CACHE.with(|cache| {
-        let slots = cache.borrow();
-        let entry = slots[slot_idx].as_ref()?;
-        if entry.class.as_ptr() == ptr
-            && pyrust_core::class_cache_stamp_matches(
-                version,
-                entry.class_version,
-                entry.class_epoch,
-            )
-        {
-            Some(entry.has_override)
-        } else {
-            None
-        }
-    }) {
-        return hit;
-    }
-    let has_override = crate::interpreter::lookup_class_attr(class, "__getattribute__")
-        .is_some_and(|v| crate::interpreter::is_custom_getattribute(&v))
-        || crate::interpreter::lookup_class_attr(class, "__class__").is_some();
-    if let Some((class_version, class_epoch)) = pyrust_core::class_cache_stamp(version) {
-        DYNAMIC_CLASS_OVERRIDE_CACHE.with(|cache| {
-            cache.borrow_mut()[slot_idx] = Some(DynamicClassOverrideCacheEntry {
-                class: Rc::downgrade(class),
-                class_version,
-                class_epoch,
-                has_override,
-            });
-        });
-    }
-    has_override
 }
 
 /// `types.GenericAlias.__instancecheck__` / `__subclasscheck__` (CPython 3.12

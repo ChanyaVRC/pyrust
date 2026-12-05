@@ -108,8 +108,8 @@ mod iteration {
 
 mod reflection {
     use super::{
-        ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, PyValue,
-        PyValueRef, Rc, Result, UserFunctionKind, Value, ValueKind, attr_name_arg,
+        ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, PyValueRef, Rc,
+        Result, UserFunctionKind, Value, ValueKind, attr_name_arg,
         calling_frame_has_future_annotations, class_suppresses_instance_dict, compare_values,
         current_locals_value, dir_names, extract_ast_linenos, extract_compile_filename,
         extract_source_text, inject_builtins_into_globals, instance_is_ast_subclass,
