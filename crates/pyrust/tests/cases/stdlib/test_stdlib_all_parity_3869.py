@@ -107,9 +107,12 @@ else:
     assert "errorTab" not in socket.__all__
     assert "fromshare" not in socket.__all__
 
-# `asyncio.__all__` cross-platform prefix & platform tail order.
-print("asyncio_core_86:", asyncio.__all__[:86])
-tail = asyncio.__all__[86:]
+# `asyncio.__all__` cross-platform core order & platform tail order.
+core_without_unix_streams = tuple(
+    n for n in asyncio.__all__ if n not in ("open_unix_connection", "start_unix_server")
+)
+print("asyncio_core_86:", core_without_unix_streams[:86])
+tail = asyncio.__all__[asyncio.__all__.index("SubprocessTransport") + 1:]
 assert "SelectorEventLoop" in tail
 assert "DefaultEventLoopPolicy" in tail
 assert tail.index("SelectorEventLoop") < tail.index("DefaultEventLoopPolicy")

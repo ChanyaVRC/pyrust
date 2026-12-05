@@ -267,6 +267,8 @@ pub(crate) const ASYNCIO_ALL: &[&str] = &[
     "StreamReaderProtocol",
     "open_connection",
     "start_server",
+    "open_unix_connection",
+    "start_unix_server",
     // subprocess
     "create_subprocess_exec",
     "create_subprocess_shell",
