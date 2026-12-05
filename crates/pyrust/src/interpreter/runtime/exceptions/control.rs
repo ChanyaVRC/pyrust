@@ -195,7 +195,7 @@ impl Interpreter {
     }
 
     /// Construct an AssertionError and attach the active implicit context.
-    pub(crate) fn prepare_assertion_error(&self, message: Option<Value>) -> Result<Value> {
+    pub(crate) fn prepare_assertion_error(&mut self, message: Option<Value>) -> Result<Value> {
         let class = self
             .cold
             .exc_classes
@@ -205,17 +205,59 @@ impl Interpreter {
                 PyError::runtime("built-in exception 'AssertionError' is not defined".to_string())
             })?;
         let exception = instantiate_exception(class, message.into_iter().collect());
-        self.attach_implicit_context(&exception);
+        self.attach_raise_site_context(&exception);
         Ok(exception)
     }
 
     /// Coerce and prepare an explicit `raise value`.
     pub(crate) fn prepare_explicit_raise(&mut self, value: Value) -> Result<Value> {
         let exception = self.coerce_to_exception(value)?;
-        self.attach_implicit_context(&exception);
+        self.attach_raise_site_context(&exception);
         self.reraise_is_bare = false;
         self.reset_captured_frames_if_reraise(&exception);
         Ok(exception)
+    }
+
+    /// [`Self::attach_implicit_context`] for a VM `raise` / `assert`, noting
+    /// what it attached for the catch site that runs next (#3827).
+    ///
+    /// The raising frame's `handle_vm_error` always runs right after the
+    /// raise instruction, before any other Python code (a `sys.settrace`
+    /// exception event drops the note first), and consumes the note whether
+    /// it catches or not.  With nothing in between, a catch of the same
+    /// exception at the same handled-exception depth would repeat the very
+    /// attach done here, which is idempotent.
+    fn attach_raise_site_context(&mut self, exc: &Value) {
+        self.attach_implicit_context(exc);
+        let depth = self.handled_exc_stack.len();
+        self.cold.raise_context_attached = match exc.kind() {
+            // An empty stack attaches nothing; the catch site's own check of
+            // the stack is as cheap as the note.
+            ValueKind::PyInstance(instance) if depth != 0 => Some((Rc::downgrade(instance), depth)),
+            _ => None,
+        };
+    }
+
+    /// The catch site's half of PEP 3134 implicit chaining: attach the
+    /// handled exception as `exc`'s `__context__` unless `raise_site` (the
+    /// note [`Self::attach_raise_site_context`] left for this catch) shows
+    /// the raise already did exactly that (#3827).
+    pub(crate) fn attach_catch_site_context(
+        &self,
+        exc: &Value,
+        raise_site: Option<(std::rc::Weak<RefCell<PyInstance>>, usize)>,
+    ) {
+        if self.handled_exc_stack.is_empty() {
+            return;
+        }
+        if let Some((raised, depth)) = raise_site
+            && depth == self.handled_exc_stack.len()
+            && let ValueKind::PyInstance(instance) = exc.kind()
+            && std::ptr::eq(raised.as_ptr(), Rc::as_ptr(instance))
+        {
+            return;
+        }
+        self.attach_implicit_context(exc);
     }
 
     /// Coerce and prepare `raise value from cause`.
@@ -226,7 +268,7 @@ impl Interpreter {
     ) -> Result<Value> {
         let exception = self.coerce_to_exception(value)?;
         let cause = self.coerce_to_exception_cause(cause)?;
-        self.attach_implicit_context(&exception);
+        self.attach_raise_site_context(&exception);
         if let ValueKind::PyInstance(instance) = exception.kind() {
             let mut instance = instance.borrow_mut();
             instance.attrs.insert_slot("__cause__", cause);
@@ -331,21 +373,56 @@ impl Interpreter {
         match value.kind() {
             ValueKind::PyClass(class) => {
                 let class = Rc::clone(class);
-                if is_exception_class(&class) {
-                    // Use call_class_expanded so that user-defined __init__ is
-                    // invoked (e.g. `raise MyError` where MyError.__init__ has
-                    // default args).  Mirrors CPython's do_raise behaviour.
-                    self.call_class_expanded(class, &[])
-                } else {
-                    Err(pyrust_core::type_err!(
+                let kinds = classify_exception_class(&class);
+                if !kinds.exception {
+                    return Err(pyrust_core::type_err!(
                         "exceptions must derive from BaseException"
-                    ))
+                    ));
                 }
+                if let Some(exception) = self.construct_bare_base_layout_exception(&class, &kinds) {
+                    return Ok(exception);
+                }
+                // Use call_class_expanded so that user-defined __init__ is
+                // invoked (e.g. `raise MyError` where MyError.__init__ has
+                // default args).  Mirrors CPython's do_raise behaviour.
+                self.call_class_expanded(class, &[])
             }
             _ => Err(pyrust_core::type_err!(
                 "exceptions must derive from BaseException"
             )),
         }
+    }
+
+    /// `Cls()` for `raise Cls` when the generic construction would only pack
+    /// an empty `args` (issue #3827): the class has no metaclass (so
+    /// `type.__call__` and `object.__new__`'s abstract check are the default
+    /// ones), and neither it nor an ancestor defines `__new__` / `__init__`
+    /// or belongs to a built-in family with attributes of its own.  These are
+    /// exactly the facts `call_class_expanded` → `default_construct` →
+    /// `construct_exception_instance` re-derive before taking the same
+    /// allocation, so the observable result is identical; anything else
+    /// returns `None` and keeps the generic path.
+    fn construct_bare_base_layout_exception(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        kinds: &ExcClassKinds,
+    ) -> Option<Value> {
+        if !kinds.has_base_layout_only()
+            || kinds.has_user_new
+            || kinds.has_user_init
+            || class.borrow().metatype.is_some()
+        {
+            return None;
+        }
+        // `default_construct` counts every exception construction for the
+        // finalizer bookkeeping once a finalizer is armed (issue #3341).
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0 {
+            self.note_possible_finalizable_instance(class);
+        }
+        Some(instantiate_base_layout_exception(
+            Rc::clone(class),
+            Value::tuple_from_slice(&[]),
+        ))
     }
 
     /// Validate and coerce a `raise X from Y` cause value.

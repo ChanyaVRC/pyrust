@@ -570,6 +570,15 @@ pub(crate) struct InterpreterColdState {
     /// identity, so a re-raise that never reaches a handler (swallowed by an
     /// `__exit__`) cannot affect a later, unrelated exception.
     pub(crate) reraised_with_traceback: Option<Weak<RefCell<PyInstance>>>,
+    /// The exception an explicit `raise` / `assert` just gave its implicit
+    /// `__context__`, with the `handled_exc_stack` depth it was attached at;
+    /// consumed by the next VM catch site (#3827).  A catch of that very
+    /// exception at the same depth would attach the same context again — the
+    /// attach never replaces a set `__context__` and never links an
+    /// exception to itself — so it skips the second attach.  Held weakly and
+    /// compared by identity, like `reraised_with_traceback`, so a raise that
+    /// never reaches a handler cannot affect a later, unrelated exception.
+    pub(crate) raise_context_attached: Option<(Weak<RefCell<PyInstance>>, usize)>,
     /// Set by the VM catch site (`handle_vm_error`) around recording the
     /// caught exception's traceback: it resets the captured unwind frames
     /// right afterwards, so the deferred traceback may take them instead
@@ -802,6 +811,7 @@ impl InterpreterColdState {
             memo_stats: std::collections::HashMap::new(),
             memo_in_flight: std::collections::HashSet::new(),
             reraised_with_traceback: None,
+            raise_context_attached: None,
             catch_takes_captured_frames: false,
             traceback_funcnames: Default::default(),
             traceback_funcname_next: 0,
