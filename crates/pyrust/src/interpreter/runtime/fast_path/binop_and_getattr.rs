@@ -36,6 +36,34 @@ fn set_binop_cache(
     }
 }
 
+/// Validate a cached plain `@property` read (#3382 / #3825) against `regs[obj]`.
+///
+/// `property` is a data descriptor, so it wins over the instance `__dict__` and
+/// the hit does not probe `inst.attrs`. The class guards below are the only
+/// validation needed; the fill policy already excluded `__getattribute__` /
+/// `__getattr__` / `property` subclasses / non-function getters.
+#[inline(always)]
+fn try_property_get_hit(
+    regs: &RegSlice,
+    entry: &crate::bytecode::PropertyGetCacheEntry,
+    obj: crate::bytecode::Reg,
+) -> Option<(Rc<pyrust_core::UserFunction>, Value)> {
+    let inst_rc = regs[obj as usize].as_py_instance_rc()?;
+    let inst = inst_rc.borrow();
+    let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
+    let stamp_ok = pyrust_core::class_cache_stamp_matches(
+        inst.class.borrow().mutation_version.get(),
+        entry.class_version,
+        entry.epoch,
+    );
+    if !(same_class && stamp_ok) {
+        return None;
+    }
+    drop(inst);
+    let fget = entry.fget.upgrade_user_function()?;
+    Some((fget, regs[obj as usize].clone()))
+}
+
 impl Interpreter {
     /// Cold fallback for `exec_binop`: evaluates `eval_binary` without changing
     /// the site's cache state (e.g. edge cases like float div-by-zero or
@@ -297,15 +325,39 @@ impl Interpreter {
         }
     }
 
+    /// Cold fallback for invoking a cached `@property` getter natively when the
+    /// call trampoline declines (e.g. active trace/profile hook, generator
+    /// getter, non-plain arity, `self_bind`, or `exec_get_attr` invoked outside
+    /// the VM dispatch loop).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn call_property_getter_slow(
+        &mut self,
+        fget: Rc<pyrust_core::UserFunction>,
+        receiver: Value,
+    ) -> Result<Value> {
+        self.call_user_function_expanded(
+            fget,
+            &[ExpandedCallArg {
+                name: None,
+                value: receiver,
+            }],
+            &[],
+        )
+    }
+
     /// Full `Insn::GetAttr` body: the InstanceAttr / ClassAttr inline-cache hit
     /// path followed by the slow-path `get_attr` call + cache fill / invalidation.
     /// The cache machinery (#1912, epoch/version guards #2102/#2108) is verbatim.
+    ///
+    /// Returns `Ok(Some((fget, receiver)))` on a cached plain `@property` hit
+    /// (#3825) so the dispatch loop can run `fget` on the call trampoline.
     #[inline(always)]
     // Hot-path VM instruction handler: the arg list is the decoded `GetAttr`
     // operands (dst/obj/name_idx + regs/code/pc/num_locals) feeding the inline
     // attribute cache; do not bundle into a struct on this dispatch-loop path.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_get_attr(
+    pub(super) fn exec_get_attr_or_property(
         &mut self,
         regs: &mut RegSlice,
         code: &crate::bytecode::FnCode,
@@ -314,7 +366,7 @@ impl Interpreter {
         obj: crate::bytecode::Reg,
         name_idx: u16,
         num_locals: crate::bytecode::Reg,
-    ) -> Result<()> {
+    ) -> Result<Option<(Rc<pyrust_core::UserFunction>, Value)>> {
         use crate::bytecode::AttrCacheEntry;
         use pyrust_core::UserFunctionKind;
 
@@ -420,36 +472,13 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
-                // Plain `@property` read (#3382): `property` is a data
-                // descriptor, so it wins over the instance `__dict__` and the
-                // hit does not probe `inst.attrs`.  The class guards below are
-                // the only validation needed; the fill policy already
-                // excluded `__getattribute__` / `__getattr__` / `property`
-                // subclasses / non-function getters.
-                Some(AttrCacheEntry::PropertyGet(entry)) => {
-                    if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
-                        let inst = inst_rc.borrow();
-                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        if same_class && stamp_ok {
-                            drop(inst);
-                            entry
-                                .fget
-                                .upgrade_user_function()
-                                .map_or(AttrFastResult::Miss, |fget| {
-                                    AttrFastResult::Property(fget, regs[obj as usize].clone())
-                                })
-                        } else {
-                            AttrFastResult::Miss
-                        }
-                    } else {
-                        AttrFastResult::Miss
-                    }
-                }
+                // Plain `@property` read (#3382 / #3825): validated by
+                // `try_property_get_hit` and handed back to the dispatch loop
+                // so the getter runs on the call trampoline.
+                Some(AttrCacheEntry::PropertyGet(entry)) => try_property_get_hit(regs, entry, obj)
+                    .map_or(AttrFastResult::Miss, |(fget, receiver)| {
+                        AttrFastResult::Property(fget, receiver)
+                    }),
                 // Tuple item descriptor read (`namedtuple` fields): a data
                 // descriptor whose `__get__` is `instance[index]` on the tuple
                 // storage.  A non-tuple receiver or an out-of-range index
@@ -602,18 +631,9 @@ impl Interpreter {
         match fast {
             AttrFastResult::Hit(result) => {
                 regs[dst as usize] = result;
+                Ok(None)
             }
-            AttrFastResult::Property(fget, receiver) => {
-                let result = self.call_user_function_expanded(
-                    fget,
-                    &[ExpandedCallArg {
-                        name: None,
-                        value: receiver,
-                    }],
-                    &[],
-                )?;
-                regs[dst as usize] = result;
-            }
+            AttrFastResult::Property(fget, receiver) => Ok(Some((fget, receiver))),
             AttrFastResult::Miss => {
                 let name = code.names.get(name_idx as usize).ok_or_else(|| {
                     PyError::runtime(format!(
@@ -631,7 +651,29 @@ impl Interpreter {
                 // measured to *regress* the bound-method hot path by ~6% (it
                 // perturbed LLVM's codegen of the hot ClassAttr arm).
                 fill_get_attr_cache(code, pc, name, &obj_val);
+                Ok(None)
             }
+        }
+    }
+
+    /// Synchronous `Insn::GetAttr` helper for non-trampoline call sites (e.g.
+    /// `exec_get_attr_for_with`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_get_attr(
+        &mut self,
+        regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        pc: usize,
+        dst: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        name_idx: u16,
+        num_locals: crate::bytecode::Reg,
+    ) -> Result<()> {
+        if let Some((fget, receiver)) =
+            self.exec_get_attr_or_property(regs, code, pc, dst, obj, name_idx, num_locals)?
+        {
+            regs[dst as usize] = self.call_property_getter_slow(fget, receiver)?;
         }
         Ok(())
     }

@@ -401,9 +401,31 @@ impl Interpreter {
                         vm_try!(self.eval_concat_fast(&regs, *base, *count, num_locals));
                 }
                 Insn::GetAttr(dst, obj, name_idx) => {
-                    vm_try!(
-                        self.exec_get_attr(&mut regs, code, pc, *dst, *obj, *name_idx, num_locals)
-                    );
+                    if let Some((fget, recv)) = vm_try!(self.exec_get_attr_or_property(
+                        &mut regs, code, pc, *dst, *obj, *name_idx, num_locals,
+                    )) {
+                        // Cached plain `@property` getter (#3825): run on the
+                        // call trampoline like `CALL_METHOD` instead of opening
+                        // a nested native VM frame.
+                        if fget.self_bind.is_none()
+                            && vm_tramp_arity_may_fit(fget.trampoline_arity, 1)
+                        {
+                            tramp_finish!(self.vm_tramp_try_method(
+                                *dst,
+                                &fget,
+                                recv,
+                                0,
+                                0,
+                                &mut unwind_state!(),
+                            ));
+                            let recv = regs[*obj as usize].clone();
+                            regs[*dst as usize] =
+                                vm_try!(self.call_property_getter_slow(fget, recv));
+                        } else {
+                            regs[*dst as usize] =
+                                vm_try!(self.call_property_getter_slow(fget, recv));
+                        }
+                    }
                 }
                 Insn::SetAttr(obj, name_idx, val) => {
                     vm_try!(
