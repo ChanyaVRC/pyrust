@@ -4,6 +4,67 @@ fn richcmp_subclass_backing(value: Value) -> Value {
     coerce_subclass_backing(&value, &[]).unwrap_or(value)
 }
 
+/// Receiver/arity guard shared by the unbound binary `int` slot wrappers.
+///
+/// CPython's `wrap_binaryfunc` checks the receiver type before arity
+/// (`int.__add__(1.5, 1)` -> `descriptor '__add__' requires a 'int' object
+/// but received a 'float'`), then requires exactly one operand
+/// (`expected 1 argument, got N`).  An `int`/`bool` subclass instance (receiver
+/// or operand) contributes its backing integer without redispatching any user
+/// override, exactly as the C slot does.
+fn int_slot_receiver(args: &[ExpandedCallArg], dunder: &'static str) -> Result<Value> {
+    let Some(first) = args.first() else {
+        return Err(pyrust_core::descriptor_needs_arg!(dunder, "int"));
+    };
+    let recv = richcmp_subclass_backing(first.value.clone());
+    if !matches!(
+        recv.kind(),
+        ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
+    ) {
+        return Err(pyrust_core::descriptor_requires!(
+            dunder,
+            "int",
+            pyrust_core::builtin_type_name(&first.value)
+        ));
+    }
+    Ok(recv)
+}
+
+fn int_slot_operands(args: &[ExpandedCallArg], dunder: &'static str) -> Result<(Value, Value)> {
+    let recv = int_slot_receiver(args, dunder)?;
+    if args.len() != 2 {
+        return Err(pyrust_core::type_err!(
+            "expected 1 argument, got {}",
+            args.len() - 1
+        ));
+    }
+    Ok((recv, richcmp_subclass_backing(args[1].value.clone())))
+}
+
+/// Unbound `str.__add__`/`str.__mul__`: CPython's `sq_concat`/`sq_repeat`
+/// wrappers validate the receiver (`descriptor '__add__' requires a 'str'
+/// object but received a 'int'`), then share the bound protocol dispatcher so
+/// arity and operand errors read identically to `"a".__add__(x)`.
+fn str_concat_repeat_slot(
+    interp: &mut crate::Interpreter,
+    args: &[ExpandedCallArg],
+    dunder: &'static str,
+) -> Result<Value> {
+    let Some(first) = args.first() else {
+        return Err(pyrust_core::descriptor_needs_arg!(dunder, "str"));
+    };
+    let recv = coerce_numeric(&first.value);
+    if !matches!(recv.kind(), ValueKind::Str(_)) {
+        return Err(pyrust_core::descriptor_requires!(
+            dunder,
+            "str",
+            pyrust_core::builtin_type_name(&first.value)
+        ));
+    }
+    let rest = args[1..].iter().map(|a| a.value.clone()).collect();
+    interp.dispatch_builtin_protocol_dunder(dunder, recv, rest)
+}
+
 pyrust_module! {
     /// Issue #1256: `int.__add__(self, value)` — exposes `int.__add__` as a
     /// class-level attribute so that `int.__add__(1, 2)` and
@@ -15,10 +76,7 @@ pyrust_module! {
     /// CPython signature: `int.__add__(self, value, /)`
     #[py_name = "int.__add__"]
     fn int_add_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__add__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__add__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -28,10 +86,7 @@ pyrust_module! {
     /// Issue #1256: `int.__sub__(self, value)`
     #[py_name = "int.__sub__"]
     fn int_sub_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__sub__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__sub__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -41,10 +96,7 @@ pyrust_module! {
     /// Issue #1256: `int.__mul__(self, value)`
     #[py_name = "int.__mul__"]
     fn int_mul_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__mul__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__mul__")?;
         // CPython's int.__mul__ only accepts integer types; string repetition
         // (1 * "x" = "x") is dispatched via str.__rmul__, not here.
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
@@ -56,10 +108,7 @@ pyrust_module! {
     /// Issue #1256: `int.__truediv__(self, value)`
     #[py_name = "int.__truediv__"]
     fn int_truediv_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__truediv__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__truediv__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -69,10 +118,7 @@ pyrust_module! {
     /// Issue #1256: `int.__floordiv__(self, value)`
     #[py_name = "int.__floordiv__"]
     fn int_floordiv_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__floordiv__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__floordiv__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -82,10 +128,7 @@ pyrust_module! {
     /// Issue #1256: `int.__mod__(self, value)`
     #[py_name = "int.__mod__"]
     fn int_mod_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__mod__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__mod__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -95,13 +138,19 @@ pyrust_module! {
     /// Issue #1256/#2386: `int.__pow__(self, value, mod=None)`
     #[py_name = "int.__pow__"]
     fn int_pow_dunder(args) -> Result<Value> {
-        let (a, b, m) = match args {
-            [a, b] => (a.value.clone(), b.value.clone(), None),
-            [a, b, m] => (a.value.clone(), b.value.clone(), Some(m.value.clone())),
-            [_] | [] => return Err(pyrust_core::descriptor_needs_arg!("__pow__", "int")),
+        let a = int_slot_receiver(args, "__pow__")?;
+        // `ternaryfunc` wrapper wording: leading space, 1..=2 operands.
+        let (b, m) = match args {
+            [_, b] => (b.value.clone(), None),
+            [_, b, m] => (b.value.clone(), Some(m.value.clone())),
+            [_] => {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
             _ => {
                 return Err(pyrust_core::type_err!(
-                    "expected at most 2 arguments, got {}",
+                    " expected at most 2 arguments, got {}",
                     args.len() - 1
                 ));
             }
@@ -135,10 +184,7 @@ pyrust_module! {
     /// Issue #1256: `int.__and__(self, value)`
     #[py_name = "int.__and__"]
     fn int_and_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__and__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__and__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -148,10 +194,7 @@ pyrust_module! {
     /// Issue #1256: `int.__or__(self, value)`
     #[py_name = "int.__or__"]
     fn int_or_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__or__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__or__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -161,10 +204,7 @@ pyrust_module! {
     /// Issue #1256: `int.__xor__(self, value)`
     #[py_name = "int.__xor__"]
     fn int_xor_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__xor__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__xor__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -174,10 +214,7 @@ pyrust_module! {
     /// Issue #1256: `int.__lshift__(self, value)`
     #[py_name = "int.__lshift__"]
     fn int_lshift_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__lshift__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__lshift__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -187,10 +224,7 @@ pyrust_module! {
     /// Issue #1256: `int.__rshift__(self, value)`
     #[py_name = "int.__rshift__"]
     fn int_rshift_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__rshift__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__rshift__")?;
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
         }
@@ -202,10 +236,7 @@ pyrust_module! {
     /// backing on either side without redispatching the subclass override.
     #[py_name = "int.__lt__"]
     fn int_lt_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__lt__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__lt__")?;
         let b = richcmp_subclass_backing(b);
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
@@ -216,10 +247,7 @@ pyrust_module! {
     /// Issue #1256: `int.__le__(self, value)`
     #[py_name = "int.__le__"]
     fn int_le_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__le__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__le__")?;
         let b = richcmp_subclass_backing(b);
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
@@ -230,10 +258,7 @@ pyrust_module! {
     /// Issue #1256: `int.__gt__(self, value)`
     #[py_name = "int.__gt__"]
     fn int_gt_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__gt__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__gt__")?;
         let b = richcmp_subclass_backing(b);
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
@@ -244,10 +269,7 @@ pyrust_module! {
     /// Issue #1256: `int.__ge__(self, value)`
     #[py_name = "int.__ge__"]
     fn int_ge_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__ge__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__ge__")?;
         let b = richcmp_subclass_backing(b);
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
             return Ok(Value::not_implemented());
@@ -258,10 +280,7 @@ pyrust_module! {
     /// Issue #1256: `int.__eq__(self, value)`
     #[py_name = "int.__eq__"]
     fn int_eq_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__eq__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__eq__")?;
         let b = richcmp_subclass_backing(b);
         // CPython's int.__eq__ returns NotImplemented for non-integer types;
         // pyrust's eval_binary(Eq) falls through to values_user_eq which
@@ -275,10 +294,7 @@ pyrust_module! {
     /// Issue #1256: `int.__ne__(self, value)`
     #[py_name = "int.__ne__"]
     fn int_ne_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__ne__", "int")),
-        };
+        let (a, b) = int_slot_operands(args, "__ne__")?;
         let b = richcmp_subclass_backing(b);
         // CPython's int.__ne__ returns NotImplemented for non-integer types.
         if !matches!(b.kind(), ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)) {
@@ -439,21 +455,13 @@ pyrust_module! {
     /// Issue #1256: `str.__add__(self, value)`
     #[py_name = "str.__add__"]
     fn str_add_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__add__", "str")),
-        };
-        _interp.eval_binary(coerce_numeric(&a), BinaryOp::Add, b)
+        str_concat_repeat_slot(_interp, args, "__add__")
     }
 
     /// Issue #1256: `str.__mul__(self, value)`
     #[py_name = "str.__mul__"]
     fn str_mul_dunder(args) -> Result<Value> {
-        let (a, b) = match args {
-            [a, b, ..] => (a.value.clone(), b.value.clone()),
-            _ => return Err(pyrust_core::descriptor_needs_arg!("__mul__", "str")),
-        };
-        _interp.eval_binary(coerce_numeric(&a), BinaryOp::Mul, b)
+        str_concat_repeat_slot(_interp, args, "__mul__")
     }
 
     /// Issue #1256: `str.__lt__(self, value)`

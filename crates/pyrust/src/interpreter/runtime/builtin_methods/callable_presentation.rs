@@ -168,17 +168,13 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
         "__ror__",
         "__xor__",
         "__rxor__",
-        // Issue #2424: `bool.__invert__` is a bool-owned slot wrapper.  Only
-        // ever resolved for `bool` here (`int.__invert__` isn't exposed), so
-        // adding it doesn't broaden any other type's surface.
+        // `nb_invert` (`int`/`bool`).
         "__invert__",
         // Issue #2536: the unary number-protocol slots (`nb_negative`/
         // `nb_positive`/`nb_absolute`), `nb_bool`, and the reflected arithmetic
-        // slots.  `complex` is the first primitive to expose these unbound
-        // (`complex.__neg__` → `<slot wrapper '__neg__' of 'complex' objects>`);
-        // `int`/`float` keep them protocol-only (and `int`/`range` `__bool__`
-        // resolve via earlier type-specific arms), so this only broadens
-        // `complex`'s repr surface.
+        // slots.  U12 (#3838) exposes the same slots unbound on `int`/`bool`
+        // and `float` (`int.__neg__`, `float.__radd__`, `str.__rmul__`, …);
+        // `int`/`range` `__bool__` resolve via earlier type-specific arms.
         "__neg__",
         "__pos__",
         "__abs__",
@@ -186,8 +182,13 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
         "__radd__",
         "__rmul__",
         "__rtruediv__",
+        "__rfloordiv__",
+        "__divmod__",
+        "__rdivmod__",
         "__rpow__",
         "__rsub__",
+        "__rlshift__",
+        "__rrshift__",
         "__lshift__",
         "__rshift__",
         "__iadd__",
