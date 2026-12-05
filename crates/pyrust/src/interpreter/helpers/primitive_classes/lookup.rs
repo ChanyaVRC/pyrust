@@ -72,7 +72,9 @@ pub(crate) fn is_untagged_builtin_type_class(class: &Rc<RefCell<PyClass>>) -> bo
         || is_module_type_class(class)
         || BUILTIN_TYPE_CLASSES.with(|classes| classes.iter().any(|entry| ptr == Rc::as_ptr(entry)))
         || DictViewClass::from_class(class).is_some()
-        || NativeIteratorClass::from_class(class) == Some(NativeIteratorClass::Bytearray)
+        // `bytearray_iterator` and the #3852 iterator types; the deque
+        // iterators carry an explicit `collections` `__module__`.
+        || NativeIteratorClass::from_class(class).is_some_and(|kind| kind.module() == "builtins")
         || is_opaque_builtin_type_class(class)
 }
 

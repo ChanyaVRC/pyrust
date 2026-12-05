@@ -662,15 +662,18 @@ impl Interpreter {
             && let Some(expected) = native_iterator_object_method_arity(method)
         {
             if args[1..].iter().any(|arg| arg.name.is_some()) {
-                return Err(pyrust_core::type_err!(
-                    "object.{method}() takes no keyword arguments"
-                ));
+                // Slot wrappers word it `wrapper __eq__() ...`; `object`'s
+                // method descriptors name their owner.
+                return Err(
+                    if matches!(method, "__sizeof__" | "__dir__" | "__format__") {
+                        pyrust_core::type_err!("object.{method}() takes no keyword arguments")
+                    } else {
+                        pyrust_core::type_err!("wrapper {method}() takes no keyword arguments")
+                    },
+                );
             }
             if args.len() - 1 != expected {
-                return Err(pyrust_core::type_err!(
-                    "expected {expected} arguments, got {}",
-                    args.len() - 1
-                ));
+                return Err(object_method_arity_error(method, expected, args.len() - 1));
             }
         }
         if let Some((type_name, method)) = name.split_once('.')

@@ -5,6 +5,7 @@ include!("type_objects/value_class.rs");
 include!("type_objects/type_names.rs");
 include!("type_objects/member_descriptors.rs");
 include!("type_objects/opaque_types.rs");
+include!("type_objects/iterator_types.rs");
 
 // Thread-local justification:
 // (a) Why `thread_local!`: Stores `!Send` `Rc<RefCell<PyClass>>` singletons for

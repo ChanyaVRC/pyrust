@@ -9,7 +9,6 @@ impl Interpreter {
         method: &str,
         args: Vec<Value>,
     ) -> Result<Value> {
-        let native_class = native_iterator_class(&receiver);
         // Async-generator protocol (#2280): `__aiter__` returns the async
         // generator itself; `__anext__`/`asend`/`athrow`/`aclose` return an
         // awaitable (`AsyncGenASend`) that the `await` machinery drives.
@@ -96,17 +95,13 @@ impl Interpreter {
             }
             "__iter__" => {
                 if !args.is_empty() {
-                    return Err(pyrust_core::type_err!(
-                        "generator.__iter__() takes no arguments"
-                    ));
+                    return Err(generator_slot_arity_error(&receiver, method, args.len()));
                 }
                 Ok(receiver)
             }
             "__next__" => {
                 if !args.is_empty() {
-                    return Err(pyrust_core::type_err!(
-                        "generator.__next__() takes no arguments"
-                    ));
+                    return Err(generator_slot_arity_error(&receiver, method, args.len()));
                 }
                 self.call_next(&receiver, None)
             }
@@ -235,7 +230,9 @@ impl Interpreter {
                 if args.len() != 1 {
                     // These iterators inherit `__reduce_ex__` from `object`, so
                     // CPython names `object` in the arity error.
-                    let owner = if builtin_iterator_pickle_surface(&receiver).is_some() {
+                    let owner = if builtin_iterator_pickle_surface(&receiver).is_some()
+                        || native_iterator_class(&receiver).is_some()
+                    {
                         std::borrow::Cow::Borrowed("object")
                     } else {
                         full_type_name_str(&receiver)
@@ -279,7 +276,7 @@ impl Interpreter {
             }
             "__setstate__"
                 if matches!(
-                    native_class,
+                    native_iterator_class(&receiver),
                     Some(NativeIteratorClass::Bytearray) | Some(NativeIteratorClass::Reversed)
                 ) || is_getitem_iterator(&receiver)
                     || is_reversed_iterator(&receiver) =>
@@ -317,7 +314,7 @@ impl Interpreter {
                 Ok(Value::none())
             }
             "__getattribute__"
-                if native_class.is_some()
+                if native_iterator_class(&receiver).is_some()
                     || is_getitem_iterator(&receiver)
                     || is_reversed_iterator(&receiver) =>
             {
@@ -449,14 +446,11 @@ impl Interpreter {
                 self.generator_send(receiver, sent_value)
             }
             other => {
-                if let Some(iterator_class) = native_class {
+                if let Some(iterator_class) = native_iterator_class(&receiver) {
                     if let Some(expected) = native_iterator_object_method_arity(other)
                         && args.len() != expected
                     {
-                        return Err(pyrust_core::type_err!(
-                            "expected {expected} arguments, got {}",
-                            args.len()
-                        ));
+                        return Err(object_method_arity_error(other, expected, args.len()));
                     }
                     if let Some(inherited) = lookup_class_attr(&iterator_class.singleton(), other)
                         && let ValueKind::BuiltinFunction(function_name) = inherited.kind()
@@ -1033,4 +1027,17 @@ fn provider_generator(receiver: &Value) -> Option<ProviderGenerator> {
     let provider = state.downcast_ref::<crate::interpreter::ProviderIterator>()?;
     let gen_fn = provider.generator_fn()?;
     Some((gen_fn, Rc::clone(provider.state_rc())))
+}
+
+/// Arity error for the `__iter__` / `__next__` slot wrappers reached through a
+/// generator-backed object.  A concrete built-in iterator class reports the
+/// slot-wrapper wording CPython uses (`expected 0 arguments, got 1`); frame
+/// generators keep their established message.
+#[cold]
+#[inline(never)]
+fn generator_slot_arity_error(receiver: &Value, method: &str, given: usize) -> PyError {
+    if native_iterator_class(receiver).is_some() {
+        return wrapper_arity_error(0, given);
+    }
+    pyrust_core::type_err!("generator.{method}() takes no arguments")
 }

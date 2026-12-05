@@ -55,6 +55,13 @@ pub(crate) fn builtin_iterator_length_hint(state: &dyn std::any::Any) -> Iterato
         {
             return IteratorLengthHint::Absent;
         }
+        // CPython's `memory_iterator` defines no `__length_hint__` either
+        // (issue #3852), so `operator.length_hint` falls back to its default.
+        if frame.class.is_none()
+            && frame.type_name == NativeIteratorClass::MemoryIterator.class_name()
+        {
+            return IteratorLengthHint::Absent;
+        }
         return IteratorLengthHint::Count(Value::int(native_frame_remaining(frame)));
     }
     if let Some(range) = state.downcast_ref::<RangeIter>() {

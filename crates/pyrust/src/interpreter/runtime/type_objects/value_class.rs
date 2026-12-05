@@ -62,25 +62,26 @@ pub(crate) fn value_class(value: &Value) -> Value {
             } else if state.downcast_ref::<ZipIter>().is_some() {
                 Value::py_class(BuiltinTypeClass::Zip.singleton())
             } else if state.downcast_ref::<CallableIter>().is_some() {
-                Value::builtin_function("callable_iterator")
+                Value::py_class(NativeIteratorClass::CallableIterator.singleton())
             } else if let Some(iterator) = state.downcast_ref::<GetItemIter>() {
                 // A negative step marks the generic `reversed(seq)` cursor,
                 // whose CPython type is the `reversed` class itself.
                 if iterator.step < 0 {
                     Value::py_class(BuiltinTypeClass::Reversed.singleton())
                 } else {
-                    Value::builtin_function("iterator")
+                    Value::py_class(NativeIteratorClass::SequenceIterator.singleton())
                 }
             } else if state.downcast_ref::<RangeIter>().is_some() {
-                Value::builtin_function("range_iterator")
+                Value::py_class(NativeIteratorClass::RangeIterator.singleton())
             } else if state.downcast_ref::<BigRangeIter>().is_some() {
-                Value::builtin_function("longrange_iterator")
+                Value::py_class(NativeIteratorClass::LongRangeIterator.singleton())
             } else if let Some(native) = state.downcast_ref::<NativeIterFrame>() {
                 // `reversed(tuple/str/bytes/bytearray)` reports the `reversed`
                 // class in CPython; the per-type cursors (`list_reverseiterator`,
-                // `dict_keyiterator`, …) remain unmigrated name tokens.
-                native
-                    .class
+                // `dict_keyiterator`, …) are their own concrete classes
+                // (#3852).  Other native frames (`generator`, module-owned
+                // cursors) keep their name tokens.
+                NativeIteratorClass::of_frame(native)
                     .map(NativeIteratorClass::singleton)
                     .or_else(|| builtin_type_class_by_name(native.type_name))
                     .map(Value::py_class)
@@ -158,8 +159,8 @@ pub(crate) fn value_class(value: &Value) -> Value {
 }
 
 /// The `PyClass` that `type(value)` yields, or `None` when this value's type is
-/// still modelled as a `BuiltinFunction` name token (`generator`,
-/// `list_iterator`, `module`, …).
+/// still modelled as a `BuiltinFunction` name token (`async_generator_asend`,
+/// `anext_awaitable`, …).
 ///
 /// Lets `issubclass`-style class walks share [`value_class`]'s mapping instead
 /// of maintaining a second, drifting copy of it.

@@ -90,17 +90,18 @@ impl Interpreter {
         // while retaining the iterator protocols supplied by that class.
         if let Some(iterator_class) = native_iterator_class(target) {
             match name {
-                "__iter__" | "__next__" | "__length_hint__" | "__reduce__" | "__reduce_ex__" => {
+                "__iter__" | "__next__" | "__reduce_ex__" => {
                     return Ok(pyrust_builtins::bound_method::bound_method(
                         name.to_string(),
                         target.clone(),
                     ));
                 }
-                "__setstate__"
-                    if matches!(
-                        iterator_class,
-                        NativeIteratorClass::Bytearray | NativeIteratorClass::Reversed
-                    ) =>
+                // Only the methods the concrete class itself defines: a
+                // `callable_iterator` has no `__length_hint__`, a set or dict
+                // cursor no `__setstate__` (#3852).  `memory_iterator`'s
+                // `__reduce__` is the inherited `object.__reduce__` below.
+                "__length_hint__" | "__reduce__" | "__setstate__"
+                    if iterator_class.defines_method(name) =>
                 {
                     return Ok(pyrust_builtins::bound_method::bound_method(
                         name.to_string(),

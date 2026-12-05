@@ -210,6 +210,19 @@ impl Interpreter {
                 let (type_name, method) = name.split_once('.').unwrap();
                 self.call_dict_view_unbound_descriptor(type_name, method, args)
             }
+            // Issue #3852: the class-level slot wrappers / method descriptors
+            // of the `builtins` iterator types (`list_iterator.__next__`,
+            // `range_iterator.__setstate__`, …).
+            ValueKind::BuiltinFunction(name)
+                if name.split_once('.').is_some_and(|(owner, _)| {
+                    NativeIteratorClass::builtin_iterator_type_by_name(owner).is_some()
+                }) =>
+            {
+                let (owner, method) = name.split_once('.').unwrap();
+                let kind = NativeIteratorClass::builtin_iterator_type_by_name(owner)
+                    .expect("owner checked by the arm guard");
+                self.call_native_iterator_unbound(args, kind, method)
+            }
             // `float.fromhex` is a classmethod: the first positional arg is the
             // string to parse.  It must be dispatched before the generic
             // `"float.*"` arm below so that the arg-0-is-receiver assumption

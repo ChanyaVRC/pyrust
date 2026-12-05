@@ -2,8 +2,12 @@
 // generic callable router.
 
 /// CPython-shaped no-keyword error for a saved reduction/state method carried
-/// by a legacy sequence cursor or a genuine `reversed` instance.
+/// by a legacy sequence cursor, a genuine `reversed` instance, or one of the
+/// concrete native iterator types.
 pub(crate) fn iterator_method_keyword_error(receiver: &Value, method: &str) -> Option<PyError> {
+    if let Some(kind) = native_iterator_class(receiver) {
+        return native_iterator_keyword_error(receiver, kind, method, false);
+    }
     if !is_getitem_iterator(receiver) && !is_reversed_iterator(receiver) {
         return None;
     }
@@ -29,6 +33,9 @@ pub(crate) fn iterator_direct_method_keyword_error(
     receiver: &Value,
     method: &str,
 ) -> Option<PyError> {
+    if let Some(kind) = native_iterator_class(receiver) {
+        return native_iterator_keyword_error(receiver, kind, method, true);
+    }
     if method != "__reduce_ex__" {
         return iterator_method_keyword_error(receiver, method);
     }
@@ -37,6 +44,68 @@ pub(crate) fn iterator_direct_method_keyword_error(
     }
     Some(pyrust_core::type_err!(
         "object.__reduce_ex__() takes no keyword arguments"
+    ))
+}
+
+/// Keyword rejection for a method of a concrete native iterator (#3852).
+///
+/// Slot wrappers all word it `wrapper X()`. A method descriptor names its
+/// owner: the iterator type for one the type defines; for one inherited from
+/// `object`, `object` when called directly (CPython's method-call path
+/// invokes the descriptor itself) but the iterator type through a saved bound
+/// method. `None` leaves any other name to the caller's generic error.
+fn native_iterator_keyword_error(
+    receiver: &Value,
+    kind: NativeIteratorClass,
+    method: &str,
+    direct: bool,
+) -> Option<PyError> {
+    if matches!(
+        method,
+        "__iter__"
+            | "__next__"
+            | "__getattribute__"
+            | "__eq__"
+            | "__ne__"
+            | "__lt__"
+            | "__le__"
+            | "__gt__"
+            | "__ge__"
+            | "__hash__"
+            | "__repr__"
+            | "__str__"
+            | "__setattr__"
+            | "__delattr__"
+    ) {
+        return Some(pyrust_core::type_err!(
+            "wrapper {method}() takes no keyword arguments"
+        ));
+    }
+    let owner = if kind.defines_method(method) {
+        kind.class_name()
+    } else if matches!(method, "__length_hint__" | "__setstate__") {
+        // Not every iterator type has these (`memory_iterator`), and CPython
+        // fails the attribute lookup before the call sees any keyword.
+        return Some(PyError::attribute_error(
+            format!(
+                "'{}' object has no attribute '{method}'",
+                kind.full_type_name()
+            ),
+            Some(method.to_string()),
+            Some(receiver.clone()),
+        ));
+    } else if !matches!(
+        method,
+        "__reduce__" | "__reduce_ex__" | "__sizeof__" | "__dir__" | "__format__" | "__getstate__"
+    ) {
+        return None;
+    } else if direct {
+        "object"
+    } else {
+        kind.class_name()
+    };
+    Some(pyrust_core::type_err!(
+        "{owner}.{method}() takes no keyword arguments"
     ))
 }
 
@@ -370,17 +439,16 @@ impl Interpreter {
         // These concrete iterators use Generator as a storage carrier, but
         // their own reduction/state methods must win over the generic object
         // protocol interception below (notably for a method saved by getattr).
-        if (native_iterator_class(&receiver).is_some() || is_reversed_iterator(&receiver))
-            && matches!(
-                method,
-                "__iter__"
-                    | "__next__"
-                    | "__getattribute__"
-                    | "__length_hint__"
-                    | "__reduce__"
-                    | "__reduce_ex__"
-                    | "__setstate__"
-            )
+        if matches!(
+            method,
+            "__iter__"
+                | "__next__"
+                | "__getattribute__"
+                | "__length_hint__"
+                | "__reduce__"
+                | "__reduce_ex__"
+                | "__setstate__"
+        ) && (native_iterator_class(&receiver).is_some() || is_reversed_iterator(&receiver))
         {
             if has_kw {
                 return Err(pyrust_core::type_err!(
@@ -429,8 +497,8 @@ impl Interpreter {
         // These methods are inherited from object, but the concrete iterator
         // still uses GeneratorCell storage. Route them through its typed
         // surface before the legacy built-in-data shortcut can ignore tails.
-        if native_iterator_class(&receiver).is_some()
-            && native_iterator_object_method_arity(method).is_some()
+        if native_iterator_object_method_arity(method).is_some()
+            && native_iterator_class(&receiver).is_some()
         {
             if has_kw {
                 return Err(pyrust_core::type_err!(

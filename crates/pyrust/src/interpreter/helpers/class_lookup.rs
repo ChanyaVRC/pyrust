@@ -850,28 +850,9 @@ fn build_module_type() -> Rc<RefCell<PyClass>> {
 #[inline(never)]
 fn build_native_iterator_class(kind: NativeIteratorClass) -> Rc<RefCell<PyClass>> {
     let obj = OBJECT_CLASS.with(Rc::clone);
+    // CPython's class dictionary order: `__new__`, the slot wrappers, the
+    // `tp_methods`, then `__doc__` and (for a dotted `tp_name`) `__module__`.
     let mut attrs = IndexMap::new();
-    if kind != NativeIteratorClass::Bytearray {
-        attrs.insert("__module__".to_string(), Value::string(kind.module()));
-    }
-    attrs.insert("__doc__".to_string(), Value::none());
-    for method in [
-        "__getattribute__",
-        "__iter__",
-        "__next__",
-        "__length_hint__",
-        "__reduce__",
-    ] {
-        let qualified = registered_builtin_method_name(kind.full_type_name(), method);
-        attrs.insert(method.to_string(), Value::builtin_function(qualified));
-    }
-    if kind == NativeIteratorClass::Bytearray {
-        let qualified = registered_builtin_method_name(kind.full_type_name(), "__setstate__");
-        attrs.insert(
-            "__setstate__".to_string(),
-            Value::builtin_function(qualified),
-        );
-    }
     if matches!(
         kind,
         NativeIteratorClass::Deque | NativeIteratorClass::DequeReverse
@@ -879,13 +860,22 @@ fn build_native_iterator_class(kind: NativeIteratorClass) -> Rc<RefCell<PyClass>
         let qualified = registered_builtin_method_name(kind.full_type_name(), "__new__");
         attrs.insert("__new__".to_string(), Value::builtin_function(qualified));
     }
+    for method in kind.class_methods() {
+        let qualified = registered_builtin_method_name(kind.full_type_name(), method);
+        attrs.insert(method.to_string(), Value::builtin_function(qualified));
+    }
+    attrs.insert("__doc__".to_string(), Value::none());
+    if kind.module() != "builtins" {
+        attrs.insert("__module__".to_string(), Value::string(kind.module()));
+    }
     let mut class = PyClass::new(
         kind.class_name(),
         kind.class_name(),
         Some(Rc::clone(&obj)),
         attrs,
     );
-    class.non_subclassable_name = Some(kind.class_name());
+    // The refusal names the full `tp_name` (`collections._deque_iterator`).
+    class.non_subclassable_name = Some(kind.full_type_name());
     let class = Rc::new(RefCell::new(class));
     obj.borrow()
         .subclasses
@@ -1131,6 +1121,10 @@ fn build_primitive_class_dispatch() -> std::cell::RefCell<PrimitiveClassDispatch
     // Issue #3753: opaque runtime type classes (`builtin_function_or_method`,
     // `generator`, `types.UnionType`, …) built before this table.
     for_each_materialized_opaque_type(|class, dispatch| {
+        cell.borrow_mut().insert(Rc::as_ptr(class), dispatch);
+    });
+    // Issue #3852: `builtins` iterator types built before this table.
+    for_each_materialized_builtin_iterator_type(|class, dispatch| {
         cell.borrow_mut().insert(Rc::as_ptr(class), dispatch);
     });
     DEQUE_ITERATOR_CLASSES.with(|deque| {

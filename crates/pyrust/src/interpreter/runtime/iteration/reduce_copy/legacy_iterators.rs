@@ -1,12 +1,35 @@
-/// Typed identity of one of issue #2934's concrete native iterator frames.
+/// The concrete class of a built-in iterator stored in a `GeneratorCell`: the
+/// typed provenance of issue #2934's native frames, or one of the `builtins`
+/// iterator types of issue #3852 (`list_iterator`, `range_iterator`,
+/// `callable_iterator`, `iterator`, …).
+///
+/// Generator, coroutine and async-generator frames answer `None` from their
+/// immutable kind tag without touching the (possibly checked-out) state.
 pub(crate) fn native_iterator_class(value: &Value) -> Option<NativeIteratorClass> {
     let ValueKind::Generator(state) = value.kind() else {
         return None;
     };
+    if state.kind().frame_type_name().is_some() {
+        return None;
+    }
     let borrow = state.try_borrow().ok()?;
-    borrow
-        .downcast_ref::<NativeIterFrame>()
-        .and_then(|frame| frame.class)
+    if let Some(frame) = borrow.downcast_ref::<NativeIterFrame>() {
+        return NativeIteratorClass::of_frame(frame);
+    }
+    if borrow.downcast_ref::<RangeIter>().is_some() {
+        Some(NativeIteratorClass::RangeIterator)
+    } else if borrow.downcast_ref::<BigRangeIter>().is_some() {
+        Some(NativeIteratorClass::LongRangeIterator)
+    } else if borrow.downcast_ref::<CallableIter>().is_some() {
+        Some(NativeIteratorClass::CallableIterator)
+    } else {
+        // A negative step is the generic `reversed(seq)` cursor, which keeps
+        // its own `reversed` surface (`is_reversed_iterator`).
+        borrow
+            .downcast_ref::<GetItemIter>()
+            .filter(|iterator| iterator.step >= 0)
+            .map(|_| NativeIteratorClass::SequenceIterator)
+    }
 }
 
 /// Resolve the storage cell and Python-visible reconstruction callable for a
