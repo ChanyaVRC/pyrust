@@ -46,6 +46,66 @@ pub struct FrameOps;
 pub const FRAME_OPS: &FrameOps = &FrameOps;
 pub const TYPE_NAME: &str = "frame";
 
+/// CPython 3.12.3 `types.FrameType` class-level member and getset descriptors.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_trace_lines",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_back",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_locals",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_lineno",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_trace",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_lasti",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_globals",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_builtins",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_code",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Frame,
+        "f_trace_opcodes",
+        None,
+    ),
+];
+
+/// Returns `true` if `ops` is `FrameOps`.
+#[inline]
+pub fn is_frame_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    builtin_ops_is::<FrameOps>(ops)
+}
+
 impl BuiltinTypeOps for FrameOps {
     fn type_name(&self) -> &'static str {
         TYPE_NAME

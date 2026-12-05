@@ -158,25 +158,253 @@ pyrust_core::gil_local! {
         const { [const { std::cell::OnceCell::new() }; OPAQUE_TYPE_COUNT] };
 }
 
+/// CPython 3.12.3 `types.GeneratorType` class-level `getset_descriptor` specs.
+const GENERATOR_NATIVE_FIELDS: &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "__name__",
+        Some("name of the generator"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "__qualname__",
+        Some("qualified name of the generator"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "gi_yieldfrom",
+        Some("object being iterated by yield from, or None"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "gi_running",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "gi_frame",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "gi_suspended",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Generator,
+        "gi_code",
+        None,
+    ),
+];
+
+/// CPython 3.12.3 `types.CoroutineType` class-level member and getset descriptors.
+const COROUTINE_NATIVE_FIELDS: &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_origin",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "__name__",
+        Some("name of the coroutine"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "__qualname__",
+        Some("qualified name of the coroutine"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_await",
+        Some("object being awaited on, or None"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_running",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_frame",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_code",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::Coroutine,
+        "cr_suspended",
+        None,
+    ),
+];
+
+/// CPython 3.12.3 `types.AsyncGeneratorType` class-level member and getset descriptors.
+const ASYNC_GENERATOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "ag_running",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "__name__",
+        Some("name of the async generator"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "__qualname__",
+        Some("qualified name of the async generator"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "ag_await",
+        Some("object being awaited on, or None"),
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "ag_frame",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "ag_code",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::AsyncGenerator,
+        "ag_suspended",
+        None,
+    ),
+];
+
+fn opaque_type_native_fields(
+    kind: OpaqueTypeClass,
+) -> &'static [pyrust_builtins::native_field_descriptor::NativeFieldSpec] {
+    match kind {
+        OpaqueTypeClass::Code => pyrust_builtins::code::NATIVE_FIELDS,
+        OpaqueTypeClass::Frame => pyrust_builtins::frame::NATIVE_FIELDS,
+        OpaqueTypeClass::Traceback => pyrust_builtins::traceback::NATIVE_FIELDS,
+        OpaqueTypeClass::Generator => GENERATOR_NATIVE_FIELDS,
+        OpaqueTypeClass::Coroutine => COROUTINE_NATIVE_FIELDS,
+        OpaqueTypeClass::AsyncGenerator => ASYNC_GENERATOR_NATIVE_FIELDS,
+        OpaqueTypeClass::Cell => pyrust_builtins::cell::NATIVE_FIELDS,
+        _ => &[],
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
     let object = super::OBJECT_CLASS.with(Rc::clone);
     let mut attrs: IndexMap<String, Value> = IndexMap::new();
     match kind {
-        OpaqueTypeClass::Generator => {
-            // `types.GeneratorType.send(gen, value)` and friends: the unbound
-            // `generator.*` descriptors dispatched by the builtin-method
-            // adapter (issue #1413).
+        OpaqueTypeClass::Code => {
             for (method, descriptor) in [
-                ("__iter__", "generator.__iter__"),
-                ("__next__", "generator.__next__"),
-                ("send", "generator.send"),
-                ("throw", "generator.throw"),
-                ("close", "generator.close"),
+                ("__new__", "code.__new__"),
+                ("__repr__", "code.__repr__"),
+                ("__hash__", "code.__hash__"),
+                ("__getattribute__", "code.__getattribute__"),
+                ("__lt__", "code.__lt__"),
+                ("__le__", "code.__le__"),
+                ("__eq__", "code.__eq__"),
+                ("__ne__", "code.__ne__"),
+                ("__gt__", "code.__gt__"),
+                ("__ge__", "code.__ge__"),
+                ("__sizeof__", "code.__sizeof__"),
+                ("co_lines", "code.co_lines"),
+                ("co_positions", "code.co_positions"),
+                ("replace", "code.replace"),
             ] {
                 attrs.insert(method.to_string(), Value::builtin_function(descriptor));
             }
+        }
+        OpaqueTypeClass::Frame => {
+            for (method, descriptor) in [
+                ("__repr__", "frame.__repr__"),
+                ("__getattribute__", "frame.__getattribute__"),
+                ("__setattr__", "frame.__setattr__"),
+                ("__delattr__", "frame.__delattr__"),
+                ("clear", "frame.clear"),
+                ("__sizeof__", "frame.__sizeof__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::Traceback => {
+            for (method, descriptor) in [
+                ("__new__", "traceback.__new__"),
+                ("__getattribute__", "traceback.__getattribute__"),
+                ("__dir__", "traceback.__dir__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::Generator => {
+            // `types.GeneratorType.send(gen, value)` and friends: the unbound
+            // `generator.*` descriptors dispatched by the builtin-method
+            // adapter (issues #1413, #3870).
+            for (method, descriptor) in [
+                ("__repr__", "generator.__repr__"),
+                ("__getattribute__", "generator.__getattribute__"),
+                ("__iter__", "generator.__iter__"),
+                ("__next__", "generator.__next__"),
+                ("__del__", "generator.__del__"),
+                ("send", "generator.send"),
+                ("throw", "generator.throw"),
+                ("close", "generator.close"),
+                ("__sizeof__", "generator.__sizeof__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::Coroutine => {
+            for (method, descriptor) in [
+                ("__repr__", "coroutine.__repr__"),
+                ("__getattribute__", "coroutine.__getattribute__"),
+                ("__del__", "coroutine.__del__"),
+                ("__await__", "coroutine.__await__"),
+                ("send", "coroutine.send"),
+                ("throw", "coroutine.throw"),
+                ("close", "coroutine.close"),
+                ("__sizeof__", "coroutine.__sizeof__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::AsyncGenerator => {
+            for (method, descriptor) in [
+                ("__repr__", "async_generator.__repr__"),
+                ("__getattribute__", "async_generator.__getattribute__"),
+                ("__del__", "async_generator.__del__"),
+                ("__aiter__", "async_generator.__aiter__"),
+                ("__anext__", "async_generator.__anext__"),
+                ("asend", "async_generator.asend"),
+                ("athrow", "async_generator.athrow"),
+                ("aclose", "async_generator.aclose"),
+                ("__sizeof__", "async_generator.__sizeof__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::Cell => {
+            for (method, descriptor) in [
+                ("__new__", "cell.__new__"),
+                ("__repr__", "cell.__repr__"),
+                ("__getattribute__", "cell.__getattribute__"),
+                ("__lt__", "cell.__lt__"),
+                ("__le__", "cell.__le__"),
+                ("__eq__", "cell.__eq__"),
+                ("__ne__", "cell.__ne__"),
+                ("__gt__", "cell.__gt__"),
+                ("__ge__", "cell.__ge__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+            attrs.insert("__hash__".to_string(), Value::none());
         }
         OpaqueTypeClass::UnionType => {
             attrs.insert("__module__".to_string(), Value::string("types"));
@@ -202,6 +430,31 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
     let class = Rc::new(RefCell::new(class));
     if kind == OpaqueTypeClass::AsyncGenerator {
         install_native_class_getitem(&class);
+    }
+    let native_fields = opaque_type_native_fields(kind);
+    if !native_fields.is_empty() {
+        use pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain;
+        let owner_name = kind.token_name();
+        let built: Vec<(&'static str, Value)> = native_fields
+            .iter()
+            .map(|field| {
+                (
+                    field.attr_name,
+                    native_field_descriptor_in_domain(
+                        field.kind,
+                        field.domain,
+                        field.attr_name,
+                        owner_name,
+                        &class,
+                        field.doc,
+                    ),
+                )
+            })
+            .collect();
+        let mut borrowed = class.borrow_mut();
+        for (attr, descriptor) in built {
+            borrowed.attrs.insert(attr.to_string(), descriptor);
+        }
     }
     object
         .borrow()
@@ -392,4 +645,52 @@ fn traceback_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
     Ok(pyrust_builtins::traceback::traceback_node(
         frame, next, lineno, lasti,
     ))
+}
+
+/// Dispatch `code.__new__`, `traceback.__new__`, or `cell.__new__` (issue #3870).
+pub(crate) fn opaque_type_new(
+    owner: &str,
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let Some(first) = args.first().filter(|arg| arg.name.is_none()) else {
+        return Err(pyrust_core::type_err!(
+            "{owner}.__new__(): not enough arguments"
+        ));
+    };
+    let expected = match owner {
+        "code" => OpaqueTypeClass::Code,
+        "traceback" => OpaqueTypeClass::Traceback,
+        "cell" => OpaqueTypeClass::Cell,
+        _ => {
+            return Err(PyError::runtime(format!(
+                "internal: unexpected opaque __new__ owner '{owner}'"
+            )));
+        }
+    };
+    let subtype_ok = match first.value.kind() {
+        ValueKind::PyClass(cls) => class_is_subclass_of(cls, &expected.singleton()),
+        _ => false,
+    };
+    if !subtype_ok {
+        let actual = match first.value.kind() {
+            ValueKind::PyClass(cls) => cls.borrow().name.clone(),
+            _ => {
+                return Err(pyrust_core::type_err!(
+                    "{owner}.__new__(X): X is not a type object ({})",
+                    value_type_name_str(&first.value)
+                ));
+            }
+        };
+        return Err(pyrust_core::type_err!(
+            "{owner}.__new__({actual}): {actual} is not a subtype of {owner}"
+        ));
+    }
+    let rest = &args[1..];
+    match expected {
+        OpaqueTypeClass::Code => code_type_ctor(interp, rest),
+        OpaqueTypeClass::Traceback => traceback_type_ctor(interp, rest),
+        OpaqueTypeClass::Cell => cell_type_ctor(interp, rest),
+        _ => unreachable!(),
+    }
 }

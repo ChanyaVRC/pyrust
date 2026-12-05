@@ -405,6 +405,151 @@ pub(crate) fn native_field_get(
             Err(native_field_wrong_receiver(info, instance))
         }
         NativeFieldDomain::Exception => exception_native_field_get(interp, info, instance),
+        NativeFieldDomain::MemoryView => {
+            if !pyrust_builtins::memoryview::is_memoryview(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match pyrust_builtins::memoryview::getattr_checked(instance, info.attr_name)? {
+                Some(val) => Ok(val),
+                None => Err(native_field_wrong_receiver(info, instance)),
+            }
+        }
+        NativeFieldDomain::Code => match instance.kind() {
+            ValueKind::BuiltinObject { ops, state } if pyrust_builtins::code::is_code_ops(ops) => {
+                ops.getattr(state, info.attr_name)
+                    .ok_or_else(|| native_field_wrong_receiver(info, instance))
+            }
+            _ => Err(native_field_wrong_receiver(info, instance)),
+        },
+        NativeFieldDomain::Frame => {
+            if !pyrust_builtins::frame::is_frame(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.attr_name {
+                "f_locals" => interp.refresh_live_frame_locals_for_attribute(instance),
+                "f_back" => {
+                    if let Some(back) = interp.live_frame_back_for_attribute(instance) {
+                        return Ok(back);
+                    }
+                }
+                _ => {}
+            }
+            match instance.kind() {
+                ValueKind::BuiltinObject { ops, state } => ops
+                    .getattr(state, info.attr_name)
+                    .ok_or_else(|| native_field_wrong_receiver(info, instance)),
+                _ => Err(native_field_wrong_receiver(info, instance)),
+            }
+        }
+        NativeFieldDomain::Traceback => match instance.kind() {
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_builtins::traceback::is_traceback_ops(ops) =>
+            {
+                ops.getattr(state, info.attr_name)
+                    .ok_or_else(|| native_field_wrong_receiver(info, instance))
+            }
+            _ => Err(native_field_wrong_receiver(info, instance)),
+        },
+        NativeFieldDomain::Generator
+        | NativeFieldDomain::Coroutine
+        | NativeFieldDomain::AsyncGenerator => {
+            let expected_kind = match info.domain {
+                NativeFieldDomain::Generator => GeneratorKind::Generator,
+                NativeFieldDomain::Coroutine => GeneratorKind::Coroutine,
+                NativeFieldDomain::AsyncGenerator => GeneratorKind::AsyncGenerator,
+                _ => unreachable!(),
+            };
+            let ValueKind::Generator(cell) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if cell.kind() != expected_kind {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            let cell = Rc::clone(cell);
+            interp.get_generator_attribute(instance, &cell, info.attr_name)
+        }
+        NativeFieldDomain::Cell => {
+            if !pyrust_builtins::cell::is_cell(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            pyrust_builtins::cell::get_cell_contents(instance)
+        }
+    }
+}
+
+/// Shared `frame` field assignment / deletion logic used by both
+/// `FrameType.<attr>.__set__` / `__delete__` and `frame.<attr> = ...` / `del`.
+pub(crate) fn frame_native_field_store(
+    interp: &mut Interpreter,
+    target: &Value,
+    name: &str,
+    value: Option<Value>,
+) -> Result<()> {
+    match name {
+        "f_trace" => match value {
+            Some(val) => {
+                let pin = !val.is_none();
+                pyrust_builtins::frame::set_trace(target, val);
+                interp.update_live_frame_trace_pin(target, pin);
+                Ok(())
+            }
+            None => {
+                pyrust_builtins::frame::set_trace(target, Value::none());
+                interp.update_live_frame_trace_pin(target, false);
+                Ok(())
+            }
+        },
+        "f_trace_lines" => match value {
+            Some(val) => {
+                let ValueKind::Bool(b) = val.kind() else {
+                    return Err(pyrust_core::type_err!("attribute value type must be bool"));
+                };
+                pyrust_builtins::frame::set_trace_lines(target, b);
+                Ok(())
+            }
+            None => Err(pyrust_core::type_err!(
+                "can't delete numeric/char attribute"
+            )),
+        },
+        "f_trace_opcodes" => match value {
+            Some(val) => {
+                let ValueKind::Bool(b) = val.kind() else {
+                    return Err(pyrust_core::type_err!("attribute value type must be bool"));
+                };
+                pyrust_builtins::frame::set_trace_opcodes(target, b);
+                Ok(())
+            }
+            None => Err(pyrust_core::type_err!(
+                "can't delete numeric/char attribute"
+            )),
+        },
+        "f_lineno" => match value {
+            Some(val) => {
+                if !matches!(
+                    val.kind(),
+                    ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
+                ) {
+                    return Err(pyrust_core::value_err!("lineno must be an integer"));
+                }
+                Err(pyrust_core::value_err!(
+                    "f_lineno can only be set in a trace function"
+                ))
+            }
+            None => Err(pyrust_core::py_err!(
+                "AttributeError",
+                "cannot delete attribute"
+            )),
+        },
+        "f_code" | "f_back" | "f_globals" | "f_locals" | "f_builtins" | "f_lasti" => {
+            Err(pyrust_core::py_err!(
+                "AttributeError",
+                "attribute '{name}' of 'frame' objects is not writable"
+            ))
+        }
+        _ => Err(pyrust_core::py_err!(
+            "AttributeError",
+            "'frame' object has no attribute '{name}'"
+        )),
     }
 }
 
@@ -476,6 +621,113 @@ pub(crate) fn native_field_store(
             Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
         }
         NativeFieldDomain::Exception => exception_native_field_store(interp, info, instance, value),
+        NativeFieldDomain::MemoryView => {
+            if !pyrust_builtins::memoryview::is_memoryview(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            Err(pyrust_core::py_err!(
+                "AttributeError",
+                "attribute '{}' of 'memoryview' objects is not writable",
+                info.attr_name
+            ))
+        }
+        NativeFieldDomain::Code => {
+            if !pyrust_builtins::code::is_code(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.kind {
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of 'code' objects is not writable",
+                    info.attr_name
+                )),
+            }
+        }
+        NativeFieldDomain::Frame => {
+            if !pyrust_builtins::frame::is_frame(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            frame_native_field_store(interp, instance, info.attr_name, value)
+        }
+        NativeFieldDomain::Traceback => {
+            if !pyrust_builtins::traceback::is_traceback(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.attr_name {
+                "tb_next" => match value {
+                    Some(next) => pyrust_builtins::traceback::set_next(instance, next),
+                    None => Err(pyrust_core::type_err!("can't delete tb_next attribute")),
+                },
+                "tb_lineno" => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute 'tb_lineno' of 'traceback' objects is not writable"
+                )),
+                _ => Err(pyrust_core::py_err!("AttributeError", "readonly attribute")),
+            }
+        }
+        NativeFieldDomain::Generator
+        | NativeFieldDomain::Coroutine
+        | NativeFieldDomain::AsyncGenerator => {
+            let expected_kind = match info.domain {
+                NativeFieldDomain::Generator => GeneratorKind::Generator,
+                NativeFieldDomain::Coroutine => GeneratorKind::Coroutine,
+                NativeFieldDomain::AsyncGenerator => GeneratorKind::AsyncGenerator,
+                _ => unreachable!(),
+            };
+            let ValueKind::Generator(cell) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if cell.kind() != expected_kind {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.attr_name {
+                "__name__" | "__qualname__" => match value {
+                    Some(val) => {
+                        let s = if let ValueKind::Str(s) = val.kind() {
+                            s.to_string()
+                        } else {
+                            return Err(pyrust_core::type_err!(
+                                "{} must be set to a string object",
+                                info.attr_name
+                            ));
+                        };
+                        if info.attr_name == "__name__" {
+                            cell.set_name(&s);
+                        } else {
+                            cell.set_qualname(&s);
+                        }
+                        Ok(())
+                    }
+                    None => Err(pyrust_core::type_err!(
+                        "{} must be set to a string object",
+                        info.attr_name
+                    )),
+                },
+                _ => match info.kind {
+                    NativeFieldKind::Member => {
+                        Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                    }
+                    NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '{}' of '{}' objects is not writable",
+                        info.attr_name,
+                        info.owner_name
+                    )),
+                },
+            }
+        }
+        NativeFieldDomain::Cell => {
+            if !pyrust_builtins::cell::is_cell(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match value {
+                Some(val) => pyrust_builtins::cell::set_cell_contents(instance, val),
+                None => pyrust_builtins::cell::delete_cell_contents(instance),
+            }
+        }
     }
 }
 
@@ -593,9 +845,19 @@ pub(crate) fn descriptor_type_field_store(
         ValueKind::Complex(_, _) | ValueKind::Range { .. } | ValueKind::BigRange { .. }
     ) || matches!(
         target.kind(),
-        ValueKind::BuiltinObject { ops, .. } if pyrust_builtins::slice::is_slice_ops(ops)
+        ValueKind::BuiltinObject { ops, .. }
+            if pyrust_builtins::slice::is_slice_ops(ops)
+                || pyrust_builtins::memoryview::is_memoryview_ops(ops)
     ) {
         crate::interpreter::primitive_class_for_value(target)?
+    } else if let ValueKind::BuiltinObject { ops, .. } = target.kind() {
+        if pyrust_builtins::code::is_code_ops(ops) {
+            crate::interpreter::OpaqueTypeClass::Code.singleton()
+        } else if pyrust_builtins::traceback::is_traceback_ops(ops) {
+            crate::interpreter::OpaqueTypeClass::Traceback.singleton()
+        } else {
+            return None;
+        }
     } else {
         return None;
     };

@@ -47,6 +47,67 @@ impl Interpreter {
             pyrust_builtins::frame::clear_inactive_frame(receiver);
             return Ok(Value::none());
         }
+        if pyrust_builtins::traceback::is_traceback(receiver) && method == "__dir__" {
+            if !kw.is_empty() {
+                return Err(PyError::named(
+                    "TypeError",
+                    "traceback.__dir__() takes no keyword arguments".to_string(),
+                ));
+            }
+            if !pos.is_empty() {
+                return Err(PyError::named(
+                    "TypeError",
+                    format!(
+                        "traceback.__dir__() takes no arguments ({} given)",
+                        pos.len()
+                    ),
+                ));
+            }
+            return Ok(Value::list(vec![
+                Value::string("tb_frame"),
+                Value::string("tb_next"),
+                Value::string("tb_lasti"),
+                Value::string("tb_lineno"),
+            ]));
+        }
+        if pyrust_builtins::coroutine_wrapper::is_coroutine_wrapper_ops(ops)
+            && let Some(coro) = pyrust_builtins::coroutine_wrapper::inner_coroutine(receiver)
+        {
+            if !kw.is_empty() {
+                let is_slot = matches!(method, "__iter__" | "__next__");
+                return Err(if is_slot {
+                    pyrust_core::type_err!("wrapper {method}() takes no keyword arguments")
+                } else {
+                    pyrust_core::type_err!(
+                        "coroutine_wrapper.{method}() takes no keyword arguments"
+                    )
+                });
+            }
+            match method {
+                "__iter__" => {
+                    if !pos.is_empty() {
+                        return Err(pyrust_core::type_err!(
+                            "expected 0 arguments, got {}",
+                            pos.len()
+                        ));
+                    }
+                    return Ok(receiver.clone());
+                }
+                "__next__" => {
+                    if !pos.is_empty() {
+                        return Err(pyrust_core::type_err!(
+                            "expected 0 arguments, got {}",
+                            pos.len()
+                        ));
+                    }
+                    return self.call_generator_method(coro, "send", vec![Value::none()]);
+                }
+                "send" | "throw" | "close" => {
+                    return self.call_generator_method(coro, method, std::mem::take(pos));
+                }
+                _ => {}
+            }
+        }
         if pyrust_builtins::code::is_code(receiver) {
             match method {
                 "co_lines" => {

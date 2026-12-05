@@ -36,6 +36,80 @@ pub const METHODS: &[&str] = &[
     "__release_buffer__",
 ];
 
+/// CPython 3.12.3 `memoryview` class-level `getset_descriptor` fields.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "obj",
+        Some("The underlying object of the memoryview."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "nbytes",
+        Some(
+            "The amount of space in bytes that the array would use in\n a contiguous representation.",
+        ),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "readonly",
+        Some("A bool indicating whether the memory is read only."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "itemsize",
+        Some("The size in bytes of each element of the memoryview."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "format",
+        Some(
+            "A string containing the format (in struct module style)\n for each element in the view.",
+        ),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "ndim",
+        Some(
+            "An integer indicating how many dimensions of a multi-dimensional\n array the memory represents.",
+        ),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "shape",
+        Some(
+            "A tuple of ndim integers giving the shape of the memory\n as an N-dimensional array.",
+        ),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "strides",
+        Some(
+            "A tuple of ndim integers giving the size in bytes to access\n each element for each dimension of the array.",
+        ),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "suboffsets",
+        Some("A tuple of integers used internally for PIL-style arrays."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "c_contiguous",
+        Some("A bool indicating whether the memory is C contiguous."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "f_contiguous",
+        Some("A bool indicating whether the memory is Fortran contiguous."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::MemoryView,
+        "contiguous",
+        Some("A bool indicating whether the memory is contiguous."),
+    ),
+];
+
 pub fn has_method(name: &str) -> bool {
     METHODS.contains(&name)
 }

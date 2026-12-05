@@ -192,6 +192,12 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
             with_object_dunders(Vec::new())
         }
         ValueKind::BuiltinObject { ops, .. } => {
+            if pyrust_builtins::traceback::is_traceback_ops(ops) {
+                return ["tb_frame", "tb_lasti", "tb_lineno", "tb_next"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            }
             with_object_dunders(builtin_object_method_names(ops))
         }
         ValueKind::Generator(cell) => {
@@ -258,6 +264,7 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
                     "__class__",
                     "__name__",
                     "__qualname__",
+                    "__await__",
                     "send",
                     "throw",
                     "close",
@@ -625,6 +632,31 @@ fn builtin_object_method_names(ops: &dyn pyrust_core::BuiltinTypeOps) -> Vec<Str
         _ if pyrust_builtins::slice::is_slice_ops(ops) => builtin_method_names("slice"),
         _ if pyrust_builtins::memoryview::is_memoryview_ops(ops) => {
             builtin_method_names("memoryview")
+        }
+        _ if pyrust_builtins::code::is_code_ops(ops) => {
+            let mut names: Vec<String> = pyrust_builtins::code::NATIVE_FIELDS
+                .iter()
+                .map(|f| f.attr_name.to_string())
+                .collect();
+            for m in ["co_lines", "co_positions", "replace"] {
+                names.push(m.to_string());
+            }
+            names
+        }
+        _ if pyrust_builtins::frame::is_frame_ops(ops) => {
+            let mut names: Vec<String> = pyrust_builtins::frame::NATIVE_FIELDS
+                .iter()
+                .map(|f| f.attr_name.to_string())
+                .collect();
+            names.push("clear".to_string());
+            names
+        }
+        _ if pyrust_builtins::cell::is_cell_ops(ops) => vec!["cell_contents".to_string()],
+        _ if pyrust_builtins::coroutine_wrapper::is_coroutine_wrapper_ops(ops) => {
+            ["__iter__", "__next__", "send", "throw", "close"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
         }
         _ => Vec::new(),
     }

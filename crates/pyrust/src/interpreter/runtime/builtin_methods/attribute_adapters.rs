@@ -280,9 +280,14 @@ pub(super) fn resolve_builtin_owner_class(
         "type" => Some(crate::interpreter::type_class_singleton()),
         "range" => Some(crate::interpreter::range_class_singleton()),
         "slice" => Some(crate::interpreter::BuiltinTypeClass::Slice.singleton()),
+        "memoryview" => Some(crate::interpreter::BuiltinTypeClass::MemoryView.singleton()),
         _ => crate::interpreter::primitive_class_by_name(owner)
             .or_else(|| dict_view_class_by_name(owner))
             .or_else(|| crate::interpreter::lookup_exc_class(owner))
+            .or_else(|| {
+                crate::interpreter::OpaqueTypeClass::from_token(owner)
+                    .map(crate::interpreter::OpaqueTypeClass::singleton)
+            })
             // The concrete iterator types own their slot wrappers and method
             // descriptors too (`list_iterator.__next__.__objclass__`, #3852).
             .or_else(|| {

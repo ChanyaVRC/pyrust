@@ -146,15 +146,11 @@ impl Interpreter {
             }
         }
         if is_coroutine_only {
-            // A coroutine exposes send/throw/close but NOT
+            // A coroutine exposes send/throw/close/__await__ but NOT
             // __iter__/__next__ (CPython gates those off — you must
-            // `await`, not iterate; issue #2314).  CPython also exposes
-            // `__await__` (returning a `coroutine_wrapper`); pyrust
-            // drives `await` through the native event-loop bridge and
-            // does not surface that wrapper object, so `__await__` is
-            // intentionally not exposed here (documented limitation).
+            // `await`, not iterate; issues #2314, #3870).
             match name {
-                "send" | "close" | "throw" | "__reduce__" | "__reduce_ex__" => {
+                "__await__" | "send" | "close" | "throw" | "__reduce__" | "__reduce_ex__" => {
                     return Ok(pyrust_builtins::bound_method::bound_method(
                         name.to_string(),
                         target.clone(),

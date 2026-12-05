@@ -266,6 +266,111 @@ pub struct CodeOps;
 pub const CODE_OPS: &CodeOps = &CodeOps;
 pub const TYPE_NAME: &str = "code";
 
+/// CPython 3.12.3 `types.CodeType` class-level member and getset descriptors.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_argcount",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_posonlyargcount",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_kwonlyargcount",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_stacksize",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_flags",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_nlocals",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_consts",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_names",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_filename",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_name",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_qualname",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_firstlineno",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_linetable",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_exceptiontable",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_lnotab",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_varnames",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_cellvars",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_freevars",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Code,
+        "co_code",
+        None,
+    ),
+];
+
+/// Returns `true` if `ops` is `CodeOps`.
+#[inline]
+pub fn is_code_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    builtin_ops_is::<CodeOps>(ops)
+}
+
 impl BuiltinTypeOps for CodeOps {
     fn type_name(&self) -> &'static str {
         TYPE_NAME
