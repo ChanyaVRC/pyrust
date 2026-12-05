@@ -716,6 +716,23 @@ pub(super) fn slot_dunder_table(type_name: &str) -> &'static [(&'static str, u8)
             ("__ge__", PA),
             ("__str__", P),
         ],
+        "memoryview" => &[
+            ("__repr__", PA),
+            ("__hash__", PA),
+            ("__getattribute__", PA),
+            ("__lt__", PA),
+            ("__le__", PA),
+            ("__eq__", PA),
+            ("__ne__", PA),
+            ("__gt__", PA),
+            ("__ge__", PA),
+            ("__iter__", PA),
+            ("__len__", PA),
+            ("__getitem__", PA),
+            ("__setitem__", PA),
+            ("__delitem__", PA),
+            ("__str__", P),
+        ],
         _ => &[],
     }
 }

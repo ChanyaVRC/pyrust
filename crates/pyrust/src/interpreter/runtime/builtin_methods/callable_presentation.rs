@@ -153,6 +153,38 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     {
         return Some((type_name, dunder));
     }
+    // Issue #3870: `memoryview`, `code`, `frame`, `traceback`, `generator`,
+    // `coroutine`, `async_generator`, and `cell` own their CPython 3.12.3 slot
+    // wrappers (`<slot wrapper '__X__' of '<type>' objects>`).
+    let is_opaque_slot = match type_name {
+        "memoryview" => matches!(
+            dunder,
+            "__repr__" | "__hash__" | "__getattribute__" | "__buffer__" | "__release_buffer__"
+        ),
+        "code" => matches!(dunder, "__repr__" | "__hash__" | "__getattribute__"),
+        "frame" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__setattr__" | "__delattr__"
+        ),
+        "traceback" => dunder == "__getattribute__",
+        "generator" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__iter__" | "__next__" | "__del__"
+        ),
+        "coroutine" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__del__" | "__await__"
+        ),
+        "async_generator" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__del__" | "__aiter__" | "__anext__"
+        ),
+        "cell" => matches!(dunder, "__repr__" | "__getattribute__"),
+        _ => false,
+    };
+    if is_opaque_slot {
+        return Some((type_name, dunder));
+    }
     // The closed set of dunders pyrust exposes unbound as slot wrappers
     // (`runtime/builtin_methods::slot_dunder_table` SLOT_ATTR rows, minus the
     // exceptions
@@ -281,6 +313,34 @@ fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
     if (type_name == "range" && matches!(method, "__reversed__" | "__reduce__" | "count" | "index"))
         || (type_name == "slice" && matches!(method, "indices" | "__reduce__"))
     {
+        return Some((type_name, method));
+    }
+    // Issue #3870: `memoryview`, `code`, `frame`, `traceback`, `generator`,
+    // `coroutine`, and `async_generator` own their CPython 3.12.3
+    // `method_descriptor`s.
+    let is_opaque_method = match type_name {
+        "memoryview" => matches!(
+            method,
+            "release"
+                | "tobytes"
+                | "hex"
+                | "tolist"
+                | "cast"
+                | "toreadonly"
+                | "__enter__"
+                | "__exit__"
+        ),
+        "code" => matches!(
+            method,
+            "__sizeof__" | "co_lines" | "co_positions" | "replace"
+        ),
+        "frame" => matches!(method, "clear" | "__sizeof__"),
+        "traceback" => method == "__dir__",
+        "generator" | "coroutine" => matches!(method, "send" | "throw" | "close" | "__sizeof__"),
+        "async_generator" => matches!(method, "asend" | "athrow" | "aclose" | "__sizeof__"),
+        _ => false,
+    };
+    if is_opaque_method {
         return Some((type_name, method));
     }
     // Issue #3816: `<method 'setter' of 'property' objects>`.

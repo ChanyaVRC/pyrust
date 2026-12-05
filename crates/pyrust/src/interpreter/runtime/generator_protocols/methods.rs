@@ -68,6 +68,21 @@ impl Interpreter {
         }
         match method {
             "__await__" => {
+                let is_coroutine = matches!(
+                    receiver.kind(),
+                    ValueKind::Generator(rc) if rc.kind() == GeneratorKind::Coroutine
+                );
+                if is_coroutine {
+                    if !args.is_empty() {
+                        return Err(pyrust_core::type_err!(
+                            "expected 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(pyrust_builtins::coroutine_wrapper::coroutine_wrapper(
+                        receiver,
+                    ));
+                }
                 let is_anext_aw = matches!(
                     receiver.kind(),
                     ValueKind::Generator(rc)
