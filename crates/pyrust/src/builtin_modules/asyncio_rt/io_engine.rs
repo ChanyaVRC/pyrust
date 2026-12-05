@@ -1,11 +1,10 @@
 //! Event loop, I/O transports, TLS wrapper, TCP/UDP servers, and subprocess
 //! engines for PyRust's native `asyncio` (issue #3254).
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -17,7 +16,10 @@ use crate::builtin_modules::macros::native_state::{
     has_native_state, set_native_state, with_native_state, with_native_state_mut,
 };
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, lookup_exc_class, render_value_repr};
+use crate::interpreter::{
+    Interpreter, current_os_thread_ident, current_thread_is_daemon_worker, lookup_exc_class,
+    render_value_repr,
+};
 use crate::value::{PyKey, Value, ValueKind};
 
 use super::{
@@ -112,26 +114,108 @@ pub(crate) struct FdWatcher {
     pub(crate) context: Value,
 }
 
-/// Longest idle wait on [`LoopWaker`] while cross-thread work is pending, so
-/// the loop re-checks that a thread is still alive to post the result.
+/// Longest idle wait of `run_until_complete()` while other threads are
+/// alive, so it notices when the last one exits without posting a result.
 const CROSS_THREAD_IDLE_SLICE: Duration = Duration::from_millis(100);
-/// Longest socket `select()` while cross-thread work is pending: a worker's
-/// `call_soon_threadsafe` cannot interrupt `select()`, so poll for it.
+/// Longest socket `select()` of a multi-threaded loop without a self-pipe
+/// (its creation failed): `call_soon_threadsafe` cannot interrupt it.
 const CROSS_THREAD_SELECT_SLICE: Duration = Duration::from_millis(5);
+/// Longest single wait of a loop running on a daemon thread, so interpreter
+/// shutdown stops it as it stops `time.sleep()`.
+const DAEMON_SHUTDOWN_SLICE: Duration = Duration::from_millis(100);
+
+/// The socket type of a [`SelfPipe`] end.
+#[cfg(unix)]
+type SelfPipeSocket = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type SelfPipeSocket = std::net::TcpStream;
+
+/// CPython's self-pipe (`_ssock` / `_csock`): a connected socket pair whose
+/// read end joins the loop's `select()`, so `call_soon_threadsafe` from
+/// another thread interrupts a blocking socket wait (#3853).
+struct SelfPipe {
+    reader: SelfPipeSocket,
+    writer: SelfPipeSocket,
+}
+
+impl SelfPipe {
+    fn new() -> std::io::Result<Self> {
+        let (reader, writer) = Self::socket_pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        Ok(Self { reader, writer })
+    }
+
+    #[cfg(unix)]
+    fn socket_pair() -> std::io::Result<(SelfPipeSocket, SelfPipeSocket)> {
+        SelfPipeSocket::pair()
+    }
+
+    /// `socket.socketpair()` on Windows: a loopback TCP connection, accepted
+    /// only from our own client socket.
+    #[cfg(not(unix))]
+    fn socket_pair() -> std::io::Result<(SelfPipeSocket, SelfPipeSocket)> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let writer = SelfPipeSocket::connect(listener.local_addr()?)?;
+        let (reader, peer) = listener.accept()?;
+        if peer != writer.local_addr()? {
+            return Err(std::io::Error::other("self-pipe: unexpected peer"));
+        }
+        writer.set_nodelay(true)?;
+        Ok((reader, writer))
+    }
+
+    /// The raw handle of the read end, as `select_raw_handles` takes it.
+    fn read_handle(&self) -> i64 {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            i64::from(self.reader.as_raw_fd())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            self.reader.as_raw_socket() as i64
+        }
+    }
+
+    /// `_write_to_self()`: a full buffer already wakes the reader, so a
+    /// failed write is ignored.
+    fn write_byte(&self) {
+        let _ = (&self.writer).write(b"\0");
+    }
+
+    /// `_read_from_self()`: drain every pending wake-up byte.
+    fn drain(&self) {
+        let mut buf = [0u8; 256];
+        while matches!((&self.reader).read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+/// A loop's [`SelfPipe`]: created by its first socket wait while other
+/// threads exist, closed by `loop.close()`.
+enum SelfPipeSlot {
+    Unopened,
+    Open(SelfPipe),
+    /// Creating it failed: such a loop polls instead (see
+    /// [`CROSS_THREAD_SELECT_SLICE`]).
+    Failed,
+}
 
 /// The thread-safe half of an event loop: what CPython's self-pipe does for
-/// `call_soon_threadsafe` (#3847).  Other threads never touch the loop's
-/// `Rc` state without the GIL; they post a handle under the GIL and then
-/// `wake()` the loop, which sleeps on this condition variable with the GIL
-/// released while it has nothing else to wait for.
+/// `call_soon_threadsafe` (#3847, #3853).  Other threads never touch the
+/// loop's `Rc` state without the GIL; they post a handle under the GIL and
+/// then `wake()` the loop, which waits with the GIL released: on this
+/// condition variable while it has no sockets, or in `select()` on its
+/// sockets plus the read end of a self-pipe.
 pub(crate) struct LoopWaker {
     woken: Mutex<bool>,
     cvar: Condvar,
-    /// Results still owed to this loop by other threads: one per wrapped
-    /// `concurrent.futures.Future` (`run_in_executor`, `wrap_future`) and per
-    /// `shutdown_default_executor()` join thread.  While it is non-zero an
-    /// otherwise idle loop waits instead of reporting it can never finish.
-    pending: AtomicUsize,
+    self_pipe: Mutex<SelfPipeSlot>,
+    /// Set (under the GIL) right before the loop blocks in `select()` with
+    /// the self-pipe, cleared when `select()` returns: only then does a
+    /// wake-up need the socket write.
+    in_select: AtomicBool,
 }
 
 impl LoopWaker {
@@ -139,18 +223,37 @@ impl LoopWaker {
         Self {
             woken: Mutex::new(false),
             cvar: Condvar::new(),
-            pending: AtomicUsize::new(0),
+            self_pipe: Mutex::new(SelfPipeSlot::Unopened),
+            in_select: AtomicBool::new(false),
         }
+    }
+
+    fn lock_self_pipe(&self) -> std::sync::MutexGuard<'_, SelfPipeSlot> {
+        self.self_pipe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Wake the loop if it is waiting (or make its next wait return at once).
     pub(crate) fn wake(&self) {
-        let mut woken = self
-            .woken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *woken = true;
-        self.cvar.notify_all();
+        {
+            let mut woken = self
+                .woken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *woken = true;
+            self.cvar.notify_all();
+        }
+        if self.in_select.load(Ordering::SeqCst)
+            && let SelfPipeSlot::Open(pipe) = &*self.lock_self_pipe()
+        {
+            pipe.write_byte();
+        }
+    }
+
+    /// `_close_self_pipe()`, run by `loop.close()`.
+    pub(crate) fn close_self_pipe(&self) {
+        *self.lock_self_pipe() = SelfPipeSlot::Unopened;
     }
 
     /// Block until [`Self::wake`] is called or `timeout` elapses; `None`
@@ -177,43 +280,52 @@ impl LoopWaker {
         *woken = false;
     }
 
-    fn has_pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire) > 0
-    }
-}
-
-/// One result owed to a loop by another thread (see [`LoopWaker::pending`]).
-///
-/// Released exactly once: explicitly when the result has been posted, or on
-/// drop if the owner (a done callback that never ran) is discarded.
-pub(crate) struct PendingCrossThread {
-    waker: Cell<Option<Arc<LoopWaker>>>,
-}
-
-impl PendingCrossThread {
-    /// Register a pending result on `loop_val` (a no-op token for loops that
-    /// are not native event loops).
-    pub(crate) fn register(loop_val: &Value) -> Self {
-        let waker = loop_waker(loop_val);
-        if let Some(w) = &waker {
-            w.pending.fetch_add(1, Ordering::AcqRel);
+    /// The self-pipe read handle, creating the pipe on first use.
+    fn self_pipe_handle(&self) -> Option<i64> {
+        let mut slot = self.lock_self_pipe();
+        if matches!(*slot, SelfPipeSlot::Unopened) {
+            *slot = SelfPipe::new().map_or(SelfPipeSlot::Failed, SelfPipeSlot::Open);
         }
-        Self {
-            waker: Cell::new(waker),
+        match &*slot {
+            SelfPipeSlot::Open(pipe) => Some(pipe.read_handle()),
+            _ => None,
         }
     }
 
-    pub(crate) fn release(&self) {
-        if let Some(w) = self.waker.take() {
-            w.pending.fetch_sub(1, Ordering::AcqRel);
-            w.wake();
+    /// `select()` on `read_fds` + the self-pipe (`pipe_fd`) and `write_fds`;
+    /// run with the GIL released.  The self-pipe never shows up in the
+    /// result.
+    fn select(
+        &self,
+        read_fds: &[i64],
+        write_fds: &[i64],
+        pipe_fd: Option<i64>,
+        timeout: Option<Duration>,
+    ) -> Result<(Vec<i64>, Vec<i64>)> {
+        let Some(pipe_fd) = pipe_fd else {
+            return crate::builtin_modules::_socket::select_raw_handles(
+                read_fds, write_fds, timeout,
+            );
+        };
+        let mut fds = Vec::with_capacity(read_fds.len() + 1);
+        fds.extend_from_slice(read_fds);
+        fds.push(pipe_fd);
+        let polled = crate::builtin_modules::_socket::select_raw_handles(&fds, write_fds, timeout);
+        self.in_select.store(false, Ordering::SeqCst);
+        // Every wake-up so far is covered: the loop re-reads its state
+        // before it waits again.
+        *self
+            .woken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        let (mut ready_r, ready_w) = polled?;
+        if let Some(pos) = ready_r.iter().position(|&fd| fd == pipe_fd) {
+            ready_r.remove(pos);
+            if let SelfPipeSlot::Open(pipe) = &*self.lock_self_pipe() {
+                pipe.drain();
+            }
         }
-    }
-}
-
-impl Drop for PendingCrossThread {
-    fn drop(&mut self) {
-        self.release();
+        Ok((ready_r, ready_w))
     }
 }
 
@@ -234,6 +346,9 @@ pub(crate) struct LoopState {
     pub(crate) active_subprocesses: Vec<Value>,
     pub(crate) stopping: bool,
     pub(crate) closed: bool,
+    /// CPython's `_thread_id`: the `threading.get_ident()` of the thread
+    /// running the loop, `None` while it is not running.
+    pub(crate) thread_id: Option<i64>,
     pub(crate) debug: bool,
     pub(crate) task_factory: Option<Value>,
     pub(crate) exception_handler: Option<Value>,
@@ -260,6 +375,7 @@ impl LoopState {
             active_subprocesses: Vec::new(),
             stopping: false,
             closed: false,
+            thread_id: None,
             debug: false,
             task_factory: None,
             exception_handler: None,
@@ -388,6 +504,58 @@ pub(crate) fn check_loop_open(loop_val: &Value) -> Result<()> {
         return Err(PyError::named("RuntimeError", "Event loop is closed"));
     }
     Ok(())
+}
+
+/// `BaseEventLoop.is_running()`: whether some thread (not necessarily the
+/// calling one) is running `loop_val`.
+pub(crate) fn loop_is_running(loop_val: &Value) -> Result<bool> {
+    with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.thread_id.is_some()))
+}
+
+/// `BaseEventLoop._check_running()`.
+fn check_loop_not_running(loop_val: &Value) -> Result<()> {
+    if loop_is_running(loop_val)? {
+        return Err(PyError::named(
+            "RuntimeError",
+            "This event loop is already running",
+        ));
+    }
+    if get_running_loop_opt().is_some() {
+        return Err(PyError::named(
+            "RuntimeError",
+            "Cannot run the event loop while another loop is running",
+        ));
+    }
+    Ok(())
+}
+
+/// The setup half of `BaseEventLoop.run_forever()`: mark `loop_val` as
+/// running on the calling thread and install its async generator hooks,
+/// returning the hooks [`loop_run_leave`] restores.
+fn loop_run_enter(interp: &mut Interpreter, loop_val: &Value) -> Result<(Value, Value)> {
+    with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+        st.thread_id = Some(current_os_thread_ident());
+        Ok(())
+    })?;
+    set_running_loop_opt(Some(loop_val.clone()));
+    install_asyncgen_hooks(interp, loop_val).inspect_err(|_| {
+        let _ = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+            st.thread_id = None;
+            Ok(())
+        });
+        set_running_loop_opt(None);
+    })
+}
+
+/// The `finally:` half of `BaseEventLoop.run_forever()`.
+fn loop_run_leave(interp: &mut Interpreter, loop_val: &Value, hooks: (Value, Value)) {
+    let _ = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+        st.stopping = false;
+        st.thread_id = None;
+        Ok(())
+    });
+    restore_asyncgen_hooks(interp, hooks);
+    set_running_loop_opt(None);
 }
 
 pub(crate) fn loop_call_soon_native(
@@ -608,7 +776,15 @@ fn cap_timeout(timeout: Option<Duration>, cap: Duration) -> Duration {
 
 /// Execute one iteration of the `SelectorEventLoop` (timers + socket select +
 /// subprocess pipe/exit polling + ready callbacks).
-pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Result<()> {
+///
+/// With nothing to do, the iteration waits with the GIL released until a
+/// timer is due, a socket is ready, or another thread posts a callback with
+/// `call_soon_threadsafe()` — but no longer than `idle_slice`, when given.
+fn loop_run_once(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    idle_slice: Option<Duration>,
+) -> Result<()> {
     discard_cancelled_timers(loop_val)?;
 
     // Poll active subprocesses first (non-blocking) so ready data immediately
@@ -629,9 +805,7 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
                 Arc::clone(&st.waker),
             ))
         })?;
-    // Another thread still owes this loop a result (`run_in_executor`, ...):
-    // wait for its `call_soon_threadsafe` wake-up rather than spinning.
-    let cross_thread = waker.has_pending();
+    let has_fds = !read_fds.is_empty() || !write_fds.is_empty();
 
     let mut timeout = if has_ready || stopping {
         Some(Duration::ZERO)
@@ -642,14 +816,15 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
         } else {
             Some(Duration::ZERO)
         }
-    } else if !read_fds.is_empty() || !write_fds.is_empty() {
+    } else if has_fds {
+        // CPython's `select(None)`: until a socket, or the self-pipe
+        // written by `call_soon_threadsafe()`, is ready.
         None
     } else if has_subprocs {
         Some(Duration::from_millis(2))
-    } else if cross_thread {
-        None
     } else {
-        Some(Duration::ZERO)
+        // Idle: only another thread's `call_soon_threadsafe()` can add work.
+        idle_slice
     };
 
     // If subprocesses are active alongside sockets or timers, bound wait to 2ms
@@ -657,16 +832,32 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
     if has_subprocs {
         timeout = Some(cap_timeout(timeout, Duration::from_millis(2)));
     }
+    // A loop on a daemon thread re-checks for interpreter shutdown.
+    let daemon = current_thread_is_daemon_worker();
+    if daemon {
+        timeout = Some(cap_timeout(timeout, DAEMON_SHUTDOWN_SLICE));
+    }
 
     // Perform OS readiness poll (or sleep if no sockets are registered), with
     // the GIL released so worker threads run meanwhile.
-    if !read_fds.is_empty() || !write_fds.is_empty() {
-        if cross_thread {
-            timeout = Some(cap_timeout(timeout, CROSS_THREAD_SELECT_SLICE));
+    if has_fds {
+        // Only another thread can call `call_soon_threadsafe()` while this
+        // one is blocked, and spawning one needs the GIL this loop holds.
+        let pipe_fd =
+            if interp.cold.gil_state.is_multi_threaded() && timeout != Some(Duration::ZERO) {
+                let pipe_fd = waker.self_pipe_handle();
+                if pipe_fd.is_none() {
+                    timeout = Some(cap_timeout(timeout, CROSS_THREAD_SELECT_SLICE));
+                }
+                pipe_fd
+            } else {
+                None
+            };
+        if pipe_fd.is_some() {
+            waker.in_select.store(true, Ordering::SeqCst);
         }
-        let polled = interp.release_gil_during(|| {
-            crate::builtin_modules::_socket::select_raw_handles(&read_fds, &write_fds, timeout)
-        });
+        let polled =
+            interp.release_gil_during(|| waker.select(&read_fds, &write_fds, pipe_fd, timeout));
         match polled {
             Ok((ready_r, ready_w)) => {
                 // Collect watchers for ready FDs and enqueue them into `ready`.
@@ -712,10 +903,10 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
             }
         }
     } else if timeout != Some(Duration::ZERO) {
-        if cross_thread {
-            timeout = Some(cap_timeout(timeout, CROSS_THREAD_IDLE_SLICE));
-        }
         interp.release_gil_during(|| waker.wait(timeout));
+    }
+    if daemon && interp.cold.gil_state.is_shutting_down() {
+        return Err(PyError::named("SystemExit", ""));
     }
 
     // Re-poll subprocesses after waiting.
@@ -775,25 +966,15 @@ fn run_due_finalizers(interp: &mut Interpreter) {
     }
 }
 
+/// `BaseEventLoop.run_forever()`.  It runs until `stop()` — also when idle,
+/// waiting (GIL released) for `call_soon_threadsafe()` from another thread.
 pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Result<()> {
     check_loop_open(loop_val)?;
-    if get_running_loop_opt().is_some() {
-        return Err(PyError::named(
-            "RuntimeError",
-            "This event loop is already running",
-        ));
-    }
-    set_running_loop_opt(Some(loop_val.clone()));
-    let old_hooks = match install_asyncgen_hooks(interp, loop_val) {
-        Ok(hooks) => hooks,
-        Err(e) => {
-            set_running_loop_opt(None);
-            return Err(e);
-        }
-    };
+    check_loop_not_running(loop_val)?;
+    let old_hooks = loop_run_enter(interp, loop_val)?;
     let result = (|| -> Result<()> {
         loop {
-            loop_run_once(interp, loop_val)?;
+            loop_run_once(interp, loop_val, None)?;
             let stop =
                 with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.stopping))?;
             if stop {
@@ -802,27 +983,21 @@ pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Re
         }
         Ok(())
     })();
-    let _ = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
-        st.stopping = false;
-        Ok(())
-    });
-    restore_asyncgen_hooks(interp, old_hooks);
-    set_running_loop_opt(None);
+    loop_run_leave(interp, loop_val, old_hooks);
     result
 }
 
+/// `BaseEventLoop.run_until_complete()`: `run_forever()` until the future
+/// is done.  Where CPython would block forever, an idle loop stops early
+/// ("Event loop stopped before Future completed."): when nothing is
+/// scheduled and no other thread is alive to `call_soon_threadsafe()`.
 pub(crate) fn loop_run_until_complete(
     interp: &mut Interpreter,
     loop_val: &Value,
     future_or_coro: Value,
 ) -> Result<Value> {
     check_loop_open(loop_val)?;
-    if get_running_loop_opt().is_some() {
-        return Err(PyError::named(
-            "RuntimeError",
-            "This event loop is already running",
-        ));
-    }
+    check_loop_not_running(loop_val)?;
     let new_task = !super::is_future_obj(interp, &future_or_coro);
     let fut = super::ensure_future_impl(interp, future_or_coro, Some(loop_val.clone()))?;
     let stop_cb = interp.get_attr(loop_val, "_stop_on_done")?;
@@ -832,35 +1007,24 @@ pub(crate) fn loop_run_until_complete(
         call_method(interp, &fut, "add_done_callback", &[stop_cb])?;
     }
 
-    set_running_loop_opt(Some(loop_val.clone()));
-    let old_hooks = match install_asyncgen_hooks(interp, loop_val) {
-        Ok(hooks) => hooks,
-        Err(e) => {
-            set_running_loop_opt(None);
-            return Err(e);
-        }
-    };
+    let old_hooks = loop_run_enter(interp, loop_val)?;
     let run_res = (|| -> Result<()> {
         loop {
             discard_cancelled_timers(loop_val)?;
             run_due_finalizers(interp);
-            let (idle, cross_thread) =
-                with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
-                    Ok((
-                        st.ready.is_empty()
-                            && st.scheduled.is_empty()
-                            && st.readers.is_empty()
-                            && st.writers.is_empty()
-                            && st.active_subprocesses.is_empty(),
-                        st.waker.has_pending(),
-                    ))
-                })?;
-            // A result owed by another thread keeps the loop alive, but only
-            // while some thread is still running to deliver it.
-            if idle && !(cross_thread && interp.cold.gil_state.has_active_workers()) {
+            let idle = with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
+                Ok(st.ready.is_empty()
+                    && st.scheduled.is_empty()
+                    && st.readers.is_empty()
+                    && st.writers.is_empty()
+                    && st.active_subprocesses.is_empty())
+            })?;
+            // Any live thread may still post the result (#3853); the idle
+            // wait is sliced so the loop notices when the last one exits.
+            if idle && !interp.cold.gil_state.has_active_workers() {
                 break;
             }
-            loop_run_once(interp, loop_val)?;
+            loop_run_once(interp, loop_val, Some(CROSS_THREAD_IDLE_SLICE))?;
             let stop =
                 with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.stopping))?;
             if stop {
@@ -869,12 +1033,7 @@ pub(crate) fn loop_run_until_complete(
         }
         Ok(())
     })();
-    let _ = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
-        st.stopping = false;
-        Ok(())
-    });
-    restore_asyncgen_hooks(interp, old_hooks);
-    set_running_loop_opt(None);
+    loop_run_leave(interp, loop_val, old_hooks);
 
     if let Err(e) = run_res {
         if new_task {

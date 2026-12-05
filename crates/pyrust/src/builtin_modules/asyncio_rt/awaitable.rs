@@ -3703,24 +3703,36 @@ pub(crate) struct ShieldOuterCbState {
     pub(crate) inner_cb: Value,
 }
 
-pub(crate) struct WrapFutureCbState {
-    pub(crate) src: Value,
-    pub(crate) dst: Value,
-}
-
 /// `_chain_future`'s `_call_set_state`, added to a `concurrent.futures.Future`
 /// source: it runs on whichever thread completes the source and posts the
 /// state copy to the destination's loop with `call_soon_threadsafe` (#3847).
 pub(crate) struct ChainSetStateCbState {
     pub(crate) dst: Value,
     pub(crate) dst_loop: Value,
-    pub(crate) pending: io_engine::PendingCrossThread,
 }
 
 /// `_chain_future`'s `_call_check_cancel`: cancelling the destination
-/// cancels the source.
+/// cancels the source — through `src_loop.call_soon_threadsafe()` when the
+/// source is an asyncio future of another loop (or of no loop at all, as
+/// for a `concurrent.futures.Future` destination).
 pub(crate) struct ChainCheckCancelCbState {
     pub(crate) src: Value,
+    pub(crate) src_loop: Option<Value>,
+}
+
+/// `_chain_future`'s `_call_set_state` for an asyncio source (the Task of
+/// `run_coroutine_threadsafe()`) and a `concurrent.futures.Future`
+/// destination: `_set_concurrent_future_state()`, run on the source's loop.
+pub(crate) struct ChainSetConcurrentStateCbState {
+    pub(crate) dst: Value,
+}
+
+/// The `callback()` that `run_coroutine_threadsafe()` posts to the target
+/// loop (#3853).
+pub(crate) struct RunCoroThreadsafeCbState {
+    pub(crate) coro: Value,
+    pub(crate) loop_val: Value,
+    pub(crate) future: Value,
 }
 
 /// `BaseEventLoop._do_shutdown(future)`, the target of the thread started by
@@ -3729,7 +3741,6 @@ pub(crate) struct ShutdownExecutorThunkState {
     pub(crate) loop_val: Value,
     pub(crate) future: Value,
     pub(crate) executor: Value,
-    pub(crate) pending: io_engine::PendingCrossThread,
 }
 
 pub(crate) enum ShutdownExecutorPhase {
@@ -3800,7 +3811,6 @@ fn step_shutdown_default_executor(
                     loop_val: loop_val.clone(),
                     future: future.clone(),
                     executor: executor.clone(),
-                    pending: io_engine::PendingCrossThread::register(loop_val),
                 },
             )?;
             let threading = interp.load_module("threading")?;
@@ -3910,8 +3920,7 @@ pub(crate) fn wrap_future_impl(
 /// `asyncio.futures._chain_future(source, destination)` for a
 /// `concurrent.futures.Future` source and an asyncio `destination` future
 /// of `dst_loop`.  The source may complete on another thread: its result
-/// reaches the loop through `call_soon_threadsafe`, and the loop counts it as
-/// pending cross-thread work until then.
+/// reaches the loop through `call_soon_threadsafe`.
 fn chain_concurrent_future(
     interp: &mut Interpreter,
     src: &Value,
@@ -3919,7 +3928,13 @@ fn chain_concurrent_future(
     dst_loop: &Value,
 ) -> Result<()> {
     let check_cancel = alloc_asyncio_instance(interp, "_ChainCheckCancelCb")?;
-    set_native_state(&check_cancel, ChainCheckCancelCbState { src: src.clone() })?;
+    set_native_state(
+        &check_cancel,
+        ChainCheckCancelCbState {
+            src: src.clone(),
+            src_loop: None,
+        },
+    )?;
     if has_native_state::<FutureState>(dst) {
         future_add_done_callback(interp, dst, check_cancel, None)?;
     } else {
@@ -3931,11 +3946,138 @@ fn chain_concurrent_future(
         ChainSetStateCbState {
             dst: dst.clone(),
             dst_loop: dst_loop.clone(),
-            pending: io_engine::PendingCrossThread::register(dst_loop),
         },
     )?;
-    // If this raises, dropping `set_state` releases its pending slot.
     call_method(interp, src, "add_done_callback", &[set_state])?;
+    Ok(())
+}
+
+/// `asyncio.run_coroutine_threadsafe(coro, loop)`: submit `coro` to `loop`
+/// (typically running on another thread) and return a
+/// `concurrent.futures.Future` for its result.
+pub(crate) fn run_coroutine_threadsafe_impl(
+    interp: &mut Interpreter,
+    coro: Value,
+    loop_val: Value,
+) -> Result<Value> {
+    if !super::is_coroutine_obj(&coro) {
+        return Err(PyError::named(
+            "TypeError",
+            "A coroutine object is required",
+        ));
+    }
+    let cf_base = interp.load_module("concurrent.futures._base")?;
+    let future_cls = interp.get_attr(&cf_base, "Future")?;
+    let future = call_pos(interp, future_cls, &[])?;
+    let callback = alloc_asyncio_instance(interp, "_RunCoroThreadsafeCb")?;
+    set_native_state(
+        &callback,
+        RunCoroThreadsafeCbState {
+            coro,
+            loop_val: loop_val.clone(),
+            future: future.clone(),
+        },
+    )?;
+    io_engine::loop_call_soon_threadsafe(interp, &loop_val, callback, Vec::new())?;
+    Ok(future)
+}
+
+/// `run_coroutine_threadsafe()`'s `callback()`, run on the target loop:
+///
+/// ```python
+/// try:
+///     futures._chain_future(ensure_future(coro, loop=loop), future)
+/// except (SystemExit, KeyboardInterrupt):
+///     raise
+/// except BaseException as exc:
+///     if future.set_running_or_notify_cancel():
+///         future.set_exception(exc)
+///     raise
+/// ```
+pub(crate) fn run_coroutine_threadsafe_callback(
+    interp: &mut Interpreter,
+    coro: Value,
+    loop_val: &Value,
+    future: &Value,
+) -> Result<()> {
+    let chained = super::ensure_future_impl(interp, coro, Some(loop_val.clone()))
+        .and_then(|task| chain_future_to_concurrent(interp, &task, loop_val, future));
+    let Err(err) = chained else {
+        return Ok(());
+    };
+    let exc = super::pyerror_to_exc_value(interp, err)?;
+    if !super::is_base_fatal_error_val(interp, &exc) {
+        let running = call_method(interp, future, "set_running_or_notify_cancel", &[])?;
+        if interp.truthy_value(&running)? {
+            call_method(interp, future, "set_exception", std::slice::from_ref(&exc))?;
+        }
+    }
+    Err(PyError::raised(exc))
+}
+
+/// `asyncio.futures._chain_future(source, destination)` for an asyncio
+/// `src` future of `src_loop` and a `concurrent.futures.Future` `dst`:
+/// the source's state is copied on its loop's thread, and cancelling the
+/// destination (from any thread) cancels the source through
+/// `src_loop.call_soon_threadsafe()`.
+fn chain_future_to_concurrent(
+    interp: &mut Interpreter,
+    src: &Value,
+    src_loop: &Value,
+    dst: &Value,
+) -> Result<()> {
+    let check_cancel = alloc_asyncio_instance(interp, "_ChainCheckCancelCb")?;
+    set_native_state(
+        &check_cancel,
+        ChainCheckCancelCbState {
+            src: src.clone(),
+            src_loop: Some(src_loop.clone()),
+        },
+    )?;
+    call_method(interp, dst, "add_done_callback", &[check_cancel])?;
+    let set_state = alloc_asyncio_instance(interp, "_ChainSetConcurrentStateCb")?;
+    set_native_state(
+        &set_state,
+        ChainSetConcurrentStateCbState { dst: dst.clone() },
+    )?;
+    if has_native_state::<FutureState>(src) {
+        future_add_done_callback(interp, src, set_state, None)?;
+    } else {
+        call_method(interp, src, "add_done_callback", &[set_state])?;
+    }
+    Ok(())
+}
+
+/// `asyncio.futures._set_concurrent_future_state(concurrent, source)`: copy
+/// the state of the (done) asyncio future `src` to the
+/// `concurrent.futures.Future` `dst`.
+pub(crate) fn set_concurrent_future_state(
+    interp: &mut Interpreter,
+    dst: &Value,
+    src: &Value,
+) -> Result<()> {
+    let native_src = has_native_state::<FutureState>(src);
+    let src_cancelled = if native_src {
+        with_native_state::<FutureState, _>(src, "Future", |st| Ok(st.is_cancelled()))?
+    } else {
+        let c = call_method(interp, src, "cancelled", &[])?;
+        interp.truthy_value(&c)?
+    };
+    if src_cancelled {
+        call_method(interp, dst, "cancel", &[])?;
+    }
+    let running = call_method(interp, dst, "set_running_or_notify_cancel", &[])?;
+    if !interp.truthy_value(&running)? {
+        return Ok(());
+    }
+    let exc = call_method(interp, src, "exception", &[])?;
+    if exc.is_none() {
+        let res = call_method(interp, src, "result", &[])?;
+        call_method(interp, dst, "set_result", &[res])?;
+    } else {
+        let exc = convert_future_exc(interp, exc)?;
+        call_method(interp, dst, "set_exception", &[exc])?;
+    }
     Ok(())
 }
 
@@ -3985,7 +4127,8 @@ pub(crate) fn copy_concurrent_future_state(
 }
 
 /// `asyncio.futures._convert_future_exc`: `concurrent.futures` exception
-/// types become their `asyncio` counterparts.
+/// types become their `asyncio` counterparts (a plain `TimeoutError`, the
+/// same class in both, is re-created from its `args`).
 fn convert_future_exc(interp: &mut Interpreter, exc: Value) -> Result<Value> {
     let exc_cls = call_pos(
         interp,
@@ -3993,7 +4136,7 @@ fn convert_future_exc(interp: &mut Interpreter, exc: Value) -> Result<Value> {
         std::slice::from_ref(&exc),
     )?;
     let cf_base = interp.load_module("concurrent.futures._base")?;
-    for name in ["CancelledError", "InvalidStateError"] {
+    for name in ["CancelledError", "TimeoutError", "InvalidStateError"] {
         let cf_cls = interp.get_attr(&cf_base, name)?;
         if same_object(&exc_cls, &cf_cls) {
             let args = interp.get_attr(&exc, "args")?;
