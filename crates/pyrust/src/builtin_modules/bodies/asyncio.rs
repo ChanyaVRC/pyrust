@@ -20,11 +20,12 @@ use crate::builtin_modules::asyncio_rt::{
     STDOUT_SENTINEL, SemaphoreState, StreamReaderProtocolState, StreamReaderState,
     StreamWriterState, SubprocessStreamProtocolState, TaskGroupState, TimeoutState, TimeoutStatus,
     awaitable::{
-        self, AsCompletedState, BarrierWaitPhase, CondWaitPhase, ConstFactoryState, CoroBody,
-        CreateConnPhase, EagerTaskFactoryState, ExecutorThunkState, GatherDoneCbState,
-        NativeCoroState, OpenConnPhase, ProcCommPhase, ReleaseWaiterCbState, ShieldInnerCbState,
-        ShieldOuterCbState, StaggeredPhase, StreamServerProtoFactoryState, WaitCallbackState,
-        WaitForPhase, WrapFutureCbState,
+        self, AsCompletedState, BarrierWaitPhase, ChainCheckCancelCbState, ChainSetStateCbState,
+        CondWaitPhase, ConstFactoryState, CoroBody, CreateConnPhase, EagerTaskFactoryState,
+        ExecutorThunkState, GatherDoneCbState, NativeCoroState, OpenConnPhase, ProcCommPhase,
+        ReleaseWaiterCbState, ShieldInnerCbState, ShieldOuterCbState, ShutdownExecutorPhase,
+        ShutdownExecutorThunkState, StaggeredPhase, StreamServerProtoFactoryState,
+        WaitCallbackState, WaitForPhase, WrapFutureCbState,
     },
     io_engine::{
         self, DatagramTransportState, HandleState, LoopState, PipeReadTransportState,
@@ -121,6 +122,12 @@ fn opt_value_cloned(val: OptValueRef<'_>) -> Option<Value> {
         Some(v) if v.is_none() => None,
         Some(v) => Some(v.clone()),
     }
+}
+
+/// `concurrent.futures.ThreadPoolExecutor`, the loop's default executor type.
+fn thread_pool_executor_class(interp: &mut Interpreter) -> Result<Value> {
+    let module = interp.load_module("concurrent.futures.thread")?;
+    interp.get_attr(&module, "ThreadPoolExecutor")
 }
 
 fn value_to_str_arg(interp: &mut Interpreter, val: &Value) -> Result<String> {
@@ -814,6 +821,107 @@ pyrust_module! {
                     }
                 },
             }
+            Ok(Value::none())
+        }
+    }
+
+    #[native_state(ChainSetStateCbState)]
+    class _ChainSetStateCb {
+        fn __call__(#[positional_only] self_val: PyValueRef<'_>, source: PyValue) -> Result<Value> {
+            let (dst, dst_loop) =
+                with_state(self_val.0, |st| Ok((st.dst.clone(), st.dst_loop.clone())))?;
+            // `_call_set_state`: may run on a worker thread, so only post the
+            // copy to the destination loop.
+            let posted = (|| -> Result<()> {
+                if io_engine::loop_is_closed(_interp, &dst_loop)? {
+                    return Ok(());
+                }
+                let copy = asyncio_rt::asyncio_attr(_interp, "_copy_future_state")?;
+                let args = vec![source.0, dst];
+                io_engine::loop_call_soon_threadsafe(_interp, &dst_loop, copy, args)?;
+                Ok(())
+            })();
+            with_state(self_val.0, |st| {
+                st.pending.release();
+                Ok(())
+            })?;
+            posted?;
+            Ok(Value::none())
+        }
+    }
+
+    #[native_state(ChainCheckCancelCbState)]
+    class _ChainCheckCancelCb {
+        fn __call__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            destination: PyValue,
+        ) -> Result<Value> {
+            let cancelled = if has_native_state::<FutureState>(&destination.0) {
+                with_native_state::<FutureState, _>(&destination.0, "Future", |fs| {
+                    Ok(fs.is_cancelled())
+                })?
+            } else {
+                let c = asyncio_rt::call_method(_interp, &destination.0, "cancelled", &[])?;
+                _interp.truthy_value(&c)?
+            };
+            if cancelled {
+                let src = with_state(self_val.0, |st| Ok(st.src.clone()))?;
+                asyncio_rt::call_method(_interp, &src, "cancel", &[])?;
+            }
+            Ok(Value::none())
+        }
+    }
+
+    #[native_state(ShutdownExecutorThunkState)]
+    class _ShutdownExecutorThunk {
+        /// `BaseEventLoop._do_shutdown(future)`, run on its own thread.
+        fn __call__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let (loop_val, future, executor) = with_state(self_val.0, |st| {
+                Ok((st.loop_val.clone(), st.future.clone(), st.executor.clone()))
+            })?;
+            let shutdown = _interp.get_attr(&executor, "shutdown").and_then(|m| {
+                asyncio_rt::call_kw(_interp, m, &[], &[("wait", Value::bool_(true))])
+            });
+            let posted = (|| -> Result<()> {
+                match shutdown {
+                    Ok(_) => {
+                        if !io_engine::loop_is_closed(_interp, &loop_val)? {
+                            let cb = asyncio_rt::asyncio_attr(_interp, "_set_result_unless_done")?;
+                            io_engine::loop_call_soon_threadsafe(
+                                _interp,
+                                &loop_val,
+                                cb,
+                                vec![future, Value::none()],
+                            )?;
+                        }
+                    }
+                    Err(err) => {
+                        let exc = asyncio_rt::pyerror_to_exc_value(_interp, err)?;
+                        let is_exception = lookup_exc_class("Exception").is_some_and(|cls| {
+                            asyncio_rt::is_isinstance(_interp, &exc, &Value::py_class(cls))
+                        });
+                        if !is_exception {
+                            return Err(PyError::raised(exc));
+                        }
+                        let cancelled =
+                            with_native_state::<FutureState, _>(&future, "Future", |fs| {
+                                Ok(fs.is_cancelled())
+                            })
+                            .unwrap_or(false);
+                        if !io_engine::loop_is_closed(_interp, &loop_val)? && !cancelled {
+                            let cb = _interp.get_attr(&future, "set_exception")?;
+                            let args = vec![exc];
+                            io_engine::loop_call_soon_threadsafe(_interp, &loop_val, cb, args)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            with_state(self_val.0, |st| {
+                st.pending.release();
+                Ok(())
+            })?;
+            posted?;
             Ok(Value::none())
         }
     }
@@ -3477,16 +3585,28 @@ pyrust_module! {
                     "Cannot close a running event loop",
                 ));
             }
-            with_state_mut(self_val.0, |st| {
+            let (already_closed, cleared, executor) = with_state_mut(self_val.0, |st| {
+                if st.closed {
+                    return Ok((true, Vec::new(), None));
+                }
                 st.closed = true;
-                st.ready.clear();
-                st.scheduled.clear();
+                let mut cleared: Vec<Value> = st.ready.drain(..).collect();
+                cleared.extend(st.scheduled.drain(..).map(|(_, _, h)| h));
                 st.readers.clear();
                 st.writers.clear();
                 st.active_subprocesses.clear();
-                Ok(())
+                st.executor_shutdown_called = true;
+                Ok((false, cleared, st.default_executor.take()))
             })?;
+            if already_closed {
+                return Ok(Value::none());
+            }
+            drop(cleared);
             asyncio_rt::clear_loop_tasks(self_val.0);
+            if let Some(executor) = executor {
+                let shutdown = _interp.get_attr(&executor, "shutdown")?;
+                asyncio_rt::call_kw(_interp, shutdown, &[], &[("wait", Value::bool_(false))])?;
+            }
             Ok(Value::none())
         }
 
@@ -3630,7 +3750,7 @@ pyrust_module! {
             #[varargs] args: &[Value],
             #[default(OptionalArg::Omitted)] context: OptValueRef<'_>,
         ) -> Result<Value> {
-            io_engine::loop_call_soon_native(
+            io_engine::loop_call_soon_threadsafe_native(
                 _interp,
                 self_val.0,
                 callback.0,
@@ -3724,38 +3844,51 @@ pyrust_module! {
 
         fn shutdown_default_executor(
             #[positional_only] self_val: PyValueRef<'_>,
-            #[default(OptionalArg::Omitted)] _timeout: OptValueRef<'_>,
+            #[default(PyValue(Value::none()))] timeout: PyValue,
         ) -> Result<Value> {
-            io_engine::check_loop_open(self_val.0)?;
-            let exec = with_state_mut(self_val.0, |st| Ok(st.default_executor.take()))?;
-            if let Some(ex) = exec
-                && let Ok(shutdown_m) = _interp.get_attr(&ex, "shutdown")
-            {
-                let _ = asyncio_rt::call_kw(
-                    _interp,
-                    shutdown_m,
-                    &[],
-                    &[("wait", Value::bool_(true))],
-                );
-            }
             awaitable::make_native_coro(
                 _interp,
-                CoroBody::ReadyValue {
-                    result: Value::none(),
+                CoroBody::ShutdownDefaultExecutor {
+                    loop_val: self_val.0.clone(),
+                    timeout: timeout.0,
+                    phase: ShutdownExecutorPhase::Init,
                 },
             )
         }
 
         fn set_default_executor(
-            #[state_mut] st: &mut LoopState,
+            #[positional_only] self_val: PyValueRef<'_>,
+            executor: PyValue,
+        ) -> Result<Value> {
+            let pool_cls = thread_pool_executor_class(_interp)?;
+            if !asyncio_rt::is_isinstance(_interp, &executor.0, &pool_cls) {
+                return Err(PyError::named(
+                    "TypeError",
+                    "executor must be ThreadPoolExecutor instance",
+                ));
+            }
+            let old = with_state_mut(self_val.0, |st| Ok(st.default_executor.replace(executor.0)))?;
+            drop(old);
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn _default_executor(#[state] st: &LoopState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.default_executor.clone().unwrap_or_else(Value::none))
+        }
+
+        #[setter("_default_executor")]
+        fn set__default_executor(
+            #[positional_only] self_val: PyValueRef<'_>,
             executor: PyValue,
         ) -> Result<Value> {
             let _ = _interp;
-            st.default_executor = if executor.0.is_none() {
-                None
-            } else {
-                Some(executor.0)
-            };
+            let new = (!executor.0.is_none()).then_some(executor.0);
+            let old = with_state_mut(self_val.0, |st| {
+                Ok(std::mem::replace(&mut st.default_executor, new))
+            })?;
+            drop(old);
             Ok(Value::none())
         }
 
@@ -3766,33 +3899,42 @@ pyrust_module! {
             #[varargs] args: &[Value],
         ) -> Result<Value> {
             io_engine::check_loop_open(self_val.0)?;
-            let chosen_exec = if executor.0.is_none() {
-                with_state(self_val.0, |st| Ok(st.default_executor.clone()))?
+            let executor = if executor.0.is_none() {
+                let (default, shutdown_called) = with_state(self_val.0, |st| {
+                    Ok((st.default_executor.clone(), st.executor_shutdown_called))
+                })?;
+                if shutdown_called {
+                    return Err(PyError::named(
+                        "RuntimeError",
+                        "Executor shutdown has been called",
+                    ));
+                }
+                match default {
+                    Some(ex) => ex,
+                    None => {
+                        // Lazily create the default pool, as CPython does.
+                        let pool_cls = thread_pool_executor_class(_interp)?;
+                        let ex = asyncio_rt::call_kw(
+                            _interp,
+                            pool_cls,
+                            &[],
+                            &[("thread_name_prefix", Value::string("asyncio"))],
+                        )?;
+                        let old = with_state_mut(self_val.0, |st| {
+                            Ok(st.default_executor.replace(ex.clone()))
+                        })?;
+                        drop(old);
+                        ex
+                    }
+                }
             } else {
-                Some(executor.0)
+                executor.0
             };
-            if let Some(ex) = chosen_exec {
-                let mut pos = Vec::with_capacity(1 + args.len());
-                pos.push(func.0);
-                pos.extend(args.iter().cloned());
-                let cf = asyncio_rt::call_method(_interp, &ex, "submit", &pos)?;
-                let wf = asyncio_rt::asyncio_attr(_interp, "wrap_future")?;
-                return asyncio_rt::call_kw(
-                    _interp,
-                    wf,
-                    &[cf],
-                    &[("loop", self_val.0.clone())],
-                );
-            }
-            // Single-threaded default executor: schedule on next loop turn and resolve Future.
-            let fut = asyncio_rt::create_future_on_loop(_interp, self_val.0.clone())?;
-            let runner = asyncio_rt::asyncio_attr(_interp, "_run_executor_cb")?;
-            let mut cb_args = Vec::with_capacity(2 + args.len());
-            cb_args.push(fut.clone());
-            cb_args.push(func.0);
-            cb_args.extend(args.iter().cloned());
-            io_engine::loop_call_soon_native(_interp, self_val.0, runner, cb_args, None)?;
-            Ok(fut)
+            let mut pos = Vec::with_capacity(1 + args.len());
+            pos.push(func.0);
+            pos.extend(args.iter().cloned());
+            let cf = asyncio_rt::call_method(_interp, &executor, "submit", &pos)?;
+            awaitable::wrap_future_impl(_interp, cf, Some(self_val.0.clone()))
         }
 
         fn add_reader(
@@ -4399,9 +4541,13 @@ pyrust_module! {
                 if let Ok(ag_coro) = asyncio_rt::call_method(_interp, &loop_val, "shutdown_asyncgens", &[]) {
                     let _ = asyncio_rt::call_method(_interp, &loop_val, "run_until_complete", &[ag_coro]);
                 }
-                if let Ok(ex_coro) =
-                    asyncio_rt::call_method(_interp, &loop_val, "shutdown_default_executor", &[])
-                {
+                // `constants.THREAD_JOIN_TIMEOUT`
+                if let Ok(ex_coro) = asyncio_rt::call_method(
+                    _interp,
+                    &loop_val,
+                    "shutdown_default_executor",
+                    &[Value::int(300)],
+                ) {
                     let _ = asyncio_rt::call_method(_interp, &loop_val, "run_until_complete", &[ex_coro]);
                 }
                 let _ = asyncio_rt::call_method(_interp, &loop_val, "close", &[]);
@@ -5617,33 +5763,7 @@ pyrust_module! {
         future: PyValue,
         #[keyword_only] #[default(OptionalArg::Omitted)] r#loop: OptValueRef<'_>,
     ) -> Result<Value> {
-        if asyncio_rt::is_future_obj(_interp, &future.0) {
-            return Ok(future.0);
-        }
-        // Duck-type check for concurrent.futures.Future-like object.
-        if _interp.get_attr(&future.0, "add_done_callback").is_err()
-            || _interp.get_attr(&future.0, "result").is_err()
-        {
-            return Err(PyError::named(
-                "TypeError",
-                "A Future or concurrent.futures.Future is required",
-            ));
-        }
-        let lv = match opt_value_cloned(r#loop) {
-            Some(l) => l,
-            None => asyncio_rt::get_event_loop_compat(_interp)?,
-        };
-        let new_fut = asyncio_rt::loop_create_future(_interp, &lv)?;
-        let cb = asyncio_rt::alloc_asyncio_instance(_interp, "_WrapFutureCb")?;
-        set_native_state(
-            &cb,
-            WrapFutureCbState {
-                src: future.0.clone(),
-                dst: new_fut.clone(),
-            },
-        )?;
-        let _ = asyncio_rt::call_method(_interp, &future.0, "add_done_callback", &[cb])?;
-        Ok(new_fut)
+        awaitable::wrap_future_impl(_interp, future.0, opt_value_cloned(r#loop))
     }
 
     fn to_thread(
@@ -5958,23 +6078,10 @@ pyrust_module! {
         Ok(Value::none())
     }
 
-    fn _run_executor_cb(
-        fut: PyValue,
-        func: PyValue,
-        #[varargs] args: &[Value],
-    ) -> Result<Value> {
-        let done = with_native_state::<FutureState, _>(&fut.0, "Future", |fs| Ok(fs.is_done()))
-            .unwrap_or(false);
-        if done {
-            return Ok(Value::none());
-        }
-        match asyncio_rt::call_pos(_interp, func.0, args) {
-            Ok(res) => asyncio_rt::future_set_result_if_pending(_interp, &fut.0, res)?,
-            Err(err) => {
-                let ev = asyncio_rt::pyerror_to_exc_value(_interp, err)?;
-                asyncio_rt::future_set_exception_if_pending(_interp, &fut.0, ev)?;
-            }
-        }
+    /// `asyncio.futures._copy_future_state(source, dest)` for a
+    /// `concurrent.futures.Future` source, run on the destination's loop.
+    fn _copy_future_state(source: PyValue, dest: PyValue) -> Result<Value> {
+        awaitable::copy_concurrent_future_state(_interp, &source.0, &dest.0)?;
         Ok(Value::none())
     }
 

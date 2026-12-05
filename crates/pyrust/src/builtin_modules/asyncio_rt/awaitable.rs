@@ -183,6 +183,14 @@ pub(crate) enum CoroBody {
         agens: Vec<Value>,
         gather_fut: Option<Value>,
     },
+    /// `BaseEventLoop.shutdown_default_executor(timeout=None)`: join the
+    /// default executor on a helper thread while the loop keeps running
+    /// (#3847).
+    ShutdownDefaultExecutor {
+        loop_val: Value,
+        timeout: Value,
+        phase: ShutdownExecutorPhase,
+    },
     /// `StreamReader` async methods
     StreamRead {
         reader: Value,
@@ -1962,6 +1970,13 @@ fn step_body(
             finish_shutdown_asyncgens(interp, loop_val, agens, &fut)
         }
 
+        // ── BaseEventLoop.shutdown_default_executor ──────────────────────
+        CoroBody::ShutdownDefaultExecutor {
+            loop_val,
+            timeout,
+            phase,
+        } => step_shutdown_default_executor(interp, loop_val, timeout, phase, inject_exc),
+
         // ── StreamReader.read ────────────────────────────────────────────
         CoroBody::StreamRead { reader, n, waiter } => {
             if let Some(w) = waiter.take() {
@@ -3691,6 +3706,302 @@ pub(crate) struct ShieldOuterCbState {
 pub(crate) struct WrapFutureCbState {
     pub(crate) src: Value,
     pub(crate) dst: Value,
+}
+
+/// `_chain_future`'s `_call_set_state`, added to a `concurrent.futures.Future`
+/// source: it runs on whichever thread completes the source and posts the
+/// state copy to the destination's loop with `call_soon_threadsafe` (#3847).
+pub(crate) struct ChainSetStateCbState {
+    pub(crate) dst: Value,
+    pub(crate) dst_loop: Value,
+    pub(crate) pending: io_engine::PendingCrossThread,
+}
+
+/// `_chain_future`'s `_call_check_cancel`: cancelling the destination
+/// cancels the source.
+pub(crate) struct ChainCheckCancelCbState {
+    pub(crate) src: Value,
+}
+
+/// `BaseEventLoop._do_shutdown(future)`, the target of the thread started by
+/// `shutdown_default_executor()`.
+pub(crate) struct ShutdownExecutorThunkState {
+    pub(crate) loop_val: Value,
+    pub(crate) future: Value,
+    pub(crate) executor: Value,
+    pub(crate) pending: io_engine::PendingCrossThread,
+}
+
+pub(crate) enum ShutdownExecutorPhase {
+    Init,
+    Joining {
+        executor: Value,
+        future: Value,
+        thread: Value,
+        /// `future` itself, or (with a timeout) a waiter released by either
+        /// `future` or the timeout timer.
+        waiter: Value,
+        timer: Option<Value>,
+    },
+}
+
+/// One step of `BaseEventLoop.shutdown_default_executor(timeout)`:
+///
+/// ```python
+/// self._executor_shutdown_called = True
+/// if self._default_executor is None:
+///     return
+/// future = self.create_future()
+/// thread = threading.Thread(target=self._do_shutdown, args=(future,))
+/// thread.start()
+/// try:
+///     async with timeouts.timeout(timeout):
+///         await future
+/// except TimeoutError:
+///     warnings.warn(..., RuntimeWarning, stacklevel=2)
+///     self._default_executor.shutdown(wait=False)
+/// else:
+///     thread.join()
+/// ```
+fn step_shutdown_default_executor(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    timeout: &Value,
+    phase: &mut ShutdownExecutorPhase,
+    inject_exc: Option<PyError>,
+) -> Result<CoroStep> {
+    match phase {
+        ShutdownExecutorPhase::Init => {
+            if let Some(exc) = inject_exc {
+                return Err(exc);
+            }
+            let executor =
+                with_native_state_mut::<io_engine::LoopState, _>(loop_val, "EventLoop", |st| {
+                    st.executor_shutdown_called = true;
+                    Ok(st.default_executor.clone())
+                })?;
+            let Some(executor) = executor else {
+                return Ok(CoroStep::Returned(Value::none()));
+            };
+            let delay = if timeout.is_none() {
+                None
+            } else {
+                Some(super::value_to_f64(
+                    timeout,
+                    "shutdown_default_executor",
+                    "timeout",
+                )?)
+            };
+            let future = loop_create_future(interp, loop_val)?;
+            let thunk = alloc_asyncio_instance(interp, "_ShutdownExecutorThunk")?;
+            set_native_state(
+                &thunk,
+                ShutdownExecutorThunkState {
+                    loop_val: loop_val.clone(),
+                    future: future.clone(),
+                    executor: executor.clone(),
+                    pending: io_engine::PendingCrossThread::register(loop_val),
+                },
+            )?;
+            let threading = interp.load_module("threading")?;
+            let thread_cls = interp.get_attr(&threading, "Thread")?;
+            let thread = super::call_kw(interp, thread_cls, &[], &[("target", thunk)])?;
+            call_method(interp, &thread, "start", &[])?;
+            let (waiter, timer) = match delay {
+                None => (future.clone(), None),
+                Some(d) => {
+                    let waiter = loop_create_future(interp, loop_val)?;
+                    let cb = make_release_waiter_cb(interp, waiter.clone())?;
+                    future_add_done_callback(interp, &future, cb, None)?;
+                    let release = asyncio_attr(interp, "_release_waiter")?;
+                    let timer =
+                        loop_call_later(interp, loop_val, d, release, vec![waiter.clone()], None)?;
+                    (waiter, Some(timer))
+                }
+            };
+            *phase = ShutdownExecutorPhase::Joining {
+                executor,
+                future,
+                thread,
+                waiter: waiter.clone(),
+                timer,
+            };
+            yield_future(&waiter)
+        }
+        ShutdownExecutorPhase::Joining {
+            executor,
+            future,
+            thread,
+            waiter,
+            timer,
+        } => {
+            if let Some(exc) = inject_exc {
+                // Cancelled while awaiting `future`: it is cancelled with us.
+                cancel_handle_if_some(interp, timer);
+                if !is_fut_done(interp, future)? {
+                    let _ = future_cancel(interp, future, None);
+                }
+                return Err(exc);
+            }
+            if !is_fut_done(interp, waiter)? {
+                return yield_future(waiter);
+            }
+            cancel_handle_if_some(interp, timer);
+            if is_fut_done(interp, future)? {
+                // `await future` re-raises what `_do_shutdown` reported.
+                get_fut_result(interp, future)?;
+                call_method(interp, thread, "join", &[])?;
+                return Ok(CoroStep::Returned(Value::none()));
+            }
+            // Timed out: `timeouts.timeout` cancelled the `await future`.
+            let _ = future_cancel(interp, future, None);
+            let timeout_str = call_pos(
+                interp,
+                Value::builtin_function("str"),
+                std::slice::from_ref(timeout),
+            )?;
+            let message = format!(
+                "The executor did not finishing joining its threads within {} seconds.",
+                timeout_str.as_str().unwrap_or("")
+            );
+            let warnings = interp.load_module("warnings")?;
+            let warn = interp.get_attr(&warnings, "warn")?;
+            let category = lookup_exc_class("RuntimeWarning")
+                .map(Value::py_class)
+                .unwrap_or_else(Value::none);
+            // `stacklevel=2` names the awaiting coroutine's line in CPython;
+            // this native coroutine has no frame of its own, so that is
+            // level 1 here.
+            call_pos(interp, warn, &[Value::string(message), category])?;
+            let shutdown = interp.get_attr(executor, "shutdown")?;
+            super::call_kw(interp, shutdown, &[], &[("wait", Value::bool_(false))])?;
+            Ok(CoroStep::Returned(Value::none()))
+        }
+    }
+}
+
+/// `asyncio.wrap_future(future, *, loop=None)`.
+pub(crate) fn wrap_future_impl(
+    interp: &mut Interpreter,
+    future: Value,
+    loop_opt: Option<Value>,
+) -> Result<Value> {
+    if super::is_future_obj(interp, &future) {
+        return Ok(future);
+    }
+    // Duck-type check for a concurrent.futures.Future-like object.
+    if interp.get_attr(&future, "add_done_callback").is_err()
+        || interp.get_attr(&future, "result").is_err()
+    {
+        return Err(PyError::named(
+            "TypeError",
+            "A Future or concurrent.futures.Future is required",
+        ));
+    }
+    let loop_val = match loop_opt {
+        Some(l) => l,
+        None => super::get_event_loop_compat(interp)?,
+    };
+    let new_fut = loop_create_future(interp, &loop_val)?;
+    chain_concurrent_future(interp, &future, &new_fut, &loop_val)?;
+    Ok(new_fut)
+}
+
+/// `asyncio.futures._chain_future(source, destination)` for a
+/// `concurrent.futures.Future` source and an asyncio `destination` future
+/// of `dst_loop`.  The source may complete on another thread: its result
+/// reaches the loop through `call_soon_threadsafe`, and the loop counts it as
+/// pending cross-thread work until then.
+fn chain_concurrent_future(
+    interp: &mut Interpreter,
+    src: &Value,
+    dst: &Value,
+    dst_loop: &Value,
+) -> Result<()> {
+    let check_cancel = alloc_asyncio_instance(interp, "_ChainCheckCancelCb")?;
+    set_native_state(&check_cancel, ChainCheckCancelCbState { src: src.clone() })?;
+    if has_native_state::<FutureState>(dst) {
+        future_add_done_callback(interp, dst, check_cancel, None)?;
+    } else {
+        call_method(interp, dst, "add_done_callback", &[check_cancel])?;
+    }
+    let set_state = alloc_asyncio_instance(interp, "_ChainSetStateCb")?;
+    set_native_state(
+        &set_state,
+        ChainSetStateCbState {
+            dst: dst.clone(),
+            dst_loop: dst_loop.clone(),
+            pending: io_engine::PendingCrossThread::register(dst_loop),
+        },
+    )?;
+    // If this raises, dropping `set_state` releases its pending slot.
+    call_method(interp, src, "add_done_callback", &[set_state])?;
+    Ok(())
+}
+
+/// `asyncio.futures._copy_future_state(source, dest)` where `source` is a
+/// `concurrent.futures.Future` and `dest` an asyncio future.
+pub(crate) fn copy_concurrent_future_state(
+    interp: &mut Interpreter,
+    src: &Value,
+    dst: &Value,
+) -> Result<()> {
+    let native_dst = has_native_state::<FutureState>(dst);
+    let dst_cancelled = if native_dst {
+        with_native_state::<FutureState, _>(dst, "Future", |st| Ok(st.is_cancelled()))?
+    } else {
+        let c = call_method(interp, dst, "cancelled", &[])?;
+        interp.truthy_value(&c)?
+    };
+    if dst_cancelled || is_fut_done(interp, dst)? {
+        return Ok(());
+    }
+    let src_cancelled = call_method(interp, src, "cancelled", &[])?;
+    if interp.truthy_value(&src_cancelled)? {
+        if native_dst {
+            future_cancel(interp, dst, None)?;
+        } else {
+            call_method(interp, dst, "cancel", &[])?;
+        }
+        return Ok(());
+    }
+    let exc = call_method(interp, src, "exception", &[])?;
+    if !exc.is_none() {
+        let exc = convert_future_exc(interp, exc)?;
+        if native_dst {
+            super::future_set_exception(interp, dst, exc)?;
+        } else {
+            call_method(interp, dst, "set_exception", &[exc])?;
+        }
+    } else {
+        let res = call_method(interp, src, "result", &[])?;
+        if native_dst {
+            super::future_set_result(interp, dst, res)?;
+        } else {
+            call_method(interp, dst, "set_result", &[res])?;
+        }
+    }
+    Ok(())
+}
+
+/// `asyncio.futures._convert_future_exc`: `concurrent.futures` exception
+/// types become their `asyncio` counterparts.
+fn convert_future_exc(interp: &mut Interpreter, exc: Value) -> Result<Value> {
+    let exc_cls = call_pos(
+        interp,
+        Value::builtin_function("type"),
+        std::slice::from_ref(&exc),
+    )?;
+    let cf_base = interp.load_module("concurrent.futures._base")?;
+    for name in ["CancelledError", "InvalidStateError"] {
+        let cf_cls = interp.get_attr(&cf_base, name)?;
+        if same_object(&exc_cls, &cf_cls) {
+            let args = interp.get_attr(&exc, "args")?;
+            let args = interp.collect_iterable(&args)?;
+            return make_asyncio_exc(interp, name, &args);
+        }
+    }
+    Ok(exc)
 }
 
 pub(crate) struct EagerTaskFactoryState {
