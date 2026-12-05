@@ -222,6 +222,13 @@ pub struct PyModule {
     /// The runtime owns the meaning; this is only the one-byte marker it
     /// tests on its attribute slow path.
     deferred_init: Cell<bool>,
+    /// Set while a native module still owes Python code its import metadata:
+    /// the `ModuleSpec` on `__spec__` (and the matching `__loader__` /
+    /// `__package__`) is built the first time Python code reads one of those
+    /// slots or the namespace dictionary, so importing a native module never
+    /// loads `importlib.machinery` (issue #3851).  The runtime owns the
+    /// meaning; this is only the one-byte marker it tests.
+    spec_pending: Cell<bool>,
 }
 
 impl PyModule {
@@ -234,6 +241,7 @@ impl PyModule {
             filesystem_namespace: None,
             lazy_attrs: None,
             deferred_init: Cell::new(false),
+            spec_pending: Cell::new(false),
         }
     }
 
@@ -261,6 +269,19 @@ impl PyModule {
     #[inline]
     pub fn set_deferred_init(&self, pending: bool) {
         self.deferred_init.set(pending);
+    }
+
+    /// Whether the runtime still owes this native module its import metadata
+    /// (`__spec__` / `__loader__` / `__package__`).
+    #[inline]
+    pub fn has_pending_spec(&self) -> bool {
+        self.spec_pending.get()
+    }
+
+    /// Mark or clear the pending import metadata.
+    #[inline]
+    pub fn set_pending_spec(&self, pending: bool) {
+        self.spec_pending.set(pending);
     }
 
     /// Bind `name` to the value `init` builds, without building it while the

@@ -11,8 +11,16 @@ pyrust_core::gil_local! {
     /// `seed_module_dunders` clones this `Value` (one `Rc` increment) instead
     /// of rebuilding the module's `ModuleAttrs` map from scratch on every
     /// script invocation.
-    static BUILTINS_MODULE_CACHE: Value =
-        crate::builtin_modules::load_builtin_module("builtins").unwrap_or_else(Value::none);
+    static BUILTINS_MODULE_CACHE: Value = {
+        let builtins =
+            crate::builtin_modules::load_builtin_module("builtins").unwrap_or_else(Value::none);
+        // Like every native module, `builtins` gets its `ModuleSpec` on first
+        // observation of `__spec__` / `__loader__` / `__dict__` (issue #3851).
+        if let ValueKind::PyModule(module) = builtins.kind() {
+            module.borrow().set_pending_spec(true);
+        }
+        builtins
+    };
 }
 
 /// Return a clone of the thread-local `builtins` module.  O(1) on subsequent

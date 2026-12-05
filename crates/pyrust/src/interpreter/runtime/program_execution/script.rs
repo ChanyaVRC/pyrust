@@ -481,6 +481,9 @@ impl Interpreter {
             }
         };
 
+        // `runpy._run_module_as_main` gives `__main__` the running module's
+        // spec, its loader, `spec.cached` and `spec.parent` (issue #3851).
+        let main_spec = self.main_module_spec(module_name, &target);
         let (src, resolved_path, package_name, define_file_dunder, argv0) = match target {
             crate::interpreter::namespaces::MainModuleTarget::File {
                 file_path,
@@ -512,7 +515,11 @@ impl Interpreter {
 
         self.cold.script_filename = Some(std::sync::Arc::from(resolved_path.as_str()));
         self.cold.script_define_file_dunder = define_file_dunder;
+        let package_name = main_spec
+            .as_ref()
+            .map_or(package_name, |spec| spec.package.clone());
         self.cold.script_package = Some(package_name);
+        self.cold.script_main_spec = main_spec;
         if let Some(arg0) = self.cold.script_argv.first_mut() {
             *arg0 = argv0.clone();
         } else {
@@ -666,6 +673,13 @@ impl Interpreter {
         // Clone from the thread-local cache (O(1)) instead of rebuilding the
         // builtins module's ~136-entry HashMap on every script invocation.
         let builtins_val = cached_builtins_module();
+        // `-m` gives `__main__` a spec; a script, `-c`, `-` and the REPL do not.
+        let (main_loader, main_spec, main_cached) = match self.cold.script_main_spec.as_ref() {
+            Some(spec) if !is_imported_module => {
+                (spec.loader.clone(), spec.spec.clone(), spec.cached.clone())
+            }
+            _ => (Value::none(), Value::none(), Value::none()),
+        };
         // Warm module_cache so `import builtins` is a free cache hit.
         self.cold
             .module_cache
@@ -705,8 +719,8 @@ impl Interpreter {
             .map(Value::string)
             .unwrap_or_else(Value::none);
         seed_env!("__package__", package_val);
-        seed_env!("__loader__", Value::none());
-        seed_env!("__spec__", Value::none());
+        seed_env!("__loader__", main_loader);
+        seed_env!("__spec__", main_spec);
         let script_file = if self.cold.script_define_file_dunder {
             self.cold.script_filename.as_deref().map(Value::string)
         } else {
@@ -742,7 +756,7 @@ impl Interpreter {
                 seed_env!("__file__", file);
                 dunders.push("__file__");
             }
-            seed_env!("__cached__", Value::none());
+            seed_env!("__cached__", main_cached);
             dunders.push("__cached__");
         }
         // Mirror env values into the root-owned globals backing (issue #706)

@@ -188,6 +188,11 @@ impl Interpreter {
                 if module.borrow().has_deferred_init() {
                     self.observe_deferred_module_init(&module, name)?;
                 }
+                // Bind the pending native `ModuleSpec` first so deleting one
+                // import-metadata slot leaves the others as CPython has them.
+                if module.borrow().has_pending_spec() && matches!(name, "__spec__" | "__loader__") {
+                    self.materialize_native_module_spec(&module);
+                }
                 self.ensure_module_namespace_synced(&module);
                 if module.borrow().filesystem_namespace().is_some()
                     || module.borrow().live_namespace().is_some()

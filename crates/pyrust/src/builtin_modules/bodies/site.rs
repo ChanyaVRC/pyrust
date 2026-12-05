@@ -532,6 +532,17 @@ fn abs_paths_impl(interp: &mut Interpreter) -> Result<()> {
     let values_view = interp.call_function_expanded(values_fn, &[])?;
     let mod_list = interp.collect_iterable(&values_view)?;
     for m in mod_list {
+        // Only a module with a `str` `__file__` / `__cached__` has anything to
+        // rewrite.  Testing that first keeps this startup walk from building
+        // the lazily created `ModuleSpec` of every native module (#3851).
+        let has_path_attr = ["__file__", "__cached__"].into_iter().any(|attr| {
+            interp
+                .get_attr(&m, attr)
+                .is_ok_and(|value| value.as_str().is_some())
+        });
+        if !has_path_attr {
+            continue;
+        }
         let loader_mod = interp
             .get_attr(&m, "__loader__")
             .ok()

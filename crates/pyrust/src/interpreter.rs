@@ -510,6 +510,10 @@ pub(crate) struct InterpreterColdState {
     /// (`""` for a top-level `.py` module, `"pkg"` for `pkg.sub` or
     /// `pkg/__main__.py`). `None` seeds `__package__ = None`.
     script_package: Option<String>,
+    /// `__main__`'s `__spec__` / `__loader__` / `__cached__` for top-level
+    /// `-m` module execution (issue #3851). `None` (a script, `-c`, `-` or
+    /// the REPL) seeds `None` for all three, as CPython does.
+    script_main_spec: Option<namespaces::MainModuleSpec>,
     /// The process-level argument vector visible to a script as `sys.argv`.
     /// Empty when the interpreter has no script invocation context (for
     /// example, a library caller executing an in-memory program).
@@ -786,6 +790,7 @@ impl InterpreterColdState {
             script_filename: None,
             script_define_file_dunder: true,
             script_package: None,
+            script_main_spec: None,
             script_argv: Vec::new(),
             script_argv_initialized: false,
             module_cache: Rc::new(RefCell::new(HashMap::new())),
