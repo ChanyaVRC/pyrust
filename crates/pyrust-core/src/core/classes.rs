@@ -237,6 +237,12 @@ pub struct PyClass {
     /// attributes along the base chain, so the stamp goes stale exactly when
     /// this class or any ancestor is mutated.
     pub exception_kinds_cache: Cell<Option<(u64, u64, u16)>>,
+    /// Cached `(mutation_version, class_epoch, flags)` stamp for the
+    /// zero-dispatch `isinstance` fast path (issue #3820).  The flag bits are
+    /// opaque here: the interpreter packs target/receiver plainness answers
+    /// and their "known" bits, invalidated automatically on any class or
+    /// ancestor/metaclass mutation.
+    pub isinstance_plan_cache: Cell<Option<(u64, u64, u8)>>,
     /// Issue #2335: mirrors CPython's sticky `tp_new == slot_tp_new` state.
     /// Set to `true` the first time `__new__` is assigned to or deleted from
     /// this class at runtime (via `cls.__new__ = ...` / `del cls.__new__`).
@@ -307,6 +313,7 @@ impl Default for PyClass {
             del_slot_cache: Cell::new(None),
             descriptor_slots_cache: Cell::new(None),
             exception_kinds_cache: Cell::new(None),
+            isinstance_plan_cache: Cell::new(None),
             new_slot_wrapped: Cell::new(false),
             override_repr: None,
             canonical_tag: None,

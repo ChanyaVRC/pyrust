@@ -152,6 +152,30 @@ impl Interpreter {
         }
     }
 
+    /// Direct zero-dispatch fast path for canonical 2-argument builtins at
+    /// plain `Insn::Call` sites when `sys.setprofile` is inactive (issue #3820).
+    ///
+    /// - `isinstance(obj, classinfo)`: runs [`crate::interpreter::isinstance_fast`]
+    ///   following CPython 3.12's `Py_IS_TYPE` order and per-class plan stamps.
+    ///
+    /// Returns `None` for any other builtin, uninitialized register slots,
+    /// uncached or hook-bearing targets, custom `__class__` receivers, unions,
+    /// or invalid `classinfo` so the caller falls through to canonical dispatch.
+    #[inline]
+    pub(super) fn try_direct_binary_builtin_call(
+        builtin_name: &'static str,
+        arg0: &Value,
+        arg1: &Value,
+    ) -> Option<Value> {
+        if arg0.is_unset() || arg1.is_unset() {
+            return None;
+        }
+        match builtin_name {
+            "isinstance" => crate::interpreter::isinstance_fast(arg0, arg1).map(Value::bool_),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn try_direct_builtin_len(argument: &Value) -> Option<Value> {
         // Check `list` first via its dedicated tag accessor so the hottest

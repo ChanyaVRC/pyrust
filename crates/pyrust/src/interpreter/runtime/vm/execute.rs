@@ -615,17 +615,30 @@ impl Interpreter {
                             continue 'vm;
                         }
                         CallFastCallee::Builtin(builtin_name) => {
-                            // Zero-dispatch fast path for canonical 1-arg
-                            // builtins (`len`, `id`) when `sys.setprofile` is
-                            // inactive (#2956 / #3679).
-                            if *argc == 1
-                                && self.vm_hooks_flags & VM_HOOK_PROFILE == 0
-                                && let Some(argument) = regs.get((*func_reg + 1) as usize)
-                                && let Some(result) =
-                                    Self::try_direct_unary_builtin_call(builtin_name, argument)
-                            {
-                                regs[*func_reg as usize] = result;
-                                continue 'vm;
+                            // Zero-dispatch fast path for canonical 1-arg and
+                            // 2-arg builtins (`len`, `id`, `isinstance`) when
+                            // `sys.setprofile` is inactive (#2956 / #3679 / #3820).
+                            if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 {
+                                if *argc == 1
+                                    && let Some(argument) = regs.get((*func_reg as usize) + 1)
+                                    && let Some(result) =
+                                        Self::try_direct_unary_builtin_call(builtin_name, argument)
+                                {
+                                    regs[*func_reg as usize] = result;
+                                    continue 'vm;
+                                }
+                                if *argc == 2
+                                    && let Some(args) =
+                                        regs.get((*func_reg as usize) + 1..(*func_reg as usize) + 3)
+                                    && let Some(result) = Self::try_direct_binary_builtin_call(
+                                        builtin_name,
+                                        &args[0],
+                                        &args[1],
+                                    )
+                                {
+                                    regs[*func_reg as usize] = result;
+                                    continue 'vm;
+                                }
                             }
                             // Canonical `next(g)` / `next(g, default)` (#3638):
                             // a plain generator resumes on the generator

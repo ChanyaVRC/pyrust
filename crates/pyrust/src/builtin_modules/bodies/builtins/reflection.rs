@@ -48,10 +48,10 @@ pyrust_module! {
     // legacy body spelled out.
     #[arity_style(expected_got)]
     fn isinstance(
-        #[positional_only] obj: PyValue,
-        #[positional_only] classinfo: PyValue,
+        #[positional_only] obj: PyValueRef,
+        #[positional_only] classinfo: PyValueRef,
     ) -> Result<Value> {
-        let result = isinstance_check(FN_NAME, &obj.0, &classinfo.0, _interp)?;
+        let result = isinstance_check(FN_NAME, obj.0, classinfo.0, _interp)?;
         Ok(Value::bool_(result))
     }
 
