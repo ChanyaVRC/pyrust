@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -34,6 +34,13 @@ impl FrameGlobals {
                 None => return Self { root },
             }
         }
+    }
+
+    /// Wrap an environment the caller already verified has no lexical parent.
+    #[inline]
+    pub fn from_root(root: EnvRef) -> Self {
+        debug_assert!(root.borrow().parent.is_none());
+        Self { root }
     }
 
     /// Root environment whose live globals mapping belongs to this frame.
@@ -94,6 +101,26 @@ pub struct FrameInfo {
     pub frame: Option<Value>,
 }
 
+/// Active unwinding frame chain paired with one emptied scratch buffer kept for
+/// the next unwind on this thread (issue #3828).
+struct CapturedErrorFrames {
+    active: Option<Vec<FrameInfo>>,
+    spare: Vec<FrameInfo>,
+}
+
+impl CapturedErrorFrames {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            spare: Vec::new(),
+        }
+    }
+}
+
+/// Largest captured-frame buffer kept for reuse.  A deep unwind (a
+/// `RecursionError`, say) frees its buffer instead of keeping it allocated.
+const MAX_RECYCLED_FRAMES_CAPACITY: usize = 16;
+
 // Thread-local justification:
 // (a) Why `thread_local!`: `CAPTURED_ERROR_FRAMES` holds `!Send` `Value` frame
 //     references and tracks the active thread's unwinding call stack alongside
@@ -104,7 +131,8 @@ pub struct FrameInfo {
 //     top-level entry and exception-handler boundaries.
 thread_local! {
     /// The traceback frame chain for the error currently unwinding through the
-    /// call stack, built **lazily** as the error propagates outward.
+    /// call stack, built **lazily** as the error propagates outward, together
+    /// with one emptied buffer recycled for the next unwind (issue #3828).
     ///
     /// The no-exception call path no longer touches any traceback thread-local
     /// (the previous design pushed/popped a per-call frame eagerly, which cost
@@ -116,7 +144,8 @@ thread_local! {
     ///
     /// Reset to `None` at the top of each `try_exec_vm_script_with_index` run
     /// and cleared on normal exception-handler exit (`vm.rs` `PopExcContext`).
-    static CAPTURED_ERROR_FRAMES: RefCell<Option<Vec<FrameInfo>>> = const { RefCell::new(None) };
+    static CAPTURED_ERROR_FRAMES: RefCell<CapturedErrorFrames> =
+        const { RefCell::new(CapturedErrorFrames::new()) };
 
     /// The 1-based source line number of the most recently executed instruction
     /// in the innermost VM dispatch loop.  Updated on every instruction whose
@@ -124,11 +153,11 @@ thread_local! {
     /// `run_bytecode` returns an error, to fill in the `<module>` frame's `lineno`.
     ///
     /// Reset to 0 at the start of each top-level script execution.
-    static CURRENT_VM_LINE: RefCell<u32> = const { RefCell::new(0) };
+    static CURRENT_VM_LINE: Cell<u32> = const { Cell::new(0) };
 
     /// The instruction index (PC) of the most recently published VM call site
     /// (for `frame.f_lasti`).  Reset to 0 alongside `CURRENT_VM_LINE`.
-    static CURRENT_VM_PC: RefCell<u32> = const { RefCell::new(0) };
+    static CURRENT_VM_PC: Cell<u32> = const { Cell::new(0) };
 
     /// The PEP 657 caret anchor `(col_offset, end_col_offset)` of the
     /// instruction at which the unwinding error was raised in the innermost
@@ -140,7 +169,7 @@ thread_local! {
     /// `None` when the raising instruction carried no column span (the common
     /// case for statement forms not yet plumbed in stage 1).  Reset to `None`
     /// at the start of each top-level script execution.
-    static CURRENT_VM_COL_SPAN: RefCell<Option<(u32, u32, u32, u32)>> = const { RefCell::new(None) };
+    static CURRENT_VM_COL_SPAN: Cell<Option<(u32, u32, u32, u32)>> = const { Cell::new(None) };
 }
 
 /// Record a traceback frame for an error unwinding out of a user-function body.
@@ -154,10 +183,36 @@ thread_local! {
 #[inline]
 pub fn record_traceback_frame(frame: FrameInfo) {
     CAPTURED_ERROR_FRAMES.with(|captured| {
-        captured
-            .borrow_mut()
-            .get_or_insert_with(Vec::new)
+        let mut slot = captured.borrow_mut();
+        let slot = &mut *slot;
+        slot.active
+            .get_or_insert_with(|| std::mem::take(&mut slot.spare))
             .insert(0, frame);
+    });
+}
+
+/// Hand back a captured frame list that is no longer needed (issue #3828).
+///
+/// The frames are dropped now; the emptied buffer is kept for the next
+/// unwind on this thread unless it is too large or a buffer is already kept.
+/// Out of line, so the inlined reset / restore paths stay small.
+#[inline(never)]
+pub fn recycle_captured_error_frames(mut frames: Vec<FrameInfo>) {
+    let capacity = frames.capacity();
+    if capacity == 0 || capacity > MAX_RECYCLED_FRAMES_CAPACITY {
+        return;
+    }
+    // Dropping a frame's captured locals can release arbitrary objects, so
+    // the frames go before the spare slot is touched.
+    frames.clear();
+    // `try_with` / `try_borrow_mut`: a placeholder can die while thread-locals
+    // are torn down or while a re-entrant frame drop runs.
+    let _ = CAPTURED_ERROR_FRAMES.try_with(|captured| {
+        if let Ok(mut slot) = captured.try_borrow_mut()
+            && slot.spare.capacity() < capacity
+        {
+            slot.spare = frames;
+        }
     });
 }
 
@@ -170,7 +225,11 @@ pub fn record_traceback_frame(frame: FrameInfo) {
 pub fn take_captured_error_frames() -> Option<Vec<FrameInfo>> {
     CAPTURED_ERROR_FRAMES.with(|c| {
         let mut slot = c.borrow_mut();
-        if slot.is_some() { slot.take() } else { None }
+        if slot.active.is_some() {
+            slot.active.take()
+        } else {
+            None
+        }
     })
 }
 
@@ -183,12 +242,17 @@ pub fn take_captured_error_frames() -> Option<Vec<FrameInfo>> {
 /// captured frames that were already present before the operation began.
 #[inline]
 pub fn restore_captured_error_frames(frames: Option<Vec<FrameInfo>>) {
-    CAPTURED_ERROR_FRAMES.with(|c| {
+    let discarded = CAPTURED_ERROR_FRAMES.with(|c| {
         let mut slot = c.borrow_mut();
-        if slot.is_some() || frames.is_some() {
-            *slot = frames;
+        if slot.active.is_some() || frames.is_some() {
+            std::mem::replace(&mut slot.active, frames)
+        } else {
+            None
         }
     });
+    if let Some(discarded) = discarded {
+        recycle_captured_error_frames(discarded);
+    }
 }
 
 /// Clone the captured error frame snapshot without consuming it.
@@ -200,7 +264,7 @@ pub fn restore_captured_error_frames(frames: Option<Vec<FrameInfo>>) {
 /// empty `Vec` when no frames have been captured.
 #[inline]
 pub fn clone_captured_error_frames() -> Vec<FrameInfo> {
-    CAPTURED_ERROR_FRAMES.with(|c| c.borrow().clone().unwrap_or_default())
+    CAPTURED_ERROR_FRAMES.with(|c| c.borrow().active.clone().unwrap_or_default())
 }
 
 /// Length of the captured error frame snapshot without cloning it.
@@ -211,48 +275,58 @@ pub fn clone_captured_error_frames() -> Vec<FrameInfo> {
 /// exception.  Returns 0 when no frames have been captured.
 #[inline]
 pub fn captured_error_frames_len() -> usize {
-    CAPTURED_ERROR_FRAMES.with(|c| c.borrow().as_ref().map_or(0, |v| v.len()))
+    CAPTURED_ERROR_FRAMES.with(|c| c.borrow().active.as_ref().map_or(0, |v| v.len()))
 }
 
 /// Clear the captured error frame snapshot (reset between script runs).
 #[inline]
 pub fn reset_captured_error_frames() {
-    CAPTURED_ERROR_FRAMES.with(|c| *c.borrow_mut() = None);
+    // Taken out first: the frames are dropped with the slot released.
+    if let Some(frames) = CAPTURED_ERROR_FRAMES.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.active.is_some() {
+            slot.active.take()
+        } else {
+            None
+        }
+    }) {
+        recycle_captured_error_frames(frames);
+    }
 }
 
 /// Update the current VM line counter.  Called by the VM dispatch loop when
 /// the `lineno_table` entry for the current instruction is non-zero.
 #[inline]
 pub fn set_current_vm_line(lineno: u32) {
-    CURRENT_VM_LINE.with(|c| *c.borrow_mut() = lineno);
+    CURRENT_VM_LINE.with(|c| c.set(lineno));
 }
 
 /// Read the current VM line counter.  Called by `try_exec_vm_script_with_index`
 /// after `run_bytecode` returns an error, to fill in the `<module>` frame.
 #[inline]
 pub fn get_current_vm_line() -> u32 {
-    CURRENT_VM_LINE.with(|c| *c.borrow())
+    CURRENT_VM_LINE.with(Cell::get)
 }
 
 /// Update the current VM instruction PC counter (for `frame.f_lasti`).
 #[inline]
 pub fn set_current_vm_pc(pc: u32) {
-    CURRENT_VM_PC.with(|c| *c.borrow_mut() = pc);
+    CURRENT_VM_PC.with(|c| c.set(pc));
 }
 
 /// Read the current VM instruction PC counter.
 #[inline]
 pub fn get_current_vm_pc() -> u32 {
-    CURRENT_VM_PC.with(|c| *c.borrow())
+    CURRENT_VM_PC.with(Cell::get)
 }
 
 /// Reset the current VM line counter.  Called at the start of each top-level
 /// script execution (via `reset_captured_error_frames`).
 #[inline]
 pub fn reset_current_vm_line() {
-    CURRENT_VM_LINE.with(|c| *c.borrow_mut() = 0);
-    CURRENT_VM_PC.with(|c| *c.borrow_mut() = 0);
-    CURRENT_VM_COL_SPAN.with(|c| *c.borrow_mut() = None);
+    CURRENT_VM_LINE.with(|c| c.set(0));
+    CURRENT_VM_PC.with(|c| c.set(0));
+    CURRENT_VM_COL_SPAN.with(|c| c.set(None));
 }
 
 /// Publish the PEP 657 caret anchor of the raising instruction (issue #2426).
@@ -262,7 +336,7 @@ pub fn reset_current_vm_line() {
 /// later raise on an unplumbed instruction does not inherit a previous anchor.
 #[inline]
 pub fn set_current_vm_col_span(span: Option<(u32, u32, u32, u32)>) {
-    CURRENT_VM_COL_SPAN.with(|c| *c.borrow_mut() = span);
+    CURRENT_VM_COL_SPAN.with(|c| c.set(span));
 }
 
 /// Read the current VM caret anchor.  Called by `try_exec_vm_script_with_index`
@@ -270,7 +344,7 @@ pub fn set_current_vm_col_span(span: Option<(u32, u32, u32, u32)>) {
 /// `col_span` (issue #2426).
 #[inline]
 pub fn get_current_vm_col_span() -> Option<(u32, u32, u32, u32)> {
-    CURRENT_VM_COL_SPAN.with(|c| *c.borrow())
+    CURRENT_VM_COL_SPAN.with(Cell::get)
 }
 
 /// Build the PEP 657 caret underline row for one frame (issue #2426), or
@@ -453,8 +527,13 @@ pub fn format_traceback(frames: &[FrameInfo], error_line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::sync::Arc;
 
-    use super::FrameGlobals;
+    use super::{
+        FrameGlobals, FrameInfo, MAX_RECYCLED_FRAMES_CAPACITY, record_traceback_frame,
+        recycle_captured_error_frames, reset_captured_error_frames, restore_captured_error_frames,
+        take_captured_error_frames,
+    };
     use crate::environment::Environment;
 
     #[test]
@@ -475,5 +554,64 @@ mod tests {
 
         drop(globals);
         assert!(weak_root.upgrade().is_none());
+    }
+
+    fn frame(name: &str) -> FrameInfo {
+        FrameInfo {
+            filename: Arc::from("probe.py"),
+            lineno: Some(1),
+            source_line: None,
+            funcname: Arc::from(name),
+            globals: None,
+            col_span: None,
+            locals: None,
+            frame: None,
+        }
+    }
+
+    #[test]
+    fn recycled_frame_buffer_serves_the_next_unwind() {
+        reset_captured_error_frames();
+        record_traceback_frame(frame("inner"));
+        record_traceback_frame(frame("outer"));
+        let frames = take_captured_error_frames().expect("frames were recorded");
+        let buffer = frames.as_ptr();
+        recycle_captured_error_frames(frames);
+
+        record_traceback_frame(frame("next"));
+        let frames = take_captured_error_frames().expect("frames were recorded");
+        assert_eq!(frames.as_ptr(), buffer, "the next unwind reuses the buffer");
+        assert_eq!(frames.len(), 1, "recycled frames are dropped");
+        assert_eq!(frames[0].funcname.as_ref(), "next");
+    }
+
+    #[test]
+    fn reset_and_restore_hand_their_buffers_back() {
+        reset_captured_error_frames();
+        record_traceback_frame(frame("reset"));
+        reset_captured_error_frames();
+        assert!(take_captured_error_frames().is_none());
+        record_traceback_frame(frame("again"));
+        let frames = take_captured_error_frames().expect("frames were recorded");
+        assert_eq!(frames.len(), 1);
+        assert!(frames.capacity() > 0);
+
+        // Restoring over a live snapshot recycles the replaced buffer.
+        record_traceback_frame(frame("swallowed"));
+        restore_captured_error_frames(Some(frames));
+        let restored = take_captured_error_frames().expect("restored frames");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].funcname.as_ref(), "again");
+    }
+
+    #[test]
+    fn oversized_frame_buffers_are_not_kept() {
+        reset_captured_error_frames();
+        let mut frames = Vec::with_capacity(MAX_RECYCLED_FRAMES_CAPACITY + 1);
+        frames.push(frame("deep"));
+        recycle_captured_error_frames(frames);
+        record_traceback_frame(frame("next"));
+        let frames = take_captured_error_frames().expect("frames were recorded");
+        assert!(frames.capacity() <= MAX_RECYCLED_FRAMES_CAPACITY);
     }
 }

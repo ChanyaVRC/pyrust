@@ -584,6 +584,11 @@ pub(crate) struct InterpreterColdState {
     /// right afterwards, so the deferred traceback may take them instead
     /// of cloning them (#3590).
     pub(crate) catch_takes_captured_frames: bool,
+    /// Set by the deferred-traceback builder when a VM catch parks unwound
+    /// frames in the catching activation's reusable placeholder (issue #3828);
+    /// transferred onto [`ExcSavedState::parked_catch_frames`] by
+    /// `handle_vm_error`.
+    pub(crate) catch_parked_frames: bool,
     /// Recently recorded traceback function names, handed out by
     /// [`Interpreter::traceback_funcname`] so an unwound frame bumps a
     /// refcount instead of allocating a fresh `Arc<str>` (#3590).  Kept
@@ -813,6 +818,7 @@ impl InterpreterColdState {
             reraised_with_traceback: None,
             raise_context_attached: None,
             catch_takes_captured_frames: false,
+            catch_parked_frames: false,
             traceback_funcnames: Default::default(),
             traceback_funcname_next: 0,
             invoke_arg_buf: ExpandedArgBuf::new(),
@@ -1292,10 +1298,16 @@ pub(crate) struct VmFrameCache {
     /// exception it caught (issue #3426). Once that exception is gone the
     /// activation is the placeholder's only owner and the next catch reuses
     /// the object instead of allocating another one. Only a placeholder that
-    /// retains no frames, no carried traceback and no locals mapping is ever
-    /// parked here, so parking it keeps nothing alive that the running
-    /// activation does not already own.
+    /// retains no carried traceback and no locals mapping is ever parked
+    /// here. One that also lists the frames its exception unwound through
+    /// (issue #3828) is parked only while the handler that caught that
+    /// exception runs: see [`Self::spare_lists_frames`].
     pub(crate) spare_deferred_traceback: Option<Value>,
+    /// Set while [`Self::spare_deferred_traceback`] may list unwound frames
+    /// (issue #3828). Those frames can hold the callees' locals, so the
+    /// handler's `END_EXCEPT` drops them, or stops parking the placeholder
+    /// while an exception still uses it, before the activation goes on.
+    pub(crate) spare_lists_frames: std::cell::Cell<bool>,
 }
 
 /// The `f_locals` mapping a catching function frame owes to deferred
