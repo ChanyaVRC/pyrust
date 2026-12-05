@@ -17,6 +17,8 @@ mod environment;
 mod error_macros;
 #[path = "core/errors.rs"]
 mod errors;
+#[path = "core/gc_registry.rs"]
+mod gc_registry;
 #[path = "core/gc_traverse.rs"]
 mod gc_traverse;
 #[path = "core/gil_tls.rs"]
@@ -52,6 +54,11 @@ pub use environment::{
 pub use errors::{
     PyError, PyErrorKind, Result, SyntaxErrorInfo, SyntaxErrorPending, SyntaxTextRule,
 };
+pub use gc_registry::{
+    GC_GENERATIONS, GC_PERMANENT_GENERATION, GcKind, GcLink, GcTracked, gc_freeze, gc_freeze_count,
+    gc_generation_len, gc_promote_survivors, gc_registry_poisoned, gc_set_threshold0,
+    gc_threshold0, gc_track, gc_tracked_count, gc_unfreeze, gc_young_count,
+};
 pub use gc_traverse::{
     GcEdgeSink, GcNodeKey, GcNodeKind, GcNodeRef, GcTraverse, GcVisitor, GeneratorGcHooks,
     install_generator_gc_hooks,
@@ -85,9 +92,10 @@ pub use object_model::{
     class_chain_contains_exception, classify_sort, compare_values_via_registry, cp_is_printable,
     dict_iteration_mutation_state, dict_iteration_mutation_state_borrowed, disarm_finalizers,
     error_type_name, finalizers_armed, find_existing_plain_ref, format_unicode_decode_str,
-    format_unicode_encode_str, format_unicode_translate_str, gc_traverse_value_referents,
-    gc_value_node, get_int_max_str_digits, get_weakref_count, get_weakrefs,
-    has_live_weakref_callbacks, has_live_weakrefs, has_pending_finalizers, has_pending_hook_work,
+    format_unicode_encode_str, format_unicode_translate_str, gc_generation_payload_addrs,
+    gc_generation_values, gc_traverse_value_referents, gc_value_node, gc_value_payload_addr,
+    get_int_max_str_digits, get_weakref_count, get_weakrefs, has_live_weakref_callbacks,
+    has_live_weakrefs, has_pending_finalizers, has_pending_hook_work,
     has_pending_weakref_callbacks, i64_range_native_cursor_safe,
     install_builtin_callable_presentation_provider, install_builtin_registry,
     install_compare_values, install_iter_values, int_max_str_digits_format_error,

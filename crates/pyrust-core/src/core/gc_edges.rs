@@ -235,7 +235,7 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
             for (_, v) in &inst.attrs.entries {
                 visitor.value(v);
             }
-            if let Some(d) = &inst.attrs.dict_ref {
+            if let Some(d) = inst.attrs.dict_ref() {
                 visitor.value(d);
             }
             if let Some(aux) = inst.attrs.aux.as_deref() {

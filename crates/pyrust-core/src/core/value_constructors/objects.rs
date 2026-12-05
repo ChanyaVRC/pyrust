@@ -17,7 +17,9 @@ impl Value {
         let inner = Rc::new(ListInner {
             items: RefCell::new(v),
             obj_id: next_obj_id(),
+            gc: GcLink::new(),
         });
+        gc_track(&inner);
         unsafe { Self::list_from_rc(inner) }
     }
 
@@ -168,7 +170,10 @@ impl Value {
     /// and populate it through `fill`, reusing a recycled body (and its entry
     /// storage) when one is parked on this thread (#3589). The dict is not yet
     /// visible to any observer, so `fill` mutates it without mutation tracking.
-    /// An `Err` from `fill` drops the partial dict.
+    /// An `Err` from `fill` drops the partial dict. The body is registered
+    /// with the GC only after `fill` succeeds: a recycled body was untracked
+    /// when it was parked, and both `Rc::get_mut` calls need the body
+    /// uniquely owned.
     #[inline]
     pub fn dict_presized_with<E>(
         capacity: usize,
@@ -194,11 +199,14 @@ impl Value {
                 .expect("fresh dict body is uniquely owned")
                 .get_mut(),
         )?;
+        gc_track(&body);
         Ok(Value::opaque(Opaque::Dict(body)))
     }
 
     pub fn dict(d: PyDict) -> Self {
-        Value::opaque(Opaque::Dict(Rc::new(RefCell::new(d))))
+        let body = Rc::new(RefCell::new(d));
+        gc_track(&body);
+        Value::opaque(Opaque::Dict(body))
     }
 
     /// Construct a dictionary value that aliases an existing backing map.
@@ -211,11 +219,14 @@ impl Value {
     }
 
     pub fn set(s: PySet) -> Self {
-        Value::opaque(Opaque::Set(Rc::new(SetInner {
+        let inner = Rc::new(SetInner {
             items: RefCell::new(s),
             obj_id: next_obj_id(),
             mutation_state_memo: MutationStateMemo::default(),
-        })))
+            gc: GcLink::new(),
+        });
+        gc_track(&inner);
+        Value::opaque(Opaque::Set(inner))
     }
 
     pub fn set_shared(s: Rc<SetInner>) -> Self {
@@ -308,6 +319,7 @@ impl Value {
                 closure_cells: smallvec::SmallVec::new(),
                 is_memo_pure: false,
                 iterable_coroutine: std::cell::Cell::new(false),
+                gc: GcLink::new(),
                 precompiled_code: None,
                 wrapped_func: None,
             });
@@ -352,6 +364,7 @@ impl Value {
             closure_cells: smallvec::SmallVec::new(),
             is_memo_pure: false,
             iterable_coroutine: std::cell::Cell::new(false),
+            gc: GcLink::new(),
             precompiled_code: None,
             wrapped_func: None,
         });
@@ -446,6 +459,7 @@ impl Value {
             closure_cells: f.closure_cells.clone(),
             is_memo_pure: f.is_memo_pure,
             iterable_coroutine: std::cell::Cell::new(f.iterable_coroutine.get()),
+            gc: GcLink::new(),
             precompiled_code: f.precompiled_code.clone(),
             wrapped_func,
         };
@@ -497,9 +511,12 @@ impl Value {
     /// interpreter; these iterators release the cell before running user code,
     /// so their exact type name is read back out of `state`.
     pub fn generator(state: Box<dyn std::any::Any>) -> Self {
+        // Built-in iterators are not registered with the GC (U14b): only
+        // Python frames are, by `generator_frame`.
         Value::opaque(Opaque::Generator(Rc::new(GeneratorCell {
             kind: GeneratorKind::Iterator,
             iterable_coroutine: false,
+            gc: GcLink::new(),
             names: None,
             function: None,
             frame_ptr: None,
@@ -523,14 +540,17 @@ impl Value {
     ) -> Self {
         let frame_ptr =
             std::ptr::NonNull::new((&*state as *const dyn std::any::Any as *const ()).cast_mut());
-        Value::opaque(Opaque::Generator(Rc::new(GeneratorCell {
+        let cell = Rc::new(GeneratorCell {
             kind,
             iterable_coroutine,
+            gc: GcLink::new(),
             names: Some(names),
             function: Some(function),
             frame_ptr,
             state: RefCell::new(state),
-        })))
+        });
+        gc_track(&cell);
+        Value::opaque(Opaque::Generator(cell))
     }
 
     pub fn generator_shared(cell: Rc<GeneratorCell>) -> Self {

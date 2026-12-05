@@ -469,6 +469,8 @@ impl Drop for PyInstance {
 impl Drop for UserFunction {
     #[inline]
     fn drop(&mut self) {
+        // Untrack unconditionally, before the weakref gate (U14b).
+        gc_untrack(&self.gc);
         if drop_hooks_active() {
             notify_object_dropped(self as *const Self as usize);
         }
@@ -478,6 +480,8 @@ impl Drop for UserFunction {
 impl Drop for SetInner {
     #[inline]
     fn drop(&mut self) {
+        // Untrack unconditionally, before the weakref gate (U14b).
+        gc_untrack(&self.gc);
         if drop_hooks_active() {
             notify_object_dropped(self as *const Self as usize);
         }
@@ -496,6 +500,8 @@ impl Drop for PyModule {
 impl Drop for GeneratorCell {
     #[inline]
     fn drop(&mut self) {
+        // Untrack unconditionally, before the weakref gate (U14b).
+        gc_untrack(&self.gc);
         if drop_hooks_active() {
             notify_object_dropped(self as *const Self as usize);
         }
