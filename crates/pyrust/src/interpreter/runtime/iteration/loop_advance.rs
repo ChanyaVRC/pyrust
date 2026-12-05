@@ -162,11 +162,7 @@ impl Interpreter {
                             PlainStep::Item(item) => {
                                 let func = map_iter.func.clone();
                                 drop(borrowed);
-                                let arg = [ExpandedCallArg {
-                                    name: None,
-                                    value: item,
-                                }];
-                                return self.call_function_expanded(func, &arg);
+                                return self.call_map_func_one(func, item);
                             }
                             PlainStep::Stop => {
                                 map_iter.done = true;

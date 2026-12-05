@@ -367,6 +367,31 @@ impl Interpreter {
         }
     }
 
+    /// Call a `map` function with the single element taken from a plain
+    /// single-source cursor.
+    ///
+    /// A plain registry builtin (`map(abs, xs)`) with a typed positional fast
+    /// entry accepting one argument skips the generic callable classification
+    /// and `[ExpandedCallArg]` staging; dotted names (`object.*`, protocol
+    /// dunders) and profiling keep the full path.
+    #[inline]
+    pub(crate) fn call_map_func_one(&mut self, func: Value, item: Value) -> Result<Value> {
+        if let ValueKind::BuiltinFunction(name) = func.kind()
+            && !name.contains('.')
+            && self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_PROFILE == 0
+            && let Some(reg) = crate::builtin_registry::lookup_registration(name)
+            && let Some(fast) = reg.fast
+            && (reg.min_arity..=reg.max_arity).contains(&1)
+        {
+            return fast(self, std::slice::from_ref(&item));
+        }
+        let arg = [ExpandedCallArg {
+            name: None,
+            value: item,
+        }];
+        self.call_function_expanded(func, &arg)
+    }
+
     /// One step of the lazy `map(func, *iterables)` iterator.
     ///
     /// Advances each stored source iterator by one element via `call_next`
@@ -400,11 +425,7 @@ impl Interpreter {
                     PlainStep::Item(item) => {
                         let func = s.func.clone();
                         drop(borrow);
-                        let arg = [ExpandedCallArg {
-                            name: None,
-                            value: item,
-                        }];
-                        return Ok(Some(self.call_function_expanded(func, &arg)?));
+                        return Ok(Some(self.call_map_func_one(func, item)?));
                     }
                     PlainStep::Stop => {
                         drop(borrow);
