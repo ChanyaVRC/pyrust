@@ -170,7 +170,10 @@ impl Interpreter {
         tail: Value,
         drop_innermost: bool,
     ) -> Value {
-        let mut captured = if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+        // Only the VM's own catch (`handle_vm_error`) hands its captured
+        // frames over; every other caller builds from a copy.
+        let vm_catch = std::mem::take(&mut self.cold.catch_takes_captured_frames);
+        let mut captured = if vm_catch {
             pyrust_core::take_captured_error_frames().unwrap_or_default()
         } else {
             pyrust_core::clone_captured_error_frames()
@@ -185,12 +188,29 @@ impl Interpreter {
         // async comprehension (`async for`) attributes the catch node to the
         // enclosing real frame instead of `<listcomp>` (issues #2993, #3029).
         let catch_view_index = self.visible_view_index_for_depth(0);
-        if captured.is_empty()
+        // A parked placeholder may list unwound frames only where the
+        // handler's `END_EXCEPT` will release them (issue #3828): a VM catch
+        // in the innermost frame, which is where that handler runs.
+        let may_park_frames = vm_catch
+            && catch_view_index.is_some_and(|index| index + 1 == self.vm_frame_views.len());
+        if (captured.is_empty() || may_park_frames)
             && tail.is_none()
             && let Some(view_index) = catch_view_index
-            && let Some(placeholder) = self.rearm_parked_catch_placeholder(view_index, catch_lineno)
         {
-            return placeholder;
+            let has_frames = !captured.is_empty();
+            if let Some(placeholder) =
+                self.rearm_parked_catch_placeholder(view_index, catch_lineno, &mut captured)
+            {
+                if has_frames {
+                    self.cold.catch_parked_frames = true;
+                }
+                // `captured` now holds what the placeholder listed before, the
+                // frames of an exception that is gone.
+                if captured.capacity() != 0 {
+                    pyrust_core::recycle_captured_error_frames(captured);
+                }
+                return placeholder;
+            }
         }
         let (catch_code, catch_globals) = {
             let last_view = catch_view_index.and_then(|idx| self.vm_frame_views.get(idx));
@@ -274,7 +294,7 @@ impl Interpreter {
             tail,
         };
         match catch_view_index {
-            Some(view_index) if state.retains_only_the_catching_frame() => {
+            Some(view_index) if state.parkable(may_park_frames) => {
                 self.deferred_traceback_placeholder(view_index, state)
             }
             _ => Value::builtin_object(DEFERRED_TRACEBACK_OPS, Box::new(state)),
@@ -289,55 +309,138 @@ impl Interpreter {
     /// `__traceback__` materialises it first — so handing the same object to
     /// one caught exception after another is unobservable, and a loop that
     /// raises and catches in one frame stops allocating a placeholder per
-    /// iteration.  The caller guarantees `state` retains only what the
-    /// catching activation already owns.
+    /// iteration.  The caller guarantees `state` is
+    /// [parkable](DeferredTracebackState::parkable): it retains only what the
+    /// catching activation already owns, plus any unwound frames, which the
+    /// handler's `END_EXCEPT` releases (issue #3828).
     fn deferred_traceback_placeholder(
         &mut self,
         view_index: usize,
         state: DeferredTracebackState,
     ) -> Value {
+        let lists_frames = !state.frames.is_empty();
         let spare = with_frame_cache(self, view_index, |cache| {
             cache.and_then(|cache| cache.spare_deferred_traceback.clone())
         });
         // Two handles — the activation's and the clone just taken — mean the
         // exception that last used the placeholder has released it.
-        if let Some(spare) = spare
+        let mut state = Some(state);
+        let mut replaced = None;
+        if let Some(spare) = &spare
             && spare.refcount() == 2
             && let ValueKind::BuiltinObject { state: cell, .. } = spare.kind()
             && let Ok(mut slot) = cell.try_borrow_mut()
             && let Some(slot) = slot.downcast_mut::<DeferredTracebackState>()
         {
-            *slot = state;
-            return spare.clone();
+            replaced = state.take().map(|state| std::mem::replace(slot, state));
         }
-        let placeholder = Value::builtin_object(DEFERRED_TRACEBACK_OPS, Box::new(state));
-        with_frame_cache_mut(self, view_index, |slot| {
-            if let Some(cache) = slot.as_deref_mut() {
-                cache.spare_deferred_traceback = Some(placeholder.clone());
+        let (placeholder, parked) = match (state, spare) {
+            (None, Some(spare)) => (spare, true),
+            (state, _) => {
+                let state = state.expect("the state is consumed only by reusing the spare");
+                (
+                    Value::builtin_object(DEFERRED_TRACEBACK_OPS, Box::new(state)),
+                    false,
+                )
             }
+        };
+        let (parked_in_cache, unparked) = with_frame_cache_mut(self, view_index, |slot| {
+            let Some(cache) = slot.as_deref_mut() else {
+                return (false, None);
+            };
+            cache.spare_lists_frames.set(lists_frames);
+            let old = if parked {
+                None
+            } else {
+                cache.spare_deferred_traceback.replace(placeholder.clone())
+            };
+            (true, old)
         });
+        if lists_frames && parked_in_cache {
+            self.cold.catch_parked_frames = true;
+        }
+        // What the previous exception left goes once no borrow is held.
+        drop(replaced);
+        drop(unparked);
         placeholder
     }
 
-    /// Hand the catching activation at `view_index` its idle parked
-    /// placeholder again, re-pointed at `catch_lineno` and the current caret
-    /// anchor, when that placeholder already describes this catch in every
-    /// other field (issue #3827).
+    /// Release what the catching activation's parked placeholder still lists
+    /// once the handler that caught its exception is done (`END_EXCEPT`,
+    /// issue #3828).
     ///
-    /// The caller has established that the catch carries no unwound frames
-    /// and no tail.  A parked placeholder was built by this very activation
-    /// (its liveness token is the activation's own) for a catch that
-    /// retained nothing else, and the catching frame's function, namespace
-    /// and pending-locals cell do not change during an activation, so the
-    /// state [`Self::build_deferred_traceback`] would assemble differs from
-    /// the parked one only in the line and the caret.  Rewriting those two
-    /// fields in place spares rebuilding the snapshot and dropping the old
-    /// one on every catch of a `try` / `except` loop.  Returns `None`, having
-    /// changed nothing, whenever any of that is not provably so.
+    /// A catch by the VM parks its placeholder even when that lists the
+    /// frames the exception unwound through, so an exception that escapes a
+    /// function and is caught in a loop reuses one placeholder instead of
+    /// allocating and freeing one per catch.  Those frames can hold the
+    /// callees' locals, which must not outlive the exception: if the
+    /// exception is gone the frames are dropped now, and if it is still
+    /// alive the placeholder stops being parked and goes with it.
+    ///
+    /// Out of line: `END_EXCEPT` runs inside the shared cold-op dispatcher,
+    /// whose every opcode would pay for this body's inlined code.
+    #[inline(never)]
+    pub(crate) fn release_parked_catch_frames(&mut self) {
+        let Some(view_index) = self.vm_frame_views.len().checked_sub(1) else {
+            return;
+        };
+        if with_frame_cache(self, view_index, |cache| {
+            cache.is_some_and(|cache| cache.spare_lists_frames.get())
+        }) {
+            self.release_parked_catch_frames_slow(view_index);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_parked_catch_frames_slow(&mut self, view_index: usize) {
+        let (frames, unparked) = with_frame_cache_mut(self, view_index, |slot| {
+            let Some(cache) = slot.as_deref_mut() else {
+                return (Vec::new(), None);
+            };
+            cache.spare_lists_frames.set(false);
+            let Some(spare) = cache.spare_deferred_traceback.as_ref() else {
+                return (Vec::new(), None);
+            };
+            if spare.refcount() == 1
+                && let ValueKind::BuiltinObject { state: cell, .. } = spare.kind()
+                && let Ok(mut state) = cell.try_borrow_mut()
+                && let Some(state) = state.downcast_mut::<DeferredTracebackState>()
+            {
+                return (std::mem::take(&mut state.frames), None);
+            }
+            (Vec::new(), cache.spare_deferred_traceback.take())
+        });
+        // Dropped with no borrow held: the frames may own the last
+        // reference to arbitrary objects.
+        drop(unparked);
+        if frames.capacity() != 0 {
+            pyrust_core::recycle_captured_error_frames(frames);
+        }
+    }
+
+    /// Hand the catching activation at `view_index` its idle parked
+    /// placeholder again, re-pointed at `catch_lineno`, the current caret
+    /// anchor and the unwound `frames`, when that placeholder already
+    /// describes this catch in every other field (issues #3827, #3828).
+    ///
+    /// The caller has established that the catch carries no tail, and that
+    /// its unwound frames, if any, may be parked.  A parked placeholder was
+    /// built by this very activation (its liveness token is the activation's
+    /// own) for a catch that retained nothing else, and the catching frame's
+    /// function, namespace and pending-locals cell do not change during an
+    /// activation, so the state [`Self::build_deferred_traceback`] would
+    /// assemble differs from the parked one only in the line, the caret and
+    /// the frames.  Rewriting those fields in place spares rebuilding the
+    /// snapshot and dropping the old one on every catch of a `try` /
+    /// `except` loop.  On success `frames` is left holding whatever the
+    /// placeholder listed before; returns `None`, having changed nothing,
+    /// whenever any of that is not provably so.
     fn rearm_parked_catch_placeholder(
         &self,
         view_index: usize,
         catch_lineno: i64,
+        frames: &mut Vec<pyrust_core::FrameInfo>,
     ) -> Option<Value> {
         let view = self.vm_frame_views.get(view_index)?;
         if view.gen_frame().is_some() {
@@ -369,7 +472,7 @@ impl Interpreter {
                     *index == view_index
                         && std::ptr::eq(token.as_ptr(), Rc::as_ptr(&cache.live_token))
                 });
-            if !same_activation || !state.frames.is_empty() || !state.tail.is_none() {
+            if !same_activation || !state.tail.is_none() {
                 return None;
             }
             let same_frame = match (catch_function, &state.catch_code, &state.catch_locals) {
@@ -411,6 +514,10 @@ impl Interpreter {
             }
             state.catch_lineno = catch_lineno;
             state.catch_col_span = col_span;
+            if !frames.is_empty() || !state.frames.is_empty() {
+                std::mem::swap(&mut state.frames, frames);
+                cache.spare_lists_frames.set(!state.frames.is_empty());
+            }
             drop(slot);
             Some(spare.clone())
         })
@@ -857,19 +964,31 @@ pub(crate) struct DeferredTracebackState {
 }
 
 impl DeferredTracebackState {
-    /// Whether a placeholder in this state keeps nothing alive beyond the
-    /// catching activation's own function and module namespace: no unwound
-    /// frames, no carried traceback, and no locals mapping (a function
-    /// frame's still-empty shared cell does not count).  Only such a
-    /// placeholder may be parked for reuse by its activation.
-    fn retains_only_the_catching_frame(&self) -> bool {
-        self.frames.is_empty()
+    /// Whether a placeholder in this state may be parked for reuse by its
+    /// activation: it keeps nothing alive beyond the catching activation's
+    /// own function and module namespace — no carried traceback and no
+    /// locals mapping (a function frame's still-empty shared cell does not
+    /// count) — apart from unwound frames, and those only when
+    /// `may_list_frames` says the handler's `END_EXCEPT` will release them
+    /// (issue #3828).
+    fn parkable(&self, may_list_frames: bool) -> bool {
+        (may_list_frames || self.frames.is_empty())
             && self.tail.is_none()
             && match &self.catch_locals {
                 CatchFrameLocals::Module => true,
                 CatchFrameLocals::Pending(pending) => pending.get().is_none(),
                 CatchFrameLocals::Ready(_) => false,
             }
+    }
+}
+
+/// A placeholder that dies still listing its unwound frames hands their
+/// buffer back for the next unwind (issue #3828).
+impl Drop for DeferredTracebackState {
+    fn drop(&mut self) {
+        if self.frames.capacity() != 0 {
+            pyrust_core::recycle_captured_error_frames(std::mem::take(&mut self.frames));
+        }
     }
 }
 

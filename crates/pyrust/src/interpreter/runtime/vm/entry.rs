@@ -559,15 +559,23 @@ impl Interpreter {
     /// overflow the native stack on deep non-trampolined recursion.
     #[cold]
     #[inline(never)]
-    fn vm_unwind_error(&mut self, mut err: PyError, st: &mut UnwindState) -> UnwindOutcome {
-        let mut line = unsafe { &**st.code_ptr }.line_at((*st.pc).wrapping_sub(1));
-        // PEP 657 caret anchor of the raising instruction (#2411).  The VM
-        // published it (before handler dispatch) for the *innermost* frame —
-        // the one that actually raised — which is the first frame popped here.
-        // Outer trampolined frames raised at their own call sites whose anchors
-        // we don't track on the trampoline, so only the innermost frame claims
-        // this span; the rest stay caret-free (a missing caret beats a wrong one).
-        let mut innermost_col = pyrust_core::get_current_vm_col_span();
+    fn vm_unwind_error(&mut self, err: PyError, st: &mut UnwindState) -> UnwindOutcome {
+        let line = unsafe { &**st.code_ptr }.line_at((*st.pc).wrapping_sub(1));
+        let innermost_col = pyrust_core::get_current_vm_col_span();
+        self.vm_unwind_error_at(err, st, line, innermost_col)
+    }
+
+    /// Unwind trampolined and driven-generator frames starting from an already
+    /// resolved `(line, innermost_col)` for the raising instruction (#3828).
+    #[cold]
+    #[inline(never)]
+    fn vm_unwind_error_at(
+        &mut self,
+        mut err: PyError,
+        st: &mut UnwindState,
+        mut line: u32,
+        mut innermost_col: Option<(u32, u32, u32, u32)>,
+    ) -> UnwindOutcome {
         loop {
             let floor = if self.gen_drive_stack.len() > st.gen_base {
                 self.gen_drive_stack.last().unwrap().tramp_floor
@@ -603,23 +611,33 @@ impl Interpreter {
                     (caller_code.line_at(call_pc), caller_code.col_at(call_pc))
                 };
                 let tb_lineno = if line == 0 { None } else { Some(line) };
-                // The popped callee's function, resolved once per frame: its
-                // code object (a borrowing downcast, no `Rc` traffic) decides
-                // the PEP 709 inlined-comprehension case and supplies the
-                // traceback filename below.
-                let callee_fn: Option<Rc<pyrust_core::UserFunction>> = self
-                    .vm_frame_views
-                    .last()
-                    .and_then(|v| v.function().cloned());
-                let callee_code: Option<&crate::bytecode::FnCode> = callee_fn
-                    .as_deref()
-                    .and_then(|f| f.precompiled_code.as_deref())
-                    .and_then(|code| code.downcast_ref::<crate::bytecode::FnCode>());
-                let callee_is_inlined_comp = callee_code.is_some_and(|c| c.is_inlined_comp);
-                let (tb_locals, tb_frame) = if callee_is_inlined_comp {
-                    (None, None)
+                // `*st.code_ptr` is already the popped callee's live `FnCode`,
+                // owned by its `UserFunction` inside the top `VmFrameView`
+                // until `view` is dropped below (#3828).
+                let callee_code_ptr: *const crate::bytecode::FnCode = *st.code_ptr;
+                let callee_is_inlined_comp = unsafe { &*callee_code_ptr }.is_inlined_comp;
+                let (tb_locals, tb_frame, env_is_root) = if callee_is_inlined_comp {
+                    (None, None, false)
+                } else if let Some(view_index) = self.vm_frame_views.len().checked_sub(1)
+                    && !self
+                        .vm_frame_caches
+                        .as_deref()
+                        .and_then(|caches| caches.get(view_index))
+                        .is_some_and(Option::is_some)
+                    && let Some(view) = self.vm_frame_views.get(view_index)
+                    && view.cells.is_empty()
+                    && let Some(func) = view.function()
+                    && func.local_index.is_empty()
+                    && func.env.borrow().parent.is_none()
+                {
+                    // Plain uncached callee with no cells, no named locals, and
+                    // a root defining env: `capture_unwinding_traceback_frame`
+                    // would return `(None, None)` and `FrameGlobals` can wrap
+                    // `func.env` without borrowing it a second time (#3828).
+                    (None, None, true)
                 } else {
-                    self.capture_unwinding_traceback_frame(tb_lineno)
+                    let (locals, frame) = self.capture_unwinding_traceback_frame(tb_lineno);
+                    (locals, frame, false)
                 };
                 let view = self.detach_vm_frame_view();
                 // A loop-bearing callee ran on its own iterator slots (#3377):
@@ -651,31 +669,36 @@ impl Interpreter {
                 // materializes the exception, as a native return would have.
                 drop(saved._depth_guard);
                 self.finish_pop_vm_frame_view();
-                // The detached view's function is `callee_fn` (same top view).
-                drop(view);
                 // PEP 709 (#2993): list/set/dict comprehensions are inlined
                 // into the enclosing frame — do not emit a
                 // `<listcomp>`/`<setcomp>`/`<dictcomp>` traceback frame and
                 // keep the inner PEP 657 caret anchor.
-                if !callee_is_inlined_comp && let Some(func) = callee_fn.as_deref() {
+                if !callee_is_inlined_comp
+                    && let Some(func) = view.as_ref().and_then(|v| v.function())
+                {
                     // Callee's own code-object filename (#2438): a trampolined
                     // call into an imported module's function reports that
                     // module's source file, not the running script's path.
-                    let file = callee_code
-                        .map(|c| c.filename.clone())
-                        .unwrap_or_else(|| std::sync::Arc::from("<unknown>"));
+                    // SAFETY: `callee_code_ptr` is owned by `func.precompiled_code`,
+                    // kept alive by `view` until `drop(view)` below.
+                    let file = unsafe { &*callee_code_ptr }.filename.clone();
+                    let globals = if env_is_root {
+                        pyrust_core::FrameGlobals::from_root(Rc::clone(&func.env))
+                    } else {
+                        pyrust_core::FrameGlobals::for_environment(&func.env)
+                    };
                     pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
                         filename: file,
                         lineno: tb_lineno,
                         source_line: None,
                         funcname: self.traceback_funcname(&func.name),
-                        globals: Some(pyrust_core::FrameGlobals::for_environment(&func.env)),
+                        globals: Some(globals),
                         col_span: innermost_col,
                         locals: tb_locals,
                         frame: tb_frame,
                     });
                 }
-                drop(callee_fn);
+                drop(view);
                 if callee_is_inlined_comp {
                     innermost_col = innermost_col.or(caller_call_col);
                     if line == 0 {
@@ -845,7 +868,9 @@ impl Interpreter {
         // The captured unwind frames are reset just below, so the deferred
         // traceback built here takes them rather than cloning them (#3590).
         self.cold.catch_takes_captured_frames = true;
+        self.cold.catch_parked_frames = false;
         self.record_caught_exception_traceback(&exc_val, catch_lineno, is_bare_reraise);
+        let parked_catch_frames = std::mem::take(&mut self.cold.catch_parked_frames);
         // Issue #2583: now that this exception is caught and its `__traceback__`
         // snapshot has been cloned out of the captured-frame thread-local, clear
         // the snapshot so a *new* exception raised inside this handler body
@@ -902,6 +927,7 @@ impl Interpreter {
         self.exc_saved_active.push(ExcSavedState {
             prev_active,
             covering_handler,
+            parked_catch_frames,
         });
         Ok(h)
     }

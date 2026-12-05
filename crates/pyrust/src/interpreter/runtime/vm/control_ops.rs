@@ -566,6 +566,11 @@ impl Interpreter {
             && let Some(state) = self.exc_saved_active.pop()
         {
             self.active_exception = state.prev_active;
+            if state.parked_catch_frames {
+                // The handler is done with its exception: release any unwound
+                // frames parked in this frame's reusable placeholder (#3828).
+                self.release_parked_catch_frames();
+            }
             true
         } else {
             false
@@ -589,6 +594,7 @@ impl Interpreter {
         self.exc_saved_active.push(ExcSavedState {
             prev_active: self.active_exception.clone(),
             covering_handler,
+            parked_catch_frames: false,
         });
         self.handled_exc_stack.push(val.clone());
         self.active_exception = Some(val);
@@ -722,6 +728,55 @@ impl Interpreter {
         st: &mut UnwindState,
     ) -> UnwindOutcome {
         let raise_pc = (*st.pc).wrapping_sub(1);
+        if self.vm_hooks_flags & VM_HOOK_TRACE == 0 {
+            let has_local_handler = if code.exc_table.is_empty() {
+                !st.exc_handlers.is_empty()
+            } else {
+                code.exc_table
+                    .get(raise_pc)
+                    .is_some_and(|&t| t != crate::bytecode::EXC_NO_HANDLER)
+            };
+            if !has_local_handler {
+                // A `for` loop's trampolined `__next__` raised `StopIteration`
+                // (#3682, #3828): the error is immediately discarded, so skip
+                // line/caret lookups and implicit-context checks.
+                let floor = if self.gen_drive_stack.len() > st.gen_base {
+                    self.gen_drive_stack.last().unwrap().tramp_floor
+                } else {
+                    st.tramp_base
+                };
+                if self.tramp_stack.len() > floor
+                    && self
+                        .tramp_stack
+                        .last()
+                        .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
+                    && is_stop_iteration_error(&err)
+                {
+                    self.cold.inlined_comp_escaped_span = None;
+                    self.cold.raise_context_attached = None;
+                    return UnwindOutcome::Continue(self.vm_for_iter_next_exhausted(err, st));
+                }
+                let insn_col_span = code.col_at(raise_pc);
+                let col_span = match self.cold.inlined_comp_escaped_span.take() {
+                    Some(comp_span) => comp_span.or(insn_col_span),
+                    None => insn_col_span,
+                };
+                let raise_line = code.line_at(raise_pc);
+                self.cold.raise_context_attached = None;
+                let escaped = if self.handled_exc_stack.is_empty() {
+                    err
+                } else {
+                    self.escape_with_implicit_context(err)
+                };
+                return match self.vm_unwind_error_at(escaped, st, raise_line, col_span) {
+                    UnwindOutcome::Resume(h) => {
+                        self.vm_resume_frame_base_env(frame_base_env);
+                        UnwindOutcome::Resume(h)
+                    }
+                    escape => escape,
+                };
+            }
+        }
         let insn_col_span = code.col_at(raise_pc);
         let col_span = match self.cold.inlined_comp_escaped_span.take() {
             Some(comp_span) => comp_span.or(insn_col_span),
@@ -729,7 +784,8 @@ impl Interpreter {
         };
         pyrust_core::set_current_vm_col_span(col_span);
         let raise_line = code.line_at(raise_pc);
-        let err = if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
+        let trace_active = self.vm_hooks_flags & VM_HOOK_TRACE != 0;
+        let err = if trace_active {
             // The trace function runs Python code between the raise and the
             // catch, so the raise site's context note no longer proves the
             // catch-site attach redundant (#3827).
@@ -754,13 +810,20 @@ impl Interpreter {
                 self.vm_resume_frame_base_env(frame_base_env);
                 UnwindOutcome::Resume(h)
             }
-            Err(escaped) => match self.vm_unwind_error(escaped, st) {
-                UnwindOutcome::Resume(h) => {
-                    self.vm_resume_frame_base_env(frame_base_env);
-                    UnwindOutcome::Resume(h)
+            Err(escaped) => {
+                let unwind_col = if trace_active {
+                    pyrust_core::get_current_vm_col_span()
+                } else {
+                    col_span
+                };
+                match self.vm_unwind_error_at(escaped, st, raise_line, unwind_col) {
+                    UnwindOutcome::Resume(h) => {
+                        self.vm_resume_frame_base_env(frame_base_env);
+                        UnwindOutcome::Resume(h)
+                    }
+                    escape => escape,
                 }
-                escape => escape,
-            },
+            }
         }
     }
 

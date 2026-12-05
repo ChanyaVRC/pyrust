@@ -28,6 +28,10 @@ pub(crate) struct ExcSavedState {
     /// handler, which then pops this state — the cleanup CPython runs before
     /// an exception escapes an `except` body (#3713).
     pub(crate) covering_handler: u32,
+    /// Set when the handler's catch parked unwound frames inside this frame's
+    /// reusable deferred-traceback placeholder (issue #3828).  Checked on
+    /// handler exit so same-frame catches pay nothing to release them.
+    pub(crate) parked_catch_frames: bool,
 }
 
 /// Cold exception, async-generator ownership, and frame-introspection state

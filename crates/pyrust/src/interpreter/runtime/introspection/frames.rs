@@ -224,6 +224,7 @@ fn install_materialized_frame_cache(
                 live_token: Rc::new(()),
                 pending_catch_locals: None,
                 spare_deferred_traceback: None,
+                spare_lists_frames: std::cell::Cell::new(false),
             }));
         }
     });
@@ -811,6 +812,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_lists_frames: std::cell::Cell::new(false),
                 })
             });
             Rc::downgrade(&cache.live_token)
@@ -876,6 +878,7 @@ impl Interpreter {
                             live_token: Rc::new(()),
                             pending_catch_locals: None,
                             spare_deferred_traceback: None,
+                            spare_lists_frames: std::cell::Cell::new(false),
                         })
                     });
                     // Every traceback this activation still owes its locals
@@ -953,6 +956,7 @@ impl Interpreter {
                 // The parked placeholder shares the cell being filled, so it
                 // would now keep the mapping alive; it is not reused.
                 cache.spare_deferred_traceback = None;
+                cache.spare_lists_frames.set(false);
             }
         });
         // The debt is cleared above, so the cell is filled exactly once.
@@ -974,28 +978,33 @@ impl Interpreter {
         if kind == FrameKind::Script {
             return (None, None);
         }
-        if kind == FrameKind::Function {
-            self.sync_cached_function_locals_at(view_index);
-        }
-        if let Some(frame) = cached_frame_object(self, view_index) {
-            refresh_cached_frame_state(&frame, lineno.map(|n| n as i64).unwrap_or(0), None);
-            return (None, Some(frame));
+        // Only an activation that was introspected or caught an exception has
+        // a frame cache. Without one there is no locals mapping to refresh, no
+        // traceback waiting for its locals and no frame object to reuse, so a
+        // single probe skips all of that (issue #3828).
+        if with_frame_cache(self, view_index, |cache| cache.is_some()) {
+            if kind == FrameKind::Function {
+                self.sync_cached_function_locals_at(view_index);
+            }
+            if let Some(frame) = cached_frame_object(self, view_index) {
+                refresh_cached_frame_state(&frame, lineno.map(|n| n as i64).unwrap_or(0), None);
+                return (None, Some(frame));
+            }
+            if kind == FrameKind::Function
+                && let Some(locals) = cached_function_locals(self, view_index)
+            {
+                return (Some(Value::dict_shared(locals)), None);
+            }
         }
         let locals = match kind {
             FrameKind::Function => {
-                if let Some(locals) = cached_function_locals(self, view_index) {
-                    Value::dict_shared(locals)
-                } else {
-                    let view = &self.vm_frame_views[view_index];
-                    match capture_unwound_function_locals(view) {
-                        UnwoundLocalsCapture::Lazy(locals) => locals,
-                        // A traceback frame without captured locals gets a
-                        // fresh empty `f_locals` dict when materialized.
-                        UnwoundLocalsCapture::Empty => return (None, None),
-                        UnwoundLocalsCapture::Snapshot => {
-                            Value::dict(snapshot_view_locals(self, view))
-                        }
-                    }
+                let view = &self.vm_frame_views[view_index];
+                match capture_unwound_function_locals(view) {
+                    UnwoundLocalsCapture::Lazy(locals) => locals,
+                    // A traceback frame without captured locals gets a
+                    // fresh empty `f_locals` dict when materialized.
+                    UnwoundLocalsCapture::Empty => return (None, None),
+                    UnwoundLocalsCapture::Snapshot => Value::dict(snapshot_view_locals(self, view)),
                 }
             }
             FrameKind::Class => class_frame_locals_value(self, &self.vm_frame_views[view_index]),
@@ -1198,6 +1207,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_lists_frames: std::cell::Cell::new(false),
                 }));
             }
         });
@@ -1741,6 +1751,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_lists_frames: std::cell::Cell::new(false),
                 }));
             }
         });
