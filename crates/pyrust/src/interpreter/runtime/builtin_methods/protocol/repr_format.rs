@@ -78,7 +78,9 @@ impl Interpreter {
         // Receiver-type guard: accept a bare primitive of `type_name` or a
         // subclass `PyInstance` whose backing data is that type.
         let recv_ok = match (type_name, self_arg.value.kind()) {
-            ("int" | "bool", ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)) => true,
+            ("int", ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)) => true,
+            // `bool.__repr__` is bool-owned: a plain `int` receiver is rejected.
+            ("bool", ValueKind::Bool(_)) => true,
             ("float", ValueKind::Float(_)) => true,
             ("complex", ValueKind::Complex(_, _)) => true,
             ("str", ValueKind::Str(_)) => true,
@@ -164,6 +166,13 @@ impl Interpreter {
         }
         if method == "__repr__" {
             let self_val = &self_arg.value;
+            // `int.__repr__` is the integer slot even for a `bool` receiver
+            // (`int.__repr__(True)` is `'1'`); only `bool.__repr__` says `True`.
+            if type_name == "int"
+                && let ValueKind::Bool(b) = self_val.kind()
+            {
+                return Ok(Value::string(if b { "1" } else { "0" }));
+            }
             if let ValueKind::PyInstance(inst_rc) = self_val.kind() {
                 let class = Rc::clone(&inst_rc.borrow().class);
                 if let Some(backing) = effective_builtin_receiver(self_val, &[]) {

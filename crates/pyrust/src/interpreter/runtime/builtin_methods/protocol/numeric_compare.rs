@@ -199,6 +199,14 @@ impl Interpreter {
             }
             _ => {}
         }
+        // The scalar numeric slots accept `int`/`float`/`complex` subclass
+        // operands through their backing value (`float.__add__(1.5, MyInt(2))`)
+        // without redispatching any user override, like CPython's C slots.
+        if let Some(last) = args.last_mut()
+            && let Some(backing) = coerce_subclass_backing(last, &[])
+        {
+            *last = backing;
+        }
         // `__divmod__` / `__rdivmod__` route through the `divmod` builtin
         // (which returns a 2-tuple) rather than a single `BinaryOp`.  The
         // reflected form swaps the operand order (`b.__rdivmod__(a)` →

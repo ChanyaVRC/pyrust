@@ -63,7 +63,7 @@ fn validate_protocol_dunder_arity(method: &str, type_name: &str, given: usize) -
     // `__mul__` (sq_repeat), `__imul__` (sq_inplace_repeat) and
     // `__setitem__` (sq_ass_item) print a leading space before
     // "expected" in CPython 3.12.
-    let lead = if matches!(method, "__mul__" | "__imul__" | "__setitem__") {
+    let lead = if matches!(method, "__mul__" | "__rmul__" | "__imul__" | "__setitem__") {
         " "
     } else {
         ""
@@ -135,43 +135,70 @@ impl Interpreter {
             }
             return self.int_round_dunder(&receiver, args.pop());
         }
-        // `int`/`bool`/`float`/`complex`.`__pow__(exp[, mod])` accepts an
-        // optional modulus argument (CPython's `ternaryfunc` `nb_power`).
+        // `int`/`bool`/`float`/`complex`.`__pow__(exp[, mod])` and the reflected
+        // `__rpow__(base[, mod])` accept an optional modulus argument
+        // (CPython's `ternaryfunc` `nb_power`).  The wrapper's arity wording
+        // carries a leading space (`" expected at least 1 argument, got 0"`).
         // With 1 arg (or `mod=None`) fall through to the 2-arg binary path;
         // with a non-None modulus, check numeric operand acceptance and
-        // delegate to the `pow` builtin so `(2).__pow__(5, 7)` and
-        // `int.__pow__(MyInt(2), 5, 7)` match CPython 3.12.
-        if method == "__pow__"
+        // delegate to the `pow` builtin so `(2).__pow__(5, 7)`,
+        // `int.__rpow__(3, 2, 5)` and `int.__pow__(MyInt(2), 5, 7)` match
+        // CPython 3.12.
+        if matches!(method, "__pow__" | "__rpow__")
             && matches!(&*type_name, "int" | "bool" | "float" | "complex")
-            && args.len() == 2
         {
-            let mod_val = args.pop().unwrap();
-            if !mod_val.is_none() {
-                let exp_val = args.pop().unwrap();
-                if !numeric_operand_accepted(&receiver, &exp_val)
-                    || !numeric_operand_accepted(&receiver, &mod_val)
-                {
-                    return Ok(Value::not_implemented());
+            if args.is_empty() {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            if args.len() > 2 {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {}",
+                    args.len()
+                ));
+            }
+            if args.len() == 2 {
+                let mod_val = args.pop().unwrap();
+                if !mod_val.is_none() {
+                    let exp_val = args.pop().unwrap();
+                    let exp_val = coerce_subclass_backing(&exp_val, &[]).unwrap_or(exp_val);
+                    let mod_val = coerce_subclass_backing(&mod_val, &[]).unwrap_or(mod_val);
+                    if !numeric_operand_accepted(&receiver, &exp_val)
+                        || !numeric_operand_accepted(&receiver, &mod_val)
+                    {
+                        return Ok(Value::not_implemented());
+                    }
+                    // `complex_pow` converts both operands, then rejects any
+                    // non-None modulus before computing.
+                    if &*type_name == "complex" {
+                        return Err(pyrust_core::value_err!("complex modulo"));
+                    }
+                    let (base, exponent) = if method == "__pow__" {
+                        (receiver, exp_val)
+                    } else {
+                        (exp_val, receiver)
+                    };
+                    let dispatch = crate::builtin_registry::lookup("pow")
+                        .expect("pow must be in the registry");
+                    return dispatch(
+                        self,
+                        &[
+                            ExpandedCallArg {
+                                name: None,
+                                value: base,
+                            },
+                            ExpandedCallArg {
+                                name: None,
+                                value: exponent,
+                            },
+                            ExpandedCallArg {
+                                name: None,
+                                value: mod_val,
+                            },
+                        ],
+                    );
                 }
-                let dispatch =
-                    crate::builtin_registry::lookup("pow").expect("pow must be in the registry");
-                return dispatch(
-                    self,
-                    &[
-                        ExpandedCallArg {
-                            name: None,
-                            value: receiver,
-                        },
-                        ExpandedCallArg {
-                            name: None,
-                            value: exp_val,
-                        },
-                        ExpandedCallArg {
-                            name: None,
-                            value: mod_val,
-                        },
-                    ],
-                );
             }
         }
         validate_protocol_dunder_arity(method, &type_name, args.len())?;

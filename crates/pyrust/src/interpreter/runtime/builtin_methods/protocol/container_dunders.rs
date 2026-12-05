@@ -31,7 +31,11 @@ impl Interpreter {
                 let other = args.pop().unwrap();
                 self.add(receiver, other)
             }
-            "__mul__" => {
+            "__mul__" | "__rmul__" => {
+                // `__rmul__` is the same `sq_repeat` slot wrapper (CPython's
+                // `wrap_indexargfunc`): `[1].__rmul__(3)` repeats exactly like
+                // `[1].__mul__(3)` and rejects non-index operands with the same
+                // TypeError instead of returning `NotImplemented`.
                 // CPython's `sq_repeat` slot wrapper (`list.__mul__`,
                 // `str.__mul__`, …) requires the repeat count to be int-like
                 // and raises `'X' object cannot be interpreted as an integer`

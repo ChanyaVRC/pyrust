@@ -782,6 +782,19 @@ impl Interpreter {
                             pos,
                         );
                     }
+                    // `int.__rand__`/`__ror__`/`__rxor__` are the int-owned slots:
+                    // `bool` overrides them to stay a `bool`, so the int form
+                    // normalises `bool` operands (`int.__rand__(True, True)` is
+                    // the int `1`, not `True`).
+                    if type_name == "int" && matches!(method, "__rand__" | "__ror__" | "__rxor__") {
+                        let to_int = |v: &Value| match v.kind() {
+                            ValueKind::Bool(b) => Value::int(b as i64),
+                            _ => v.clone(),
+                        };
+                        let self_val = to_int(&self_val);
+                        let pos: Vec<Value> = pos.iter().map(to_int).collect();
+                        return self.dispatch_builtin_protocol_dunder(method, self_val, pos);
+                    }
                     return self.dispatch_builtin_protocol_dunder(method, self_val, pos);
                 }
 
