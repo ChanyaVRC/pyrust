@@ -261,7 +261,12 @@ fn call_descriptor_set(
     if let Some(info) =
         pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
     {
-        return Ok(Some(native_field_store(interp, info, &instance, Some(value))));
+        return Ok(Some(native_field_store(
+            interp,
+            info,
+            &instance,
+            Some(value),
+        )));
     }
     // General user-defined data descriptor: look up __set__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {

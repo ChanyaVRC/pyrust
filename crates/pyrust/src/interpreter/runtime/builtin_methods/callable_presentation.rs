@@ -145,7 +145,10 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     // `__getattribute__` (and `range` owns `__bool__`) as slot wrappers.
     // (`__str__` is inherited from `object`, so it is excluded.)
     if (type_name == "range"
-        && matches!(dunder, "__hash__" | "__bool__" | "__repr__" | "__getattribute__"))
+        && matches!(
+            dunder,
+            "__hash__" | "__bool__" | "__repr__" | "__getattribute__"
+        ))
         || (type_name == "slice" && matches!(dunder, "__hash__" | "__repr__" | "__getattribute__"))
     {
         return Some((type_name, dunder));

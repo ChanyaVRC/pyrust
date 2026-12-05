@@ -383,7 +383,9 @@ pub(crate) fn native_field_get(
                 .ok_or_else(|| native_field_wrong_receiver(info, instance))
         }
         NativeFieldDomain::Slice => match instance.kind() {
-            ValueKind::BuiltinObject { ops, state } if pyrust_builtins::slice::is_slice_ops(ops) => {
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_builtins::slice::is_slice_ops(ops) =>
+            {
                 ops.getattr(state, info.attr_name)
                     .ok_or_else(|| native_field_wrong_receiver(info, instance))
             }
