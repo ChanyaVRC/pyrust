@@ -52,8 +52,10 @@ pub(super) fn element_get_field(inst: &Value, name: &str) -> Result<Value> {
     if !has_native_state::<ElementState>(inst) {
         set_native_state(inst, ElementState::new())?;
     }
-    with_native_state(inst, "xml.etree.ElementTree.Element", |st: &ElementState| {
-        match name {
+    with_native_state(
+        inst,
+        "xml.etree.ElementTree.Element",
+        |st: &ElementState| match name {
             "tag" => Ok(st.tag.clone()),
             "attrib" => Ok(st.attrib.clone()),
             "text" => Ok(st.text.clone()),
@@ -62,8 +64,8 @@ pub(super) fn element_get_field(inst: &Value, name: &str) -> Result<Value> {
                 "AttributeError",
                 "'xml.etree.ElementTree.Element' object has no attribute '{name}'"
             )),
-        }
-    })
+        },
+    )
 }
 
 pub(super) fn element_set_or_del_field(

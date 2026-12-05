@@ -212,8 +212,7 @@ pub(super) fn entry_inode(st: &mut DirEntryState) -> Result<Value> {
     #[cfg(windows)]
     {
         let _ = meta;
-        let ino = super::result_types::win_path_file_ids(&pb, false)
-            .map_or(0, |info| info.ino);
+        let ino = super::result_types::win_path_file_ids(&pb, false).map_or(0, |info| info.ino);
         if ino <= i64::MAX as u64 {
             Ok(Value::int(ino as i64))
         } else {

@@ -542,10 +542,7 @@ pub(super) fn win_handle_file_ids(
 /// Query Windows file IDs and attributes for a filesystem path without
 /// requiring read/write permissions (`dwDesiredAccess = 0`).
 #[cfg(windows)]
-pub(super) fn win_path_file_ids(
-    path: &Path,
-    follow_symlinks: bool,
-) -> Option<WinHandleFileInfo> {
+pub(super) fn win_path_file_ids(path: &Path, follow_symlinks: bool) -> Option<WinHandleFileInfo> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -674,7 +671,16 @@ fn build_stat_result_with_ids(
         } else {
             0o100666_i64
         };
-        (mode, Value::int(0), 1_i64, 0_i64, 0_i64, 0_i64, created, created_ns)
+        (
+            mode,
+            Value::int(0),
+            1_i64,
+            0_i64,
+            0_i64,
+            0_i64,
+            created,
+            created_ns,
+        )
     };
 
     STAT_RESULT_CLASS.with(|class| {

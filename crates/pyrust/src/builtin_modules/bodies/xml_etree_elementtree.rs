@@ -682,16 +682,15 @@ pub(crate) fn post_load_init(
         let descriptors: Vec<(&'static str, Value)> = field_specs
             .iter()
             .map(|&(field, doc, getter, setter)| {
-                let desc =
-                    pyrust_builtins::native_field_descriptor::custom_native_field_descriptor(
-                        pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset,
-                        field,
-                        "xml.etree.ElementTree.Element",
-                        &element_class,
-                        doc,
-                        getter,
-                        Some(setter),
-                    );
+                let desc = pyrust_builtins::native_field_descriptor::custom_native_field_descriptor(
+                    pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset,
+                    field,
+                    "xml.etree.ElementTree.Element",
+                    &element_class,
+                    doc,
+                    getter,
+                    Some(setter),
+                );
                 (field, desc)
             })
             .collect();
