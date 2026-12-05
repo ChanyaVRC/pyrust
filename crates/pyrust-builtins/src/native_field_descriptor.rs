@@ -14,7 +14,14 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, PyClass, Value, ValueKind, builtin_ops_is};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, PyClass, Result, Value, ValueKind, builtin_ops_is,
+};
+
+/// Native getter callback for a custom native field descriptor.
+pub type NativeFieldGetterFn = fn(&Value) -> Result<Value>;
+/// Native setter/deleter callback (`Some(val)` for `__set__`, `None` for `__delete__`).
+pub type NativeFieldSetterFn = fn(&Value, Option<Value>) -> Result<()>;
 
 /// Which CPython descriptor type presents the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +94,12 @@ pub enum NativeFieldDomain {
     GenericAlias,
     /// `types.UnionType` (`__args__`, `__parameters__`).
     UnionType,
+    /// CPython-compatible `structseq` named-tuple types (`time.struct_time`,
+    /// `os.stat_result`, `os.terminal_size`, `sys.version_info`, …).
+    StructSeq,
+    /// Native stdlib class field backed by Rust getter/setter callbacks
+    /// (e.g. `xml.etree.ElementTree.Element.{tag,attrib,text,tail}`).
+    Custom,
 }
 
 /// Static declaration of one native field for provider-owned class metadata.
@@ -132,6 +145,8 @@ struct NativeFieldDescriptorState {
     owner_name: &'static str,
     doc: Option<&'static str>,
     owner: Weak<RefCell<PyClass>>,
+    getter: Option<NativeFieldGetterFn>,
+    setter: Option<NativeFieldSetterFn>,
 }
 
 /// `BuiltinTypeOps` for both presentations; `kind` picks the type name.
@@ -266,6 +281,34 @@ pub fn native_field_descriptor_in_domain(
         owner_name,
         doc,
         owner: Rc::downgrade(owner),
+        getter: None,
+        setter: None,
+    });
+    let ops = match kind {
+        NativeFieldKind::Member => NATIVE_MEMBER_OPS,
+        NativeFieldKind::Getset => NATIVE_GETSET_OPS,
+    };
+    Value::builtin_object(ops, state)
+}
+
+/// Construct a native field descriptor backed by explicit Rust getter/setter callbacks.
+pub fn custom_native_field_descriptor(
+    kind: NativeFieldKind,
+    attr_name: &'static str,
+    owner_name: &'static str,
+    owner: &Rc<RefCell<PyClass>>,
+    doc: Option<&'static str>,
+    getter: NativeFieldGetterFn,
+    setter: Option<NativeFieldSetterFn>,
+) -> Value {
+    let state: Box<dyn Any> = Box::new(NativeFieldDescriptorState {
+        domain: NativeFieldDomain::Custom,
+        attr_name,
+        owner_name,
+        doc,
+        owner: Rc::downgrade(owner),
+        getter: Some(getter),
+        setter,
     });
     let ops = match kind {
         NativeFieldKind::Member => NATIVE_MEMBER_OPS,
@@ -313,6 +356,34 @@ pub fn as_native_field_descriptor(value: &Value) -> Option<NativeFieldInfo> {
         attr_name: s.attr_name,
         owner_name: s.owner_name,
     })
+}
+
+/// Upgrade and return the owning `PyClass` of a native field descriptor, if alive.
+pub fn native_field_owner_class(value: &Value) -> Option<Rc<RefCell<PyClass>>> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<NativeFieldDescriptorOps>(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let s = borrow.downcast_ref::<NativeFieldDescriptorState>()?;
+    s.owner.upgrade()
+}
+
+/// Return the optional `(getter, setter)` callbacks of a `Custom` native field descriptor.
+pub fn native_field_callbacks(
+    value: &Value,
+) -> Option<(Option<NativeFieldGetterFn>, Option<NativeFieldSetterFn>)> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if !builtin_ops_is::<NativeFieldDescriptorOps>(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let s = borrow.downcast_ref::<NativeFieldDescriptorState>()?;
+    Some((s.getter, s.setter))
 }
 
 #[cfg(test)]

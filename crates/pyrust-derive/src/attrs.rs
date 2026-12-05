@@ -90,6 +90,7 @@ pub(crate) struct ParamAttrs {
 pub(crate) struct ClassAttrs {
     pub(crate) cfg_attrs: Vec<Attribute>,
     pub(crate) native_state: Option<Type>,
+    pub(crate) slots: Option<Vec<LitStr>>,
 }
 
 /// Extracted outer attributes on an `exception Name(Base);` item.
@@ -428,6 +429,7 @@ pub(crate) fn parse_param_attrs(raw_attrs: &[Attribute]) -> syn::Result<ParamAtt
 pub(crate) fn parse_class_attrs(attrs: Vec<Attribute>) -> syn::Result<ClassAttrs> {
     let mut cfg_attrs = Vec::new();
     let mut native_state: Option<Type> = None;
+    let mut slots: Option<Vec<LitStr>> = None;
 
     for attr in attrs {
         if attr.path().is_ident("py_name") {
@@ -458,13 +460,29 @@ pub(crate) fn parse_class_attrs(attrs: Vec<Attribute>) -> syn::Result<ClassAttrs
                 )
             })?;
             native_state = Some(ty);
+        } else if attr.path().is_ident("slots") {
+            if slots.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &attr,
+                    "`#[slots(...)]` may appear at most once per class",
+                ));
+            }
+            let parsed = attr
+                .parse_args_with(syn::punctuated::Punctuated::<LitStr, syn::Token![,]>::parse_terminated)
+                .map_err(|_| {
+                    syn::Error::new_spanned(
+                        &attr,
+                        "`#[slots(\"a\", \"b\", ...)]` requires a comma-separated list of string literals",
+                    )
+                })?;
+            slots = Some(parsed.into_iter().collect());
         } else if attr.path().is_ident("doc") || attr.path().is_ident("allow") {
             // Source-only doc comments / lint allowances are accepted.
         } else {
             return Err(syn::Error::new_spanned(
                 &attr,
                 "unsupported attribute on `class { … }` — expected `#[cfg(...)]`, \
-                 `#[native_state(T)]`, `#[doc = ...]`, or `#[allow(...)]`",
+                 `#[native_state(T)]`, `#[slots(...)]`, `#[doc = ...]`, or `#[allow(...)]`",
             ));
         }
     }
@@ -472,6 +490,7 @@ pub(crate) fn parse_class_attrs(attrs: Vec<Attribute>) -> syn::Result<ClassAttrs
     Ok(ClassAttrs {
         cfg_attrs,
         native_state,
+        slots,
     })
 }
 

@@ -651,6 +651,60 @@ pub(crate) fn post_load_init(
     };
 
     {
+        type Getter = pyrust_builtins::native_field_descriptor::NativeFieldGetterFn;
+        type Setter = pyrust_builtins::native_field_descriptor::NativeFieldSetterFn;
+        let field_specs: &[(&'static str, Option<&'static str>, Getter, Setter)] = &[
+            (
+                "tag",
+                Some("A string identifying what kind of data this element represents"),
+                element::get_tag,
+                element::set_tag,
+            ),
+            (
+                "attrib",
+                Some("A dictionary containing the element's attributes"),
+                element::get_attrib,
+                element::set_attrib,
+            ),
+            (
+                "text",
+                Some("A string of text directly after the start tag, or None"),
+                element::get_text,
+                element::set_text,
+            ),
+            (
+                "tail",
+                Some("A string of text directly after the end tag, or None"),
+                element::get_tail,
+                element::set_tail,
+            ),
+        ];
+        let descriptors: Vec<(&'static str, Value)> = field_specs
+            .iter()
+            .map(|&(field, doc, getter, setter)| {
+                let desc =
+                    pyrust_builtins::native_field_descriptor::custom_native_field_descriptor(
+                        pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset,
+                        field,
+                        "xml.etree.ElementTree.Element",
+                        &element_class,
+                        doc,
+                        getter,
+                        Some(setter),
+                    );
+                (field, desc)
+            })
+            .collect();
+        let mut cls = element_class.borrow_mut();
+        cls.slots = Some(indexmap::IndexSet::new());
+        cls.error_name = Some("xml.etree.ElementTree.Element");
+        for (field, desc) in descriptors {
+            cls.attrs.insert(field.to_string(), desc);
+        }
+        cls.bump_mutation_version();
+    }
+
+    {
         let mut cls = function_class.borrow_mut();
         cls.attrs
             .insert("__module__".to_string(), Value::string("builtins"));

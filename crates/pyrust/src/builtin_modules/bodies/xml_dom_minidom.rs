@@ -215,6 +215,9 @@ fn append_child_inner(interp: &mut Interpreter, parent: &Value, node: &Value) ->
     .unwrap_or(0) as usize;
     call_method(interp, &children, "append", std::slice::from_ref(node))?;
     set_siblings_for_insert(interp, parent, &children, cur_len, node)?;
+    if get_node_type(interp, parent) == 9 && nt == 10 {
+        interp.assign_attr(parent.clone(), "doctype", node.clone())?;
+    }
     Ok(node.clone())
 }
 
@@ -767,6 +770,9 @@ pyrust_module! {
             _interp.assign_attr(oldChild.0.clone(), "parentNode", Value::none())?;
             _interp.assign_attr(oldChild.0.clone(), "previousSibling", Value::none())?;
             _interp.assign_attr(oldChild.0.clone(), "nextSibling", Value::none())?;
+            if get_node_type(_interp, self_val.0) == 9 && get_node_type(_interp, &oldChild.0) == 10 {
+                _interp.assign_attr(self_val.0.clone(), "doctype", Value::none())?;
+            }
             Ok(oldChild.0)
         }
 
@@ -968,12 +974,21 @@ pyrust_module! {
         }
     }
 
+    #[slots(
+        "_name",
+        "_value",
+        "namespaceURI",
+        "_prefix",
+        "childNodes",
+        "_localName",
+        "ownerDocument",
+        "ownerElement"
+    )]
     class Attr("Node") {
         constants {
             "nodeType" => Value::int(2),
             "attributes" => Value::none(),
             "specified" => Value::bool_(false),
-            "ownerElement" => Value::none(),
         }
 
         fn __init__(
@@ -1002,6 +1017,8 @@ pyrust_module! {
             _interp.assign_attr(self_val.0.clone(), "_localName", ln)?;
             _interp.assign_attr(self_val.0.clone(), "_prefix", pfx)?;
             _interp.assign_attr(self_val.0.clone(), "_value", Value::string(""))?;
+            _interp.assign_attr(self_val.0.clone(), "ownerDocument", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "ownerElement", Value::none())?;
             _interp.assign_attr(self_val.0.clone(), "specified", Value::bool_(true))?;
             _interp.assign_attr(self_val.0.clone(), "_is_id", Value::bool_(false))?;
             let nl = new_node_list(_interp, Vec::new())?;
@@ -1255,6 +1272,20 @@ pyrust_module! {
         }
     }
 
+    #[slots(
+        "ownerDocument",
+        "parentNode",
+        "tagName",
+        "nodeName",
+        "prefix",
+        "namespaceURI",
+        "_localName",
+        "childNodes",
+        "_attrs",
+        "_attrsNS",
+        "nextSibling",
+        "previousSibling"
+    )]
     class Element("Node") {
         constants {
             "nodeType" => Value::int(1),
@@ -1282,6 +1313,8 @@ pyrust_module! {
                 Some(v) if !v.is_none() => v.clone(),
                 _ => Value::string(auto_local),
             };
+            _interp.assign_attr(self_val.0.clone(), "ownerDocument", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "parentNode", Value::none())?;
             _interp.assign_attr(self_val.0.clone(), "tagName", Value::string(&tn))?;
             _interp.assign_attr(self_val.0.clone(), "nodeName", Value::string(&tn))?;
             _interp.assign_attr(self_val.0.clone(), "namespaceURI", ns)?;
@@ -1289,6 +1322,8 @@ pyrust_module! {
             _interp.assign_attr(self_val.0.clone(), "_localName", ln)?;
             _interp.assign_attr(self_val.0.clone(), "_attrs", Value::none())?;
             _interp.assign_attr(self_val.0.clone(), "_attrsNS", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "nextSibling", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "previousSibling", Value::none())?;
             let nl = new_node_list(_interp, Vec::new())?;
             _interp.assign_attr(self_val.0.clone(), "childNodes", nl)?;
             Ok(Value::none())
@@ -1818,6 +1853,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("target", "data")]
     class ProcessingInstruction("Childless", "Node") {
         constants {
             "nodeType" => Value::int(7),
@@ -1866,19 +1902,34 @@ pyrust_module! {
         }
     }
 
+    #[slots("_data", "ownerDocument", "parentNode", "previousSibling", "nextSibling")]
     class CharacterData("Childless", "Node") {
         fn __init__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            _interp.assign_attr(self_val.0.clone(), "data", Value::string(""))?;
+            _interp.assign_attr(self_val.0.clone(), "_data", Value::string(""))?;
+            _interp.assign_attr(self_val.0.clone(), "ownerDocument", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "parentNode", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "previousSibling", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "nextSibling", Value::none())?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn data(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_data")
+        }
+        #[setter("data")]
+        fn set_data(#[positional_only] self_val: PyValueRef<'_>, v: PyValue) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "_data", v.0)?;
             Ok(Value::none())
         }
 
         #[getter("nodeValue")]
         fn node_value(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            _interp.get_attr(self_val.0, "data")
+            _interp.get_attr(self_val.0, "_data")
         }
         #[setter("nodeValue")]
         fn set_node_value(#[positional_only] self_val: PyValueRef<'_>, v: PyValue) -> Result<Value> {
-            _interp.assign_attr(self_val.0.clone(), "data", v.0)?;
+            _interp.assign_attr(self_val.0.clone(), "_data", v.0)?;
             Ok(Value::none())
         }
 
@@ -1995,6 +2046,7 @@ pyrust_module! {
         }
     }
 
+    #[slots()]
     class Text("CharacterData") {
         constants {
             "nodeType" => Value::int(3),
@@ -2052,6 +2104,13 @@ pyrust_module! {
             Ok(Value::string(parts.concat()))
         }
 
+        #[getter("isWhitespaceInElementContent")]
+        fn is_whitespace_in_element_content(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let d = _interp.get_attr(self_val.0, "data")?;
+            let s = d.as_str().unwrap_or("");
+            Ok(Value::bool_(!s.is_empty() && s.trim().is_empty()))
+        }
+
         #[getter("isElementContentWhitespace")]
         fn is_element_content_whitespace(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let d = _interp.get_attr(self_val.0, "data")?;
@@ -2076,6 +2135,7 @@ pyrust_module! {
         }
     }
 
+    #[slots()]
     class CDATASection("Text") {
         constants {
             "nodeType" => Value::int(4),
@@ -2106,7 +2166,11 @@ pyrust_module! {
         }
 
         fn __init__(#[positional_only] self_val: PyValueRef<'_>, data: PyValue) -> Result<Value> {
-            _interp.assign_attr(self_val.0.clone(), "data", data.0)?;
+            _interp.assign_attr(self_val.0.clone(), "_data", data.0)?;
+            _interp.assign_attr(self_val.0.clone(), "ownerDocument", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "parentNode", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "previousSibling", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "nextSibling", Value::none())?;
             Ok(Value::none())
         }
 
@@ -2411,6 +2475,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("_elem_info", "doctype", "_id_search_stack", "childNodes", "_id_cache")]
     class Document("Node") {
         constants {
             "nodeType" => Value::int(9),
@@ -2429,6 +2494,7 @@ pyrust_module! {
         fn __init__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let nl = new_node_list(_interp, Vec::new())?;
             _interp.assign_attr(self_val.0.clone(), "childNodes", nl)?;
+            _interp.assign_attr(self_val.0.clone(), "doctype", Value::none())?;
             _interp.assign_attr(self_val.0.clone(), "_elem_info", Value::dict(PyDict::default()))?;
             _interp.assign_attr(self_val.0.clone(), "_id_cache", Value::dict(PyDict::default()))?;
             _interp.assign_attr(self_val.0.clone(), "_id_search_stack", Value::none())?;
@@ -2457,17 +2523,6 @@ pyrust_module! {
             let children = _interp.get_attr(self_val.0, "childNodes")?;
             for c in _interp.collect_iterable(&children)? {
                 if get_node_type(_interp, &c) == 1 {
-                    return Ok(c);
-                }
-            }
-            Ok(Value::none())
-        }
-
-        #[getter]
-        fn doctype(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let children = _interp.get_attr(self_val.0, "childNodes")?;
-            for c in _interp.collect_iterable(&children)? {
-                if get_node_type(_interp, &c) == 10 {
                     return Ok(c);
                 }
             }

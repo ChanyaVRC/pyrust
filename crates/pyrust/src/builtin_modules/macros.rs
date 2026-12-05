@@ -611,6 +611,66 @@ fn lookup_struct_seq_spec(cls: &Rc<RefCell<PyClass>>) -> Option<&'static StructS
     })
 }
 
+/// Install CPython-compatible read-only `member_descriptor`s for a `structseq`
+/// class's named fields and suppress instance `__dict__` (without exposing a
+/// `__slots__` class attribute), matching CPython's `PyStructSequence_InitType`.
+pub(crate) fn install_struct_seq_descriptors(
+    cls: &Rc<RefCell<PyClass>>,
+    qualname: &'static str,
+    fields: &[&'static str],
+) {
+    let descriptors: Vec<(&'static str, Value)> = fields
+        .iter()
+        .map(|&field| {
+            let desc = pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain(
+                pyrust_builtins::native_field_descriptor::NativeFieldKind::Member,
+                pyrust_builtins::native_field_descriptor::NativeFieldDomain::StructSeq,
+                field,
+                qualname,
+                cls,
+                None,
+            );
+            (field, desc)
+        })
+        .collect();
+    let mut borrowed = cls.borrow_mut();
+    borrowed.slots = Some(indexmap::IndexSet::new());
+    for (field, desc) in descriptors {
+        borrowed.attrs.insert(field.to_string(), desc);
+    }
+    borrowed.bump_mutation_version();
+}
+
+/// Install CPython-compatible `__slots__` `member_descriptor`s on a native class.
+///
+/// Sets `class.slots`, installs `__slots__` as a tuple of slot names if the
+/// class did not already define a custom `__slots__` attribute (such as a
+/// docstring dict on `tarfile.TarInfo`), and inserts a `member_descriptor` for
+/// each slot in sorted order.
+pub(crate) fn install_class_slots(cls: &Rc<RefCell<PyClass>>, slots: &[&str]) {
+    let mut sorted: Vec<&str> = slots.to_vec();
+    sorted.sort_unstable();
+    let descriptors: Vec<(&str, Value)> = sorted
+        .iter()
+        .map(|slot| {
+            (
+                *slot,
+                pyrust_builtins::member_descriptor::member_descriptor(slot, cls),
+            )
+        })
+        .collect();
+    let mut borrowed = cls.borrow_mut();
+    borrowed.slots = Some(slots.iter().map(|s| (*s).to_string()).collect());
+    if !borrowed.attrs.contains_key("__slots__") {
+        let slots_tuple = Value::tuple(slots.iter().map(|s| Value::string(*s)).collect());
+        borrowed.attrs.insert("__slots__".to_string(), slots_tuple);
+    }
+    for (slot, desc) in descriptors {
+        borrowed.attrs.insert(slot.to_string(), desc);
+    }
+    borrowed.bump_mutation_version();
+}
+
 /// Build a CPython-compatible `structseq` `PyClass` inheriting from `tuple`.
 pub(crate) fn build_struct_seq_class(spec: &'static StructSeqSpec) -> Rc<RefCell<PyClass>> {
     let tuple_base = crate::interpreter::primitive_class_by_name("tuple")
@@ -657,6 +717,11 @@ pub(crate) fn build_struct_seq_class(spec: &'static StructSeqSpec) -> Rc<RefCell
     // `'time.struct_time' object ...`.
     class.error_name = Some(spec.qualname);
     let cls_rc = Rc::new(RefCell::new(class));
+    let mut named_fields: Vec<&'static str> =
+        Vec::with_capacity(match_count + spec.extra_fields.len());
+    named_fields.extend_from_slice(&spec.sequence_fields[..match_count]);
+    named_fields.extend_from_slice(spec.extra_fields);
+    install_struct_seq_descriptors(&cls_rc, spec.qualname, &named_fields);
     tuple_base
         .borrow()
         .subclasses

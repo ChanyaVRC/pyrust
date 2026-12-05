@@ -273,12 +273,21 @@ pyrust_core::gil_local! {
         ] {
             attrs.insert(dunder.to_string(), Value::builtin_function(reg_name));
         }
-        Rc::new(RefCell::new(PyClass::new(
+        let mut class = PyClass::new(
             "version_info",
             "version_info",
             None,
             attrs,
-        )))
+        );
+        class.non_subclassable_name = Some("sys.version_info");
+        class.error_name = Some("sys.version_info");
+        let cls_rc = Rc::new(RefCell::new(class));
+        crate::builtin_modules::macros::install_struct_seq_descriptors(
+            &cls_rc,
+            "sys.version_info",
+            &["major", "minor", "micro", "releaselevel", "serial"],
+        );
+        cls_rc
     };
 }
 

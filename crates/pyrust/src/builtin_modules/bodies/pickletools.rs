@@ -2034,6 +2034,7 @@ pyrust_module! {
 
     // ── Descriptor & Iterator Classes ────────────────────────────────────────
 
+    #[slots("name", "n", "reader", "doc")]
     class ArgumentDescriptor {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -2063,6 +2064,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("name", "obtype", "doc")]
     class StackObject {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -2103,6 +2105,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("name", "code", "arg", "stack_before", "stack_after", "proto", "doc")]
     class OpcodeInfo {
         #[allow(clippy::too_many_arguments)]
         fn __init__(
