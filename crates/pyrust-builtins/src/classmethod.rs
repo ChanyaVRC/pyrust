@@ -123,6 +123,19 @@ impl BuiltinTypeOps for StaticMethodAnyOps {
         visitor.value(&s.wrapped);
         GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<StaticMethodAnyState>() else {
+                return;
+            };
+            std::mem::replace(&mut s.wrapped, Value::none())
+        };
+        drop(detached);
+    }
 }
 
 /// Construct a `staticmethod` descriptor wrapping an arbitrary `Value`.
@@ -300,6 +313,19 @@ impl BuiltinTypeOps for ClassMethodAnyOps {
         visitor.value(&s.wrapped);
         GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<ClassMethodAnyState>() else {
+                return;
+            };
+            std::mem::replace(&mut s.wrapped, Value::none())
+        };
+        drop(detached);
+    }
 }
 
 impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
@@ -368,6 +394,10 @@ impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
 
     fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
         CLASS_METHOD_ANY_OPS.gc_traverse(state, visitor)
+    }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        CLASS_METHOD_ANY_OPS.gc_clear(state);
     }
 }
 
@@ -761,6 +791,19 @@ impl BuiltinTypeOps for ClassBoundAnyOps {
         visitor.class(&bound.class);
         GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(bound) = borrow.downcast_mut::<ClassBoundAnyState>() else {
+                return;
+            };
+            std::mem::replace(&mut bound.wrapped, Value::none())
+        };
+        drop(detached);
+    }
 }
 
 fn class_bound_any(wrapped: Value, class: Rc<RefCell<PyClass>>) -> Value {
@@ -864,6 +907,22 @@ impl BuiltinTypeOps for BoundMethodAnyOps {
         visitor.value(&bound.func);
         visitor.value(&bound.receiver);
         GcTraverse::Complete
+    }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(bound) = borrow.downcast_mut::<BoundMethodAnyState>() else {
+                return;
+            };
+            (
+                std::mem::replace(&mut bound.func, Value::none()),
+                std::mem::replace(&mut bound.receiver, Value::none()),
+            )
+        };
+        drop(detached);
     }
 }
 

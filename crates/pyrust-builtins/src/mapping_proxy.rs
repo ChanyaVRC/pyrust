@@ -124,6 +124,19 @@ impl BuiltinTypeOps for MappingProxyOps {
         GcTraverse::Complete
     }
 
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<MappingProxyState>() else {
+                return;
+            };
+            std::mem::replace(&mut s.source, MappingProxySource::Object(Value::none()))
+        };
+        drop(detached);
+    }
+
     fn repr(&self, state: &BuiltinState) -> String {
         // CPython renders `mappingproxy(%R)` over the *proxied object*, so a
         // proxy over an `OrderedDict` reads `mappingproxy(OrderedDict({...}))`
@@ -420,6 +433,10 @@ impl BuiltinTypeOps for MappingProxyObjectOps {
 
     fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
         MAPPING_PROXY_OPS.gc_traverse(state, visitor)
+    }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        MAPPING_PROXY_OPS.gc_clear(state);
     }
 
     fn repr(&self, state: &BuiltinState) -> String {

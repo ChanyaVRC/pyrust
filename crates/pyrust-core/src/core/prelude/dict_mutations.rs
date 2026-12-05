@@ -219,6 +219,31 @@ impl PyDict {
         }
     }
 
+    /// Clear all entries and reset metadata like [`Self::clear`], detaching the
+    /// owned storage so the caller can drop keys and values after releasing
+    /// its `RefCell<PyDict>` borrow (used by cyclic GC clearing).
+    fn clear_detached(
+        &mut self,
+    ) -> (
+        bool,
+        IndexMap<PyKey, Value, PyKeyHasher>,
+        Option<Box<DictPythonHashIndex>>,
+    ) {
+        let changed = !self.entries.is_empty();
+        let entries = std::mem::take(&mut self.entries);
+        let hash_index = self.python_hash_index.take();
+        self.live_object_key_count = 0;
+        self.live_dynamic_key_count = 0;
+        self.python_hash_mutation_journal = None;
+        self.python_hash_initial_table_size = 0;
+        self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
+        self.python_key_table_kind = DictKeyTableKind::Unicode;
+        if changed {
+            self.bump_structural_version();
+        }
+        (changed, entries, hash_index)
+    }
+
     #[inline]
     pub fn shift_remove<Q>(&mut self, key: &Q) -> Option<Value>
     where

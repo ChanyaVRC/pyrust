@@ -199,6 +199,33 @@ impl Environment {
         outcome
     }
 
+    /// Detach every strong reference owned by this lexical environment for
+    /// cyclic GC clearing (`tp_clear` equivalent). Returns an opaque guard
+    /// holding the detached values so the caller drops them after releasing
+    /// the `RefCell<Environment>` borrow.
+    pub(crate) fn gc_clear_detached(&mut self) -> impl Sized + use<> {
+        let detached_values = match &mut self.storage {
+            EnvironmentStorage::Namespace(values) => std::mem::replace(values, EnvValues::new()),
+        };
+        let detached_parent = self.parent.take();
+        let detached_globals = if detached_parent.is_none() {
+            self.root_namespace
+                .globals_provider
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut provider| provider.take())
+        } else {
+            None
+        };
+        let detached_annotation = self.class_annotation.take();
+        (
+            detached_values,
+            detached_parent,
+            detached_globals,
+            detached_annotation,
+        )
+    }
+
     /// Stable identity of the root namespace. `u64::MAX` is an uncacheable
     /// saturation sentinel.
     #[inline]

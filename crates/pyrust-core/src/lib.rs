@@ -17,6 +17,8 @@ mod environment;
 mod error_macros;
 #[path = "core/errors.rs"]
 mod errors;
+#[path = "core/gc_collect.rs"]
+mod gc_collect;
 #[path = "core/gc_registry.rs"]
 mod gc_registry;
 #[path = "core/gc_traverse.rs"]
@@ -54,10 +56,12 @@ pub use environment::{
 pub use errors::{
     PyError, PyErrorKind, Result, SyntaxErrorInfo, SyntaxErrorPending, SyntaxTextRule,
 };
+pub use gc_collect::{GcCollectOptions, GcCollectReport, gc_collect, gc_collect_in_guard};
 pub use gc_registry::{
-    GC_GENERATIONS, GC_PERMANENT_GENERATION, GcKind, GcLink, GcTracked, gc_freeze, gc_freeze_count,
-    gc_generation_len, gc_promote_survivors, gc_registry_poisoned, gc_set_threshold0,
-    gc_threshold0, gc_track, gc_tracked_count, gc_unfreeze, gc_young_count,
+    GC_GENERATIONS, GC_PERMANENT_GENERATION, GcCollectingGuard, GcKind, GcLink, GcTracked,
+    gc_enter_collecting, gc_freeze, gc_freeze_count, gc_generation_len, gc_promote_survivors,
+    gc_registry_poisoned, gc_set_threshold0, gc_threshold0, gc_track, gc_tracked_count,
+    gc_unfreeze, gc_young_count,
 };
 pub use gc_traverse::{
     GcEdgeSink, GcNodeKey, GcNodeKind, GcNodeRef, GcTraverse, GcVisitor, GeneratorGcHooks,

@@ -946,10 +946,60 @@ pub(crate) fn generator_state_gc_traverse(
     pyrust_core::GcTraverse::Opaque
 }
 
-/// Clear hook placeholder for [`GeneratorCell`] payloads (implemented in U14c).
-pub(crate) fn generator_state_gc_clear(_state: &mut dyn std::any::Any) {}
+/// Break strong references owned by a suspended [`GeneratorCell`] payload
+/// (`gen_clear` equivalent, U14c). Running frames (`GenDriving`) are left
+/// untouched; values are detached under `try_borrow_mut` and dropped after
+/// releasing the `RefCell` borrow.
+pub(crate) fn generator_state_gc_clear(cell: &std::cell::RefCell<Box<dyn std::any::Any>>) {
+    let detached: Box<dyn std::any::Any> = {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
+        let state: &mut dyn std::any::Any = &mut **borrow;
+        if let Some(frame) = state.downcast_mut::<GeneratorFrame>() {
+            let regs = std::mem::take(&mut frame.regs);
+            let cells = std::mem::take(&mut frame.cells);
+            let iters = std::mem::take(&mut frame.iters);
+            let ret = frame.last_return_value.take();
+            let cold = frame
+                .cold
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut opt| opt.take());
+            Box::new((regs, cells, iters, ret, cold))
+        } else if let Some(asend) = state.downcast_mut::<AsyncGenASend>() {
+            let send_val = asend.send_value.take();
+            let throw_exc = asend.throw_exc.take();
+            Box::new((send_val, throw_exc))
+        } else if let Some(anext) = state.downcast_mut::<AnextAwaitable>() {
+            let wrapped = std::mem::replace(&mut anext.wrapped, Value::none());
+            let default_value = std::mem::replace(&mut anext.default_value, Value::none());
+            Box::new((wrapped, default_value))
+        } else {
+            return;
+        }
+    };
+    drop(detached);
+}
 
-/// Bundle `(traverse, clear)` hooks for [`pyrust_core::install_generator_gc_hooks`].
+/// Whether a [`GeneratorCell`] payload has pending PEP 442 finalization
+/// (`try`/`finally`, `yield from`, or an asyncgen finalizer hook).
+pub(crate) fn generator_state_needs_finalization(state: &dyn std::any::Any) -> bool {
+    if let Some(frame) = state.downcast_ref::<GeneratorFrame>() {
+        if frame.cold.try_borrow().is_err() {
+            return true;
+        }
+        return frame.needs_finalization();
+    }
+    false
+}
+
+/// Bundle `(traverse, clear, needs_finalization)` hooks for
+/// [`pyrust_core::install_generator_gc_hooks`].
 pub(crate) fn generator_state_gc_hooks() -> pyrust_core::GeneratorGcHooks {
-    (generator_state_gc_traverse, generator_state_gc_clear)
+    (
+        generator_state_gc_traverse,
+        generator_state_gc_clear,
+        generator_state_needs_finalization,
+    )
 }

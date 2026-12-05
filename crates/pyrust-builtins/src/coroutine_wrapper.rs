@@ -45,6 +45,19 @@ impl BuiltinTypeOps for CoroutineWrapperOps {
         visitor.value(&s.coro);
         GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<CoroutineWrapperState>() else {
+                return;
+            };
+            std::mem::replace(&mut s.coro, Value::none())
+        };
+        drop(detached);
+    }
 }
 
 /// Construct a `coroutine_wrapper` iterator around `coro`.

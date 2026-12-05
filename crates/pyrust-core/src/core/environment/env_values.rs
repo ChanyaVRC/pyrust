@@ -50,6 +50,19 @@ impl CellSlot {
         self.0.borrow_mut().take()
     }
 
+    /// Clear this cell slot without panicking if currently borrowed, returning
+    /// the previous value so the caller can drop it outside any borrow.
+    #[inline]
+    pub fn try_take(&self) -> Option<Value> {
+        self.0.try_borrow_mut().ok()?.take()
+    }
+
+    /// Reconstruct a [`CellSlot`] from an owned inner `Rc` (used by GC hold).
+    #[inline]
+    pub(crate) fn from_rc(rc: Rc<RefCell<Option<Value>>>) -> Self {
+        Self(rc)
+    }
+
     /// Return `true` when this cell slot currently holds a value.
     #[inline]
     pub fn is_bound(&self) -> bool {

@@ -120,6 +120,25 @@ impl BuiltinTypeOps for PropertyOps {
         }
         outcome
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<PropertyState>() else {
+                return;
+            };
+            (
+                std::mem::replace(&mut s.fget, Rc::new(Value::none())),
+                std::mem::replace(&mut s.fset, Rc::new(Value::none())),
+                std::mem::replace(&mut s.fdel, Rc::new(Value::none())),
+                s.name.take(),
+                s.doc.take(),
+            )
+        };
+        drop(detached);
+    }
 }
 
 /// Construct a new `@property` value.  Pass `Value::none()` for any
@@ -347,6 +366,19 @@ impl BuiltinTypeOps for PropertyMethodOps {
         };
         visitor.value(&s.prop);
         GcTraverse::Complete
+    }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<PropertyMethodState>() else {
+                return;
+            };
+            std::mem::replace(&mut s.prop, Value::none())
+        };
+        drop(detached);
     }
 }
 

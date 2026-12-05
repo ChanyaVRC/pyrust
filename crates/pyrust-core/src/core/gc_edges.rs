@@ -6,7 +6,6 @@
 // turning representation invariants into public APIs.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[allow(dead_code)] // Consumed by `strong_count` (U14c collector & core exactness tests).
 #[inline]
 unsafe fn rc_strong_count<T>(ptr: *const T) -> usize {
     // SAFETY: caller guarantees `ptr` came from a live `Rc<T>` allocation.
@@ -377,7 +376,9 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
             let Ok(state) = cell.try_borrow() else {
                 return GcTraverse::Opaque;
             };
-            let Some((traverse_fn, _clear_fn)) = crate::gc_traverse::generator_gc_hooks() else {
+            let Some((traverse_fn, _clear_fn, _needs_fin_fn)) =
+                crate::gc_traverse::generator_gc_hooks()
+            else {
                 return GcTraverse::Opaque;
             };
             traverse_fn(&**state, visitor)
@@ -466,7 +467,6 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
 /// # Safety
 /// The allocation referenced by `node` must remain live for the duration of
 /// this call.
-#[allow(dead_code)] // Consumed by U14c collector and core exactness tests.
 pub(crate) unsafe fn strong_count(node: GcNodeRef) -> usize {
     match node {
         GcNodeRef::Slot(ptr) => unsafe { (*(ptr as *const OpaqueSlot)).strong.get() as usize },
@@ -485,5 +485,495 @@ pub(crate) unsafe fn strong_count(node: GcNodeRef) -> usize {
         GcNodeRef::FrozenSetKey(ptr) => unsafe { rc_strong_count(ptr) },
         GcNodeRef::Builtin { state, .. } => unsafe { rc_strong_count(state) },
         GcNodeRef::Module(ptr) => unsafe { rc_strong_count(ptr) },
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Representation-level collector helpers (U14c)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Strong owner keeping one unreachable graph node alive throughout the clear
+/// phase (step 5–7) so clearing an earlier node cannot free a later node's
+/// allocation before its `clear_node` runs.
+#[allow(dead_code)] // Inner strong owners are held solely for their `Drop`.
+pub(crate) enum GcHeldNode {
+    Value(Value),
+    Cell(crate::environment::CellSlot),
+    Env(EnvRef),
+    ValueBox(Rc<RefCell<Value>>),
+    OnceValueBox(Rc<std::cell::OnceCell<Value>>),
+    FrozenSetKey(Rc<FrozenSetKey>),
+}
+
+impl GcHeldNode {
+    /// Extract the Python-visible `Value` for `DEBUG_SAVEALL` / `gc.garbage`,
+    /// cloning without releasing the hold guard.
+    #[inline]
+    pub(crate) fn clone_value(&self) -> Option<Value> {
+        match self {
+            Self::Value(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Construct a [`GcNodeRef`] from a registry `(GcKind, payload address)` pair.
+#[inline]
+pub(crate) fn gc_node_ref_from_kind(kind: GcKind, addr: usize) -> GcNodeRef {
+    match kind {
+        GcKind::List => GcNodeRef::List(addr as *const ListInner),
+        GcKind::Dict => GcNodeRef::Dict(addr as *const RefCell<PyDict>),
+        GcKind::Set => GcNodeRef::Set(addr as *const SetInner),
+        GcKind::Instance => GcNodeRef::Instance(addr as *const RefCell<PyInstance>),
+        GcKind::Function => GcNodeRef::Function(addr as *const UserFunction),
+        GcKind::Generator => GcNodeRef::Generator(addr as *const GeneratorCell),
+    }
+}
+
+/// Unwrap the inner payload [`GcNodeRef`] of an `Opaque`-wrapped `Value` (for
+/// the active-register safety veto, alongside [`gc_value_node`]).
+#[inline]
+pub(crate) fn gc_value_payload_node(value: &Value) -> Option<GcNodeRef> {
+    if value.is_float() || value.is_unset() || value.is_not_implemented() || value.is_ellipsis() {
+        return None;
+    }
+    if top16(value.0) != TAG_OPAQUE {
+        return None;
+    }
+    match unsafe { &*value.opaque_ptr() } {
+        Opaque::Dict(rc) => Some(GcNodeRef::Dict(Rc::as_ptr(rc))),
+        Opaque::Set(rc) => Some(GcNodeRef::Set(Rc::as_ptr(rc))),
+        Opaque::PyInstance(rc) => Some(GcNodeRef::Instance(Rc::as_ptr(rc))),
+        Opaque::PyClass(rc) => Some(GcNodeRef::Class(Rc::as_ptr(rc))),
+        Opaque::UserFunction(rc) => Some(GcNodeRef::Function(Rc::as_ptr(rc))),
+        Opaque::Generator(rc) => Some(GcNodeRef::Generator(Rc::as_ptr(rc))),
+        Opaque::PyModule(rc) => Some(GcNodeRef::Module(Rc::as_ptr(rc))),
+        Opaque::BuiltinObject { ops, state } => Some(GcNodeRef::Builtin {
+            ops: *ops,
+            state: Rc::as_ptr(state),
+        }),
+        _ => None,
+    }
+}
+
+/// Whether a trackable payload currently carries a non-zero [`GcLink`].
+///
+/// Used to distinguish untracked mutable payloads (eligible as pass-through in
+/// full collections) from tracked payloads belonging to older or permanent
+/// generations (always barriers). If a payload's `RefCell` is mutably borrowed,
+/// conservatively reports `true` (barrier).
+///
+/// # Safety
+/// The allocation referenced by `node` must remain live for this call.
+pub(crate) unsafe fn is_node_tracked(node: GcNodeRef) -> bool {
+    match node {
+        GcNodeRef::List(ptr) => unsafe { (*ptr).gc.is_tracked() },
+        GcNodeRef::Set(ptr) => unsafe { (*ptr).gc.is_tracked() },
+        GcNodeRef::Function(ptr) => unsafe { (*ptr).gc.is_tracked() },
+        GcNodeRef::Generator(ptr) => unsafe { (*ptr).gc.is_tracked() },
+        GcNodeRef::Dict(ptr) => unsafe { (*ptr).try_borrow().map_or(true, |d| d.gc.is_tracked()) },
+        GcNodeRef::Instance(ptr) => unsafe {
+            (*ptr)
+                .try_borrow()
+                .map_or(true, |inst| inst.attrs.gc.is_tracked())
+        },
+        _ => false,
+    }
+}
+
+/// Whether `node`'s primary `RefCell` is currently mutably borrowed (or `node`
+/// is an immortal slot), which pins it as externally reachable in step 1.
+///
+/// # Safety
+/// The allocation referenced by `node` must remain live for this call.
+pub(crate) unsafe fn is_node_borrow_pinned(node: GcNodeRef) -> bool {
+    match node {
+        GcNodeRef::Slot(ptr) => unsafe { (*(ptr as *const OpaqueSlot)).strong.get() == u32::MAX },
+        GcNodeRef::List(ptr) => unsafe { (*ptr).items.try_borrow().is_err() },
+        GcNodeRef::Dict(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Set(ptr) => unsafe { (*ptr).items.try_borrow().is_err() },
+        GcNodeRef::Instance(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Class(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Generator(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Cell(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Env(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::ValueBox(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Builtin { state, .. } => unsafe { (*state).try_borrow().is_err() },
+        GcNodeRef::Module(ptr) => unsafe { (*ptr).try_borrow().is_err() },
+        GcNodeRef::Tuple(_)
+        | GcNodeRef::Function(_)
+        | GcNodeRef::OnceValueBox(_)
+        | GcNodeRef::FrozenSetKey(_) => false,
+    }
+}
+
+/// Whether `node` represents a Python-visible object counted in `gc.collect()`'s
+/// return value and exposed to `gc.garbage` under `DEBUG_SAVEALL`.
+///
+/// Internal helper nodes (handle wrapper slots around `Rc`-backed payloads,
+/// `Cell` slots, `Env`, `ValueBox`, `OnceValueBox`, `FrozenSetKey`, and
+/// internal helper built-ins such as deferred tracebacks / native-state
+/// carriers) return `false`.
+///
+/// # Safety
+/// The allocation referenced by `node` must remain live for this call.
+pub(crate) unsafe fn node_is_python_visible(node: GcNodeRef) -> bool {
+    match node {
+        GcNodeRef::List(_)
+        | GcNodeRef::Tuple(_)
+        | GcNodeRef::Dict(_)
+        | GcNodeRef::Set(_)
+        | GcNodeRef::Instance(_)
+        | GcNodeRef::Class(_)
+        | GcNodeRef::Function(_)
+        | GcNodeRef::Generator(_) => true,
+        GcNodeRef::Builtin { ops, .. } => !ops.is_internal_gc_helper(),
+        GcNodeRef::Slot(ptr) => {
+            let slot = unsafe { &*(ptr as *const OpaqueSlot) };
+            matches!(
+                &*slot.value,
+                Opaque::SmallTuple1 { .. }
+                    | Opaque::SmallTuple2 { .. }
+                    | Opaque::SmallTuple3 { .. }
+                    | Opaque::BoundMethod { .. }
+                    | Opaque::ClassBoundMethod { .. }
+                    | Opaque::SuperProxy { .. }
+                    | Opaque::SuperProxyClass { .. }
+                    | Opaque::SuperProxyUnbound { .. }
+            )
+        }
+        GcNodeRef::Cell(_)
+        | GcNodeRef::Env(_)
+        | GcNodeRef::ValueBox(_)
+        | GcNodeRef::OnceValueBox(_)
+        | GcNodeRef::FrozenSetKey(_)
+        | GcNodeRef::Module(_) => false,
+    }
+}
+
+/// Whether `node` has a pending PEP 442 finalizer (`__del__` on an
+/// unfinalized instance, or a suspended generator whose `needs_finalization()`
+/// is true). Used in U14c to block PEP 442-sensitive unreachable components.
+///
+/// # Safety
+/// The allocation referenced by `node` must remain live for this call.
+pub(crate) unsafe fn node_needs_finalization(node: GcNodeRef) -> bool {
+    match node {
+        GcNodeRef::Instance(ptr) => {
+            if !finalizers_armed() {
+                return false;
+            }
+            let cell = unsafe { &*ptr };
+            let Ok(inst) = cell.try_borrow() else {
+                return true;
+            };
+            !inst.attrs.is_finalized() && class_has_finalizer(&inst.class)
+        }
+        GcNodeRef::Generator(ptr) => {
+            let cell = unsafe { &*ptr };
+            let Ok(state) = cell.try_borrow() else {
+                return true;
+            };
+            let Some((_traverse_fn, _clear_fn, needs_fin_fn)) =
+                crate::gc_traverse::generator_gc_hooks()
+            else {
+                return false;
+            };
+            needs_fin_fn(&**state)
+        }
+        _ => false,
+    }
+}
+
+/// Canonical weakref registry address key for `node` (matching
+/// [`weakref_target_addr`]), or `None` if `node` is not weak-referenceable.
+///
+/// # Safety
+/// The allocation referenced by `node` must remain live for this call.
+pub(crate) unsafe fn node_weakref_target_addr(node: GcNodeRef) -> Option<usize> {
+    match node {
+        GcNodeRef::Instance(ptr) => {
+            let cell = unsafe { &*ptr };
+            let inst = cell.try_borrow().ok()?;
+            Some(&*inst as *const PyInstance as usize)
+        }
+        GcNodeRef::Class(ptr) => {
+            let cell = unsafe { &*ptr };
+            let cls = cell.try_borrow().ok()?;
+            Some(&cls.subclasses as *const _ as usize)
+        }
+        GcNodeRef::Function(ptr) => Some(ptr as usize),
+        GcNodeRef::Set(ptr) => Some(ptr as usize),
+        GcNodeRef::Generator(ptr) => {
+            let cell = unsafe { &*ptr };
+            if cell.kind() != GeneratorKind::Iterator {
+                Some(ptr as usize)
+            } else {
+                None
+            }
+        }
+        GcNodeRef::Builtin { state, .. } => Some(state as usize),
+        GcNodeRef::Slot(ptr) => {
+            let slot = unsafe { &*(ptr as *const OpaqueSlot) };
+            match &*slot.value {
+                Opaque::BoundMethod { .. } | Opaque::ClassBoundMethod { .. } => Some(ptr as usize),
+                _ => None,
+            }
+        }
+        GcNodeRef::Module(ptr) => {
+            let cell = unsafe { &*ptr };
+            let m = cell.try_borrow().ok()?;
+            Some(&*m as *const PyModule as usize)
+        }
+        _ => None,
+    }
+}
+
+/// Materialize an owning strong handle for `node` so it cannot be freed during
+/// the clear phase (step 5).
+///
+/// # Safety
+/// The allocation referenced by `node` must currently be live with strong count
+/// >= 1 (and `< u32::MAX` for `Slot`).
+pub(crate) unsafe fn hold_node(node: GcNodeRef) -> GcHeldNode {
+    unsafe {
+        match node {
+            GcNodeRef::Slot(ptr) => {
+                let slot_ptr = ptr as *const OpaqueSlot;
+                let strong = (*slot_ptr).strong.get();
+                debug_assert!(strong > 0 && strong < u32::MAX);
+                (*slot_ptr).strong.set(strong + 1);
+                GcHeldNode::Value(Value::from_bits(encode_nanbox_heap_pointer(
+                    TAG_OPAQUE_BITS,
+                    slot_ptr,
+                )))
+            }
+            GcNodeRef::List(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::list_from_rc(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Tuple(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::tuple_from_rc(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Dict(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::dict_shared(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Set(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::set_shared(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Instance(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::py_instance(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Class(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::py_class(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Function(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::user_function(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Generator(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::generator_shared(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Cell(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Cell(crate::environment::CellSlot::from_rc(Rc::from_raw(ptr)))
+            }
+            GcNodeRef::Env(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Env(Rc::from_raw(ptr))
+            }
+            GcNodeRef::ValueBox(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::ValueBox(Rc::from_raw(ptr))
+            }
+            GcNodeRef::OnceValueBox(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::OnceValueBox(Rc::from_raw(ptr))
+            }
+            GcNodeRef::FrozenSetKey(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::FrozenSetKey(Rc::from_raw(ptr))
+            }
+            GcNodeRef::Builtin { ops, state } => {
+                Rc::increment_strong_count(state);
+                GcHeldNode::Value(Value::builtin_object_shared(ops, Rc::from_raw(state)))
+            }
+            GcNodeRef::Module(ptr) => {
+                Rc::increment_strong_count(ptr);
+                GcHeldNode::Value(Value::py_module(Rc::from_raw(ptr)))
+            }
+        }
+    }
+}
+
+/// Break outgoing strong edges of `node` through its canonical mutation API
+/// (`tp_clear` equivalent, step 6).
+///
+/// Uses `try_borrow_mut()` everywhere so a borrowed container is skipped rather
+/// than panicking, and drops all detached `Value`s *after* releasing every
+/// `RefCell` borrow.
+///
+/// # Safety
+/// The caller must hold a strong reference to `node` (via [`hold_node`]) for
+/// the duration of this call.
+pub(crate) unsafe fn clear_node(node: GcNodeRef) {
+    match node {
+        GcNodeRef::List(ptr) => {
+            let inner = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut items) = inner.items.try_borrow_mut() else {
+                    return;
+                };
+                std::mem::take(&mut *items)
+            };
+            drop(dropped);
+        }
+        GcNodeRef::Dict(ptr) => {
+            let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(ptr) });
+            let mutation_state = active_collection_mutation_state(dict_container_key(&rc));
+            let before = if mutation_state.is_some() {
+                if rc.try_borrow().is_err() {
+                    return;
+                }
+                begin_tracked_dict_mutation(&mutation_state, &rc)
+            } else {
+                None
+            };
+            let (changed, module, dropped_entries, dropped_index) = {
+                let Ok(mut dict) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let module = dict.is_module_namespace();
+                let (changed, entries, hash_index) = dict.clear_detached();
+                (changed, module, entries, hash_index)
+            };
+            if mutation_state.is_some() {
+                finish_tracked_dict_mutation(mutation_state, before, &rc, true);
+            }
+            if changed {
+                notify_module_namespace_if(&rc, module);
+                crate::environment::notify_namespace_dict_mutation(&rc);
+            }
+            drop((dropped_entries, dropped_index));
+        }
+        GcNodeRef::Set(ptr) => {
+            let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(ptr) });
+            let (changed, dropped_entries, dropped_index) = {
+                let Ok(mut items) = rc.items.try_borrow_mut() else {
+                    return;
+                };
+                items.clear_detached()
+            };
+            if changed {
+                bump_collection_mutation_state(set_container_key(&rc));
+            }
+            drop((dropped_entries, dropped_index));
+        }
+        GcNodeRef::Instance(ptr) => {
+            let cell = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut inst) = cell.try_borrow_mut() else {
+                    return;
+                };
+                inst.attrs.gc_clear_detached()
+            };
+            drop(dropped);
+        }
+        GcNodeRef::Function(ptr) => {
+            let f = unsafe { &*ptr };
+            let dropped_overrides = f.name_overrides.try_borrow_mut().ok().and_then(|mut ov| {
+                let ov = ov.as_deref_mut()?;
+                Some((
+                    ov.type_params.take(),
+                    ov.code_object.take(),
+                    ov.closure.take(),
+                ))
+            });
+            let dropped_module = f
+                .module
+                .try_borrow_mut()
+                .ok()
+                .map(|mut val| std::mem::replace(&mut *val, Value::unset()));
+            let dropped_doc = f
+                .doc
+                .try_borrow_mut()
+                .ok()
+                .map(|mut val| std::mem::replace(&mut *val, Value::unset()));
+            let dropped_attrs = f.attrs.try_borrow_mut().ok().and_then(|mut opt| opt.take());
+            let dropped_annotations = f
+                .annotations
+                .try_borrow_mut()
+                .ok()
+                .map(|mut val| std::mem::replace(&mut *val, Value::unset()));
+            let dropped_defaults = f
+                .defaults_override
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut ov| ov.take());
+            drop((
+                dropped_overrides,
+                dropped_module,
+                dropped_doc,
+                dropped_attrs,
+                dropped_annotations,
+                dropped_defaults,
+            ));
+        }
+        GcNodeRef::Generator(ptr) => {
+            let cell = unsafe { &*ptr };
+            let Some((_traverse_fn, clear_fn, _needs_fin_fn)) =
+                crate::gc_traverse::generator_gc_hooks()
+            else {
+                return;
+            };
+            clear_fn(&cell.state);
+        }
+        GcNodeRef::Cell(ptr) => {
+            let cell = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return;
+                };
+                slot.take()
+            };
+            drop(dropped);
+        }
+        GcNodeRef::Env(ptr) => {
+            let cell = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut env) = cell.try_borrow_mut() else {
+                    return;
+                };
+                env.gc_clear_detached()
+            };
+            drop(dropped);
+        }
+        GcNodeRef::ValueBox(ptr) => {
+            let cell = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut val) = cell.try_borrow_mut() else {
+                    return;
+                };
+                std::mem::replace(&mut *val, Value::unset())
+            };
+            drop(dropped);
+        }
+        GcNodeRef::Builtin { ops, state } => {
+            let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(state) });
+            ops.gc_clear(&rc);
+        }
+        // Immutable, barrier, or deferred to U14d (`Class`).
+        GcNodeRef::Slot(_)
+        | GcNodeRef::Tuple(_)
+        | GcNodeRef::OnceValueBox(_)
+        | GcNodeRef::FrozenSetKey(_)
+        | GcNodeRef::Class(_)
+        | GcNodeRef::Module(_) => {}
     }
 }
