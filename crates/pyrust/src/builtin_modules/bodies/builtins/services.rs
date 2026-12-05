@@ -757,6 +757,17 @@ pyrust_module! {
     /// PEP 688: `memoryview.__buffer__(self, flags)` -> `memoryview`.
     #[py_name = "memoryview.__buffer__"]
     fn memoryview_buffer(args) -> Result<Value> {
+        let Some(first) = args.first().filter(|a| a.name.is_none()) else {
+            return Err(pyrust_core::descriptor_needs_arg!("__buffer__", "memoryview"));
+        };
+        if !pyrust_builtins::memoryview::is_memoryview(&first.value) {
+            let actual = pyrust_core::builtin_type_name(&first.value);
+            return Err(pyrust_core::descriptor_requires!(
+                "__buffer__",
+                "memoryview",
+                actual
+            ));
+        }
         if args.iter().any(|a| a.name.is_some()) {
             return Err(PyError::named(
                 "TypeError",
@@ -777,6 +788,20 @@ pyrust_module! {
     /// PEP 688: `memoryview.__release_buffer__(self, buffer)` -> `None`.
     #[py_name = "memoryview.__release_buffer__"]
     fn memoryview_release_buffer(args) -> Result<Value> {
+        let Some(first) = args.first().filter(|a| a.name.is_none()) else {
+            return Err(pyrust_core::descriptor_needs_arg!(
+                "__release_buffer__",
+                "memoryview"
+            ));
+        };
+        if !pyrust_builtins::memoryview::is_memoryview(&first.value) {
+            let actual = pyrust_core::builtin_type_name(&first.value);
+            return Err(pyrust_core::descriptor_requires!(
+                "__release_buffer__",
+                "memoryview",
+                actual
+            ));
+        }
         if args.iter().any(|a| a.name.is_some()) || args.len() != 2 {
             return Err(PyError::named(
                 "TypeError",

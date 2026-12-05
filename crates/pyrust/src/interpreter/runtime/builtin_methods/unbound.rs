@@ -88,6 +88,254 @@ impl Interpreter {
         )
     }
 
+    /// Dispatch unbound class-level methods and slot wrappers on the opaque
+    /// CPython runtime types (`code`, `frame`, `traceback`, `generator`,
+    /// `coroutine`, `async_generator`, `cell`), issue #3870.
+    fn call_opaque_type_unbound(
+        &mut self,
+        owner: &str,
+        method: &str,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        if method == "__new__" && matches!(owner, "code" | "traceback" | "cell") {
+            return crate::interpreter::opaque_type_new(owner, self, args);
+        }
+        let qualified = format!("{owner}.{method}");
+        let is_method_desc = method_descriptor_parts(&qualified).is_some();
+        let (self_index, self_arg) = args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| arg.name.is_none())
+            .ok_or_else(|| {
+                if is_method_desc {
+                    pyrust_core::descriptor_needs_arg!(method, owner, method)
+                } else {
+                    pyrust_core::descriptor_needs_arg!(method, owner)
+                }
+            })?;
+        let self_val = self_arg.value.clone();
+        let receiver_ok = match owner {
+            "code" => pyrust_builtins::code::is_code(&self_val),
+            "frame" => pyrust_builtins::frame::is_frame(&self_val),
+            "traceback" => pyrust_builtins::traceback::is_traceback(&self_val),
+            "cell" => pyrust_builtins::cell::is_cell(&self_val),
+            "generator" => matches!(
+                self_val.kind(),
+                ValueKind::Generator(cell) if cell.kind() == GeneratorKind::Generator
+            ),
+            "coroutine" => matches!(
+                self_val.kind(),
+                ValueKind::Generator(cell) if cell.kind() == GeneratorKind::Coroutine
+            ),
+            "async_generator" => matches!(
+                self_val.kind(),
+                ValueKind::Generator(cell) if cell.kind() == GeneratorKind::AsyncGenerator
+            ),
+            _ => false,
+        };
+        if !receiver_ok {
+            let actual = pyrust_core::builtin_type_name(&self_val);
+            return Err(if is_method_desc {
+                pyrust_core::descriptor_requires!(method, owner, actual, method)
+            } else {
+                pyrust_core::descriptor_requires!(method, owner, actual)
+            });
+        }
+        let mut pos: Vec<Value> = Vec::with_capacity(args.len().saturating_sub(1));
+        let mut kw: PyDict = PyDict::default();
+        for (index, a) in args.iter().enumerate() {
+            if index == self_index {
+                continue;
+            }
+            match &a.name {
+                Some(n) => {
+                    kw.insert(PyKey::str_from(n.as_str()), a.value.clone());
+                }
+                None => pos.push(a.value.clone()),
+            }
+        }
+        let reject_kw = || -> Result<()> {
+            if !kw.is_empty() {
+                return Err(if is_method_desc {
+                    pyrust_core::type_err!("{owner}.{method}() takes no keyword arguments")
+                } else {
+                    pyrust_core::type_err!("wrapper {method}() takes no keyword arguments")
+                });
+            }
+            Ok(())
+        };
+        match method {
+            "__getattribute__" => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.get_attr(&self_val, &attr_name)
+            }
+            "__setattr__" if owner == "frame" => {
+                reject_kw()?;
+                if pos.len() != 2 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 2 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.assign_attr(self_val, &attr_name, pos[1].clone())?;
+                Ok(Value::none())
+            }
+            "__delattr__" if owner == "frame" => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.delete_attr(self_val, &attr_name)?;
+                Ok(Value::none())
+            }
+            "__repr__" => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                Ok(Value::string(crate::interpreter::render_value_repr(
+                    self, &self_val,
+                )?))
+            }
+            "__hash__" if owner == "code" => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                let h = hash_value_with_interp(self, &self_val)?;
+                Ok(Value::int(h))
+            }
+            "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__"
+                if matches!(owner, "code" | "cell") =>
+            {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let other = pos.pop().unwrap();
+                if owner == "code" {
+                    if !pyrust_builtins::code::is_code(&other)
+                        || !matches!(method, "__eq__" | "__ne__")
+                    {
+                        return Ok(Value::not_implemented());
+                    }
+                    let eq = self_val == other;
+                    return Ok(Value::bool_(if method == "__eq__" { eq } else { !eq }));
+                }
+                // `cell` rich comparison (CPython `cell_richcompare`).
+                let Some((a_opt, b_opt)) =
+                    pyrust_builtins::cell::cell_contents_pair(&self_val, &other)
+                else {
+                    return Ok(Value::not_implemented());
+                };
+                match (a_opt, b_opt) {
+                    (Some(va), Some(vb)) => {
+                        let op = match method {
+                            "__eq__" => crate::ast::BinaryOp::Eq,
+                            "__ne__" => crate::ast::BinaryOp::Ne,
+                            "__lt__" => crate::ast::BinaryOp::Lt,
+                            "__le__" => crate::ast::BinaryOp::Le,
+                            "__gt__" => crate::ast::BinaryOp::Gt,
+                            _ => crate::ast::BinaryOp::Ge,
+                        };
+                        self.eval_binary(va, op, vb)
+                    }
+                    (a, b) => {
+                        let lhs = a.is_some();
+                        let rhs = b.is_some();
+                        let res = match method {
+                            "__eq__" => lhs == rhs,
+                            "__ne__" => lhs != rhs,
+                            "__lt__" => !lhs && rhs,
+                            "__le__" => !lhs || rhs,
+                            "__gt__" => lhs && !rhs,
+                            _ => lhs || !rhs,
+                        };
+                        Ok(Value::bool_(res))
+                    }
+                }
+            }
+            "__sizeof__" => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "{owner}.__sizeof__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                self.call_object_protocol_method("__sizeof__", &self_val, &[], false)
+            }
+            "__dir__" if owner == "traceback" => {
+                self.call_builtin_object_bound_method(&self_val, "__dir__", &mut pos, &kw)
+            }
+            "__del__" if matches!(owner, "generator" | "coroutine" | "async_generator") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                if owner == "async_generator" {
+                    Ok(Value::none())
+                } else {
+                    self.call_generator_method(self_val, "close", Vec::new())
+                }
+            }
+            _ if matches!(owner, "code" | "frame") => {
+                self.call_builtin_object_bound_method(&self_val, method, &mut pos, &kw)
+            }
+            _ if matches!(owner, "generator" | "coroutine" | "async_generator") => {
+                reject_kw()?;
+                self.call_generator_method(self_val, method, pos)
+            }
+            _ => Err(PyError::attribute_error(
+                format!("'{owner}' object has no attribute '{method}'"),
+                Some(method.to_string()),
+                Some(self_val),
+            )),
+        }
+    }
+
     pub(super) fn call_unregistered_builtin_function(
         &mut self,
         function: &Value,
@@ -309,39 +557,25 @@ impl Interpreter {
                     )),
                 }
             }
-            // Issue #1413: generator type descriptor methods.
-            // `type(gen).__iter__(g)`, `type(gen).__next__(g)`, etc.
-            // These are unbound BuiltinFunction sentinels returned by
-            // get_attr on BuiltinFunction("generator").  Dispatch to
-            // call_generator_method with args[0] as the receiver.
+            // Issues #1413, #3870: class-level unbound methods and slot
+            // wrappers on `code`, `frame`, `traceback`, `generator`,
+            // `coroutine`, `async_generator`, and `cell`.
             ValueKind::BuiltinFunction(name)
-                if name.split_once('.').is_some_and(|(t, _)| t == "generator") =>
+                if name.split_once('.').is_some_and(|(t, m)| {
+                    matches!(
+                        t,
+                        "code"
+                            | "frame"
+                            | "traceback"
+                            | "generator"
+                            | "coroutine"
+                            | "async_generator"
+                            | "cell"
+                    ) && m != "__class_getitem__"
+                }) =>
             {
-                let (_, method) = name.split_once('.').unwrap();
-                // `__next__`/`__iter__` are slot wrappers; `send`/`close`/`throw`
-                // are method_descriptors — distinct receiver-guard wording (#2266).
-                let is_dunder = method.starts_with("__") && method.ends_with("__");
-                let self_val = args.first().map(|a| a.value.clone()).ok_or_else(|| {
-                    if is_dunder {
-                        pyrust_core::descriptor_needs_arg!(method, "generator")
-                    } else {
-                        pyrust_core::descriptor_needs_arg!(method, "generator", method)
-                    }
-                })?;
-                if !matches!(self_val.kind(), ValueKind::Generator(_)) {
-                    let actual = pyrust_core::builtin_type_name(&self_val);
-                    return Err(if is_dunder {
-                        pyrust_core::descriptor_requires!(method, "generator", actual)
-                    } else {
-                        pyrust_core::descriptor_requires!(method, "generator", actual, method)
-                    });
-                }
-                let pos: Vec<Value> = args[1..]
-                    .iter()
-                    .filter(|a| a.name.is_none())
-                    .map(|a| a.value.clone())
-                    .collect();
-                self.call_generator_method(self_val, method, pos)
+                let (owner, method) = name.split_once('.').unwrap();
+                self.call_opaque_type_unbound(owner, method, args)
             }
             // PEP 585: `__class_getitem__` classmethods on built-in collection
             // types.  Sentinel names follow the pattern
@@ -623,6 +857,7 @@ impl Interpreter {
                             | "mappingproxy"
                             | "range"
                             | "slice"
+                            | "memoryview"
                     )
                 }) =>
             {
@@ -649,6 +884,7 @@ impl Interpreter {
                         | ("bytes", "__bytes__")
                         | ("range", "__reversed__" | "__reduce__")
                         | ("slice", "__reduce__")
+                        | ("memoryview", "__enter__" | "__exit__")
                         // Issue #2760: `__getnewargs__` is a method_descriptor on
                         // every numeric/immutable-sequence primitive, so its
                         // receiver-guard uses the "doesn't apply to" wording.
@@ -761,6 +997,11 @@ impl Interpreter {
                     ("range", ValueKind::Range { .. } | ValueKind::BigRange { .. }) => true,
                     ("slice", ValueKind::BuiltinObject { ops, .. })
                         if pyrust_builtins::slice::is_slice_ops(ops) =>
+                    {
+                        true
+                    }
+                    ("memoryview", ValueKind::BuiltinObject { ops, .. })
+                        if pyrust_builtins::memoryview::is_memoryview_ops(ops) =>
                     {
                         true
                     }
@@ -994,6 +1235,9 @@ impl Interpreter {
                             }
                             return self.eval_object_reduce(&self_val, None);
                         }
+                        self.call_builtin_object_bound_method(&self_val, method, &mut pos, &kw)
+                    }
+                    "memoryview" => {
                         self.call_builtin_object_bound_method(&self_val, method, &mut pos, &kw)
                     }
                     _ => unreachable!("guard matched type_name above"),

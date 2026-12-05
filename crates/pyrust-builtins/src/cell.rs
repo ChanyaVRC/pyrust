@@ -22,6 +22,20 @@ pub struct CellOps;
 pub const CELL_OPS: &CellOps = &CellOps;
 pub const TYPE_NAME: &str = "cell";
 
+/// CPython 3.12.3 `types.CellType` class-level `getset_descriptor`.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] =
+    &[crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Cell,
+        "cell_contents",
+        None,
+    )];
+
+/// Returns `true` if `ops` is `CellOps`.
+#[inline]
+pub fn is_cell_ops(ops: &dyn pyrust_core::BuiltinTypeOps) -> bool {
+    pyrust_core::builtin_ops_is::<CellOps>(ops)
+}
+
 impl BuiltinTypeOps for CellOps {
     fn type_name(&self) -> &'static str {
         TYPE_NAME
@@ -154,6 +168,13 @@ pub fn is_cell(value: &Value) -> bool {
         value.kind(),
         ValueKind::BuiltinObject { ops, .. } if pyrust_core::builtin_ops_is::<CellOps>(ops)
     )
+}
+
+/// Extract the optional contents of two `cell` objects for rich comparison.
+pub fn cell_contents_pair(a: &Value, b: &Value) -> Option<(Option<Value>, Option<Value>)> {
+    let slot_a = cell_slot(a)?;
+    let slot_b = cell_slot(b)?;
+    Some((slot_a.get(), slot_b.get()))
 }
 
 /// Read `cell.cell_contents`, raising `ValueError: Cell is empty` when unbound.

@@ -244,6 +244,11 @@ impl Interpreter {
         } else if let ValueKind::BuiltinObject { ops, state } = val.kind()
             && ops.is_iterator()
         {
+            if pyrust_builtins::coroutine_wrapper::is_coroutine_wrapper_ops(ops)
+                && let Some(coro) = pyrust_builtins::coroutine_wrapper::inner_coroutine(val)
+            {
+                return self.call_generator_method(coro, "send", vec![Value::none()]);
+            }
             Self::step_or_stop(ops.iter_next(state)?)
         } else {
             Err(pyrust_core::type_err!(

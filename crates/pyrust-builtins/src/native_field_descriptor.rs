@@ -38,6 +38,22 @@ pub enum NativeFieldDomain {
     Complex,
     /// Built-in exception classes (`BaseException` and subclasses).
     Exception,
+    /// `memoryview` (`obj`, `nbytes`, `readonly`, …).
+    MemoryView,
+    /// `types.CodeType` (`co_name`, `co_varnames`, …).
+    Code,
+    /// `types.FrameType` (`f_back`, `f_code`, `f_lineno`, …).
+    Frame,
+    /// `types.TracebackType` (`tb_frame`, `tb_lasti`, `tb_next`, `tb_lineno`).
+    Traceback,
+    /// `types.GeneratorType` (`gi_*`, `__name__`, `__qualname__`).
+    Generator,
+    /// `types.CoroutineType` (`cr_*`, `__name__`, `__qualname__`).
+    Coroutine,
+    /// `types.AsyncGeneratorType` (`ag_*`, `__name__`, `__qualname__`).
+    AsyncGenerator,
+    /// `types.CellType` (`cell_contents`).
+    Cell,
 }
 
 /// Static declaration of one native field for provider-owned class metadata.

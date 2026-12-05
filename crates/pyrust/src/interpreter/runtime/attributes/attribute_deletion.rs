@@ -320,22 +320,7 @@ impl Interpreter {
                 pyrust_builtins::cell::delete_cell_contents(&target)
             }
             ValueKind::BuiltinObject { .. } if pyrust_builtins::frame::is_frame(&target) => {
-                match name {
-                    "f_trace" => {
-                        pyrust_builtins::frame::set_trace(&target, Value::none());
-                        Ok(())
-                    }
-                    "f_trace_lines" | "f_trace_opcodes" => Err(pyrust_core::type_err!(
-                        "can't delete numeric/char attribute"
-                    )),
-                    "f_code" | "f_back" | "f_globals" | "f_locals" | "f_builtins" | "f_lasti" => {
-                        Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
-                    }
-                    _ => Err(pyrust_core::py_err!(
-                        "AttributeError",
-                        "'frame' object has no attribute '{name}'"
-                    )),
-                }
+                frame_native_field_store(self, &target, name, None)
             }
             _ => {
                 if let Some(result) = descriptor_type_field_store(self, &target, name, None) {

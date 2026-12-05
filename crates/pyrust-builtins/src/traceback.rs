@@ -14,10 +14,42 @@
 
 use std::any::Any;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, Value, builtin_ops_is};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, PyError, Result, Value, builtin_ops_is,
+};
 
 pub const TYPE_NAME: &str = "traceback";
 pub const TRACEBACK_OPS: &TracebackOps = &TracebackOps;
+
+/// CPython 3.12.3 `types.TracebackType` class-level member and getset descriptors.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Traceback,
+        "tb_frame",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::Traceback,
+        "tb_lasti",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Traceback,
+        "tb_next",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::Traceback,
+        "tb_lineno",
+        None,
+    ),
+];
+
+/// Returns `true` if `ops` is `TracebackOps`.
+#[inline]
+pub fn is_traceback_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    builtin_ops_is::<TracebackOps>(ops)
+}
 
 /// Backing state for one node in a traceback chain.
 pub struct TracebackState {
@@ -76,6 +108,10 @@ impl BuiltinTypeOps for TracebackOps {
         visitor.value(&s.next);
         GcTraverse::Complete
     }
+
+    fn has_method(&self, name: &str) -> bool {
+        name == "__dir__"
+    }
 }
 
 /// Construct a traceback node value.
@@ -104,6 +140,57 @@ pub fn traceback_node_with_col(
 /// Returns `true` if `value` is a traceback object.
 pub fn is_traceback(value: &Value) -> bool {
     matches!(value.kind(), pyrust_core::ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<TracebackOps>(ops))
+}
+
+/// Set `tb.tb_next = next`, validating type and cycle detection like CPython 3.12.3.
+pub fn set_next(tb: &Value, next: Value) -> Result<()> {
+    let pyrust_core::ValueKind::BuiltinObject {
+        ops,
+        state: tb_state,
+    } = tb.kind()
+    else {
+        return Err(PyError::named("TypeError", "expected traceback object"));
+    };
+    if !builtin_ops_is::<TracebackOps>(ops) {
+        return Err(PyError::named("TypeError", "expected traceback object"));
+    }
+    if !next.is_none() {
+        if !is_traceback(&next) {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "expected traceback object, got '{}'",
+                    pyrust_core::builtin_type_name(&next)
+                ),
+            ));
+        }
+        // Walk the proposed `next` chain to prevent creating a traceback loop.
+        let mut cur = next.clone();
+        loop {
+            let pyrust_core::ValueKind::BuiltinObject { ops, state } = cur.kind() else {
+                break;
+            };
+            if !builtin_ops_is::<TracebackOps>(ops) {
+                break;
+            }
+            if std::rc::Rc::ptr_eq(tb_state, state) {
+                return Err(PyError::named("ValueError", "traceback loop detected"));
+            }
+            let next_node = {
+                let borrow = state.borrow();
+                match borrow.downcast_ref::<TracebackState>() {
+                    Some(s) => s.next.clone(),
+                    None => break,
+                }
+            };
+            cur = next_node;
+        }
+    }
+    let mut borrow = tb_state.borrow_mut();
+    if let Some(s) = borrow.downcast_mut::<TracebackState>() {
+        s.next = next;
+    }
+    Ok(())
 }
 
 /// Read attribute `name` from any built-in object value (`frame`, `code`, …)

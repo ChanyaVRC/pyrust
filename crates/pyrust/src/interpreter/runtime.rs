@@ -415,9 +415,9 @@ mod type_objects {
         InstanceAttrs, Interpreter, MapIter, NativeIterFrame, NativeIteratorClass,
         ProviderIterator, PyClass, PyError, PyInstance, RangeIter, Rc, RefCell, Result,
         UserFunctionKind, Value, ValueKind, ZipIter, builtin_type_class_by_name,
-        function_type_singleton, generic_alias_class_singleton, install_native_class_getitem,
-        method_type_singleton, module_type_singleton, primitive_class_for_value,
-        type_class_singleton, value_type_name_str,
+        class_is_subclass_of, function_type_singleton, generic_alias_class_singleton,
+        install_native_class_getitem, method_type_singleton, module_type_singleton,
+        primitive_class_for_value, type_class_singleton, value_type_name_str,
     };
     include!("runtime/type_objects.rs");
 }
@@ -427,7 +427,8 @@ pub(crate) use type_objects::typing_class_singletons_initialized;
 pub(crate) use type_objects::{
     OpaqueTypeClass, builtin_iterator_type_of_class, builtin_iterator_type_singleton,
     for_each_materialized_builtin_iterator_type, for_each_materialized_opaque_type,
-    is_opaque_builtin_type_class, opaque_type_token, type_token_value, union_type_class_method,
+    is_opaque_builtin_type_class, opaque_type_new, opaque_type_token, type_token_value,
+    union_type_class_method,
 };
 pub(crate) use type_objects::{
     full_type_name_str, initialize_typevar_attr, is_paramspec_args_class, is_paramspec_class,

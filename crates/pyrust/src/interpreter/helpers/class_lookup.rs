@@ -677,7 +677,25 @@ pyrust_core::gil_local! {
                     attrs.insert(method.to_string(), Value::builtin_function(qualified));
                 }
             } else if kind == BuiltinTypeClass::MemoryView {
-                for method in ["__buffer__", "__release_buffer__"] {
+                for (dunder, flags) in builtin_methods::slot_dunder_table("memoryview") {
+                    if flags & builtin_methods::SLOT_ATTR == 0 {
+                        continue;
+                    }
+                    let qualified = registered_builtin_method_name("memoryview", dunder);
+                    attrs.insert(dunder.to_string(), Value::builtin_function(qualified));
+                }
+                for method in [
+                    "__buffer__",
+                    "__release_buffer__",
+                    "release",
+                    "tobytes",
+                    "hex",
+                    "tolist",
+                    "cast",
+                    "toreadonly",
+                    "__enter__",
+                    "__exit__",
+                ] {
                     let qualified = registered_builtin_method_name(name, method);
                     attrs.insert(method.to_string(), Value::builtin_function(qualified));
                 }
@@ -738,6 +756,28 @@ pyrust_core::gil_local! {
             }
             if kind.is_descriptor_type() {
                 install_descriptor_type_fields(kind, &cls);
+            } else if kind == BuiltinTypeClass::MemoryView {
+                use pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain;
+                let fields: Vec<(&'static str, Value)> = pyrust_builtins::memoryview::NATIVE_FIELDS
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.attr_name,
+                            native_field_descriptor_in_domain(
+                                field.kind,
+                                field.domain,
+                                field.attr_name,
+                                "memoryview",
+                                &cls,
+                                field.doc,
+                            ),
+                        )
+                    })
+                    .collect();
+                let mut borrowed = cls.borrow_mut();
+                for (attr, descriptor) in fields {
+                    borrowed.attrs.insert(attr.to_string(), descriptor);
+                }
             } else if kind == BuiltinTypeClass::Slice {
                 use pyrust_builtins::native_field_descriptor::{
                     NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,

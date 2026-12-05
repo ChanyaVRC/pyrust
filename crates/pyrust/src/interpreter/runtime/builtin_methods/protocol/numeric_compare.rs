@@ -27,6 +27,33 @@ impl Interpreter {
             };
             return self.eval_binary(receiver, op, other);
         }
+        if pyrust_builtins::memoryview::is_memoryview(&receiver) {
+            let is_eq = match method {
+                "__eq__" => true,
+                "__ne__" => false,
+                _ => return Ok(Value::not_implemented()),
+            };
+            let is_bytes_like = matches!(other.kind(), ValueKind::Bytes(_))
+                || pyrust_builtins::memoryview::is_memoryview(&other)
+                || pyrust_builtins::bytearray::as_bytearray_rc(&other).is_some();
+            if is_bytes_like {
+                let eq = self.values_user_eq(&receiver, &other)?;
+                return Ok(Value::bool_(if is_eq { eq } else { !eq }));
+            }
+            if matches!(other.kind(), ValueKind::PyInstance(_))
+                && !pyrust_builtins::memoryview::is_released(&receiver)
+                && let Ok(other_mv) = crate::interpreter::acquire_buffer_view(
+                    self,
+                    &other,
+                    crate::interpreter::BUF_FULL_RO,
+                )
+            {
+                let eq = receiver == other_mv;
+                let _ = crate::interpreter::release_memoryview_with_interp(self, &other_mv);
+                return Ok(Value::bool_(if is_eq { eq } else { !eq }));
+            }
+            return Ok(Value::not_implemented());
+        }
         match pyrust_builtins::dict_views::view_kind(&receiver) {
             Some(pyrust_builtins::dict_views::DictViewKind::Values) => {
                 return Ok(match method {
