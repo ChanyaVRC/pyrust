@@ -293,6 +293,8 @@ pub(super) fn post_load_os_module(
 
     // 3. Publish CPython 3.12.3 `os.__all__` filtered to attributes present on `os`.
     let os_all = build_os_all(mod_rc);
-    mod_rc.borrow_mut().insert_attr("__all__".to_string(), os_all);
+    mod_rc
+        .borrow_mut()
+        .insert_attr("__all__".to_string(), os_all);
     Ok(())
 }
