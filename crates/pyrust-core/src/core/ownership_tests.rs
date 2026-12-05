@@ -203,3 +203,572 @@ fn builtin_ops_identity_is_concrete_type_based() {
     assert!(!crate::builtin_ops_is::<FirstTestOps>(second));
     assert!(crate::builtin_ops_is::<SecondTestOps>(second));
 }
+
+// ── GC tracking registry (U14b, #3874) ──────────────────────────────────────
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Run `body` on a fresh OS thread, which owns a fresh home `HotTlsState` and
+/// therefore an empty GC registry.
+fn on_fresh_registry(body: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(body)
+        .join()
+        .expect("gc registry test thread panicked");
+}
+
+fn payload_addr(value: &crate::Value) -> usize {
+    crate::gc_value_payload_addr(value).expect("a GC-trackable value")
+}
+
+fn finalizable_class() -> Rc<RefCell<crate::PyClass>> {
+    let mut attrs = indexmap::IndexMap::new();
+    attrs.insert("__del__".to_string(), crate::Value::none());
+    Rc::new(RefCell::new(crate::PyClass::new(
+        "Finalizable",
+        "Finalizable",
+        None,
+        attrs,
+    )))
+}
+
+fn tracked_instance(class: &Rc<RefCell<crate::PyClass>>) -> Rc<RefCell<crate::PyInstance>> {
+    let instance = Rc::new(RefCell::new(crate::PyInstance {
+        class: Rc::clone(class),
+        attrs: crate::InstanceAttrs::new(),
+    }));
+    crate::gc_track(&instance);
+    instance
+}
+
+#[test]
+fn gc_tracked_payload_footprints_are_pinned() {
+    use std::mem::size_of;
+    // The link is 4 bytes: it fits in existing padding wherever possible.
+    assert_eq!(size_of::<crate::GcLink>(), 4);
+    // `dict_ref` became a `Value` with an unset sentinel (16 -> 8 B), which
+    // makes room for the link without growing instances.
+    assert_eq!(
+        size_of::<crate::InstanceAttrs>(),
+        48,
+        "InstanceAttrs must stay at 48 B"
+    );
+    // The one deliberate growth: `RefCell<Vec>` + `obj_id` had no padding.
+    assert_eq!(size_of::<crate::ListInner>(), 48);
+    // The link sits in the tail padding next to the dict's flag fields.
+    assert_eq!(size_of::<crate::PyDict>(), 120);
+    // The link sits in the `repr(C)` padding after the two flag bytes.
+    assert_eq!(size_of::<crate::GeneratorCell>(), 56);
+}
+
+#[test]
+fn gc_tracked_bodies_are_not_moved_out_of_their_payloads() {
+    // A tracked `PyDict` / `InstanceAttrs` lives inside a `RefCell` payload
+    // and its link is validated against the payload's address. Moving such a
+    // body out (`mem::take(&mut *rc.borrow_mut())`, `Rc::try_unwrap`) and
+    // dropping it elsewhere would strand the registry entry, so every such
+    // site must be reviewed and listed here: it either moves something that is
+    // never tracked, or re-tracks the destination (which re-points the entry).
+    const ALLOWED: &[(&str, &str)] = &[
+        // Vec<Value> queue of pending finalizers.
+        (
+            "pyrust-core/src/core/finalizer_support.rs",
+            "mem::take(&mut*q.borrow_mut())",
+        ),
+        // Instance revival: re-tracks the revived payload (re-points entry).
+        (
+            "pyrust-core/src/core/finalizer_support.rs",
+            "mem::take(&mutinstance.attrs)",
+        ),
+        // Test: the moved dict body is re-tracked by `Value::dict`.
+        (
+            "pyrust-core/src/core/tests/containers.rs",
+            "mem::take(&mut*source_rc.borrow_mut())",
+        ),
+        // Deliberate move in the link-validation test below.
+        (
+            "pyrust-core/src/core/ownership_tests.rs",
+            "mem::take(&mut*source_rc.borrow_mut())",
+        ),
+        // `ModuleAttrs` (an IndexMap), not `InstanceAttrs`.
+        (
+            "pyrust-core/src/core/instance_attrs/module.rs",
+            "mem::take(&mutself.attrs)",
+        ),
+        // JSON encoder recursion slot.
+        (
+            "pyrust/src/builtin_modules/bodies/json/encode.rs",
+            "mem::replace(&mut*slot.borrow_mut(),Slot::Running)",
+        ),
+        // Deferred weakref-iteration guard queue.
+        (
+            "pyrust/src/builtin_modules/bodies/weakref/iteration.rs",
+            "mem::take(&mut*queue.borrow_mut())",
+        ),
+        // LZMA compressor output buffer.
+        (
+            "pyrust/src/builtin_modules/bodies/_lzma/compressor.rs",
+            "mem::take(&mut*self.0.borrow_mut())",
+        ),
+        // Optimizer code prototypes.
+        (
+            "pyrust/src/optimizer/tests/for_loop_rotation.rs",
+            "Rc::try_unwrap(proto)",
+        ),
+        (
+            "pyrust/src/optimizer/pipeline/driver.rs",
+            "Rc::try_unwrap(proto.code)",
+        ),
+        // Native-module state box.
+        (
+            "pyrust/src/builtin_modules/macros.rs",
+            "Rc::try_unwrap(state)",
+        ),
+    ];
+
+    fn call_text(source: &str, start: usize) -> &str {
+        let mut depth = 0usize;
+        for (offset, ch) in source[start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[start..=start + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &source[start..]
+    }
+
+    fn is_hazard(call: &str) -> bool {
+        if call.starts_with("Rc::") {
+            return true;
+        }
+        let args = &call[call.find('(').map_or(0, |i| i + 1)..];
+        let first = args.split(',').next().unwrap_or("");
+        (first.starts_with("&mut*") && first.contains(".borrow_mut()"))
+            || first.trim_end_matches(')').ends_with(".attrs")
+    }
+
+    fn visit(dir: &std::path::Path, crates: &std::path::Path, hits: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("read source directory") {
+            let path = entry.expect("read source entry").path();
+            if path.is_dir() {
+                visit(&path, crates, hits);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read Rust source");
+            // Drop comment lines and all whitespace so formatting cannot hide
+            // a call split over several lines.
+            let compact: String = source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::chars)
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            let relative = path
+                .strip_prefix(crates)
+                .expect("path under crates/")
+                .to_string_lossy()
+                .replace('\\', "/");
+            for needle in [
+                "mem::take(",
+                "mem::replace(",
+                "mem::swap(",
+                "Rc::try_unwrap(",
+                "Rc::into_inner(",
+                "Rc::unwrap_or_clone(",
+            ] {
+                for (start, _) in compact.match_indices(needle) {
+                    // A needle inside a string literal (this test's own
+                    // tables) is not a call.
+                    if compact[..start].ends_with('"') {
+                        continue;
+                    }
+                    let call = call_text(&compact, start);
+                    if is_hazard(call) {
+                        hits.push((relative.clone(), call.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/ directory");
+    let mut hits = Vec::new();
+    for krate in std::fs::read_dir(crates).expect("read crates/") {
+        let src = krate.expect("read crate entry").path().join("src");
+        if src.is_dir() {
+            visit(&src, crates, &mut hits);
+        }
+    }
+
+    for (file, call) in &hits {
+        assert!(
+            ALLOWED
+                .iter()
+                .any(|(allowed_file, allowed_call)| file == allowed_file && call == allowed_call),
+            "{file}: `{call}` may move a GC-tracked body out of its payload; untrack it first \
+             or re-track the destination, then add the site to this allowlist"
+        );
+    }
+    for (allowed_file, allowed_call) in ALLOWED {
+        assert!(
+            hits.iter()
+                .any(|(file, call)| file == allowed_file && call == allowed_call),
+            "stale allowlist entry {allowed_file}: `{allowed_call}`"
+        );
+    }
+}
+
+#[test]
+fn gc_track_untrack_lifecycle_leaves_no_entries() {
+    on_fresh_registry(|| {
+        use crate::{Value, gc_tracked_count, gc_young_count};
+        assert_eq!(gc_tracked_count(), 0);
+        assert_eq!(gc_young_count(), 0);
+
+        let list = Value::list(vec![Value::int(1)]);
+        let dict = Value::dict(crate::PyDict::default());
+        let set = Value::set(crate::PySet::default());
+        let class = finalizable_class();
+        let instance = Value::py_instance(tracked_instance(&class));
+        assert_eq!(gc_tracked_count(), 4);
+        assert_eq!(gc_young_count(), 4);
+        assert_eq!(
+            crate::gc_generation_payload_addrs(0),
+            vec![
+                payload_addr(&list),
+                payload_addr(&dict),
+                payload_addr(&set),
+                payload_addr(&instance),
+            ],
+            "new objects are appended to generation 0 in allocation order"
+        );
+
+        // Sharing a payload never registers it twice.
+        let aliases = [list.clone(), dict.clone(), set.clone(), instance.clone()];
+        assert_eq!(gc_tracked_count(), 4);
+        drop(aliases);
+        assert_eq!(gc_tracked_count(), 4);
+
+        // Untracked kinds stay out of the registry.
+        let tuple = Value::tuple(vec![Value::int(1)]);
+        let text = Value::string("not tracked");
+        assert_eq!(gc_tracked_count(), 4);
+        drop((tuple, text));
+
+        drop(list);
+        drop(dict);
+        drop(set);
+        drop(instance);
+        assert_eq!(gc_tracked_count(), 0);
+        assert_eq!(gc_young_count(), 0);
+        assert_eq!(crate::gc_registry::gc_invalid_link_count(), 0);
+        assert!(!crate::gc_registry_poisoned());
+
+        // Freed slab entries are reused.
+        let again = Value::list(Vec::new());
+        assert_eq!(gc_tracked_count(), 1);
+        drop(again);
+        assert_eq!(gc_tracked_count(), 0);
+    });
+}
+
+#[test]
+fn gc_generations_follow_collect_freeze_and_unfreeze() {
+    on_fresh_registry(|| {
+        use crate::gc_registry::gc_link_generation;
+        use crate::{
+            GC_PERMANENT_GENERATION, Value, gc_freeze, gc_freeze_count, gc_generation_len,
+            gc_promote_survivors, gc_unfreeze, gc_young_count,
+        };
+        let generation_of = |value: &Value| {
+            let rc = value.get_dict_rc().expect("a dict");
+            gc_link_generation(&rc.borrow().gc)
+        };
+
+        let old = Value::dict(crate::PyDict::default());
+        assert_eq!(generation_of(&old), Some(0));
+        gc_promote_survivors(0);
+        assert_eq!(generation_of(&old), Some(1));
+        assert_eq!(gc_young_count(), 0);
+
+        let young = Value::dict(crate::PyDict::default());
+        assert_eq!(gc_young_count(), 1);
+        assert_eq!((gc_generation_len(0), gc_generation_len(1)), (1, 1));
+        gc_promote_survivors(1);
+        assert_eq!(generation_of(&old), Some(2));
+        assert_eq!(generation_of(&young), Some(2));
+        gc_promote_survivors(2);
+        assert_eq!(gc_generation_len(2), 2, "the oldest generation stays put");
+
+        // Freeing an old object still decrements the young count, floored at 0.
+        let extra = Value::dict(crate::PyDict::default());
+        assert_eq!(gc_young_count(), 1);
+        gc_promote_survivors(0);
+        drop(extra);
+        assert_eq!(gc_young_count(), 0);
+
+        let fresh = Value::dict(crate::PyDict::default());
+        gc_freeze();
+        assert_eq!(gc_young_count(), 0);
+        assert_eq!(gc_freeze_count(), 3);
+        assert_eq!(generation_of(&fresh), Some(GC_PERMANENT_GENERATION));
+        assert_eq!(
+            gc_generation_len(0) + gc_generation_len(1) + gc_generation_len(2),
+            0
+        );
+
+        drop(fresh);
+        assert_eq!(
+            gc_freeze_count(),
+            2,
+            "freeing a frozen object leaves the permanent generation"
+        );
+
+        gc_unfreeze();
+        assert_eq!(gc_freeze_count(), 0);
+        assert_eq!(generation_of(&old), Some(2));
+        assert_eq!(generation_of(&young), Some(2));
+        assert_eq!(crate::gc_registry::gc_invalid_link_count(), 0);
+    });
+}
+
+#[test]
+fn gc_dict_recycle_and_reuse_keep_a_single_entry() {
+    on_fresh_registry(|| {
+        use crate::{Value, gc_tracked_count};
+        let build = || {
+            Value::dict_presized_with(4, true, |dict| {
+                dict.insert(crate::PyKey::str_from("k"), Value::int(1));
+                Ok::<(), ()>(())
+            })
+            .expect("fill cannot fail")
+        };
+
+        let first = build();
+        let first_addr = payload_addr(&first);
+        assert_eq!(gc_tracked_count(), 1);
+        // The sole owner drops: the body is parked in the dict pool and must
+        // leave the registry, since it is no Python object any more.
+        drop(first);
+        assert_eq!(gc_tracked_count(), 0);
+
+        let second = build();
+        assert_eq!(
+            payload_addr(&second),
+            first_addr,
+            "the test relies on the body being recycled"
+        );
+        assert_eq!(gc_tracked_count(), 1);
+        assert_eq!(crate::gc_generation_payload_addrs(0), vec![first_addr]);
+        assert_eq!(crate::gc_registry::gc_invalid_link_count(), 0);
+        drop(second);
+        assert_eq!(gc_tracked_count(), 0);
+    });
+}
+
+#[test]
+fn gc_instance_revival_re_points_its_entry() {
+    on_fresh_registry(|| {
+        use crate::gc_registry::{gc_invalid_link_count, gc_link_generation};
+        use crate::{gc_promote_survivors, gc_tracked_count};
+        let class = finalizable_class();
+        crate::arm_finalizers();
+
+        let instance = tracked_instance(&class);
+        gc_promote_survivors(0);
+        assert_eq!(gc_link_generation(&instance.borrow().attrs.gc), Some(1));
+        let dying_addr = Rc::as_ptr(&instance) as usize;
+
+        // The last owner is a bare `Rc`: the allocation cannot be kept, so the
+        // state moves to a fresh allocation queued for `__del__`.
+        drop(instance);
+        let pending = crate::take_pending_finalizers();
+        assert_eq!(pending.len(), 1);
+        let revived = pending[0].as_py_instance_rc().expect("revived instance");
+        assert_ne!(Rc::as_ptr(revived) as usize, dying_addr);
+        assert_eq!(
+            gc_link_generation(&revived.borrow().attrs.gc),
+            Some(1),
+            "the entry follows the revived allocation and keeps its generation"
+        );
+        assert_eq!(gc_tracked_count(), 1);
+        assert_eq!(
+            crate::gc_generation_payload_addrs(1),
+            vec![Rc::as_ptr(revived) as usize]
+        );
+        assert_eq!(gc_invalid_link_count(), 0);
+
+        drop(pending);
+        assert_eq!(gc_tracked_count(), 0);
+        crate::disarm_finalizers();
+    });
+}
+
+#[test]
+fn gc_debug_link_validation_catches_a_moved_body() {
+    on_fresh_registry(|| {
+        use crate::gc_registry::gc_invalid_link_count;
+        use crate::{Value, gc_tracked_count};
+        let source = Value::dict(crate::PyDict::default());
+        let source_rc = Rc::clone(source.get_dict_rc().expect("a dict"));
+        assert_eq!(gc_invalid_link_count(), 0);
+
+        // Deliberately move the tracked body out of its payload.
+        let moved = std::mem::take(&mut *source_rc.borrow_mut());
+        assert_eq!(
+            gc_invalid_link_count(),
+            1,
+            "the entry no longer round-trips"
+        );
+
+        // Tracking the destination re-points the existing entry.
+        let destination = Value::dict(moved);
+        assert_eq!(gc_invalid_link_count(), 0);
+        assert_eq!(gc_tracked_count(), 1);
+        assert_eq!(
+            crate::gc_generation_payload_addrs(0),
+            vec![payload_addr(&destination)]
+        );
+        drop((source, source_rc));
+        assert_eq!(gc_tracked_count(), 1);
+        drop(destination);
+        assert_eq!(gc_tracked_count(), 0);
+        assert!(!crate::gc_registry_poisoned());
+    });
+}
+
+#[test]
+fn gc_registry_poisons_instead_of_unlinking_a_foreign_entry() {
+    on_fresh_registry(|| {
+        use crate::{Value, gc_generation_values};
+        let source = Value::dict(crate::PyDict::default());
+        let source_rc = Rc::clone(source.get_dict_rc().expect("a dict"));
+        let moved = std::mem::take(&mut *source_rc.borrow_mut());
+        // Dropping the moved body without re-tracking it: its link does not
+        // round-trip to the entry, which must not be unlinked blindly.
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(moved)));
+        assert_eq!(dropped.is_err(), cfg!(debug_assertions));
+        assert!(crate::gc_registry_poisoned());
+        assert!(
+            gc_generation_values(0).is_empty(),
+            "a poisoned registry no longer materializes entries"
+        );
+        // The stale entry is never dereferenced again; freeing the source is
+        // still safe.
+        drop((source, source_rc));
+    });
+}
+
+thread_local! {
+    // Initialized before the thread's home `HotTlsState`, so it is destroyed
+    // after the registry is gone.
+    static GC_TRACKED_VALUE_OUTLIVING_TLS: RefCell<Option<crate::Value>> =
+        const { RefCell::new(None) };
+}
+
+#[test]
+fn gc_tracked_values_outliving_the_registry_drop_safely() {
+    on_fresh_registry(|| {
+        GC_TRACKED_VALUE_OUTLIVING_TLS.with(|held| {
+            let dict = crate::Value::dict(crate::PyDict::default());
+            dict.dict_insert(crate::PyKey::Int(1), crate::Value::list(Vec::new()))
+                .expect("insert");
+            *held.borrow_mut() = Some(dict);
+        });
+        assert_eq!(crate::gc_tracked_count(), 2);
+        // Thread exit destroys the home TLS (and its registry) first; the
+        // held dict and list then untrack against no registry.
+    });
+}
+
+#[test]
+fn gc_untracks_from_a_worker_outside_the_gil_reach_the_owning_registry() {
+    on_fresh_registry(|| {
+        use crate::{Value, gc_generation_payload_addrs, gc_registry_poisoned, gc_tracked_count};
+
+        /// Values for the worker. Sound because the owning thread stays
+        /// blocked in `join` meanwhile, as a GIL holder hands off the GIL.
+        struct Parcel {
+            owner: std::sync::Arc<crate::HotTlsOwner>,
+            without_state: Option<Value>,
+            under_worker_home: Option<Value>,
+        }
+        unsafe impl Send for Parcel {}
+
+        let owner = crate::home_tls_owner();
+        let kept = Value::list(Vec::new());
+        let parcel = Parcel {
+            owner: std::sync::Arc::clone(&owner),
+            without_state: Some(Value::list(Vec::new())),
+            under_worker_home: Some(Value::dict(crate::PyDict::default())),
+        };
+        assert_eq!(gc_tracked_count(), 3);
+
+        std::thread::spawn(move || {
+            let mut parcel = parcel;
+            {
+                // The worker runs under the group's GIL once ...
+                // SAFETY: the owning thread is blocked in `join`.
+                let _gil = unsafe { crate::GilTlsGuard::enter(&parcel.owner) };
+            }
+            // ... then frees group objects after releasing it, as its
+            // thread-local destructors do at thread exit: first with no
+            // active state, then with a home state of its own.
+            drop(parcel.without_state.take());
+            let _ = crate::try_active_tls();
+            drop(parcel.under_worker_home.take());
+            assert!(
+                !gc_registry_poisoned(),
+                "the worker's own registry is intact"
+            );
+        })
+        .join()
+        .expect("worker thread panicked");
+
+        assert!(!gc_registry_poisoned());
+        assert_eq!(gc_tracked_count(), 1, "both remote untracks were applied");
+        assert_eq!(gc_generation_payload_addrs(0), vec![payload_addr(&kept)]);
+        assert_eq!(crate::gc_registry::gc_invalid_link_count(), 0);
+        assert_eq!(crate::gc_young_count(), 1);
+    });
+}
+
+#[test]
+fn gc_registries_of_different_threads_are_isolated() {
+    use std::sync::{Arc, Barrier};
+    let barrier = Arc::new(Barrier::new(2));
+    let workers: Vec<_> = [3usize, 5]
+        .into_iter()
+        .map(|count| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let values: Vec<_> = (0..count).map(|_| crate::Value::list(Vec::new())).collect();
+                // Both threads hold their objects while counting.
+                barrier.wait();
+                let while_both_live = crate::gc_tracked_count();
+                barrier.wait();
+                drop(values);
+                (count, while_both_live, crate::gc_tracked_count())
+            })
+        })
+        .collect();
+    for worker in workers {
+        let (count, while_both_live, after) = worker.join().expect("worker thread panicked");
+        assert_eq!(
+            while_both_live, count,
+            "each thread sees only its own objects"
+        );
+        assert_eq!(after, 0);
+    }
+}

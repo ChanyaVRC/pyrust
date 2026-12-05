@@ -86,6 +86,7 @@ fn function_from_layout(
         closure_cells,
         is_memo_pure: false,
         iterable_coroutine: std::cell::Cell::new(false),
+        gc: pyrust_core::GcLink::new(),
         precompiled_code,
         wrapped_func: None,
     }

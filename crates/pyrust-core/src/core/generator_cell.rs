@@ -68,6 +68,11 @@ pub struct GeneratorCell {
     /// protocol (`types.coroutine`).  Fixed when the activation is created,
     /// just like `kind`, so it remains readable while the frame is running.
     iterable_coroutine: bool,
+    /// GC registry back-link (U14b), in the `repr(C)` padding after the two
+    /// flag bytes so the allocation does not grow. Only Python frames
+    /// (`Value::generator_frame`) are tracked; built-in iterators stay
+    /// untracked.
+    gc: GcLink,
     /// `None` for built-in iterators, which expose no `__name__`.
     /// Shared with `GeneratorFrame` so the never-awaited coroutine warning
     /// observes runtime `__qualname__` updates without borrowing the execution

@@ -25,6 +25,10 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use crate::cycle_guards::{EqGuard, ReprGuard};
 use crate::environment::{EnvRef, Environment, NameSet};
 use crate::errors::{PyError, Result};
+use crate::gc_registry::{
+    GC_PERMANENT_GENERATION, GcKind, GcLink, GcTracked, gc_generation_payloads, gc_track,
+    gc_untrack,
+};
 use crate::gc_traverse::{GcNodeRef, GcTraverse, GcVisitor};
 use crate::numeric_ops::bigint_float_eq;
 use crate::object_identity::{ObjectIdentity, next_obj_id};
@@ -53,6 +57,7 @@ include!("value_containers.rs");
 include!("value_conversion.rs");
 include!("value_lifecycle.rs");
 include!("gc_edges.rs");
+include!("gc_links.rs");
 include!("value_equality.rs");
 include!("value_helpers.rs");
 include!("weak_value_cache.rs");

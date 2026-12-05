@@ -280,6 +280,7 @@ mod weak_value_cache_tests {
             closure_cells: smallvec::SmallVec::new(),
             is_memo_pure: false,
             iterable_coroutine: std::cell::Cell::new(false),
+            gc: crate::GcLink::new(),
             precompiled_code: None,
             wrapped_func: None,
         })

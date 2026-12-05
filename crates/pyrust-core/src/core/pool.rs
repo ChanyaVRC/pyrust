@@ -43,6 +43,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::gc_registry::gc_untrack;
 use crate::object_model::{PyDict, STR_SLICE_LAYOUT_SIZE, opaque_layout};
 
 pub(crate) type FreeListState = (*mut u8, usize);
@@ -287,7 +288,12 @@ pub(crate) unsafe fn pool_opaque_dealloc(ptr: *mut u8) {
 /// here, with no pool borrow held, so a re-entrant drop can recycle freely.
 pub(crate) fn pool_dict_recycle(body: Rc<RefCell<PyDict>>) {
     let reusable = match body.try_borrow_mut() {
-        Ok(mut dict) => dict.reset_for_recycle(),
+        Ok(mut dict) => {
+            // A parked body is no Python object: leave the GC registry now
+            // (U14b). `Value::dict_presized_with` tracks it again once reused.
+            gc_untrack(&dict.gc);
+            dict.reset_for_recycle()
+        }
         Err(_) => false,
     };
     if !reusable {

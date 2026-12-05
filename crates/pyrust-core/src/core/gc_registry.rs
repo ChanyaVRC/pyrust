@@ -1,0 +1,743 @@
+//! Side-slab generational tracking registry for the cyclic garbage collector
+//! (U14b).
+//!
+//! CPython threads every GC-tracked object onto one of four doubly-linked
+//! generation lists through a `PyGC_Head` prefix. PyRust keeps those lists
+//! **out of line**: a per-interpreter-group slab of fixed-size [`GcEntry`]
+//! records (inline in [`HotTlsState`](crate::HotTlsState)), and one immutable
+//! 4-byte [`GcLink`] back-link inside each tracked container payload.
+//!
+//! # Invariants
+//!
+//! - **One entry per tracked payload.** A tracked payload's link holds the
+//!   slab index of its entry; the entry records the payload's `Rc` address
+//!   and the link's byte offset inside it, so `entry.addr + entry.link_off`
+//!   is the address of the link that owns the entry. Untracking checks that
+//!   round trip, so a link that moved (or belongs to another registry) never
+//!   unlinks someone else's entry.
+//! - **Untrack before free.** Every trackable payload untracks from its own
+//!   `Drop` (or when it is parked for reuse), before any of its fields are
+//!   released. No Python code can run between a payload's last strong
+//!   reference going away and its untrack, so every entry observed by Python
+//!   (`gc.get_objects`) points at a live allocation.
+//! - **No strong or weak references.** The registry holds only addresses, so
+//!   `Rc::get_mut` (`Value::dict_presized_with`) and the dict-body recycle
+//!   (`Rc::weak_count == 0`, #3589) keep working, and memory is freed at once.
+//! - **Moves re-point.** A tracked body moved out of its payload
+//!   (`mem::take(&mut *rc.borrow_mut())`, instance revival) carries its link
+//!   with it; tracking the payload it moves into re-points the existing entry
+//!   in place. `ownership_tests.rs` keeps the set of such move sites closed.
+//! - **Fail-safe on corruption.** A link whose entry does not point back at it
+//!   poisons the registry: `gc.get_objects()` then stops materializing entries
+//!   (debug builds also assert).
+//! - **Untracks from outside the GIL are routed, not lost.** A worker thread's
+//!   OS thread-locals can still hold objects of its interpreter group when the
+//!   thread exits, and they are freed there after the GIL is released, when
+//!   the thread's active state is its own home state (or none). Such an
+//!   untrack does not round-trip in the active registry; it is queued in the
+//!   [`GcRemoteInbox`] of the group the thread last held the GIL of, and that
+//!   registry unlinks the entry before it next walks its generations.
+//!
+//! Lists are circular through four sentinel entries (slab indices `0..4`:
+//! generations 0, 1, 2 and the permanent generation used by `gc.freeze()`),
+//! so link index `0` doubles as the "untracked" marker.
+
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::gil_tls::{peek_active_tls, try_active_tls};
+
+/// Link value of an untracked payload (slab index 0 is the gen-0 sentinel).
+const UNTRACKED: u32 = 0;
+
+/// Number of collectable generations (`gc.collect(0..=2)`).
+pub const GC_GENERATIONS: usize = 3;
+
+/// Index of the permanent generation (`gc.freeze()`), after the three
+/// collectable generations.
+pub const GC_PERMANENT_GENERATION: usize = 3;
+
+/// Sentinel heads: generations 0, 1, 2 and permanent.
+const SENTINELS: usize = 4;
+
+/// `GcEntry::kind` of a free slab entry.
+const FREE_KIND: u8 = u8::MAX;
+
+/// Back-link stored inside a trackable container payload.
+///
+/// `0` means untracked. The link is written when the payload is tracked and
+/// cleared when it is untracked; it is never shared between payloads:
+/// cloning a payload produces an untracked link, because the clone is a new
+/// object.
+#[repr(transparent)]
+pub struct GcLink(Cell<u32>);
+
+impl GcLink {
+    /// An untracked link.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        GcLink(Cell::new(UNTRACKED))
+    }
+
+    /// Whether the owning payload is registered in a generation list.
+    #[inline(always)]
+    pub fn is_tracked(&self) -> bool {
+        self.0.get() != UNTRACKED
+    }
+}
+
+impl Default for GcLink {
+    #[inline(always)]
+    fn default() -> Self {
+        GcLink::new()
+    }
+}
+
+impl Clone for GcLink {
+    /// A cloned payload is a distinct object: it starts untracked.
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        GcLink::new()
+    }
+}
+
+impl std::fmt::Debug for GcLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_tracked() {
+            f.write_str("GcLink(tracked)")
+        } else {
+            f.write_str("GcLink(untracked)")
+        }
+    }
+}
+
+/// Kind of payload an entry points at, used to materialize a `Value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GcKind {
+    List = 0,
+    Dict = 1,
+    Set = 2,
+    Instance = 3,
+    Function = 4,
+    Generator = 5,
+}
+
+impl GcKind {
+    #[inline]
+    fn from_u8(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0 => GcKind::List,
+            1 => GcKind::Dict,
+            2 => GcKind::Set,
+            3 => GcKind::Instance,
+            4 => GcKind::Function,
+            5 => GcKind::Generator,
+            _ => return None,
+        })
+    }
+}
+
+/// A container payload type that carries a [`GcLink`].
+///
+/// Implemented for the `Rc` payloads of `list` ([`ListInner`](crate::ListInner)),
+/// `dict` (`RefCell<PyDict>`), `set` ([`SetInner`](crate::SetInner)), instances
+/// (`RefCell<PyInstance>`, link inside `InstanceAttrs`), user functions and
+/// generator frames.
+pub trait GcTracked {
+    const KIND: GcKind;
+
+    /// The payload's link, or `None` if it cannot be reached right now (a
+    /// `RefCell` payload that is mutably borrowed is simply not tracked).
+    fn gc_link(&self) -> Option<&GcLink>;
+}
+
+/// One slab record: 24 bytes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GcEntry {
+    /// `Rc::as_ptr` of the tracked payload; `0` for sentinels and free entries.
+    addr: usize,
+    prev: u32,
+    /// Next entry in the generation list, or the next free entry.
+    next: u32,
+    /// Byte offset of the payload's [`GcLink`] from `addr`.
+    link_off: u16,
+    /// `GcKind as u8`, or [`FREE_KIND`].
+    kind: u8,
+    /// Generation index (`0..=3`).
+    generation: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<GcEntry>() == 24);
+
+impl GcEntry {
+    const fn sentinel(index: u32) -> Self {
+        GcEntry {
+            addr: 0,
+            prev: index,
+            next: index,
+            link_off: 0,
+            kind: FREE_KIND,
+            generation: index as u8,
+        }
+    }
+
+    const fn free(next: u32) -> Self {
+        GcEntry {
+            addr: 0,
+            prev: 0,
+            next,
+            link_off: 0,
+            kind: FREE_KIND,
+            generation: 0,
+        }
+    }
+}
+
+/// Untracks a registry received from threads that did not hold its GIL, as
+/// `(slab index, link address)` pairs. Shared (`Arc`) with every worker thread
+/// that ran under the registry's GIL, so a worker can queue into it from its
+/// thread-local destructors without touching the slab.
+pub(crate) struct GcRemoteInbox {
+    /// Set when `queue` may be non-empty; read without the lock.
+    pending: AtomicBool,
+    queue: Mutex<RemoteQueue>,
+}
+
+struct RemoteQueue {
+    /// Cleared when the owning registry is torn down: nothing will drain the
+    /// queue any more, so late arrivals are dropped instead of accumulating.
+    open: bool,
+    untracks: Vec<(u32, usize)>,
+}
+
+impl GcRemoteInbox {
+    fn new() -> Self {
+        GcRemoteInbox {
+            pending: AtomicBool::new(false),
+            queue: Mutex::new(RemoteQueue {
+                open: true,
+                untracks: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RemoteQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, index: u32, link_addr: usize) {
+        let mut queue = self.lock();
+        if queue.open {
+            queue.untracks.push((index, link_addr));
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self) -> Vec<(u32, usize)> {
+        if !self.pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut queue = self.lock();
+        self.pending.store(false, Ordering::Release);
+        std::mem::take(&mut queue.untracks)
+    }
+
+    fn close(&self) {
+        let mut queue = self.lock();
+        queue.open = false;
+        queue.untracks = Vec::new();
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    /// The inbox of the interpreter group whose GIL this OS thread last held
+    /// (set by `GilTlsGuard::enter`); `None` on threads that never entered
+    /// one. Lets an untrack that runs after the thread released the GIL
+    /// reach the registry that tracked the object.
+    static GIL_GROUP_INBOX: RefCell<Option<Arc<GcRemoteInbox>>> = const { RefCell::new(None) };
+}
+
+/// Remember that this OS thread now runs under `registry`'s GIL.
+#[inline]
+pub(crate) fn note_gil_group(registry: &GcRegistryHot) {
+    let _ = GIL_GROUP_INBOX.try_with(|group| {
+        if let Ok(mut group) = group.try_borrow_mut()
+            && !group
+                .as_ref()
+                .is_some_and(|inbox| Arc::ptr_eq(inbox, &registry.inbox))
+        {
+            *group = Some(Arc::clone(&registry.inbox));
+        }
+    });
+}
+
+/// Queue an untrack that does not belong to `active` (the registry active on
+/// this thread, if any) for the GIL group this thread last ran under.
+/// Returns `false` when there is no such group, or when it is `active`
+/// itself, i.e. the link is simply corrupt.
+#[cold]
+#[inline(never)]
+fn route_to_gil_group(active: Option<&GcRegistryHot>, index: u32, link_addr: usize) -> bool {
+    GIL_GROUP_INBOX
+        .try_with(|group| {
+            let Ok(group) = group.try_borrow() else {
+                return false;
+            };
+            let Some(inbox) = group.as_ref() else {
+                return false;
+            };
+            if active.is_some_and(|registry| Arc::ptr_eq(inbox, &registry.inbox)) {
+                return false;
+            }
+            inbox.push(index, link_addr);
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// The per-interpreter-group registry, inline in `HotTlsState`.
+pub struct GcRegistryHot {
+    /// Sentinels at `0..SENTINELS`, then live and free entries. Only touched
+    /// by the GIL holder; no reference into it escapes a registry method and
+    /// no registry method calls out to code that could re-enter it.
+    slab: UnsafeCell<Vec<GcEntry>>,
+    /// Head of the free list threaded through `GcEntry::next` (0 = empty).
+    free_head: Cell<u32>,
+    /// CPython's `generations[0].count`: tracked allocations minus
+    /// deallocations (floored at zero) since the last collection.
+    count0: Cell<u32>,
+    /// Mirror of `gc.set_threshold`'s first value (read by U14e).
+    threshold0: Cell<u32>,
+    /// Set once a link failed to round-trip to its entry: entries may then
+    /// be stale, so they are no longer materialized as `Value`s.
+    poisoned: Cell<bool>,
+    /// Untracks queued by threads that did not hold this registry's GIL.
+    inbox: Arc<GcRemoteInbox>,
+}
+
+impl GcRegistryHot {
+    pub(crate) fn new() -> Self {
+        let mut slab = Vec::with_capacity(64);
+        for index in 0..SENTINELS as u32 {
+            slab.push(GcEntry::sentinel(index));
+        }
+        GcRegistryHot {
+            slab: UnsafeCell::new(slab),
+            free_head: Cell::new(UNTRACKED),
+            count0: Cell::new(0),
+            threshold0: Cell::new(700),
+            poisoned: Cell::new(false),
+            inbox: Arc::new(GcRemoteInbox::new()),
+        }
+    }
+
+    /// The owning `HotTlsState` is being torn down: stop accepting remote
+    /// untracks, since nothing will drain them.
+    pub(crate) fn retire(&self) {
+        self.inbox.close();
+    }
+
+    /// Unlink the entries other threads untracked from outside the GIL.
+    /// Called before anything walks the generation lists, so no walk ever
+    /// reaches a payload that was freed elsewhere.
+    #[inline]
+    fn drain_remote_untracks(&self) {
+        if self.inbox.pending.load(Ordering::Acquire) {
+            self.drain_remote_untracks_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_remote_untracks_cold(&self) {
+        for (index, link_addr) in self.inbox.take() {
+            // SAFETY: GIL-confined; no other slab reference is live.
+            let slab = unsafe { self.slab() };
+            // Only an entry that still names that link is unlinked; anything
+            // else (a link of another registry) is ignored.
+            let owned = (index as usize) >= SENTINELS
+                && slab.get(index as usize).is_some_and(|entry| {
+                    entry.addr != 0 && entry.addr.wrapping_add(entry.link_off as usize) == link_addr
+                });
+            if owned {
+                self.unlink(index);
+            }
+        }
+    }
+
+    /// # Safety
+    /// The caller must not hold another reference into the slab and must not
+    /// call anything that re-enters the registry while using the result.
+    #[allow(clippy::mut_from_ref)]
+    #[inline(always)]
+    unsafe fn slab(&self) -> &mut Vec<GcEntry> {
+        unsafe { &mut *self.slab.get() }
+    }
+
+    #[inline]
+    fn track(&self, link: &GcLink, addr: usize, link_off: u16, kind: GcKind) {
+        let current = link.0.get();
+        if current != UNTRACKED {
+            self.retrack(link, current, addr, link_off, kind);
+            return;
+        }
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let free = self.free_head.get();
+        let index = if free != UNTRACKED {
+            self.free_head.set(slab[free as usize].next);
+            free
+        } else {
+            let Ok(index) = u32::try_from(slab.len()) else {
+                return;
+            };
+            slab.push(GcEntry::free(UNTRACKED));
+            index
+        };
+        let tail = slab[0].prev;
+        slab[index as usize] = GcEntry {
+            addr,
+            prev: tail,
+            next: 0,
+            link_off,
+            kind: kind as u8,
+            generation: 0,
+        };
+        slab[tail as usize].next = index;
+        slab[0].prev = index;
+        self.count0.set(self.count0.get().wrapping_add(1));
+        link.0.set(index);
+    }
+
+    /// `link` already names an entry: the tracked body was moved into a new
+    /// payload (dict body `mem::take`, instance revival). Re-point the entry
+    /// to the new location, keeping its generation and list position.
+    #[cold]
+    #[inline(never)]
+    fn retrack(&self, link: &GcLink, index: u32, addr: usize, link_off: u16, kind: GcKind) {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let link_addr = link as *const GcLink as usize;
+        match slab.get_mut(index as usize) {
+            Some(entry) if index as usize >= SENTINELS && entry.kind == kind as u8 => {
+                if entry.addr.wrapping_add(entry.link_off as usize) != link_addr {
+                    entry.addr = addr;
+                    entry.link_off = link_off;
+                }
+            }
+            _ => {
+                // The link names no entry of this registry: it came from
+                // another interpreter group, which the GIL model forbids.
+                self.poison("a tracked link was moved across registries");
+                link.0.set(UNTRACKED);
+                self.track(link, addr, link_off, kind);
+            }
+        }
+    }
+
+    #[inline]
+    fn untrack(&self, link: &GcLink, index: u32) {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let link_addr = link as *const GcLink as usize;
+        // Sentinels and free entries have `addr == 0`, so they never match.
+        let owned = slab.get(index as usize).is_some_and(|entry| {
+            entry.addr != 0 && entry.addr.wrapping_add(entry.link_off as usize) == link_addr
+        });
+        if owned {
+            self.unlink(index);
+        } else {
+            self.untrack_unowned(index, link_addr);
+        }
+    }
+
+    /// Remove live entry `index` from its generation list and free it.
+    #[inline]
+    fn unlink(&self, index: u32) {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let (prev, next) = (slab[index as usize].prev, slab[index as usize].next);
+        slab[prev as usize].next = next;
+        slab[next as usize].prev = prev;
+        slab[index as usize] = GcEntry::free(self.free_head.get());
+        self.free_head.set(index);
+        // CPython's `PyObject_GC_Del`: any deallocation decrements the young
+        // count while it is positive, whatever the object's generation.
+        self.count0.set(self.count0.get().saturating_sub(1));
+    }
+
+    /// The link names no entry of this registry: either the object belongs
+    /// to the GIL group this thread ran under and is freed after the thread
+    /// released the GIL (routed to that registry), or the link is corrupt.
+    #[cold]
+    #[inline(never)]
+    fn untrack_unowned(&self, index: u32, link_addr: usize) {
+        if !route_to_gil_group(Some(self), index, link_addr) {
+            self.poison("a tracking link does not round-trip to its entry");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poison(&self, reason: &str) {
+        self.poisoned.set(true);
+        debug_assert!(false, "gc registry invariant violated: {reason}");
+    }
+
+    /// Move every entry of generation `from` to the tail of `to`.
+    fn merge(&self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let first = slab[from].next;
+        if first as usize == from {
+            return;
+        }
+        let last = slab[from].prev;
+        let mut cursor = first;
+        while cursor as usize != from {
+            let entry = &mut slab[cursor as usize];
+            entry.generation = to as u8;
+            cursor = entry.next;
+        }
+        let to_tail = slab[to].prev;
+        slab[to_tail as usize].next = first;
+        slab[first as usize].prev = to_tail;
+        slab[last as usize].next = to as u32;
+        slab[to].prev = last;
+        slab[from].next = from as u32;
+        slab[from].prev = from as u32;
+    }
+
+    fn generation_len(&self, generation: usize) -> usize {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let mut len = 0;
+        let mut cursor = slab[generation].next;
+        while cursor as usize != generation {
+            len += 1;
+            cursor = slab[cursor as usize].next;
+        }
+        len
+    }
+
+    fn generation_payloads(&self, generation: usize, out: &mut Vec<(GcKind, usize)>) {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let mut cursor = slab[generation].next;
+        while cursor as usize != generation {
+            let entry = slab[cursor as usize];
+            if let Some(kind) = GcKind::from_u8(entry.kind) {
+                out.push((kind, entry.addr));
+            }
+            cursor = entry.next;
+        }
+    }
+
+    fn live_entries(&self) -> usize {
+        (0..=GC_PERMANENT_GENERATION)
+            .map(|generation| self.generation_len(generation))
+            .sum()
+    }
+
+    /// Generation of the entry `link` names, if it round-trips.
+    #[cfg(test)]
+    fn generation_of(&self, link: &GcLink) -> Option<usize> {
+        let index = link.0.get();
+        if index == UNTRACKED {
+            return None;
+        }
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let entry = slab.get(index as usize)?;
+        let link_addr = link as *const GcLink as usize;
+        (entry.addr != 0 && entry.addr.wrapping_add(entry.link_off as usize) == link_addr)
+            .then_some(entry.generation as usize)
+    }
+}
+
+// ── Payload-side API ──────────────────────────────────────────────────────────
+
+/// Register a freshly constructed payload at the tail of generation 0.
+///
+/// A link that is already tracked (a body moved into a new payload) has its
+/// entry re-pointed instead. Skipped silently during thread teardown.
+#[inline]
+pub fn gc_track<T: GcTracked>(rc: &Rc<T>) {
+    let Some(link) = (**rc).gc_link() else {
+        return;
+    };
+    let addr = Rc::as_ptr(rc) as usize;
+    let link_addr = link as *const GcLink as usize;
+    let Ok(link_off) = u16::try_from(link_addr.wrapping_sub(addr)) else {
+        return;
+    };
+    let Some(tls) = try_active_tls() else {
+        return;
+    };
+    tls.gc_registry.track(link, addr, link_off, T::KIND);
+}
+
+/// Unregister the payload owning `link`. Called from the payload's `Drop`
+/// and before a payload is parked for reuse; a no-op for untracked links.
+#[inline]
+pub(crate) fn gc_untrack(link: &GcLink) {
+    let index = link.0.get();
+    if index == UNTRACKED {
+        return;
+    }
+    link.0.set(UNTRACKED);
+    match peek_active_tls() {
+        Some(tls) => tls.gc_registry.untrack(link, index),
+        None => untrack_without_registry(link, index),
+    }
+}
+
+/// No state is active: either this thread's own registry is already torn
+/// down (nothing left to unlink), or this is a worker freeing an object of
+/// its GIL group after releasing the GIL (routed to that group).
+#[cold]
+#[inline(never)]
+fn untrack_without_registry(link: &GcLink, index: u32) {
+    route_to_gil_group(None, index, link as *const GcLink as usize);
+}
+
+/// The active registry, with remote untracks applied: the entry point of
+/// every collector-side operation that walks or reorders the generations.
+fn collector_registry() -> Option<&'static GcRegistryHot> {
+    let registry = &try_active_tls()?.gc_registry;
+    registry.drain_remote_untracks();
+    Some(registry)
+}
+
+/// Generation (`0..=3`) of the payload owning `link`, if it is tracked here.
+#[cfg(test)]
+pub(crate) fn gc_link_generation(link: &GcLink) -> Option<usize> {
+    let tls = try_active_tls()?;
+    tls.gc_registry.generation_of(link)
+}
+
+// ── Collector-side API (cold; called from the `gc` module) ───────────────────
+
+/// `gc.get_count()[0]`.
+pub fn gc_young_count() -> u32 {
+    collector_registry().map_or(0, |registry| registry.count0.get())
+}
+
+/// Mirror `gc.set_threshold(threshold0, ...)` into the hot registry.
+pub fn gc_set_threshold0(threshold0: i64) {
+    if let Some(tls) = try_active_tls() {
+        let clamped = threshold0.clamp(0, i64::from(u32::MAX)) as u32;
+        tls.gc_registry.threshold0.set(clamped);
+    }
+}
+
+/// The mirrored first threshold.
+pub fn gc_threshold0() -> u32 {
+    try_active_tls().map_or(700, |tls| tls.gc_registry.threshold0.get())
+}
+
+/// Bookkeeping of a collection of `generation` that freed nothing (U14b has
+/// no cycle detection yet): every survivor of generations `0..=generation`
+/// moves to the next older generation, as in CPython, and the young count
+/// is reset.
+pub fn gc_promote_survivors(generation: usize) {
+    let Some(registry) = collector_registry() else {
+        return;
+    };
+    let target = (generation + 1).min(GC_GENERATIONS - 1);
+    for younger in (0..=generation.min(GC_GENERATIONS - 1)).rev() {
+        registry.merge(younger, target);
+    }
+    registry.count0.set(0);
+}
+
+/// `gc.freeze()`: move every tracked object to the permanent generation and
+/// reset the young count.
+pub fn gc_freeze() {
+    let Some(registry) = collector_registry() else {
+        return;
+    };
+    for generation in 0..GC_GENERATIONS {
+        registry.merge(generation, GC_PERMANENT_GENERATION);
+    }
+    registry.count0.set(0);
+}
+
+/// `gc.unfreeze()`: move the permanent generation back into the oldest one.
+pub fn gc_unfreeze() {
+    if let Some(registry) = collector_registry() {
+        registry.merge(GC_PERMANENT_GENERATION, GC_GENERATIONS - 1);
+    }
+}
+
+/// Number of tracked objects in `generation` (`0..=3`; 3 is permanent).
+pub fn gc_generation_len(generation: usize) -> usize {
+    if generation > GC_PERMANENT_GENERATION {
+        return 0;
+    }
+    collector_registry().map_or(0, |registry| registry.generation_len(generation))
+}
+
+/// `gc.get_freeze_count()`.
+pub fn gc_freeze_count() -> usize {
+    gc_generation_len(GC_PERMANENT_GENERATION)
+}
+
+/// Total number of tracked objects across all generations.
+pub fn gc_tracked_count() -> usize {
+    collector_registry().map_or(0, GcRegistryHot::live_entries)
+}
+
+/// Whether a corrupted link was observed; entries are then not trusted.
+pub fn gc_registry_poisoned() -> bool {
+    try_active_tls().is_some_and(|tls| tls.gc_registry.poisoned.get())
+}
+
+/// Snapshot `(kind, payload address)` of every entry in `generation`.
+pub(crate) fn gc_generation_payloads(generation: usize) -> Vec<(GcKind, usize)> {
+    let mut out = Vec::new();
+    if generation > GC_PERMANENT_GENERATION {
+        return out;
+    }
+    if let Some(registry) = collector_registry() {
+        registry.generation_payloads(generation, &mut out);
+    }
+    out
+}
+
+/// Check that every live entry's link points back at it; returns the number
+/// of entries that do not. Reads each payload's link through its recorded
+/// address, so it is only meaningful while the registry is not poisoned
+/// (a stale entry would point at freed memory).
+#[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
+pub(crate) fn gc_invalid_link_count() -> usize {
+    let Some(registry) = collector_registry() else {
+        return 0;
+    };
+    // SAFETY: GIL-confined; the slab is only read here.
+    let slab = unsafe { registry.slab() };
+    let mut invalid = 0;
+    for generation in 0..=GC_PERMANENT_GENERATION {
+        let mut cursor = slab[generation].next;
+        while cursor as usize != generation {
+            let entry = slab[cursor as usize];
+            let link = entry.addr.wrapping_add(entry.link_off as usize) as *const GcLink;
+            // SAFETY: a registered payload stays allocated until its `Drop`
+            // untracks it, so its link is readable.
+            let stored = unsafe { (*link).0.get() };
+            if stored != cursor || entry.generation as usize != generation {
+                invalid += 1;
+            }
+            cursor = entry.next;
+        }
+    }
+    invalid
+}

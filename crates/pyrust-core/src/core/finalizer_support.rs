@@ -177,13 +177,20 @@ fn queue_finalizer_for_last_ref(rc: &Rc<RefCell<PyInstance>>) {
 fn instance_dropping(instance: &mut PyInstance) {
     if finalizers_armed() && !instance.attrs.is_finalized() && class_has_finalizer(&instance.class)
     {
+        // The attrs carry the instance's GC link with them (U14b): the entry
+        // still names this dying allocation until `gc_track` below re-points
+        // it to the revived one. Nothing runs in between.
         let mut attrs = std::mem::take(&mut instance.attrs);
         attrs.mark_finalized();
-        let revived = PyInstance {
+        let was_tracked = attrs.gc.is_tracked();
+        let revived = Rc::new(RefCell::new(PyInstance {
             class: Rc::clone(&instance.class),
             attrs,
-        };
-        push_pending_finalizer(Value::py_instance(Rc::new(RefCell::new(revived))));
+        }));
+        if was_tracked {
+            gc_track(&revived);
+        }
+        push_pending_finalizer(Value::py_instance(revived));
     }
     notify_object_dropped(instance as *const PyInstance as usize);
 }

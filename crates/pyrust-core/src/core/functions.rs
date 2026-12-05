@@ -227,6 +227,10 @@ pub struct UserFunction {
     /// the decorated function's `__code__`, so sibling closures compiled from
     /// the same prototype must remain ordinary generators.
     pub iterable_coroutine: std::cell::Cell<bool>,
+    /// GC registry back-link (U14b). Construct with `GcLink::new()`; the
+    /// interpreter tracks Python functions in `exec_make_function`, and the
+    /// weakref-notifying `Drop` in `weakref_support.rs` untracks them.
+    pub gc: GcLink,
     pub precompiled_code: Option<Rc<dyn Any>>,
     /// When `kind` is `StaticMethod` or `ClassMethod`, holds the original
     /// wrapped function `Rc` so that `sm.__func__` can return the exact same

@@ -184,6 +184,7 @@ fn make_test_function(
         closure_cells: closure_cells.into_iter().collect(),
         is_memo_pure: false,
         iterable_coroutine: Cell::new(false),
+        gc: crate::GcLink::new(),
         precompiled_code: None,
         wrapped_func: None,
     })
