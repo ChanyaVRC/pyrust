@@ -5,18 +5,20 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use pyrust_core::gil_local;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
+use crate::builtin_modules::mp_rt::worker_chan::{
+    WorkerKiller, WorkerProcess, WorkerStartError, worker_recv, worker_send,
+};
 use crate::builtin_modules::mp_rt::{
     SHUTDOWN_POLL_SLICE, call_pos, call_pos_kw, cpu_count_value, get_executable_path,
     parse_timeout, pickle_dumps, pickle_loads, raise_context_error,
@@ -28,11 +30,21 @@ use crate::interpreter::builtin_args::{
 use crate::interpreter::{ExpandedCallArg, Interpreter, current_thread_is_daemon_worker};
 use crate::value::{InstanceAttrs, PyDict, PyInstance, PyKey, PyModule, Value, ValueKind};
 
+/// Bootstrap run by every `Pool` worker subprocess (`pyrust -c ...`).
+///
+/// Frames travel over the private channel in `mp_rt::worker_chan`; the
+/// worker's stdout and stderr are the parent's, as in CPython.  Protocol:
+/// - first frame from the parent: `(sys_path, main_file, cwd, init_bytes,
+///   max_tasks)`;
+/// - the worker answers [`WORKER_READY`], or a pickled `(0, False, exc)` when
+///   importing the main module or running the initializer failed;
+/// - task frames `(task_id, fn, args, kwargs)` get `(task_id, ok, payload)`.
+///
+/// A lost channel (parent gone or pool terminated) ends the worker quietly,
+/// like CPython's worker loop on `EOFError`/`OSError`.
 const POOL_WORKER_BOOTSTRAP: &str = r#"
 import io, os, pickle, sys, types
 from multiprocessing.pool import _pool_worker_recv, _pool_worker_send
-
-sys.stdout = sys.stderr
 
 _mp_main_mod = None
 
@@ -53,9 +65,30 @@ def _dumps_reply(task_id, ok, payload):
             return pickle.dumps((task_id, False, TypeError(f"cannot pickle result of type {type(payload).__name__}")))
         return pickle.dumps((task_id, False, RuntimeError(f"{type(payload).__name__}: {payload}")))
 
-_cfg_bytes = _pool_worker_recv()
+def _recv():
+    try:
+        return _pool_worker_recv()
+    except OSError:
+        return None
+
+def _send(data):
+    try:
+        _pool_worker_send(data)
+        return True
+    except OSError:
+        return False
+
+def _finish(code):
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    sys.exit(code)
+
+_cfg_bytes = _recv()
 if _cfg_bytes is None:
-    sys.exit(0)
+    _finish(0)
 
 _sys_path, _main_file, _cwd, _init_bytes, _max_tasks = _loads(_cfg_bytes)
 if _cwd:
@@ -76,38 +109,45 @@ if _main_file and os.path.isfile(_main_file):
             _src = _f.read()
         exec(compile(_src, _main_file, "exec"), _mp_main_mod.__dict__)
     except BaseException as _exc:
-        _pool_worker_send(_dumps_reply(0, False, _exc))
-        sys.exit(1)
+        _send(_dumps_reply(0, False, _exc))
+        _finish(1)
 
 if _init_bytes is not None:
     try:
         _init_fn, _init_args = _loads(_init_bytes)
         _init_fn(*_init_args)
     except BaseException as _exc:
-        _pool_worker_send(_dumps_reply(0, False, _exc))
-        sys.exit(1)
+        _send(_dumps_reply(0, False, _exc))
+        _finish(1)
 
-_pool_worker_send(_dumps_reply(0, True, None))
+if not _send(b"READY"):
+    _finish(0)
 
 _done = 0
 while True:
-    _frame = _pool_worker_recv()
+    _frame = _recv()
     if _frame is None:
         break
     try:
         _tid, _fn, _args, _kwargs = _loads(_frame)
     except BaseException as _exc:
-        _pool_worker_send(_dumps_reply(0, False, _exc))
+        _send(_dumps_reply(0, False, _exc))
         break
     try:
-        _res = _fn(*_args, **_kwargs)
-        _pool_worker_send(_dumps_reply(_tid, True, _res))
+        _reply = _dumps_reply(_tid, True, _fn(*_args, **_kwargs))
     except BaseException as _exc:
-        _pool_worker_send(_dumps_reply(_tid, False, _exc))
+        _reply = _dumps_reply(_tid, False, _exc)
+    _exc = None
+    if not _send(_reply):
+        break
     _done += 1
     if _max_tasks is not None and _done >= _max_tasks:
         break
+_finish(0)
 "#;
+
+/// Reply a worker sends once its main module and initializer are ready.
+const WORKER_READY: &[u8] = b"READY";
 
 // ── AsyncResult / ApplyResult / MapResult ────────────────────────────────────
 
@@ -246,6 +286,9 @@ struct MpWorkQueue {
 enum MpDoneMsg {
     Reply(Vec<u8>),
     Error(u64, String),
+    /// A worker's pickled `(0, False, exc)` start-up failure, delivered to the
+    /// task that was waiting for that worker.
+    InitFailed(u64, Vec<u8>),
 }
 
 struct MpDoneQueue {
@@ -264,6 +307,106 @@ struct MpPoolShared {
     done_cvar: Condvar,
     io_handles: Mutex<Vec<JoinHandle<()>>>,
     terminated_flag: AtomicBool,
+    /// Killers for live workers, so `terminate()` can stop a running task and
+    /// wake the I/O thread blocked on it.  An entry is removed before its
+    /// worker is reaped (see [`WorkerKiller`]).
+    live_workers: Mutex<HashMap<u64, WorkerKiller>>,
+    next_worker_serial: AtomicU64,
+    /// First start-up failure (pickled `(0, False, exc)`): later tasks fail
+    /// with it instead of respawning workers that fail the same way.
+    init_failure: Mutex<Option<Vec<u8>>>,
+}
+
+impl MpPoolShared {
+    fn is_terminated(&self) -> bool {
+        self.terminated_flag.load(Ordering::Acquire)
+    }
+
+    fn mark_all_workers_done(&self) {
+        let mut d = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.all_workers_done = true;
+        self.done_cvar.notify_all();
+    }
+
+    /// `Pool.terminate()`: drop queued tasks and kill every worker, running
+    /// tasks included (their results stay unset, as in CPython).
+    fn terminate(&self) {
+        self.terminated_flag.store(true, Ordering::Release);
+        let no_workers = {
+            let mut w = self
+                .work_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            w.terminated = true;
+            w.closed = true;
+            w.pending.clear();
+            self.work_cvar.notify_all();
+            w.active_io_workers == 0
+        };
+        // The I/O threads blocked on running tasks wake up once their worker
+        // dies, then reap it.
+        let live = self
+            .live_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for killer in live.values() {
+            killer.terminate();
+        }
+        drop(live);
+        if no_workers {
+            self.mark_all_workers_done();
+        }
+    }
+
+    /// Wait (without the GIL) until every I/O thread has reaped its worker.
+    fn join_io_threads(&self, interp: &mut Interpreter) {
+        let handles: Vec<JoinHandle<()>> = std::mem::take(
+            &mut *self
+                .io_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !handles.is_empty() {
+            interp.release_gil_during(|| {
+                for jh in handles {
+                    let _ = jh.join();
+                }
+            });
+        }
+        self.mark_all_workers_done();
+    }
+}
+
+gil_local! {
+    /// Pools that may still own workers when the interpreter exits.
+    static LIVE_POOLS: RefCell<LivePools> = const { RefCell::new(LivePools { pools: Vec::new(), atexit_registered: false }) };
+}
+
+struct LivePools {
+    pools: Vec<Weak<MpPoolShared>>,
+    atexit_registered: bool,
+}
+
+/// Track `shared` so interpreter exit terminates its workers, as CPython's
+/// `multiprocessing.util._exit_function` does through the pool's finalizer.
+fn track_pool_for_exit(interp: &mut Interpreter, shared: &Arc<MpPoolShared>) -> Result<()> {
+    let needs_hook = LIVE_POOLS.with(|cell| {
+        let mut live = cell.borrow_mut();
+        live.pools.retain(|w| w.strong_count() > 0);
+        live.pools.push(Arc::downgrade(shared));
+        !std::mem::replace(&mut live.atexit_registered, true)
+    });
+    if needs_hook {
+        let atexit = interp.load_module("atexit")?;
+        let register = interp.get_attr(&atexit, "register")?;
+        let pool_mod = interp.load_module("multiprocessing.pool")?;
+        let hook = interp.get_attr(&pool_mod, "_terminate_pools_at_exit")?;
+        call_pos(interp, register, &[hook])?;
+    }
+    Ok(())
 }
 
 struct MpPoolPy {
@@ -282,86 +425,90 @@ struct PoolDispatcherState {
     py: Rc<RefCell<MpPoolPy>>,
 }
 
-fn write_pool_frame(stdin: &mut ChildStdin, data: &[u8]) -> std::io::Result<()> {
-    stdin.write_all(&(data.len() as u32).to_be_bytes())?;
-    stdin.write_all(data)?;
-    stdin.flush()
-}
-
-fn read_pool_frame(stdout: &mut ChildStdout) -> std::io::Result<Option<Vec<u8>>> {
-    let mut hdr = [0u8; 4];
-    match stdout.read_exact(&mut hdr) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u32::from_be_bytes(hdr) as usize;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        stdout.read_exact(&mut buf)?;
-    }
-    Ok(Some(buf))
-}
-
 struct LivePoolWorker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
+    proc: WorkerProcess,
+    serial: u64,
     tasks_handled: usize,
 }
 
+enum PoolWorkerStart {
+    Ready(LivePoolWorker),
+    /// The worker sent a pickled `(0, False, exc)` and exited.
+    InitFailed(Vec<u8>),
+    Failed(String),
+    /// The pool was terminated while the worker was starting.
+    Aborted,
+}
+
 impl LivePoolWorker {
-    fn spawn(shared: &MpPoolShared) -> std::result::Result<Self, String> {
-        let mut child = Command::new(&shared.exe_path)
-            .args(["-c", POOL_WORKER_BOOTSTRAP])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("failed to spawn pool worker: {e}"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "pool worker missing stdin".to_string())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "pool worker missing stdout".to_string())?;
-        write_pool_frame(&mut stdin, &shared.config_frame)
-            .map_err(|e| format!("failed to send pool worker config: {e}"))?;
-        match read_pool_frame(&mut stdout) {
-            Ok(Some(reply)) if !reply.is_empty() => {
-                if let Ok(Some(st)) = child.try_wait()
-                    && !st.success()
-                {
-                    return Err("pool worker failed during initialization".into());
-                }
-                Ok(Self {
-                    child,
-                    stdin,
-                    stdout,
-                    tasks_handled: 0,
-                })
+    fn start(shared: &MpPoolShared) -> PoolWorkerStart {
+        let abort = || shared.is_terminated();
+        let proc = match WorkerProcess::spawn(&shared.exe_path, POOL_WORKER_BOOTSTRAP, &abort) {
+            Ok(proc) => proc,
+            Err(WorkerStartError::Aborted) => return PoolWorkerStart::Aborted,
+            Err(WorkerStartError::Spawn(e)) => {
+                return PoolWorkerStart::Failed(format!("failed to spawn pool worker: {e}"));
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err("pool worker terminated during initialization".into())
+            Err(WorkerStartError::Died) => {
+                return PoolWorkerStart::Failed(
+                    "pool worker terminated during initialization".into(),
+                );
+            }
+        };
+        let serial = shared.next_worker_serial.fetch_add(1, Ordering::Relaxed);
+        let mut worker = Self {
+            proc,
+            serial,
+            tasks_handled: 0,
+        };
+        // Register before checking the flag: `terminate()` sets the flag
+        // first and then terminates every registered worker.
+        if let Ok(killer) = worker.proc.killer() {
+            shared
+                .live_workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(serial, killer);
+        }
+        if shared.is_terminated() {
+            worker.retire(shared, true);
+            return PoolWorkerStart::Aborted;
+        }
+        let reply = worker
+            .proc
+            .send(&shared.config_frame)
+            .and_then(|()| worker.proc.recv());
+        match reply {
+            Ok(Some(r)) if r == WORKER_READY => PoolWorkerStart::Ready(worker),
+            Ok(Some(r)) => {
+                // The worker exits on its own after reporting the failure.
+                worker.retire(shared, false);
+                PoolWorkerStart::InitFailed(r)
+            }
+            Ok(None) | Err(_) => {
+                worker.retire(shared, true);
+                if shared.is_terminated() {
+                    PoolWorkerStart::Aborted
+                } else {
+                    PoolWorkerStart::Failed("pool worker terminated during initialization".into())
+                }
             }
         }
     }
 
-    fn close(mut self) {
-        drop(self.stdin);
-        drop(self.stdout);
-        let _ = self.child.wait();
-    }
-
-    fn kill_now(mut self) {
-        drop(self.stdin);
-        drop(self.stdout);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Unregister the worker and either let it exit (`kill == false`) or
+    /// kill it.
+    fn retire(self, shared: &MpPoolShared, kill: bool) {
+        shared
+            .live_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.serial);
+        if kill {
+            self.proc.kill();
+        } else {
+            self.proc.close();
+        }
     }
 }
 
@@ -405,35 +552,57 @@ fn run_pool_io_worker(shared: Arc<MpPoolShared>) {
         };
 
         if live.is_none() {
-            match LivePoolWorker::spawn(&shared) {
-                Ok(w) => live = Some(w),
-                Err(reason) => {
+            let earlier_failure = shared
+                .init_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(reply) = earlier_failure {
+                push_pool_done(&shared, MpDoneMsg::InitFailed(task.task_id, reply));
+                continue;
+            }
+            match LivePoolWorker::start(&shared) {
+                PoolWorkerStart::Ready(w) => live = Some(w),
+                PoolWorkerStart::InitFailed(reply) => {
+                    *shared
+                        .init_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply.clone());
+                    push_pool_done(&shared, MpDoneMsg::InitFailed(task.task_id, reply));
+                    continue;
+                }
+                PoolWorkerStart::Failed(reason) => {
                     push_pool_done(&shared, MpDoneMsg::Error(task.task_id, reason));
                     continue;
                 }
+                PoolWorkerStart::Aborted => break,
             }
         }
 
-        let proc = live.as_mut().expect("pool worker initialized");
-        let io_res = (|| -> std::io::Result<Option<Vec<u8>>> {
-            write_pool_frame(&mut proc.stdin, &task.payload)?;
-            read_pool_frame(&mut proc.stdout)
-        })();
+        let worker = live.as_mut().expect("pool worker initialized");
+        let io_res = worker
+            .proc
+            .send(&task.payload)
+            .and_then(|()| worker.proc.recv());
 
         match io_res {
             Ok(Some(reply_bytes)) => {
-                proc.tasks_handled += 1;
+                worker.tasks_handled += 1;
+                let retire_now = shared
+                    .max_tasks_per_child
+                    .is_some_and(|lim| worker.tasks_handled >= lim);
                 push_pool_done(&shared, MpDoneMsg::Reply(reply_bytes));
-                if let Some(lim) = shared.max_tasks_per_child
-                    && proc.tasks_handled >= lim
-                    && let Some(old) = live.take()
-                {
-                    old.close();
+                if retire_now && let Some(old) = live.take() {
+                    old.retire(&shared, false);
                 }
             }
             Ok(None) | Err(_) => {
                 if let Some(old) = live.take() {
-                    old.kill_now();
+                    old.retire(&shared, true);
+                }
+                if shared.is_terminated() {
+                    // CPython leaves results of terminated tasks unset.
+                    break;
                 }
                 push_pool_done(
                     &shared,
@@ -447,11 +616,8 @@ fn run_pool_io_worker(shared: Arc<MpPoolShared>) {
     }
 
     if let Some(old) = live.take() {
-        if shared.terminated_flag.load(Ordering::Acquire) {
-            old.kill_now();
-        } else {
-            old.close();
-        }
+        let kill = shared.is_terminated();
+        old.retire(&shared, kill);
     }
 
     let all_done = {
@@ -580,6 +746,28 @@ fn run_pool_dispatcher(
                     deliver_to_sink(interp, sink, false, exc);
                 }
             }
+            MpDoneMsg::InitFailed(tid, bytes) => {
+                let Some(sink) = py.borrow_mut().sinks.remove(&tid) else {
+                    continue;
+                };
+                let remote =
+                    pickle_loads(interp, &bytes)
+                        .ok()
+                        .and_then(|reply| match reply.kind() {
+                            ValueKind::Tuple(items) if items.len() == 3 => Some(items[2].clone()),
+                            _ => None,
+                        });
+                let exc = match remote {
+                    Some(exc) => exc,
+                    None => interp
+                        .materialize_pyerror(PyError::named(
+                            "RuntimeError",
+                            "pool worker failed during initialization",
+                        ))
+                        .unwrap_or_else(|e| Value::string(e.to_string())),
+                };
+                deliver_to_sink(interp, sink, false, exc);
+            }
         }
     }
     Ok(())
@@ -623,6 +811,7 @@ fn ensure_pool_started(
         let start_fn = interp.get_attr(&th, "start")?;
         call_pos(interp, start_fn, &[])?;
         py.borrow_mut().dispatcher_thread = Some(th);
+        track_pool_for_exit(interp, shared)?;
     }
 
     let spawn_more = {
@@ -1024,40 +1213,42 @@ pyrust_module! {
     exception MaybeEncodingError;
     exception RemoteTraceback;
 
-    fn _pool_worker_recv() -> Result<Value> {
-        let res: std::io::Result<Option<Vec<u8>>> = _interp.release_gil_during(|| {
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            let mut hdr = [0u8; 4];
-            match lock.read_exact(&mut hdr) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(e),
-            }
-            let len = u32::from_be_bytes(hdr) as usize;
-            let mut buf = vec![0u8; len];
-            if len > 0 {
-                lock.read_exact(&mut buf)?;
-            }
-            Ok(Some(buf))
+    /// `atexit` hook: terminate pools that were never closed, so no worker
+    /// outlives the interpreter (CPython's `_exit_function` finalizers).
+    fn _terminate_pools_at_exit() -> Result<Value> {
+        let pools: Vec<Arc<MpPoolShared>> = LIVE_POOLS.with(|cell| {
+            let mut live = cell.borrow_mut();
+            let pools = live.pools.iter().filter_map(Weak::upgrade).collect();
+            live.pools.clear();
+            pools
         });
-        match res {
+        for shared in &pools {
+            if !shared.is_terminated() {
+                shared.terminate();
+            }
+        }
+        for shared in &pools {
+            shared.join_io_threads(_interp);
+        }
+        Ok(Value::none())
+    }
+
+    /// Worker side: next frame from the parent pool, or `None` once it closed
+    /// the channel.
+    fn _pool_worker_recv() -> Result<Value> {
+        match _interp.release_gil_during(worker_recv) {
             Ok(Some(b)) => Ok(Value::bytes(b)),
             Ok(None) => Ok(Value::none()),
             Err(e) => Err(PyError::from_io_error(&e, None)),
         }
     }
 
+    /// Worker side: send one frame to the parent pool.
     fn _pool_worker_send(data: PyBytesLike<'_>) -> Result<Value> {
         let payload = data.as_bytes().to_vec();
-        let res: std::io::Result<()> = _interp.release_gil_during(|| {
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            lock.write_all(&(payload.len() as u32).to_be_bytes())?;
-            lock.write_all(&payload)?;
-            lock.flush()
-        });
-        res.map_err(|e| PyError::from_io_error(&e, None))?;
+        _interp
+            .release_gil_during(|| worker_send(&payload))
+            .map_err(|e| PyError::from_io_error(&e, None))?;
         Ok(Value::none())
     }
 
@@ -1321,6 +1512,9 @@ pyrust_module! {
                         done_cvar: Condvar::new(),
                         io_handles: Mutex::new(Vec::new()),
                         terminated_flag: AtomicBool::new(false),
+                        live_workers: Mutex::new(HashMap::new()),
+                        next_worker_serial: AtomicU64::new(1),
+                        init_failure: Mutex::new(None),
                     }),
                     py: Rc::new(RefCell::new(MpPoolPy {
                         next_id: 0,
@@ -1586,28 +1780,7 @@ pyrust_module! {
         }
 
         fn terminate(#[state] st: &ProcessPoolState) -> Result<Value> {
-            st.shared.terminated_flag.store(true, Ordering::Release);
-            let no_workers = {
-                let mut w = st
-                    .shared
-                    .work_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                w.terminated = true;
-                w.closed = true;
-                w.pending.clear();
-                st.shared.work_cvar.notify_all();
-                w.active_io_workers == 0
-            };
-            if no_workers {
-                let mut d = st
-                    .shared
-                    .done_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                d.all_workers_done = true;
-                st.shared.done_cvar.notify_all();
-            }
+            st.shared.terminate();
             Ok(Value::none())
         }
 
@@ -1624,28 +1797,7 @@ pyrust_module! {
                     return Err(PyError::named("ValueError", "Pool is still running"));
                 }
             }
-            let handles: Vec<JoinHandle<()>> = {
-                let mut h = shared
-                    .io_handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *h)
-            };
-            if !handles.is_empty() {
-                _interp.release_gil_during(|| {
-                    for jh in handles {
-                        let _ = jh.join();
-                    }
-                });
-            }
-            {
-                let mut d = shared
-                    .done_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                d.all_workers_done = true;
-                shared.done_cvar.notify_all();
-            }
+            shared.join_io_threads(_interp);
             let disp = py.borrow_mut().dispatcher_thread.take();
             if let Some(th) = disp {
                 let join_fn = _interp.get_attr(&th, "join")?;

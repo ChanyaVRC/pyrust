@@ -19,6 +19,8 @@
 //!   `ShareableList`, `Value`, and `Array`.
 //! - [`proc`]: Cross-platform `'spawn'` subprocess runner (matching CPython's
 //!   `__mp_main__` guard semantics) and `#[cfg(unix)]` `'fork'` runner.
+//! - [`worker_chan`]: Authenticated loopback channel between a process pool
+//!   (`multiprocessing.Pool`, `ProcessPoolExecutor`) and its workers.
 
 pub(crate) mod broker;
 pub(crate) mod ipc;
@@ -26,6 +28,7 @@ pub(crate) mod proc;
 pub(crate) mod queue;
 pub(crate) mod shm;
 pub(crate) mod sync;
+pub(crate) mod worker_chan;
 
 use std::cell::RefCell;
 use std::path::PathBuf;

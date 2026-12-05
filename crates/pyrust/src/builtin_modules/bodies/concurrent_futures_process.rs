@@ -2,27 +2,30 @@
 // (issue #3263).
 //
 // Spawns real worker subprocesses (`sys.executable`) communicating via length-
-// prefixed `pickle` frames over stdin/stdout pipes with dedicated pure-Rust I/O
-// threads and a lightweight Python dispatcher thread that settles `Future`s.
-// Works identically on Ubuntu and Windows.
+// prefixed `pickle` frames over a private loopback channel
+// (`mp_rt::worker_chan`), with dedicated pure-Rust I/O threads and a
+// lightweight Python dispatcher thread that settles `Future`s.  Workers share
+// the parent's stdout and stderr.  Works identically on Ubuntu and Windows.
 //
 // Reference: <https://docs.python.org/3.12/library/concurrent.futures.html#processpoolexecutor>
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use indexmap::IndexMap;
+use pyrust_core::gil_local;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::bodies_helpers_cf_base as cf_base;
 use crate::builtin_modules::macros::link_class_bases;
 use crate::builtin_modules::macros::native_state::set_native_state;
+use crate::builtin_modules::mp_rt::worker_chan::{
+    WorkerProcess, WorkerStartError, worker_recv, worker_send,
+};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyValue, PyValueRef,
@@ -36,17 +39,17 @@ const MAX_WINDOWS_WORKERS: usize = 61;
 
 /// Bootstrap script executed by each spawned worker subprocess (`pyrust -c ...`).
 ///
-/// Protocol:
-/// - Framed binary messages over stdin/stdout: `[4-byte BE length][pickle bytes]`.
+/// Protocol (frames over the private channel in `mp_rt::worker_chan`):
 /// - First message from parent: `(sys_path, main_file, init_bytes_or_none, max_tasks_or_none)`.
-/// - Initial reply from worker: `(0, True, None)` or `(0, False, exc)`.
+/// - The worker answers [`WORKER_READY`]; if importing the main module or the
+///   initializer fails it logs the traceback to stderr (CPython's
+///   `Exception in initializer:`) and exits, which breaks the pool.
 /// - Task messages: `(task_id, fn, args, kwargs)` -> reply `(task_id, True, result)`
 ///   or `(task_id, False, exc)`.
+/// - A lost channel ends the worker quietly.
 const PROCESS_WORKER_BOOTSTRAP: &str = r#"
 import io, os, pickle, sys, types
 from concurrent.futures.process import _worker_recv_frame, _worker_send_frame
-
-sys.stdout = sys.stderr
 
 _mp_main_mod = None
 
@@ -67,9 +70,39 @@ def _dumps_reply(task_id, ok, payload):
             return pickle.dumps((task_id, False, TypeError(f"cannot pickle result of type {type(payload).__name__}")))
         return pickle.dumps((task_id, False, RuntimeError(f"{type(payload).__name__}: {payload}")))
 
-_cfg_bytes = _worker_recv_frame()
+def _recv():
+    try:
+        return _worker_recv_frame()
+    except OSError:
+        return None
+
+def _send(data):
+    try:
+        _worker_send_frame(data)
+        return True
+    except OSError:
+        return False
+
+def _finish(code):
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    sys.exit(code)
+
+def _log_failure(header):
+    import traceback
+    try:
+        if header:
+            sys.stderr.write(header + "\n")
+        traceback.print_exc()
+    except Exception:
+        pass
+
+_cfg_bytes = _recv()
 if _cfg_bytes is None:
-    sys.exit(0)
+    _finish(0)
 
 _sys_path, _main_file, _init_bytes, _max_tasks = _loads(_cfg_bytes)
 for _p in reversed(_sys_path):
@@ -84,39 +117,54 @@ if _main_file and os.path.isfile(_main_file):
         with open(_main_file, "r", encoding="utf-8") as _f:
             _src = _f.read()
         exec(compile(_src, _main_file, "exec"), _mp_main_mod.__dict__)
-    except BaseException as _exc:
-        _worker_send_frame(_dumps_reply(0, False, _exc))
-        sys.exit(1)
+    except BaseException:
+        _log_failure(None)
+        _finish(1)
 
 if _init_bytes is not None:
     try:
         _init_fn, _init_args = _loads(_init_bytes)
         _init_fn(*_init_args)
-    except BaseException as _exc:
-        _worker_send_frame(_dumps_reply(0, False, _exc))
-        sys.exit(1)
+    except BaseException:
+        _log_failure("Exception in initializer:")
+        _finish(1)
 
-_worker_send_frame(_dumps_reply(0, True, None))
+if not _send(b"READY"):
+    _finish(0)
 
 _done_tasks = 0
 while True:
-    _frame = _worker_recv_frame()
+    _frame = _recv()
     if _frame is None:
         break
     try:
         _task_id, _fn, _args, _kwargs = _loads(_frame)
     except BaseException as _exc:
-        _worker_send_frame(_dumps_reply(0, False, _exc))
+        _send(_dumps_reply(0, False, _exc))
         break
     try:
-        _res = _fn(*_args, **_kwargs)
-        _worker_send_frame(_dumps_reply(_task_id, True, _res))
+        _reply = _dumps_reply(_task_id, True, _fn(*_args, **_kwargs))
     except BaseException as _exc:
-        _worker_send_frame(_dumps_reply(_task_id, False, _exc))
+        _reply = _dumps_reply(_task_id, False, _exc)
+    _exc = None
+    if not _send(_reply):
+        break
     _done_tasks += 1
     if _max_tasks is not None and _done_tasks >= _max_tasks:
         break
+_finish(0)
 "#;
+
+/// Reply a worker sends once its main module and initializer are ready.
+const WORKER_READY: &[u8] = b"READY";
+
+/// `BrokenProcessPool` message for futures pending when a worker died
+/// (CPython 3.12 `_ExecutorManagerThread.terminate_broken`).
+const BROKEN_PENDING_MSG: &str = "A process in the process pool was terminated abruptly while the future was running or pending.";
+
+/// `BrokenProcessPool` message raised by `submit()` on a broken pool.
+const BROKEN_POOL_MSG: &str =
+    "A child process terminated abruptly, the process pool is not usable anymore";
 
 struct ProcTask {
     task_id: u64,
@@ -210,97 +258,37 @@ fn raise_broken_process_pool(interp: &mut Interpreter, msg: &str) -> PyError {
     }
 }
 
-fn write_frame(stdin: &mut ChildStdin, data: &[u8]) -> std::io::Result<()> {
-    let len_bytes = (data.len() as u32).to_be_bytes();
-    stdin.write_all(&len_bytes)?;
-    stdin.write_all(data)?;
-    stdin.flush()
-}
-
-fn read_frame(stdout: &mut ChildStdout) -> std::io::Result<Option<Vec<u8>>> {
-    let mut hdr = [0u8; 4];
-    match stdout.read_exact(&mut hdr) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u32::from_be_bytes(hdr) as usize;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        stdout.read_exact(&mut buf)?;
-    }
-    Ok(Some(buf))
-}
-
 struct LiveWorkerProc {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
+    proc: WorkerProcess,
     tasks_handled: usize,
 }
 
 impl LiveWorkerProc {
-    fn spawn(shared: &ProcPoolShared) -> std::result::Result<Self, String> {
-        let mut child = Command::new(&shared.exe_path)
-            .args(["-c", PROCESS_WORKER_BOOTSTRAP])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("failed to spawn worker process: {e}"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "worker process missing stdin".to_string())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "worker process missing stdout".to_string())?;
-        write_frame(&mut stdin, &shared.config_frame)
-            .map_err(|e| format!("failed to configure worker process: {e}"))?;
-        match read_frame(&mut stdout) {
-            Ok(Some(reply)) => {
-                // Verify init status: if worker exited immediately with failure,
-                // forward reply bytes to dispatcher or report broken pool.
-                if reply.is_empty() {
-                    let _ = child.wait();
-                    return Err("worker process terminated abruptly during initialization".into());
-                }
-                // Check if process already exited with non-zero status (initializer failure).
-                if let Ok(Some(status)) = child.try_wait()
-                    && !status.success()
-                {
-                    return Err(
-                        "A child process terminated abruptly, the process pool is not usable anymore"
-                            .into(),
-                    );
-                }
-                Ok(Self {
-                    child,
-                    stdin,
-                    stdout,
-                    tasks_handled: 0,
-                })
-            }
-            Ok(None) => {
-                let _ = child.wait();
+    /// Start a worker and wait until its main module and initializer ran.
+    /// Any failure breaks the pool, as a dead worker does in CPython.
+    fn spawn(shared: &ProcPoolShared) -> Option<Self> {
+        let mut proc =
+            match WorkerProcess::spawn(&shared.exe_path, PROCESS_WORKER_BOOTSTRAP, &|| false) {
+                Ok(proc) => proc,
                 Err(
-                    "A process in the process pool was terminated abruptly while initializing"
-                        .into(),
-                )
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(format!("worker init I/O error: {e}"))
-            }
+                    WorkerStartError::Spawn(_) | WorkerStartError::Died | WorkerStartError::Aborted,
+                ) => {
+                    return None;
+                }
+            };
+        let ready = proc
+            .send(&shared.config_frame)
+            .and_then(|()| proc.recv())
+            .is_ok_and(|reply| reply.as_deref() == Some(WORKER_READY));
+        if ready {
+            Some(Self {
+                proc,
+                tasks_handled: 0,
+            })
+        } else {
+            proc.kill();
+            None
         }
-    }
-
-    fn close(mut self) {
-        drop(self.stdin);
-        drop(self.stdout);
-        let _ = self.child.wait();
     }
 }
 
@@ -313,19 +301,21 @@ fn push_completed(shared: &ProcPoolShared, msg: CompletedMsg) {
     shared.done_cvar.notify_all();
 }
 
-fn mark_pool_broken_from_io(shared: &ProcPoolShared, reason: String) {
+/// A worker died or could not start: fail every pending future and make later
+/// `submit()` calls raise `BrokenProcessPool` (CPython's `terminate_broken`).
+fn mark_pool_broken_from_io(shared: &ProcPoolShared) {
     {
         let mut w = shared
             .work_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if w.broken.is_none() {
-            w.broken = Some(reason.clone());
+            w.broken = Some(BROKEN_POOL_MSG.to_string());
         }
         w.pending.clear();
         shared.work_cvar.notify_all();
     }
-    push_completed(shared, CompletedMsg::Broken(reason));
+    push_completed(shared, CompletedMsg::Broken(BROKEN_PENDING_MSG.to_string()));
 }
 
 /// Pure-Rust OS thread managing one child worker subprocess (NO GIL needed!).
@@ -361,48 +351,43 @@ fn run_process_io_worker(shared: Arc<ProcPoolShared>) {
 
         if live.is_none() {
             match LiveWorkerProc::spawn(&shared) {
-                Ok(proc) => live = Some(proc),
-                Err(reason) => {
-                    mark_pool_broken_from_io(&shared, reason);
+                Some(worker) => live = Some(worker),
+                None => {
+                    mark_pool_broken_from_io(&shared);
                     break;
                 }
             }
         }
 
-        let proc = live.as_mut().expect("worker proc just initialized");
-        let io_res = (|| -> std::io::Result<Option<Vec<u8>>> {
-            write_frame(&mut proc.stdin, &task.payload)?;
-            read_frame(&mut proc.stdout)
-        })();
+        let worker = live.as_mut().expect("worker proc just initialized");
+        let io_res = worker
+            .proc
+            .send(&task.payload)
+            .and_then(|()| worker.proc.recv());
 
         match io_res {
             Ok(Some(reply_bytes)) => {
-                proc.tasks_handled += 1;
+                worker.tasks_handled += 1;
+                let retire_now = shared
+                    .max_tasks_per_child
+                    .is_some_and(|limit| worker.tasks_handled >= limit);
                 push_completed(&shared, CompletedMsg::Reply(reply_bytes));
-                if let Some(limit) = shared.max_tasks_per_child
-                    && proc.tasks_handled >= limit
-                    && let Some(old) = live.take()
-                {
-                    old.close();
+                if retire_now && let Some(old) = live.take() {
+                    old.proc.close();
                 }
             }
             Ok(None) | Err(_) => {
-                if let Some(mut old) = live.take() {
-                    let _ = old.child.kill();
-                    let _ = old.child.wait();
+                if let Some(old) = live.take() {
+                    old.proc.kill();
                 }
-                let _ = task.task_id;
-                mark_pool_broken_from_io(
-                    &shared,
-                    "A process in the process pool was terminated abruptly while the future was running or pending.".to_string(),
-                );
+                mark_pool_broken_from_io(&shared);
                 break;
             }
         }
     }
 
     if let Some(old) = live.take() {
-        old.close();
+        old.proc.close();
     }
 
     let all_done = {
@@ -546,6 +531,7 @@ fn ensure_process_workers_started(
         let start_fn = interp.get_attr(&th_obj, "start")?;
         call_pos(interp, start_fn, &[])?;
         py.borrow_mut().dispatcher_thread = Some(th_obj);
+        track_executor_for_exit(interp, shared, py)?;
     }
 
     // 2. Spawn another pure-Rust worker I/O thread up to `max_workers`.
@@ -665,44 +651,158 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+/// `ProcessPoolExecutor.shutdown(wait, cancel_futures=...)`.
+fn shutdown_executor(
+    interp: &mut Interpreter,
+    shared: &Arc<ProcPoolShared>,
+    py: &Rc<RefCell<ProcPoolPyState>>,
+    wait: bool,
+    cancel_futures: bool,
+) -> Result<()> {
+    let (cancelled_ids, no_workers) = {
+        let mut w = shared
+            .work_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        w.shutdown = true;
+        let ids: Vec<u64> = if cancel_futures {
+            w.pending.drain(..).map(|t| t.task_id).collect()
+        } else {
+            Vec::new()
+        };
+        let no_w = w.active_io_workers == 0;
+        shared.work_cvar.notify_all();
+        (ids, no_w)
+    };
+
+    if no_workers {
+        mark_all_workers_done(shared);
+    }
+
+    if !cancelled_ids.is_empty() {
+        let mut to_cancel = Vec::with_capacity(cancelled_ids.len());
+        {
+            let mut p = py.borrow_mut();
+            for id in cancelled_ids {
+                if let Some(f) = p.pending_futures.remove(&id) {
+                    to_cancel.push(f);
+                }
+            }
+        }
+        for fut in to_cancel {
+            if cf_base::future_cancel_internal(interp, &fut).unwrap_or(false) {
+                let _ = cf_base::future_set_running_or_notify_cancel_internal(interp, &fut);
+            }
+        }
+    }
+
+    if wait {
+        let handles: Vec<JoinHandle<()>> = std::mem::take(
+            &mut *shared
+                .io_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !handles.is_empty() {
+            interp.release_gil_during(|| {
+                for jh in handles {
+                    let _ = jh.join();
+                }
+            });
+        }
+        mark_all_workers_done(shared);
+        let disp = py.borrow_mut().dispatcher_thread.take();
+        if let Some(th) = disp {
+            let join_fn = interp.get_attr(&th, "join")?;
+            let _ = call_pos(interp, join_fn, &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn mark_all_workers_done(shared: &ProcPoolShared) {
+    let mut d = shared
+        .done_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    d.all_workers_done = true;
+    shared.done_cvar.notify_all();
+}
+
+gil_local! {
+    /// Executors whose pending work interpreter exit still has to wait for.
+    static LIVE_EXECUTORS: RefCell<LiveExecutors> = const {
+        RefCell::new(LiveExecutors { executors: Vec::new(), atexit_registered: false })
+    };
+}
+
+struct LiveExecutors {
+    executors: Vec<(Weak<ProcPoolShared>, RcWeak<RefCell<ProcPoolPyState>>)>,
+    atexit_registered: bool,
+}
+
+/// Track an executor so interpreter exit waits for its pending work, as
+/// CPython's `_python_exit` (a `threading._register_atexit` hook) does.
+fn track_executor_for_exit(
+    interp: &mut Interpreter,
+    shared: &Arc<ProcPoolShared>,
+    py: &Rc<RefCell<ProcPoolPyState>>,
+) -> Result<()> {
+    let needs_hook = LIVE_EXECUTORS.with(|cell| {
+        let mut live = cell.borrow_mut();
+        live.executors.retain(|(w, _)| w.strong_count() > 0);
+        live.executors
+            .push((Arc::downgrade(shared), Rc::downgrade(py)));
+        !std::mem::replace(&mut live.atexit_registered, true)
+    });
+    if needs_hook {
+        let threading = interp.load_module("threading")?;
+        let register = interp.get_attr(&threading, "_register_atexit")?;
+        let proc_mod = interp.load_module("concurrent.futures.process")?;
+        let hook = interp.get_attr(&proc_mod, "_python_exit")?;
+        call_pos(interp, register, &[hook])?;
+    }
+    Ok(())
+}
+
 pyrust_module! {
-    /// Read one length-prefixed binary IPC frame from raw stdin (used by worker subprocesses).
+    /// Interpreter-exit hook: finish the pending work of executors that were
+    /// never shut down (CPython's `concurrent.futures.process._python_exit`).
+    fn _python_exit() -> Result<Value> {
+        let executors: Vec<(Arc<ProcPoolShared>, Rc<RefCell<ProcPoolPyState>>)> =
+            LIVE_EXECUTORS.with(|cell| {
+                let mut live = cell.borrow_mut();
+                let alive = live
+                    .executors
+                    .iter()
+                    .filter_map(|(s, p)| Some((s.upgrade()?, p.upgrade()?)))
+                    .collect();
+                live.executors.clear();
+                alive
+            });
+        for (shared, py) in &executors {
+            shutdown_executor(_interp, shared, py, true, false)?;
+        }
+        Ok(Value::none())
+    }
+
+    /// Read one frame from the parent pool over the worker's private channel
+    /// (`None` once the parent closed it).  Used by worker subprocesses.
     fn _worker_recv_frame() -> Result<Value> {
-        let res: std::io::Result<Option<Vec<u8>>> = _interp.release_gil_during(|| {
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            let mut hdr = [0u8; 4];
-            match lock.read_exact(&mut hdr) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(e),
-            }
-            let len = u32::from_be_bytes(hdr) as usize;
-            let mut buf = vec![0u8; len];
-            if len > 0 {
-                lock.read_exact(&mut buf)?;
-            }
-            Ok(Some(buf))
-        });
-        match res {
+        match _interp.release_gil_during(worker_recv) {
             Ok(Some(bytes)) => Ok(Value::bytes(bytes)),
             Ok(None) => Ok(Value::none()),
             Err(e) => Err(PyError::from_io_error(&e, None)),
         }
     }
 
-    /// Write one length-prefixed binary IPC frame to raw stdout (used by worker subprocesses).
+    /// Send one frame to the parent pool over the worker's private channel.
+    /// Used by worker subprocesses.
     fn _worker_send_frame(data: PyBytesLike<'_>) -> Result<Value> {
         let payload = data.as_bytes().to_vec();
-        let res: std::io::Result<()> = _interp.release_gil_during(|| {
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            let hdr = (payload.len() as u32).to_be_bytes();
-            lock.write_all(&hdr)?;
-            lock.write_all(&payload)?;
-            lock.flush()
-        });
-        res.map_err(|e| PyError::from_io_error(&e, None))?;
+        _interp
+            .release_gil_during(|| worker_send(&payload))
+            .map_err(|e| PyError::from_io_error(&e, None))?;
         Ok(Value::none())
     }
 
@@ -965,79 +1065,7 @@ pyrust_module! {
             let (shared, py) = with_state(self_val.0, |st| {
                 Ok((Arc::clone(&st.shared), Rc::clone(&st.py)))
             })?;
-
-            let (cancelled_ids, no_workers) = {
-                let mut w = shared
-                    .work_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                w.shutdown = true;
-                let ids: Vec<u64> = if cancel_futures.0 {
-                    w.pending.drain(..).map(|t| t.task_id).collect()
-                } else {
-                    Vec::new()
-                };
-                let no_w = w.active_io_workers == 0;
-                shared.work_cvar.notify_all();
-                (ids, no_w)
-            };
-
-            if no_workers {
-                let mut d = shared
-                    .done_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                d.all_workers_done = true;
-                shared.done_cvar.notify_all();
-            }
-
-            if !cancelled_ids.is_empty() {
-                let mut to_cancel = Vec::with_capacity(cancelled_ids.len());
-                {
-                    let mut p = py.borrow_mut();
-                    for id in cancelled_ids {
-                        if let Some(f) = p.pending_futures.remove(&id) {
-                            to_cancel.push(f);
-                        }
-                    }
-                }
-                for fut in to_cancel {
-                    if cf_base::future_cancel_internal(_interp, &fut).unwrap_or(false) {
-                        let _ = cf_base::future_set_running_or_notify_cancel_internal(_interp, &fut);
-                    }
-                }
-            }
-
-            if wait.0 {
-                let handles: Vec<JoinHandle<()>> = {
-                    let mut h = shared
-                        .io_handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    std::mem::take(&mut *h)
-                };
-                if !handles.is_empty() {
-                    _interp.release_gil_during(|| {
-                        for jh in handles {
-                            let _ = jh.join();
-                        }
-                    });
-                }
-                {
-                    let mut d = shared
-                        .done_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    d.all_workers_done = true;
-                    shared.done_cvar.notify_all();
-                }
-                let disp = py.borrow_mut().dispatcher_thread.take();
-                if let Some(th) = disp {
-                    let join_fn = _interp.get_attr(&th, "join")?;
-                    let _ = call_pos(_interp, join_fn, &[])?;
-                }
-            }
-
+            shutdown_executor(_interp, &shared, &py, wait.0, cancel_futures.0)?;
             Ok(Value::none())
         }
     }

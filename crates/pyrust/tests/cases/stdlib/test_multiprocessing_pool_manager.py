@@ -127,13 +127,17 @@ if __name__ == "__main__":
             print("pool_timeout: TimeoutError")
         print("pool_slow_res:", ar_slow.get(timeout=30.0))
 
-    # Pool with initializer, initargs, maxtasksperchild, and explicit close/join
+    # Pool with initializer, initargs, maxtasksperchild, and explicit close/join.
+    # Print only after join(): on Linux CPython's worker handler thread forks
+    # replacement workers while the pool runs, and a forked child would write
+    # a still-buffered line a second time.
     p2 = mp.Pool(processes=2, initializer=pool_init, initargs=(100,), maxtasksperchild=2)
     try:
-        print("pool_init:", p2.map(pool_with_offset, [1, 2, 3, 4]))
+        init_results = p2.map(pool_with_offset, [1, 2, 3, 4])
     finally:
         p2.close()
         p2.join()
+    print("pool_init:", init_results, flush=True)
 
     # ── 2. ThreadPool ────────────────────────────────────────────────────────
 
