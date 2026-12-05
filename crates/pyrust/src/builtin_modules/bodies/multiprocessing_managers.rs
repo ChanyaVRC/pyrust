@@ -538,8 +538,13 @@ fn manager_create_proxy(
 
 pub(crate) fn post_load_init(
     _interp: &mut Interpreter,
-    _module: &Rc<RefCell<PyModule>>,
+    module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
+    if let Some(vp) = module.borrow().get_attr_value("ValueProxy")
+        && let ValueKind::PyClass(vp_rc) = vp.kind()
+    {
+        crate::interpreter::install_classmethod_generic_alias(vp_rc);
+    }
     Ok(())
 }
 

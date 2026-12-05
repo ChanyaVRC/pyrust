@@ -68,8 +68,12 @@ pub(crate) fn post_load_init(
         m.insert_attr("Queue".to_string(), q_cls.clone());
         m.insert_attr("JoinableQueue".to_string(), q_cls);
     }
-    m.insert_attr("dict".to_string(), Value::builtin_function("dict"));
-    m.insert_attr("list".to_string(), Value::builtin_function("list"));
+    if let Some(dict_cls) = crate::interpreter::primitive_class_by_name("dict") {
+        m.insert_attr("dict".to_string(), Value::py_class(dict_cls));
+    }
+    if let Some(list_cls) = crate::interpreter::primitive_class_by_name("list") {
+        m.insert_attr("list".to_string(), Value::py_class(list_cls));
+    }
     Ok(())
 }
 

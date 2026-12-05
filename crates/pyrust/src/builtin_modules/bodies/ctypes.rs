@@ -1092,6 +1092,9 @@ pub(crate) fn post_load_init(
         .borrow()
         .get_attr_value("LibraryLoader")
         .ok_or_else(|| PyError::runtime("internal: LibraryLoader missing".to_string()))?;
+    if let ValueKind::PyClass(loader_rc) = loader_cls.kind() {
+        crate::interpreter::install_classmethod_generic_alias(loader_rc);
+    }
     let cdll_cls = module
         .borrow()
         .get_attr_value("CDLL")

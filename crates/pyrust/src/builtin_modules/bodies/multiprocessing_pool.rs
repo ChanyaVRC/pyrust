@@ -1195,6 +1195,9 @@ pub(crate) fn post_load_init(
     let mut m = module.borrow_mut();
     m.insert_attr("TimeoutError".to_string(), timeout_cls);
     if let Some(ar) = m.get_attr_value("ApplyResult") {
+        if let ValueKind::PyClass(ar_rc) = ar.kind() {
+            crate::interpreter::install_classmethod_generic_alias(ar_rc);
+        }
         m.insert_attr("AsyncResult".to_string(), ar);
     }
     Ok(())

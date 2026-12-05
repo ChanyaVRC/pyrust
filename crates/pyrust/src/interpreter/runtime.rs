@@ -180,15 +180,16 @@ mod builtin_methods {
         coerce_str_subclass_method_args, coerce_subclass_backing, dict_view_class_by_name,
         dispatch_property_method, effective_builtin_receiver, eval_builtin_unary,
         extract_optional_string, format_dunder_owner, format_dunder_spec_arg, full_type_name_str,
-        hash_value_with_interp, invoke_class_method, is_getitem_iterator,
-        is_mutable_container_builtin_type_name, is_ordered_dict_class_or_subclass,
-        is_primitive_class, is_reversed_iterator, is_subclassable_builtin_type_name,
-        is_unhashable_builtin_type_name, lookup_class_attr, make_iterator, native_iterator_class,
-        native_iterator_object_method_arity, object_class_singleton, object_method_arity_error,
-        ordered_dict_owner, primitive_class_by_name, primitive_class_kind,
-        reject_keyword_args_expanded, render_builtin_subclass_repr, render_instance_repr,
-        type_class_singleton, value_class, value_from_bigint, value_is_canonical_slot,
-        value_to_bigint, value_type_name_str, values_are_identical,
+        generic_alias_class_singleton, hash_value_with_interp, invoke_class_method,
+        is_getitem_iterator, is_mutable_container_builtin_type_name,
+        is_ordered_dict_class_or_subclass, is_primitive_class, is_reversed_iterator,
+        is_subclassable_builtin_type_name, is_unhashable_builtin_type_name, lookup_class_attr,
+        make_iterator, native_iterator_class, native_iterator_object_method_arity,
+        object_class_singleton, object_method_arity_error, ordered_dict_owner,
+        primitive_class_by_name, primitive_class_kind, reject_keyword_args_expanded,
+        render_builtin_subclass_repr, render_instance_repr, type_class_singleton, value_class,
+        value_from_bigint, value_is_canonical_slot, value_to_bigint, value_type_name_str,
+        values_are_identical,
     };
     include!("runtime/builtin_methods.rs");
 }
@@ -196,7 +197,8 @@ pub(crate) use builtin_methods::{
     DirectBoundMethod, DirectContainerMethod, DirectNativeMethod, NativeClassMethodCachePlan,
     adapt_builtin_subclass_method, bind_builtin_attribute, bind_builtin_class_special,
     bind_cached_native_class_method, bind_descriptor_type_slot, builtin_callable_metadata,
-    builtin_callable_presentation, default_instance_state, dir_names, is_builtin_callable_adapter,
+    builtin_callable_presentation, default_instance_state, dir_names,
+    install_classmethod_generic_alias, install_native_class_getitem, is_builtin_callable_adapter,
     is_builtin_class_getitem_sentinel, is_class_bound_any_callable, is_descriptor_type_method,
     is_descriptor_type_registry_name, is_object_protocol_method,
     is_unoverridden_defaultdict_getitem_class, is_unoverridden_defaultdict_setitem_class,
@@ -413,9 +415,9 @@ mod type_objects {
         InstanceAttrs, Interpreter, MapIter, NativeIterFrame, NativeIteratorClass,
         ProviderIterator, PyClass, PyError, PyInstance, RangeIter, Rc, RefCell, Result,
         UserFunctionKind, Value, ValueKind, ZipIter, builtin_type_class_by_name,
-        function_type_singleton, generic_alias_class_singleton, method_type_singleton,
-        module_type_singleton, primitive_class_for_value, type_class_singleton,
-        value_type_name_str,
+        function_type_singleton, generic_alias_class_singleton, install_native_class_getitem,
+        method_type_singleton, module_type_singleton, primitive_class_for_value,
+        type_class_singleton, value_type_name_str,
     };
     include!("runtime/type_objects.rs");
 }

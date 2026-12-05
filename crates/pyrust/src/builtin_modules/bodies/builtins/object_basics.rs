@@ -77,6 +77,44 @@ pyrust_module! {
         Ok(Value::not_implemented())
     }
 
+    /// Issue #3868: PEP 585 C-level `Py_GenericAlias` classmethod descriptor
+    /// implementation (`cls.__class_getitem__(item) -> types.GenericAlias(cls, item)`).
+    /// Installed via `install_native_class_getitem` on C-level types such as
+    /// `enumerate`, `BaseExceptionGroup`, `itertools.chain`, `os.DirEntry`,
+    /// `types.AsyncGeneratorType`, and `ctypes.Array`.
+    #[py_name = "types._Py_GenericAlias"]
+    fn py_generic_alias_class_getitem(args) -> Result<Value> {
+        let cls_name = args
+            .first()
+            .filter(|a| a.name.is_none())
+            .and_then(|a| match a.value.kind() {
+                ValueKind::PyClass(c) => Some(c.borrow().name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "type".to_string());
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(PyError::named(
+                "TypeError",
+                format!("{cls_name}.__class_getitem__() takes no keyword arguments"),
+            ));
+        }
+        if args.len() != 2 {
+            let given = args.len().saturating_sub(1);
+            return Err(PyError::named(
+                "TypeError",
+                format!("{cls_name}.__class_getitem__() takes exactly one argument ({given} given)"),
+            ));
+        }
+        let cls = args[0].value.clone();
+        let item = &args[1].value;
+        let type_args = if matches!(item.kind(), ValueKind::Tuple(_)) {
+            item.clone()
+        } else {
+            Value::tuple(vec![item.clone()])
+        };
+        Ok(pyrust_builtins::generic_alias::generic_alias(cls, type_args))
+    }
+
     /// Issue #1256: `object.__str__(self)` — the default __str__ exposed on
     /// the `object` class so that `super().__str__()` and `hasattr(object,
     /// '__str__')` work correctly.

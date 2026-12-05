@@ -99,6 +99,14 @@ pub(super) fn prepare_os_module(interp: &mut Interpreter, module: &Value) {
         return;
     };
 
+    // PEP 585: `os.DirEntry` (also mirrored by identity to `nt.DirEntry` /
+    // `posix.DirEntry`) exposes C-level `Py_GenericAlias` `__class_getitem__`.
+    if let Some(dir_entry_val) = mod_rc.borrow().attrs.get("DirEntry").cloned()
+        && let ValueKind::PyClass(dir_entry_rc) = dir_entry_val.kind()
+    {
+        crate::interpreter::install_native_class_getitem(dir_entry_rc);
+    }
+
     // 1. Wire `os.PathLike` to inherit from `abc.ABC` with metaclass `abc.ABCMeta`.
     if let Ok(abc_mod) = interp.load_module("abc") {
         let abc_meta = interp.get_attr(&abc_mod, "ABCMeta").ok();

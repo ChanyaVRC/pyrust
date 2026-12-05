@@ -1105,6 +1105,7 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
             ],
         );
     }
+    install_native_class_getitem(&base_exception_group);
     // ExceptionGroup uses multiple inheritance: primary base = BaseExceptionGroup,
     // extra base = Exception.  Build it manually so we can set extra_bases.
     let exception_group = Rc::new(RefCell::new(PyClass {

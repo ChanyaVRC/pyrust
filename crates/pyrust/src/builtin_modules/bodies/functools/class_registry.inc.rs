@@ -88,8 +88,16 @@ pub(crate) fn prepare_module_classes(module: &Value) {
                 class.slots = Some(["obj".to_string()].into_iter().collect());
             }
             if name == "cached_property" {
-                // CPython's pure-Python class body: an instance `__dict__` /
-                // `__weakref__` and no docstring (issue #3816).
+                // CPython's pure-Python class body:
+                // `__class_getitem__ = classmethod(GenericAlias)` plus an
+                // instance `__dict__` / `__weakref__` and no docstring
+                // (issues #3816, #3868).
+                let generic_alias =
+                    Value::py_class(crate::interpreter::generic_alias_class_singleton());
+                class.attrs.insert(
+                    "__class_getitem__".to_string(),
+                    pyrust_builtins::classmethod::class_method_any(generic_alias),
+                );
                 for key in ["__dict__", "__weakref__", "__doc__"] {
                     class
                         .attrs
