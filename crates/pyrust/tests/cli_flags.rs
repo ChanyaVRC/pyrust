@@ -532,6 +532,7 @@ fn run_cli_with_env(cwd: Option<&Path>, args: &[&str], envs: &[(&str, &str)]) ->
         "PYTHONHOME",
         "PYTHONINSPECT",
         "PYTHONINTMAXSTRDIGITS",
+        "PYTHONIOENCODING",
         "PYTHONNOUSERSITE",
         "PYTHONOPTIMIZE",
         "PYTHONPATH",
@@ -993,6 +994,10 @@ fn flags_bytes_warning_verbose_skip_first_line_quiet_inspect_help_and_pyc() {
     assert_eq!(help_env.status.code(), Some(0));
     assert!(stdout_str(&help_env).contains("PYTHONOPTIMIZE"));
     assert!(stdout_str(&help_env).contains("PYTHONWARNINGS"));
+    assert!(
+        stdout_str(&help_env)
+            .contains("PYTHONIOENCODING: encoding[:errors] used for stdin/stdout/stderr")
+    );
 
     let help_x = run_cli_with_env(None, &["--help-xoptions"], &[]);
     assert_eq!(help_x.status.code(), Some(0));

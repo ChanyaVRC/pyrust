@@ -306,6 +306,9 @@ impl Interpreter {
                     )),
                 }
             }
+            ValueKind::BuiltinObject { ops, .. } if pyrust_builtins::file::is_stdio_ops(ops) => {
+                pyrust_builtins::file::delete_stdio_attr(&target, name)
+            }
             ValueKind::BuiltinObject { .. }
                 if name == "cell_contents" && pyrust_builtins::cell::is_cell(&target) =>
             {

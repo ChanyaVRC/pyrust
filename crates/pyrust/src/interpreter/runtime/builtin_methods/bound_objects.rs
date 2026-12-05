@@ -9,6 +9,22 @@ impl Interpreter {
         let ValueKind::BuiltinObject { ops, state } = receiver.kind() else {
             unreachable!("receiver family checked by bound method dispatcher");
         };
+        // The standard streams' codecs, `__index__` arguments, iterables and
+        // buffers need the interpreter (`sys.stdout.reconfigure`, `.buffer`
+        // writes of a memoryview, ...).
+        if pyrust_builtins::file::is_stdio_ops(ops) {
+            let kw_str: indexmap::IndexMap<String, Value> = kw
+                .iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        PyKey::Str(s) => s.as_str().unwrap_or("").to_owned(),
+                        _ => String::new(),
+                    };
+                    (key, v.clone())
+                })
+                .collect();
+            return self.call_std_stream_method(receiver, method, std::mem::take(pos), &kw_str);
+        }
         if pyrust_builtins::frame::is_frame(receiver) && method == "clear" {
             if !kw.is_empty() {
                 return Err(PyError::named(

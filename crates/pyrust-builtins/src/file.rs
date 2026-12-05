@@ -25,8 +25,11 @@ use crate::string::encode_str_to_bytes;
 mod stdio;
 
 pub use stdio::{
-    STDIO_OPS, STDIO_TYPE_NAME, StdioKind, StdioOps, StdioState, default_stdio_kind, make_stderr,
-    make_stdin, make_stdout, stdio_has_method,
+    NativeHost, STDIO_OPS, STDIO_TYPE_NAME, StdioConfig, StdioHost, StdioKind, StdioOps,
+    StdioState, call_stdio_method, default_stdio_errors, default_stdio_kind, delete_stdio_attr,
+    flush_std_text, is_stdio_ops, make_std_stream, make_stderr, make_stdin, make_stdout,
+    readline_std_text, set_std_stream_encoding, std_stream_encoding, stdio_has_method,
+    write_std_text,
 };
 
 /// Options passed to [`open_with_options`] and [`open_fd`].

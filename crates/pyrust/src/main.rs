@@ -155,6 +155,7 @@ PYTHONPATH      : '{sep}'-separated list of directories prefixed to the\n\
                   default module search path.  The result is sys.path.\n\
 PYTHONHOME      : alternate <prefix> directory (or <prefix>{sep}<exec_prefix>).\n\
 PYTHONPLATLIBDIR: override sys.platlibdir\n\
+PYTHONIOENCODING: encoding[:errors] used for stdin/stdout/stderr\n\
 PYTHONHASHSEED  : if set to 'random', a random value seeds str/bytes hashes;\n\
                   set to 0 to disable hash randomization.\n\
 PYTHONUSERBASE  : alternate user base directory for site.getuserbase()\n\
@@ -196,6 +197,23 @@ fn format_help_xoptions() -> &'static str {
 -X utf8[=0|1]: enable (1) or disable (0) UTF-8 mode; also PYTHONUTF8\n\
 -X warn_default_encoding: enable opt-in EncodingWarning for 'encoding=None';\n\
          also PYTHONWARNDEFAULTENCODING"
+}
+
+/// `config_init_stdio_encoding`'s reading of `PYTHONIOENCODING=encoding[:errors]`:
+/// the value splits at its first `:`, an empty part is unset, and an encoding
+/// without an error handler selects `strict`.
+fn parse_pythonioencoding(raw: &str) -> (Option<String>, Option<String>) {
+    let (encoding, errors) = match raw.split_once(':') {
+        Some((encoding, errors)) => (encoding, (!errors.is_empty()).then_some(errors)),
+        None => (raw, None),
+    };
+    if encoding.is_empty() {
+        return (None, errors.map(str::to_string));
+    }
+    (
+        Some(encoding.to_string()),
+        Some(errors.unwrap_or("strict").to_string()),
+    )
 }
 
 fn parse_env_count(raw: &str) -> i64 {
@@ -561,10 +579,19 @@ where
         if let Some(v) = get_env("PYTHONVERBOSE") {
             config.verbose += parse_env_count(&v);
         }
+        // `_Py_get_env_flag`: "0" leaves stdio buffered; any other value,
+        // including one that is not a number, unbuffers it.
         if let Some(v) = get_env("PYTHONUNBUFFERED")
-            && !v.is_empty()
+            && parse_env_count(&v) > 0
         {
             config.unbuffered = true;
+        }
+        if let Some(v) = get_env("PYTHONIOENCODING")
+            && !v.is_empty()
+        {
+            let (encoding, errors) = parse_pythonioencoding(&v);
+            config.stdio_encoding = encoding;
+            config.stdio_errors = errors;
         }
         if let Some(v) = get_env("PYTHONSAFEPATH")
             && !v.is_empty()
@@ -1489,5 +1516,23 @@ mod tests {
 
         let version_then_unknown = parse_no_env(&["pyrust", "-V", "--bogus"]).unwrap_err();
         assert_eq!(version_then_unknown.exit_code, 2);
+    }
+
+    #[test]
+    fn pythonioencoding_splits_encoding_and_errors_like_cpython() {
+        let owned = |pair: (Option<&str>, Option<&str>)| {
+            (pair.0.map(str::to_string), pair.1.map(str::to_string))
+        };
+        let cases = [
+            ("latin-1", (Some("latin-1"), Some("strict"))),
+            ("latin-1:replace", (Some("latin-1"), Some("replace"))),
+            ("latin-1:", (Some("latin-1"), Some("strict"))),
+            (":ignore", (None, Some("ignore"))),
+            (":", (None, None)),
+            ("a:b:c", (Some("a"), Some("b:c"))),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse_pythonioencoding(raw), owned(expected), "{raw}");
+        }
     }
 }

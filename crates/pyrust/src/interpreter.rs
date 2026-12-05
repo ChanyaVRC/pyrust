@@ -701,6 +701,12 @@ pub struct RuntimeConfig {
     pub safe_path: bool,
     pub int_max_str_digits: i64,
     pub unbuffered: bool,
+    /// `PYTHONIOENCODING`'s encoding (`config->stdio_encoding`), resolved to a
+    /// codec name when `sys` starts.
+    pub stdio_encoding: Option<String>,
+    /// `PYTHONIOENCODING`'s error handler for stdin and stdout
+    /// (`config->stdio_errors`).
+    pub stdio_errors: Option<String>,
     pub skip_first_line: bool,
     pub check_hash_based_pycs: String,
     pub warnoptions: Vec<String>,
@@ -741,6 +747,8 @@ impl Default for RuntimeConfig {
             safe_path: false,
             int_max_str_digits: pyrust_core::INT_MAX_STR_DIGITS_DEFAULT as i64,
             unbuffered: false,
+            stdio_encoding: None,
+            stdio_errors: None,
             skip_first_line: false,
             check_hash_based_pycs: "default".to_string(),
             warnoptions: Vec::new(),

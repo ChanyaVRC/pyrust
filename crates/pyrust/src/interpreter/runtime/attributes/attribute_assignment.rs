@@ -222,6 +222,9 @@ impl Interpreter {
                     )),
                 }
             }
+            ValueKind::BuiltinObject { ops, state } if pyrust_builtins::file::is_stdio_ops(ops) => {
+                ops.setattr(state, name, value)
+            }
             ValueKind::BuiltinObject { .. }
                 if name == "cell_contents" && pyrust_builtins::cell::is_cell(&target) =>
             {

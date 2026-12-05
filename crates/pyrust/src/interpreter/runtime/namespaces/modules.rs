@@ -343,6 +343,32 @@ impl Interpreter {
             xopts.insert(PyKey::str_from(k), py_val);
         }
         sys.insert_attr("_xoptions".to_string(), Value::dict(xopts));
+        // The standard streams follow `-u` / `PYTHONUNBUFFERED`,
+        // `PYTHONIOENCODING` and UTF-8 mode (`create_stdio`).  The codec name
+        // of a `PYTHONIOENCODING` encoding is resolved later, by
+        // `initialize_std_stream_encodings`, once codecs can be imported.
+        let stdio = pyrust_builtins::file::StdioConfig {
+            encoding: cfg
+                .stdio_encoding
+                .clone()
+                .unwrap_or_else(|| "utf-8".to_string()),
+            errors: cfg.stdio_errors.clone().unwrap_or_else(|| {
+                pyrust_builtins::file::default_stdio_errors(cfg.utf8_mode > 0).to_string()
+            }),
+            buffered: !cfg.unbuffered,
+        };
+        if stdio != pyrust_builtins::file::StdioConfig::default() {
+            for (name, kind) in [
+                ("stdout", pyrust_builtins::file::StdioKind::Stdout),
+                ("stderr", pyrust_builtins::file::StdioKind::Stderr),
+                ("stdin", pyrust_builtins::file::StdioKind::Stdin),
+            ] {
+                sys.insert_attr(
+                    name.to_string(),
+                    pyrust_builtins::file::make_std_stream(kind, &stdio),
+                );
+            }
+        }
         // Keep `sys.__stdout__ is sys.stdout` (and stderr/stdin/hooks) exact.
         for (src, alias) in [
             ("stdout", "__stdout__"),

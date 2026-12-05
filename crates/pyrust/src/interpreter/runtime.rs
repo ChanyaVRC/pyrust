@@ -336,7 +336,11 @@ mod namespaces {
 pub(crate) use namespaces::{GlobalResolutionCache, bump_global_struct_version, comp_read_is_free};
 
 mod standard_streams {
-    use super::{Interpreter, PyError, Result, Value, ValueKind};
+    use super::{
+        Interpreter, PyError, Result, Value, ValueKind, acquire_writable_buffer,
+        try_extract_buffer_bytes,
+    };
+    use pyrust_builtins::file::StdioHost as _;
     include!("runtime/standard_streams.rs");
 }
 
