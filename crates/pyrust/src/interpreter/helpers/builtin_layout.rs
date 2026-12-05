@@ -83,10 +83,10 @@ pub(crate) fn non_subclassable_builtin_name(class: &Rc<RefCell<PyClass>>) -> Opt
     // Check the METHOD_TYPE and FUNCTION_TYPE singletons (issue #1528): CPython
     // raises `TypeError: type 'method'/'function' is not an acceptable base type`
     // when either is used as a base class.
-    if METHOD_TYPE.with(|m| ptr == Rc::as_ptr(m)) {
+    if METHOD_TYPE.with(|cell| cell.get().is_some_and(|m| ptr == Rc::as_ptr(m))) {
         return Some("method");
     }
-    if FUNCTION_TYPE.with(|f| ptr == Rc::as_ptr(f)) {
+    if FUNCTION_TYPE.with(|cell| cell.get().is_some_and(|f| ptr == Rc::as_ptr(f))) {
         return Some("function");
     }
     // Issues #1793, #1800: RANGE_CLASS is a proper PyClass singleton so that

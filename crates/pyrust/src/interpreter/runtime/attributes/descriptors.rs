@@ -359,6 +359,8 @@ fn is_descriptor_subclass_instance(
 
 /// `member.__get__(instance)` / `getset.__get__(instance)` for a native field
 /// descriptor (issues #3816, #3860).
+#[cold]
+#[inline(never)]
 pub(crate) fn native_field_get(
     interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
@@ -686,6 +688,8 @@ pub(crate) fn frame_native_field_store(
 
 /// `__set__` (`value` is `Some`) / `__delete__` (`None`) of a native field
 /// descriptor (issues #3816, #3860).
+#[cold]
+#[inline(never)]
 pub(crate) fn native_field_store(
     interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
@@ -1053,6 +1057,8 @@ impl Interpreter {
     /// Lazily materialise and return the live `__dict__` of a `staticmethod` /
     /// `classmethod` wrapping a non-function callable (`staticmethod(len)`),
     /// copying the `functools.wraps` attributes from the wrapped callable.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn ensure_method_wrapper_any_dict(&mut self, target: &Value) -> Result<Value> {
         if let Some(Some(existing)) =
             pyrust_builtins::classmethod::method_wrapper_any_dict_get(target)

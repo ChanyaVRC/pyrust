@@ -283,6 +283,8 @@ impl Interpreter {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn numeric_getset_protocol_call(
         &mut self,
         descriptor: &Value,

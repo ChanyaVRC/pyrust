@@ -270,6 +270,8 @@ pub(crate) fn adapt_builtin_subclass_method(
 /// dispatch key.
 /// Bind a non-data descriptor owned by `type` onto a class receiver when the
 /// class's own MRO does not define `name` (issue #3881).
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_type_metaclass_fallback(
     class: &Rc<RefCell<PyClass>>,
     name: &str,
@@ -313,6 +315,8 @@ pub(crate) fn bind_type_metaclass_fallback(
 
 /// Bind a `types.MethodType` object-protocol method onto a bound-method
 /// receiver (issue #3881).
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_method_object_protocol(target: &Value, name: &str) -> Option<Value> {
     match name {
         "__reduce__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(

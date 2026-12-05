@@ -93,6 +93,8 @@ impl Interpreter {
     /// `member_descriptor`, `getset_descriptor`, `wrapper_descriptor`,
     /// `classmethod_descriptor`), `types.GenericAlias`, and `types.UnionType`
     /// (issue #3881).
+    #[cold]
+    #[inline(never)]
     fn call_object_protocol_type_unbound(
         &mut self,
         owner: &str,
@@ -607,6 +609,8 @@ impl Interpreter {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn call_object_protocol_type_new(
         &mut self,
         owner: &str,
@@ -676,6 +680,8 @@ impl Interpreter {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn call_descriptor_protocol_method(
         &mut self,
         descriptor: &Value,

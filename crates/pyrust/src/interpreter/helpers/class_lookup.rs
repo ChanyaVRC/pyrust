@@ -485,7 +485,7 @@ pyrust_core::gil_local! {
         // `super().__init__(name, bases, namespace)` inside custom metaclass
         // methods resolve to these builtins instead of falling through to
         // object.__new__ / object.__init__ which reject the extra arguments.
-        let mut attrs: IndexMap<String, Value> = IndexMap::new();
+        let mut attrs: IndexMap<String, Value> = IndexMap::with_capacity(34);
         for (method, descriptor) in [
             ("__new__", "type.__new__"),
             ("__repr__", "type.__repr__"),
@@ -592,162 +592,18 @@ pyrust_core::gil_local! {
     /// Per-thread `PyClass` singleton for the `method` type.  In CPython,
     /// `type(instance.method)` returns `<class 'method'>` — a proper class
     /// whose metatype is `type`, so `type(type(c.m)) is type` holds.
+    /// Initialized lazily so startup and primitive calls do not allocate it.
     /// Issue #1528 / #3881.
-    static METHOD_TYPE: Rc<RefCell<PyClass>> = {
-        let obj = OBJECT_CLASS.with(Rc::clone);
-        let mut attrs: IndexMap<String, Value> = IndexMap::new();
-        for (method, descriptor) in [
-            ("__new__", "method.__new__"),
-            ("__repr__", "method.__repr__"),
-            ("__hash__", "method.__hash__"),
-            ("__call__", "method.__call__"),
-            ("__getattribute__", "method.__getattribute__"),
-            ("__setattr__", "method.__setattr__"),
-            ("__delattr__", "method.__delattr__"),
-            ("__lt__", "method.__lt__"),
-            ("__le__", "method.__le__"),
-            ("__eq__", "method.__eq__"),
-            ("__ne__", "method.__ne__"),
-            ("__gt__", "method.__gt__"),
-            ("__ge__", "method.__ge__"),
-            ("__reduce__", "method.__reduce__"),
-        ] {
-            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
-        }
-        let cls = Rc::new(RefCell::new(PyClass::new(
-            "method",
-            "method",
-            Some(Rc::clone(&obj)),
-            attrs,
-        )));
-        {
-            use pyrust_builtins::native_field_descriptor::{
-                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
-            };
-            let fields = [
-                (
-                    "__func__",
-                    native_field_descriptor_in_domain(
-                        NativeFieldKind::Member,
-                        NativeFieldDomain::Method,
-                        "__func__",
-                        "method",
-                        &cls,
-                        Some("the function (or other callable) implementing a method"),
-                    ),
-                ),
-                (
-                    "__self__",
-                    native_field_descriptor_in_domain(
-                        NativeFieldKind::Member,
-                        NativeFieldDomain::Method,
-                        "__self__",
-                        "method",
-                        &cls,
-                        Some("the instance to which a method is bound"),
-                    ),
-                ),
-                (
-                    "__doc__",
-                    native_field_descriptor_in_domain(
-                        NativeFieldKind::Getset,
-                        NativeFieldDomain::Method,
-                        "__doc__",
-                        "method",
-                        &cls,
-                        None,
-                    ),
-                ),
-            ];
-            let mut borrowed = cls.borrow_mut();
-            for (attr, descriptor) in fields {
-                borrowed.attrs.insert(attr.to_string(), descriptor);
-            }
-        }
-        obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
-        cls
-    };
+    static METHOD_TYPE: std::cell::OnceCell<Rc<RefCell<PyClass>>> =
+        const { std::cell::OnceCell::new() };
 
     /// Per-thread `PyClass` singleton for the `function` type.  In CPython,
     /// `type(lambda: None)` returns `<class 'function'>` — a proper class
     /// whose metatype is `type`, so `type(type(lambda: None)) is type` holds.
+    /// Initialized lazily so startup and primitive calls do not allocate it.
     /// Issue #1528 / #3881.
-    static FUNCTION_TYPE: Rc<RefCell<PyClass>> = {
-        let obj = OBJECT_CLASS.with(Rc::clone);
-        let mut attrs: IndexMap<String, Value> = IndexMap::new();
-        for (method, descriptor) in [
-            ("__new__", "function.__new__"),
-            ("__repr__", "function.__repr__"),
-            ("__call__", "function.__call__"),
-            ("__get__", "function.__get__"),
-        ] {
-            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
-        }
-        let cls = Rc::new(RefCell::new(PyClass::new(
-            "function",
-            "function",
-            Some(Rc::clone(&obj)),
-            attrs,
-        )));
-        {
-            use pyrust_builtins::native_field_descriptor::{
-                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
-            };
-            let members: Vec<(&'static str, Value)> = [
-                "__doc__",
-                "__globals__",
-                "__module__",
-                "__closure__",
-                "__builtins__",
-            ]
-            .into_iter()
-            .map(|attr| {
-                (
-                    attr,
-                    native_field_descriptor_in_domain(
-                        NativeFieldKind::Member,
-                        NativeFieldDomain::Function,
-                        attr,
-                        "function",
-                        &cls,
-                        None,
-                    ),
-                )
-            })
-            .collect();
-            let getsets: Vec<(&'static str, Value)> = [
-                "__code__",
-                "__defaults__",
-                "__kwdefaults__",
-                "__annotations__",
-                "__type_params__",
-                "__dict__",
-                "__name__",
-                "__qualname__",
-            ]
-            .into_iter()
-            .map(|attr| {
-                (
-                    attr,
-                    native_field_descriptor_in_domain(
-                        NativeFieldKind::Getset,
-                        NativeFieldDomain::Function,
-                        attr,
-                        "function",
-                        &cls,
-                        None,
-                    ),
-                )
-            })
-            .collect();
-            let mut borrowed = cls.borrow_mut();
-            for (attr, descriptor) in members.into_iter().chain(getsets) {
-                borrowed.attrs.insert(attr.to_string(), descriptor);
-            }
-        }
-        obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
-        cls
-    };
+    static FUNCTION_TYPE: std::cell::OnceCell<Rc<RefCell<PyClass>>> =
+        const { std::cell::OnceCell::new() };
 
     /// Per-thread `PyClass` singleton for the `module` type (`types.ModuleType`
     /// / `type(sys)` — issue #2970).  Constructible via `types.ModuleType(name,
@@ -1145,6 +1001,170 @@ type PrimitiveClassDispatchMap = std::collections::HashMap<
 
 #[cold]
 #[inline(never)]
+fn build_method_type() -> Rc<RefCell<PyClass>> {
+    let obj = OBJECT_CLASS.with(Rc::clone);
+    let mut attrs: IndexMap<String, Value> = IndexMap::with_capacity(18);
+    for (method, descriptor) in [
+        ("__new__", "method.__new__"),
+        ("__repr__", "method.__repr__"),
+        ("__hash__", "method.__hash__"),
+        ("__call__", "method.__call__"),
+        ("__getattribute__", "method.__getattribute__"),
+        ("__setattr__", "method.__setattr__"),
+        ("__delattr__", "method.__delattr__"),
+        ("__lt__", "method.__lt__"),
+        ("__le__", "method.__le__"),
+        ("__eq__", "method.__eq__"),
+        ("__ne__", "method.__ne__"),
+        ("__gt__", "method.__gt__"),
+        ("__ge__", "method.__ge__"),
+        ("__reduce__", "method.__reduce__"),
+    ] {
+        attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+    }
+    let mut class = PyClass::new("method", "method", Some(Rc::clone(&obj)), attrs);
+    class.non_subclassable_name = Some("method");
+    let cls = Rc::new(RefCell::new(class));
+    {
+        use pyrust_builtins::native_field_descriptor::{
+            NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+        };
+        let fields = [
+            (
+                "__func__",
+                native_field_descriptor_in_domain(
+                    NativeFieldKind::Member,
+                    NativeFieldDomain::Method,
+                    "__func__",
+                    "method",
+                    &cls,
+                    Some("the function (or other callable) implementing a method"),
+                ),
+            ),
+            (
+                "__self__",
+                native_field_descriptor_in_domain(
+                    NativeFieldKind::Member,
+                    NativeFieldDomain::Method,
+                    "__self__",
+                    "method",
+                    &cls,
+                    Some("the instance to which a method is bound"),
+                ),
+            ),
+            (
+                "__doc__",
+                native_field_descriptor_in_domain(
+                    NativeFieldKind::Getset,
+                    NativeFieldDomain::Method,
+                    "__doc__",
+                    "method",
+                    &cls,
+                    None,
+                ),
+            ),
+        ];
+        let mut borrowed = cls.borrow_mut();
+        for (attr, descriptor) in fields {
+            borrowed.attrs.insert(attr.to_string(), descriptor);
+        }
+    }
+    obj.borrow()
+        .subclasses
+        .borrow_mut()
+        .push(Rc::downgrade(&cls));
+    register_lazy_class_dispatch(
+        &cls,
+        method_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+    );
+    cls
+}
+
+#[cold]
+#[inline(never)]
+fn build_function_type() -> Rc<RefCell<PyClass>> {
+    let obj = OBJECT_CLASS.with(Rc::clone);
+    let mut attrs: IndexMap<String, Value> = IndexMap::with_capacity(18);
+    for (method, descriptor) in [
+        ("__new__", "function.__new__"),
+        ("__repr__", "function.__repr__"),
+        ("__call__", "function.__call__"),
+        ("__get__", "function.__get__"),
+    ] {
+        attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+    }
+    let mut class = PyClass::new("function", "function", Some(Rc::clone(&obj)), attrs);
+    class.non_subclassable_name = Some("function");
+    let cls = Rc::new(RefCell::new(class));
+    {
+        use pyrust_builtins::native_field_descriptor::{
+            NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+        };
+        let members: Vec<(&'static str, Value)> = [
+            "__doc__",
+            "__globals__",
+            "__module__",
+            "__closure__",
+            "__builtins__",
+        ]
+        .into_iter()
+        .map(|attr| {
+            (
+                attr,
+                native_field_descriptor_in_domain(
+                    NativeFieldKind::Member,
+                    NativeFieldDomain::Function,
+                    attr,
+                    "function",
+                    &cls,
+                    None,
+                ),
+            )
+        })
+        .collect();
+        let getsets: Vec<(&'static str, Value)> = [
+            "__code__",
+            "__defaults__",
+            "__kwdefaults__",
+            "__annotations__",
+            "__type_params__",
+            "__dict__",
+            "__name__",
+            "__qualname__",
+        ]
+        .into_iter()
+        .map(|attr| {
+            (
+                attr,
+                native_field_descriptor_in_domain(
+                    NativeFieldKind::Getset,
+                    NativeFieldDomain::Function,
+                    attr,
+                    "function",
+                    &cls,
+                    None,
+                ),
+            )
+        })
+        .collect();
+        let mut borrowed = cls.borrow_mut();
+        for (attr, descriptor) in members.into_iter().chain(getsets) {
+            borrowed.attrs.insert(attr.to_string(), descriptor);
+        }
+    }
+    obj.borrow()
+        .subclasses
+        .borrow_mut()
+        .push(Rc::downgrade(&cls));
+    register_lazy_class_dispatch(
+        &cls,
+        function_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+    );
+    cls
+}
+
+#[cold]
+#[inline(never)]
 fn build_module_type() -> Rc<RefCell<PyClass>> {
     let obj = OBJECT_CLASS.with(Rc::clone);
     let mut attrs: IndexMap<String, Value> = IndexMap::new();
@@ -1408,22 +1428,26 @@ fn build_primitive_class_dispatch() -> std::cell::RefCell<PrimitiveClassDispatch
             bytearray_iterator_ctor as crate::builtin_registry::BuiltinDispatchFn,
         );
     });
-    // M35 (#3763): `types.FunctionType(code, globals, ...)` and
-    // `types.MethodType(function, instance)` construct real objects.
-    FUNCTION_TYPE.with(|class| {
-        cell.borrow_mut().insert(
-            Rc::as_ptr(class),
-            function_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
-        );
-    });
-    METHOD_TYPE.with(|class| {
-        cell.borrow_mut().insert(
-            Rc::as_ptr(class),
-            method_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
-        );
-    });
     // Pick up any lazy singletons that were already materialized before the
     // first primitive constructor call, without initializing un-used ones.
+    // M35 (#3763): `types.FunctionType(code, globals, ...)` and
+    // `types.MethodType(function, instance)` construct real objects.
+    FUNCTION_TYPE.with(|f| {
+        if let Some(class) = f.get() {
+            cell.borrow_mut().insert(
+                Rc::as_ptr(class),
+                function_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+            );
+        }
+    });
+    METHOD_TYPE.with(|m| {
+        if let Some(class) = m.get() {
+            cell.borrow_mut().insert(
+                Rc::as_ptr(class),
+                method_type_ctor as crate::builtin_registry::BuiltinDispatchFn,
+            );
+        }
+    });
     MODULE_TYPE.with(|m| {
         if let Some(module) = m.get() {
             cell.borrow_mut().insert(

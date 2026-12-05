@@ -490,6 +490,8 @@ impl Interpreter {
 /// Compute CPython-compatible type layout integers for `type`'s read-only
 /// member descriptors (`__basicsize__`, `__itemsize__`, `__flags__`,
 /// `__dictoffset__`, `__weakrefoffset__`), issue #3881.
+#[cold]
+#[inline(never)]
 pub(crate) fn type_layout_int(class: &Rc<RefCell<PyClass>>, attr: &str) -> Value {
     let is_type = Rc::ptr_eq(class, &type_class_singleton());
     let is_immutable = is_type
