@@ -163,6 +163,10 @@ pub enum BuiltinTypeClassTag {
 
 #[derive(Debug, Clone)]
 pub struct PyClass {
+    /// Cyclic-GC tracking link (U14d). Declared first so it is dropped — and
+    /// the class untracked — before any other field is released. A cloned
+    /// class is a new object and starts untracked.
+    pub gc: GcOwnedLink,
     pub name: String,
     /// The exact Python string object last assigned through `type.__name__`.
     ///
@@ -299,6 +303,7 @@ impl Default for PyClass {
     /// field only requires a default here, not an edit at every call site.
     fn default() -> Self {
         PyClass {
+            gc: GcOwnedLink::default(),
             name: String::new(),
             name_attr: None,
             qualname: String::new(),

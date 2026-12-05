@@ -609,11 +609,37 @@ impl Interpreter {
     /// touched, unless some class defined `__del__` or a generator that may
     /// need closing is alive (issue #3739). Afterwards finalizers are
     /// switched off, so objects freed during process teardown stay silent.
+    ///
+    /// Cyclic garbage is collected first, while every global is still bound,
+    /// and only when the collection could be observed (a finalizer, a weakref
+    /// callback, or a `gc` callback): with `gc` enabled as CPython's
+    /// `PyGC_Collect()` after the atexit callbacks (`gc.callbacks` invoked),
+    /// otherwise as the callback-free `_PyGC_CollectNoFail` that
+    /// `finalize_modules` runs before module namespaces are cleared. Another
+    /// collection after the rebinding passes finalizes the cycles they left
+    /// unreachable; it calls no weakref callback, as CPython frees the weakref
+    /// objects of `__main__` together with their referents (U14d, decision
+    /// D1).
     pub fn run_exit_finalizers(&mut self) {
-        if !pyrust_core::finalizers_armed()
-            && pyrust_core::live_finalizable_instances() == 0
-            && !pyrust_core::has_pending_finalizers()
-        {
+        use crate::builtin_modules::gc::{
+            CollectCallbacks, collect_cycles, gc_is_enabled, has_gc_callbacks,
+        };
+        let finalizers_live = pyrust_core::finalizers_armed()
+            || pyrust_core::live_finalizable_instances() != 0
+            || pyrust_core::has_pending_finalizers();
+        let gc_enabled = gc_is_enabled(self);
+        if finalizers_live || pyrust_core::has_live_weakref_callbacks() {
+            self.run_pending_finalizers();
+            let mode = if gc_enabled {
+                CollectCallbacks::Gc
+            } else {
+                CollectCallbacks::WeakrefOnly
+            };
+            collect_cycles(self, 2, mode);
+        } else if gc_enabled && has_gc_callbacks(self) {
+            collect_cycles(self, 2, CollectCallbacks::Gc);
+        }
+        if !finalizers_live {
             return;
         }
         self.run_pending_finalizers();
@@ -642,6 +668,9 @@ impl Interpreter {
                 }
             }
         }
+        self.run_pending_finalizers();
+        // Cycles the rebinding left unreachable (`_PyGC_CollectNoFail`).
+        collect_cycles(self, 2, CollectCallbacks::Silent);
         self.run_pending_finalizers();
         pyrust_core::disarm_finalizers();
         self.sync_vm_hooks_flags();
@@ -692,8 +721,9 @@ impl Interpreter {
     /// Call `instance.__del__()`, reporting an exception through
     /// `sys.unraisablehook` instead of propagating it (CPython's
     /// `slot_tp_finalize`). A queued generator is finalized instead
-    /// (`_PyGen_Finalize`, issue #3739).
-    fn run_finalizer(&mut self, instance: Value) {
+    /// (`_PyGen_Finalize`, issue #3739). The cyclic collector calls it for
+    /// each finalizer it claims (PEP 442, U14d).
+    pub(crate) fn run_finalizer(&mut self, instance: Value) {
         if matches!(instance.kind(), ValueKind::Generator(_)) {
             let outer_frames = pyrust_core::take_captured_error_frames();
             let outer_line = pyrust_core::get_current_vm_line();

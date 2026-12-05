@@ -207,12 +207,20 @@ pub(crate) fn oserror_uses_init(kinds: &ExcClassKinds) -> bool {
     kinds.has_user_init && !kinds.has_user_new
 }
 
+/// Allocate an exception instance registered with the cyclic collector, so an
+/// exception → traceback → frame-locals cycle holding it can be freed (U14d).
+fn tracked_exception(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -> Value {
+    let instance = Rc::new(RefCell::new(PyInstance { class, attrs }));
+    pyrust_core::gc_track(&instance);
+    Value::py_instance(instance)
+}
+
 /// Allocate an `OSError`-family instance whose arguments are parsed later by
 /// `OSError.__init__` (see [`oserror_uses_init`]): empty `args`, every
 /// structured field unset (reads as `None`).
 pub(crate) fn instantiate_unparsed_os_error(class: Rc<RefCell<PyClass>>) -> Value {
     let attrs = base_exception_attrs(Value::tuple(Vec::new()), 6);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// The keyword-only constructor fields of the built-in exception families that
@@ -311,7 +319,7 @@ fn base_exception_attrs(args: Value, capacity: usize) -> InstanceAttrs {
 /// from its already-built `args` tuple.
 pub(crate) fn instantiate_base_layout_exception(class: Rc<RefCell<PyClass>>, args: Value) -> Value {
     let attrs = base_exception_attrs(args, 2);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// [`instantiate_exception`] for exactly one argument.  The interpreter's own
@@ -457,10 +465,7 @@ pub(crate) fn instantiate_exception_with_kinds(
             && let Some(errno_int) = oserror_remap_errno(&args[0])
             && let Some(subclass) = oserror_subclass_for_errno(errno_int)
         {
-            return Value::py_instance(Rc::new(RefCell::new(PyInstance {
-                class: subclass,
-                attrs,
-            })));
+            return tracked_exception(subclass, attrs);
         }
     } else if is_unicode_decode_error || is_unicode_encode_error || is_unicode_translate_error {
         // CPython 3.12: UnicodeDecodeError(encoding, object, start, end, reason)
@@ -522,7 +527,7 @@ pub(crate) fn instantiate_exception_with_kinds(
         attrs.insert_slot("message", message);
         attrs.insert_slot("exceptions", exceptions);
     }
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Instantiate an `OSError` (or subclass) with the structured attributes that
@@ -556,7 +561,7 @@ pub(crate) fn instantiate_os_error(
         "filename2",
         filename2.map(Value::string).unwrap_or_else(Value::none),
     );
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Instantiate an `ImportError` or `ModuleNotFoundError` with `.name` and
@@ -580,7 +585,7 @@ pub(crate) fn instantiate_import_error(
     };
     attrs.insert_slot("name", name_val);
     attrs.insert_slot("path", Value::none());
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Instantiate a `NameError` or `UnboundLocalError` with the `.name` instance
@@ -604,7 +609,7 @@ pub(crate) fn instantiate_name_error(
         None => Value::none(),
     };
     attrs.insert_slot("name", name_val);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Instantiate an `AttributeError` with the `.name` and `.obj` instance
@@ -626,7 +631,7 @@ pub(crate) fn instantiate_attribute_error(
     let mut attrs = base_exception_attrs(Value::tuple(vec![Value::string(message)]), 4);
     attrs.insert_slot("name", name.map(Value::string).unwrap_or_else(Value::none));
     attrs.insert_slot("obj", obj.unwrap_or_else(Value::none));
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Set the five Unicode-exception structured attributes (`encoding`, `object`,
@@ -698,7 +703,7 @@ pub(crate) fn instantiate_unicode_decode_error(
     attrs.insert_slot("start", start_val);
     attrs.insert_slot("end", end_val);
     attrs.insert_slot("reason", reason_val);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Instantiate a `UnicodeEncodeError` with its five structured attributes set
@@ -735,7 +740,7 @@ pub(crate) fn instantiate_unicode_encode_error(
     attrs.insert_slot("start", start_val);
     attrs.insert_slot("end", end_val);
     attrs.insert_slot("reason", reason_val);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    tracked_exception(class, attrs)
 }
 
 /// Ordered list of `(python_name, class_rc)` pairs for all 31 built-in

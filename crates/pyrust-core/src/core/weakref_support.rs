@@ -201,26 +201,106 @@ pub fn has_live_weakref_callbacks() -> bool {
     LIVE_WEAKREF_CALLBACK_COUNT.try_with(Cell::get).unwrap_or(0) != 0
 }
 
-/// Whether `target_addr` currently has at least one live weakref with a
-/// registered callback (used by U14c to block PEP 442-sensitive components
-/// until U14d implements weakref-callback ordering).
-pub(crate) fn target_has_live_weakref_callback(target_addr: usize) -> bool {
-    if !has_live_weakref_callbacks() {
-        return false;
+/// One weakref cleared because its referent is cyclic garbage (U14d).
+pub(crate) struct TakenWeakref {
+    /// The `weakref.ref` / proxy object, still alive unless it died already.
+    pub(crate) wrapper: Weak<RefCell<PyInstance>>,
+    /// The callback, taken out of the weakref (it is called at most once).
+    pub(crate) callback: Option<Value>,
+}
+
+/// Mark one registry entry dead and take its callback, keeping the live
+/// counters in step. The caller drops the callback outside every borrow.
+fn retire_weakref_entry(entry: &WeakrefRegistryEntry) -> Option<Value> {
+    entry.alive.set(false);
+    let callback = entry
+        .callback
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut cb| cb.take());
+    if callback.is_some() {
+        let _ = LIVE_WEAKREF_CALLBACK_COUNT.try_with(|c| c.set(c.get().saturating_sub(1)));
     }
-    LIVE_WEAKREF_REGISTRY
-        .try_with(|reg| {
-            let Ok(map) = reg.try_borrow() else {
-                return true;
-            };
-            let Some(entries) = map.get(&target_addr) else {
-                return false;
-            };
-            entries
-                .iter()
-                .any(|e| e.alive.get() && e.callback.try_borrow().map_or(true, |cb| cb.is_some()))
+    callback
+}
+
+/// Clear every weakref to the garbage object registered under `addr`, as
+/// CPython's `handle_weakrefs` does before any finalizer runs (U14d step 5a).
+///
+/// The entries are removed and marked dead, so `wr()` returns `None` from now
+/// on even if the object is later resurrected. They come back in the order
+/// CPython walks the referent's weakref list: callback weakrefs most recent
+/// first (LIFO), matching the refcount path in [`notify_object_dropped`].
+/// The caller decides which callbacks run: only those whose weakref object is
+/// not itself part of the garbage.
+pub(crate) fn take_weakref_entries_for(addr: usize) -> Vec<TakenWeakref> {
+    if !has_live_weakrefs() {
+        return Vec::new();
+    }
+    let entries = LIVE_WEAKREF_REGISTRY
+        .try_with(|reg| reg.try_borrow_mut().ok()?.remove(&addr))
+        .ok()
+        .flatten();
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    sub_live_weakrefs(entries.len());
+    entries
+        .into_iter()
+        .rev()
+        .map(|entry| TakenWeakref {
+            callback: retire_weakref_entry(&entry),
+            wrapper: entry.wrapper,
         })
-        .unwrap_or(false)
+        .collect()
+}
+
+/// Clear every weakref whose weakref *object* is cyclic garbage (its wrapper
+/// instance address is in `garbage_wrappers`), whatever its referent: CPython's
+/// `handle_weakrefs` clears weakrefs found in the unreachable set first, so
+/// their callbacks can never run on half-cleared objects (bpo-38006). Returns
+/// the dropped callbacks for the caller to release outside the registry.
+pub(crate) fn clear_weakrefs_owned_by_garbage(
+    garbage_wrappers: &std::collections::HashSet<usize, FxBuildHasher>,
+) -> Vec<Value> {
+    if !has_live_weakrefs() || garbage_wrappers.is_empty() {
+        return Vec::new();
+    }
+    let removed: Vec<WeakrefRegistryEntry> = LIVE_WEAKREF_REGISTRY
+        .try_with(|reg| {
+            let Ok(mut map) = reg.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let mut removed = Vec::new();
+            map.retain(|_, entries| {
+                let mut i = 0;
+                while i < entries.len() {
+                    let wrapper_addr = entries[i].wrapper.as_ptr() as usize;
+                    if garbage_wrappers.contains(&wrapper_addr) {
+                        removed.push(entries.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                !entries.is_empty()
+            });
+            removed
+        })
+        .unwrap_or_default();
+    sub_live_weakrefs(removed.len());
+    removed.iter().filter_map(retire_weakref_entry).collect()
+}
+
+/// Queue `(weakref, callback)` pairs for the interpreter's callback runner
+/// (`drain_pending_weakref_callbacks`), in order.
+pub(crate) fn queue_weakref_callbacks(callbacks: Vec<(Value, Value)>) {
+    if callbacks.is_empty() {
+        return;
+    }
+    let _ = PENDING_WEAKREF_CALLBACKS.try_with(|q| q.borrow_mut().extend(callbacks));
+    if let Some(tls) = crate::gil_tls::try_active_tls() {
+        tls.has_pending_weakref_callbacks.set(true);
+    }
 }
 
 /// Fast check: whether any finalized weakref callbacks are waiting to run.

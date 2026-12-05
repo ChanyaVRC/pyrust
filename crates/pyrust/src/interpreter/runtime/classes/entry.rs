@@ -324,6 +324,9 @@ impl Interpreter {
             slots,
             ..PyClass::new(class_name, qualname, base.clone(), attrs)
         }));
+        // Classes can sit in cycles (`A.inst = A()`): register the class
+        // with the cyclic collector (U14d).
+        pyrust_core::gc_track(&class);
         install_slot_member_descriptors(&class);
         class_mro_items(&class).map(|_| ())?;
 

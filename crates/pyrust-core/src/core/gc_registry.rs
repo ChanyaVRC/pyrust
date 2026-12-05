@@ -113,6 +113,35 @@ impl std::fmt::Debug for GcLink {
     }
 }
 
+/// A [`GcLink`] that untracks its payload when the link itself is dropped.
+///
+/// For payload structs that cannot implement `Drop` (U14d): `PyClass` is
+/// built with struct-update syntax (`..PyClass::new(..)`), which a `Drop`
+/// type forbids. Declared as the struct's first field, the link is dropped
+/// (and its entry unlinked) before any other field is released, so the
+/// registry never names a payload that is being torn down. Replacing a whole
+/// body in place (`*rc.borrow_mut() = new_body`) drops the old link at its
+/// own address, which simply untracks the payload.
+#[derive(Default, Clone, Debug)]
+#[repr(transparent)]
+pub struct GcOwnedLink(GcLink);
+
+impl std::ops::Deref for GcOwnedLink {
+    type Target = GcLink;
+
+    #[inline(always)]
+    fn deref(&self) -> &GcLink {
+        &self.0
+    }
+}
+
+impl Drop for GcOwnedLink {
+    #[inline]
+    fn drop(&mut self) {
+        gc_untrack(&self.0);
+    }
+}
+
 /// Kind of payload an entry points at, used to materialize a `Value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -123,6 +152,9 @@ pub enum GcKind {
     Instance = 3,
     Function = 4,
     Generator = 5,
+    /// Dynamically created classes (`class` statement, 3-argument `type()`;
+    /// U14d). The link lives in `PyClass::gc`.
+    Class = 6,
 }
 
 impl GcKind {
@@ -135,6 +167,7 @@ impl GcKind {
             3 => GcKind::Instance,
             4 => GcKind::Function,
             5 => GcKind::Generator,
+            6 => GcKind::Class,
             _ => return None,
         })
     }
@@ -144,8 +177,8 @@ impl GcKind {
 ///
 /// Implemented for the `Rc` payloads of `list` ([`ListInner`](crate::ListInner)),
 /// `dict` (`RefCell<PyDict>`), `set` ([`SetInner`](crate::SetInner)), instances
-/// (`RefCell<PyInstance>`, link inside `InstanceAttrs`), user functions and
-/// generator frames.
+/// (`RefCell<PyInstance>`, link inside `InstanceAttrs`), user functions,
+/// generator frames and classes (`RefCell<PyClass>`, link in `PyClass::gc`).
 pub trait GcTracked {
     const KIND: GcKind;
 

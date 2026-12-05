@@ -34,6 +34,9 @@ impl Interpreter {
             metatype,
             ..PyClass::new(name, qualname, base.clone(), attrs)
         }));
+        // Dynamic classes can sit in cycles: register with the cyclic
+        // collector, as `exec_make_class` does (U14d).
+        pyrust_core::gc_track(&class);
         install_slot_member_descriptors(&class);
         class_mro_items(&class).map(|_| ())?;
         if let Some(ref b) = base {
