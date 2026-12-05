@@ -820,6 +820,9 @@ impl Interpreter {
         // `tb_frame.f_lineno` when an exception is caught here (#2170).
         catch_lineno: u32,
     ) -> std::result::Result<usize, PyError> {
+        // The note a `raise` in this frame left for this very catch (#3827).
+        // Consumed whether or not a handler here catches the error.
+        let raise_site_context = self.cold.raise_context_attached.take();
         let h = if exc_table.is_empty() {
             // Fallback: dynamic SetupExcept/PopExcept handler stack.
             match exc_handlers.pop() {
@@ -835,13 +838,14 @@ impl Interpreter {
             }
         };
         let exc_val = self.materialize_pyerror(e)?;
-        self.attach_implicit_context(&exc_val);
+        // An explicit `raise` caught right here already attached the context
+        // at this depth; an error raised natively gets it now.
+        self.attach_catch_site_context(&exc_val, raise_site_context);
         let is_bare_reraise = std::mem::take(&mut self.reraise_is_bare);
         // The captured unwind frames are reset just below, so the deferred
         // traceback built here takes them rather than cloning them (#3590).
         self.cold.catch_takes_captured_frames = true;
         self.record_caught_exception_traceback(&exc_val, catch_lineno, is_bare_reraise);
-        self.cold.catch_takes_captured_frames = false;
         // Issue #2583: now that this exception is caught and its `__traceback__`
         // snapshot has been cloned out of the captured-frame thread-local, clear
         // the snapshot so a *new* exception raised inside this handler body
@@ -852,7 +856,13 @@ impl Interpreter {
         // `__traceback__`, so nothing is lost.  Explicit re-raises do their own
         // snapshot bookkeeping (`reset_captured_frames_if_reraise`) at the raise
         // site and are unaffected.
-        pyrust_core::reset_captured_error_frames();
+        //
+        // A deferred traceback built above consumed the flag and *took* the
+        // frames, which already left the snapshot empty (#3827); only a catch
+        // that kept the exception's existing chain still has to clear it.
+        if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+            pyrust_core::reset_captured_error_frames();
+        }
         // Leave every `except` / `finally` region of this frame the exception
         // escaped from (#3713).  Such a region's state names `h` as its
         // covering handler: states are nested like the regions, and the

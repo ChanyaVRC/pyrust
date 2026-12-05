@@ -185,6 +185,13 @@ impl Interpreter {
         // async comprehension (`async for`) attributes the catch node to the
         // enclosing real frame instead of `<listcomp>` (issues #2993, #3029).
         let catch_view_index = self.visible_view_index_for_depth(0);
+        if captured.is_empty()
+            && tail.is_none()
+            && let Some(view_index) = catch_view_index
+            && let Some(placeholder) = self.rearm_parked_catch_placeholder(view_index, catch_lineno)
+        {
+            return placeholder;
+        }
         let (catch_code, catch_globals) = {
             let last_view = catch_view_index.and_then(|idx| self.vm_frame_views.get(idx));
             let catch_func = last_view.and_then(|view| view.function().cloned());
@@ -310,6 +317,103 @@ impl Interpreter {
             }
         });
         placeholder
+    }
+
+    /// Hand the catching activation at `view_index` its idle parked
+    /// placeholder again, re-pointed at `catch_lineno` and the current caret
+    /// anchor, when that placeholder already describes this catch in every
+    /// other field (issue #3827).
+    ///
+    /// The caller has established that the catch carries no unwound frames
+    /// and no tail.  A parked placeholder was built by this very activation
+    /// (its liveness token is the activation's own) for a catch that
+    /// retained nothing else, and the catching frame's function, namespace
+    /// and pending-locals cell do not change during an activation, so the
+    /// state [`Self::build_deferred_traceback`] would assemble differs from
+    /// the parked one only in the line and the caret.  Rewriting those two
+    /// fields in place spares rebuilding the snapshot and dropping the old
+    /// one on every catch of a `try` / `except` loop.  Returns `None`, having
+    /// changed nothing, whenever any of that is not provably so.
+    fn rearm_parked_catch_placeholder(
+        &self,
+        view_index: usize,
+        catch_lineno: i64,
+    ) -> Option<Value> {
+        let view = self.vm_frame_views.get(view_index)?;
+        if view.gen_frame().is_some() {
+            return None;
+        }
+        let catch_function = match view.kind() {
+            FrameKind::Function => Some(view.function()?),
+            FrameKind::Script => None,
+            FrameKind::Class => return None,
+        };
+        let script_env = view.env().unwrap_or(&self.env);
+        let col_span = pyrust_core::get_current_vm_col_span();
+        with_frame_cache(self, view_index, |cache| {
+            let cache = cache?;
+            let spare = cache.spare_deferred_traceback.as_ref()?;
+            // The activation is the only owner: no exception refers to it.
+            if spare.refcount() != 1 {
+                return None;
+            }
+            let ValueKind::BuiltinObject { state: cell, .. } = spare.kind() else {
+                return None;
+            };
+            let mut slot = cell.try_borrow_mut().ok()?;
+            let state = slot.downcast_mut::<DeferredTracebackState>()?;
+            let same_activation = state
+                .catch_live_view
+                .as_ref()
+                .is_some_and(|(index, token)| {
+                    *index == view_index
+                        && std::ptr::eq(token.as_ptr(), Rc::as_ptr(&cache.live_token))
+                });
+            if !same_activation || !state.frames.is_empty() || !state.tail.is_none() {
+                return None;
+            }
+            let same_frame = match (catch_function, &state.catch_code, &state.catch_locals) {
+                (
+                    Some(function),
+                    TracebackCatchCodeSnapshot::Function(parked),
+                    CatchFrameLocals::Pending(pending),
+                ) => {
+                    // A locals mapping exposed since parking makes the catch
+                    // snapshot it instead of waiting on the shared cell.
+                    let has_locals_mapping = cache.persistent_function_locals.is_some()
+                        || cache
+                            .function_locals
+                            .as_ref()
+                            .is_some_and(|locals| locals.strong_count() > 0);
+                    Rc::ptr_eq(function, parked)
+                        && !has_locals_mapping
+                        && pending.get().is_none()
+                        && cache
+                            .pending_catch_locals
+                            .as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, pending))
+                }
+                (
+                    None,
+                    TracebackCatchCodeSnapshot::Module { filename },
+                    CatchFrameLocals::Module,
+                ) => {
+                    let script_filename = self.cold.script_filename.as_ref();
+                    Rc::ptr_eq(state.catch_globals.environment(), script_env)
+                        && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
+                            std::sync::Arc::ptr_eq(current, filename) || current == filename
+                        })
+                }
+                _ => false,
+            };
+            if !same_frame {
+                return None;
+            }
+            state.catch_lineno = catch_lineno;
+            state.catch_col_span = col_span;
+            drop(slot);
+            Some(spare.clone())
+        })
     }
 
     /// If `value` is a deferred-traceback placeholder, materialise it into a real

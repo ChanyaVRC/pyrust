@@ -97,6 +97,27 @@ fn for_iter_exhausted(
     ForIterUserOutcome::Exhausted
 }
 
+/// Is `expected` reached from `class` through `base` links of classes with a
+/// single base (`class` itself included)?  Borrows instead of cloning the
+/// links; a class with extra bases ends the walk with `false`, leaving the C3
+/// answer to `class_is_subclass_of` (#3827).
+fn single_base_chain_contains(
+    class: &Rc<RefCell<PyClass>>,
+    expected: &Rc<RefCell<PyClass>>,
+) -> bool {
+    if Rc::ptr_eq(class, expected) {
+        return true;
+    }
+    let borrowed = class.borrow();
+    if !borrowed.extra_bases.is_empty() {
+        return false;
+    }
+    borrowed
+        .base
+        .as_ref()
+        .is_some_and(|base| single_base_chain_contains(base, expected))
+}
+
 /// Outcome of advancing a `yield from` sub-iterator by one step.
 enum YieldFromStep {
     Yielded(Value),
@@ -482,6 +503,18 @@ impl Interpreter {
         let exc = self.active_exception.as_ref().ok_or_else(|| {
             PyError::runtime("internal error: MatchExcept with no active exception".to_string())
         })?;
+        // `except C:` naming the raised class or one of its single-base
+        // ancestors matches without the generic check's handle clones (#3827).
+        // Every such ancestor of an exception class below `object` is itself
+        // an exception class, so the generic check's validation could only
+        // fail for `object`.  Misses, tuples and multiple inheritance keep it.
+        if let ValueKind::PyClass(expected) = type_val.kind()
+            && let ValueKind::PyInstance(instance) = exc.kind()
+            && single_base_chain_contains(&instance.borrow().class, expected)
+            && !Rc::ptr_eq(expected, &crate::interpreter::object_class_singleton())
+        {
+            return Ok(true);
+        }
         self.exception_matches(exc, &type_val)
     }
 
@@ -697,6 +730,10 @@ impl Interpreter {
         pyrust_core::set_current_vm_col_span(col_span);
         let raise_line = code.line_at(raise_pc);
         let err = if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
+            // The trace function runs Python code between the raise and the
+            // catch, so the raise site's context note no longer proves the
+            // catch-site attach redundant (#3827).
+            self.cold.raise_context_attached = None;
             match self.vm_hook_exception(&err, raise_line) {
                 Ok(()) => err,
                 Err(trace_err) => trace_err,
