@@ -339,6 +339,9 @@ pub(crate) fn make_iterator(interp: &mut crate::Interpreter, v: &Value) -> Resul
             v.clone(),
         ))));
     }
+    if let Some(unpacked) = pyrust_builtins::generic_alias::generic_alias_unpacked(v) {
+        return make_iterator(interp, &Value::list(vec![unpacked]));
+    }
     let kind = match v.kind() {
         ValueKind::Generator(_) => IterKind::Generator,
         ValueKind::PyInstance(inst) => IterKind::PyInstance(Rc::clone(inst)),

@@ -152,15 +152,7 @@ fn install_descriptor_type_fields(kind: BuiltinTypeClass, class: &Rc<RefCell<PyC
                 fields.push((attr, member(attr, None)));
             }
             fields.push(("__isabstractmethod__", getset("__isabstractmethod__")));
-            // Instances keep a real `__dict__`, which generic attribute
-            // access serves before any class descriptor; this entry is the
-            // introspection surface only.
-            fields.push((
-                "__dict__",
-                pyrust_builtins::numeric_attrs_descriptor::owned_getset_descriptor(
-                    "__dict__", owner_name, class, None,
-                ),
-            ));
+            fields.push(("__dict__", getset("__dict__")));
         }
         BuiltinTypeClass::Super => {
             fields.push((
@@ -494,40 +486,26 @@ pyrust_core::gil_local! {
         // methods resolve to these builtins instead of falling through to
         // object.__new__ / object.__init__ which reject the extra arguments.
         let mut attrs: IndexMap<String, Value> = IndexMap::new();
-        attrs.insert(
-            "__new__".to_string(),
-            Value::builtin_function("type.__new__"),
-        );
-        attrs.insert(
-            "__init__".to_string(),
-            Value::builtin_function("type.__init__"),
-        );
-        // Issue #1956: register `type.__call__` so that `super().__call__(*a)`
-        // inside a metaclass `__call__` override resolves (via the metaclass
-        // MRO super-walk) to the default construct.
-        attrs.insert(
-            "__call__".to_string(),
-            Value::builtin_function("type.__call__"),
-        );
-        // Issue #2128: register the default `type.__prepare__` so
-        // `hasattr(type, '__prepare__')` is true, `type.__prepare__(name, bases)`
-        // returns a fresh dict, and `super().__prepare__(...)` resolves inside a
-        // custom metaclass.  It is a classmethod (receives the metaclass).
-        attrs.insert(
-            "__prepare__".to_string(),
-            Value::builtin_function("type.__prepare__"),
-        );
-        // `type.__setattr__` / `type.__delattr__` are the default class
-        // attribute slots; a metaclass override (`enum.EnumType`) chains to
-        // them through `super()` without re-dispatching to itself.
-        attrs.insert(
-            "__setattr__".to_string(),
-            Value::builtin_function("type.__setattr__"),
-        );
-        attrs.insert(
-            "__delattr__".to_string(),
-            Value::builtin_function("type.__delattr__"),
-        );
+        for (method, descriptor) in [
+            ("__new__", "type.__new__"),
+            ("__repr__", "type.__repr__"),
+            ("__call__", "type.__call__"),
+            ("__getattribute__", "type.__getattribute__"),
+            ("__setattr__", "type.__setattr__"),
+            ("__delattr__", "type.__delattr__"),
+            ("__init__", "type.__init__"),
+            ("__or__", "type.__or__"),
+            ("__ror__", "type.__ror__"),
+            ("mro", "type.mro"),
+            ("__subclasses__", "type.__subclasses__"),
+            ("__prepare__", "type.__prepare__"),
+            ("__instancecheck__", "type.__instancecheck__"),
+            ("__subclasscheck__", "type.__subclasscheck__"),
+            ("__dir__", "type.__dir__"),
+            ("__sizeof__", "type.__sizeof__"),
+        ] {
+            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+        }
         // PEP 585: `type` is subscriptable (`type[int]` → `types.GenericAlias`)
         // in CPython 3.9+.  Unlike `list`/`dict`/…, CPython does NOT expose a
         // `__class_getitem__` attribute on `type` (`hasattr(type,
@@ -546,9 +524,67 @@ pyrust_core::gil_local! {
             &cls,
             "__prepare__",
         );
-        cls.borrow_mut()
-            .attrs
-            .insert("__prepare__".to_string(), prepare);
+        {
+            use pyrust_builtins::native_field_descriptor::{
+                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+            };
+            let members: Vec<(&'static str, Value)> = [
+                "__basicsize__",
+                "__itemsize__",
+                "__flags__",
+                "__weakrefoffset__",
+                "__base__",
+                "__dictoffset__",
+            ]
+            .into_iter()
+            .map(|attr| {
+                (
+                    attr,
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Member,
+                        NativeFieldDomain::Type,
+                        attr,
+                        "type",
+                        &cls,
+                        None,
+                    ),
+                )
+            })
+            .collect();
+            let getsets: Vec<(&'static str, Value)> = [
+                "__name__",
+                "__qualname__",
+                "__bases__",
+                "__mro__",
+                "__module__",
+                "__abstractmethods__",
+                "__dict__",
+                "__doc__",
+                "__text_signature__",
+                "__annotations__",
+                "__type_params__",
+            ]
+            .into_iter()
+            .map(|attr| {
+                (
+                    attr,
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Getset,
+                        NativeFieldDomain::Type,
+                        attr,
+                        "type",
+                        &cls,
+                        None,
+                    ),
+                )
+            })
+            .collect();
+            let mut borrowed = cls.borrow_mut();
+            borrowed.attrs.insert("__prepare__".to_string(), prepare);
+            for (attr, descriptor) in members.into_iter().chain(getsets) {
+                borrowed.attrs.insert(attr.to_string(), descriptor);
+            }
+        }
         obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
         cls
     };
@@ -556,26 +592,162 @@ pyrust_core::gil_local! {
     /// Per-thread `PyClass` singleton for the `method` type.  In CPython,
     /// `type(instance.method)` returns `<class 'method'>` — a proper class
     /// whose metatype is `type`, so `type(type(c.m)) is type` holds.
-    /// Issue #1528: previously `type(c.m)` returned a `BuiltinFunction("method")`
-    /// sentinel, so `type(type(c.m))` resolved to `builtin_function_or_method`.
-    static METHOD_TYPE: Rc<RefCell<PyClass>> = Rc::new(RefCell::new(PyClass::new(
-        "method",
-        "method",
-        None,
-        IndexMap::new(),
-    )));
+    /// Issue #1528 / #3881.
+    static METHOD_TYPE: Rc<RefCell<PyClass>> = {
+        let obj = OBJECT_CLASS.with(Rc::clone);
+        let mut attrs: IndexMap<String, Value> = IndexMap::new();
+        for (method, descriptor) in [
+            ("__new__", "method.__new__"),
+            ("__repr__", "method.__repr__"),
+            ("__hash__", "method.__hash__"),
+            ("__call__", "method.__call__"),
+            ("__getattribute__", "method.__getattribute__"),
+            ("__setattr__", "method.__setattr__"),
+            ("__delattr__", "method.__delattr__"),
+            ("__lt__", "method.__lt__"),
+            ("__le__", "method.__le__"),
+            ("__eq__", "method.__eq__"),
+            ("__ne__", "method.__ne__"),
+            ("__gt__", "method.__gt__"),
+            ("__ge__", "method.__ge__"),
+            ("__reduce__", "method.__reduce__"),
+        ] {
+            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+        }
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "method",
+            "method",
+            Some(Rc::clone(&obj)),
+            attrs,
+        )));
+        {
+            use pyrust_builtins::native_field_descriptor::{
+                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+            };
+            let fields = [
+                (
+                    "__func__",
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Member,
+                        NativeFieldDomain::Method,
+                        "__func__",
+                        "method",
+                        &cls,
+                        Some("the function (or other callable) implementing a method"),
+                    ),
+                ),
+                (
+                    "__self__",
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Member,
+                        NativeFieldDomain::Method,
+                        "__self__",
+                        "method",
+                        &cls,
+                        Some("the instance to which a method is bound"),
+                    ),
+                ),
+                (
+                    "__doc__",
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Getset,
+                        NativeFieldDomain::Method,
+                        "__doc__",
+                        "method",
+                        &cls,
+                        None,
+                    ),
+                ),
+            ];
+            let mut borrowed = cls.borrow_mut();
+            for (attr, descriptor) in fields {
+                borrowed.attrs.insert(attr.to_string(), descriptor);
+            }
+        }
+        obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
+        cls
+    };
 
     /// Per-thread `PyClass` singleton for the `function` type.  In CPython,
     /// `type(lambda: None)` returns `<class 'function'>` — a proper class
     /// whose metatype is `type`, so `type(type(lambda: None)) is type` holds.
-    /// Issue #1528: previously `type(f)` for a user-defined function returned
-    /// a `BuiltinFunction("function")` sentinel.
-    static FUNCTION_TYPE: Rc<RefCell<PyClass>> = Rc::new(RefCell::new(PyClass::new(
-        "function",
-        "function",
-        None,
-        IndexMap::new(),
-    )));
+    /// Issue #1528 / #3881.
+    static FUNCTION_TYPE: Rc<RefCell<PyClass>> = {
+        let obj = OBJECT_CLASS.with(Rc::clone);
+        let mut attrs: IndexMap<String, Value> = IndexMap::new();
+        for (method, descriptor) in [
+            ("__new__", "function.__new__"),
+            ("__repr__", "function.__repr__"),
+            ("__call__", "function.__call__"),
+            ("__get__", "function.__get__"),
+        ] {
+            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+        }
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "function",
+            "function",
+            Some(Rc::clone(&obj)),
+            attrs,
+        )));
+        {
+            use pyrust_builtins::native_field_descriptor::{
+                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+            };
+            let members: Vec<(&'static str, Value)> = [
+                "__doc__",
+                "__globals__",
+                "__module__",
+                "__closure__",
+                "__builtins__",
+            ]
+            .into_iter()
+            .map(|attr| {
+                (
+                    attr,
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Member,
+                        NativeFieldDomain::Function,
+                        attr,
+                        "function",
+                        &cls,
+                        None,
+                    ),
+                )
+            })
+            .collect();
+            let getsets: Vec<(&'static str, Value)> = [
+                "__code__",
+                "__defaults__",
+                "__kwdefaults__",
+                "__annotations__",
+                "__type_params__",
+                "__dict__",
+                "__name__",
+                "__qualname__",
+            ]
+            .into_iter()
+            .map(|attr| {
+                (
+                    attr,
+                    native_field_descriptor_in_domain(
+                        NativeFieldKind::Getset,
+                        NativeFieldDomain::Function,
+                        attr,
+                        "function",
+                        &cls,
+                        None,
+                    ),
+                )
+            })
+            .collect();
+            let mut borrowed = cls.borrow_mut();
+            for (attr, descriptor) in members.into_iter().chain(getsets) {
+                borrowed.attrs.insert(attr.to_string(), descriptor);
+            }
+        }
+        obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
+        cls
+    };
 
     /// Per-thread `PyClass` singleton for the `module` type (`types.ModuleType`
     /// / `type(sys)` — issue #2970).  Constructible via `types.ModuleType(name,
@@ -864,6 +1036,30 @@ pyrust_core::gil_local! {
                  t.__origin__ is list and t.__args__ is (int,).",
             ),
         );
+        for (method, descriptor) in [
+            ("__new__", "types.GenericAlias.__new__"),
+            ("__repr__", "types.GenericAlias.__repr__"),
+            ("__hash__", "types.GenericAlias.__hash__"),
+            ("__call__", "types.GenericAlias.__call__"),
+            ("__getattribute__", "types.GenericAlias.__getattribute__"),
+            ("__lt__", "types.GenericAlias.__lt__"),
+            ("__le__", "types.GenericAlias.__le__"),
+            ("__eq__", "types.GenericAlias.__eq__"),
+            ("__ne__", "types.GenericAlias.__ne__"),
+            ("__gt__", "types.GenericAlias.__gt__"),
+            ("__ge__", "types.GenericAlias.__ge__"),
+            ("__iter__", "types.GenericAlias.__iter__"),
+            ("__or__", "types.GenericAlias.__or__"),
+            ("__ror__", "types.GenericAlias.__ror__"),
+            ("__getitem__", "types.GenericAlias.__getitem__"),
+            ("__mro_entries__", "types.GenericAlias.__mro_entries__"),
+            ("__instancecheck__", "types.GenericAlias.__instancecheck__"),
+            ("__subclasscheck__", "types.GenericAlias.__subclasscheck__"),
+            ("__reduce__", "types.GenericAlias.__reduce__"),
+            ("__dir__", "types.GenericAlias.__dir__"),
+        ] {
+            attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+        }
         let mut class = PyClass::new(
             "GenericAlias",
             "GenericAlias",
@@ -872,6 +1068,29 @@ pyrust_core::gil_local! {
         );
         class.canonical_tag = Some(pyrust_core::CanonicalClassTag::GenericAlias);
         let cls = Rc::new(RefCell::new(class));
+        {
+            use pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain;
+            let fields: Vec<(&'static str, Value)> = pyrust_builtins::generic_alias::NATIVE_FIELDS
+                .iter()
+                .map(|field| {
+                    (
+                        field.attr_name,
+                        native_field_descriptor_in_domain(
+                            field.kind,
+                            field.domain,
+                            field.attr_name,
+                            pyrust_builtins::generic_alias::TYPE_NAME,
+                            &cls,
+                            field.doc,
+                        ),
+                    )
+                })
+                .collect();
+            let mut borrowed = cls.borrow_mut();
+            for (attr, descriptor) in fields {
+                borrowed.attrs.insert(attr.to_string(), descriptor);
+            }
+        }
         obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
         cls
     };

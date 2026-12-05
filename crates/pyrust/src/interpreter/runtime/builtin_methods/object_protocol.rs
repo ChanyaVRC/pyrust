@@ -198,6 +198,23 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
                     .map(str::to_string)
                     .collect();
             }
+            if pyrust_builtins::generic_alias::is_generic_alias(value) {
+                let mut names = pyrust_builtins::generic_alias::as_generic_alias_origin(value)
+                    .map(|origin| dir_names(&origin))
+                    .unwrap_or_default();
+                for attr in [
+                    "__origin__",
+                    "__args__",
+                    "__parameters__",
+                    "__unpacked__",
+                    "__typing_unpacked_tuple_args__",
+                    "__mro_entries__",
+                    "__reduce__",
+                ] {
+                    names.push(attr.to_string());
+                }
+                return names;
+            }
             with_object_dunders(builtin_object_method_names(ops))
         }
         ValueKind::Generator(cell) => {
@@ -347,7 +364,21 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
                 owned_names(BUILTIN_FUNCTION_DIR_NAMES)
             }
         }
-        _ => Vec::new(),
+        ValueKind::BoundMethod { .. } | ValueKind::ClassBoundMethod { .. } => {
+            let mut names = Vec::new();
+            collect_class_names(&crate::interpreter::method_type_singleton(), &mut names);
+            names
+        }
+        ValueKind::SuperProxy { .. }
+        | ValueKind::SuperProxyClass { .. }
+        | ValueKind::SuperProxyUnbound { .. } => {
+            let mut names = Vec::new();
+            collect_class_names(
+                &crate::interpreter::BuiltinTypeClass::Super.singleton(),
+                &mut names,
+            );
+            names
+        }
     }
 }
 
@@ -658,6 +689,16 @@ fn builtin_object_method_names(ops: &dyn pyrust_core::BuiltinTypeOps) -> Vec<Str
                 .map(str::to_string)
                 .collect()
         }
+        _ if pyrust_builtins::union_type::is_union_type_ops(ops) => [
+            "__args__",
+            "__parameters__",
+            "__getitem__",
+            "__or__",
+            "__ror__",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
         _ => Vec::new(),
     }
 }

@@ -28,6 +28,20 @@ pub const DOC: &str = "Represent a PEP 604 union type
 
 E.g. for int | str";
 
+/// CPython 3.12.3 `types.UnionType` class-level member and getset descriptors.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::UnionType,
+        "__args__",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::UnionType,
+        "__parameters__",
+        Some("Type variables in the types.UnionType."),
+    ),
+];
+
 impl BuiltinTypeOps for UnionTypeOps {
     fn type_name(&self) -> &'static str {
         TYPE_NAME
@@ -219,11 +233,17 @@ fn collect_union_components(v: Value, out: &mut Vec<Value>) {
     out.push(v);
 }
 
+/// True if `ops` is the concrete [`UnionTypeOps`] operations table.
+#[inline]
+pub fn is_union_type_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    builtin_ops_is::<UnionTypeOps>(ops)
+}
+
 /// True if `v` is a `UnionType` `BuiltinObject`.
 pub fn is_union_type(v: &Value) -> bool {
     matches!(
         v.kind(),
-        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<UnionTypeOps>(ops)
+        ValueKind::BuiltinObject { ops, .. } if is_union_type_ops(ops)
     )
 }
 

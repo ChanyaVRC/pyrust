@@ -39,6 +39,11 @@ pub struct GenericAliasState {
 /// `Value`s.
 pub struct GenericAliasOps<const KIND: u8>;
 
+/// Bit flag set on `KIND` when the alias is an unpacked PEP 646 alias
+/// (`*list[int]`, `*tuple[int, str]`, produced by `next(iter(alias))`).
+const UNPACKED_BIT: u8 = 4;
+const BASE_MASK: u8 = 3;
+
 /// A plain PEP 585 `types.GenericAlias`.
 const PLAIN: u8 = 0;
 /// The `typing.Union` / `typing.Optional` representation.
@@ -50,20 +55,58 @@ const CALLABLE: u8 = 2;
 /// `(value, type(value))` pairs.
 const TYPING_LITERAL: u8 = 3;
 
+const PLAIN_UNPACKED: u8 = PLAIN | UNPACKED_BIT;
+const CALLABLE_UNPACKED: u8 = CALLABLE | UNPACKED_BIT;
+
 pub const GENERIC_ALIAS_OPS: &GenericAliasOps<PLAIN> = &GenericAliasOps;
+const PLAIN_UNPACKED_ALIAS_OPS: &GenericAliasOps<PLAIN_UNPACKED> = &GenericAliasOps;
 const TYPING_UNION_ALIAS_OPS: &GenericAliasOps<TYPING_UNION> = &GenericAliasOps;
 const CALLABLE_ALIAS_OPS: &GenericAliasOps<CALLABLE> = &GenericAliasOps;
+const CALLABLE_UNPACKED_ALIAS_OPS: &GenericAliasOps<CALLABLE_UNPACKED> = &GenericAliasOps;
 const TYPING_LITERAL_ALIAS_OPS: &GenericAliasOps<TYPING_LITERAL> = &GenericAliasOps;
 pub const TYPE_NAME: &str = "types.GenericAlias";
+
+/// CPython 3.12.3 `types.GenericAlias` class-level member and getset descriptors.
+pub const NATIVE_FIELDS: &[crate::native_field_descriptor::NativeFieldSpec] = &[
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::GenericAlias,
+        "__origin__",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::GenericAlias,
+        "__args__",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::member(
+        crate::native_field_descriptor::NativeFieldDomain::GenericAlias,
+        "__unpacked__",
+        None,
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::GenericAlias,
+        "__parameters__",
+        Some("Type variables in the GenericAlias."),
+    ),
+    crate::native_field_descriptor::NativeFieldSpec::getset(
+        crate::native_field_descriptor::NativeFieldDomain::GenericAlias,
+        "__typing_unpacked_tuple_args__",
+        None,
+    ),
+];
 
 #[inline(always)]
 fn generic_alias_ops_kind(ops: &dyn BuiltinTypeOps) -> Option<u8> {
     if builtin_ops_is::<GenericAliasOps<PLAIN>>(ops) {
         Some(PLAIN)
+    } else if builtin_ops_is::<GenericAliasOps<PLAIN_UNPACKED>>(ops) {
+        Some(PLAIN_UNPACKED)
     } else if builtin_ops_is::<GenericAliasOps<TYPING_UNION>>(ops) {
         Some(TYPING_UNION)
     } else if builtin_ops_is::<GenericAliasOps<CALLABLE>>(ops) {
         Some(CALLABLE)
+    } else if builtin_ops_is::<GenericAliasOps<CALLABLE_UNPACKED>>(ops) {
+        Some(CALLABLE_UNPACKED)
     } else if builtin_ops_is::<GenericAliasOps<TYPING_LITERAL>>(ops) {
         Some(TYPING_LITERAL)
     } else {
@@ -81,11 +124,17 @@ fn is_generic_alias_ops(ops: &dyn BuiltinTypeOps) -> bool {
 /// alias only compares with another union.
 #[inline(always)]
 const fn equality_family(kind: u8) -> u8 {
-    if kind == TYPING_UNION || kind == TYPING_LITERAL {
-        kind
+    let base = kind & BASE_MASK;
+    if base == TYPING_UNION || base == TYPING_LITERAL {
+        base
     } else {
         PLAIN
     }
+}
+
+#[inline(always)]
+const fn is_unpacked_kind(kind: u8) -> bool {
+    kind & UNPACKED_BIT != 0
 }
 
 impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
@@ -122,10 +171,24 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
         match name {
             "__origin__" => Some(s.origin.clone()),
             "__args__" => Some(s.args.clone()),
+            "__unpacked__" => Some(Value::bool_(is_unpacked_kind(KIND))),
             // `__parameters__` is the de-duplicated tuple of type variables
             // collected from `__args__` (CPython's `_Py_make_parameters`).
             // It is GenericAlias's own attribute and must not proxy to origin.
             "__parameters__" => Some(collect_parameters(&s.args)),
+            "__typing_unpacked_tuple_args__" => {
+                if is_unpacked_kind(KIND)
+                    && matches!(
+                        s.origin.kind(),
+                        ValueKind::PyClass(cls)
+                            if cls.borrow().canonical_tag == Some(CanonicalClassTag::Tuple)
+                    )
+                {
+                    Some(s.args.clone())
+                } else {
+                    Some(Value::none())
+                }
+            }
             // `_UnionGenericAlias` instance state: CPython names a two-member
             // union containing `NoneType` "Optional" and leaves `_name` unset
             // (`None`) otherwise; `__name__` falls back to the origin's.
@@ -214,8 +277,13 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
             state: other_state,
         } = other.kind()
         {
-            if generic_alias_ops_kind(other_ops).map(equality_family) != Some(equality_family(KIND))
-            {
+            let Some(other_kind) = generic_alias_ops_kind(other_ops) else {
+                return false;
+            };
+            if equality_family(other_kind) != equality_family(KIND) {
+                return false;
+            }
+            if is_unpacked_kind(other_kind) != is_unpacked_kind(KIND) {
                 return false;
             }
             let other_borrow = other_state.borrow();
@@ -265,7 +333,12 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
         } else {
             value_hash_u64(&s.args)?
         };
-        Some(origin_hash ^ args_hash)
+        let combined = origin_hash ^ args_hash;
+        if is_unpacked_kind(KIND) {
+            Some(combined ^ 0x9e37_79b9_7f4a_7c15)
+        } else {
+            Some(combined)
+        }
     }
 
     /// `GenericAlias` values are hashable (when their args are) and can serve
@@ -279,7 +352,9 @@ impl<const KIND: u8> BuiltinTypeOps for GenericAliasOps<KIND> {
         let ops: &'static dyn BuiltinTypeOps = match KIND {
             TYPING_UNION => TYPING_UNION_ALIAS_OPS,
             CALLABLE => CALLABLE_ALIAS_OPS,
+            CALLABLE_UNPACKED => CALLABLE_UNPACKED_ALIAS_OPS,
             TYPING_LITERAL => TYPING_LITERAL_ALIAS_OPS,
+            PLAIN_UNPACKED => PLAIN_UNPACKED_ALIAS_OPS,
             _ => GENERIC_ALIAS_OPS,
         };
         let value = Value::builtin_object_shared(ops, state.clone());
@@ -356,13 +431,15 @@ fn render_generic_alias_parts<C>(
         _ => pyrust_core::builtin_type_name(origin).into_owned(),
     };
 
+    let base_kind = kind & BASE_MASK;
+    let unpacked_prefix = if is_unpacked_kind(kind) { "*" } else { "" };
     // `typing.Union[X, NoneType]` (exactly two args, one of them
     // `NoneType`) renders as `typing.Optional[X]`, mirroring CPython's
     // `_SpecialForm`/`_GenericAlias.__repr__` for unions.  The flatten
     // helper in `typing.rs` always lowers `Optional[...]` to a `Union`
     // origin, so this is the single place the `Optional` spelling is
     // reconstructed.
-    let typing_union = kind == TYPING_UNION;
+    let typing_union = base_kind == TYPING_UNION;
     if typing_union
         && let ValueKind::Tuple(items) = args.kind()
         && items.len() == 2
@@ -394,7 +471,7 @@ fn render_generic_alias_parts<C>(
     // `_CallableGenericAlias.__repr__`: unless the alias is `[P, R]` with a
     // parameter expression `P`, re-bracket the flattened argument list as
     // `collections.abc.Callable[[A, B], R]` (the prefix is fixed in CPython).
-    if kind == CALLABLE
+    if base_kind == CALLABLE
         && let ValueKind::Tuple(items) = args.kind()
         && let Some((result, params)) = items.split_last()
         && !(items.len() == 2 && is_callable_param_expr(&items[0]))
@@ -415,7 +492,7 @@ fn render_generic_alias_parts<C>(
         }
         let result = render(context, result)?;
         return Ok(format!(
-            "collections.abc.Callable[[{}], {result}]",
+            "{unpacked_prefix}collections.abc.Callable[[{}], {result}]",
             rendered.join(", ")
         ));
     }
@@ -446,7 +523,7 @@ fn render_generic_alias_parts<C>(
         )?,
     };
 
-    Ok(format!("{origin_name}[{args_repr}]"))
+    Ok(format!("{unpacked_prefix}{origin_name}[{args_repr}]"))
 }
 
 fn data_only_arg_repr(_context: &mut (), value: &Value) -> pyrust_core::Result<String> {
@@ -605,7 +682,11 @@ pub fn repr_class_type_arg_with<C>(
     let (module, name, qualname) = {
         let class = class.borrow();
         (
-            class.attrs.get("__module__").cloned(),
+            class
+                .attrs
+                .get("__module__")
+                .filter(|v| !crate::native_field_descriptor::is_native_field_descriptor(v))
+                .cloned(),
             class.name.clone(),
             class.qualname.clone(),
         )
@@ -943,6 +1024,34 @@ pub fn generic_alias(origin: Value, args: Value) -> Value {
     Value::builtin_object(GENERIC_ALIAS_OPS, state)
 }
 
+/// Construct an unpacked copy (`*alias`, PEP 646) of a `GenericAlias`.
+pub fn generic_alias_unpacked(v: &Value) -> Option<Value> {
+    let ValueKind::BuiltinObject { ops, state } = v.kind() else {
+        return None;
+    };
+    let kind = generic_alias_ops_kind(ops)?;
+    let (origin, args) = {
+        let borrow = state.borrow();
+        let s = borrow.downcast_ref::<GenericAliasState>()?;
+        (s.origin.clone(), s.args.clone())
+    };
+    let new_state: Box<dyn Any> = Box::new(GenericAliasState { origin, args });
+    let new_ops: &'static dyn BuiltinTypeOps = match kind & BASE_MASK {
+        CALLABLE => CALLABLE_UNPACKED_ALIAS_OPS,
+        _ => PLAIN_UNPACKED_ALIAS_OPS,
+    };
+    Some(Value::builtin_object(new_ops, new_state))
+}
+
+/// Whether `v` is an unpacked PEP 646 `GenericAlias` (`*tuple[int, str]`).
+pub fn is_unpacked_generic_alias(v: &Value) -> bool {
+    matches!(
+        v.kind(),
+        ValueKind::BuiltinObject { ops, .. }
+            if generic_alias_ops_kind(ops).is_some_and(is_unpacked_kind)
+    )
+}
+
 /// Construct the internal alias representation owned by
 /// `typing.Union`/`typing.Optional`.
 ///
@@ -985,7 +1094,9 @@ pub fn callable_generic_alias(origin: Value, args: Value) -> Value {
 pub fn is_callable_generic_alias(v: &Value) -> bool {
     matches!(
         v.kind(),
-        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<GenericAliasOps<CALLABLE>>(ops)
+        ValueKind::BuiltinObject { ops, .. }
+            if builtin_ops_is::<GenericAliasOps<CALLABLE>>(ops)
+                || builtin_ops_is::<GenericAliasOps<CALLABLE_UNPACKED>>(ops)
     )
 }
 

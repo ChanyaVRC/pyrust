@@ -268,6 +268,60 @@ pub(crate) fn adapt_builtin_subclass_method(
 /// the concrete builtin adapter boundary.  Generic attribute/cache code must
 /// consume this typed result rather than infer semantics from punctuation in a
 /// dispatch key.
+/// Bind a non-data descriptor owned by `type` onto a class receiver when the
+/// class's own MRO does not define `name` (issue #3881).
+pub(crate) fn bind_type_metaclass_fallback(
+    class: &Rc<RefCell<PyClass>>,
+    name: &str,
+) -> Option<Value> {
+    match name {
+        "__instancecheck__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "__instancecheck__",
+            Value::py_class(Rc::clone(class)),
+            "type.__instancecheck__",
+        )),
+        "__subclasscheck__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "__subclasscheck__",
+            Value::py_class(Rc::clone(class)),
+            "type.__subclasscheck__",
+        )),
+        "__or__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "__or__",
+            Value::py_class(Rc::clone(class)),
+            "type.__or__",
+        )),
+        "__ror__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "__ror__",
+            Value::py_class(Rc::clone(class)),
+            "type.__ror__",
+        )),
+        "__prepare__" => {
+            let meta = crate::interpreter::metaclass_of(class);
+            let qualname = format!("{}.__prepare__", meta.borrow().qualname);
+            Some(pyrust_builtins::native_builtin_callable::native_class_builtin(
+                Value::builtin_function("type.__prepare__"),
+                Value::py_class(meta),
+                Rc::new("__prepare__".to_string()),
+                Rc::new(qualname),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Bind a `types.MethodType` object-protocol method onto a bound-method
+/// receiver (issue #3881).
+pub(crate) fn bind_method_object_protocol(target: &Value, name: &str) -> Option<Value> {
+    match name {
+        "__reduce__" => Some(pyrust_builtins::bound_method::bound_method_for_descriptor(
+            "__reduce__",
+            target.clone(),
+            "method.__reduce__",
+        )),
+        _ => None,
+    }
+}
+
 /// Resolve the owning `PyClass` for a builtin descriptor's owner name
 /// (`"object"`, `"type"`, primitive types like `"list"`/`"int"`/`"str"`, or
 /// dictionary views). Used by `__objclass__` and descriptor `__get__`
@@ -278,6 +332,13 @@ pub(super) fn resolve_builtin_owner_class(
     match owner {
         "object" => Some(crate::interpreter::object_class_singleton()),
         "type" => Some(crate::interpreter::type_class_singleton()),
+        "function" => Some(crate::interpreter::function_type_singleton()),
+        "method" => Some(crate::interpreter::method_type_singleton()),
+        "property" => Some(crate::interpreter::BuiltinTypeClass::Property.singleton()),
+        "staticmethod" => Some(crate::interpreter::BuiltinTypeClass::StaticMethod.singleton()),
+        "classmethod" => Some(crate::interpreter::BuiltinTypeClass::ClassMethod.singleton()),
+        "super" => Some(crate::interpreter::BuiltinTypeClass::Super.singleton()),
+        "types.GenericAlias" => Some(crate::interpreter::generic_alias_class_singleton()),
         "range" => Some(crate::interpreter::range_class_singleton()),
         "slice" => Some(crate::interpreter::BuiltinTypeClass::Slice.singleton()),
         "memoryview" => Some(crate::interpreter::BuiltinTypeClass::MemoryView.singleton()),
@@ -444,6 +505,10 @@ impl Interpreter {
             return Ok(Value::string(metadata.python_name()));
         }
         if name == "__qualname__" {
+            if let Some((owner, method)) = slot_parts.or(method_parts) {
+                let owner_qual = owner.rsplit('.').next().unwrap_or(owner);
+                return Ok(Value::string(format!("{owner_qual}.{method}")));
+            }
             return Ok(Value::string(metadata.python_qualname()));
         }
         if name == "__objclass__"
@@ -477,6 +542,18 @@ impl Interpreter {
             return Ok(pyrust_builtins::bound_method::bound_method(
                 "__get__",
                 target.clone(),
+            ));
+        }
+        if name == "__reduce__" && (is_slot_wrapper || is_method_desc) {
+            let desc = if is_slot_wrapper {
+                "wrapper_descriptor.__reduce__"
+            } else {
+                "method_descriptor.__reduce__"
+            };
+            return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                "__reduce__",
+                target.clone(),
+                desc,
             ));
         }
         if name == "__module__" {
@@ -780,12 +857,107 @@ impl Interpreter {
             }
             // `__slots__` member_descriptor exposes its descriptor
             // protocol as bound methods (`S.x.__get__`, …), issue #2084.
-            if pyrust_builtins::member_descriptor::is_member_descriptor(target)
-                && matches!(name, "__get__" | "__set__" | "__delete__")
+            if pyrust_builtins::member_descriptor::is_member_descriptor(target) {
+                if matches!(name, "__get__" | "__set__" | "__delete__") {
+                    return Ok(pyrust_builtins::bound_method::bound_method(
+                        name,
+                        target.clone(),
+                    ));
+                }
+                if name == "__reduce__" {
+                    return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                        "__reduce__",
+                        target.clone(),
+                        "member_descriptor.__reduce__",
+                    ));
+                }
+            }
+            if pyrust_builtins::native_field_descriptor::as_native_field_descriptor(target)
+                .is_some_and(|info| {
+                    info.kind == pyrust_builtins::native_field_descriptor::NativeFieldKind::Member
+                })
+                && name == "__reduce__"
             {
-                return Ok(pyrust_builtins::bound_method::bound_method(
-                    name,
+                return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                    "__reduce__",
                     target.clone(),
+                    "member_descriptor.__reduce__",
+                ));
+            }
+            // Numeric getset descriptors (`int.real`, `float.imag`, …) expose
+            // `__objclass__` and descriptor protocol methods (`__get__` /
+            // `__set__` / `__delete__`), issue #3881.
+            if let Some((_, class_name)) =
+                pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(target)
+            {
+                if name == "__objclass__"
+                    && let Some(cls) = resolve_builtin_owner_class(class_name)
+                {
+                    return Ok(Value::py_class(cls));
+                }
+                if matches!(name, "__get__" | "__set__" | "__delete__") {
+                    return Ok(pyrust_builtins::bound_method::bound_method(
+                        name,
+                        target.clone(),
+                    ));
+                }
+            }
+            if pyrust_builtins::unbound_method_descriptor::as_unbound_method_descriptor(target)
+                .is_some()
+                || pyrust_builtins::numeric_attrs_descriptor::as_method_descriptor(target).is_some()
+            {
+                if let Some((attr, class_name)) =
+                    pyrust_builtins::numeric_attrs_descriptor::as_method_descriptor(target)
+                {
+                    match name {
+                        "__name__" => return Ok(Value::string(attr)),
+                        "__qualname__" => return Ok(Value::string(format!("{class_name}.{attr}"))),
+                        "__objclass__" => {
+                            if let Some(cls) = resolve_builtin_owner_class(class_name) {
+                                return Ok(Value::py_class(cls));
+                            }
+                        }
+                        "__doc__" => return Ok(Value::none()),
+                        "__text_signature__" => {
+                            let sig = pyrust_builtins::text_signature::method(class_name, attr)
+                                .flatten()
+                                .map_or_else(Value::none, Value::string);
+                            return Ok(sig);
+                        }
+                        _ => {}
+                    }
+                }
+                match name {
+                    "__get__" => {
+                        return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                            "__get__",
+                            target.clone(),
+                            "method_descriptor.__get__",
+                        ));
+                    }
+                    "__call__" => {
+                        return Ok(pyrust_builtins::type_call_wrapper::call_wrapper(
+                            target.clone(),
+                            "method_descriptor",
+                        ));
+                    }
+                    "__reduce__" => {
+                        return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                            "__reduce__",
+                            target.clone(),
+                            "method_descriptor.__reduce__",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if pyrust_builtins::classmethod::is_native_class_method_descriptor(target)
+                && name == "__call__"
+            {
+                return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                    "__call__",
+                    target.clone(),
+                    "classmethod_descriptor.__call__",
                 ));
             }
             if let Some(method) =
@@ -804,18 +976,20 @@ impl Interpreter {
             if let Some(method) = union_class_method(target, name) {
                 return Ok(method);
             }
-            // Issue #2133: a `GenericAlias` (`list[int]`) proxies
-            // attribute access to its `__origin__`, so `list[int].
-            // __name__ == 'list'`, `.__mro__`, instance methods, etc.
-            // resolve to the origin's.  CPython's `ga_getattro` keeps a
-            // small reserved set on the alias itself (`__origin__`,
-            // `__args__`, `__parameters__` are served by `ops.getattr`
-            // above; `__class__` resolves to the GenericAlias type, not
-            // the origin; `__mro_entries__`/`__reduce__`/`__reduce_ex__`/
-            // `__copy__`/`__deepcopy__` are the alias's own protocol
-            // methods) and forwards everything else to the origin.
-            if pyrust_builtins::generic_alias::is_generic_alias(target)
-                && !matches!(
+            // Issue #2133 / #3881: a `GenericAlias` (`list[int]`) keeps its own
+            // reserved protocol attributes (`__origin__`, `__args__`,
+            // `__unpacked__`, `__parameters__`, `__typing_unpacked_tuple_args__`
+            // via `ops.getattr`; `__reduce__`, `__mro_entries__`, etc. here)
+            // and proxies everything else to `__origin__`.
+            if pyrust_builtins::generic_alias::is_generic_alias(target) {
+                if name == "__reduce__" {
+                    return Ok(pyrust_builtins::bound_method::bound_method_for_descriptor(
+                        "__reduce__",
+                        target.clone(),
+                        "types.GenericAlias.__reduce__",
+                    ));
+                }
+                if !matches!(
                     name,
                     "__class__"
                         | "__mro_entries__"
@@ -823,10 +997,10 @@ impl Interpreter {
                         | "__reduce_ex__"
                         | "__copy__"
                         | "__deepcopy__"
-                )
-                && let Some(origin) = ops.getattr(state, "__origin__")
-            {
-                return self.get_attr(&origin, name);
+                ) && let Some(origin) = ops.getattr(state, "__origin__")
+                {
+                    return self.get_attr(&origin, name);
+                }
             }
         }
         if builtin_has_method(target, name) {
