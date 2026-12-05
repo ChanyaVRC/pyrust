@@ -82,6 +82,11 @@ pub(super) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     let ValueKind::PyModule(module_rc) = module.kind() else {
         return;
     };
+    if let Some(exception) = crate::interpreter::lookup_exc_class("BlockingIOError") {
+        module_rc
+            .borrow_mut()
+            .insert_attr("BlockingIOError".to_string(), Value::py_class(exception));
+    }
     if let Some(exception) = crate::interpreter::lookup_exc_class("io.UnsupportedOperation") {
         module_rc.borrow_mut().insert_attr(
             "UnsupportedOperation".to_string(),

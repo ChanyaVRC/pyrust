@@ -1336,6 +1336,18 @@ pub(crate) fn emit_syntax_warning(
 
 pyrust_module! {
     constants {
+        // CPython 3.12.3 `warnings.__all__` (`Lib/warnings.py`).
+        "__all__" => Value::list(vec![
+            Value::string("warn"),
+            Value::string("warn_explicit"),
+            Value::string("showwarning"),
+            Value::string("formatwarning"),
+            Value::string("filterwarnings"),
+            Value::string("simplefilter"),
+            Value::string("resetwarnings"),
+            Value::string("catch_warnings"),
+        ]),
+
         // Warning category classes live in builtins, NOT in the warnings module.
         // CPython 3.12: `hasattr(warnings, 'UserWarning')` is False.
 

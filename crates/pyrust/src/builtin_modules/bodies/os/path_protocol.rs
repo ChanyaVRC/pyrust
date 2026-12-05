@@ -132,6 +132,111 @@ pub(super) fn prepare_os_module(interp: &mut Interpreter, module: &Value) {
     }
 }
 
+/// Leading names of CPython 3.12.3 `os.__all__` (`Lib/os.py`).
+const OS_ALL_HEAD: &[&str] = &[
+    "altsep",
+    "curdir",
+    "pardir",
+    "sep",
+    "pathsep",
+    "linesep",
+    "defpath",
+    "name",
+    "path",
+    "devnull",
+    "SEEK_SET",
+    "SEEK_CUR",
+    "SEEK_END",
+    "fsencode",
+    "fsdecode",
+    "get_exec_path",
+    "fdopen",
+    "extsep",
+];
+
+/// Trailing names appended after `_get_exports_list(posix|nt)` in CPython
+/// 3.12.3 `Lib/os.py`, included when present on `os`.
+const OS_ALL_TAIL: &[&str] = &[
+    "makedirs",
+    "removedirs",
+    "renames",
+    "walk",
+    "fwalk",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execvp",
+    "execvpe",
+    "getenv",
+    "supports_bytes_environ",
+    "environb",
+    "getenvb",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "popen",
+];
+
+/// Public attributes defined on `os` that CPython 3.12.3 intentionally
+/// excludes from `os.__all__`.
+const OS_NOT_IN_ALL: &[&str] = &[
+    "GenericAlias",
+    "Mapping",
+    "MutableMapping",
+    "PathLike",
+    "ScandirIterator",
+    "abc",
+    "add_dll_directory",
+    "st",
+    "supports_dir_fd",
+    "supports_effective_ids",
+    "supports_fd",
+    "supports_follow_symlinks",
+    "sys",
+];
+
+/// Build CPython 3.12.3's `os.__all__` filtered strictly to attributes that
+/// actually exist on `mod_rc` so `from os import *` succeeds on every platform.
+fn build_os_all(mod_rc: &Rc<RefCell<PyModule>>) -> Value {
+    let borrowed = mod_rc.borrow();
+    let has = |name: &str| borrowed.attrs.contains_key(name);
+    let mut all: Vec<String> = Vec::with_capacity(borrowed.attrs.len());
+
+    for &name in OS_ALL_HEAD {
+        if has(name) {
+            all.push(name.to_string());
+        }
+    }
+    if has("_exit") {
+        all.push("_exit".to_string());
+    }
+
+    let mut middle: Vec<String> = borrowed
+        .attrs
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            !s.starts_with('_')
+                && !OS_ALL_HEAD.contains(&s)
+                && !OS_ALL_TAIL.contains(&s)
+                && !OS_NOT_IN_ALL.contains(&s)
+        })
+        .cloned()
+        .collect();
+    middle.sort();
+    all.extend(middle);
+
+    for &name in OS_ALL_TAIL {
+        if has(name) && !all.iter().any(|existing| existing == name) {
+            all.push(name.to_string());
+        }
+    }
+
+    Value::list(all.into_iter().map(Value::string).collect())
+}
+
 /// Bind `os.path` through the module cache (single construction), mirror POSIX
 /// exports on Unix, and populate `os.supports_fd` / `os.supports_follow_symlinks`.
 pub(super) fn post_load_os_module(
@@ -177,11 +282,17 @@ pub(super) fn post_load_os_module(
             follow_set.insert(key);
         }
     }
-    let mut mod_mut = mod_rc.borrow_mut();
-    mod_mut.insert_attr("supports_fd".to_string(), Value::set(fd_set));
-    mod_mut.insert_attr(
-        "supports_follow_symlinks".to_string(),
-        Value::set(follow_set),
-    );
+    {
+        let mut mod_mut = mod_rc.borrow_mut();
+        mod_mut.insert_attr("supports_fd".to_string(), Value::set(fd_set));
+        mod_mut.insert_attr(
+            "supports_follow_symlinks".to_string(),
+            Value::set(follow_set),
+        );
+    }
+
+    // 3. Publish CPython 3.12.3 `os.__all__` filtered to attributes present on `os`.
+    let os_all = build_os_all(mod_rc);
+    mod_rc.borrow_mut().insert_attr("__all__".to_string(), os_all);
     Ok(())
 }

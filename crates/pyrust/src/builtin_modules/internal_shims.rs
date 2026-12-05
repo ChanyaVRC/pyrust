@@ -1002,6 +1002,9 @@ define_reexport_shims! {
     },
 
     _threading_local {
+        constants {
+            "__all__" => Value::list(vec![Value::string("local")]),
+        }
         init(interp, module) {
             copy_selected_from(
                 interp,

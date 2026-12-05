@@ -72,7 +72,6 @@ pyrust_module! {
             Value::string("ALL_COMPLETED"),
             Value::string("CancelledError"),
             Value::string("TimeoutError"),
-            Value::string("InvalidStateError"),
             Value::string("BrokenExecutor"),
             Value::string("Future"),
             Value::string("Executor"),

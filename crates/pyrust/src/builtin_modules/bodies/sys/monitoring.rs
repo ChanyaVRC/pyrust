@@ -114,7 +114,6 @@ pub(super) fn make_monitoring_module() -> Value {
     for (name, reg) in [
         ("use_tool_id", "sys.monitoring.use_tool_id"),
         ("free_tool_id", "sys.monitoring.free_tool_id"),
-        ("clear_tool_id", "sys.monitoring.clear_tool_id"),
         ("get_tool", "sys.monitoring.get_tool"),
         ("get_events", "sys.monitoring.get_events"),
         ("set_events", "sys.monitoring.set_events"),
@@ -239,29 +238,6 @@ pub(super) fn free_tool_id(
     let tid = parse_tool_id(interp, &args[0].value, "free_tool_id")?;
     let mut st = interp.features().monitoring_mut();
     st.tools[tid] = None;
-    Ok(Value::none())
-}
-
-pub(super) fn clear_tool_id(
-    interp: &mut Interpreter,
-    args: &[ExpandedCallArg],
-    fn_name: &str,
-) -> Result<Value> {
-    reject_keyword_args_expanded(fn_name, args)?;
-    if args.len() != 1 {
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "clear_tool_id() takes exactly 1 argument ({} given)",
-                args.len()
-            ),
-        ));
-    }
-    let tid = parse_tool_id(interp, &args[0].value, "clear_tool_id")?;
-    let mut st = interp.features().monitoring_mut();
-    st.global_events[tid] = 0;
-    st.local_events[tid].clear();
-    st.callbacks[tid].clear();
     Ok(Value::none())
 }
 

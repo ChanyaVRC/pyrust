@@ -227,8 +227,6 @@ pub(crate) const ASYNCIO_ALL: &[&str] = &[
     "_set_running_loop",
     "get_running_loop",
     "_get_running_loop",
-    "DefaultEventLoopPolicy",
-    "SelectorEventLoop",
     // exceptions
     "BrokenBarrierError",
     "CancelledError",
@@ -309,6 +307,31 @@ pub(crate) const ASYNCIO_ALL: &[&str] = &[
     "Transport",
     "DatagramTransport",
     "SubprocessTransport",
+];
+
+/// Platform-specific `asyncio.__all__` tail from `windows_events.__all__`
+/// (Windows) or `unix_events.__all__` (POSIX) in CPython 3.12.3 order.
+/// Filtered in `post_load_init` to attributes actually present on `asyncio`.
+#[cfg(windows)]
+const ASYNCIO_PLATFORM_ALL: &[&str] = &[
+    "SelectorEventLoop",
+    "ProactorEventLoop",
+    "IocpProactor",
+    "DefaultEventLoopPolicy",
+    "WindowsSelectorEventLoopPolicy",
+    "WindowsProactorEventLoopPolicy",
+];
+
+#[cfg(not(windows))]
+const ASYNCIO_PLATFORM_ALL: &[&str] = &[
+    "SelectorEventLoop",
+    "AbstractChildWatcher",
+    "SafeChildWatcher",
+    "FastChildWatcher",
+    "PidfdChildWatcher",
+    "MultiLoopChildWatcher",
+    "ThreadedChildWatcher",
+    "DefaultEventLoopPolicy",
 ];
 
 const CLASS_MODULES: &[(&str, &str)] = &[
@@ -411,13 +434,18 @@ pub(crate) fn post_load_init(
             }
         }
     }
-    // 2. Publish `__all__` as a Python tuple matching CPython 3.12.
-    let all_tuple = Value::tuple(
-        ASYNCIO_ALL
+    // 2. Publish `__all__` as a Python tuple matching CPython 3.12.3,
+    //    filtered to attributes actually present on `asyncio`.
+    let all_tuple = {
+        let m = module.borrow();
+        let names: Vec<Value> = ASYNCIO_ALL
             .iter()
+            .chain(ASYNCIO_PLATFORM_ALL.iter())
+            .filter(|&&name| m.get_attr_value(name).is_some())
             .map(|&name| Value::string(name))
-            .collect(),
-    );
+            .collect();
+        Value::tuple(names)
+    };
     module
         .borrow_mut()
         .insert_attr("__all__".to_string(), all_tuple);
