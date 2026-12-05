@@ -138,9 +138,11 @@ impl Interpreter {
             closure_cells,
             is_memo_pure,
             iterable_coroutine: std::cell::Cell::new(false),
+            gc: pyrust_core::GcLink::new(),
             precompiled_code: Some(proto_code),
             wrapped_func: None,
         });
+        pyrust_core::gc_track(&func);
         Ok(Value::user_function(func))
     }
 

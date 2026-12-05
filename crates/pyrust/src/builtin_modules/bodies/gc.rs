@@ -16,8 +16,10 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::is_any_native_state_ops;
 use crate::error::{PyError, Result};
-use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyIndex, PyValue};
-use crate::interpreter::{ExpandedCallArg, Interpreter, key_to_value, object_class_singleton};
+use crate::interpreter::builtin_args::{FromValue, OptValueRef, OptionalArg, PyIndex, PyValue};
+use crate::interpreter::{
+    ExpandedCallArg, Interpreter, key_to_value, object_class_singleton, value_type_name_str,
+};
 use crate::value::{PyDict, PyKey, Value, ValueKind};
 
 const DEBUG_STATS: i64 = 1;
@@ -321,6 +323,67 @@ fn collect_live_tracked_objects(interp: &Interpreter) -> Vec<Value> {
     tracked
 }
 
+/// Every object CPython's `gc.get_objects()` would list: the GC registry's
+/// generations 0–2 (U14b), plus objects reachable from the interpreter roots
+/// that are not registered at all (natively built instances, classes,
+/// modules, cells, ...). Registered objects found by the root walk are
+/// skipped, so frozen objects stay hidden as in CPython and nothing is
+/// listed twice.
+fn collect_gc_universe(interp: &Interpreter) -> Vec<Value> {
+    let walked = collect_live_tracked_objects(interp);
+    let mut registered: HashSet<usize> = HashSet::new();
+    for generation in 0..=pyrust_core::GC_PERMANENT_GENERATION {
+        registered.extend(pyrust_core::gc_generation_payload_addrs(generation));
+    }
+    let mut objects = Vec::new();
+    for generation in 0..pyrust_core::GC_GENERATIONS {
+        objects.extend(pyrust_core::gc_generation_values(generation));
+    }
+    objects.extend(walked.into_iter().filter(|value| {
+        pyrust_core::gc_value_payload_addr(value).is_none_or(|addr| !registered.contains(&addr))
+    }));
+    objects
+}
+
+/// `_Py_convert_optional_to_ssize_t` for `gc.get_objects(generation)`, then
+/// CPython 3.12's range checks; `None` (and its C default `-1`) mean "all".
+fn get_objects_generation(interp: &mut Interpreter, generation: &Value) -> Result<Option<usize>> {
+    if generation.is_none() {
+        return Ok(None);
+    }
+    let Some(resolved) = interp.try_value_to_index(generation)? else {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "argument should be integer or None, not '{}'",
+                value_type_name_str(generation)
+            ),
+        ));
+    };
+    let index = PyIndex::try_from_value(&resolved, "get_objects", "generation")?;
+    let Some(generation) = index.as_isize() else {
+        return Err(PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C ssize_t",
+        ));
+    };
+    match generation {
+        -1 => Ok(None),
+        g if g < 0 => Err(PyError::named(
+            "ValueError",
+            "generation parameter cannot be negative",
+        )),
+        g if g as usize >= pyrust_core::GC_GENERATIONS => Err(PyError::named(
+            "ValueError",
+            format!(
+                "generation parameter must be less than the number of available generations ({})",
+                pyrust_core::GC_GENERATIONS
+            ),
+        )),
+        g => Ok(Some(g as usize)),
+    }
+}
+
 fn current_callbacks_snapshot(interp: &mut Interpreter) -> Vec<Value> {
     let cb_list = interp
         .cold
@@ -393,11 +456,8 @@ pyrust_module! {
     fn collect(#[default(OptionalArg::Omitted)] generation: OptValueRef<'_>) -> Result<Value> {
         let generation_num = match generation.as_value() {
             None => 2i64,
-            Some(v) => {
-                use crate::interpreter::builtin_args::FromValue;
-                PyIndex::try_from_value_with_interp(_interp, v, "collect", "generation")?
-                    .expect_i64("collect", "generation")?
-            }
+            Some(v) => PyIndex::try_from_value_with_interp(_interp, v, "collect", "generation")?
+                .expect_i64("collect", "generation")?,
         };
         if !(0..=2).contains(&generation_num) {
             return Err(PyError::named("ValueError", "invalid generation"));
@@ -419,28 +479,28 @@ pyrust_module! {
             let mut state = _interp.features().gc_mut();
             let gen_idx = generation_num as usize;
             state.stats[gen_idx].0 += 1;
+            // CPython's `gc_collect_main` counter update; the young count is
+            // reset by the registry below.
             match gen_idx {
-                0 => {
-                    state.counts.0 = 0;
-                    state.counts.1 += 1;
-                }
+                0 => state.older_counts.0 += 1,
                 1 => {
-                    state.counts.0 = 0;
-                    state.counts.1 = 0;
-                    state.counts.2 += 1;
+                    state.older_counts.0 = 0;
+                    state.older_counts.1 += 1;
                 }
-                _ => {
-                    state.counts = (0, 0, 0);
-                }
+                _ => state.older_counts = (0, 0),
             }
         }
+        // Nothing is freed yet (cycle detection is U14c): every tracked
+        // object of the collected generations survives into the next one.
+        pyrust_core::gc_promote_survivors(generation_num as usize);
 
         invoke_gc_callbacks(_interp, &callbacks, "stop", generation_num, 0, 0);
         Ok(Value::int(0))
     }
 
     fn get_count() -> Result<Value> {
-        let (c0, c1, c2) = _interp.features().gc().counts;
+        let c0 = i64::from(pyrust_core::gc_young_count());
+        let (c1, c2) = _interp.features().gc().older_counts;
         Ok(Value::tuple(vec![
             Value::int(c0),
             Value::int(c1),
@@ -471,6 +531,7 @@ pyrust_module! {
             Some(v) => Some(v.expect_i64("set_threshold", "threshold2")?),
             None => None,
         };
+        pyrust_core::gc_set_threshold0(t0);
         let mut state = _interp.features().gc_mut();
         state.thresholds.0 = t0;
         if let Some(v1) = t1 {
@@ -493,25 +554,13 @@ pyrust_module! {
     }
 
     fn get_objects(#[default(OptionalArg::Omitted)] generation: OptValueRef<'_>) -> Result<Value> {
-        let gen_opt = match generation.as_value() {
+        let generation = match generation.as_value() {
             None => None,
-            Some(v) if v.is_none() => None,
-            Some(v) => {
-                use crate::interpreter::builtin_args::FromValue;
-                let g = PyIndex::try_from_value_with_interp(_interp, v, "get_objects", "generation")?
-                    .expect_i64("get_objects", "generation")?;
-                if !(0..=2).contains(&g) {
-                    return Err(PyError::named(
-                        "ValueError",
-                        "generation must be between 0 and 2",
-                    ));
-                }
-                Some(g)
-            }
+            Some(v) => get_objects_generation(_interp, v)?,
         };
-        match gen_opt {
-            None | Some(0) => Ok(Value::list(collect_live_tracked_objects(_interp))),
-            Some(_) => Ok(Value::list(Vec::new())),
+        match generation {
+            None => Ok(Value::list(collect_gc_universe(_interp))),
+            Some(generation) => Ok(Value::list(pyrust_core::gc_generation_values(generation))),
         }
     }
 
@@ -527,7 +576,7 @@ pyrust_module! {
         if objs.is_empty() {
             return Ok(Value::list(Vec::new()));
         }
-        let universe = collect_live_tracked_objects(_interp);
+        let universe = collect_gc_universe(_interp);
         let mut referrers = Vec::new();
         let mut refs = Vec::new();
         for candidate in universe {
@@ -565,17 +614,17 @@ pyrust_module! {
     }
 
     fn freeze() -> Result<Value> {
-        let count = collect_live_tracked_objects(_interp).len().max(1) as i64;
-        _interp.features().gc_mut().freeze_count += count;
+        pyrust_core::gc_freeze();
+        _interp.features().gc_mut().older_counts = (0, 0);
         Ok(Value::none())
     }
 
     fn unfreeze() -> Result<Value> {
-        _interp.features().gc_mut().freeze_count = 0;
+        pyrust_core::gc_unfreeze();
         Ok(Value::none())
     }
 
     fn get_freeze_count() -> Result<Value> {
-        Ok(Value::int(_interp.features().gc().freeze_count))
+        Ok(Value::int(pyrust_core::gc_freeze_count() as i64))
     }
 }

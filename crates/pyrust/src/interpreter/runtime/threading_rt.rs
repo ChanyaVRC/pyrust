@@ -744,6 +744,10 @@ impl Interpreter {
                 // Drop all Python objects and `worker_interp` WHILE STILL HOLDING THE GIL!
                 drop(_digit_guard);
                 drop(worker_interp);
+                // The traceback frames of the thread's last unwinding error
+                // (with their locals) live in an OS thread-local that would
+                // otherwise be freed at thread exit, after the GIL is gone.
+                pyrust_core::reset_captured_error_frames();
 
                 // Release GIL and decrement active worker count before dropping `_tls_guard`.
                 worker_gil.finish_worker(true);

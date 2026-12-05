@@ -15,6 +15,15 @@
 pub struct ListInner {
     pub items: RefCell<Vec<Value>>,
     pub obj_id: u64,
+    /// GC registry back-link (U14b); tracked by [`Value::list`].
+    pub(crate) gc: GcLink,
+}
+
+impl Drop for ListInner {
+    #[inline]
+    fn drop(&mut self) {
+        gc_untrack(&self.gc);
+    }
 }
 
 /// Shared backing for a Python `tuple` (heap variant: the empty tuple and
@@ -38,4 +47,7 @@ pub struct SetInner {
     pub obj_id: u64,
     /// Weak memo of this set's live-iterator mutation registration (#3731).
     pub(crate) mutation_state_memo: MutationStateMemo,
+    /// GC registry back-link (U14b); tracked by [`Value::set`] and untracked
+    /// by the weakref-notifying `Drop` in `weakref_support.rs`.
+    pub(crate) gc: GcLink,
 }

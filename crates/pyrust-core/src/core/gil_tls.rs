@@ -32,6 +32,8 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::gc_registry::GcRegistryHot;
+
 /// Next globally unique slot index for [`GilLocalKey`] entries.
 static NEXT_GIL_LOCAL_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -66,6 +68,10 @@ pub struct HotTlsState {
     pub next_obj_id: Cell<Option<u64>>,
     /// Monotonic NaN identity payload counter (`nanbox_strings.rs`).
     pub nan_identity_counter: Cell<u64>,
+    /// Generational GC tracking registry (`gc_registry.rs`, U14b). Inline
+    /// rather than a `gil_local!` slot: tracking runs on every container
+    /// allocation and free, where a slot lookup's dependent loads would show.
+    pub(crate) gc_registry: GcRegistryHot,
     /// Lazily-initialized [`GilLocalKey`] storage slots.
     ///
     /// Each slot holds a heap-pinned `Box<dyn Any>` whose interior address
@@ -87,6 +93,7 @@ impl HotTlsState {
             active_collection_mutation_states: Cell::new(0),
             next_obj_id: Cell::new(Some(1)),
             nan_identity_counter: Cell::new(0),
+            gc_registry: GcRegistryHot::new(),
             slots: UnsafeCell::new(Vec::new()),
         }
     }
@@ -126,6 +133,8 @@ impl Drop for HotTlsOwner {
         // and mark teardown active so `try_active_tls` returns `None` instead
         // of re-initializing during destructor execution.
         let self_ptr = self.as_ptr();
+        // Nothing drains this registry's remote-untrack inbox from here on.
+        self.state.gc_registry.retire();
         let _ = TLS_TEARING_DOWN.try_with(|flag| flag.set(true));
         let _ = ACTIVE_TLS.try_with(|cell| {
             if cell.get() == self_ptr {
@@ -213,6 +222,17 @@ pub fn try_active_tls() -> Option<&'static HotTlsState> {
     Some(unsafe { &*ptr })
 }
 
+/// The active [`HotTlsState`] without the lazy initialization of
+/// [`try_active_tls`]: `None` when this thread has no active state, including
+/// while thread-local storage is torn down. For `Drop` paths that only undo
+/// work done under an already-active state (GC untracking).
+#[inline(always)]
+pub(crate) fn peek_active_tls() -> Option<&'static HotTlsState> {
+    let ptr = ACTIVE_TLS.try_with(Cell::get).ok()?;
+    // SAFETY: Same lifetime & GIL exclusivity guarantee as `active_tls`.
+    (!ptr.is_null()).then(|| unsafe { &*ptr })
+}
+
 /// Whether a weakref callback or a `__del__` call is queued, without the lazy
 /// initialization of [`try_active_tls`]: a thread with no active state cannot
 /// have queued anything, because queueing goes through `try_active_tls`. One
@@ -265,6 +285,10 @@ impl GilTlsGuard {
     #[inline]
     pub unsafe fn enter(owner: &HotTlsOwner) -> Self {
         let prev = ACTIVE_TLS.with(|cell| cell.replace(owner.as_ptr()));
+        // Objects this thread still holds once it releases the GIL (its OS
+        // thread-locals, freed at thread exit) untrack through the group's
+        // GC inbox rather than whatever state is active then.
+        crate::gc_registry::note_gil_group(&owner.state.gc_registry);
         Self { prev }
     }
 }

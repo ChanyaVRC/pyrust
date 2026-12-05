@@ -233,10 +233,12 @@ impl Interpreter {
         if plan.has_finalizer {
             self.note_possible_finalizable_instance(class);
         }
-        Value::py_instance(Rc::new(RefCell::new(PyInstance {
+        let instance = Rc::new(RefCell::new(PyInstance {
             class: Rc::clone(class),
             attrs: InstanceAttrs::new(),
-        })))
+        }));
+        pyrust_core::gc_track(&instance);
+        Value::py_instance(instance)
     }
 
     /// The default `type.__call__` behaviour: allocate via `__new__` and run
@@ -478,6 +480,7 @@ impl Interpreter {
             class: Rc::clone(&class),
             attrs: InstanceAttrs::new(),
         }));
+        pyrust_core::gc_track(&instance);
 
         // `prim` (the primitive-base classification) was resolved together with
         // `__new__` / `__init__` in the single construction-plan walk above.

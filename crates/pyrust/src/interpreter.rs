@@ -156,13 +156,19 @@ pub(crate) struct AtexitCallback {
 }
 
 /// Per-interpreter runtime state for the `gc` module (issue #3246).
+///
+/// The young-generation count, the generation lists and the permanent
+/// (frozen) generation live in the hot GC registry of `pyrust_core`
+/// (`gc_young_count`, `gc_promote_survivors`, `gc_freeze`, U14b).
 pub(crate) struct GcRuntimeState {
     pub(crate) enabled: bool,
     pub(crate) thresholds: (i64, i64, i64),
-    pub(crate) counts: (i64, i64, i64),
+    /// CPython's `generations[1].count` and `generations[2].count`: the
+    /// collections of the next younger generation since this one was last
+    /// collected (`gc.get_count()[1:]`).
+    pub(crate) older_counts: (i64, i64),
     pub(crate) debug: i64,
     pub(crate) stats: [(i64, i64, i64); 3],
-    pub(crate) freeze_count: i64,
     pub(crate) garbage: Value,
     pub(crate) callbacks: Value,
 }
@@ -172,10 +178,9 @@ impl Default for GcRuntimeState {
         Self {
             enabled: true,
             thresholds: (700, 10, 10),
-            counts: (0, 0, 0),
+            older_counts: (0, 0),
             debug: 0,
             stats: [(0, 0, 0); 3],
-            freeze_count: 0,
             garbage: Value::list(Vec::new()),
             callbacks: Value::list(Vec::new()),
         }

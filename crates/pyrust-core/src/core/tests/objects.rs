@@ -619,10 +619,21 @@ fn thread_exit_values_outliving_free_list_keys_deallocate_directly() {
 
 #[test]
 fn instance_attrs_slot_storage_preserves_plain_inline_footprint() {
-    let expected = std::mem::size_of::<Vec<(Rc<str>, Value)>>()
+    // U14b (#3874) re-encoded `dict_ref` from `Option<Value>` (16 B) to a
+    // `Value` with an unset sentinel (8 B) and spent the freed space on the
+    // 4-byte GC link, so instances keep their pre-U14b 48 B footprint.
+    let fields = std::mem::size_of::<Vec<(Rc<str>, Value)>>()
+        + std::mem::size_of::<Option<Box<()>>>()
+        + std::mem::size_of::<Value>()
+        + std::mem::size_of::<crate::GcLink>();
+    let pre_gc_footprint = std::mem::size_of::<Vec<(Rc<str>, Value)>>()
         + std::mem::size_of::<Option<Box<()>>>()
         + std::mem::size_of::<Option<Value>>();
-    assert_eq!(std::mem::size_of::<InstanceAttrs>(), expected);
+    assert_eq!(
+        std::mem::size_of::<InstanceAttrs>(),
+        fields.next_multiple_of(std::mem::align_of::<InstanceAttrs>())
+    );
+    assert_eq!(std::mem::size_of::<InstanceAttrs>(), pre_gc_footprint);
 }
 
 #[test]
@@ -709,6 +720,7 @@ fn make_user_function() -> Rc<UserFunction> {
         closure_cells: smallvec::SmallVec::new(),
         is_memo_pure: false,
         iterable_coroutine: std::cell::Cell::new(false),
+        gc: crate::GcLink::new(),
         precompiled_code: None,
         wrapped_func: None,
     })

@@ -38,6 +38,18 @@ pub struct PyDict {
     /// repeated `for k in d` skips the registry probe (#3731). Never copied by
     /// `Clone` and revalidated against the backing `Rc` on every read.
     mutation_state_memo: MutationStateMemo,
+    /// GC registry back-link (U14b), in the tail padding beside the key-kind
+    /// bytes and `module_namespace`. Tracked by `Value::dict` /
+    /// `Value::dict_presized_with`, untracked on drop and when the body is
+    /// parked for reuse. Never copied by `Clone`.
+    pub(crate) gc: GcLink,
+}
+
+impl Drop for PyDict {
+    #[inline]
+    fn drop(&mut self) {
+        gc_untrack(&self.gc);
+    }
 }
 
 impl PartialEq for PyDict {
@@ -64,6 +76,7 @@ impl Clone for PyDict {
                 python_key_table_kind: DictKeyTableKind::Unicode,
                 module_namespace: false,
                 mutation_state_memo: MutationStateMemo::default(),
+                gc: GcLink::new(),
             };
         }
         let metadata_was_precise = self.live_object_key_count != POISONED_OBJECT_KEY_COUNT;
@@ -169,6 +182,7 @@ impl Clone for PyDict {
             python_key_table_kind,
             module_namespace: false,
             mutation_state_memo: MutationStateMemo::default(),
+            gc: GcLink::new(),
         }
     }
 }
@@ -193,6 +207,7 @@ impl PyDict {
             python_key_table_kind: initial_kind,
             module_namespace: false,
             mutation_state_memo: MutationStateMemo::default(),
+            gc: GcLink::new(),
         }
     }
 
@@ -512,8 +527,10 @@ impl IntoIterator for PyDict {
     type Item = (PyKey, Value);
     type IntoIter = indexmap::map::IntoIter<PyKey, Value>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        // `PyDict` untracks itself on drop, so its storage is taken rather
+        // than moved out.
+        std::mem::take(&mut self.entries).into_iter()
     }
 }
 

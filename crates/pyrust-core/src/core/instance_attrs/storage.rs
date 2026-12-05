@@ -45,7 +45,7 @@ impl MemberSlotId {
 /// `Vec` remains the source of truth for storage and insertion order; the index
 /// is a pure lookup accelerator that `get`/`contains_key`/`insert` consult when
 /// present, kept in sync on insert and rebuilt on the (rare) shift-remove.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InstanceAttrs {
     entries: Vec<(Rc<str>, Value)>,
     /// Lazily allocated uncommon storage. Keeping the wide-dict index and
@@ -59,8 +59,21 @@ pub struct InstanceAttrs {
     /// keys round-trip). `entries` retains the previous inline backing, while
     /// `aux.native_slots` and `aux.member_slots` remain independent storage. An
     /// `instance_dict` proxy obtained before replacement remains attached to
-    /// `entries` just as a real CPython dict does. `None` is the common case.
-    dict_ref: Option<Value>,
+    /// `entries` just as a real CPython dict does. `Value::unset()` (the
+    /// common case) means no replacement; the sentinel instead of an
+    /// `Option` keeps room for `gc` inside the 48-byte footprint (U14b).
+    dict_ref: Value,
+    /// GC registry back-link of the owning `RefCell<PyInstance>` payload
+    /// (U14b). Kept here rather than in `PyInstance` so its many struct
+    /// literals stay unchanged; untracked when the storage drops.
+    pub(crate) gc: GcLink,
+}
+
+impl Default for InstanceAttrs {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Uncommon per-instance state.
@@ -147,6 +160,7 @@ fn recycle_slot_storage(mut aux: Box<InstanceAttrsAux>) {
 
 impl Drop for InstanceAttrs {
     fn drop(&mut self) {
+        gc_untrack(&self.gc);
         if let Some(aux) = self.aux.take() {
             recycle_slot_storage(aux);
         }
@@ -164,7 +178,8 @@ impl InstanceAttrs {
         InstanceAttrs {
             entries: Vec::new(),
             aux: None,
-            dict_ref: None,
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
         }
     }
 
@@ -172,7 +187,8 @@ impl InstanceAttrs {
         InstanceAttrs {
             entries: Vec::with_capacity(cap),
             aux: None,
-            dict_ref: None,
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
         }
     }
 
@@ -189,7 +205,8 @@ impl InstanceAttrs {
                 builtin_data: None,
                 finalized: false,
             })),
-            dict_ref: None,
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
         }
     }
 
@@ -221,7 +238,8 @@ impl InstanceAttrs {
         InstanceAttrs {
             entries: Vec::new(),
             aux: Some(aux),
-            dict_ref: None,
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
         }
     }
 
@@ -231,7 +249,7 @@ impl InstanceAttrs {
     /// fast path for the rare dict-backed instance.
     #[inline]
     pub fn is_dict_backed(&self) -> bool {
-        self.dict_ref.is_some()
+        !self.dict_ref.is_unset()
     }
 
     /// Replace the instance `__dict__` with a live `dict` Value (issue #1981).
@@ -242,7 +260,7 @@ impl InstanceAttrs {
     /// `instance_dict` proxy. Descriptor/native slots live separately in
     /// `aux`, so neither old proxies nor the replacement dict can affect them.
     pub fn set_dict_ref(&mut self, dict: Value) {
-        self.dict_ref = Some(dict);
+        self.dict_ref = dict;
     }
 
     /// Read a C-style slot from storage physically independent of `__dict__`.
@@ -403,12 +421,12 @@ impl InstanceAttrs {
     /// The live backing `dict` Value, when `__dict__` was replaced (#1981).
     #[inline]
     pub fn dict_ref(&self) -> Option<&Value> {
-        self.dict_ref.as_ref()
+        (!self.dict_ref.is_unset()).then_some(&self.dict_ref)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d.dict_len().unwrap_or(0);
         }
         self.entries.len()
@@ -416,7 +434,7 @@ impl InstanceAttrs {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d.dict_len().unwrap_or(0) == 0;
         }
         self.entries.is_empty()
@@ -505,7 +523,7 @@ impl InstanceAttrs {
     /// paths use this so dict-backed instances resolve attributes correctly.
     #[inline]
     pub fn get_cloned(&self, name: &str) -> Option<Value> {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d.dict_with(|m| m.get(&StrKey(name)).cloned()).flatten();
         }
         self.get(name).cloned()
@@ -527,7 +545,7 @@ impl InstanceAttrs {
     /// cannot be returned through this API.
     #[inline]
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
-        if self.dict_ref.is_some() {
+        if self.is_dict_backed() {
             return None;
         }
         let pos = self.position(name)?;
@@ -536,7 +554,7 @@ impl InstanceAttrs {
 
     #[inline]
     pub fn contains_key(&self, name: &str) -> bool {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d
                 .dict_with(|m| m.contains_key(&StrKey(name)))
                 .unwrap_or(false);
@@ -566,7 +584,7 @@ impl InstanceAttrs {
     /// Dict-backed instances (#1981) write straight into the live `__dict__`.
     pub fn insert(&mut self, name: impl AsRef<str>, value: Value) -> Option<Value> {
         let name = name.as_ref();
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d.dict_insert(PyKey::str_from(name), value).ok().flatten();
         }
         self.insert_inline(name, value)
@@ -619,7 +637,7 @@ impl InstanceAttrs {
     /// reads the live dict.
     #[inline]
     pub fn get_hinted(&self, name: &str, hint: &std::cell::Cell<u16>) -> Option<&Value> {
-        if self.dict_ref.is_some() {
+        if self.is_dict_backed() {
             return None;
         }
         if let Some((k, v)) = self.entries.get(usize::from(hint.get()))
@@ -647,7 +665,7 @@ impl InstanceAttrs {
         value: Value,
         hint: &std::cell::Cell<u16>,
     ) -> Option<Value> {
-        if self.dict_ref.is_none()
+        if !self.is_dict_backed()
             && let Some((k, slot)) = self.entries.get_mut(usize::from(hint.get()))
             && k.as_ref() == name
         {
@@ -663,7 +681,7 @@ impl InstanceAttrs {
         value: Value,
         hint: &std::cell::Cell<u16>,
     ) -> Option<Value> {
-        if self.dict_ref.is_some() {
+        if self.is_dict_backed() {
             return self.insert(name, value);
         }
         if let Some(pos) = self.position(name) {
@@ -679,7 +697,7 @@ impl InstanceAttrs {
     /// (matching `IndexMap::shift_remove`).  Returns the removed value.
     /// Dict-backed instances (#1981) remove from the live `__dict__`.
     pub fn shift_remove(&mut self, name: &str) -> Option<Value> {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d.dict_shift_remove(&PyKey::str_from(name)).ok().flatten();
         }
         self.shift_remove_inline(name)
@@ -707,7 +725,7 @@ impl InstanceAttrs {
     }
 
     pub fn clear(&mut self) {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             let _ = d.dict_clear();
             return;
         }
@@ -770,7 +788,7 @@ impl InstanceAttrs {
     /// the borrow-lifetime constraints of `iter`; a detached `instance_dict`
     /// proxy deliberately reads the inline accessors instead.
     pub fn items_snapshot(&self) -> Vec<(Rc<str>, Value)> {
-        if let Some(d) = &self.dict_ref {
+        if let Some(d) = self.dict_ref() {
             return d
                 .dict_with(|m| {
                     m.iter()

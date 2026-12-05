@@ -38,6 +38,7 @@ fn make_cache_user_function() -> Rc<UserFunction> {
         closure_cells: smallvec::SmallVec::new(),
         is_memo_pure: false,
         iterable_coroutine: std::cell::Cell::new(false),
+        gc: pyrust_core::GcLink::new(),
         precompiled_code: None,
         wrapped_func: None,
     })
@@ -453,6 +454,7 @@ fn property_get_entry_holds_getter_weakly_and_stays_compact() {
         closure_cells: smallvec::SmallVec::new(),
         is_memo_pure: false,
         iterable_coroutine: std::cell::Cell::new(false),
+        gc: pyrust_core::GcLink::new(),
         precompiled_code: None,
         wrapped_func: None,
     }));

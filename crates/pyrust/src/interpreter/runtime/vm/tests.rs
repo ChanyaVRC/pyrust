@@ -242,6 +242,7 @@ mod vm_tests {
             closure_cells: smallvec::SmallVec::new(),
             is_memo_pure: false,
             iterable_coroutine: std::cell::Cell::new(false),
+            gc: pyrust_core::GcLink::new(),
             precompiled_code: None,
             wrapped_func: None,
         }))
