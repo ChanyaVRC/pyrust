@@ -258,12 +258,12 @@ mod exports {
 
         #[py_name = "monitoring.restart_events"]
         fn monitoring_restart_events(args) -> Result<Value> {
-            monitoring::restart_events(args, FN_NAME)
+            monitoring::restart_events(_interp, args, FN_NAME)
         }
 
         #[py_name = "monitoring._all_events"]
         fn monitoring_all_events(args) -> Result<Value> {
-            monitoring::all_events(args, FN_NAME)
+            monitoring::all_events(_interp, args, FN_NAME)
         }
 
         // ── version_info rich-comparison and sequence methods ────────────────────

@@ -8,6 +8,11 @@ on:
       - 'crates/pyrust/src/interpreter/runtime/expr.rs'
       - 'crates/pyrust/src/interpreter/runtime/calls.rs'
       - 'crates/pyrust/src/interpreter/runtime/fast_path.rs'
+      # ... and the `include!`-ed fragments those four files are built from
+      - 'crates/pyrust/src/interpreter/runtime/vm/**'
+      - 'crates/pyrust/src/interpreter/runtime/expr/**'
+      - 'crates/pyrust/src/interpreter/runtime/calls/**'
+      - 'crates/pyrust/src/interpreter/runtime/fast_path/**'
       # Compiler and optimizer — const-fold / algebraic-simplify affect tight loops
       - 'crates/pyrust/src/compiler.rs'
       - 'crates/pyrust/src/optimizer.rs'

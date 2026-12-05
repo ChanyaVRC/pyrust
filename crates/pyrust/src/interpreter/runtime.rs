@@ -111,7 +111,7 @@ pub(crate) use threading_rt::{
 mod calls {
     use super::classes::{PrimitiveLayout, classify_primitive_layout, primitive_layout_for_class};
     use super::execution::{
-        VM_HOOK_FINALIZER_ARMED, VM_HOOK_PROFILE, VM_HOOK_TRACE, VM_HOOK_WEAKREF, vm_read,
+        VM_HOOK_FINALIZER_ARMED, VM_HOOK_FRAME_EVENTS, VM_HOOK_PROFILE, VM_HOOK_WEAKREF, vm_read,
     };
     use super::{
         CallDepthGuard, CellSlice, CellsBuf, ExpandedArgBuf, ExpandedCallArg, FnCode,
@@ -241,7 +241,7 @@ mod fast_path {
     use super::builtin_methods::{
         BuiltinContainerKind, ResolvedMethodCallShape, iterator_direct_method_keyword_error,
     };
-    use super::execution::{VM_HOOK_PROFILE, VM_HOOK_TRACE, vm_read};
+    use super::execution::{VM_HOOK_FRAME_EVENTS, VM_HOOK_PROFILE, vm_read};
     use super::{
         BigRangeState, BinaryOp, CallBuiltinCacheEntry, CellSlice, ExpandedCallArg, GeneratorKind,
         GlobalCacheEntry, GlobalResolutionCache, GlobalStoreCacheEntry, Interpreter, IterState,
@@ -481,6 +481,19 @@ pub(crate) use execution::{
     TrampFrame, generator_state_gc_hooks,
 };
 use execution::{GenDriving, vm_read};
+
+// `sys.monitoring` (PEP 669) event dispatch, reached only from cold VM hooks
+// while `VM_HOOK_MONITOR` is armed (issue #3859).
+mod monitoring {
+    use super::execution::{FrameEntryKind, FrameExitKind, VM_HOOK_MONITOR};
+    use super::{
+        CellSlice, ExpandedCallArg, Interpreter, IterState, ItersBuf, PyError, Rc, RegSlice,
+        Result, Value, ValueKind, instantiate_exception, is_coroutine_value,
+        is_plain_generator_value, lookup_class_attr, lookup_exc_class, value_class_object,
+        value_type_name_str, values_are_identical,
+    };
+    include!("runtime/monitoring.rs");
+}
 
 mod generator_protocols {
     use super::{

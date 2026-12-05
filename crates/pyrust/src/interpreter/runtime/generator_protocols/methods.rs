@@ -602,6 +602,12 @@ impl Interpreter {
         if frame.done {
             return Ok(Value::none());
         }
+        // CPython's `gen_close`: a frame that never started just completes,
+        // without entering it (no `sys.monitoring` events, issue #3859).
+        if frame.pc == 0 {
+            frame.done = true;
+            return Ok(Value::none());
+        }
 
         let inject = pyrust_core::py_err!("GeneratorExit", String::new());
         let saved = pyrust_core::take_captured_error_frames();

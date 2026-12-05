@@ -141,7 +141,7 @@ impl Interpreter {
         let IterState::UserDefined(iterator) = state else {
             unreachable!("only user iterators bypass the fast-state step");
         };
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return match self.try_call_next(iterator)? {
                 Some(value) => Ok(ForIterUserOutcome::Item(value)),
                 None => Ok(ForIterUserOutcome::Exhausted),
@@ -728,7 +728,7 @@ impl Interpreter {
         st: &mut UnwindState,
     ) -> UnwindOutcome {
         let raise_pc = (*st.pc).wrapping_sub(1);
-        if self.vm_hooks_flags & VM_HOOK_TRACE == 0 {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_MONITOR) == 0 {
             let has_local_handler = if code.exc_table.is_empty() {
                 !st.exc_handlers.is_empty()
             } else {
@@ -797,6 +797,12 @@ impl Interpreter {
         } else {
             err
         };
+        let err = if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+            let handler = Self::vm_local_handler(code, st.exc_handlers, raise_pc);
+            self.vm_monitor_raise(code, raise_pc, err, handler)
+        } else {
+            err
+        };
         match self.handle_vm_error(
             err,
             st.exc_handlers,
@@ -824,6 +830,25 @@ impl Interpreter {
                     escape => escape,
                 }
             }
+        }
+    }
+
+    /// The handler of this frame an exception raised at `raise_pc` lands on,
+    /// if any (the same choice `handle_vm_error` makes).
+    #[cold]
+    fn vm_local_handler(
+        code: &crate::bytecode::FnCode,
+        exc_handlers: &ExcHandlersBuf,
+        raise_pc: usize,
+    ) -> Option<usize> {
+        if code.exc_table.is_empty() {
+            exc_handlers.last().copied()
+        } else {
+            code.exc_table
+                .get(raise_pc)
+                .copied()
+                .filter(|&handler| handler != crate::bytecode::EXC_NO_HANDLER)
+                .map(|handler| handler as usize)
         }
     }
 
@@ -864,6 +889,13 @@ impl Interpreter {
             ln => ln,
         };
         pyrust_core::set_current_vm_col_span(inject_col);
+        // `sys.monitoring`: the thrown exception is raised at the yield.
+        let err = if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+            let handler = Self::vm_local_handler(code, exc_handlers, inject_pc);
+            self.vm_monitor_raise(code, inject_pc, err, handler)
+        } else {
+            err
+        };
         match self.handle_vm_error(
             err,
             exc_handlers,
