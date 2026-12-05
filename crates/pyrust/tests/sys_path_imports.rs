@@ -77,5 +77,9 @@ fn imports_honor_directories_added_to_sys_path() {
         "script failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "True\nloaded\n");
+    // Windows' default `sys.stdout` writes `\r\n` (#3858).
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "True\nloaded\n"
+    );
 }

@@ -6,10 +6,10 @@
 //!
 //! Every expectation below is CPython 3.12.3's output for the same command
 //! line with piped stdio.  When `PYRUST_PYTHON` names a CPython, each case is
-//! also run there and must produce the same output.  Windows newline
-//! translation of stdout is a separate change (issue U7): output is compared
-//! with `\r\n` folded to `\n`, and no case depends on the platform's default
-//! `newline`.
+//! also run there and must produce the same output.  Output is compared with
+//! `\r\n` folded to `\n` so one expectation serves every platform; the raw
+//! bytes of the Windows newline translation are pinned in
+//! `stdio_newline_translation.rs` (issue #3858).
 
 use std::env;
 use std::io::Write;

@@ -53,7 +53,9 @@ fn run_pyrust_stderr(basename: &str, src: &str) -> String {
         .expect("run pyrust");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // Windows' default `sys.stderr` writes `\r\n` (#3858); fold it so the
+    // expectations below are platform independent.
+    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     stderr.replace(&path.to_string_lossy().into_owned(), basename)
 }
 
