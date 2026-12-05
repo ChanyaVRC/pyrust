@@ -66,16 +66,18 @@ def builtin(module):
     print("  repr:", repr(spec))
 
 
+# `itertools` is compiled into CPython on both Windows and Linux; `math` is a
+# lib-dynload extension module on Linux.
 print("== built-in modules")
 import builtins
-import math
+import itertools
 
-for module in (sys, builtins, math):
+for module in (sys, builtins, itertools):
     print(module.__name__)
     builtin(module)
 
 print("sys dict head:", list(vars(sys))[:5])
-print("sys.__package__:", repr(sys.__package__), repr(math.__package__))
+print("sys.__package__:", repr(sys.__package__), repr(itertools.__package__))
 
 print("== stdlib modules and packages (loader-independent fields)")
 import email
