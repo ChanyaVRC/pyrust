@@ -383,9 +383,132 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
                 }
             }
         }
+        // CPython 3.12 `dir()` of the function family (#3845): `__doc__` and
+        // the rest of the callable surface must be listed, not an empty list.
+        ValueKind::UserFunction(_) => owned_names(FUNCTION_DIR_NAMES),
+        ValueKind::BuiltinFunction(name) => {
+            if builtin_callable_metadata(name).kind
+                == crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+            {
+                owned_names(METHOD_DESCRIPTOR_DIR_NAMES)
+            } else {
+                owned_names(BUILTIN_FUNCTION_DIR_NAMES)
+            }
+        }
         _ => Vec::new(),
     }
 }
+
+fn owned_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+const FUNCTION_DIR_NAMES: &[&str] = &[
+    "__annotations__",
+    "__builtins__",
+    "__call__",
+    "__class__",
+    "__closure__",
+    "__code__",
+    "__defaults__",
+    "__delattr__",
+    "__dict__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__get__",
+    "__getattribute__",
+    "__getstate__",
+    "__globals__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__kwdefaults__",
+    "__le__",
+    "__lt__",
+    "__module__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "__type_params__",
+];
+
+const BUILTIN_FUNCTION_DIR_NAMES: &[&str] = &[
+    "__call__",
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__module__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__self__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "__text_signature__",
+];
+
+const METHOD_DESCRIPTOR_DIR_NAMES: &[&str] = &[
+    "__call__",
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__get__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__objclass__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "__text_signature__",
+];
 
 /// Public method names per built-in type for `dir()`.
 ///

@@ -1,6 +1,54 @@
 // Attribute lookup entry points.
 impl Interpreter {
+    /// `target.name`.  `__doc__` is special: every CPython object resolves it
+    /// (a `str` or `None`) because `type` plants a `__doc__` entry in every
+    /// type dict and builtin callables/descriptors expose it as a getset, so
+    /// `AttributeError` never escapes a plain `.__doc__` read (#3845).  The
+    /// per-kind lookups below keep their own stored docstrings; only a miss
+    /// reaches [`Self::doc_attribute_fallback`].
+    #[inline]
     pub(crate) fn get_attr(&mut self, target: &Value, name: &str) -> Result<Value> {
+        match self.get_attr_dispatch(target, name) {
+            Err(error) if name == "__doc__" && error.class_name_is("AttributeError") => {
+                self.doc_attribute_fallback(target, error)
+            }
+            result => result,
+        }
+    }
+
+    /// The `__doc__` of `target` when no kind-specific lookup produced one:
+    /// the class docstring for a data instance (`os.environ.__doc__`), `None`
+    /// for classes, callables and descriptors.  An instance whose class
+    /// customises `__getattribute__` keeps the error it raised itself.
+    #[cold]
+    fn doc_attribute_fallback(&mut self, target: &Value, error: PyError) -> Result<Value> {
+        let class = match target.kind() {
+            ValueKind::PyInstance(instance) => {
+                let class = Rc::clone(&instance.borrow().class);
+                if class_has_custom_getattribute(&class) {
+                    return Err(error);
+                }
+                Some(class)
+            }
+            ValueKind::PyClass(_)
+            | ValueKind::UserFunction(_)
+            | ValueKind::BuiltinFunction(_)
+            | ValueKind::PyModule(_) => None,
+            _ => match value_class(target).kind() {
+                ValueKind::PyClass(class) => Some(Rc::clone(class)),
+                _ => None,
+            },
+        };
+        if let Some(class) = class
+            && let Ok(doc) = self.get_attr_class(class, "__doc__")
+            && (doc.is_none() || doc.as_str().is_some())
+        {
+            return Ok(doc);
+        }
+        Ok(Value::none())
+    }
+
+    fn get_attr_dispatch(&mut self, target: &Value, name: &str) -> Result<Value> {
         // `obj.__class__ is type(obj)` for every value (#2150).  PyInstance has
         // its own `__class__` handling (and `__class__`-reassignment semantics)
         // in `get_attr_instance_raw`, so it is excluded here; every other kind
