@@ -1,10 +1,13 @@
 //! Event loop, I/O transports, TLS wrapper, TCP/UDP servers, and subprocess
 //! engines for PyRust's native `asyncio` (issue #3254).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -109,6 +112,119 @@ pub(crate) struct FdWatcher {
     pub(crate) context: Value,
 }
 
+/// Longest idle wait on [`LoopWaker`] while cross-thread work is pending, so
+/// the loop re-checks that a thread is still alive to post the result.
+const CROSS_THREAD_IDLE_SLICE: Duration = Duration::from_millis(100);
+/// Longest socket `select()` while cross-thread work is pending: a worker's
+/// `call_soon_threadsafe` cannot interrupt `select()`, so poll for it.
+const CROSS_THREAD_SELECT_SLICE: Duration = Duration::from_millis(5);
+
+/// The thread-safe half of an event loop: what CPython's self-pipe does for
+/// `call_soon_threadsafe` (#3847).  Other threads never touch the loop's
+/// `Rc` state without the GIL; they post a handle under the GIL and then
+/// `wake()` the loop, which sleeps on this condition variable with the GIL
+/// released while it has nothing else to wait for.
+pub(crate) struct LoopWaker {
+    woken: Mutex<bool>,
+    cvar: Condvar,
+    /// Results still owed to this loop by other threads: one per wrapped
+    /// `concurrent.futures.Future` (`run_in_executor`, `wrap_future`) and per
+    /// `shutdown_default_executor()` join thread.  While it is non-zero an
+    /// otherwise idle loop waits instead of reporting it can never finish.
+    pending: AtomicUsize,
+}
+
+impl LoopWaker {
+    fn new() -> Self {
+        Self {
+            woken: Mutex::new(false),
+            cvar: Condvar::new(),
+            pending: AtomicUsize::new(0),
+        }
+    }
+
+    /// Wake the loop if it is waiting (or make its next wait return at once).
+    pub(crate) fn wake(&self) {
+        let mut woken = self
+            .woken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *woken = true;
+        self.cvar.notify_all();
+    }
+
+    /// Block until [`Self::wake`] is called or `timeout` elapses; `None`
+    /// waits for a wake-up only.  Must be called with the GIL released.
+    fn wait(&self, timeout: Option<Duration>) {
+        let mut woken = self
+            .woken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*woken {
+            woken = match timeout {
+                Some(dur) => {
+                    self.cvar
+                        .wait_timeout(woken, dur)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .cvar
+                    .wait(woken)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+        }
+        *woken = false;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
+    }
+}
+
+/// One result owed to a loop by another thread (see [`LoopWaker::pending`]).
+///
+/// Released exactly once: explicitly when the result has been posted, or on
+/// drop if the owner (a done callback that never ran) is discarded.
+pub(crate) struct PendingCrossThread {
+    waker: Cell<Option<Arc<LoopWaker>>>,
+}
+
+impl PendingCrossThread {
+    /// Register a pending result on `loop_val` (a no-op token for loops that
+    /// are not native event loops).
+    pub(crate) fn register(loop_val: &Value) -> Self {
+        let waker = loop_waker(loop_val);
+        if let Some(w) = &waker {
+            w.pending.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            waker: Cell::new(waker),
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        if let Some(w) = self.waker.take() {
+            w.pending.fetch_sub(1, Ordering::AcqRel);
+            w.wake();
+        }
+    }
+}
+
+impl Drop for PendingCrossThread {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The thread-safe waker of a native event loop.
+pub(crate) fn loop_waker(loop_val: &Value) -> Option<Arc<LoopWaker>> {
+    if !has_native_state::<LoopState>(loop_val) {
+        return None;
+    }
+    with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(Arc::clone(&st.waker))).ok()
+}
+
 pub(crate) struct LoopState {
     pub(crate) ready: VecDeque<Value>,
     pub(crate) scheduled: Vec<(f64, u64, Value)>, // sorted by (when, seq)
@@ -122,6 +238,9 @@ pub(crate) struct LoopState {
     pub(crate) task_factory: Option<Value>,
     pub(crate) exception_handler: Option<Value>,
     pub(crate) default_executor: Option<Value>,
+    /// CPython's `_executor_shutdown_called`.
+    pub(crate) executor_shutdown_called: bool,
+    pub(crate) waker: Arc<LoopWaker>,
     pub(crate) slow_callback_duration: f64,
     /// CPython's `_asyncgens` `WeakSet`: async generators first iterated
     /// while this loop ran, closed by `shutdown_asyncgens()` (#3739).
@@ -145,6 +264,8 @@ impl LoopState {
             task_factory: None,
             exception_handler: None,
             default_executor: None,
+            executor_shutdown_called: false,
+            waker: Arc::new(LoopWaker::new()),
             slow_callback_duration: 0.1,
             asyncgens: Vec::new(),
             asyncgens_shutdown_called: false,
@@ -283,6 +404,47 @@ pub(crate) fn loop_call_soon_native(
         Ok(())
     })?;
     Ok(handle)
+}
+
+/// `BaseEventLoop.call_soon_threadsafe`: `call_soon` plus waking the loop
+/// out of an idle wait (CPython's `_write_to_self()`).
+pub(crate) fn loop_call_soon_threadsafe_native(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    callback: Value,
+    args: Vec<Value>,
+    context: Option<Value>,
+) -> Result<Value> {
+    let handle = loop_call_soon_native(interp, loop_val, callback, args, context)?;
+    if let Some(waker) = loop_waker(loop_val) {
+        waker.wake();
+    }
+    Ok(handle)
+}
+
+/// `loop.call_soon_threadsafe(callback, *args)` for native and custom loops.
+pub(crate) fn loop_call_soon_threadsafe(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    callback: Value,
+    args: Vec<Value>,
+) -> Result<Value> {
+    if has_native_state::<LoopState>(loop_val) {
+        return loop_call_soon_threadsafe_native(interp, loop_val, callback, args, None);
+    }
+    let mut pos = Vec::with_capacity(1 + args.len());
+    pos.push(callback);
+    pos.extend(args);
+    call_method(interp, loop_val, "call_soon_threadsafe", &pos)
+}
+
+/// `loop.is_closed()` for native and custom loops.
+pub(crate) fn loop_is_closed(interp: &mut Interpreter, loop_val: &Value) -> Result<bool> {
+    if has_native_state::<LoopState>(loop_val) {
+        return with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.closed));
+    }
+    let closed = call_method(interp, loop_val, "is_closed", &[])?;
+    interp.truthy_value(&closed)
 }
 
 pub(crate) fn loop_call_at_native(
@@ -436,6 +598,14 @@ fn discard_cancelled_timers(loop_val: &Value) -> Result<()> {
     Ok(())
 }
 
+/// `timeout` (`None` = unbounded) bounded by `cap`.
+fn cap_timeout(timeout: Option<Duration>, cap: Duration) -> Duration {
+    match timeout {
+        Some(d) => d.min(cap),
+        None => cap,
+    }
+}
+
 /// Execute one iteration of the `SelectorEventLoop` (timers + socket select +
 /// subprocess pipe/exit polling + ready callbacks).
 pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Result<()> {
@@ -445,7 +615,7 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
     // schedules callbacks without waiting.
     poll_all_subprocesses(interp, loop_val)?;
 
-    let (has_ready, next_when, read_fds, write_fds, has_subprocs, stopping) =
+    let (has_ready, next_when, read_fds, write_fds, has_subprocs, stopping, waker) =
         with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
             let rfds: Vec<i64> = st.readers.keys().copied().collect();
             let wfds: Vec<i64> = st.writers.keys().copied().collect();
@@ -456,8 +626,12 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
                 wfds,
                 !st.active_subprocesses.is_empty(),
                 st.stopping,
+                Arc::clone(&st.waker),
             ))
         })?;
+    // Another thread still owes this loop a result (`run_in_executor`, ...):
+    // wait for its `call_soon_threadsafe` wake-up rather than spinning.
+    let cross_thread = waker.has_pending();
 
     let mut timeout = if has_ready || stopping {
         Some(Duration::ZERO)
@@ -472,6 +646,8 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
         None
     } else if has_subprocs {
         Some(Duration::from_millis(2))
+    } else if cross_thread {
+        None
     } else {
         Some(Duration::ZERO)
     };
@@ -479,16 +655,19 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
     // If subprocesses are active alongside sockets or timers, bound wait to 2ms
     // so pipe/exit events from background threads are dispatched promptly.
     if has_subprocs {
-        let cap = Duration::from_millis(2);
-        timeout = Some(match timeout {
-            Some(d) => d.min(cap),
-            None => cap,
-        });
+        timeout = Some(cap_timeout(timeout, Duration::from_millis(2)));
     }
 
-    // Perform OS readiness poll (or sleep if no sockets are registered).
+    // Perform OS readiness poll (or sleep if no sockets are registered), with
+    // the GIL released so worker threads run meanwhile.
     if !read_fds.is_empty() || !write_fds.is_empty() {
-        match crate::builtin_modules::_socket::select_raw_handles(&read_fds, &write_fds, timeout) {
+        if cross_thread {
+            timeout = Some(cap_timeout(timeout, CROSS_THREAD_SELECT_SLICE));
+        }
+        let polled = interp.release_gil_during(|| {
+            crate::builtin_modules::_socket::select_raw_handles(&read_fds, &write_fds, timeout)
+        });
+        match polled {
             Ok((ready_r, ready_w)) => {
                 // Collect watchers for ready FDs and enqueue them into `ready`.
                 let mut to_schedule: Vec<(Value, Vec<Value>, Value)> = Vec::new();
@@ -527,14 +706,16 @@ pub(crate) fn loop_run_once(interp: &mut Interpreter, loop_val: &Value) -> Resul
                 if let Some(d) = timeout
                     && !d.is_zero()
                 {
-                    thread::sleep(d.min(Duration::from_millis(5)));
+                    let d = d.min(Duration::from_millis(5));
+                    interp.release_gil_during(|| waker.wait(Some(d)));
                 }
             }
         }
-    } else if let Some(d) = timeout
-        && !d.is_zero()
-    {
-        thread::sleep(d);
+    } else if timeout != Some(Duration::ZERO) {
+        if cross_thread {
+            timeout = Some(cap_timeout(timeout, CROSS_THREAD_IDLE_SLICE));
+        }
+        interp.release_gil_during(|| waker.wait(timeout));
     }
 
     // Re-poll subprocesses after waiting.
@@ -663,14 +844,20 @@ pub(crate) fn loop_run_until_complete(
         loop {
             discard_cancelled_timers(loop_val)?;
             run_due_finalizers(interp);
-            let idle = with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
-                Ok(st.ready.is_empty()
-                    && st.scheduled.is_empty()
-                    && st.readers.is_empty()
-                    && st.writers.is_empty()
-                    && st.active_subprocesses.is_empty())
-            })?;
-            if idle {
+            let (idle, cross_thread) =
+                with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
+                    Ok((
+                        st.ready.is_empty()
+                            && st.scheduled.is_empty()
+                            && st.readers.is_empty()
+                            && st.writers.is_empty()
+                            && st.active_subprocesses.is_empty(),
+                        st.waker.has_pending(),
+                    ))
+                })?;
+            // A result owed by another thread keeps the loop alive, but only
+            // while some thread is still running to deliver it.
+            if idle && !(cross_thread && interp.cold.gil_state.has_active_workers()) {
                 break;
             }
             loop_run_once(interp, loop_val)?;
