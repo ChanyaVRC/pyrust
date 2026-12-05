@@ -173,6 +173,27 @@ fn install_primitive_class_attrs(
                 .insert(dunder.to_string(), Value::builtin_function(dispatch_key));
         }
     }
+
+    if !attrs.native_fields.is_empty() {
+        let mut built = Vec::with_capacity(attrs.native_fields.len());
+        for field in attrs.native_fields {
+            built.push((
+                field.attr_name,
+                pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain(
+                    field.kind,
+                    field.domain,
+                    field.attr_name,
+                    attrs.type_name,
+                    class,
+                    field.doc,
+                ),
+            ));
+        }
+        let mut borrowed = class.borrow_mut();
+        for (name, descriptor) in built {
+            borrowed.attrs.insert(name.to_string(), descriptor);
+        }
+    }
 }
 
 /// Install a C-style classmethod descriptor with immutable ownership supplied

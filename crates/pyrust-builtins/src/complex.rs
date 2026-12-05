@@ -12,7 +12,20 @@ pub const TYPE_NAME: &str = "complex";
 pub const METHODS: &[&str] = &["conjugate", "__getnewargs__"];
 
 pub const CLASS_ATTRS: crate::primitive_class_attrs::PrimitiveClassAttrs =
-    crate::primitive_class_attrs::PrimitiveClassAttrs::new(TYPE_NAME, METHODS);
+    crate::primitive_class_attrs::PrimitiveClassAttrs::new(TYPE_NAME, METHODS).with_native_fields(
+        &[
+            crate::native_field_descriptor::NativeFieldSpec::member(
+                crate::native_field_descriptor::NativeFieldDomain::Complex,
+                "real",
+                Some("the real part of a complex number"),
+            ),
+            crate::native_field_descriptor::NativeFieldSpec::member(
+                crate::native_field_descriptor::NativeFieldDomain::Complex,
+                "imag",
+                Some("the imaginary part of a complex number"),
+            ),
+        ],
+    );
 
 /// Returns `true` if `method` is the name of a built-in `complex` method.
 /// Used by `hasattr` / `getattr` to validate attribute names without

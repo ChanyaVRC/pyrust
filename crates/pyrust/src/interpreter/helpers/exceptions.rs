@@ -828,6 +828,59 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
             .attrs
             .insert(slot.to_string(), Value::builtin_function(builtin));
     };
+    let install_exc_fields = |class: &Rc<RefCell<PyClass>>,
+                              owner_name: &'static str,
+                              fields: &[(
+        pyrust_builtins::native_field_descriptor::NativeFieldKind,
+        &'static str,
+        Option<&'static str>,
+    )]| {
+        use pyrust_builtins::native_field_descriptor::{
+            NativeFieldDomain, native_field_descriptor_in_domain,
+        };
+        let mut built = Vec::with_capacity(fields.len());
+        for &(kind, attr_name, doc) in fields {
+            built.push((
+                attr_name,
+                native_field_descriptor_in_domain(
+                    kind,
+                    NativeFieldDomain::Exception,
+                    attr_name,
+                    owner_name,
+                    class,
+                    doc,
+                ),
+            ));
+        }
+        let mut borrowed = class.borrow_mut();
+        for (attr_name, desc) in built {
+            borrowed.attrs.insert(attr_name.to_string(), desc);
+        }
+    };
+    {
+        use pyrust_builtins::native_field_descriptor::NativeFieldKind::{Getset, Member};
+        install_exc_fields(
+            &base_exception,
+            "BaseException",
+            &[
+                (Member, "__suppress_context__", None),
+                (Getset, "args", None),
+                (Getset, "__traceback__", None),
+                (Getset, "__context__", Some("exception context")),
+                (Getset, "__cause__", Some("exception cause")),
+            ],
+        );
+        let dict_desc = pyrust_builtins::numeric_attrs_descriptor::owned_getset_descriptor(
+            "__dict__",
+            "BaseException",
+            &base_exception,
+            None,
+        );
+        base_exception
+            .borrow_mut()
+            .attrs
+            .insert("__dict__".to_string(), dict_desc);
+    }
     let arithmetic_error = mk("ArithmeticError", Some(Rc::clone(&exception)));
     let lookup_error = mk("LookupError", Some(Rc::clone(&exception)));
     let runtime_error = mk("RuntimeError", Some(Rc::clone(&exception)));
@@ -846,6 +899,64 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
     install_slot(&import_error, "__init__", "ImportError.__init__");
     install_slot(&os_error, "__init__", "OSError.__init__");
     install_slot(&os_error, "__new__", "OSError.__new__");
+    {
+        use pyrust_builtins::native_field_descriptor::NativeFieldKind::{Getset, Member};
+        install_exc_fields(&name_error, "NameError", &[(Member, "name", Some("name"))]);
+        install_exc_fields(
+            &stop_iteration,
+            "StopIteration",
+            &[(Member, "value", Some("generator return value"))],
+        );
+        install_exc_fields(
+            &attribute_error,
+            "AttributeError",
+            &[
+                (Member, "name", Some("attribute name")),
+                (Member, "obj", Some("object")),
+            ],
+        );
+        install_exc_fields(
+            &syntax_error,
+            "SyntaxError",
+            &[
+                (Member, "msg", Some("exception msg")),
+                (Member, "filename", Some("exception filename")),
+                (Member, "lineno", Some("exception lineno")),
+                (Member, "offset", Some("exception offset")),
+                (Member, "text", Some("exception text")),
+                (Member, "end_lineno", Some("exception end lineno")),
+                (Member, "end_offset", Some("exception end offset")),
+                (
+                    Member,
+                    "print_file_and_line",
+                    Some("exception print_file_and_line"),
+                ),
+            ],
+        );
+        install_exc_fields(
+            &import_error,
+            "ImportError",
+            &[
+                (Member, "msg", Some("exception message")),
+                (Member, "name", Some("module name")),
+                (Member, "path", Some("module path")),
+                (Member, "name_from", Some("name imported from module")),
+            ],
+        );
+        install_exc_fields(
+            &os_error,
+            "OSError",
+            &[
+                (Member, "errno", Some("POSIX exception code")),
+                (Member, "strerror", Some("exception strerror")),
+                (Member, "filename", Some("exception filename")),
+                (Member, "filename2", Some("second exception filename")),
+                #[cfg(windows)]
+                (Member, "winerror", Some("Win32 exception code")),
+                (Getset, "characters_written", None),
+            ],
+        );
+    }
     let overflow_error = mk("OverflowError", Some(Rc::clone(&arithmetic_error)));
     let zero_division_error = mk("ZeroDivisionError", Some(Rc::clone(&arithmetic_error)));
     let floating_point_error = mk("FloatingPointError", Some(Rc::clone(&arithmetic_error)));
@@ -922,12 +1033,41 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
     let unicode_encode_error = mk("UnicodeEncodeError", Some(Rc::clone(&unicode_error)));
     let unicode_decode_error = mk("UnicodeDecodeError", Some(Rc::clone(&unicode_error)));
     let unicode_translate_error = mk("UnicodeTranslateError", Some(Rc::clone(&unicode_error)));
+    {
+        use pyrust_builtins::native_field_descriptor::NativeFieldKind::Member;
+        const UNICODE_FIELDS: &[(
+            pyrust_builtins::native_field_descriptor::NativeFieldKind,
+            &str,
+            Option<&str>,
+        )] = &[
+            (Member, "encoding", Some("exception encoding")),
+            (Member, "object", Some("exception object")),
+            (Member, "start", Some("exception start")),
+            (Member, "end", Some("exception end")),
+            (Member, "reason", Some("exception reason")),
+        ];
+        install_exc_fields(&unicode_encode_error, "UnicodeEncodeError", UNICODE_FIELDS);
+        install_exc_fields(&unicode_decode_error, "UnicodeDecodeError", UNICODE_FIELDS);
+        install_exc_fields(
+            &unicode_translate_error,
+            "UnicodeTranslateError",
+            UNICODE_FIELDS,
+        );
+    }
     let buffer_error = mk("BufferError", Some(Rc::clone(&exception)));
     let reference_error = mk("ReferenceError", Some(Rc::clone(&exception)));
     let system_error = mk("SystemError", Some(Rc::clone(&exception)));
     let stop_async_iteration = mk("StopAsyncIteration", Some(Rc::clone(&exception)));
     let eof_error = mk("EOFError", Some(Rc::clone(&exception)));
     let system_exit = mk("SystemExit", Some(Rc::clone(&base_exception)));
+    {
+        use pyrust_builtins::native_field_descriptor::NativeFieldKind::Member;
+        install_exc_fields(
+            &system_exit,
+            "SystemExit",
+            &[(Member, "code", Some("exception code"))],
+        );
+    }
     let generator_exit = mk("GeneratorExit", Some(Rc::clone(&base_exception)));
     let keyboard_interrupt = mk("KeyboardInterrupt", Some(Rc::clone(&base_exception)));
     // PEP 654 (Python 3.11+): BaseExceptionGroup and ExceptionGroup.
@@ -952,6 +1092,17 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
         beg.attrs.insert(
             "split".to_string(),
             Value::builtin_function("BaseExceptionGroup.split"),
+        );
+    }
+    {
+        use pyrust_builtins::native_field_descriptor::NativeFieldKind::Member;
+        install_exc_fields(
+            &base_exception_group,
+            "BaseExceptionGroup",
+            &[
+                (Member, "message", Some("exception message")),
+                (Member, "exceptions", Some("nested exceptions")),
+            ],
         );
     }
     // ExceptionGroup uses multiple inheritance: primary base = BaseExceptionGroup,

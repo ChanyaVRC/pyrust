@@ -191,6 +191,9 @@ pub(crate) fn primitive_class_for_value(v: &Value) -> Option<Rc<RefCell<PyClass>
                         .singleton(),
                 );
             }
+            if pyrust_builtins::slice::is_slice_ops(ops) {
+                return Some(BuiltinTypeClass::Slice.singleton());
+            }
             ops.canonical_class_tag()?
         }
         _ => return None,

@@ -1,15 +1,14 @@
-//! Native field descriptors of the descriptor types (issue #3816).
+//! Native field descriptors of built-in types (issues #3816, #3860).
 //!
-//! CPython's `property`, `staticmethod`, `classmethod` and `super` expose
-//! their C struct fields through `member_descriptor` (`property.fget`,
-//! `staticmethod.__func__`, `super.__thisclass__`, …) and `getset_descriptor`
-//! (`property.__isabstractmethod__`, …) objects stored in the type's
-//! `__dict__`.  These descriptors are what a Python subclass instance
-//! (`class MyProp(property)`) resolves those attributes through, so they read
-//! the field from the instance's native backing value.
+//! CPython exposes C struct fields of built-in types — descriptor types
+//! (`property`, `staticmethod`, `classmethod`, `super`), value types (`range`,
+//! `slice`, `complex`), and built-in exceptions (`BaseException`, `OSError`,
+//! `SyntaxError`, …) — through `member_descriptor` and `getset_descriptor`
+//! objects stored in each type's `__dict__`.
 //!
-//! The objects here carry only presentation and identity; the interpreter's
-//! descriptor protocol owns the receiver check and the field read.
+//! The objects here carry only presentation, domain classification, and owner
+//! identity; the interpreter's descriptor protocol owns the receiver check and
+//! the field read/write/delete semantics.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -26,7 +25,60 @@ pub enum NativeFieldKind {
     Getset,
 }
 
+/// Which native runtime domain owns the backing storage of this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFieldDomain {
+    /// Descriptor types (`property`, `staticmethod`, `classmethod`, `super`).
+    DescriptorType,
+    /// `range` (`start`, `stop`, `step`).
+    Range,
+    /// `slice` (`start`, `stop`, `step`).
+    Slice,
+    /// `complex` (`real`, `imag`).
+    Complex,
+    /// Built-in exception classes (`BaseException` and subclasses).
+    Exception,
+}
+
+/// Static declaration of one native field for provider-owned class metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeFieldSpec {
+    pub kind: NativeFieldKind,
+    pub domain: NativeFieldDomain,
+    pub attr_name: &'static str,
+    pub doc: Option<&'static str>,
+}
+
+impl NativeFieldSpec {
+    pub const fn member(
+        domain: NativeFieldDomain,
+        attr_name: &'static str,
+        doc: Option<&'static str>,
+    ) -> Self {
+        Self {
+            kind: NativeFieldKind::Member,
+            domain,
+            attr_name,
+            doc,
+        }
+    }
+
+    pub const fn getset(
+        domain: NativeFieldDomain,
+        attr_name: &'static str,
+        doc: Option<&'static str>,
+    ) -> Self {
+        Self {
+            kind: NativeFieldKind::Getset,
+            domain,
+            attr_name,
+            doc,
+        }
+    }
+}
+
 struct NativeFieldDescriptorState {
+    domain: NativeFieldDomain,
     attr_name: &'static str,
     owner_name: &'static str,
     doc: Option<&'static str>,
@@ -119,7 +171,7 @@ impl BuiltinTypeOps for NativeFieldDescriptorOps {
     }
 }
 
-/// Construct the descriptor for field `attr_name` of the native type `owner`.
+/// Construct the descriptor for field `attr_name` of the descriptor type `owner`.
 pub fn native_field_descriptor(
     kind: NativeFieldKind,
     attr_name: &'static str,
@@ -127,7 +179,27 @@ pub fn native_field_descriptor(
     owner: &Rc<RefCell<PyClass>>,
     doc: Option<&'static str>,
 ) -> Value {
+    native_field_descriptor_in_domain(
+        kind,
+        NativeFieldDomain::DescriptorType,
+        attr_name,
+        owner_name,
+        owner,
+        doc,
+    )
+}
+
+/// Construct a native field descriptor belonging to an explicit runtime domain.
+pub fn native_field_descriptor_in_domain(
+    kind: NativeFieldKind,
+    domain: NativeFieldDomain,
+    attr_name: &'static str,
+    owner_name: &'static str,
+    owner: &Rc<RefCell<PyClass>>,
+    doc: Option<&'static str>,
+) -> Value {
     let state: Box<dyn Any> = Box::new(NativeFieldDescriptorState {
+        domain,
         attr_name,
         owner_name,
         doc,
@@ -144,6 +216,7 @@ pub fn native_field_descriptor(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeFieldInfo {
     pub kind: NativeFieldKind,
+    pub domain: NativeFieldDomain,
     pub attr_name: &'static str,
     pub owner_name: &'static str,
 }
@@ -174,6 +247,7 @@ pub fn as_native_field_descriptor(value: &Value) -> Option<NativeFieldInfo> {
     let s = borrow.downcast_ref::<NativeFieldDescriptorState>()?;
     Some(NativeFieldInfo {
         kind,
+        domain: s.domain,
         attr_name: s.attr_name,
         owner_name: s.owner_name,
     })
@@ -234,6 +308,7 @@ mod tests {
             as_native_field_descriptor(&member),
             Some(NativeFieldInfo {
                 kind: NativeFieldKind::Member,
+                domain: NativeFieldDomain::DescriptorType,
                 attr_name: "__thisclass__",
                 owner_name: "super",
             })

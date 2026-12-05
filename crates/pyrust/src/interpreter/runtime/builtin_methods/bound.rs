@@ -610,24 +610,13 @@ impl Interpreter {
             let args_vec: Vec<Value> = std::mem::take(pos);
             return self.member_descriptor_protocol_call(receiver, method, args_vec);
         }
-        // Issue #3816: the descriptor types' native fields
-        // (`property.fget.__get__(p)`, `super.__self__.__get__(s)`, ...).
+        // Issue #3816 / #3860: native field descriptors
+        // (`property.fget.__get__(p)`, `OSError.errno.__get__(e)`, `range.start.__get__(r)`, ...).
         if matches!(method, "__get__" | "__set__" | "__delete__")
             && let Some(info) =
                 pyrust_builtins::native_field_descriptor::as_native_field_descriptor(&receiver)
         {
             return self.native_field_protocol_call(&receiver, info, method, pos, has_kw);
-        }
-        if matches!(method, "__get__" | "__set__" | "__delete__")
-            && let Some(attr_name) = base_exception_getset_name(&receiver)
-        {
-            return self.base_exception_getset_protocol_call(
-                receiver.clone(),
-                attr_name,
-                method,
-                pos,
-                has_kw,
-            );
         }
         if let Some(descriptor_method) =
             pyrust_builtins::numeric_attrs_descriptor::DictViewMappingDescriptorMethod::from_name(

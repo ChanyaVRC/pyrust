@@ -338,7 +338,7 @@ impl Interpreter {
                 }
             }
             _ => {
-                if let Some(result) = descriptor_type_field_store(&target, name, None) {
+                if let Some(result) = descriptor_type_field_store(self, &target, name, None) {
                     return result;
                 }
                 let type_name = pyrust_core::error_type_name(&target);

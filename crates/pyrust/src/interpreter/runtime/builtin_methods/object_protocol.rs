@@ -62,67 +62,20 @@ fn with_object_dunders(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-/// Names of the C-level data descriptors (`getset_descriptor` /
-/// `member_descriptor`) that CPython stores in the type dict of a built-in
-/// class in `cls`'s MRO, e.g. `int.real`, `complex.imag`, `slice.start`,
-/// `range.step` and the `BaseException` fields.  PyRust resolves these through
-/// value-level intercepts instead of class attributes, so `dir()` adds them
-/// explicitly (issue #3797, M50).  Classification is by interpreter-owned
-/// identity, never by the visible class name.
+/// Names of the remaining virtual C-level data descriptors (`getset_descriptor`)
+/// that CPython stores in the type dict of `int` and `float` (`int.real`,
+/// `float.imag`, …).  `complex`, `range`, `slice`, and built-in exceptions now
+/// materialize real native field descriptors directly in their class
+/// dictionaries, so `collect_class_names` already reports them.
 fn class_data_descriptor_names(class: &Rc<RefCell<PyClass>>) -> Vec<String> {
-    const EXCEPTION_FIELDS: &[&str] = &[
-        "args",
-        "__cause__",
-        "__context__",
-        "__suppress_context__",
-        "__traceback__",
-        "value",
-        "code",
-        "msg",
-        "filename",
-        "lineno",
-        "offset",
-        "text",
-        "end_lineno",
-        "end_offset",
-        "print_file_and_line",
-        "errno",
-        "strerror",
-        "filename2",
-        "winerror",
-        "name",
-        "path",
-        "name_from",
-        "obj",
-        "encoding",
-        "object",
-        "reason",
-        "message",
-        "exceptions",
-    ];
     let mut out: Vec<String> = Vec::new();
-    let slice_class = crate::interpreter::BuiltinTypeClass::Slice.singleton();
-    let range_class = crate::interpreter::range_class_singleton();
     for candidate in c3_linearize_classes(class) {
         let extra: &[&str] = match primitive_class_kind(&candidate) {
             Some(PrimitiveClassKind::Int) => &["real", "imag", "numerator", "denominator"],
-            Some(PrimitiveClassKind::Float | PrimitiveClassKind::Complex) => &["real", "imag"],
-            _ if Rc::ptr_eq(&candidate, &slice_class) => &["indices", "start", "stop", "step"],
-            _ if Rc::ptr_eq(&candidate, &range_class) => {
-                &["start", "stop", "step", "count", "index"]
-            }
+            Some(PrimitiveClassKind::Float) => &["real", "imag"],
             _ => &[],
         };
         out.extend(extra.iter().map(|name| (*name).to_string()));
-    }
-    if crate::interpreter::exception_slot_policy(class, "args").is_some() {
-        out.push("__dict__".to_string());
-        out.extend(
-            EXCEPTION_FIELDS
-                .iter()
-                .filter(|name| crate::interpreter::exception_slot_policy(class, name).is_some())
-                .map(|name| (*name).to_string()),
-        );
     }
     out
 }

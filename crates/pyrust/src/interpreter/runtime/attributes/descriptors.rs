@@ -351,71 +351,138 @@ fn is_descriptor_subclass_instance(
     }
 }
 
-/// `member.__get__(instance)` / `getset.__get__(instance)` for a descriptor
-/// type's native field (issue #3816).
+/// `member.__get__(instance)` / `getset.__get__(instance)` for a native field
+/// descriptor (issues #3816, #3860).
 pub(crate) fn native_field_get(
     interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
     instance: &Value,
 ) -> Result<Value> {
-    let kind = native_field_owner(info)?;
-    if let Some(backing) = crate::interpreter::descriptor_type_backing(instance, kind) {
-        return read_descriptor_type_field(interp, &backing, kind, info.attr_name);
-    }
-    if is_descriptor_subclass_instance(instance, kind) {
-        // An instance whose `__init__` never ran reads CPython's NULL fields.
-        return Ok(match info.kind {
-            pyrust_builtins::native_field_descriptor::NativeFieldKind::Member => Value::none(),
-            pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset => {
-                Value::bool_(false)
+    use pyrust_builtins::native_field_descriptor::NativeFieldDomain;
+    match info.domain {
+        NativeFieldDomain::DescriptorType => {
+            let kind = native_field_owner(info)?;
+            if let Some(backing) = crate::interpreter::descriptor_type_backing(instance, kind) {
+                return read_descriptor_type_field(interp, &backing, kind, info.attr_name);
             }
-        });
+            if is_descriptor_subclass_instance(instance, kind) {
+                // An instance whose `__init__` never ran reads CPython's NULL fields.
+                return Ok(match info.kind {
+                    pyrust_builtins::native_field_descriptor::NativeFieldKind::Member => {
+                        Value::none()
+                    }
+                    pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset => {
+                        Value::bool_(false)
+                    }
+                });
+            }
+            Err(native_field_wrong_receiver(info, instance))
+        }
+        NativeFieldDomain::Range => {
+            pyrust_builtins::numeric_attrs_descriptor::range_attr(instance, info.attr_name)
+                .ok_or_else(|| native_field_wrong_receiver(info, instance))
+        }
+        NativeFieldDomain::Slice => match instance.kind() {
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_builtins::slice::is_slice_ops(ops) =>
+            {
+                ops.getattr(state, info.attr_name)
+                    .ok_or_else(|| native_field_wrong_receiver(info, instance))
+            }
+            _ => Err(native_field_wrong_receiver(info, instance)),
+        },
+        NativeFieldDomain::Complex => {
+            let backing =
+                effective_builtin_receiver(instance, &[]).unwrap_or_else(|| instance.clone());
+            if matches!(backing.kind(), ValueKind::Complex(_, _))
+                && let Some(val) = pyrust_builtins::numeric_attrs_descriptor::complex_attr(
+                    &backing,
+                    info.attr_name,
+                )
+            {
+                return Ok(val);
+            }
+            Err(native_field_wrong_receiver(info, instance))
+        }
+        NativeFieldDomain::Exception => exception_native_field_get(interp, info, instance),
     }
-    Err(native_field_wrong_receiver(info, instance))
 }
 
-/// `__set__` (`value` is `Some`) / `__delete__` (`None`) of a descriptor
-/// type's native field.  Only `property.__doc__` is writable.
+/// `__set__` (`value` is `Some`) / `__delete__` (`None`) of a native field
+/// descriptor (issues #3816, #3860).
 pub(crate) fn native_field_store(
+    interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
     instance: &Value,
     value: Option<Value>,
 ) -> Result<()> {
-    use pyrust_builtins::native_field_descriptor::NativeFieldKind;
-    let kind = native_field_owner(info)?;
-    let backing = crate::interpreter::descriptor_type_backing(instance, kind);
-    if backing.is_none() && !is_descriptor_subclass_instance(instance, kind) {
-        return Err(native_field_wrong_receiver(info, instance));
-    }
-    match info.kind {
-        NativeFieldKind::Member
-            if kind == crate::interpreter::BuiltinTypeClass::Property
-                && info.attr_name == "__doc__" =>
-        {
-            if let Some(backing) = backing {
-                let doc = value.unwrap_or_else(Value::none);
-                pyrust_builtins::property::with_property_mut(&backing, |state| {
-                    state.doc = Some(doc);
-                });
+    use pyrust_builtins::native_field_descriptor::{NativeFieldDomain, NativeFieldKind};
+    match info.domain {
+        NativeFieldDomain::DescriptorType => {
+            let kind = native_field_owner(info)?;
+            let backing = crate::interpreter::descriptor_type_backing(instance, kind);
+            if backing.is_none() && !is_descriptor_subclass_instance(instance, kind) {
+                return Err(native_field_wrong_receiver(info, instance));
             }
-            Ok(())
+            match info.kind {
+                NativeFieldKind::Member
+                    if kind == crate::interpreter::BuiltinTypeClass::Property
+                        && info.attr_name == "__doc__" =>
+                {
+                    if let Some(backing) = backing {
+                        let doc = value.unwrap_or_else(Value::none);
+                        pyrust_builtins::property::with_property_mut(&backing, |state| {
+                            state.doc = Some(doc);
+                        });
+                    }
+                    Ok(())
+                }
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of '{}' objects is not writable",
+                    info.attr_name,
+                    info.owner_name
+                )),
+            }
         }
-        NativeFieldKind::Member => {
+        NativeFieldDomain::Range => {
+            if !matches!(
+                instance.kind(),
+                ValueKind::Range { .. } | ValueKind::BigRange { .. }
+            ) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
             Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
         }
-        NativeFieldKind::Getset => Err(pyrust_core::py_err!(
-            "AttributeError",
-            "attribute '{}' of '{}' objects is not writable",
-            info.attr_name,
-            info.owner_name
-        )),
+        NativeFieldDomain::Slice => {
+            let is_slice = matches!(
+                instance.kind(),
+                ValueKind::BuiltinObject { ops, .. } if pyrust_builtins::slice::is_slice_ops(ops)
+            );
+            if !is_slice {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+        }
+        NativeFieldDomain::Complex => {
+            let backing =
+                effective_builtin_receiver(instance, &[]).unwrap_or_else(|| instance.clone());
+            if !matches!(backing.kind(), ValueKind::Complex(_, _)) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+        }
+        NativeFieldDomain::Exception => exception_native_field_store(interp, info, instance, value),
     }
 }
 
 impl Interpreter {
-    /// `__get__` / `__set__` / `__delete__` called on a descriptor type's
-    /// native member / getset descriptor (CPython `wrap_descr_get`,
-    /// `wrap_descr_set`, `wrap_descr_delete`).
+    /// `__get__` / `__set__` / `__delete__` called on a native member / getset
+    /// descriptor (CPython `wrap_descr_get`, `wrap_descr_set`,
+    /// `wrap_descr_delete`).
     pub(crate) fn native_field_protocol_call(
         &mut self,
         descriptor: &Value,
@@ -457,7 +524,7 @@ impl Interpreter {
                         args.len()
                     ));
                 }
-                native_field_store(info, &args[0], Some(args[1].clone()))?;
+                native_field_store(self, info, &args[0], Some(args[1].clone()))?;
                 Ok(Value::none())
             }
             _ => {
@@ -467,7 +534,7 @@ impl Interpreter {
                         args.len()
                     ));
                 }
-                native_field_store(info, &args[0], None)?;
+                native_field_store(self, info, &args[0], None)?;
                 Ok(Value::none())
             }
         }
@@ -509,16 +576,30 @@ impl Interpreter {
 }
 
 /// `obj.name = value` / `del obj.name` on an exact native `property` /
-/// `super` / `staticmethod` / `classmethod` value whose type declares `name`
-/// as a member or getset (issue #3816).  `None` when the type has no such
-/// field, so the caller's generic error path applies.
+/// `super` / `staticmethod` / `classmethod` / `range` / `slice` / `complex`
+/// value whose type declares `name` as a native member or getset (issues
+/// #3816, #3860).  `None` when the type has no such field, so the caller's
+/// generic error path applies.
 pub(crate) fn descriptor_type_field_store(
+    interp: &mut Interpreter,
     target: &Value,
     name: &str,
     value: Option<Value>,
 ) -> Option<Result<()>> {
-    let kind = crate::interpreter::exact_descriptor_type(target)?;
-    let field = kind.singleton().borrow().attrs.get(name).cloned()?;
+    let class = if let Some(kind) = crate::interpreter::exact_descriptor_type(target) {
+        kind.singleton()
+    } else if matches!(
+        target.kind(),
+        ValueKind::Complex(_, _) | ValueKind::Range { .. } | ValueKind::BigRange { .. }
+    ) || matches!(
+        target.kind(),
+        ValueKind::BuiltinObject { ops, .. } if pyrust_builtins::slice::is_slice_ops(ops)
+    ) {
+        crate::interpreter::primitive_class_for_value(target)?
+    } else {
+        return None;
+    };
+    let field = class.borrow().attrs.get(name).cloned()?;
     let info = pyrust_builtins::native_field_descriptor::as_native_field_descriptor(&field)?;
-    Some(native_field_store(info, target, value))
+    Some(native_field_store(interp, info, target, value))
 }

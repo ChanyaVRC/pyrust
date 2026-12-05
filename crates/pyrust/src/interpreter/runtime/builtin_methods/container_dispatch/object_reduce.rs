@@ -330,6 +330,17 @@ impl Interpreter {
                     Value::none(),
                 ]));
             }
+            ValueKind::BuiltinObject { ops, state }
+                if pyrust_builtins::slice::is_slice_ops(ops) =>
+            {
+                let start = ops.getattr(state, "start").unwrap_or_else(Value::none);
+                let stop = ops.getattr(state, "stop").unwrap_or_else(Value::none);
+                let step = ops.getattr(state, "step").unwrap_or_else(Value::none);
+                return Ok(Value::tuple(vec![
+                    value_class(receiver),
+                    Value::tuple(vec![start, stop, step]),
+                ]));
+            }
             // Exact `frozenset` and `bytearray` (BuiltinObject).
             ValueKind::BuiltinObject { ops, .. }
                 if ops.canonical_class_tag() == Some(pyrust_core::CanonicalClassTag::Frozenset) =>

@@ -606,12 +606,41 @@ pyrust_core::gil_local! {
             let qualified = registered_builtin_method_name("range", dunder);
             attrs.insert(dunder.to_string(), Value::builtin_function(qualified));
         }
+        for method in ["__reduce__", "count", "index"] {
+            let qualified = registered_builtin_method_name("range", method);
+            attrs.insert(method.to_string(), Value::builtin_function(qualified));
+        }
         let cls = Rc::new(RefCell::new(PyClass::new(
             "range",
             "range",
             Some(Rc::clone(&obj)),
             attrs,
         )));
+        {
+            use pyrust_builtins::native_field_descriptor::{
+                NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+            };
+            let fields: Vec<(&'static str, Value)> = ["start", "stop", "step"]
+                .into_iter()
+                .map(|attr| {
+                    (
+                        attr,
+                        native_field_descriptor_in_domain(
+                            NativeFieldKind::Member,
+                            NativeFieldDomain::Range,
+                            attr,
+                            "range",
+                            &cls,
+                            None,
+                        ),
+                    )
+                })
+                .collect();
+            let mut borrowed = cls.borrow_mut();
+            for (attr, descriptor) in fields {
+                borrowed.attrs.insert(attr.to_string(), descriptor);
+            }
+        }
         obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
         cls
     };
@@ -652,7 +681,19 @@ pyrust_core::gil_local! {
                     let qualified = registered_builtin_method_name(name, method);
                     attrs.insert(method.to_string(), Value::builtin_function(qualified));
                 }
-            } else if kind != BuiltinTypeClass::Slice {
+            } else if kind == BuiltinTypeClass::Slice {
+                for (dunder, flags) in builtin_methods::slot_dunder_table("slice") {
+                    if flags & builtin_methods::SLOT_ATTR == 0 {
+                        continue;
+                    }
+                    let qualified = registered_builtin_method_name("slice", dunder);
+                    attrs.insert(dunder.to_string(), Value::builtin_function(qualified));
+                }
+                for method in ["indices", "__reduce__"] {
+                    let qualified = registered_builtin_method_name("slice", method);
+                    attrs.insert(method.to_string(), Value::builtin_function(qualified));
+                }
+            } else {
                 for method in ["__iter__", "__next__"] {
                     let qualified = registered_builtin_method_name(name, method);
                     attrs.insert(method.to_string(), Value::builtin_function(qualified));
@@ -694,6 +735,30 @@ pyrust_core::gil_local! {
             let cls = Rc::new(RefCell::new(class));
             if kind.is_descriptor_type() {
                 install_descriptor_type_fields(kind, &cls);
+            } else if kind == BuiltinTypeClass::Slice {
+                use pyrust_builtins::native_field_descriptor::{
+                    NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+                };
+                let fields: Vec<(&'static str, Value)> = ["start", "stop", "step"]
+                    .into_iter()
+                    .map(|attr| {
+                        (
+                            attr,
+                            native_field_descriptor_in_domain(
+                                NativeFieldKind::Member,
+                                NativeFieldDomain::Slice,
+                                attr,
+                                "slice",
+                                &cls,
+                                None,
+                            ),
+                        )
+                    })
+                    .collect();
+                let mut borrowed = cls.borrow_mut();
+                for (attr, descriptor) in fields {
+                    borrowed.attrs.insert(attr.to_string(), descriptor);
+                }
             }
             obj.borrow().subclasses.borrow_mut().push(Rc::downgrade(&cls));
             cls

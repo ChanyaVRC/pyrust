@@ -137,10 +137,16 @@ impl BuiltinTypeOps for SliceOps {
     // that was documented here.
 
     fn setattr(&self, _state: &BuiltinState, name: &str, _value: Value) -> Result<()> {
-        Err(PyError::named(
-            "AttributeError",
-            format!("readonly attribute '{name}'"),
-        ))
+        match name {
+            "start" | "stop" | "step" => Err(PyError::named(
+                "AttributeError",
+                "readonly attribute".to_string(),
+            )),
+            _ => Err(PyError::named(
+                "AttributeError",
+                format!("'slice' object has no attribute '{name}'"),
+            )),
+        }
     }
 
     fn has_method(&self, name: &str) -> bool {
