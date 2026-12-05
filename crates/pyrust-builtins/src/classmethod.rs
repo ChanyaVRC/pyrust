@@ -37,6 +37,7 @@ use pyrust_core::{
 /// State for a `staticmethod` wrapping an arbitrary (non-`UserFunction`) value.
 pub struct StaticMethodAnyState {
     pub wrapped: Value,
+    pub attrs: Option<Value>,
 }
 
 pub struct StaticMethodAnyOps;
@@ -69,7 +70,7 @@ impl BuiltinTypeOps for StaticMethodAnyOps {
     }
 
     fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
-        if name == "__func__" {
+        if matches!(name, "__func__" | "__wrapped__") {
             let borrow = state.borrow();
             let s = borrow.downcast_ref::<StaticMethodAnyState>()?;
             return Some(s.wrapped.clone());
@@ -121,6 +122,9 @@ impl BuiltinTypeOps for StaticMethodAnyOps {
             return GcTraverse::Opaque;
         };
         visitor.value(&s.wrapped);
+        if let Some(attrs) = &s.attrs {
+            visitor.value(attrs);
+        }
         GcTraverse::Complete
     }
 
@@ -140,7 +144,10 @@ impl BuiltinTypeOps for StaticMethodAnyOps {
 
 /// Construct a `staticmethod` descriptor wrapping an arbitrary `Value`.
 pub fn static_method_any(wrapped: Value) -> Value {
-    let state: Box<dyn Any> = Box::new(StaticMethodAnyState { wrapped });
+    let state: Box<dyn Any> = Box::new(StaticMethodAnyState {
+        wrapped,
+        attrs: None,
+    });
     Value::builtin_object(STATIC_METHOD_ANY_OPS, state)
 }
 
@@ -188,6 +195,7 @@ pub fn with_static_method_any<R>(
 /// State for a `classmethod` wrapping an arbitrary (non-`UserFunction`) value.
 pub struct ClassMethodAnyState {
     pub wrapped: Value,
+    pub attrs: Option<Value>,
     binding_style: ClassMethodBindingStyle,
     native_metadata: Option<NativeClassMethodMetadata>,
 }
@@ -281,7 +289,7 @@ impl BuiltinTypeOps for ClassMethodAnyOps {
     }
 
     fn getattr(&self, state: &BuiltinState, name: &str) -> Option<Value> {
-        if name == "__func__" {
+        if matches!(name, "__func__" | "__wrapped__") {
             let borrow = state.borrow();
             let s = borrow.downcast_ref::<ClassMethodAnyState>()?;
             return Some(s.wrapped.clone());
@@ -311,6 +319,9 @@ impl BuiltinTypeOps for ClassMethodAnyOps {
             return GcTraverse::Opaque;
         };
         visitor.value(&s.wrapped);
+        if let Some(attrs) = &s.attrs {
+            visitor.value(attrs);
+        }
         GcTraverse::Complete
     }
 
@@ -369,6 +380,11 @@ impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
             "__qualname__" => Some(Value::string(metadata.qualname.as_str())),
             "__objclass__" => metadata.owner.upgrade().map(Value::py_class),
             "__doc__" => Some(Value::none()),
+            "__text_signature__" => Some(
+                crate::text_signature::method(metadata.owner_name.as_str(), metadata.name.as_str())
+                    .flatten()
+                    .map_or_else(Value::none, Value::string),
+            ),
             _ => None,
         }
     }
@@ -460,6 +476,7 @@ fn call_class_method_descriptor_get(
 pub fn class_method_any(wrapped: Value) -> Value {
     let state: Box<dyn Any> = Box::new(ClassMethodAnyState {
         wrapped,
+        attrs: None,
         binding_style: ClassMethodBindingStyle::Python,
         native_metadata: None,
     });
@@ -484,6 +501,7 @@ pub fn native_class_method_descriptor(
     };
     let state: Box<dyn Any> = Box::new(ClassMethodAnyState {
         wrapped,
+        attrs: None,
         binding_style: ClassMethodBindingStyle::NativeBuiltin,
         native_metadata: Some(NativeClassMethodMetadata {
             owner: Rc::downgrade(owner),
@@ -493,6 +511,54 @@ pub fn native_class_method_descriptor(
         }),
     });
     Value::builtin_object(NATIVE_CLASS_METHOD_DESCRIPTOR_OPS, state)
+}
+
+/// Whether `value` is a native `classmethod_descriptor` (`dict.__dict__['fromkeys']`).
+pub fn is_native_class_method_descriptor(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::BuiltinObject { ops, .. } if builtin_ops_is::<NativeClassMethodDescriptorOps>(ops)
+    )
+}
+
+/// Read the stored `__dict__` on a `StaticMethodAny` / `ClassMethodAny` wrapper.
+/// Returns `None` if `value` is not one of those wrappers; `Some(None)` if not yet initialized.
+pub fn method_wrapper_any_dict_get(value: &Value) -> Option<Option<Value>> {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return None;
+    };
+    if builtin_ops_is::<StaticMethodAnyOps>(ops) {
+        let borrow = state.borrow();
+        let s = borrow.downcast_ref::<StaticMethodAnyState>()?;
+        Some(s.attrs.clone())
+    } else if builtin_ops_is::<ClassMethodAnyOps>(ops) {
+        let borrow = state.borrow();
+        let s = borrow.downcast_ref::<ClassMethodAnyState>()?;
+        Some(s.attrs.clone())
+    } else {
+        None
+    }
+}
+
+/// Replace the stored `__dict__` on a `StaticMethodAny` / `ClassMethodAny` wrapper.
+pub fn method_wrapper_any_dict_set(value: &Value, dict: Value) -> bool {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
+        return false;
+    };
+    if builtin_ops_is::<StaticMethodAnyOps>(ops) {
+        let mut borrow = state.borrow_mut();
+        if let Some(s) = borrow.downcast_mut::<StaticMethodAnyState>() {
+            s.attrs = Some(dict);
+            return true;
+        }
+    } else if builtin_ops_is::<ClassMethodAnyOps>(ops) {
+        let mut borrow = state.borrow_mut();
+        if let Some(s) = borrow.downcast_mut::<ClassMethodAnyState>() {
+            s.attrs = Some(dict);
+            return true;
+        }
+    }
+    false
 }
 
 /// Bind the value stored in a `classmethod` descriptor to `class`.

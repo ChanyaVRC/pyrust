@@ -283,6 +283,99 @@ impl Interpreter {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn numeric_getset_protocol_call(
+        &mut self,
+        descriptor: &Value,
+        attr_name: &'static str,
+        class_name: &'static str,
+        method: &str,
+        pos: &[Value],
+        has_kw: bool,
+    ) -> Result<Value> {
+        if has_kw {
+            return Err(pyrust_core::type_err!(
+                "wrapper {method}() takes no keyword arguments"
+            ));
+        }
+        match method {
+            "__get__" => {
+                if pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        " expected at least 1 argument, got 0"
+                    ));
+                }
+                if pos.len() > 2 {
+                    return Err(pyrust_core::type_err!(
+                        " expected at most 2 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                if pos[0].is_none() {
+                    if pos.get(1).is_none_or(Value::is_none) {
+                        return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+                    }
+                    return Ok(descriptor.clone());
+                }
+                let backing =
+                    effective_builtin_receiver(&pos[0], &[]).unwrap_or_else(|| pos[0].clone());
+                let applies = match class_name {
+                    "int" => matches!(
+                        backing.kind(),
+                        ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
+                    ),
+                    "float" => matches!(backing.kind(), ValueKind::Float(_)),
+                    _ => false,
+                };
+                if !applies {
+                    let actual = value_type_name_str(&pos[0]);
+                    return Err(pyrust_core::type_err!(
+                        "descriptor '{attr_name}' for '{class_name}' objects doesn't apply to a '{actual}' object"
+                    ));
+                }
+                pyrust_builtins::numeric_attrs_descriptor::numeric_tower_attr(&backing, attr_name)
+                    .ok_or_else(|| {
+                        pyrust_core::type_err!(
+                            "descriptor '{attr_name}' for '{class_name}' objects doesn't apply to a '{}' object",
+                            value_type_name_str(&pos[0])
+                        )
+                    })
+            }
+            "__set__" | "__delete__" => {
+                let expected = if method == "__set__" { 2 } else { 1 };
+                if pos.len() != expected {
+                    return Err(if expected == 2 {
+                        pyrust_core::type_err!(" expected 2 arguments, got {}", pos.len())
+                    } else {
+                        pyrust_core::type_err!("expected 1 argument, got {}", pos.len())
+                    });
+                }
+                let backing =
+                    effective_builtin_receiver(&pos[0], &[]).unwrap_or_else(|| pos[0].clone());
+                let applies = match class_name {
+                    "int" => matches!(
+                        backing.kind(),
+                        ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
+                    ),
+                    "float" => matches!(backing.kind(), ValueKind::Float(_)),
+                    _ => false,
+                };
+                if !applies {
+                    let actual = value_type_name_str(&pos[0]);
+                    return Err(pyrust_core::type_err!(
+                        "descriptor '{attr_name}' for '{class_name}' objects doesn't apply to a '{actual}' object"
+                    ));
+                }
+                Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{attr_name}' of '{class_name}' objects is not writable"
+                ))
+            }
+            _ => unreachable!("numeric_getset_protocol_call method {method}"),
+        }
+    }
+
     fn call_dict_view_bound_method(
         &mut self,
         receiver: Value,
@@ -633,6 +726,16 @@ impl Interpreter {
                 descriptor_method,
                 pos,
                 has_kw,
+            );
+        }
+        // Issue #3881: numeric getset descriptors (`int.real`, `float.imag`, …)
+        // support `__get__`, `__set__`, and `__delete__`.
+        if matches!(method, "__get__" | "__set__" | "__delete__")
+            && let Some((attr_name, class_name)) =
+                pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(&receiver)
+        {
+            return self.numeric_getset_protocol_call(
+                &receiver, attr_name, class_name, method, pos, has_kw,
             );
         }
         // Bound-method dispatch: each builtin takes `&Value`

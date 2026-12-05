@@ -55,7 +55,7 @@ impl Interpreter {
                     "__code__" => Err(pyrust_core::type_err!(
                         "__code__ must be set to a code object"
                     )),
-                    "__globals__" | "__closure__" => {
+                    "__globals__" | "__closure__" | "__builtins__" => {
                         Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
                     }
                     "__func__"
@@ -319,6 +319,38 @@ impl Interpreter {
             {
                 pyrust_builtins::cell::delete_cell_contents(&target)
             }
+            ValueKind::BuiltinObject { .. }
+                if pyrust_builtins::classmethod::is_static_method_any(&target)
+                    || pyrust_builtins::classmethod::is_class_method_any(&target) =>
+            {
+                let type_name = if pyrust_builtins::classmethod::is_static_method_any(&target) {
+                    pyrust_builtins::classmethod::STATIC_TYPE_NAME
+                } else {
+                    pyrust_builtins::classmethod::CLASS_TYPE_NAME
+                };
+                match name {
+                    "__func__" | "__wrapped__" => {
+                        Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                    }
+                    "__isabstractmethod__" => Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '__isabstractmethod__' of '{type_name}' objects is not writable"
+                    )),
+                    "__dict__" => Err(pyrust_core::type_err!("cannot delete __dict__")),
+                    _ => {
+                        let dict = self.ensure_method_wrapper_any_dict(&target)?;
+                        let removed = dict.dict_shift_remove(&PyKey::str_from(name))?;
+                        if removed.is_some() {
+                            Ok(())
+                        } else {
+                            Err(pyrust_core::py_err!(
+                                "AttributeError",
+                                "'{type_name}' object has no attribute '{name}'"
+                            ))
+                        }
+                    }
+                }
+            }
             ValueKind::BuiltinObject { .. } if pyrust_builtins::frame::is_frame(&target) => {
                 frame_native_field_store(self, &target, name, None)
             }
@@ -488,12 +520,32 @@ impl Interpreter {
                 "cannot set '{name}' attribute of immutable type '{class_name}'"
             ));
         }
-        // __dict__ and __text_signature__ are read-only descriptors on type
-        // objects — CPython raises AttributeError on `del C.__dict__`.
-        if matches!(name, "__dict__" | "__text_signature__") {
+        // Read-only member descriptors on type objects.
+        if matches!(
+            name,
+            "__basicsize__"
+                | "__itemsize__"
+                | "__flags__"
+                | "__weakrefoffset__"
+                | "__base__"
+                | "__dictoffset__"
+        ) {
+            return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
+        }
+        // __dict__, __mro__, and __text_signature__ are read-only descriptors on
+        // type objects — CPython raises AttributeError on `del C.__dict__`.
+        if matches!(name, "__dict__" | "__mro__" | "__text_signature__") {
             return Err(pyrust_core::py_err!(
                 "AttributeError",
                 "attribute '{name}' of 'type' objects is not writable"
+            ));
+        }
+        if name == "__abstractmethods__"
+            && !class.borrow().attrs.contains_key("__abstractmethods__")
+        {
+            return Err(pyrust_core::py_err!(
+                "AttributeError",
+                "__abstractmethods__"
             ));
         }
         // Class metadata is implemented by type-level descriptors in CPython.

@@ -235,6 +235,43 @@ impl Interpreter {
             {
                 pyrust_builtins::cell::set_cell_contents(&target, value)
             }
+            ValueKind::BuiltinObject { .. }
+                if pyrust_builtins::classmethod::is_static_method_any(&target)
+                    || pyrust_builtins::classmethod::is_class_method_any(&target) =>
+            {
+                let type_name = if pyrust_builtins::classmethod::is_static_method_any(&target) {
+                    pyrust_builtins::classmethod::STATIC_TYPE_NAME
+                } else {
+                    pyrust_builtins::classmethod::CLASS_TYPE_NAME
+                };
+                match name {
+                    "__func__" | "__wrapped__" => {
+                        Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                    }
+                    "__isabstractmethod__" => Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '__isabstractmethod__' of '{type_name}' objects is not writable"
+                    )),
+                    "__dict__" => {
+                        if matches!(value.kind(), ValueKind::Dict(_)) {
+                            pyrust_builtins::classmethod::method_wrapper_any_dict_set(
+                                &target, value,
+                            );
+                            Ok(())
+                        } else {
+                            let actual = pyrust_core::builtin_type_name(&value);
+                            Err(pyrust_core::type_err!(
+                                "__dict__ must be set to a dictionary, not a '{actual}'"
+                            ))
+                        }
+                    }
+                    _ => {
+                        let dict = self.ensure_method_wrapper_any_dict(&target)?;
+                        dict.dict_insert(PyKey::str_from(name), value)?;
+                        Ok(())
+                    }
+                }
+            }
             ValueKind::BuiltinObject { .. } if pyrust_builtins::frame::is_frame(&target) => {
                 frame_native_field_store(self, &target, name, Some(value))
             }
@@ -464,6 +501,7 @@ impl Interpreter {
         // which raises TypeError on `int.x = 1`.  Copilot
         // review on #463.
         if Rc::ptr_eq(class, &object_class_singleton())
+            || Rc::ptr_eq(class, &type_class_singleton())
             || crate::interpreter::is_primitive_class(class)
         {
             // CPython names the type by its `tp_name` (`types.UnionType`).
@@ -491,9 +529,21 @@ impl Interpreter {
         {
             return result;
         }
-        // __dict__ and __text_signature__ are read-only descriptors on type
-        // objects — CPython raises AttributeError on direct assignment.
-        if matches!(name, "__dict__" | "__text_signature__") {
+        // Read-only member descriptors on type objects.
+        if matches!(
+            name,
+            "__basicsize__"
+                | "__itemsize__"
+                | "__flags__"
+                | "__weakrefoffset__"
+                | "__base__"
+                | "__dictoffset__"
+        ) {
+            return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
+        }
+        // __dict__, __mro__, and __text_signature__ are read-only descriptors on
+        // type objects — CPython raises AttributeError on direct assignment.
+        if matches!(name, "__dict__" | "__mro__" | "__text_signature__") {
             return Err(pyrust_core::py_err!(
                 "AttributeError",
                 "attribute '{name}' of 'type' objects is not writable"
@@ -727,7 +777,7 @@ impl Interpreter {
                     ))
                 }
             }
-            "__globals__" | "__closure__" => {
+            "__globals__" | "__closure__" | "__builtins__" => {
                 Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
             }
             // PEP 695 `func_set_type_params`: any tuple (subclasses included);

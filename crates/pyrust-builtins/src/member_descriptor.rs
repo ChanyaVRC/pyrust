@@ -100,7 +100,16 @@ impl BuiltinTypeOps for MemberDescriptorOps {
         let s = borrow.downcast_ref::<MemberDescriptorState>()?;
         match name {
             "__name__" => Some(Value::string(s.attr_name.clone())),
+            "__qualname__" => {
+                let owner_qual = s
+                    .owner
+                    .get()
+                    .map(|owner| owner.borrow().qualname.clone())
+                    .unwrap_or_else(|| s.fallback_owner_name.clone());
+                Some(Value::string(format!("{owner_qual}.{}", s.attr_name)))
+            }
             "__objclass__" => s.owner.get().map(Value::py_class),
+            "__doc__" => Some(Value::none()),
             _ => None,
         }
     }

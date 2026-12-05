@@ -88,6 +88,783 @@ impl Interpreter {
         )
     }
 
+    /// Dispatch unbound class-level methods and slot wrappers on `type`,
+    /// `function`, `method`, the 5 descriptor types (`method_descriptor`,
+    /// `member_descriptor`, `getset_descriptor`, `wrapper_descriptor`,
+    /// `classmethod_descriptor`), `types.GenericAlias`, and `types.UnionType`
+    /// (issue #3881).
+    #[cold]
+    #[inline(never)]
+    fn call_object_protocol_type_unbound(
+        &mut self,
+        owner: &str,
+        method: &str,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        if method == "__new__" {
+            return self.call_object_protocol_type_new(owner, args);
+        }
+        let qualified = format!("{owner}.{method}");
+        let is_method_desc = method_descriptor_parts(&qualified).is_some();
+        let (self_index, self_arg) = args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| arg.name.is_none())
+            .ok_or_else(|| {
+                if is_method_desc {
+                    pyrust_core::descriptor_needs_arg!(method, owner, method)
+                } else {
+                    pyrust_core::descriptor_needs_arg!(method, owner)
+                }
+            })?;
+        let self_val = self_arg.value.clone();
+        let receiver_ok = match owner {
+            "type" => matches!(self_val.kind(), ValueKind::PyClass(_)),
+            "function" => matches!(
+                self_val.kind(),
+                ValueKind::UserFunction(f) if f.kind == pyrust_core::UserFunctionKind::Regular
+            ),
+            "method" => crate::interpreter::attributes::is_method_value(&self_val),
+            "method_descriptor" => {
+                crate::interpreter::attributes::is_method_descriptor_value(&self_val)
+            }
+            "member_descriptor" => {
+                crate::interpreter::attributes::is_member_descriptor_value(&self_val)
+            }
+            "getset_descriptor" => {
+                crate::interpreter::attributes::is_getset_descriptor_value(&self_val)
+            }
+            "wrapper_descriptor" => {
+                crate::interpreter::attributes::is_wrapper_descriptor_value(&self_val)
+            }
+            "classmethod_descriptor" => {
+                pyrust_builtins::classmethod::is_native_class_method_descriptor(&self_val)
+            }
+            "types.GenericAlias" => {
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                pyrust_builtins::generic_alias::is_generic_alias(&backing)
+            }
+            "types.UnionType" => pyrust_builtins::union_type::is_union_type(&self_val),
+            _ => false,
+        };
+        if !receiver_ok {
+            let actual = pyrust_core::builtin_type_name(&self_val);
+            return Err(if is_method_desc {
+                pyrust_core::descriptor_requires!(method, owner, actual, method)
+            } else {
+                pyrust_core::descriptor_requires!(method, owner, actual)
+            });
+        }
+
+        // Methods that forward arbitrary `*args, **kwargs` (no keyword rejection).
+        if method == "__call__" {
+            let forwarded: Vec<ExpandedCallArg> = args
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self_index)
+                .map(|(_, a)| a.clone())
+                .collect();
+            if owner == "classmethod_descriptor" {
+                let (cls_idx, cls_arg) = forwarded
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.name.is_none())
+                    .ok_or_else(|| {
+                        let desc_name = self
+                            .get_attr(&self_val, "__name__")
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        pyrust_core::type_err!("descriptor '{desc_name}' needs an argument")
+                    })?;
+                let cls_val = cls_arg.value.clone();
+                let bound = self.call_descriptor_protocol_method(
+                    &self_val,
+                    "__get__",
+                    &[Value::none(), cls_val],
+                    false,
+                )?;
+                let rest: Vec<ExpandedCallArg> = forwarded
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != cls_idx)
+                    .map(|(_, a)| a)
+                    .collect();
+                return self.call_function_expanded(bound, &rest);
+            }
+            return self.call_function_expanded(self_val, &forwarded);
+        }
+
+        let mut pos: Vec<Value> = Vec::with_capacity(args.len().saturating_sub(1));
+        let mut kw: PyDict = PyDict::default();
+        for (index, a) in args.iter().enumerate() {
+            if index == self_index {
+                continue;
+            }
+            match &a.name {
+                Some(n) => {
+                    kw.insert(PyKey::str_from(n.as_str()), a.value.clone());
+                }
+                None => pos.push(a.value.clone()),
+            }
+        }
+        let reject_kw = || -> Result<()> {
+            if !kw.is_empty() {
+                return Err(if is_method_desc {
+                    pyrust_core::type_err!("{owner}.{method}() takes no keyword arguments")
+                } else {
+                    pyrust_core::type_err!("wrapper {method}() takes no keyword arguments")
+                });
+            }
+            Ok(())
+        };
+
+        match (owner, method) {
+            (_, "__repr__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                Ok(Value::string(crate::interpreter::render_value_repr(
+                    self, &self_val,
+                )?))
+            }
+            (_, "__getattribute__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.get_attr(&self_val, &attr_name)
+            }
+            ("method", "__setattr__") => {
+                reject_kw()?;
+                if pos.len() != 2 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 2 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.assign_attr(self_val, &attr_name, pos[1].clone())?;
+                Ok(Value::none())
+            }
+            ("method", "__delattr__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::Str(attr_name) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!(
+                        "attribute name must be string, not '{}'",
+                        pyrust_core::builtin_type_name(&pos[0])
+                    ));
+                };
+                let attr_name = attr_name.to_string();
+                self.delete_attr(self_val, &attr_name)?;
+                Ok(Value::none())
+            }
+            ("type", "mro") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "type.mro() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::PyClass(cls) = self_val.kind() else {
+                    unreachable!("receiver checked above");
+                };
+                Ok(Value::list(class_mro_items(cls)?))
+            }
+            ("type", "__subclasses__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "type.__subclasses__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::PyClass(cls) = self_val.kind() else {
+                    unreachable!("receiver checked above");
+                };
+                Ok(Value::list(class_direct_subclasses(cls)))
+            }
+            ("type", "__dir__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "type.__dir__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let mut names = dir_names(&self_val);
+                names.sort();
+                names.dedup();
+                Ok(Value::list(names.into_iter().map(Value::string).collect()))
+            }
+            ("type", "__sizeof__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "type.__sizeof__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                self.call_object_protocol_method("__sizeof__", &self_val, &[], false)
+            }
+            ("type", "__instancecheck__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "type.__instancecheck__() takes exactly one argument ({} given)",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::PyClass(expected) = self_val.kind() else {
+                    unreachable!("receiver checked above");
+                };
+                let expected = Rc::clone(expected);
+                let obj = &pos[0];
+                let obj_type = value_class(obj);
+                let direct = match obj_type.kind() {
+                    ValueKind::PyClass(actual) => class_is_subclass_of(actual, &expected),
+                    _ => false,
+                };
+                if direct {
+                    return Ok(Value::bool_(true));
+                }
+                if let ValueKind::PyInstance(inst) = obj.kind() {
+                    let actual_cls = Rc::clone(&inst.borrow().class);
+                    if let Ok(dyn_cls) = self.get_attr(obj, "__class__")
+                        && let ValueKind::PyClass(dyn_rc) = dyn_cls.kind()
+                        && !Rc::ptr_eq(dyn_rc, &actual_cls)
+                    {
+                        return Ok(Value::bool_(class_is_subclass_of(dyn_rc, &expected)));
+                    }
+                }
+                Ok(Value::bool_(false))
+            }
+            ("type", "__subclasscheck__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "type.__subclasscheck__() takes exactly one argument ({} given)",
+                        pos.len()
+                    ));
+                }
+                let ValueKind::PyClass(expected) = self_val.kind() else {
+                    unreachable!("receiver checked above");
+                };
+                let ValueKind::PyClass(sub) = pos[0].kind() else {
+                    return Err(pyrust_core::type_err!("issubclass() arg 1 must be a class"));
+                };
+                Ok(Value::bool_(class_is_subclass_of(sub, expected)))
+            }
+            ("type" | "types.GenericAlias", "__or__" | "__ror__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let other = pos.pop().unwrap();
+                let reflected = method == "__ror__";
+                Ok(crate::interpreter::type_alias_union(
+                    self_val, other, reflected,
+                ))
+            }
+            ("function", "__get__") => {
+                reject_kw()?;
+                let forwarded: Vec<ExpandedCallArg> = pos
+                    .into_iter()
+                    .map(|value| ExpandedCallArg { name: None, value })
+                    .collect();
+                self.call_function_descr_get(self_val, &forwarded)
+            }
+            ("method" | "types.GenericAlias", "__hash__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                let h = hash_value_with_interp(self, &self_val)?;
+                Ok(Value::int(h))
+            }
+            (
+                "method" | "types.GenericAlias" | "types.UnionType",
+                "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__",
+            ) => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let other = pos.pop().unwrap();
+                if !matches!(method, "__eq__" | "__ne__") {
+                    return Ok(Value::not_implemented());
+                }
+                let same_family = match owner {
+                    "method" => crate::interpreter::attributes::is_method_value(&other),
+                    "types.GenericAlias" => {
+                        let b = effective_builtin_receiver(&other, &[])
+                            .unwrap_or_else(|| other.clone());
+                        pyrust_builtins::generic_alias::is_generic_alias(&b)
+                            || pyrust_builtins::union_type::is_union_type(&other)
+                    }
+                    "types.UnionType" => {
+                        pyrust_builtins::union_type::is_union_type(&other)
+                            || pyrust_builtins::generic_alias::as_typing_union_args(&other)
+                                .is_some()
+                    }
+                    _ => false,
+                };
+                if !same_family {
+                    return Ok(Value::not_implemented());
+                }
+                let eq = self_val == other;
+                Ok(Value::bool_(if method == "__eq__" { eq } else { !eq }))
+            }
+            ("method", "__reduce__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "method.__reduce__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let receiver = self.get_attr(&self_val, "__self__")?;
+                let func = self.get_attr(&self_val, "__func__")?;
+                let func_name = self.get_attr(&func, "__name__")?;
+                let getattr_fn = Value::builtin_function("getattr");
+                Ok(Value::tuple(vec![
+                    getattr_fn,
+                    Value::tuple(vec![receiver, func_name]),
+                ]))
+            }
+            ("method_descriptor" | "member_descriptor" | "wrapper_descriptor", "__reduce__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "{owner}.__reduce__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let objclass = self.get_attr(&self_val, "__objclass__")?;
+                let desc_name = self.get_attr(&self_val, "__name__")?;
+                let getattr_fn = Value::builtin_function("getattr");
+                Ok(Value::tuple(vec![
+                    getattr_fn,
+                    Value::tuple(vec![objclass, desc_name]),
+                ]))
+            }
+            (
+                "method_descriptor"
+                | "member_descriptor"
+                | "getset_descriptor"
+                | "wrapper_descriptor"
+                | "classmethod_descriptor",
+                "__get__" | "__set__" | "__delete__",
+            ) => self.call_descriptor_protocol_method(&self_val, method, &pos, !kw.is_empty()),
+            ("types.GenericAlias", "__iter__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "expected 0 arguments, got {}",
+                        pos.len()
+                    ));
+                }
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                make_iterator(self, &backing)
+            }
+            ("types.GenericAlias", "__getitem__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "expected 1 argument, got {}",
+                        pos.len()
+                    ));
+                }
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                crate::interpreter::typing_generic_alias_getitem(self, &backing, pos.pop().unwrap())
+            }
+            ("types.GenericAlias", "__mro_entries__") => {
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                self.call_builtin_object_bound_method(&backing, "__mro_entries__", &mut pos, &kw)
+            }
+            ("types.GenericAlias", "__instancecheck__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias.__instancecheck__() takes exactly one argument ({} given)",
+                        pos.len()
+                    ));
+                }
+                Err(pyrust_core::type_err!(
+                    "isinstance() argument 2 cannot be a parameterized generic"
+                ))
+            }
+            ("types.GenericAlias", "__subclasscheck__") => {
+                reject_kw()?;
+                if pos.len() != 1 {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias.__subclasscheck__() takes exactly one argument ({} given)",
+                        pos.len()
+                    ));
+                }
+                Err(pyrust_core::type_err!(
+                    "issubclass() argument 2 cannot be a parameterized generic"
+                ))
+            }
+            ("types.GenericAlias", "__reduce__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias.__reduce__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                if pyrust_builtins::generic_alias::is_unpacked_generic_alias(&backing) {
+                    let (origin, ga_args) =
+                        pyrust_builtins::generic_alias::as_generic_alias_origin_args(&backing)
+                            .unwrap_or_else(|| (Value::none(), Value::tuple(Vec::new())));
+                    let plain = pyrust_builtins::generic_alias::generic_alias(origin, ga_args);
+                    let iter = make_iterator(self, &plain)?;
+                    return Ok(Value::tuple(vec![
+                        Value::builtin_function("next"),
+                        Value::tuple(vec![iter]),
+                    ]));
+                }
+                let (origin, ga_args) =
+                    pyrust_builtins::generic_alias::as_generic_alias_origin_args(&backing)
+                        .unwrap_or_else(|| (Value::none(), Value::tuple(Vec::new())));
+                let cls = value_class(&self_val);
+                Ok(Value::tuple(vec![cls, Value::tuple(vec![origin, ga_args])]))
+            }
+            ("types.GenericAlias", "__dir__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias.__dir__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let backing =
+                    effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
+                let origin = pyrust_builtins::generic_alias::as_generic_alias_origin(&backing)
+                    .unwrap_or_else(Value::none);
+                let mut names = dir_names(&origin);
+                for attr in [
+                    "__origin__",
+                    "__args__",
+                    "__parameters__",
+                    "__unpacked__",
+                    "__typing_unpacked_tuple_args__",
+                    "__mro_entries__",
+                    "__reduce__",
+                ] {
+                    names.push(attr.to_string());
+                }
+                names.sort();
+                names.dedup();
+                Ok(Value::list(names.into_iter().map(Value::string).collect()))
+            }
+            _ => Err(PyError::attribute_error(
+                format!("'{owner}' object has no attribute '{method}'"),
+                Some(method.to_string()),
+                Some(self_val),
+            )),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_object_protocol_type_new(
+        &mut self,
+        owner: &str,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        let Some(first) = args.first().filter(|arg| arg.name.is_none()) else {
+            return Err(pyrust_core::type_err!(
+                "{owner}.__new__(): not enough arguments"
+            ));
+        };
+        let expected_cls = match owner {
+            "function" => crate::interpreter::function_type_singleton(),
+            "method" => crate::interpreter::method_type_singleton(),
+            "types.GenericAlias" => crate::interpreter::generic_alias_class_singleton(),
+            _ => {
+                return Err(PyError::runtime(format!(
+                    "internal: unexpected __new__ owner '{owner}'"
+                )));
+            }
+        };
+        let subtype_ok = match first.value.kind() {
+            ValueKind::PyClass(cls) => class_is_subclass_of(cls, &expected_cls),
+            _ => false,
+        };
+        if !subtype_ok {
+            let actual = match first.value.kind() {
+                ValueKind::PyClass(cls) => cls.borrow().name.clone(),
+                _ => {
+                    return Err(pyrust_core::type_err!(
+                        "{owner}.__new__(X): X is not a type object ({})",
+                        value_type_name_str(&first.value)
+                    ));
+                }
+            };
+            return Err(pyrust_core::type_err!(
+                "{owner}.__new__({actual}): {actual} is not a subtype of {owner}"
+            ));
+        }
+        let rest = &args[1..];
+        match owner {
+            "function" => self.construct_function_from_code(rest),
+            "method" => self.construct_method_object(rest),
+            "types.GenericAlias" => {
+                if rest.iter().any(|arg| arg.name.is_some()) {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias() takes no keyword arguments"
+                    ));
+                }
+                if rest.len() != 2 {
+                    return Err(pyrust_core::type_err!(
+                        "GenericAlias expected 2 arguments, got {}",
+                        rest.len()
+                    ));
+                }
+                let origin = rest[0].value.clone();
+                let index = rest[1].value.clone();
+                let type_args = if matches!(index.kind(), ValueKind::Tuple(_)) {
+                    index
+                } else {
+                    Value::tuple(vec![index])
+                };
+                Ok(pyrust_builtins::generic_alias::generic_alias(
+                    origin, type_args,
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_descriptor_protocol_method(
+        &mut self,
+        descriptor: &Value,
+        method: &str,
+        pos: &[Value],
+        has_kw: bool,
+    ) -> Result<Value> {
+        if method == "__get__"
+            && let ValueKind::BuiltinFunction(func_name) = descriptor.kind()
+            && let Some((owner_name, method_name)) =
+                slot_wrapper_parts(func_name).or_else(|| method_descriptor_parts(func_name))
+        {
+            return self.builtin_descriptor_get(
+                descriptor.clone(),
+                func_name,
+                owner_name,
+                method_name,
+                pos,
+                has_kw,
+            );
+        }
+        if let Some(info) =
+            pyrust_builtins::native_field_descriptor::as_native_field_descriptor(descriptor)
+        {
+            return self.native_field_protocol_call(descriptor, info, method, pos, has_kw);
+        }
+        if pyrust_builtins::member_descriptor::is_member_descriptor(descriptor) {
+            if has_kw {
+                return Err(pyrust_core::type_err!(
+                    "wrapper {method}() takes no keyword arguments"
+                ));
+            }
+            return self.member_descriptor_protocol_call(descriptor.clone(), method, pos.to_vec());
+        }
+        if let Some(info) =
+            pyrust_builtins::numeric_attrs_descriptor::as_dict_view_mapping_descriptor(descriptor)
+            && let Some(dm) =
+                pyrust_builtins::numeric_attrs_descriptor::DictViewMappingDescriptorMethod::from_name(
+                    method,
+                )
+        {
+            return self.dict_view_mapping_descriptor_protocol_call(
+                descriptor.clone(),
+                info,
+                dm,
+                pos,
+                has_kw,
+            );
+        }
+        if let Some((attr_name, class_name)) =
+            pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(descriptor)
+        {
+            return self.numeric_getset_protocol_call(
+                descriptor, attr_name, class_name, method, pos, has_kw,
+            );
+        }
+        if pyrust_builtins::classmethod::is_native_class_method_descriptor(descriptor)
+            && method == "__get__"
+        {
+            if has_kw {
+                return Err(pyrust_core::type_err!(
+                    "wrapper __get__() takes no keyword arguments"
+                ));
+            }
+            if pos.is_empty() {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            if pos.len() > 2 {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {}",
+                    pos.len()
+                ));
+            }
+            let ValueKind::BuiltinObject { ops, state } = descriptor.kind() else {
+                unreachable!();
+            };
+            let empty_kw = indexmap::IndexMap::new();
+            return ops.call_method(state, "__get__", pos.to_vec(), &empty_kw);
+        }
+        if let Some((owner_value, method_name, callable)) =
+            pyrust_builtins::unbound_method_descriptor::as_unbound_method_descriptor(descriptor)
+            && method == "__get__"
+        {
+            if has_kw {
+                return Err(pyrust_core::type_err!(
+                    "wrapper __get__() takes no keyword arguments"
+                ));
+            }
+            if pos.is_empty() {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            if pos.len() > 2 {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {}",
+                    pos.len()
+                ));
+            }
+            if pos[0].is_none() {
+                if pos.get(1).is_none_or(Value::is_none) {
+                    return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+                }
+                return Ok(descriptor.clone());
+            }
+            let ValueKind::PyClass(owner_cls) = owner_value.kind() else {
+                return Ok(descriptor.clone());
+            };
+            let obj_cls = value_class(&pos[0]);
+            let applies = match obj_cls.kind() {
+                ValueKind::PyClass(oc) => class_is_subclass_of(oc, owner_cls),
+                _ => false,
+            };
+            if !applies {
+                let actual = pyrust_core::error_type_name(&pos[0]);
+                return Err(pyrust_core::type_err!(
+                    "descriptor '{method_name}' for '{}' objects doesn't apply to a '{actual}' object",
+                    owner_cls.borrow().name
+                ));
+            }
+            return Ok(pyrust_builtins::classmethod::bound_method_any(
+                callable,
+                pos[0].clone(),
+            ));
+        }
+        if let Some((attr_name, class_name)) =
+            pyrust_builtins::numeric_attrs_descriptor::as_method_descriptor(descriptor)
+            && method == "__get__"
+        {
+            if has_kw {
+                return Err(pyrust_core::type_err!(
+                    "wrapper __get__() takes no keyword arguments"
+                ));
+            }
+            if pos.is_empty() {
+                return Err(pyrust_core::type_err!(
+                    " expected at least 1 argument, got 0"
+                ));
+            }
+            if pos.len() > 2 {
+                return Err(pyrust_core::type_err!(
+                    " expected at most 2 arguments, got {}",
+                    pos.len()
+                ));
+            }
+            if pos[0].is_none() {
+                if pos.get(1).is_none_or(Value::is_none) {
+                    return Err(pyrust_core::type_err!("__get__(None, None) is invalid"));
+                }
+                return Ok(descriptor.clone());
+            }
+            let applies =
+                resolve_builtin_owner_class(class_name).is_some_and(|owner_cls| match value_class(
+                    &pos[0],
+                )
+                .kind()
+                {
+                    ValueKind::PyClass(oc) => class_is_subclass_of(oc, &owner_cls),
+                    _ => false,
+                });
+            if !applies {
+                let actual = pyrust_core::error_type_name(&pos[0]);
+                return Err(pyrust_core::type_err!(
+                    "descriptor '{attr_name}' for '{class_name}' objects doesn't apply to a '{actual}' object"
+                ));
+            }
+            return Ok(pyrust_builtins::bound_method::bound_method(
+                attr_name,
+                pos[0].clone(),
+            ));
+        }
+        Err(PyError::attribute_error(
+            format!(
+                "'{}' object has no attribute '{method}'",
+                value_type_name_str(descriptor)
+            ),
+            Some(method.to_string()),
+            Some(descriptor.clone()),
+        ))
+    }
+
     /// Dispatch unbound class-level methods and slot wrappers on the opaque
     /// CPython runtime types (`code`, `frame`, `traceback`, `generator`,
     /// `coroutine`, `async_generator`, `cell`), issue #3870.
@@ -556,6 +1333,29 @@ impl Interpreter {
                         "__getformat__() argument 1 must be 'double' or 'float'",
                     )),
                 }
+            }
+            // Issue #3881: class-level unbound methods and slot wrappers on
+            // `type`, `function`, `method`, the 5 descriptor types,
+            // `types.GenericAlias`, and `types.UnionType`.
+            ValueKind::BuiltinFunction(name)
+                if name.rsplit_once('.').is_some_and(|(t, _)| {
+                    matches!(
+                        t,
+                        "type"
+                            | "function"
+                            | "method"
+                            | "method_descriptor"
+                            | "member_descriptor"
+                            | "getset_descriptor"
+                            | "wrapper_descriptor"
+                            | "classmethod_descriptor"
+                            | "types.GenericAlias"
+                            | "types.UnionType"
+                    )
+                }) =>
+            {
+                let (owner, method) = name.rsplit_once('.').unwrap();
+                self.call_object_protocol_type_unbound(owner, method, args)
             }
             // Issues #1413, #3870: class-level unbound methods and slot
             // wrappers on `code`, `frame`, `traceback`, `generator`,

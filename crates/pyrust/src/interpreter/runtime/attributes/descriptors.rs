@@ -281,6 +281,12 @@ pub(crate) fn read_descriptor_type_field(
         // The property attribute path answers every field explicitly.
         K::Property => interp.get_attr(backing, attr),
         K::StaticMethod | K::ClassMethod => {
+            if attr == "__dict__" {
+                return match backing.kind() {
+                    ValueKind::UserFunction(func) => Ok(func_attrs_rc(func).borrow().clone()),
+                    _ => interp.ensure_method_wrapper_any_dict(backing),
+                };
+            }
             let callable = descriptor_wrapped_callable(backing).unwrap_or_else(Value::none);
             if attr == "__isabstractmethod__" {
                 return callable_is_abstract(interp, &callable).map(Value::bool_);
@@ -353,6 +359,8 @@ fn is_descriptor_subclass_instance(
 
 /// `member.__get__(instance)` / `getset.__get__(instance)` for a native field
 /// descriptor (issues #3816, #3860).
+#[cold]
+#[inline(never)]
 pub(crate) fn native_field_get(
     interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
@@ -474,7 +482,132 @@ pub(crate) fn native_field_get(
             }
             pyrust_builtins::cell::get_cell_contents(instance)
         }
+        NativeFieldDomain::Type => {
+            let ValueKind::PyClass(cls) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let cls = Rc::clone(cls);
+            interp.get_attr_class(cls, info.attr_name)
+        }
+        NativeFieldDomain::Function => {
+            let ValueKind::UserFunction(func) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if func.kind != UserFunctionKind::Regular {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            let func = Rc::clone(func);
+            interp.get_function_attribute(instance, &func, info.attr_name)
+        }
+        NativeFieldDomain::Method => {
+            if !is_method_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::MethodDescriptor => {
+            if !is_method_descriptor_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::MemberDescriptor => {
+            if !is_member_descriptor_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::GetSetDescriptor => {
+            if !is_getset_descriptor_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::WrapperDescriptor => {
+            if !is_wrapper_descriptor_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::ClassMethodDescriptor => {
+            if !pyrust_builtins::classmethod::is_native_class_method_descriptor(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::GenericAlias => {
+            let backing =
+                effective_builtin_receiver(instance, &[]).unwrap_or_else(|| instance.clone());
+            let ValueKind::BuiltinObject { ops, state } = backing.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !pyrust_builtins::generic_alias::is_generic_alias(&backing) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            ops.getattr(state, info.attr_name)
+                .ok_or_else(|| native_field_wrong_receiver(info, instance))
+        }
+        NativeFieldDomain::UnionType => {
+            let ValueKind::BuiltinObject { ops, state } = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !pyrust_builtins::union_type::is_union_type(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            ops.getattr(state, info.attr_name)
+                .ok_or_else(|| native_field_wrong_receiver(info, instance))
+        }
     }
+}
+
+/// Whether `value` is an instance of `types.MethodType` (`method`).
+pub(crate) fn is_method_value(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::BoundMethod { .. } | ValueKind::ClassBoundMethod { .. }
+    ) || pyrust_builtins::classmethod::as_bound_method_any(value).is_some()
+        || pyrust_builtins::classmethod::as_class_bound_any(value).is_some()
+}
+
+/// Whether `value` is an instance of `types.MethodDescriptorType`.
+pub(crate) fn is_method_descriptor_value(value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::BuiltinFunction(name) => {
+            super::builtin_methods::slot_wrapper_parts(name).is_none()
+                && super::builtin_methods::method_descriptor_parts(name).is_some()
+        }
+        ValueKind::BuiltinObject { .. } => {
+            pyrust_builtins::unbound_method_descriptor::as_unbound_method_descriptor(value)
+                .is_some()
+                || pyrust_builtins::numeric_attrs_descriptor::as_method_descriptor(value).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `value` is an instance of `types.MemberDescriptorType`.
+pub(crate) fn is_member_descriptor_value(value: &Value) -> bool {
+    pyrust_builtins::member_descriptor::is_member_descriptor(value)
+        || pyrust_builtins::native_field_descriptor::as_native_field_descriptor(value).is_some_and(
+            |info| info.kind == pyrust_builtins::native_field_descriptor::NativeFieldKind::Member,
+        )
+}
+
+/// Whether `value` is an instance of `types.GetSetDescriptorType`.
+pub(crate) fn is_getset_descriptor_value(value: &Value) -> bool {
+    pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(value).is_some()
+        || pyrust_builtins::native_field_descriptor::as_native_field_descriptor(value).is_some_and(
+            |info| info.kind == pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset,
+        )
+}
+
+/// Whether `value` is an instance of `types.WrapperDescriptorType`.
+pub(crate) fn is_wrapper_descriptor_value(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::BuiltinFunction(name)
+            if super::builtin_methods::slot_wrapper_parts(name).is_some()
+    )
 }
 
 /// Shared `frame` field assignment / deletion logic used by both
@@ -555,6 +688,8 @@ pub(crate) fn frame_native_field_store(
 
 /// `__set__` (`value` is `Some`) / `__delete__` (`None`) of a native field
 /// descriptor (issues #3816, #3860).
+#[cold]
+#[inline(never)]
 pub(crate) fn native_field_store(
     interp: &mut Interpreter,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
@@ -584,6 +719,18 @@ pub(crate) fn native_field_store(
                 }
                 NativeFieldKind::Member => {
                     Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset
+                    if matches!(
+                        kind,
+                        crate::interpreter::BuiltinTypeClass::StaticMethod
+                            | crate::interpreter::BuiltinTypeClass::ClassMethod
+                    ) && info.attr_name == "__dict__" =>
+                {
+                    match value {
+                        Some(dict) => interp.assign_attr(instance.clone(), "__dict__", dict),
+                        None => interp.delete_attr(instance.clone(), "__dict__"),
+                    }
                 }
                 NativeFieldKind::Getset => Err(pyrust_core::py_err!(
                     "AttributeError",
@@ -728,6 +875,119 @@ pub(crate) fn native_field_store(
                 None => pyrust_builtins::cell::delete_cell_contents(instance),
             }
         }
+        NativeFieldDomain::Type => {
+            let ValueKind::PyClass(cls) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if info.kind == NativeFieldKind::Member {
+                return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
+            }
+            if matches!(
+                info.attr_name,
+                "__mro__" | "__dict__" | "__text_signature__"
+            ) {
+                return Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of 'type' objects is not writable",
+                    info.attr_name
+                ));
+            }
+            let cls = Rc::clone(cls);
+            match value {
+                Some(val) => interp.assign_attr_class_raw(&cls, info.attr_name, val),
+                None => interp.delete_attr_class_raw(&cls, info.attr_name),
+            }
+        }
+        NativeFieldDomain::Function => {
+            let ValueKind::UserFunction(func) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if func.kind != UserFunctionKind::Regular {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            let func = Rc::clone(func);
+            match value {
+                Some(val) => Interpreter::assign_attr_function(&func, info.attr_name, val),
+                None => interp.delete_attr(instance.clone(), info.attr_name),
+            }
+        }
+        NativeFieldDomain::Method => {
+            if !is_method_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.kind {
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of 'method' objects is not writable",
+                    info.attr_name
+                )),
+            }
+        }
+        NativeFieldDomain::MethodDescriptor
+        | NativeFieldDomain::MemberDescriptor
+        | NativeFieldDomain::GetSetDescriptor
+        | NativeFieldDomain::WrapperDescriptor
+        | NativeFieldDomain::ClassMethodDescriptor => {
+            let ok = match info.domain {
+                NativeFieldDomain::MethodDescriptor => is_method_descriptor_value(instance),
+                NativeFieldDomain::MemberDescriptor => is_member_descriptor_value(instance),
+                NativeFieldDomain::GetSetDescriptor => is_getset_descriptor_value(instance),
+                NativeFieldDomain::WrapperDescriptor => is_wrapper_descriptor_value(instance),
+                NativeFieldDomain::ClassMethodDescriptor => {
+                    pyrust_builtins::classmethod::is_native_class_method_descriptor(instance)
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.kind {
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of '{}' objects is not writable",
+                    info.attr_name,
+                    info.owner_name
+                )),
+            }
+        }
+        NativeFieldDomain::GenericAlias => {
+            let backing =
+                effective_builtin_receiver(instance, &[]).unwrap_or_else(|| instance.clone());
+            if !pyrust_builtins::generic_alias::is_generic_alias(&backing) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.kind {
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of 'types.GenericAlias' objects is not writable",
+                    info.attr_name
+                )),
+            }
+        }
+        NativeFieldDomain::UnionType => {
+            if !pyrust_builtins::union_type::is_union_type(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            match info.kind {
+                NativeFieldKind::Member => {
+                    Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                }
+                NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of 'types.UnionType' objects is not writable",
+                    info.attr_name
+                )),
+            }
+        }
     }
 }
 
@@ -794,9 +1054,39 @@ impl Interpreter {
 }
 
 impl Interpreter {
+    /// Lazily materialise and return the live `__dict__` of a `staticmethod` /
+    /// `classmethod` wrapping a non-function callable (`staticmethod(len)`),
+    /// copying the `functools.wraps` attributes from the wrapped callable.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_method_wrapper_any_dict(&mut self, target: &Value) -> Result<Value> {
+        if let Some(Some(existing)) =
+            pyrust_builtins::classmethod::method_wrapper_any_dict_get(target)
+        {
+            return Ok(existing);
+        }
+        let mut dict = PyDict::default();
+        if let Some(callable) = descriptor_wrapped_callable(target) {
+            for attr in [
+                "__module__",
+                "__name__",
+                "__qualname__",
+                "__doc__",
+                "__annotations__",
+            ] {
+                if let Ok(val) = self.get_attr(&callable, attr) {
+                    dict.insert(PyKey::str_from(attr), val);
+                }
+            }
+        }
+        let dict_val = Value::dict(dict);
+        pyrust_builtins::classmethod::method_wrapper_any_dict_set(target, dict_val.clone());
+        Ok(dict_val)
+    }
+
     /// Members of a `staticmethod` / `classmethod` wrapping a non-function
-    /// callable (`staticmethod(len)`), issue #3816.  `None` for every other
-    /// value or name.
+    /// callable (`staticmethod(len)`), issue #3816 / #3881.  `None` for every
+    /// other value or name.
     pub(crate) fn method_wrapper_any_attribute(
         &mut self,
         target: &Value,
@@ -815,14 +1105,27 @@ impl Interpreter {
             "__isabstractmethod__" => {
                 callable_is_abstract(self, &callable).map(|flag| Some(Value::bool_(flag)))
             }
-            // `functools.wraps` copies, read through to the callable.
+            "__dict__" => self.ensure_method_wrapper_any_dict(target).map(Some),
+            // `functools.wraps` copies, read through the live `__dict__`.
             "__module__" | "__name__" | "__qualname__" | "__doc__" | "__annotations__" => {
-                self.get_attr(&callable, name).map(Some)
+                let dict = self.ensure_method_wrapper_any_dict(target)?;
+                if let Some(v) = dict.as_dict().and_then(|d| d.get(&StrKey(name)).cloned()) {
+                    return Ok(Some(v));
+                }
+                Ok(None)
             }
             _ if is_descriptor_type_method(kind, name) => {
                 Ok(Some(bind_descriptor_type_slot(target, kind, name)))
             }
-            _ => Ok(None),
+            _ => {
+                if let Some(Some(dict)) =
+                    pyrust_builtins::classmethod::method_wrapper_any_dict_get(target)
+                    && let Some(v) = dict.as_dict().and_then(|d| d.get(&StrKey(name)).cloned())
+                {
+                    return Ok(Some(v));
+                }
+                Ok(None)
+            }
         }
     }
 }

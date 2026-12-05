@@ -70,6 +70,8 @@ impl BuiltinTypeOps for UnboundMethodDescriptorOps {
                 Some(Value::string(format!("{owner}.{}", s.method)))
             }
             "__objclass__" => Some(s.owning_class.clone()),
+            "__doc__" => Some(Value::none()),
+            "__text_signature__" => Some(Value::none()),
             _ => None,
         }
     }

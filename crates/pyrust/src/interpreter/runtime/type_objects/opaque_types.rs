@@ -281,6 +281,142 @@ const ASYNC_GENERATOR_NATIVE_FIELDS:
     ),
 ];
 
+/// CPython 3.12.3 descriptor-type class-level member and getset descriptors.
+const METHOD_DESCRIPTOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodDescriptor,
+        "__objclass__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodDescriptor,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodDescriptor,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodDescriptor,
+        "__qualname__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodDescriptor,
+        "__text_signature__",
+        None,
+    ),
+];
+
+const MEMBER_DESCRIPTOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MemberDescriptor,
+        "__objclass__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MemberDescriptor,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MemberDescriptor,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::MemberDescriptor,
+        "__qualname__",
+        None,
+    ),
+];
+
+const GETSET_DESCRIPTOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::GetSetDescriptor,
+        "__objclass__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::GetSetDescriptor,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::GetSetDescriptor,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::GetSetDescriptor,
+        "__qualname__",
+        None,
+    ),
+];
+
+const WRAPPER_DESCRIPTOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::WrapperDescriptor,
+        "__objclass__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::WrapperDescriptor,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::WrapperDescriptor,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::WrapperDescriptor,
+        "__qualname__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::WrapperDescriptor,
+        "__text_signature__",
+        None,
+    ),
+];
+
+const CLASSMETHOD_DESCRIPTOR_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::ClassMethodDescriptor,
+        "__objclass__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::ClassMethodDescriptor,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::ClassMethodDescriptor,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::ClassMethodDescriptor,
+        "__qualname__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::ClassMethodDescriptor,
+        "__text_signature__",
+        None,
+    ),
+];
+
 fn opaque_type_native_fields(
     kind: OpaqueTypeClass,
 ) -> &'static [pyrust_builtins::native_field_descriptor::NativeFieldSpec] {
@@ -292,6 +428,12 @@ fn opaque_type_native_fields(
         OpaqueTypeClass::Coroutine => COROUTINE_NATIVE_FIELDS,
         OpaqueTypeClass::AsyncGenerator => ASYNC_GENERATOR_NATIVE_FIELDS,
         OpaqueTypeClass::Cell => pyrust_builtins::cell::NATIVE_FIELDS,
+        OpaqueTypeClass::MethodDescriptor => METHOD_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::MemberDescriptor => MEMBER_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::GetSetDescriptor => GETSET_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::WrapperDescriptor => WRAPPER_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::ClassMethodDescriptor => CLASSMETHOD_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::UnionType => pyrust_builtins::union_type::NATIVE_FIELDS,
         _ => &[],
     }
 }
@@ -406,6 +548,64 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
             }
             attrs.insert("__hash__".to_string(), Value::none());
         }
+        OpaqueTypeClass::MethodDescriptor => {
+            for (method, descriptor) in [
+                ("__repr__", "method_descriptor.__repr__"),
+                ("__call__", "method_descriptor.__call__"),
+                ("__getattribute__", "method_descriptor.__getattribute__"),
+                ("__get__", "method_descriptor.__get__"),
+                ("__reduce__", "method_descriptor.__reduce__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::MemberDescriptor => {
+            for (method, descriptor) in [
+                ("__repr__", "member_descriptor.__repr__"),
+                ("__getattribute__", "member_descriptor.__getattribute__"),
+                ("__get__", "member_descriptor.__get__"),
+                ("__set__", "member_descriptor.__set__"),
+                ("__delete__", "member_descriptor.__delete__"),
+                ("__reduce__", "member_descriptor.__reduce__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::GetSetDescriptor => {
+            for (method, descriptor) in [
+                ("__repr__", "getset_descriptor.__repr__"),
+                ("__getattribute__", "getset_descriptor.__getattribute__"),
+                ("__get__", "getset_descriptor.__get__"),
+                ("__set__", "getset_descriptor.__set__"),
+                ("__delete__", "getset_descriptor.__delete__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::WrapperDescriptor => {
+            for (method, descriptor) in [
+                ("__repr__", "wrapper_descriptor.__repr__"),
+                ("__call__", "wrapper_descriptor.__call__"),
+                ("__getattribute__", "wrapper_descriptor.__getattribute__"),
+                ("__get__", "wrapper_descriptor.__get__"),
+                ("__reduce__", "wrapper_descriptor.__reduce__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::ClassMethodDescriptor => {
+            for (method, descriptor) in [
+                ("__repr__", "classmethod_descriptor.__repr__"),
+                ("__call__", "classmethod_descriptor.__call__"),
+                (
+                    "__getattribute__",
+                    "classmethod_descriptor.__getattribute__",
+                ),
+                ("__get__", "classmethod_descriptor.__get__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
         OpaqueTypeClass::UnionType => {
             attrs.insert("__module__".to_string(), Value::string("types"));
             attrs.insert(
@@ -417,6 +617,16 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
                     (*method).to_string(),
                     Value::builtin_function(union_type_method_registry_name(method)),
                 );
+            }
+            for (method, descriptor) in [
+                ("__repr__", "types.UnionType.__repr__"),
+                ("__getattribute__", "types.UnionType.__getattribute__"),
+                ("__lt__", "types.UnionType.__lt__"),
+                ("__le__", "types.UnionType.__le__"),
+                ("__gt__", "types.UnionType.__gt__"),
+                ("__ge__", "types.UnionType.__ge__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
             }
         }
         _ => {}

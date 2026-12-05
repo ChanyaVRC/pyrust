@@ -67,6 +67,23 @@ impl Interpreter {
                 // than the interpreter currently invoking it.
                 return Ok(self.globals_for_environment(&func.env));
             }
+            "__builtins__" if func.kind == UserFunctionKind::Regular => {
+                let globals = self.globals_for_environment(&func.env);
+                if let Some(builtins_val) = globals
+                    .as_dict()
+                    .and_then(|d| d.get(&StrKey("__builtins__")).cloned())
+                {
+                    if matches!(builtins_val.kind(), ValueKind::Dict(_)) {
+                        return Ok(builtins_val);
+                    }
+                    if let Ok(d) = self.get_attr(&builtins_val, "__dict__") {
+                        return Ok(d);
+                    }
+                    return Ok(builtins_val);
+                }
+                let builtins_mod = self.load_module("builtins")?;
+                return self.get_attr(&builtins_mod, "__dict__");
+            }
             // PEP 695: `()` unless a generic `def` (or user code) stored a
             // tuple.  `staticmethod` / `classmethod` objects do not expose it.
             "__type_params__" if func.kind == UserFunctionKind::Regular => {
@@ -221,7 +238,13 @@ impl Interpreter {
             }
             // `method.__doc__` is a getset reading `__func__.__doc__`.
             "__doc__" => return self.get_attr(&func, "__doc__"),
-            _ => {}
+            _ => {
+                if let Some(bound) =
+                    super::builtin_methods::bind_method_object_protocol(target, name)
+                {
+                    return Ok(bound);
+                }
+            }
         }
         let forwarded_dunder = matches!(
             name,
@@ -271,6 +294,11 @@ impl Interpreter {
                         "method",
                     )));
                 }
+                if let Some(bound) =
+                    super::builtin_methods::bind_method_object_protocol(target, name)
+                {
+                    return Some(Ok(bound));
+                }
                 bound_method_common_attr(function, name)
             }
             ValueKind::ClassBoundMethod { function, class } => {
@@ -315,6 +343,11 @@ impl Interpreter {
                         target.clone(),
                         "method",
                     )));
+                }
+                if let Some(bound) =
+                    super::builtin_methods::bind_method_object_protocol(target, name)
+                {
+                    return Some(Ok(bound));
                 }
                 bound_method_common_attr(function, name)
             }

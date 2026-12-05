@@ -67,13 +67,47 @@ impl Interpreter {
         if name == "__mro__" {
             return Ok(Value::tuple(class_mro_items(&class)?));
         }
-        if name == "mro" {
+        if matches!(
+            name,
+            "__basicsize__" | "__itemsize__" | "__flags__" | "__weakrefoffset__" | "__dictoffset__"
+        ) {
+            return Ok(type_layout_int(&class, name));
+        }
+        let is_type_singleton = Rc::ptr_eq(&class, &type_class_singleton());
+        if name == "__type_params__" {
+            if is_type_singleton
+                && let Some(desc) = class.borrow().attrs.get("__type_params__").cloned()
+            {
+                return Ok(desc);
+            }
+            return Ok(class
+                .borrow()
+                .attrs
+                .get("__type_params__")
+                .cloned()
+                .filter(|v| {
+                    !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(v)
+                })
+                .unwrap_or_else(|| Value::tuple(Vec::new())));
+        }
+        if name == "__abstractmethods__" {
+            if let Some(stored) = class.borrow().attrs.get("__abstractmethods__").cloned()
+                && !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(&stored)
+            {
+                return Ok(stored);
+            }
+            return Err(pyrust_core::py_err!(
+                "AttributeError",
+                "__abstractmethods__"
+            ));
+        }
+        if name == "mro" && !is_type_singleton {
             return Ok(pyrust_builtins::bound_method::bound_method(
                 "mro",
                 Value::py_class(Rc::clone(&class)),
             ));
         }
-        if name == "__subclasses__" {
+        if name == "__subclasses__" && !is_type_singleton {
             return Ok(pyrust_builtins::bound_method::bound_method(
                 "__subclasses__",
                 Value::py_class(Rc::clone(&class)),
@@ -81,18 +115,23 @@ impl Interpreter {
         }
         if name == "__annotations__" {
             // `type.__annotations__` in CPython is a data descriptor on
-            // `type` itself.  On first access it synthesises an empty dict,
-            // writes it back into the class's own `__dict__`, and returns
-            // that same dict.  Subsequent accesses hit the own-attrs check
-            // and return the stored (potentially mutated) dict — so
-            // `Foo.__annotations__ is Foo.__annotations__` is `True` and
-            // mutations via subscript-assignment persist (issue #737).
-            //
-            // CPython does NOT inherit __annotations__ from base classes:
-            // `B.__annotations__` is always B's own dict, never A's.
-            // Use a direct own-attrs lookup (not lookup_class_attr) here.
-            if let Some(stored) = class.borrow().attrs.get("__annotations__").cloned() {
+            // `type` itself.  On heap/user classes, first access synthesises an
+            // empty dict, writes it back into the class's own `__dict__`, and
+            // returns that same dict (issue #737).  On immutable built-in types
+            // (`type`, `int`, `function`, …) without explicit `__annotations__`,
+            // CPython raises `AttributeError`.
+            if let Some(stored) = class.borrow().attrs.get("__annotations__").cloned()
+                && !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(&stored)
+            {
                 return Ok(stored);
+            }
+            if is_type_singleton || class_has_builtin_type_metadata(&class) {
+                let class_name = class.borrow().name.clone();
+                return Err(PyError::attribute_error(
+                    format!("type object '{class_name}' has no attribute '__annotations__'"),
+                    Some("__annotations__".to_string()),
+                    Some(Value::py_class(Rc::clone(&class))),
+                ));
             }
             let empty = Value::dict(PyDict::default());
             class
@@ -406,6 +445,13 @@ impl Interpreter {
                 Value::py_class(Rc::clone(&class)),
             ));
         }
+        // Issue #3881: non-data descriptors defined on `type` bind to the class
+        // instance when the class's own MRO does not define them.
+        if !is_type_singleton
+            && let Some(bound) = super::builtin_methods::bind_type_metaclass_fallback(&class, name)
+        {
+            return Ok(bound);
+        }
         let class_name = class.borrow().name.clone();
         Err(PyError::attribute_error(
             format!("type object '{}' has no attribute '{}'", class_name, name),
@@ -439,6 +485,158 @@ impl Interpreter {
             }],
         ))
     }
+}
+
+/// Compute CPython-compatible type layout integers for `type`'s read-only
+/// member descriptors (`__basicsize__`, `__itemsize__`, `__flags__`,
+/// `__dictoffset__`, `__weakrefoffset__`), issue #3881.
+#[cold]
+#[inline(never)]
+pub(crate) fn type_layout_int(class: &Rc<RefCell<PyClass>>, attr: &str) -> Value {
+    let is_type = Rc::ptr_eq(class, &type_class_singleton());
+    let is_immutable = is_type
+        || Rc::ptr_eq(class, &object_class_singleton())
+        || crate::interpreter::is_primitive_class(class)
+        || class_has_builtin_type_metadata(class);
+    let is_heap = !is_immutable;
+    let is_basetype = {
+        let borrowed = class.borrow();
+        borrowed.non_subclassable_name.is_none()
+            && !matches!(
+                borrowed.canonical_tag,
+                Some(
+                    pyrust_core::CanonicalClassTag::Bool
+                        | pyrust_core::CanonicalClassTag::NoneType
+                        | pyrust_core::CanonicalClassTag::Ellipsis
+                        | pyrust_core::CanonicalClassTag::NotImplementedType
+                        | pyrust_core::CanonicalClassTag::MappingProxy
+                        | pyrust_core::CanonicalClassTag::GenericAlias
+                )
+            )
+            && !Rc::ptr_eq(class, &crate::interpreter::function_type_singleton())
+            && !Rc::ptr_eq(class, &crate::interpreter::method_type_singleton())
+    };
+    let n: i64 = match attr {
+        "__basicsize__" => {
+            if is_type {
+                920
+            } else if is_heap {
+                16
+            } else {
+                24
+            }
+        }
+        "__itemsize__" => {
+            if is_type {
+                40
+            } else if matches!(
+                class.borrow().canonical_tag,
+                Some(pyrust_core::CanonicalClassTag::Int)
+            ) {
+                4
+            } else if matches!(
+                class.borrow().canonical_tag,
+                Some(pyrust_core::CanonicalClassTag::Tuple)
+            ) {
+                8
+            } else if matches!(
+                class.borrow().canonical_tag,
+                Some(pyrust_core::CanonicalClassTag::Bytes | pyrust_core::CanonicalClassTag::Str)
+            ) {
+                1
+            } else {
+                0
+            }
+        }
+        "__dictoffset__" => {
+            if is_type {
+                264
+            } else if is_heap && !class_suppresses_instance_dict(class) {
+                -1
+            } else {
+                0
+            }
+        }
+        "__weakrefoffset__" => {
+            if is_type {
+                368
+            } else if is_heap && !class_suppresses_instance_dict(class) {
+                -32
+            } else {
+                0
+            }
+        }
+        "__flags__" => {
+            const TPFLAGS_IMMUTABLETYPE: i64 = 1 << 8;
+            const TPFLAGS_HEAPTYPE: i64 = 1 << 9;
+            const TPFLAGS_BASETYPE: i64 = 1 << 10;
+            const TPFLAGS_READY: i64 = 1 << 12;
+            const TPFLAGS_HAVE_GC: i64 = 1 << 14;
+            const TPFLAGS_IS_ABSTRACT: i64 = 1 << 20;
+            const TPFLAGS_LONG_SUBCLASS: i64 = 1 << 24;
+            const TPFLAGS_LIST_SUBCLASS: i64 = 1 << 25;
+            const TPFLAGS_TUPLE_SUBCLASS: i64 = 1 << 26;
+            const TPFLAGS_BYTES_SUBCLASS: i64 = 1 << 27;
+            const TPFLAGS_UNICODE_SUBCLASS: i64 = 1 << 28;
+            const TPFLAGS_DICT_SUBCLASS: i64 = 1 << 29;
+            const TPFLAGS_BASE_EXC_SUBCLASS: i64 = 1 << 30;
+            const TPFLAGS_TYPE_SUBCLASS: i64 = 1 << 31;
+
+            let mut flags = TPFLAGS_READY;
+            if is_heap {
+                flags |= TPFLAGS_HEAPTYPE | TPFLAGS_HAVE_GC;
+            } else {
+                flags |= TPFLAGS_IMMUTABLETYPE;
+            }
+            if is_basetype {
+                flags |= TPFLAGS_BASETYPE;
+            }
+            if is_type || class_is_subclass_of(class, &type_class_singleton()) {
+                flags |= TPFLAGS_TYPE_SUBCLASS | TPFLAGS_HAVE_GC;
+            }
+            if class
+                .borrow()
+                .attrs
+                .get("__abstractmethods__")
+                .is_some_and(|v| {
+                    !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(v)
+                        && v.truthy_raw()
+                })
+            {
+                flags |= TPFLAGS_IS_ABSTRACT;
+            }
+            match class.borrow().canonical_tag {
+                Some(
+                    pyrust_core::CanonicalClassTag::Int | pyrust_core::CanonicalClassTag::Bool,
+                ) => {
+                    flags |= TPFLAGS_LONG_SUBCLASS;
+                }
+                Some(pyrust_core::CanonicalClassTag::List) => {
+                    flags |= TPFLAGS_LIST_SUBCLASS | TPFLAGS_HAVE_GC;
+                }
+                Some(pyrust_core::CanonicalClassTag::Tuple) => {
+                    flags |= TPFLAGS_TUPLE_SUBCLASS | TPFLAGS_HAVE_GC;
+                }
+                Some(pyrust_core::CanonicalClassTag::Bytes) => {
+                    flags |= TPFLAGS_BYTES_SUBCLASS;
+                }
+                Some(pyrust_core::CanonicalClassTag::Str) => {
+                    flags |= TPFLAGS_UNICODE_SUBCLASS;
+                }
+                Some(pyrust_core::CanonicalClassTag::Dict) => {
+                    flags |= TPFLAGS_DICT_SUBCLASS | TPFLAGS_HAVE_GC;
+                }
+                _ => {
+                    if class.borrow().builtin_exception_name.is_some() {
+                        flags |= TPFLAGS_BASE_EXC_SUBCLASS | TPFLAGS_HAVE_GC;
+                    }
+                }
+            }
+            flags
+        }
+        _ => 0,
+    };
+    Value::int(n)
 }
 
 /// Whether `class` is one of the interpreter-owned built-in types, whose

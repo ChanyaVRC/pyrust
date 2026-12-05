@@ -54,6 +54,39 @@ pub enum NativeFieldDomain {
     AsyncGenerator,
     /// `types.CellType` (`cell_contents`).
     Cell,
+    /// `type` (`__name__`, `__qualname__`, `__bases__`, `__base__`, `__mro__`,
+    /// `__module__`, `__abstractmethods__`, `__dict__`, `__doc__`,
+    /// `__text_signature__`, `__annotations__`, `__type_params__`,
+    /// `__basicsize__`, `__itemsize__`, `__dictoffset__`, `__weakrefoffset__`,
+    /// `__flags__`).
+    Type,
+    /// `types.FunctionType` (`__code__`, `__globals__`, `__closure__`,
+    /// `__defaults__`, `__kwdefaults__`, `__annotations__`, `__dict__`,
+    /// `__name__`, `__qualname__`, `__module__`, `__doc__`, `__type_params__`,
+    /// `__builtins__`).
+    Function,
+    /// `types.MethodType` (`__func__`, `__self__`, `__doc__`).
+    Method,
+    /// `types.MethodDescriptorType` (`__objclass__`, `__name__`, `__qualname__`,
+    /// `__doc__`, `__text_signature__`).
+    MethodDescriptor,
+    /// `types.MemberDescriptorType` (`__objclass__`, `__name__`, `__qualname__`,
+    /// `__doc__`).
+    MemberDescriptor,
+    /// `types.GetSetDescriptorType` (`__objclass__`, `__name__`, `__qualname__`,
+    /// `__doc__`).
+    GetSetDescriptor,
+    /// `types.WrapperDescriptorType` (`__objclass__`, `__name__`, `__qualname__`,
+    /// `__doc__`, `__text_signature__`).
+    WrapperDescriptor,
+    /// `types.ClassMethodDescriptorType` (`__objclass__`, `__name__`,
+    /// `__qualname__`, `__doc__`, `__text_signature__`).
+    ClassMethodDescriptor,
+    /// `types.GenericAlias` (`__origin__`, `__args__`, `__unpacked__`,
+    /// `__parameters__`, `__typing_unpacked_tuple_args__`).
+    GenericAlias,
+    /// `types.UnionType` (`__args__`, `__parameters__`).
+    UnionType,
 }
 
 /// Static declaration of one native field for provider-owned class metadata.
@@ -179,7 +212,20 @@ impl BuiltinTypeOps for NativeFieldDescriptorOps {
         let s = borrow.downcast_ref::<NativeFieldDescriptorState>()?;
         match name {
             "__name__" => Some(Value::string(s.attr_name)),
-            "__qualname__" => Some(Value::string(format!("{}.{}", s.owner_name, s.attr_name))),
+            "__qualname__" => {
+                let owner_qual = s
+                    .owner
+                    .upgrade()
+                    .map(|cls| cls.borrow().qualname.clone())
+                    .unwrap_or_else(|| {
+                        s.owner_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(s.owner_name)
+                            .to_string()
+                    });
+                Some(Value::string(format!("{owner_qual}.{}", s.attr_name)))
+            }
             "__objclass__" => s.owner.upgrade().map(Value::py_class),
             "__doc__" => Some(s.doc.map_or_else(Value::none, Value::string)),
             _ => None,

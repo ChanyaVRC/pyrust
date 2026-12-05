@@ -27,7 +27,7 @@
 ///
 /// Returns `None` for non-dunder builtin names (`"list.append"`), bare names
 /// (`"len"`), and the method_descriptor container slots.
-fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     let (type_name, dunder) = name.rsplit_once('.')?;
     if !(dunder.starts_with("__") && dunder.ends_with("__") && dunder.len() > 4) {
         return None;
@@ -180,6 +180,44 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
             "__repr__" | "__getattribute__" | "__del__" | "__aiter__" | "__anext__"
         ),
         "cell" => matches!(dunder, "__repr__" | "__getattribute__"),
+        // Issue #3881: `type`, `function`, `method`, the 5 descriptor types,
+        // `types.GenericAlias`, and `types.UnionType`.
+        "type" => matches!(
+            dunder,
+            "__repr__"
+                | "__call__"
+                | "__getattribute__"
+                | "__setattr__"
+                | "__delattr__"
+                | "__init__"
+                | "__or__"
+                | "__ror__"
+        ),
+        "function" => matches!(dunder, "__repr__" | "__call__" | "__get__"),
+        "method" => matches!(
+            dunder,
+            "__repr__"
+                | "__hash__"
+                | "__call__"
+                | "__getattribute__"
+                | "__setattr__"
+                | "__delattr__"
+        ),
+        "method_descriptor" | "wrapper_descriptor" | "classmethod_descriptor" => {
+            matches!(
+                dunder,
+                "__repr__" | "__call__" | "__getattribute__" | "__get__"
+            )
+        }
+        "member_descriptor" | "getset_descriptor" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__get__" | "__set__" | "__delete__"
+        ),
+        "types.GenericAlias" => matches!(
+            dunder,
+            "__repr__" | "__hash__" | "__call__" | "__getattribute__"
+        ),
+        "types.UnionType" => matches!(dunder, "__repr__" | "__hash__" | "__getattribute__"),
         _ => false,
     };
     if is_opaque_slot {
@@ -297,7 +335,7 @@ const PRIMITIVE_TYPE_NAMES: &[&str] = &[
 ///
 /// Returns `None` for module functions (`"math.sqrt"`), bare names (`"len"`),
 /// `object.*`-inherited names, slot-wrapper dunders, and the deferred dunders.
-fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
     let (type_name, method) = name.rsplit_once('.')?;
     if matches!(
         type_name,
@@ -338,6 +376,27 @@ fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
         "traceback" => method == "__dir__",
         "generator" | "coroutine" => matches!(method, "send" | "throw" | "close" | "__sizeof__"),
         "async_generator" => matches!(method, "asend" | "athrow" | "aclose" | "__sizeof__"),
+        // Issue #3881: `type`, `method`, descriptor types, `types.GenericAlias`.
+        "type" => matches!(
+            method,
+            "mro"
+                | "__subclasses__"
+                | "__instancecheck__"
+                | "__subclasscheck__"
+                | "__dir__"
+                | "__sizeof__"
+        ),
+        "method" | "method_descriptor" | "member_descriptor" | "wrapper_descriptor" => {
+            method == "__reduce__"
+        }
+        "types.GenericAlias" => matches!(
+            method,
+            "__mro_entries__"
+                | "__instancecheck__"
+                | "__subclasscheck__"
+                | "__reduce__"
+                | "__dir__"
+        ),
         _ => false,
     };
     if is_opaque_method {

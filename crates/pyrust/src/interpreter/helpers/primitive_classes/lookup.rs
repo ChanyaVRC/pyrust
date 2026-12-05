@@ -3,14 +3,14 @@
 /// `method` is a proper `PyClass` (not a `BuiltinFunction` sentinel).
 /// Issue #1528.
 pub(crate) fn method_type_singleton() -> Rc<RefCell<PyClass>> {
-    METHOD_TYPE.with(Rc::clone)
+    METHOD_TYPE.with(|cell| Rc::clone(cell.get_or_init(build_method_type)))
 }
 
 /// Returns the singleton `function` class.  In CPython, `type(lambda: None)`
 /// returns `<class 'function'>` and `type(type(lambda: None)) is type` holds.
 /// Issue #1528.
 pub(crate) fn function_type_singleton() -> Rc<RefCell<PyClass>> {
-    FUNCTION_TYPE.with(Rc::clone)
+    FUNCTION_TYPE.with(|cell| Rc::clone(cell.get_or_init(build_function_type)))
 }
 
 /// Returns the singleton `module` class (`types.ModuleType` / `type(sys)` —
