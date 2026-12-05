@@ -1021,4 +1021,39 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
     fn type_name(&self) -> &'static str {
         DEFERRED_TRACEBACK_NAME
     }
+
+    fn gc_traverse(
+        &self,
+        state: &pyrust_core::BuiltinState,
+        visitor: &mut pyrust_core::GcVisitor<'_>,
+    ) -> pyrust_core::GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return pyrust_core::GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<DeferredTracebackState>() else {
+            return pyrust_core::GcTraverse::Opaque;
+        };
+        for frame in &s.frames {
+            if let Some(globals) = &frame.globals {
+                visitor.env(globals.environment());
+            }
+            if let Some(locals) = &frame.locals {
+                visitor.value(locals);
+            }
+            if let Some(frame_obj) = &frame.frame {
+                visitor.value(frame_obj);
+            }
+        }
+        if let TracebackCatchCodeSnapshot::Function(func) = &s.catch_code {
+            visitor.function(func);
+        }
+        visitor.env(s.catch_globals.environment());
+        match &s.catch_locals {
+            CatchFrameLocals::Module => {}
+            CatchFrameLocals::Ready(locals) => visitor.value(locals),
+            CatchFrameLocals::Pending(pending) => visitor.once_value_box(pending),
+        }
+        visitor.value(&s.tail);
+        pyrust_core::GcTraverse::Complete
+    }
 }

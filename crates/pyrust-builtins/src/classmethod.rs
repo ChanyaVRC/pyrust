@@ -28,8 +28,8 @@ use std::rc::{Rc, Weak};
 
 use indexmap::IndexMap;
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, CanonicalClassTag, PyClass, PyError, UserFunction, Value,
-    ValueKind, builtin_ops_is,
+    BuiltinState, BuiltinTypeOps, CanonicalClassTag, GcTraverse, GcVisitor, PyClass, PyError,
+    UserFunction, Value, ValueKind, builtin_ops_is,
 };
 
 // ─── staticmethod any ────────────────────────────────────────────────────────
@@ -111,6 +111,17 @@ impl BuiltinTypeOps for StaticMethodAnyOps {
             .downcast_ref::<StaticMethodAnyState>()
             .expect("StaticMethodAnyState");
         Ok(s.wrapped.clone())
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<StaticMethodAnyState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&s.wrapped);
+        GcTraverse::Complete
     }
 }
 
@@ -278,6 +289,17 @@ impl BuiltinTypeOps for ClassMethodAnyOps {
     ) -> Result<Value, PyError> {
         call_class_method_descriptor_get(state, name, args, CLASS_TYPE_NAME)
     }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<ClassMethodAnyState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&s.wrapped);
+        GcTraverse::Complete
+    }
 }
 
 impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
@@ -342,6 +364,10 @@ impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
             args,
             NATIVE_CLASS_METHOD_DESCRIPTOR_TYPE_NAME,
         )
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        CLASS_METHOD_ANY_OPS.gc_traverse(state, visitor)
     }
 }
 
@@ -723,6 +749,18 @@ impl BuiltinTypeOps for ClassBoundAnyOps {
             _ => None,
         }
     }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(bound) = borrow.downcast_ref::<ClassBoundAnyState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&bound.wrapped);
+        visitor.class(&bound.class);
+        GcTraverse::Complete
+    }
 }
 
 fn class_bound_any(wrapped: Value, class: Rc<RefCell<PyClass>>) -> Value {
@@ -815,6 +853,18 @@ impl BuiltinTypeOps for BoundMethodAnyOps {
             _ => None,
         }
     }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(bound) = borrow.downcast_ref::<BoundMethodAnyState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&bound.func);
+        visitor.value(&bound.receiver);
+        GcTraverse::Complete
+    }
 }
 
 /// Construct a `method` bound to an arbitrary receiver.
@@ -868,6 +918,17 @@ impl BuiltinTypeOps for ClassMethodGetBinderOps {
     fn repr(&self, _state: &BuiltinState) -> String {
         "<classmethod.__get__ binder>".to_string()
     }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<ClassMethodGetBinder>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.function(&s.func);
+        GcTraverse::Complete
+    }
 }
 
 /// Construct a `classmethod.__get__` binder wrapping a `UserFunction`.
@@ -907,6 +968,17 @@ impl BuiltinTypeOps for StaticMethodGetBinderOps {
 
     fn repr(&self, _state: &BuiltinState) -> String {
         "<staticmethod.__get__ binder>".to_string()
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<StaticMethodGetBinder>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.function(&s.func);
+        GcTraverse::Complete
     }
 }
 

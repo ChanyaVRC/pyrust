@@ -12,8 +12,8 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, CanonicalClassTag, PyClass, PyDict, PyError, PyKey, Result,
-    Value, ValueKind, builtin_ops_is, key_repr,
+    BuiltinState, BuiltinTypeOps, CanonicalClassTag, GcTraverse, GcVisitor, PyClass, PyDict,
+    PyError, PyKey, Result, Value, ValueKind, builtin_ops_is, key_repr,
 };
 
 pub const TYPE_NAME: &str = "mappingproxy";
@@ -107,6 +107,21 @@ impl BuiltinTypeOps for MappingProxyOps {
 
     fn canonical_class_tag(&self) -> Option<CanonicalClassTag> {
         Some(CanonicalClassTag::MappingProxy)
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<MappingProxyState>() else {
+            return GcTraverse::Opaque;
+        };
+        match &s.source {
+            MappingProxySource::Class(cls) => visitor.class(cls),
+            MappingProxySource::Dict(dict) => visitor.dict(dict),
+            MappingProxySource::Object(obj) => visitor.value(obj),
+        }
+        GcTraverse::Complete
     }
 
     fn repr(&self, state: &BuiltinState) -> String {
@@ -401,6 +416,10 @@ impl BuiltinTypeOps for MappingProxyObjectOps {
 
     fn canonical_class_tag(&self) -> Option<CanonicalClassTag> {
         MAPPING_PROXY_OPS.canonical_class_tag()
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        MAPPING_PROXY_OPS.gc_traverse(state, visitor)
     }
 
     fn repr(&self, state: &BuiltinState) -> String {

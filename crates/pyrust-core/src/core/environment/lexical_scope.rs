@@ -149,6 +149,56 @@ impl Environment {
         }
     }
 
+    /// Report every strong edge owned by this lexical environment to `visitor`.
+    pub(crate) fn gc_traverse(&self, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let mut outcome = GcTraverse::Complete;
+        match &self.storage {
+            EnvironmentStorage::Namespace(values) => {
+                for value in values.values() {
+                    visitor.value(value);
+                }
+            }
+        }
+        if let Some(parent) = &self.parent {
+            visitor.env(parent);
+        } else {
+            // Only the root environment owns the shared `root_namespace`'s
+            // globals provider; child environments retain their root strongly
+            // through `parent` and must not double-count these edges.
+            match self.root_namespace.globals_provider.try_borrow() {
+                Ok(provider) => match provider.as_ref() {
+                    Some(NamespaceGlobalsProvider::Normal(globals)) => {
+                        visitor.value(globals);
+                    }
+                    Some(NamespaceGlobalsProvider::Explicit { globals, locals }) => {
+                        visitor.value(globals);
+                        if let Some(locals) = locals {
+                            visitor.value(locals);
+                        }
+                    }
+                    None => {}
+                },
+                Err(_) => outcome = GcTraverse::Opaque,
+            }
+        }
+        if let Some(provider) = self.class_annotation.as_deref() {
+            match provider {
+                ClassAnnotationProvider::Active(values) => {
+                    for value in values.values() {
+                        visitor.value(value);
+                    }
+                }
+                ClassAnnotationProvider::Mapping(namespace) => {
+                    visitor.value(namespace);
+                }
+                ClassAnnotationProvider::Owner(owner) => {
+                    visitor.class(owner);
+                }
+            }
+        }
+        outcome
+    }
+
     /// Stable identity of the root namespace. `u64::MAX` is an uncacheable
     /// saturation sentinel.
     #[inline]

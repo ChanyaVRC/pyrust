@@ -207,17 +207,25 @@ pub(crate) fn link_class_bases(cls: &Rc<RefCell<PyClass>>, bases: Vec<Rc<RefCell
 /// so user code cannot inspect or corrupt the Rust payload.
 pub(crate) mod native_state {
     use super::*;
-    use pyrust_core::{BuiltinState, BuiltinTypeOps, builtin_ops_is};
+    use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, builtin_ops_is};
 
     /// Invisible native-slot key on `InstanceAttrs`.
     pub(crate) const SLOT_NAME: &str = "__pyrust_native_state__";
+    const NATIVE_STATE_TYPE_NAME: &str = "_native_state";
+
+    /// GC traversal and clearing protocol for typed native state attached to a
+    /// `PyInstance` via [`set_native_state_traced`].
+    pub(crate) trait NativeGcTraverse {
+        fn gc_traverse(&self, v: &mut GcVisitor<'_>) -> GcTraverse;
+        fn gc_clear(&mut self) {}
+    }
 
     struct NativeStateOps;
     static NATIVE_STATE_OPS: NativeStateOps = NativeStateOps;
 
     impl BuiltinTypeOps for NativeStateOps {
         fn type_name(&self) -> &'static str {
-            "_native_state"
+            NATIVE_STATE_TYPE_NAME
         }
 
         fn repr(&self, _state: &BuiltinState) -> String {
@@ -229,7 +237,58 @@ pub(crate) mod native_state {
         }
     }
 
-    fn extract_state_handle(self_val: &Value, type_name: &str) -> Result<BuiltinState> {
+    struct TracedNativeStateOps<T: 'static>(std::marker::PhantomData<fn() -> T>);
+
+    impl<T: NativeGcTraverse + 'static> TracedNativeStateOps<T> {
+        const OPS: Self = Self(std::marker::PhantomData);
+    }
+
+    impl<T: NativeGcTraverse + 'static> BuiltinTypeOps for TracedNativeStateOps<T> {
+        fn type_name(&self) -> &'static str {
+            NATIVE_STATE_TYPE_NAME
+        }
+
+        fn repr(&self, _state: &BuiltinState) -> String {
+            "<native state>".to_string()
+        }
+
+        fn truthy(&self, _state: &BuiltinState) -> bool {
+            true
+        }
+
+        fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+            let Ok(borrow) = state.try_borrow() else {
+                return GcTraverse::Opaque;
+            };
+            let Some(typed) = borrow.downcast_ref::<T>() else {
+                return GcTraverse::Opaque;
+            };
+            typed.gc_traverse(visitor)
+        }
+
+        fn gc_clear(&self, state: &BuiltinState) {
+            if let Ok(mut borrow) = state.try_borrow_mut()
+                && let Some(typed) = borrow.downcast_mut::<T>()
+            {
+                typed.gc_clear();
+            }
+        }
+    }
+
+    /// Return `true` when `ops` is either the untyped [`NativeStateOps`] table
+    /// or any monomorphized [`TracedNativeStateOps<T>`] table.
+    #[inline]
+    pub(crate) fn is_any_native_state_ops(ops: &dyn BuiltinTypeOps) -> bool {
+        builtin_ops_is::<NativeStateOps>(ops) || ops.type_name() == NATIVE_STATE_TYPE_NAME
+    }
+
+    #[inline]
+    fn matches_native_state_ops<T: 'static>(ops: &dyn BuiltinTypeOps) -> bool {
+        builtin_ops_is::<NativeStateOps>(ops)
+            || ops.type_id() == std::any::TypeId::of::<TracedNativeStateOps<T>>()
+    }
+
+    fn extract_state_handle<T: 'static>(self_val: &Value, type_name: &str) -> Result<BuiltinState> {
         let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
             return Err(PyError::named(
                 "TypeError",
@@ -253,7 +312,17 @@ pub(crate) mod native_state {
                 format!("'{type_name}' object has invalid internal state"),
             ));
         };
-        if !builtin_ops_is::<NativeStateOps>(ops) {
+        if !matches_native_state_ops::<T>(ops) {
+            if is_any_native_state_ops(ops) {
+                return Err(PyError::named(
+                    "TypeError",
+                    format!(
+                        "descriptor requires a '{}' object but received a '{}'",
+                        type_name,
+                        value_type_name_str(self_val),
+                    ),
+                ));
+            }
             return Err(PyError::named(
                 "RuntimeError",
                 format!("'{type_name}' object has invalid internal state"),
@@ -280,6 +349,25 @@ pub(crate) mod native_state {
         Ok(())
     }
 
+    /// Attach (or replace) GC-traced typed Rust state `T` on a `PyInstance`.
+    pub(crate) fn set_native_state_traced<T: NativeGcTraverse + 'static>(
+        self_val: &Value,
+        state: T,
+    ) -> Result<()> {
+        let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "expected an instance object, got '{}'",
+                    value_type_name_str(self_val)
+                ),
+            ));
+        };
+        let payload = Value::builtin_object(&TracedNativeStateOps::<T>::OPS, Box::new(state));
+        inst_rc.borrow_mut().attrs.insert_slot(SLOT_NAME, payload);
+        Ok(())
+    }
+
     /// Return `true` iff `self_val` is a `PyInstance` holding state of type `T`.
     #[allow(dead_code)]
     pub(crate) fn has_native_state<T: 'static>(self_val: &Value) -> bool {
@@ -293,7 +381,7 @@ pub(crate) mod native_state {
         let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
             return false;
         };
-        if !builtin_ops_is::<NativeStateOps>(ops) {
+        if !matches_native_state_ops::<T>(ops) {
             return false;
         }
         state.try_borrow().is_ok_and(|b| b.is::<T>())
@@ -316,7 +404,7 @@ pub(crate) mod native_state {
             let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                 return None;
             };
-            if !builtin_ops_is::<NativeStateOps>(ops) {
+            if !matches_native_state_ops::<T>(ops) {
                 return None;
             }
             Rc::clone(state)
@@ -331,7 +419,7 @@ pub(crate) mod native_state {
         type_name: &str,
         f: impl FnOnce(&T) -> Result<R>,
     ) -> Result<R> {
-        let handle = extract_state_handle(self_val, type_name)?;
+        let handle = extract_state_handle::<T>(self_val, type_name)?;
         let borrow = handle.try_borrow().map_err(|_| {
             PyError::named(
                 "RuntimeError",
@@ -357,7 +445,7 @@ pub(crate) mod native_state {
         type_name: &str,
         f: impl FnOnce(&mut T) -> Result<R>,
     ) -> Result<R> {
-        let handle = extract_state_handle(self_val, type_name)?;
+        let handle = extract_state_handle::<T>(self_val, type_name)?;
         let mut borrow = handle.try_borrow_mut().map_err(|_| {
             PyError::named(
                 "RuntimeError",
@@ -403,7 +491,17 @@ pub(crate) mod native_state {
                 format!("'{type_name}' object has invalid internal state"),
             ));
         };
-        if !builtin_ops_is::<NativeStateOps>(ops) {
+        if !matches_native_state_ops::<T>(ops) {
+            if is_any_native_state_ops(ops) {
+                return Err(PyError::named(
+                    "TypeError",
+                    format!(
+                        "descriptor requires a '{}' object but received a '{}'",
+                        type_name,
+                        value_type_name_str(self_val),
+                    ),
+                ));
+            }
             return Err(PyError::named(
                 "RuntimeError",
                 format!("'{type_name}' object has invalid internal state"),

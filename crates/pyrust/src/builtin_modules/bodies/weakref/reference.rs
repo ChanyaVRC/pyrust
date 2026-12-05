@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use pyrust_core::{CanonicalClassTag, WeakTarget};
+use pyrust_core::{CanonicalClassTag, GcTraverse, GcVisitor, WeakTarget};
 
 use super::args::{Sig, bind, no_keywords, receiver, unpack_tuple};
 use super::support::{
@@ -17,7 +17,9 @@ use super::support::{
     type_error,
 };
 use crate::ast::BinaryOp;
-use crate::builtin_modules::macros::native_state::{set_native_state, try_with_native_state};
+use crate::builtin_modules::macros::native_state::{
+    NativeGcTraverse, set_native_state_traced, try_with_native_state,
+};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, class_supports_weakref};
 use crate::value::{Value, ValueKind};
@@ -74,6 +76,38 @@ impl Drop for RefState {
         if self.alive.get() {
             pyrust_core::unregister_weakref(self.target_addr, self.handle_id);
         }
+    }
+}
+
+impl NativeGcTraverse for RefState {
+    fn gc_traverse(&self, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let mut outcome = GcTraverse::Complete;
+        match self.callback.try_borrow() {
+            Ok(cb) => {
+                if let Some(val) = cb.as_ref() {
+                    visitor.value(val);
+                }
+            }
+            Err(_) => outcome = GcTraverse::Opaque,
+        }
+        match self.slots.try_borrow() {
+            Ok(slots) => {
+                for val in [
+                    &slots.key,
+                    &slots.func_ref,
+                    &slots.meth_type,
+                    &slots.method_alive,
+                    &slots.native_method_type,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    visitor.value(val);
+                }
+            }
+            Err(_) => outcome = GcTraverse::Opaque,
+        }
+        outcome
     }
 }
 
@@ -172,7 +206,7 @@ pub(super) fn create(
         Rc::clone(&callback),
     );
     interp.sync_vm_hooks_flags();
-    set_native_state(
+    set_native_state_traced(
         &instance,
         RefState {
             target,

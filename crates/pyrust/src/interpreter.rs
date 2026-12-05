@@ -1389,6 +1389,7 @@ impl Default for Interpreter {
         pyrust_core::install_builtin_callable_presentation_provider(builtin_callable_presentation);
         pyrust_core::install_iter_values(iter_values_for_registry);
         pyrust_core::install_compare_values(compare_values_for_registry);
+        pyrust_core::install_generator_gc_hooks(generator_state_gc_hooks());
         let env = Environment::new(None);
         // Exception classes are not inserted into the module env at startup.
         // `LoadGlobal` falls through to the `builtins` provider, whose class
