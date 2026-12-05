@@ -3,6 +3,25 @@ struct FilesystemModuleTarget {
     package_dir: Option<PathBuf>,
 }
 
+/// Import metadata of a source module, as `FileFinder` builds it.
+struct SourceModuleSpec {
+    loader: Value,
+    spec: Value,
+    /// `spec.submodule_search_locations` of a package, shared with its
+    /// `__path__`.
+    search_locations: Option<Value>,
+    /// `spec.cached`, the module's `__cached__`.
+    cached: Value,
+}
+
+/// `__main__`'s import metadata for `pyrust -m <module>`.
+pub(crate) struct MainModuleSpec {
+    pub(crate) spec: Value,
+    pub(crate) loader: Value,
+    pub(crate) cached: Value,
+    pub(crate) package: String,
+}
+
 /// Resolved execution target for `pyrust -m <module>`.
 pub(crate) enum MainModuleTarget {
     File {
@@ -961,6 +980,273 @@ impl Interpreter {
         Ok(module)
     }
 
+    /// Run `build`, discarding an error it raises together with the traceback
+    /// frames that error captured, so a failed import-metadata build is never
+    /// visible to Python code (the module imports with `None` slots instead).
+    fn try_import_metadata<T>(&mut self, build: impl FnOnce(&mut Self) -> Result<T>) -> Option<T> {
+        let saved = (pyrust_core::captured_error_frames_len() > 0)
+            .then(pyrust_core::clone_captured_error_frames);
+        match build(self) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                pyrust_core::reset_captured_error_frames();
+                for frame in saved.into_iter().flatten().rev() {
+                    pyrust_core::record_traceback_frame(frame);
+                }
+                None
+            }
+        }
+    }
+
+    /// `ModuleSpec(name, BuiltinImporter, origin='built-in')`, the spec
+    /// CPython gives a built-in module; a native package also gets
+    /// `submodule_search_locations = []` (`is_package=True`), so its
+    /// `spec.parent` is its own name.
+    ///
+    /// The spec is always named after the module itself.  CPython's `os.path`
+    /// *is* `ntpath` / `posixpath` and its spec says so, but PyRust's is a
+    /// distinct module registered as `os.path`; naming its spec after the
+    /// platform module would break `spec.name == __name__` and
+    /// `importlib.reload(os.path)`, which looks `spec.name` up in
+    /// `sys.modules`.
+    fn native_module_spec(&mut self, name: &str) -> Result<Value> {
+        let machinery = self.load_module("importlib.machinery")?;
+        let spec_class = self.get_attr(&machinery, "ModuleSpec")?;
+        let importer = self.get_attr(&machinery, "BuiltinImporter")?;
+        let is_package = crate::builtin_modules::is_builtin_package(name);
+        self.call_function_expanded(
+            spec_class,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(name),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: importer,
+                },
+                ExpandedCallArg {
+                    name: Some("origin".to_string()),
+                    value: Value::string("built-in"),
+                },
+                ExpandedCallArg {
+                    name: Some("is_package".to_string()),
+                    value: Value::bool_(is_package),
+                },
+            ],
+        )
+    }
+
+    /// `__package__` of the native module `name`, i.e. its `spec.parent`: the
+    /// name itself for a package, the enclosing package for a submodule and
+    /// `''` for a top-level module.
+    pub(crate) fn native_module_package(name: &str) -> String {
+        if crate::builtin_modules::is_builtin_package(name) {
+            return name.to_string();
+        }
+        name.rsplit_once('.')
+            .map_or_else(String::new, |(parent, _)| parent.to_string())
+    }
+
+    /// Bind the import metadata CPython gives a built-in module — the
+    /// `ModuleSpec` of [`Self::native_module_spec`] on `__spec__`, its loader
+    /// on `__loader__` and `spec.parent` on `__package__` — once Python code
+    /// can first observe it (issue #3851).
+    ///
+    /// Native modules are imported with the pending marker set instead of
+    /// building the spec, so importing them, and interpreter startup, never
+    /// loads `importlib.machinery`.  Only slots that still hold the startup
+    /// `None` placeholder, or that compact storage synthesizes on read, are
+    /// filled.  A `del` stays deleted, whether compact storage recorded a
+    /// tombstone or a live namespace dict (`sys`, which seeds all five
+    /// dunder slots) simply lost the key.  A write to `__spec__` /
+    /// `__loader__` materializes first, so a user binding is never
+    /// overwritten.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_native_module_spec(&mut self, module: &Rc<RefCell<PyModule>>) {
+        if !module.borrow().has_pending_spec() {
+            return;
+        }
+        // Cleared first: building the spec imports `importlib.machinery`, and
+        // a re-entrant observation must see the step as already taken.
+        module.borrow().set_pending_spec(false);
+        let name = module.borrow().name.clone();
+        // A native package that binds its own `__path__` shares it as
+        // `spec.submodule_search_locations`, as `_init_module_attrs` leaves
+        // `module.__path__ is spec.submodule_search_locations`.
+        let path = module
+            .borrow()
+            .get_attr_value("__path__")
+            .filter(|path| !path.is_unset() && !path.is_none());
+        let Some((spec, loader)) = self.try_import_metadata(|interp| {
+            let spec = interp.native_module_spec(&name)?;
+            if let Some(path) = path
+                && !interp
+                    .get_attr(&spec, "submodule_search_locations")?
+                    .is_none()
+            {
+                interp.assign_attr(spec.clone(), "submodule_search_locations", path)?;
+            }
+            let loader = interp.get_attr(&spec, "loader")?;
+            Ok((spec, loader))
+        }) else {
+            return;
+        };
+        let package = Value::string(Self::native_module_package(&name));
+        let mut module = module.borrow_mut();
+        // A live namespace seeds every dunder slot, so a missing key there is
+        // a `del`; compact storage only synthesizes the slot on read.
+        let synthesized_when_absent = module.live_namespace().is_none();
+        for (slot, value) in [
+            ("__package__", package),
+            ("__loader__", loader),
+            ("__spec__", spec),
+        ] {
+            let fill = match module.get_attr_value(slot) {
+                Some(bound) => bound.is_none(),
+                None => synthesized_when_absent,
+            };
+            if fill {
+                module.insert_attr(slot.to_string(), value);
+            }
+        }
+    }
+
+    /// The spec `FileFinder` builds for a source file: a `SourceFileLoader`
+    /// and `spec_from_file_location(name, origin, loader=loader,
+    /// submodule_search_locations=[package_dir] or None)`.
+    fn build_source_module_spec(
+        &mut self,
+        name: &str,
+        origin: &str,
+        package_dir: Option<&str>,
+    ) -> Result<SourceModuleSpec> {
+        let machinery = self.load_module("importlib.machinery")?;
+        let loader_class = self.get_attr(&machinery, "SourceFileLoader")?;
+        let loader = self.call_function_expanded(
+            loader_class,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(name),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(origin),
+                },
+            ],
+        )?;
+        let spec_class = self.get_attr(&machinery, "ModuleSpec")?;
+        let spec = self.call_function_expanded(
+            spec_class,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(name),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: loader.clone(),
+                },
+                ExpandedCallArg {
+                    name: Some("origin".to_string()),
+                    value: Value::string(origin),
+                },
+            ],
+        )?;
+        // `spec._set_fileattr = True`: the spec has a location.
+        self.assign_attr(spec.clone(), "_set_fileattr", Value::bool_(true))?;
+        let search_locations = package_dir.map(|dir| Value::list(vec![Value::string(dir)]));
+        if let Some(locations) = &search_locations {
+            self.assign_attr(
+                spec.clone(),
+                "submodule_search_locations",
+                locations.clone(),
+            )?;
+        }
+        let cached = self.get_attr(&spec, "cached")?;
+        Ok(SourceModuleSpec {
+            loader,
+            spec,
+            search_locations,
+            cached,
+        })
+    }
+
+    /// [`Self::build_source_module_spec`], or `None` slots when the import
+    /// machinery is unavailable (e.g. `sys.modules['importlib.machinery']`
+    /// was poisoned): the module still imports.
+    fn source_module_spec(
+        &mut self,
+        name: &str,
+        origin: &str,
+        package_dir: Option<&str>,
+    ) -> SourceModuleSpec {
+        self.try_import_metadata(|interp| {
+            interp.build_source_module_spec(name, origin, package_dir)
+        })
+        .unwrap_or_else(|| SourceModuleSpec {
+            loader: Value::none(),
+            spec: Value::none(),
+            search_locations: None,
+            cached: Value::none(),
+        })
+    }
+
+    /// The import metadata `runpy._run_module_as_main` gives `__main__` for
+    /// `-m module_name` (issue #3851): the spec of the module that runs — the
+    /// module itself, or `<package>.__main__` for a package — with its
+    /// loader, `spec.cached` and `spec.parent`.
+    pub(crate) fn main_module_spec(
+        &mut self,
+        module_name: &str,
+        target: &MainModuleTarget,
+    ) -> Option<MainModuleSpec> {
+        match target {
+            MainModuleTarget::File {
+                file_path,
+                package_name,
+            } => {
+                let spec_name = if package_name == module_name {
+                    format!("{module_name}.__main__")
+                } else {
+                    module_name.to_string()
+                };
+                let origin = file_path.to_string_lossy().into_owned();
+                let spec = self.try_import_metadata(|interp| {
+                    interp.build_source_module_spec(&spec_name, &origin, None)
+                })?;
+                Some(MainModuleSpec {
+                    spec: spec.spec,
+                    loader: spec.loader,
+                    cached: spec.cached,
+                    package: package_name.clone(),
+                })
+            }
+            MainModuleTarget::Builtin { .. } => {
+                let spec_name = if !module_name.ends_with(".__main__")
+                    && crate::builtin_modules::is_builtin_package(module_name)
+                {
+                    format!("{module_name}.__main__")
+                } else {
+                    module_name.to_string()
+                };
+                let (spec, loader) = self.try_import_metadata(|interp| {
+                    let spec = interp.native_module_spec(&spec_name)?;
+                    let loader = interp.get_attr(&spec, "loader")?;
+                    Ok((spec, loader))
+                })?;
+                Some(MainModuleSpec {
+                    spec,
+                    loader,
+                    cached: Value::none(),
+                    package: Self::native_module_package(&spec_name),
+                })
+            }
+        }
+    }
+
     /// Notify all registered `sys.addaudithook` callbacks of an audit event.
     pub(crate) fn emit_audit_event(&mut self, event: &str, event_args: &[Value]) -> Result<()> {
         let hooks: Vec<Value> = self.features().sys_with(|state| state.audit_hooks.clone());
@@ -1316,6 +1602,11 @@ impl Interpreter {
         // never has to change.
         let builtin = crate::builtin_modules::load_builtin_module(name);
         if let Some(val) = builtin {
+            // The `ModuleSpec` is built on first observation (issue #3851):
+            // see `materialize_native_module_spec`.
+            if let ValueKind::PyModule(m) = val.kind() {
+                m.borrow().set_pending_spec(true);
+            }
             crate::builtin_modules::prepare_builtin_module(name, self, &val);
             self.cold
                 .module_cache
@@ -1565,6 +1856,12 @@ impl Interpreter {
             } else {
                 parent_name.unwrap_or("")
             };
+            let package_dir = target
+                .package_dir
+                .as_ref()
+                .map(|dir| dir.to_string_lossy().into_owned());
+            // What `PathFinder` / `FileFinder` would have found (issue #3851).
+            let spec = self.source_module_spec(name, &module_filename, package_dir.as_deref());
             // Source modules and functions must observe one namespace
             // owner, not a post-execution `env.values -> PyModule.attrs`
             // snapshot. The module keeps the root globals dict strongly
@@ -1580,24 +1877,26 @@ impl Interpreter {
                 module.attach_filesystem_namespace(&sub.env);
                 // Seed import metadata in CPython 3.12's exact key order
                 // (`__name__`, `__doc__`, `__package__`, `__loader__`,
-                // `__spec__`, [`__path__`], `__file__`) before registering in
-                // `sys.modules` and before executing the body so circular
-                // imports and child imports inside `__init__.py` immediately
-                // observe `__package__` and `__path__`. The script dunder
-                // initializer uses get-or-insert and appends only the
-                // remaining slots (`__cached__`, `__builtins__`, etc.).
+                // `__spec__`, [`__path__`], `__file__`, `__cached__`) before
+                // registering in `sys.modules` and before executing the body
+                // so circular imports and child imports inside `__init__.py`
+                // immediately observe `__package__`, `__spec__` and
+                // `__path__`. The script dunder initializer uses get-or-insert
+                // and appends only the remaining slots (`__builtins__`, etc.).
                 module.insert_attr("__name__".to_string(), Value::string(name));
                 module.insert_attr("__doc__".to_string(), Value::none());
                 module.insert_attr("__package__".to_string(), Value::string(package_name));
-                module.insert_attr("__loader__".to_string(), Value::none());
-                module.insert_attr("__spec__".to_string(), Value::none());
-                if let Some(ref pkg_dir) = target.package_dir {
-                    module.insert_attr(
-                        "__path__".to_string(),
-                        Value::list(vec![Value::string(pkg_dir.to_string_lossy())]),
-                    );
+                module.insert_attr("__loader__".to_string(), spec.loader);
+                module.insert_attr("__spec__".to_string(), spec.spec);
+                if let Some(pkg_dir) = package_dir {
+                    // `module.__path__ is spec.submodule_search_locations`.
+                    let path = spec
+                        .search_locations
+                        .unwrap_or_else(|| Value::list(vec![Value::string(pkg_dir)]));
+                    module.insert_attr("__path__".to_string(), path);
                 }
                 module.insert_attr("__file__".to_string(), Value::string(&module_filename));
+                module.insert_attr("__cached__".to_string(), spec.cached);
             }
             let module = Value::py_module(Rc::clone(&module_rc));
             // Register before executing the body so a circular import sees

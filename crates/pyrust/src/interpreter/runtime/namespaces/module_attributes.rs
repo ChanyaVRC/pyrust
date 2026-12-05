@@ -118,8 +118,17 @@ impl Interpreter {
         name: &str,
     ) -> Result<Value> {
         let module = Rc::clone(module);
-        if module.borrow().has_deferred_init() {
+        let (deferred_init, spec_pending) = {
+            let module = module.borrow();
+            (module.has_deferred_init(), module.has_pending_spec())
+        };
+        if deferred_init {
             self.observe_deferred_module_init(&module, name)?;
+        }
+        // A native module's `ModuleSpec` is built the first time Python code
+        // can see it: through the slots themselves or the namespace dict.
+        if spec_pending && is_import_metadata_observer(name) {
+            self.materialize_native_module_spec(&module);
         }
         let filesystem_namespace = module.borrow().filesystem_namespace();
         let live_namespace = module.borrow().live_namespace();
@@ -226,11 +235,14 @@ impl Interpreter {
         // are synthesised here, mirroring CPython 3.12 module object
         // slot behaviour:
         //   __name__    — the module's dotted name string.
-        //   __package__ — empty string for all top-level builtin modules
-        //                 (CPython 3.12: `sys.__package__ == ''`).
-        //   __loader__  — None; a full BuiltinImporter object is out of
-        //                 scope for this implementation.
-        //   __spec__    — None; same reason.
+        //   __package__ — `spec.parent`: `''` for a top-level module, the
+        //                 package for a submodule, its own name for a
+        //                 package (CPython 3.12: `sys.__package__ == ''`).
+        //   __loader__  — `BuiltinImporter`, and
+        //   __spec__    — its `ModuleSpec`; both are stored by
+        //                 `materialize_native_module_spec` above, so these
+        //                 `None`s only answer for a module that never had
+        //                 one (a failed build or a plain `PyModule`).
         //   __doc__     — None; pyrust does not store module docstrings.
         // Note: __file__ is intentionally absent.  CPython 3.12 raises
         // AttributeError for `sys.__file__`; builtin modules have no
@@ -238,7 +250,7 @@ impl Interpreter {
         let mod_name = module.borrow().name.clone();
         match name {
             "__name__" => return Ok(Value::string(mod_name)),
-            "__package__" => return Ok(Value::string(String::new())),
+            "__package__" => return Ok(Value::string(Self::native_module_package(&mod_name))),
             "__loader__" | "__spec__" => return Ok(Value::none()),
             "__doc__" => return Ok(Value::none()),
             "__dict__" => {
@@ -265,6 +277,14 @@ impl Interpreter {
             Some(target.clone()),
         ))
     }
+}
+
+/// Whether reading, writing or deleting `name` lets Python code observe a
+/// native module's import metadata (issue #3851): the `__spec__` /
+/// `__loader__` slots themselves, or the namespace dict that holds them.
+#[inline]
+fn is_import_metadata_observer(name: &str) -> bool {
+    matches!(name, "__spec__" | "__loader__" | "__dict__")
 }
 
 /// Resolve an inherited attribute from `types.ModuleType` (or `object`) on a
