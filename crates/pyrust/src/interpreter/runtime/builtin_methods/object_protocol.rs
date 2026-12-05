@@ -180,11 +180,6 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
             let mut names: Vec<String> = Vec::new();
             collect_class_names(class, &mut names);
             names.extend(class_data_descriptor_names(class));
-            if NativeIteratorClass::from_class(class)
-                .is_some_and(|kind| kind != NativeIteratorClass::Reversed)
-            {
-                names.retain(|name| name != "__getstate__");
-            }
             names
         }
         ValueKind::PyModule(module) => {
@@ -270,9 +265,6 @@ pub(crate) fn dir_names(value: &Value) -> Vec<String> {
             if let Some(iterator_class) = native_iterator_class(value) {
                 let mut names = Vec::new();
                 collect_class_names(&iterator_class.singleton(), &mut names);
-                if iterator_class != NativeIteratorClass::Reversed {
-                    names.retain(|name| name != "__getstate__");
-                }
                 return names;
             }
 

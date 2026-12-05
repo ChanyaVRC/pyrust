@@ -841,23 +841,36 @@ impl Interpreter {
         }
         let rest = args.get(1..).unwrap_or_default();
         if rest.iter().any(|arg| arg.name.is_some()) {
-            return Err(pyrust_core::type_err!(
-                "{owner}.{method}() takes no keyword arguments"
-            ));
+            // A slot wrapper (`__next__`) and a method descriptor
+            // (`__length_hint__`) word the keyword refusal differently.
+            return Err(if method_descriptor {
+                pyrust_core::type_err!("{owner}.{method}() takes no keyword arguments")
+            } else {
+                pyrust_core::type_err!("wrapper {method}() takes no keyword arguments")
+            });
         }
         let expected_args = usize::from(matches!(method, "__setstate__" | "__getattribute__"));
         if rest.len() != expected_args {
-            return Err(pyrust_core::type_err!(
-                "expected {expected_args} arguments, got {}",
-                rest.len()
-            ));
+            return Err(match method {
+                "__setstate__" => pyrust_core::type_err!(
+                    "{owner}.{method}() takes exactly one argument ({} given)",
+                    rest.len()
+                ),
+                "__length_hint__" | "__reduce__" => pyrust_core::type_err!(
+                    "{owner}.{method}() takes no arguments ({} given)",
+                    rest.len()
+                ),
+                _ => wrapper_arity_error(expected_args, rest.len()),
+            });
         }
         match method {
             "__iter__" => Ok(receiver),
             "__next__" => self.call_next(&receiver, None),
+            // A legacy `__getitem__` cursor over an object without `__len__`
+            // reports `NotImplemented`, as CPython's `seqiter` does.
             "__length_hint__" => self
-                .builtin_iterator_length_hint_value(&receiver)?
-                .ok_or_else(|| PyError::runtime("native iterator lost its length hint".into())),
+                .builtin_iterator_length_hint_value(&receiver)
+                .map(|hint| hint.unwrap_or_else(Value::not_implemented)),
             "__reduce__" => native_iterator_reduce(&receiver, expected),
             "__getattribute__" => {
                 let name = rest[0].value.as_str().ok_or_else(|| {

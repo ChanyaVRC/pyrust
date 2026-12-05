@@ -132,6 +132,15 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     ) {
         return Some((type_name, dunder));
     }
+    // Issue #3852: the concrete built-in iterator types own their
+    // `tp_iternext` / `tp_getattro` slots
+    // (`<slot wrapper '__next__' of 'list_iterator' objects>`); `__iter__` is
+    // covered by the generic table below.
+    if matches!(dunder, "__next__" | "__getattribute__")
+        && NativeIteratorClass::concrete_iterator_type_by_full_name(type_name).is_some()
+    {
+        return Some((type_name, dunder));
+    }
     // Issue #2399: `range` owns `__hash__`/`__bool__`/`__repr__` as its own slot
     // wrappers (`<slot wrapper '__repr__' of 'range' objects>`), unlike the other
     // primitives where these are inherited from `object` or synthesised via the
@@ -273,6 +282,12 @@ fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
     }
     // Issue #3816: `<method 'setter' of 'property' objects>`.
     if type_name == "property" && matches!(method, "getter" | "setter" | "deleter" | "__set_name__")
+    {
+        return Some((type_name, method));
+    }
+    // Issue #3852: `<method '__length_hint__' of 'list_iterator' objects>`.
+    if matches!(method, "__length_hint__" | "__reduce__" | "__setstate__")
+        && NativeIteratorClass::concrete_iterator_type_by_full_name(type_name).is_some()
     {
         return Some((type_name, method));
     }

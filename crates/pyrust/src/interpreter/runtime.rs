@@ -185,10 +185,11 @@ mod builtin_methods {
         is_ordered_dict_class_or_subclass, is_primitive_class, is_reversed_iterator,
         is_subclassable_builtin_type_name, is_unhashable_builtin_type_name, lookup_class_attr,
         make_iterator, native_iterator_class, native_iterator_object_method_arity,
-        object_class_singleton, ordered_dict_owner, primitive_class_by_name, primitive_class_kind,
-        reject_keyword_args_expanded, render_builtin_subclass_repr, render_instance_repr,
-        type_class_singleton, value_class, value_from_bigint, value_is_canonical_slot,
-        value_to_bigint, value_type_name_str, values_are_identical,
+        object_class_singleton, object_method_arity_error, ordered_dict_owner,
+        primitive_class_by_name, primitive_class_kind, reject_keyword_args_expanded,
+        render_builtin_subclass_repr, render_instance_repr, type_class_singleton, value_class,
+        value_from_bigint, value_is_canonical_slot, value_to_bigint, value_type_name_str,
+        values_are_identical,
     };
     include!("runtime/builtin_methods.rs");
 }
@@ -398,22 +399,23 @@ pub(crate) use iteration::{
     make_getitem_iterator, make_iterator, make_reversed_dict_iter, make_reversed_getitem_iterator,
     make_reversed_mapping_snapshot_iter, make_reversed_range_iterator,
     make_reversed_sequence_iterator, native_bytearray_iterator_setstate, native_iterator_class,
-    native_iterator_object_method_arity, native_iterator_reduce, ordered_mapping_guard_outcome,
-    resolve_iter_fallback, resolve_metaclass_iter_slot, resolve_value_iter_slot,
-    restore_reduced_iterator_position, reversed_iterator_reduce, reversed_iterator_setstate,
-    set_iterator_retained_values, setstate_ssize_index, validate_iterator_result,
-    value_has_length_hint,
+    native_iterator_object_method_arity, native_iterator_reduce, object_method_arity_error,
+    ordered_mapping_guard_outcome, resolve_iter_fallback, resolve_metaclass_iter_slot,
+    resolve_value_iter_slot, restore_reduced_iterator_position, reversed_iterator_reduce,
+    reversed_iterator_setstate, set_iterator_retained_values, setstate_ssize_index,
+    validate_iterator_result, value_has_length_hint, wrapper_arity_error,
 };
 
 mod type_objects {
     use super::{
-        AnextAwaitable, AsyncGenASend, BigRangeIter, BuiltinTypeClass, CallableIter, EnumerateIter,
-        ExpandedCallArg, FilterIter, GetItemIter, IndexMap, InstanceAttrs, Interpreter, MapIter,
-        NativeIterFrame, NativeIteratorClass, ProviderIterator, PyClass, PyError, PyInstance,
-        RangeIter, Rc, RefCell, Result, UserFunctionKind, Value, ValueKind, ZipIter,
-        builtin_type_class_by_name, function_type_singleton, generic_alias_class_singleton,
-        method_type_singleton, module_type_singleton, primitive_class_for_value,
-        type_class_singleton, value_type_name_str,
+        AnextAwaitable, AsyncGenASend, BUILTIN_ITERATOR_TYPE_COUNT, BigRangeIter, BuiltinTypeClass,
+        CallableIter, EnumerateIter, ExpandedCallArg, FilterIter, GetItemIter, IndexMap,
+        InstanceAttrs, Interpreter, MapIter, NativeIterFrame, NativeIteratorClass,
+        ProviderIterator, PyClass, PyError, PyInstance, RangeIter, Rc, RefCell, Result,
+        UserFunctionKind, Value, ValueKind, ZipIter, builtin_type_class_by_name,
+        function_type_singleton, generic_alias_class_singleton, method_type_singleton,
+        module_type_singleton, primitive_class_for_value, type_class_singleton,
+        value_type_name_str,
     };
     include!("runtime/type_objects.rs");
 }
@@ -421,8 +423,9 @@ pub(crate) use pyrust_builtins::ordered_mapping::owner as ordered_dict_owner;
 #[cfg(test)]
 pub(crate) use type_objects::typing_class_singletons_initialized;
 pub(crate) use type_objects::{
-    OpaqueTypeClass, for_each_materialized_opaque_type, is_opaque_builtin_type_class,
-    opaque_type_token, type_token_value, union_type_class_method,
+    OpaqueTypeClass, builtin_iterator_type_of_class, builtin_iterator_type_singleton,
+    for_each_materialized_builtin_iterator_type, for_each_materialized_opaque_type,
+    is_opaque_builtin_type_class, opaque_type_token, type_token_value, union_type_class_method,
 };
 pub(crate) use type_objects::{
     full_type_name_str, initialize_typevar_attr, is_paramspec_args_class, is_paramspec_class,
@@ -488,9 +491,9 @@ mod generator_protocols {
         instance_builtin_data, instantiate_exception, invoke_class_method, is_getitem_iterator,
         is_reversed_iterator, lookup_class_attr, lookup_exc_class, metaclass_dunder,
         native_bytearray_iterator_setstate, native_iterator_class,
-        native_iterator_object_method_arity, native_iterator_reduce, reversed_iterator_reduce,
-        reversed_iterator_setstate, setstate_ssize_index, value_has_length_hint,
-        value_type_name_str,
+        native_iterator_object_method_arity, native_iterator_reduce, object_method_arity_error,
+        reversed_iterator_reduce, reversed_iterator_setstate, setstate_ssize_index,
+        value_has_length_hint, value_type_name_str, wrapper_arity_error,
     };
     include!("runtime/generator_protocols.rs");
 }

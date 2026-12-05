@@ -156,3 +156,68 @@ fn primitive_provider_metadata_matches_installed_class_attributes() {
         );
     }
 }
+
+#[test]
+fn builtin_iterator_type_table_is_consistent() {
+    // Issue #3852: each lazily-built iterator type owns the singleton cell at
+    // its `builtin_type_index`, resolves back from its `tp_name`, and is a
+    // real class whose identity round-trips through `from_class`.
+    for (index, kind) in NativeIteratorClass::BUILTIN_ITERATOR_TYPES
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(kind.builtin_type_index(), Some(index), "{kind:?}");
+        assert_eq!(kind.module(), "builtins", "{kind:?}");
+        assert_eq!(kind.full_type_name(), kind.class_name(), "{kind:?}");
+        assert_eq!(
+            NativeIteratorClass::builtin_iterator_type_by_name(kind.class_name()),
+            Some(kind)
+        );
+        assert_eq!(
+            NativeIteratorClass::concrete_iterator_type_by_full_name(kind.class_name()),
+            Some(kind)
+        );
+        if let Some(framed) = NativeIteratorClass::from_frame_type_name(kind.class_name()) {
+            assert_eq!(framed, kind);
+        }
+        let class = kind.singleton();
+        assert!(
+            Rc::ptr_eq(&class, &kind.singleton()),
+            "{kind:?} is a singleton"
+        );
+        assert_eq!(NativeIteratorClass::from_class(&class), Some(kind));
+        assert_eq!(class.borrow().name, kind.class_name());
+        assert_eq!(
+            class.borrow().non_subclassable_name,
+            Some(kind.class_name())
+        );
+        assert!(
+            is_primitive_class(&class),
+            "{kind:?} has constructor dispatch"
+        );
+        let attrs: Vec<String> = class.borrow().attrs.keys().cloned().collect();
+        let mut expected: Vec<String> = kind
+            .class_methods()
+            .iter()
+            .map(|method| (*method).to_string())
+            .collect();
+        expected.push("__doc__".to_string());
+        assert_eq!(attrs, expected, "{kind:?} class dict order");
+    }
+    for kind in [
+        NativeIteratorClass::Bytearray,
+        NativeIteratorClass::Deque,
+        NativeIteratorClass::DequeReverse,
+        NativeIteratorClass::Reversed,
+    ] {
+        assert_eq!(kind.builtin_type_index(), None, "{kind:?}");
+    }
+    assert_eq!(
+        NativeIteratorClass::concrete_iterator_type_by_full_name("collections._deque_iterator"),
+        Some(NativeIteratorClass::Deque)
+    );
+    assert_eq!(
+        NativeIteratorClass::concrete_iterator_type_by_full_name("reversed"),
+        None
+    );
+}

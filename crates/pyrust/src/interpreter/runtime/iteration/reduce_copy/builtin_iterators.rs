@@ -23,6 +23,36 @@ pub(crate) fn native_iterator_object_method_arity(method: &str) -> Option<usize>
     }
 }
 
+/// CPython's slot-wrapper arity error: `expected 1 argument, got 0`.
+pub(crate) fn wrapper_arity_error(expected: usize, given: usize) -> PyError {
+    let noun = if expected == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
+    pyrust_core::type_err!("expected {expected} {noun}, got {given}")
+}
+
+/// Arity error of one of the `object` methods
+/// [`native_iterator_object_method_arity`] covers, worded as the inherited
+/// descriptor words it: `__sizeof__`/`__dir__`/`__format__` are method
+/// descriptors (`object.__sizeof__() takes no arguments (1 given)`), the rest
+/// slot wrappers.
+pub(crate) fn object_method_arity_error(method: &str, expected: usize, given: usize) -> PyError {
+    match (
+        matches!(method, "__sizeof__" | "__dir__" | "__format__"),
+        expected,
+    ) {
+        (false, _) => wrapper_arity_error(expected, given),
+        (true, 0) => {
+            pyrust_core::type_err!("object.{method}() takes no arguments ({given} given)")
+        }
+        (true, _) => {
+            pyrust_core::type_err!("object.{method}() takes exactly one argument ({given} given)")
+        }
+    }
+}
+
 /// Python-visible `__reduce__` value for a concrete native iterator.
 pub(crate) fn native_iterator_reduce(
     value: &Value,
@@ -30,6 +60,17 @@ pub(crate) fn native_iterator_reduce(
 ) -> Result<Value> {
     if expected == NativeIteratorClass::Reversed {
         return reversed_iterator_reduce(value);
+    }
+    if expected.builtin_type_index().is_some() {
+        // Issue #3852's `builtins` iterator types own no typed frame
+        // provenance; their reductions are the #3754 pickle surface and the
+        // legacy `__getitem__` cursor's.
+        if expected == NativeIteratorClass::SequenceIterator {
+            return getitem_iterator_reduce(value);
+        }
+        return builtin_iterator_pickle_reduce(value)?.ok_or_else(|| {
+            pyrust_core::type_err!("cannot pickle '{}' object", expected.class_name())
+        });
     }
     let ValueKind::Generator(state) = value.kind() else {
         return Err(PyError::runtime(
@@ -79,7 +120,7 @@ pub(crate) fn native_iterator_reduce(
                 Value::tuple(vec![owner, value_from_bigint(PyBigInt::from(reduce_index))]),
             ]))
         }
-        NativeIteratorClass::Reversed => unreachable!("handled before borrowing native state"),
+        _ => unreachable!("handled before borrowing native state"),
     }
 }
 

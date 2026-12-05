@@ -284,7 +284,13 @@ pub(super) fn resolve_builtin_owner_class(
         "object" => Some(crate::interpreter::object_class_singleton()),
         "type" => Some(crate::interpreter::type_class_singleton()),
         _ => crate::interpreter::primitive_class_by_name(owner)
-            .or_else(|| dict_view_class_by_name(owner)),
+            .or_else(|| dict_view_class_by_name(owner))
+            // The concrete iterator types own their slot wrappers and method
+            // descriptors too (`list_iterator.__next__.__objclass__`, #3852).
+            .or_else(|| {
+                NativeIteratorClass::concrete_iterator_type_by_full_name(owner)
+                    .map(NativeIteratorClass::singleton)
+            }),
     }
 }
 
