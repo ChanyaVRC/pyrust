@@ -747,6 +747,7 @@ fn strptime_core(interp: &mut Interpreter, data: &str, format: &str) -> Result<P
 
 pyrust_module! {
     constants {
+        "__all__" => Value::list(Vec::new()),
         "IGNORECASE" => Value::int(2),
     }
 

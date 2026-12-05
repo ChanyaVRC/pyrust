@@ -136,6 +136,21 @@ fn repr_version_tuple(val: &Value) -> String {
 
 pyrust_module! {
     constants {
+        // CPython 3.12.3 `__future__.__all__` (`Lib/__future__.py`).
+        "__all__" => Value::list(vec![
+            Value::string("all_feature_names"),
+            Value::string("nested_scopes"),
+            Value::string("generators"),
+            Value::string("division"),
+            Value::string("absolute_import"),
+            Value::string("with_statement"),
+            Value::string("print_function"),
+            Value::string("unicode_literals"),
+            Value::string("barry_as_FLUFL"),
+            Value::string("generator_stop"),
+            Value::string("annotations"),
+        ]),
+
         // CO_xxx compiler-flag constants.
         "CO_NESTED"                => Value::int(CO_NESTED),
         "CO_GENERATOR_ALLOWED"     => Value::int(CO_GENERATOR_ALLOWED),

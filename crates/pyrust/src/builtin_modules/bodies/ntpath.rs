@@ -67,7 +67,6 @@ pyrust_module! {
                 "samestat",
                 "commonpath",
                 "isjunction",
-                "isdevdrive",
             ]
             .into_iter()
             .map(Value::string)

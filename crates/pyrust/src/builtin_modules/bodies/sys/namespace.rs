@@ -83,6 +83,7 @@ const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("winver", Slot::Eager(|| Value::string("3.12"))),
     ("flags", Slot::Deferred),
     ("maxunicode", Slot::Eager(|| Value::int(1_114_111))),
+    #[cfg(not(windows))]
     ("abiflags", Slot::Eager(|| Value::string(""))),
     ("float_info", Slot::Deferred),
     ("int_info", Slot::Deferred),

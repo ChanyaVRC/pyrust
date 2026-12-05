@@ -157,7 +157,6 @@ pyrust_module! {
             Value::string("request_uri"),
             Value::string("shift_path_info"),
             Value::string("setup_testing_defaults"),
-            Value::string("is_hop_by_hop"),
         ]),
     }
 

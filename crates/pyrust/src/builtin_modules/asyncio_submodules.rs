@@ -294,6 +294,7 @@ pub mod asyncio_base_futures {
     pyrust_module! {
         constants {
             "__package__" => Value::string("asyncio"),
+            "__all__" => Value::tuple(Vec::new()),
             "_PENDING" => Value::string("PENDING"),
             "_CANCELLED" => Value::string("CANCELLED"),
             "_FINISHED" => Value::string("FINISHED"),

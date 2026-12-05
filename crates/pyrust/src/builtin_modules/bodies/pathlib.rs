@@ -34,6 +34,15 @@ mod walk;
 
 pyrust_module! {
     constants {
+        // CPython 3.12.3 `pathlib.__all__` (`Lib/pathlib.py`).
+        "__all__" => Value::list(vec![
+            Value::string("PurePath"),
+            Value::string("PurePosixPath"),
+            Value::string("PureWindowsPath"),
+            Value::string("Path"),
+            Value::string("PosixPath"),
+            Value::string("WindowsPath"),
+        ]),
         "PurePath" => class_registry::new_generation_pure_path_value(),
         "PurePosixPath" => class_registry::current_pure_posix_value(),
         "PureWindowsPath" => class_registry::current_pure_windows_value(),

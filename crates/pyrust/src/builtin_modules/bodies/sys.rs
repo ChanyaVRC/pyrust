@@ -226,11 +226,6 @@ mod exports {
             monitoring::free_tool_id(_interp, args, FN_NAME)
         }
 
-        #[py_name = "monitoring.clear_tool_id"]
-        fn monitoring_clear_tool_id(args) -> Result<Value> {
-            monitoring::clear_tool_id(_interp, args, FN_NAME)
-        }
-
         #[py_name = "monitoring.get_tool"]
         fn monitoring_get_tool(args) -> Result<Value> {
             monitoring::get_tool(_interp, args, FN_NAME)

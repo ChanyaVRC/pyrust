@@ -36,6 +36,102 @@ pyrust_module! {
         "defpath" => Value::string(if cfg!(windows) { ".;C:\\bin" } else { "/bin:/usr/bin" }),
         "devnull" => Value::string(if cfg!(windows) { "nul" } else { "/dev/null" }),
         "supports_unicode_filenames" => Value::bool_(cfg!(any(windows, target_os = "macos"))),
+        #[cfg(windows)]
+        "__all__" => Value::list(
+            [
+                "normcase",
+                "isabs",
+                "join",
+                "splitdrive",
+                "splitroot",
+                "split",
+                "splitext",
+                "basename",
+                "dirname",
+                "commonprefix",
+                "getsize",
+                "getmtime",
+                "getatime",
+                "getctime",
+                "islink",
+                "exists",
+                "lexists",
+                "isdir",
+                "isfile",
+                "ismount",
+                "expanduser",
+                "expandvars",
+                "normpath",
+                "abspath",
+                "curdir",
+                "pardir",
+                "sep",
+                "pathsep",
+                "defpath",
+                "altsep",
+                "extsep",
+                "devnull",
+                "realpath",
+                "supports_unicode_filenames",
+                "relpath",
+                "samefile",
+                "sameopenfile",
+                "samestat",
+                "commonpath",
+                "isjunction",
+            ]
+            .into_iter()
+            .map(Value::string)
+            .collect(),
+        ),
+        #[cfg(not(windows))]
+        "__all__" => Value::list(
+            [
+                "normcase",
+                "isabs",
+                "join",
+                "splitdrive",
+                "splitroot",
+                "split",
+                "splitext",
+                "basename",
+                "dirname",
+                "commonprefix",
+                "getsize",
+                "getmtime",
+                "getatime",
+                "getctime",
+                "islink",
+                "exists",
+                "lexists",
+                "isdir",
+                "isfile",
+                "ismount",
+                "expanduser",
+                "expandvars",
+                "normpath",
+                "abspath",
+                "samefile",
+                "sameopenfile",
+                "samestat",
+                "curdir",
+                "pardir",
+                "sep",
+                "pathsep",
+                "defpath",
+                "altsep",
+                "extsep",
+                "devnull",
+                "realpath",
+                "supports_unicode_filenames",
+                "relpath",
+                "commonpath",
+                "isjunction",
+            ]
+            .into_iter()
+            .map(Value::string)
+            .collect(),
+        ),
     }
 
     fn join(path: PyValueRef<'_>, #[varargs] paths: &[Value]) -> Result<Value> {
@@ -141,15 +237,9 @@ pyrust_module! {
         }
     }
 
+    #[cfg(windows)]
     fn isdevdrive(path: PyValueRef<'_>) -> Result<Value> {
-        #[cfg(windows)]
-        {
-            host::isdevdrive(_interp, path.0)
-        }
-        #[cfg(not(windows))]
-        {
-            gp::generic_isdevdrive(_interp, path.0)
-        }
+        host::isdevdrive(_interp, path.0)
     }
 
     fn ismount(path: PyValueRef<'_>) -> Result<Value> {

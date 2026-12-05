@@ -71,6 +71,31 @@ use self::open_helpers::{
 
 pyrust_module! {
     constants {
+        // CPython 3.12.3 `io.__all__` (`Lib/io.py`).
+        "__all__" => Value::list(vec![
+            Value::string("BlockingIOError"),
+            Value::string("open"),
+            Value::string("open_code"),
+            Value::string("IOBase"),
+            Value::string("RawIOBase"),
+            Value::string("FileIO"),
+            Value::string("BytesIO"),
+            Value::string("StringIO"),
+            Value::string("BufferedIOBase"),
+            Value::string("BufferedReader"),
+            Value::string("BufferedWriter"),
+            Value::string("BufferedRWPair"),
+            Value::string("BufferedRandom"),
+            Value::string("TextIOBase"),
+            Value::string("TextIOWrapper"),
+            Value::string("UnsupportedOperation"),
+            Value::string("SEEK_SET"),
+            Value::string("SEEK_CUR"),
+            Value::string("SEEK_END"),
+            Value::string("DEFAULT_BUFFER_SIZE"),
+            Value::string("text_encoding"),
+            Value::string("IncrementalNewlineDecoder"),
+        ]),
         // Seek-whence constants.
         "SEEK_SET" => Value::int(0),
         "SEEK_CUR" => Value::int(1),

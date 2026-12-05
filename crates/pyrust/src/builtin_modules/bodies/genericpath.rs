@@ -24,8 +24,6 @@ pyrust_module! {
                 "isdir",
                 "isfile",
                 "islink",
-                "isjunction",
-                "isdevdrive",
                 "samefile",
                 "sameopenfile",
                 "samestat",
@@ -58,14 +56,6 @@ pyrust_module! {
 
     fn islink(path: PyValueRef<'_>) -> Result<Value> {
         ops::islink(_interp, path.0)
-    }
-
-    fn isjunction(path: PyValueRef<'_>) -> Result<Value> {
-        ops::generic_isjunction(_interp, path.0)
-    }
-
-    fn isdevdrive(path: PyValueRef<'_>) -> Result<Value> {
-        ops::generic_isdevdrive(_interp, path.0)
     }
 
     fn getsize(filename: PyValueRef<'_>) -> Result<Value> {

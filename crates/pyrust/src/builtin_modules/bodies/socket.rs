@@ -362,7 +362,9 @@ pub(crate) fn post_load_init(
         // `if hasattr(_socket.socket, "share")`.
         all.push("fromshare".to_string());
     }
-    all.push("socketpair".to_string());
+    if !all.iter().any(|name| name == "socketpair") {
+        all.push("socketpair".to_string());
+    }
 
     {
         let mut m = module.borrow_mut();

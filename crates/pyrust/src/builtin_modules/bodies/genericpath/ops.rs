@@ -236,12 +236,6 @@ pub(crate) fn generic_isjunction(interp: &mut Interpreter, path: &Value) -> Resu
     Ok(Value::bool_(false))
 }
 
-/// Generic `isdevdrive`: validates `os.fspath` and returns `False`.
-pub(crate) fn generic_isdevdrive(interp: &mut Interpreter, path: &Value) -> Result<Value> {
-    let _ = fspath_resolve(interp, path)?;
-    Ok(Value::bool_(false))
-}
-
 pub(crate) fn getsize(interp: &mut Interpreter, path: &Value) -> Result<Value> {
     let target = resolve_stat_target(interp, path)?;
     let meta = stat_metadata_for_target(&target).map_err(|e| match &target {

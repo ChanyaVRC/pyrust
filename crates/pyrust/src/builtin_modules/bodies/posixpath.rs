@@ -67,7 +67,6 @@ pyrust_module! {
                 "relpath",
                 "commonpath",
                 "isjunction",
-                "isdevdrive",
             ]
             .into_iter()
             .map(Value::string)
@@ -117,10 +116,6 @@ pyrust_module! {
 
     fn isjunction(path: PyValueRef<'_>) -> Result<Value> {
         gp::generic_isjunction(_interp, path.0)
-    }
-
-    fn isdevdrive(path: PyValueRef<'_>) -> Result<Value> {
-        gp::generic_isdevdrive(_interp, path.0)
     }
 
     fn lexists(path: PyValueRef<'_>) -> Result<Value> {
