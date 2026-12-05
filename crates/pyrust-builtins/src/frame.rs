@@ -13,7 +13,7 @@
 
 use std::any::Any;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, Value, builtin_ops_is};
+use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, Value, builtin_ops_is};
 
 /// Backing state for a `frame` object.
 pub struct FrameState {
@@ -116,6 +116,22 @@ impl BuiltinTypeOps for FrameOps {
             "f_trace_opcodes" => Some(Value::bool_(s.trace_opcodes)),
             _ => None,
         }
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<FrameState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&s.code);
+        visitor.value(&s.back);
+        visitor.value(&s.globals);
+        visitor.value(&s.locals);
+        visitor.value(&s.builtins);
+        visitor.value(&s.trace);
+        GcTraverse::Complete
     }
 
     fn has_method(&self, name: &str) -> bool {

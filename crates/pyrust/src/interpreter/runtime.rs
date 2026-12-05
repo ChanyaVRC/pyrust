@@ -478,7 +478,7 @@ mod execution {
 }
 pub(crate) use execution::{
     AnextAwaitable, AsyncGenASend, CoroStep, ExcSavedState, GenDriveFrame, GeneratorFrame, RegsBuf,
-    TrampFrame,
+    TrampFrame, generator_state_gc_hooks,
 };
 use execution::{GenDriving, vm_read};
 

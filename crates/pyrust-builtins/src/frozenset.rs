@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, FrozenSetKey, PyError, PyKey, PySet, Result, Value, ValueKind,
-    key_repr,
+    BuiltinState, BuiltinTypeOps, FrozenSetKey, GcTraverse, GcVisitor, PyError, PyKey, PySet,
+    Result, Value, ValueKind, key_repr,
 };
 
 use crate::method_signature::{KeywordPolicy, PositionalArity};
@@ -94,6 +94,17 @@ impl BuiltinTypeOps for FrozenSetOps {
 
     fn canonical_class_tag(&self) -> Option<pyrust_core::CanonicalClassTag> {
         Some(pyrust_core::CanonicalClassTag::Frozenset)
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<FrozenSetState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.frozenset_key(&s.key);
+        GcTraverse::Complete
     }
 
     fn repr(&self, state: &BuiltinState) -> String {

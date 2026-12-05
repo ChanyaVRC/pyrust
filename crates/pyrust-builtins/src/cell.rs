@@ -8,7 +8,10 @@
 
 use std::any::Any;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, CellSlot, PyError, Result, Value, ValueKind};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, CellSlot, GcTraverse, GcVisitor, PyError, Result, Value,
+    ValueKind,
+};
 
 pub struct CellState {
     /// Live shared cell backing this closure variable.
@@ -102,6 +105,17 @@ impl BuiltinTypeOps for CellOps {
             "AttributeError",
             format!("'cell' object has no attribute '{name}'"),
         ))
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<CellState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.cell(&s.slot);
+        GcTraverse::Complete
     }
 }
 

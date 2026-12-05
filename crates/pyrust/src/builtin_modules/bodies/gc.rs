@@ -3,11 +3,18 @@
 //
 // Reference: <https://docs.python.org/3.12/library/gc.html>
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, CellSlot, EnvRef, FrozenSetKey, GcEdgeSink, GcVisitor,
+    GeneratorCell, PyClass, PyInstance, PyModule, SetInner, UserFunction,
+    gc_traverse_value_referents,
+};
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::macros::native_state::is_any_native_state_ops;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyIndex, PyValue};
 use crate::interpreter::{ExpandedCallArg, Interpreter, key_to_value, object_class_singleton};
@@ -75,115 +82,174 @@ fn is_tracked_value(value: &Value) -> bool {
             pyrust_builtins::frozenset::as_items(value).is_some()
                 || pyrust_builtins::frame::is_frame(value)
                 || pyrust_builtins::code::is_code(value)
+                || pyrust_builtins::cell::is_cell(value)
+                || pyrust_builtins::traceback::is_traceback(value)
+                || pyrust_builtins::property::property_partial_slot(value).is_some()
+                || pyrust_builtins::mapping_proxy::is_mapping_proxy(value)
+                || pyrust_builtins::classmethod::is_static_method_any(value)
+                || pyrust_builtins::classmethod::is_class_method_any(value)
+                || pyrust_builtins::classmethod::as_bound_method_any(value).is_some()
+                || pyrust_builtins::classmethod::as_class_bound_any(value).is_some()
         }
     }
 }
 
-/// Collect the direct Python referents of `value` into `out`.
+/// Sink that materialises Python-visible direct referents from [`GcVisitor`].
+struct ReferentSink<'a> {
+    out: &'a mut Vec<Value>,
+    /// When the traversed root is itself a Python `cell` object, expand its
+    /// `CellSlot` directly into `cell_contents` rather than re-wrapping the
+    /// cell object.
+    unwrap_cell_direct: bool,
+}
+
+impl GcEdgeSink for ReferentSink<'_> {
+    fn include_internal_caches(&self) -> bool {
+        false
+    }
+
+    fn visit_value(&mut self, value: &Value) {
+        if value.is_unset() {
+            return;
+        }
+        if let ValueKind::BuiltinObject { ops, state } = value.kind()
+            && is_any_native_state_ops(ops)
+        {
+            let mut visitor = GcVisitor::new(self);
+            let _ = ops.gc_traverse(state, &mut visitor);
+            return;
+        }
+        self.out.push(value.clone());
+    }
+
+    fn visit_key(&mut self, key: &PyKey) {
+        self.out.push(key_to_value(key.clone()));
+    }
+
+    fn visit_dict(&mut self, rc: &Rc<RefCell<PyDict>>) {
+        self.out.push(Value::dict_shared(Rc::clone(rc)));
+    }
+
+    fn visit_set(&mut self, rc: &Rc<SetInner>) {
+        self.out.push(Value::set_shared(Rc::clone(rc)));
+    }
+
+    fn visit_instance(&mut self, rc: &Rc<RefCell<PyInstance>>) {
+        self.out.push(Value::py_instance(Rc::clone(rc)));
+    }
+
+    fn visit_class(&mut self, rc: &Rc<RefCell<PyClass>>) {
+        self.out.push(Value::py_class(Rc::clone(rc)));
+    }
+
+    fn visit_function(&mut self, rc: &Rc<UserFunction>) {
+        self.out.push(Value::user_function(Rc::clone(rc)));
+    }
+
+    fn visit_generator(&mut self, rc: &Rc<GeneratorCell>) {
+        self.out.push(Value::generator_shared(Rc::clone(rc)));
+    }
+
+    fn visit_module(&mut self, rc: &Rc<RefCell<PyModule>>) {
+        self.out.push(Value::py_module(Rc::clone(rc)));
+    }
+
+    fn visit_env(&mut self, rc: &EnvRef) {
+        if let Ok(env) = rc.try_borrow()
+            && let Some(globals) = env.namespace_explicit_globals()
+        {
+            self.visit_value(&globals);
+        }
+    }
+
+    fn visit_cell(&mut self, cell: &CellSlot) {
+        if self.unwrap_cell_direct {
+            if let Some(val) = cell.get() {
+                self.visit_value(&val);
+            }
+        } else {
+            self.out.push(pyrust_builtins::cell::cell(cell.clone()));
+        }
+    }
+
+    fn visit_value_box(&mut self, rc: &Rc<RefCell<Value>>) {
+        if let Ok(val) = rc.try_borrow() {
+            self.visit_value(&val);
+        }
+    }
+
+    fn visit_once_value_box(&mut self, rc: &Rc<OnceCell<Value>>) {
+        if let Some(val) = rc.get() {
+            self.visit_value(val);
+        }
+    }
+
+    fn visit_frozenset_key(&mut self, rc: &Rc<FrozenSetKey>) {
+        for key in rc.items().iter() {
+            self.visit_key(key);
+        }
+    }
+
+    fn visit_builtin_state(&mut self, ops: &'static dyn BuiltinTypeOps, rc: &BuiltinState) {
+        if is_any_native_state_ops(ops) {
+            let mut visitor = GcVisitor::new(self);
+            let _ = ops.gc_traverse(rc, &mut visitor);
+        } else {
+            self.out
+                .push(Value::builtin_object_shared(ops, Rc::clone(rc)));
+        }
+    }
+}
+
+/// Collect the direct Python referents of `value` into `out` via [`GcVisitor`].
 fn collect_direct_referents(value: &Value, out: &mut Vec<Value>) {
+    if let ValueKind::PyModule(m) = value.kind() {
+        // The live dict is handed to Python code here, so it must list
+        // every attribute, including the still-deferred ones.
+        let exposed = m
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut module| module.exposed_live_namespace());
+        let Ok(b) = m.try_borrow() else {
+            return;
+        };
+        if let Some(live_dict) = exposed.or_else(|| b.live_namespace()) {
+            out.push(live_dict);
+        } else {
+            // `attrs_snapshot` also yields deferred (not yet materialized)
+            // attributes such as lazily-built `builtins` classes.
+            for (_, v) in b.attrs_snapshot() {
+                out.push(v);
+            }
+        }
+        return;
+    }
+
+    let unwrap_cell_direct = pyrust_builtins::cell::is_cell(value);
+    let mut sink = ReferentSink {
+        out,
+        unwrap_cell_direct,
+    };
+    let mut visitor = GcVisitor::new(&mut sink);
+    let _ = gc_traverse_value_referents(value, &mut visitor);
+}
+
+/// Return `true` when `value` has already been finalized under PEP 442.
+fn is_finalized_value(value: &Value) -> bool {
     match value.kind() {
-        ValueKind::List(items) => {
-            for item in items.iter().rev() {
-                out.push(item.clone());
-            }
-        }
-        ValueKind::Tuple(items) => {
-            for item in items.iter().rev() {
-                out.push(item.clone());
-            }
-        }
-        ValueKind::Dict(dict) => {
-            for (k, v) in dict.iter() {
-                out.push(v.clone());
-                out.push(key_to_value(k.clone()));
-            }
-        }
-        ValueKind::Set(set) => {
-            for k in set.iter() {
-                out.push(key_to_value(k.clone()));
-            }
-        }
-        ValueKind::PyInstance(inst) => {
-            let b = inst.borrow();
-            out.push(Value::py_class(Rc::clone(&b.class)));
-            if let Some(live_dict) = b.attrs.dict_ref() {
-                out.push(live_dict.clone());
-            } else {
-                for (_, v) in b.attrs.items_snapshot() {
-                    out.push(v);
-                }
-            }
-            if let Some(bd) = b.attrs.builtin_data() {
-                out.push(bd.clone());
-            }
-        }
-        ValueKind::PyClass(cls) => {
-            let b = cls.borrow();
-            if let Some(ref base) = b.base {
-                out.push(Value::py_class(Rc::clone(base)));
-            }
-            for extra in &b.extra_bases {
-                out.push(Value::py_class(Rc::clone(extra)));
-            }
-            for (_, v) in &b.attrs {
-                out.push(v.clone());
-            }
-        }
-        ValueKind::PyModule(m) => {
-            // The live dict is handed to Python code here, so it must list
-            // every attribute, including the still-deferred ones.
-            let exposed = m
-                .try_borrow_mut()
-                .ok()
-                .and_then(|mut module| module.exposed_live_namespace());
-            let b = m.borrow();
-            if let Some(live_dict) = exposed.or_else(|| b.live_namespace()) {
-                out.push(live_dict);
-            } else {
-                // `attrs_snapshot` also yields deferred (not yet materialized)
-                // attributes such as lazily-built `builtins` classes.
-                for (_, v) in b.attrs_snapshot() {
-                    out.push(v);
-                }
-            }
-        }
-        ValueKind::UserFunction(f) => {
-            let defs = f.defaults_value();
-            if !defs.is_none() {
-                out.push(defs);
-            }
-            let kwdefs = f.kwdefaults_value();
-            if !kwdefs.is_none() {
-                out.push(kwdefs);
-            }
-        }
-        ValueKind::BoundMethod { function, receiver } => {
-            out.push(Value::user_function(Rc::clone(function)));
-            out.push(Value::py_instance(Rc::clone(receiver)));
-        }
-        ValueKind::ClassBoundMethod { function, class } => {
-            out.push(Value::user_function(Rc::clone(function)));
-            out.push(Value::py_class(Rc::clone(class)));
-        }
-        ValueKind::SuperProxy { class, instance } => {
-            out.push(Value::py_class(Rc::clone(class)));
-            out.push(Value::py_instance(Rc::clone(instance)));
-        }
-        ValueKind::SuperProxyClass { class, obj_class } => {
-            out.push(Value::py_class(Rc::clone(class)));
-            out.push(Value::py_class(Rc::clone(obj_class)));
-        }
-        ValueKind::SuperProxyUnbound { class } => {
-            out.push(Value::py_class(Rc::clone(class)));
-        }
-        ValueKind::BuiltinObject { .. } => {
-            if let Some(items) = pyrust_builtins::frozenset::as_items(value) {
-                for k in items.iter() {
-                    out.push(key_to_value(k.clone()));
-                }
-            }
-        }
-        _ => {}
+        ValueKind::PyInstance(inst) => inst
+            .try_borrow()
+            .is_ok_and(|instance| instance.attrs.is_finalized()),
+        ValueKind::Generator(cell) => cell
+            .try_borrow()
+            .ok()
+            .and_then(|state| {
+                state
+                    .downcast_ref::<crate::interpreter::GeneratorFrame>()
+                    .map(|frame| frame.finalized)
+            })
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -494,8 +560,8 @@ pyrust_module! {
         Ok(Value::bool_(is_tracked_value(&obj.0)))
     }
 
-    fn is_finalized(#[positional_only] _obj: PyValue) -> Result<Value> {
-        Ok(Value::bool_(false))
+    fn is_finalized(#[positional_only] obj: PyValue) -> Result<Value> {
+        Ok(Value::bool_(is_finalized_value(&obj.0)))
     }
 
     fn freeze() -> Result<Value> {

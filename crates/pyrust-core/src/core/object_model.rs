@@ -25,6 +25,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use crate::cycle_guards::{EqGuard, ReprGuard};
 use crate::environment::{EnvRef, Environment, NameSet};
 use crate::errors::{PyError, Result};
+use crate::gc_traverse::{GcNodeRef, GcTraverse, GcVisitor};
 use crate::numeric_ops::bigint_float_eq;
 use crate::object_identity::{ObjectIdentity, next_obj_id};
 use crate::pool::{
@@ -51,6 +52,7 @@ include!("value_access.rs");
 include!("value_containers.rs");
 include!("value_conversion.rs");
 include!("value_lifecycle.rs");
+include!("gc_edges.rs");
 include!("value_equality.rs");
 include!("value_helpers.rs");
 include!("weak_value_cache.rs");

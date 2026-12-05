@@ -291,6 +291,24 @@ pub trait BuiltinTypeOps: Any {
     fn is_internal_storage(&self) -> bool {
         false
     }
+
+    /// Report every strong edge owned by `state` to `visitor`, one call per
+    /// owned strong count.
+    ///
+    /// Conservative by default: unmigrated built-in types return
+    /// [`GcTraverse::Opaque`], which tells the cyclic garbage collector to
+    /// treat them as externally reachable.
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let _ = (state, visitor);
+        GcTraverse::Opaque
+    }
+
+    /// Clear strong references owned by `state` when breaking a reference cycle
+    /// (`tp_clear` equivalent). No-op by default so unmigrated built-ins remain
+    /// fail-safe.
+    fn gc_clear(&self, state: &BuiltinState) {
+        let _ = state;
+    }
 }
 
 /// Return whether a type-erased built-in operations table has concrete type

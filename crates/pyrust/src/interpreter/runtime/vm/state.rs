@@ -858,3 +858,98 @@ pub(crate) enum CoroStep {
     /// Coroutine completed, returning this value.
     Returned(Value),
 }
+
+/// Report every strong GC edge owned by a type-erased [`GeneratorCell`]
+/// execution payload (`GeneratorFrame`, `AsyncGenASend`, `AnextAwaitable`).
+///
+/// Running frames (`GenDriving`) and unmigrated built-in iterator payloads
+/// return [`pyrust_core::GcTraverse::Opaque`] so they stay conservatively
+/// reachable.
+pub(crate) fn generator_state_gc_traverse(
+    state: &dyn std::any::Any,
+    visitor: &mut pyrust_core::GcVisitor<'_>,
+) -> pyrust_core::GcTraverse {
+    if let Some(frame) = state.downcast_ref::<GeneratorFrame>() {
+        let mut outcome = pyrust_core::GcTraverse::Complete;
+        for reg in &frame.regs {
+            if !reg.is_unset() {
+                visitor.value(reg);
+            }
+        }
+        for cell in &frame.cells {
+            visitor.cell(cell);
+        }
+        for iter_state in frame.iters.iter().flatten() {
+            outcome = outcome.combine(iter_state.gc_traverse(visitor));
+        }
+        if let Some(ret) = &frame.last_return_value {
+            visitor.value(ret);
+        }
+        visitor.function(&frame.function);
+        match frame.cold.try_borrow() {
+            Ok(cold_opt) => {
+                if let Some(cold) = cold_opt.as_deref() {
+                    visitor.values(cold.handled_exc_slice.iter());
+                    if let Some(active) = &cold.active_exception {
+                        visitor.value(active);
+                    }
+                    for saved in &cold.exc_saved_active_slice {
+                        if let Some(prev) = &saved.prev_active {
+                            visitor.value(prev);
+                        }
+                    }
+                    if let Some(fin) = &cold.asyncgen_finalizer {
+                        visitor.value(fin);
+                    }
+                    if let Some(cache) = cold.frame_cache.as_deref() {
+                        if let Some(traced) = &cache.traced_frame {
+                            visitor.value(traced);
+                        }
+                        if let Some(locals) = &cache.persistent_function_locals {
+                            visitor.dict(locals);
+                        }
+                        for key in &cache.function_local_names {
+                            visitor.key(key);
+                        }
+                        if let Some(pending) = &cache.pending_catch_locals {
+                            visitor.once_value_box(pending);
+                        }
+                        if let Some(spare) = &cache.spare_deferred_traceback {
+                            visitor.value(spare);
+                        }
+                    }
+                }
+            }
+            Err(_) => outcome = pyrust_core::GcTraverse::Opaque,
+        }
+        return outcome;
+    }
+    if state.is::<GenDriving>() {
+        return pyrust_core::GcTraverse::Opaque;
+    }
+    if let Some(asend) = state.downcast_ref::<AsyncGenASend>() {
+        visitor.generator(&asend.agen);
+        if let Some(val) = &asend.send_value {
+            visitor.value(val);
+        }
+        return if asend.throw_exc.is_some() {
+            pyrust_core::GcTraverse::Opaque
+        } else {
+            pyrust_core::GcTraverse::Complete
+        };
+    }
+    if let Some(anext) = state.downcast_ref::<AnextAwaitable>() {
+        visitor.value(&anext.wrapped);
+        visitor.value(&anext.default_value);
+        return pyrust_core::GcTraverse::Complete;
+    }
+    pyrust_core::GcTraverse::Opaque
+}
+
+/// Clear hook placeholder for [`GeneratorCell`] payloads (implemented in U14c).
+pub(crate) fn generator_state_gc_clear(_state: &mut dyn std::any::Any) {}
+
+/// Bundle `(traverse, clear)` hooks for [`pyrust_core::install_generator_gc_hooks`].
+pub(crate) fn generator_state_gc_hooks() -> pyrust_core::GeneratorGcHooks {
+    (generator_state_gc_traverse, generator_state_gc_clear)
+}

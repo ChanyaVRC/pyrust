@@ -18,6 +18,7 @@ use std::rc::{Rc, Weak};
 use indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxBuildHasher;
 
+use crate::gc_traverse::{GcTraverse, GcVisitor};
 use crate::object_model::{ModuleMutationState, PyClass, PyDict, StrKey, Value};
 
 // Include order preserves the original declaration order and private access

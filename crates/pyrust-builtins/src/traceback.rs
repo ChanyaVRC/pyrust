@@ -14,7 +14,7 @@
 
 use std::any::Any;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, Value, builtin_ops_is};
+use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, Value, builtin_ops_is};
 
 pub const TYPE_NAME: &str = "traceback";
 pub const TRACEBACK_OPS: &TracebackOps = &TracebackOps;
@@ -63,6 +63,18 @@ impl BuiltinTypeOps for TracebackOps {
             "tb_lasti" => Some(Value::int(s.lasti)),
             _ => None,
         }
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<TracebackState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&s.frame);
+        visitor.value(&s.next);
+        GcTraverse::Complete
     }
 }
 

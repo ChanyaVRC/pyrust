@@ -8,7 +8,9 @@ use std::any::Any;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
-use pyrust_core::{BuiltinState, BuiltinTypeOps, Result, Value, ValueKind, builtin_ops_is};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, Result, Value, ValueKind, builtin_ops_is,
+};
 
 /// Property descriptor state.  Each slot is either a callable `Value` or
 /// `Value::none()` (meaning "not set").
@@ -93,6 +95,30 @@ impl BuiltinTypeOps for PropertyOps {
             .ok_or_else(|| pyrust_core::PyError::runtime("invalid property state".to_string()))?;
         property.name = Some(args[1].clone());
         Ok(Value::none())
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<PropertyState>() else {
+            return GcTraverse::Opaque;
+        };
+        let mut outcome = GcTraverse::Complete;
+        for slot in [&s.fget, &s.fset, &s.fdel] {
+            if Rc::strong_count(slot) == 1 {
+                visitor.value(slot);
+            } else {
+                outcome = GcTraverse::Opaque;
+            }
+        }
+        if let Some(name) = &s.name {
+            visitor.value(name);
+        }
+        if let Some(doc) = &s.doc {
+            visitor.value(doc);
+        }
+        outcome
     }
 }
 
@@ -310,6 +336,17 @@ impl BuiltinTypeOps for PropertyMethodOps {
 
     fn truthy(&self, _state: &BuiltinState) -> bool {
         true
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<PropertyMethodState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.value(&s.prop);
+        GcTraverse::Complete
     }
 }
 

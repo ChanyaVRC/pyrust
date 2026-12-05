@@ -14,6 +14,7 @@ re-exports the stable API that downstream crates already consume.
 | `string_interning` | Bounded constant-string interning |
 | `cycle_guards` | Generic thread-local RAII recursion guards for repr/equality |
 | `pool` | Thread-local bounded fixed-size slab free lists (`POOL_B`, `POOL_OPAQUE`) |
+| `gc_traverse` | Conservative-by-default GC edge traversal protocol (`GcVisitor`, `GcTraverse`, `GcEdgeSink`) and generator hooks |
 | `object_model` | The mutually recursive `Value` representation, keys, containers, functions, and classes |
 
 The value representation remains cohesive on purpose. Its fragments share

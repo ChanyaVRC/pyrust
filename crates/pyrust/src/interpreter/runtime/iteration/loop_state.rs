@@ -182,6 +182,95 @@ pub(crate) enum IterState {
     DictViewGuarded(Box<DictViewGuardedState>),
 }
 
+impl IterState {
+    /// Report every strong GC edge owned by this loop iterator slot.
+    pub(crate) fn gc_traverse(
+        &self,
+        visitor: &mut pyrust_core::GcVisitor<'_>,
+    ) -> pyrust_core::GcTraverse {
+        match self {
+            IterState::Materialized(items, _) => {
+                visitor.values(items.iter());
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::Range { .. }
+            | IterState::BigRange(_)
+            | IterState::BytearrayIndexed { .. } => pyrust_core::GcTraverse::Complete,
+            IterState::ValueIndexed { value, .. }
+            | IterState::StrAsciiIndexed { value, .. }
+            | IterState::BytesIndexed { value, .. }
+            | IterState::StrCodepointIndexed { value, .. }
+            | IterState::UserDefined(value) => {
+                visitor.value(value);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::NativeElementFrame(cell) | IterState::RangeCell(cell) => {
+                visitor.generator(cell);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::EnumerateElements(cursor) => {
+                visitor.generator(&cursor.enumerate);
+                match &cursor.inner {
+                    EnumerateInnerCursor::Frame(cell) | EnumerateInnerCursor::Range(cell) => {
+                        visitor.generator(cell);
+                    }
+                }
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::ZipPair(cursor) => {
+                visitor.generator(&cursor.zip);
+                visitor.generator(&cursor.first);
+                visitor.generator(&cursor.second);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::MaterializedGuarded(state) => {
+                visitor.values(state.items.iter());
+                visitor.value(&state.container);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::LiveKeysGuarded(bx) => {
+                let state = bx.state();
+                visitor.value(&state.container);
+                let cursor = &state.cursor;
+                for key in &cursor.yielded {
+                    visitor.key(key);
+                }
+                if let Some(snapshot) = &cursor.snapshot {
+                    for key in snapshot {
+                        visitor.key(key);
+                    }
+                }
+                if let Some(frozen) = &cursor.frozen_keys {
+                    visitor.values(frozen.iter());
+                }
+                if let Some(backing) = &cursor.backing {
+                    visitor.dict(backing);
+                }
+                if let Some(seen) = &cursor.seen {
+                    for key in seen.iter() {
+                        visitor.key(key);
+                    }
+                }
+                if let Some(last_key) = &cursor.last_key {
+                    visitor.key(last_key);
+                }
+                if cursor.pre_mutation_watch.is_some() {
+                    pyrust_core::GcTraverse::Opaque
+                } else {
+                    pyrust_core::GcTraverse::Complete
+                }
+            }
+            IterState::DictViewGuarded(state) => {
+                for key in &state.keys {
+                    visitor.key(key);
+                }
+                visitor.value(&state.container);
+                pyrust_core::GcTraverse::Complete
+            }
+        }
+    }
+}
+
 impl Interpreter {
     /// Build the state consumed by the VM's `ForIter` instruction.
     ///
