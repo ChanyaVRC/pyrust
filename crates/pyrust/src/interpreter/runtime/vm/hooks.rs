@@ -18,12 +18,55 @@ pub(crate) const VM_HOOK_FINALIZER: u8 = 1 << 5;
 /// Some class defines `__del__`: poll the finalizer queue at frame exit.
 /// Unlike every other bit this one does not divert the VM loop.
 pub(crate) const VM_HOOK_FINALIZER_ARMED: u8 = 1 << 6;
+/// A `sys.monitoring` (PEP 669) tool has an event enabled (issue #3859).
+pub(crate) const VM_HOOK_MONITOR: u8 = 1 << 7;
+/// The hooks that observe Python frame entry and exit (`sys.settrace`,
+/// `sys.setprofile`, `sys.monitoring`). While one is armed, calls and
+/// generator steps leave the trampolines for the hooked native paths. One
+/// constant mask, so the hot gates test the same single byte as before.
+pub(crate) const VM_HOOK_FRAME_EVENTS: u8 = VM_HOOK_TRACE | VM_HOOK_PROFILE | VM_HOOK_MONITOR;
 /// The bits that make the VM loop call `vm_dispatch_step_hooks`.
 pub(crate) const VM_HOOK_STEP_MASK: u8 = !VM_HOOK_FINALIZER_ARMED;
 /// The step bits that need the cold dispatcher on every instruction. `weakref` and
 /// `__del__` alone only need it at their safepoints (issue #3380).
 pub(crate) const VM_HOOK_EVERY_STEP_MASK: u8 =
     VM_HOOK_STEP_MASK & !(VM_HOOK_WEAKREF | VM_HOOK_FINALIZER);
+
+/// How a Python frame is entered, for the frame-entry hooks (issue #3859).
+#[derive(Clone, Copy)]
+pub(crate) enum FrameEntryKind {
+    /// A new activation: `'call'` / `PY_START`.
+    Start,
+    /// A generator or coroutine resumed after its suspension at `pc`:
+    /// `'call'` / `PY_RESUME`.
+    Resume(usize),
+    /// An exception thrown into a generator suspended at `pc`: `'call'`; the
+    /// caller reports `PY_THROW` itself (see `vm_monitor_throw`), since that
+    /// event's callback can replace the thrown exception.
+    Throw,
+}
+
+/// How a Python frame is left, for the frame-exit hooks (issue #3859).
+#[derive(Clone, Copy)]
+pub(crate) enum FrameExitKind<'a> {
+    /// `return` (or falling off the end): `'return'` / `PY_RETURN`.
+    Return(&'a Value),
+    /// A generator or coroutine suspended: `'return'` / `PY_YIELD`.
+    Yield(&'a Value),
+    /// An exception escaped: `'return'` with `None` / `PY_UNWIND`.
+    Unwind(&'a PyError),
+}
+
+impl<'a> FrameExitKind<'a> {
+    /// The value a trace or profile function sees for this exit.
+    #[inline]
+    fn trace_value(self) -> Option<&'a Value> {
+        match self {
+            Self::Return(value) | Self::Yield(value) => Some(value),
+            Self::Unwind(_) => None,
+        }
+    }
+}
 
 /// Classification of how a single instruction interacts with a candidate
 /// temporary register `target_reg`.
@@ -850,7 +893,9 @@ impl Interpreter {
     pub(crate) fn sync_vm_hooks_flags(&mut self) {
         let mut flags = 0u8;
         let had_safepoint = self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0;
+        let mut tracing_in_progress = false;
         self.features().sys_with(|state| {
+            tracing_in_progress = state.tracing_in_progress;
             if !state.tracing_in_progress {
                 if !state.trace_func.is_none() {
                     flags |= VM_HOOK_TRACE;
@@ -860,6 +905,11 @@ impl Interpreter {
                 }
             }
         });
+        // CPython's `tstate->tracing` silences `sys.monitoring` callbacks and
+        // trace / profile functions alike while any of them runs.
+        if !tracing_in_progress && self.features().monitoring_active() {
+            flags |= VM_HOOK_MONITOR;
+        }
         if pyrust_core::has_live_weakrefs() || pyrust_core::has_pending_weakref_callbacks() {
             flags |= VM_HOOK_WEAKREF;
         }
@@ -1183,6 +1233,9 @@ impl Interpreter {
                 self.vm_emit_line_trace(cur_line, trace_pc, back_edge)?;
             }
         }
+        if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+            self.vm_monitor_step(code, pc, regs_ptr, regs_len, iters)?;
+        }
         if self.vm_hooks_flags & VM_HOOK_TRACEMALLOC != 0 {
             self.vm_tracemalloc_step(code, pc, regs_ptr, regs_len);
         }
@@ -1419,11 +1472,55 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Emit `'call'` trace and/or profile hooks on Python function or generator
-    /// frame entry.
+    /// Emit `'call'` trace and/or profile hooks and the `sys.monitoring`
+    /// `PY_START` event on Python function frame entry.
     #[cold]
     #[inline(never)]
     pub(crate) fn vm_hook_function_call(&mut self, code: &crate::bytecode::FnCode) -> Result<()> {
+        self.vm_hook_frame_entry(code, FrameEntryKind::Start)
+    }
+
+    /// Emit the frame-entry hooks of a function or generator frame: the
+    /// trace / profile `'call'` events (CPython's highest-priority tools), then
+    /// the `sys.monitoring` `PY_START` / `PY_RESUME` / `PY_THROW` event.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn vm_hook_frame_entry(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        entry: FrameEntryKind,
+    ) -> Result<()> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+            self.vm_hook_trace_profile_call(code)?;
+        }
+        if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+            self.vm_monitor_frame_entry(code, entry)?;
+        }
+        Ok(())
+    }
+
+    /// Emit the frame-exit hooks of a function or generator frame: the trace /
+    /// profile `'return'` events, then the `sys.monitoring` `PY_RETURN` /
+    /// `PY_YIELD` / `PY_UNWIND` event. An error replaces the frame's result.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn vm_hook_function_return(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        exit: FrameExitKind<'_>,
+    ) -> Result<()> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+            self.vm_hook_trace_profile_return(code, exit.trace_value())?;
+        }
+        if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+            self.vm_monitor_frame_exit(code, exit)?;
+        }
+        Ok(())
+    }
+
+    /// Emit `'call'` trace and/or profile hooks on Python function or generator
+    /// frame entry.
+    fn vm_hook_trace_profile_call(&mut self, code: &crate::bytecode::FnCode) -> Result<()> {
         if code.is_inlined_comp {
             return Ok(());
         }
@@ -1462,9 +1559,7 @@ impl Interpreter {
 
     /// Emit `'return'` trace and/or profile hooks on Python function or
     /// generator frame exit (`ret_val` is `None` when unwinding on exception).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn vm_hook_function_return(
+    fn vm_hook_trace_profile_return(
         &mut self,
         code: &crate::bytecode::FnCode,
         ret_val: Option<&Value>,
@@ -1527,7 +1622,7 @@ impl Interpreter {
         regs_slice: RegSlice,
         cells_slice: CellSlice,
     ) -> Result<Value> {
-        let call_hook_res = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        let call_hook_res = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             self.vm_hook_function_call(code)
         } else {
             Ok(())
@@ -1536,8 +1631,12 @@ impl Interpreter {
             Ok(()) => self.run_bytecode_with_cells(code, regs_slice, cells_slice),
             Err(e) => Err(e),
         };
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
-            match self.vm_hook_function_return(code, vm_result.as_ref().ok()) {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            let exit = match &vm_result {
+                Ok(value) => FrameExitKind::Return(value),
+                Err(err) => FrameExitKind::Unwind(err),
+            };
+            match self.vm_hook_function_return(code, exit) {
                 Ok(()) => vm_result,
                 Err(e) => Err(e),
             }

@@ -294,8 +294,13 @@ impl Interpreter {
         // held while the dispatch loop runs (issue #547, PR #646).
         let class_regs_slice =
             unsafe { RegSlice::from_raw(class_regs_ptr.as_ptr(), class_regs_len) };
-        let body_result =
-            self.run_bytecode_with_cells(class_code, class_regs_slice, class_cells_slice);
+        let body_result = if self.vm_hooks_flags & super::execution::VM_HOOK_MONITOR != 0 {
+            // `sys.monitoring` reports a class body like any other code
+            // object (issue #3859).
+            self.run_class_body_monitored(class_code, class_regs_slice, class_cells_slice)
+        } else {
+            self.run_bytecode_with_cells(class_code, class_regs_slice, class_cells_slice)
+        };
         if body_result.is_err() {
             let tb_lineno = match pyrust_core::get_current_vm_line() {
                 0 => None,

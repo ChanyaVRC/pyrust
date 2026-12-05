@@ -420,7 +420,7 @@ impl Interpreter {
         func: Rc<pyrust_core::UserFunction>,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<Rc<pyrust_core::UserFunction>>> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(TrampEnter::Fallback(func));
         }
         let Some((callee_code, base)) = vm_tramp_check_gate(
@@ -487,7 +487,7 @@ impl Interpreter {
         memo_key: Option<MemoKey>,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(TrampEnter::Fallback(()));
         }
         let ValueKind::UserFunction(f) = func_val.kind() else {
@@ -556,7 +556,7 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(TrampEnter::Fallback(()));
         }
         let Some((callee_code, base)) = vm_tramp_check_gate(
@@ -639,7 +639,7 @@ impl Interpreter {
         plan: &super::calls::PlainClassPlan,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(TrampEnter::Fallback(()));
         }
         // An allocation-only plan declines on its first test. A stale plan is
@@ -983,8 +983,7 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0
-            || f.defaults_override.borrow().is_some()
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || f.defaults_override.borrow().is_some()
         {
             return Ok(TrampEnter::Fallback(()));
         }
@@ -1409,9 +1408,7 @@ impl Interpreter {
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
         let pc = *st.pc;
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) == 0
-            && !st.regs[func as usize].is_unset()
-        {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 && !st.regs[func as usize].is_unset() {
             // Own the callee: entering the frame swaps out the caller's registers.
             let callee = st.regs[func as usize].clone();
             let npos_args = usize::from(total - nkw);
@@ -1480,7 +1477,7 @@ impl Interpreter {
             self.resolve_method_cached(st.regs, desc.obj, method, code, site_pc)
         });
         if let Some((f, recv)) = &resolved
-            && self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) == 0
+            && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
         {
             let npos_args = usize::from(desc.total - desc.nkw);
             match self.vm_tramp_try_kw_plan(
@@ -1889,7 +1886,7 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<NextCallOutcome> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(NextCallOutcome::Generic);
         }
         let base = func_reg as usize + 1;
@@ -1933,7 +1930,7 @@ impl Interpreter {
         arg: crate::bytecode::Reg,
         st: &mut UnwindState,
     ) -> Result<bool> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(false);
         }
         let Some(sent) = st.regs[arg as usize].as_some().cloned() else {

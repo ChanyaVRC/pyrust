@@ -225,6 +225,7 @@ fn install_materialized_frame_cache(
                 pending_catch_locals: None,
                 spare_deferred_traceback: None,
                 spare_lists_frames: std::cell::Cell::new(false),
+                monitor: None,
             }));
         }
     });
@@ -813,6 +814,7 @@ impl Interpreter {
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
                     spare_lists_frames: std::cell::Cell::new(false),
+                    monitor: None,
                 })
             });
             Rc::downgrade(&cache.live_token)
@@ -879,6 +881,7 @@ impl Interpreter {
                             pending_catch_locals: None,
                             spare_deferred_traceback: None,
                             spare_lists_frames: std::cell::Cell::new(false),
+                            monitor: None,
                         })
                     });
                     // Every traceback this activation still owes its locals
@@ -1208,6 +1211,7 @@ impl Interpreter {
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
                     spare_lists_frames: std::cell::Cell::new(false),
+                    monitor: None,
                 }));
             }
         });
@@ -1443,6 +1447,142 @@ impl Interpreter {
         self.build_frame_object_at_view_with_code(view_index, lineno, None)
     }
 
+    /// Run `update` on the `sys.monitoring` step state of the activation at
+    /// `view_index`, allocating its frame cache and state on first use
+    /// (issue #3859).
+    pub(crate) fn with_monitor_frame_state<R>(
+        &mut self,
+        view_index: usize,
+        update: impl FnOnce(&mut crate::interpreter::MonitorFrameState) -> R,
+    ) -> R {
+        with_frame_cache_mut(self, view_index, |slot| {
+            let cache = slot.get_or_insert_with(|| {
+                Box::new(VmFrameCache {
+                    object: None,
+                    traced_frame: None,
+                    trace_last_line: 0,
+                    trace_last_pc: 0,
+                    function_locals: None,
+                    persistent_function_locals: None,
+                    function_local_names: Vec::new(),
+                    live_token: Rc::new(()),
+                    pending_catch_locals: None,
+                    spare_deferred_traceback: None,
+                    spare_lists_frames: std::cell::Cell::new(false),
+                    monitor: None,
+                })
+            });
+            update(cache.monitor.get_or_insert_with(Box::default))
+        })
+    }
+
+    /// The code object `sys.monitoring` events of the activation at
+    /// `view_index` report: the function's `__code__`, or a synthesised
+    /// module / class-body code object for `code` (issue #3859).
+    pub(crate) fn monitor_view_code_object(
+        &self,
+        view_index: usize,
+        code: &crate::bytecode::FnCode,
+    ) -> Value {
+        let view = &self.vm_frame_views[view_index];
+        if let Some(function) = view.function() {
+            return self.build_code_object(function);
+        }
+        if let Some(gen_frame) = view.gen_frame() {
+            // SAFETY: `gen_frame` points to the heap-stable `GeneratorFrame`
+            // while this view is on `vm_frame_views`.
+            return self.build_code_object(&unsafe { gen_frame.as_ref() }.function);
+        }
+        self.synthesized_view_code_object(view_index, Some(code))
+    }
+
+    /// The code object of a module (`<module>`) or class body activation at
+    /// `view_index`, synthesised from its live `FnCode` when known.
+    fn synthesized_view_code_object(
+        &self,
+        view_index: usize,
+        active_code: Option<&crate::bytecode::FnCode>,
+    ) -> Value {
+        let view = &self.vm_frame_views[view_index];
+        let regs_ptr = view.regs_ptr.as_ptr();
+        let saved_code_ptr = self
+            .tramp_stack
+            .iter()
+            .rev()
+            .find(|frame| frame.saved_regs_ptr() == regs_ptr)
+            .map(|frame| frame.saved_code_ptr())
+            .or_else(|| {
+                self.gen_drive_stack
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.saved_regs_ptr() == regs_ptr)
+                    .map(|frame| frame.saved_code_ptr())
+            });
+        let (name, filename) = if view.kind() == FrameKind::Class
+            && let Some((class_name, filename)) = class_frame_identity(self, view)
+        {
+            (class_name.to_string(), filename.to_string())
+        } else {
+            // Script frame: synthesise a code object whose co_name
+            // matches CPython (`<module>` for module scope) and carry
+            // the running script's path into `co_filename` (#2438).
+            let filename = self
+                .cold
+                .script_filename
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            ("<module>".to_string(), filename)
+        };
+        if let Some(code_ptr) = active_code.map(std::ptr::from_ref).or(saved_code_ptr) {
+            // SAFETY: `code_ptr` points either to the active `FnCode`
+            // passed by the caller or at the suspended caller's live
+            // `FnCode` on `tramp_stack` / `gen_drive_stack`.
+            let fncode = unsafe { &*code_ptr };
+            let firstlineno = fncode.first_lineno as i64;
+            let (lines, positions) = build_code_lines_and_positions(fncode, firstlineno);
+            let linetable = code_obj::encode_linetable(&lines, firstlineno);
+            let co_filename = if !fncode.filename.is_empty() {
+                fncode.filename.to_string()
+            } else {
+                filename
+            };
+            code_obj::CodeBuild {
+                qualname: name.clone(),
+                name,
+                argcount: 0,
+                posonlyargcount: 0,
+                kwonlyargcount: 0,
+                nlocals: 0,
+                stacksize: fncode.num_regs as i64,
+                varnames: Vec::new(),
+                flags: 0,
+                filename: co_filename,
+                firstlineno,
+                consts: crate::bytecode::python_visible_consts(&fncode.consts)
+                    .cloned()
+                    .collect(),
+                names: fncode
+                    .names
+                    .iter()
+                    .map(|n| Value::string(n.as_str()))
+                    .collect(),
+                freevars: Vec::new(),
+                cellvars: Vec::new(),
+                code_bytes: Vec::new(),
+                linetable,
+                exceptiontable: Vec::new(),
+                lines,
+                positions,
+                raw_code: None,
+                exec_meta: None,
+            }
+            .build()
+        } else {
+            code_obj::code_with_loc(name, 0, Vec::new(), filename, 0)
+        }
+    }
+
     /// Build or reuse the Python frame object for `view_index`, optionally
     /// supplying the live `FnCode` when entering a script/`exec`/`eval` frame
     /// before it appears on `tramp_stack`.
@@ -1487,89 +1627,10 @@ impl Interpreter {
                 };
                 (self.build_code_object(&gen_frame.function), line)
             }
-            (None, None) => {
-                let regs_ptr = view.regs_ptr.as_ptr();
-                let saved_code_ptr = self
-                    .tramp_stack
-                    .iter()
-                    .rev()
-                    .find(|frame| frame.saved_regs_ptr() == regs_ptr)
-                    .map(|frame| frame.saved_code_ptr())
-                    .or_else(|| {
-                        self.gen_drive_stack
-                            .iter()
-                            .rev()
-                            .find(|frame| frame.saved_regs_ptr() == regs_ptr)
-                            .map(|frame| frame.saved_code_ptr())
-                    });
-                let (name, filename) = if view.kind() == FrameKind::Class
-                    && let Some((class_name, filename)) = class_frame_identity(self, view)
-                {
-                    (class_name.to_string(), filename.to_string())
-                } else {
-                    // Script frame: synthesise a code object whose co_name
-                    // matches CPython (`<module>` for module scope) and carry
-                    // the running script's path into `co_filename` (#2438).
-                    let filename = self
-                        .cold
-                        .script_filename
-                        .as_ref()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    ("<module>".to_string(), filename)
-                };
-                if let Some(code_ptr) = active_code.map(std::ptr::from_ref).or(saved_code_ptr) {
-                    // SAFETY: `code_ptr` points either to the active `FnCode`
-                    // passed by the caller or at the suspended caller's live
-                    // `FnCode` on `tramp_stack` / `gen_drive_stack`.
-                    let fncode = unsafe { &*code_ptr };
-                    let firstlineno = fncode.first_lineno as i64;
-                    let (lines, positions) = build_code_lines_and_positions(fncode, firstlineno);
-                    let linetable = code_obj::encode_linetable(&lines, firstlineno);
-                    let co_filename = if !fncode.filename.is_empty() {
-                        fncode.filename.to_string()
-                    } else {
-                        filename
-                    };
-                    let co = code_obj::CodeBuild {
-                        qualname: name.clone(),
-                        name,
-                        argcount: 0,
-                        posonlyargcount: 0,
-                        kwonlyargcount: 0,
-                        nlocals: 0,
-                        stacksize: fncode.num_regs as i64,
-                        varnames: Vec::new(),
-                        flags: 0,
-                        filename: co_filename,
-                        firstlineno,
-                        consts: crate::bytecode::python_visible_consts(&fncode.consts)
-                            .cloned()
-                            .collect(),
-                        names: fncode
-                            .names
-                            .iter()
-                            .map(|n| Value::string(n.as_str()))
-                            .collect(),
-                        freevars: Vec::new(),
-                        cellvars: Vec::new(),
-                        code_bytes: Vec::new(),
-                        linetable,
-                        exceptiontable: Vec::new(),
-                        lines,
-                        positions,
-                        raw_code: None,
-                        exec_meta: None,
-                    }
-                    .build();
-                    (co, lineno)
-                } else {
-                    (
-                        code_obj::code_with_loc(name, 0, Vec::new(), filename, 0),
-                        lineno,
-                    )
-                }
-            }
+            (None, None) => (
+                self.synthesized_view_code_object(view_index, active_code),
+                lineno,
+            ),
         };
 
         let env = view
@@ -1752,6 +1813,7 @@ impl Interpreter {
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
                     spare_lists_frames: std::cell::Cell::new(false),
+                    monitor: None,
                 }));
             }
         });

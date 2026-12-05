@@ -530,7 +530,7 @@ impl Interpreter {
                         code,
                         &regs,
                         &iters,
-                        self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0,
+                        self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0,
                     ) {
                         pc = jump_pc!(offset);
                     }
@@ -552,7 +552,7 @@ impl Interpreter {
                 }
                 Insn::CallInlineBinOp(desc_idx, skip) => {
                     let desc = code.descs[*desc_idx as usize].as_call_inline_binop();
-                    if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) == 0
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
                         && self.exec_call_inline_binop(
                             &mut regs,
                             code,
@@ -1059,8 +1059,7 @@ impl Interpreter {
                             match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
                                 LoopFastOutcome::Advanced => {
                                     if value_passes_int_guard(&regs[*dst as usize])
-                                        && self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE)
-                                            == 0
+                                        && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
                                     {
                                         pc += 1;
                                     }

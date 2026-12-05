@@ -54,7 +54,7 @@ impl Interpreter {
             }
             _ => false,
         };
-        if !is_builtin_super || self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if !is_builtin_super || self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return None;
         }
         // One cache borrow covers the whole hit path. Nothing below runs

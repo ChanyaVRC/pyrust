@@ -115,6 +115,13 @@ impl Interpreter {
             && let Some(exc) = inject_exc
         {
             frame.done = true;
+            if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+                // CPython still enters the frame to raise the exception there:
+                // `PY_THROW`, `RAISE` and `PY_UNWIND` report it (issue #3859).
+                let code = Rc::clone(&frame.code);
+                let function = Rc::clone(&frame.function);
+                return Err(self.vm_monitor_unstarted_throw(&code, &function, exc));
+            }
             return Err(exc);
         }
 
@@ -225,8 +232,24 @@ impl Interpreter {
         if inject_exc.is_some() && frame.pc != 0 {
             pyrust_core::set_current_vm_line(frame.code.line_at(frame.suspended_pc as usize));
         }
-        let call_hook_res = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
-            self.vm_hook_function_call(&frame.code)
+        let mut inject_exc = inject_exc;
+        let call_hook_res = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            let entry = match &inject_exc {
+                _ if frame.pc == 0 => FrameEntryKind::Start,
+                Some(_) => FrameEntryKind::Throw,
+                None => FrameEntryKind::Resume(frame.suspended_pc as usize),
+            };
+            let res = self.vm_hook_frame_entry(&frame.code, entry);
+            // `sys.monitoring` `PY_THROW`: its callback may replace the
+            // exception the body is about to receive (issue #3859).
+            if res.is_ok()
+                && self.vm_hooks_flags & VM_HOOK_MONITOR != 0
+                && let Some(err) = inject_exc.take()
+            {
+                inject_exc =
+                    Some(self.vm_monitor_throw(&frame.code, frame.suspended_pc as usize, err));
+            }
+            res
         } else {
             Ok(())
         };
@@ -245,13 +268,13 @@ impl Interpreter {
             ),
             Err(e) => Err(e),
         };
-        let result = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
-            let ret_val_ref = match &result {
-                Ok(FrameOutcome::Yielded { value, .. }) => Some(value),
-                Ok(FrameOutcome::Returned(value)) => Some(value),
-                Err(_) => None,
+        let result = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            let exit = match &result {
+                Ok(FrameOutcome::Yielded { value, .. }) => FrameExitKind::Yield(value),
+                Ok(FrameOutcome::Returned(value)) => FrameExitKind::Return(value),
+                Err(err) => FrameExitKind::Unwind(err),
             };
-            match self.vm_hook_function_return(&frame.code, ret_val_ref) {
+            match self.vm_hook_function_return(&frame.code, exit) {
                 Ok(()) => result,
                 Err(e) => Err(e),
             }

@@ -30,5 +30,6 @@ mod tests {
     include!("tests/lazy_builtins.rs");
     include!("tests/builtins_cache_exposure.rs");
     include!("tests/lazy_feature_states.rs");
+    include!("tests/monitoring_dispatch.rs");
     include!("tests/startup_diet.rs");
 }

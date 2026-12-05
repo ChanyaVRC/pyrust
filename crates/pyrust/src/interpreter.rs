@@ -249,23 +249,193 @@ impl Drop for FaulthandlerRuntimeState {
     }
 }
 
+/// PEP 669 event numbers, in CPython 3.12's `sys.monitoring.events` order:
+/// event `n` is the bit `1 << n` (issue #3859).
+pub(crate) mod monitoring_event {
+    pub(crate) const PY_START: u8 = 0;
+    pub(crate) const PY_RESUME: u8 = 1;
+    pub(crate) const PY_RETURN: u8 = 2;
+    pub(crate) const PY_YIELD: u8 = 3;
+    pub(crate) const CALL: u8 = 4;
+    pub(crate) const LINE: u8 = 5;
+    pub(crate) const INSTRUCTION: u8 = 6;
+    pub(crate) const JUMP: u8 = 7;
+    pub(crate) const BRANCH: u8 = 8;
+    pub(crate) const STOP_ITERATION: u8 = 9;
+    pub(crate) const RAISE: u8 = 10;
+    pub(crate) const EXCEPTION_HANDLED: u8 = 11;
+    pub(crate) const PY_UNWIND: u8 = 12;
+    pub(crate) const PY_THROW: u8 = 13;
+    pub(crate) const RERAISE: u8 = 14;
+    pub(crate) const C_RETURN: u8 = 15;
+    pub(crate) const C_RAISE: u8 = 16;
+    /// Events below this number are tied to an instruction and can be
+    /// switched off there by returning `DISABLE`.
+    pub(crate) const LOCAL_COUNT: u8 = 10;
+    /// Number of events.
+    pub(crate) const COUNT: u8 = 17;
+    /// `sys.monitoring.events` attribute names, indexed by event number.
+    pub(crate) const NAMES: [&str; COUNT as usize] = [
+        "PY_START",
+        "PY_RESUME",
+        "PY_RETURN",
+        "PY_YIELD",
+        "CALL",
+        "LINE",
+        "INSTRUCTION",
+        "JUMP",
+        "BRANCH",
+        "STOP_ITERATION",
+        "RAISE",
+        "EXCEPTION_HANDLED",
+        "PY_UNWIND",
+        "PY_THROW",
+        "RERAISE",
+        "C_RETURN",
+        "C_RAISE",
+    ];
+}
+
+/// Number of `sys.monitoring` tool ids.
+pub(crate) const MONITORING_TOOL_COUNT: usize = 6;
+
 /// Per-interpreter runtime state for `sys.monitoring` (PEP 669, issue #3246).
 pub(crate) struct MonitoringRuntimeState {
-    pub(crate) tools: [Option<String>; 6],
-    pub(crate) global_events: [i64; 6],
-    pub(crate) local_events: [std::collections::HashMap<i64, i64>; 6],
-    pub(crate) callbacks: [std::collections::HashMap<i64, Value>; 6],
+    pub(crate) tools: [Option<String>; MONITORING_TOOL_COUNT],
+    pub(crate) global_events: [i64; MONITORING_TOOL_COUNT],
+    /// Per-tool local event sets keyed by the compiled code's identity
+    /// (the `FnCode` address a code object wraps).
+    pub(crate) local_events: [std::collections::HashMap<i64, i64>; MONITORING_TOOL_COUNT],
+    /// Per-tool callbacks keyed by event bit.
+    pub(crate) callbacks: [std::collections::HashMap<i64, Value>; MONITORING_TOOL_COUNT],
+    /// `(tool, code, event, pc)` sites a callback switched off by returning
+    /// `sys.monitoring.DISABLE`, until `restart_events()` (issue #3859).
+    pub(crate) disabled: HashSet<(u8, i64, u8, u32)>,
+    /// The events some tool both enabled (globally or for some code object)
+    /// and registered a callback for. The VM dispatches monitoring events only
+    /// while this is non-zero (issue #3859).
+    pub(crate) armed: i64,
+    /// Code objects events reported for function code, keyed by their
+    /// `FnCode` address, so every event of a code body reports one object
+    /// (the entry keeps that `FnCode` alive). Cleared when nothing is armed.
+    pub(crate) code_objects: std::collections::HashMap<i64, Value>,
 }
 
 impl Default for MonitoringRuntimeState {
     fn default() -> Self {
         Self {
             tools: std::array::from_fn(|_| None),
-            global_events: [0; 6],
+            global_events: [0; MONITORING_TOOL_COUNT],
             local_events: std::array::from_fn(|_| std::collections::HashMap::new()),
             callbacks: std::array::from_fn(|_| std::collections::HashMap::new()),
+            disabled: HashSet::new(),
+            armed: 0,
+            code_objects: std::collections::HashMap::new(),
         }
     }
+}
+
+impl MonitoringRuntimeState {
+    /// The event set a tool's `event` membership is decided by: `C_RETURN`
+    /// and `C_RAISE` follow `CALL`.
+    #[inline]
+    fn controlling_bit(event: u8) -> i64 {
+        match event {
+            monitoring_event::C_RETURN | monitoring_event::C_RAISE => 1 << monitoring_event::CALL,
+            _ => 1 << event,
+        }
+    }
+
+    /// Recompute [`Self::armed`] after an event set or callback changed.
+    pub(crate) fn refresh_armed(&mut self) {
+        let mut armed = 0;
+        for tool in 0..MONITORING_TOOL_COUNT {
+            let mut events = self.global_events[tool];
+            for mask in self.local_events[tool].values() {
+                events |= *mask;
+            }
+            let mut with_callback = 0;
+            for &bit in self.callbacks[tool].keys() {
+                if bit > 0 && bit.count_ones() == 1 {
+                    with_callback |= Self::controlling_bit(bit.trailing_zeros() as u8);
+                }
+            }
+            armed |= events & with_callback;
+        }
+        self.armed = armed;
+        if armed == 0 {
+            self.code_objects.clear();
+        }
+    }
+
+    /// The tools (bit `t` for tool `t`) that have `event` enabled for
+    /// `code_id`, hold a callback for it, and did not switch it off at `pc`.
+    pub(crate) fn tools_for(&self, code_id: i64, event: u8, pc: u32) -> u8 {
+        let controlling = Self::controlling_bit(event);
+        if self.armed & controlling == 0 {
+            return 0;
+        }
+        let callback_bit = 1i64 << event;
+        let mut tools = 0u8;
+        for tool in 0..MONITORING_TOOL_COUNT {
+            let mut mask = self.global_events[tool];
+            if let Some(local) = self.local_events[tool].get(&code_id) {
+                mask |= *local;
+            }
+            if mask & controlling != 0
+                && self.callbacks[tool].contains_key(&callback_bit)
+                && (event >= monitoring_event::LOCAL_COUNT
+                    || !self.disabled.contains(&(tool as u8, code_id, event, pc)))
+            {
+                tools |= 1 << tool;
+            }
+        }
+        tools
+    }
+
+    /// Union over all tools of the global and `code`-local event sets: what
+    /// CPython instruments `code` for, callbacks or not.
+    pub(crate) fn code_events(&self, code_id: i64) -> i64 {
+        let mut mask = 0;
+        for tool in 0..MONITORING_TOOL_COUNT {
+            mask |= self.global_events[tool];
+            if let Some(local) = self.local_events[tool].get(&code_id) {
+                mask |= *local;
+            }
+        }
+        mask
+    }
+}
+
+// Thread-local justification:
+// (a) Why `thread_local!`: `Value` is `!Send + !Sync`, so the
+//     `sys.monitoring.MISSING` / `DISABLE` identity sentinels cannot live in a
+//     process-global `OnceLock`.
+// (b) Multi-interpreter / multi-threaded impact: both are immutable identity
+//     sentinels shared by every interpreter on the thread, as in CPython where
+//     they are process-wide singletons; mutable tool state lives in
+//     `MonitoringRuntimeState`.
+pyrust_core::gil_local! {
+    static MONITORING_MISSING: Value = make_monitoring_sentinel();
+    static MONITORING_DISABLE: Value = make_monitoring_sentinel();
+}
+
+fn make_monitoring_sentinel() -> Value {
+    let class = crate::interpreter::object_class_singleton();
+    Value::py_instance(Rc::new(RefCell::new(PyInstance {
+        class,
+        attrs: InstanceAttrs::new(),
+    })))
+}
+
+/// `sys.monitoring.MISSING`: the `arg0` of a `CALL` event without arguments.
+pub(crate) fn monitoring_missing() -> Value {
+    MONITORING_MISSING.with(Value::clone)
+}
+
+/// `sys.monitoring.DISABLE`: a callback result that switches its event off.
+pub(crate) fn monitoring_disable() -> Value {
+    MONITORING_DISABLE.with(Value::clone)
 }
 
 /// One lazily-initialized, boxed feature-state slot.
@@ -396,6 +566,21 @@ impl SharedFeatureStates {
     #[inline]
     pub(crate) fn monitoring_mut(&self) -> RefMut<'_, MonitoringRuntimeState> {
         lazy_slot_mut(&self.monitoring)
+    }
+
+    /// Already-initialized `sys.monitoring` state, without materializing it.
+    #[inline]
+    pub(crate) fn monitoring_peek(&self) -> Option<Ref<'_, MonitoringRuntimeState>> {
+        lazy_slot_peek(&self.monitoring)
+    }
+
+    /// `true` while some `sys.monitoring` tool has an event enabled with a
+    /// callback for it; never allocates.
+    #[inline]
+    pub(crate) fn monitoring_active(&self) -> bool {
+        self.monitoring
+            .try_borrow()
+            .is_ok_and(|slot| slot.as_deref().is_some_and(|st| st.armed != 0))
     }
 
     // ── warnings ────────────────────────────────────────────────────────────
@@ -654,6 +839,13 @@ pub(crate) struct InterpreterColdState {
     pub(crate) safepoint_epoch: usize,
     /// Visits of the cold safepoint, used to pace the check that switches it off.
     pub(crate) safepoint_visits: u32,
+    /// `sys.monitoring` (issue #3859): an error just escaped an inlined
+    /// comprehension, whose `RAISE` event already fired for the enclosing
+    /// code, so the enclosing frame's handling of it must not repeat it.
+    pub(crate) monitor_skip_raise: bool,
+    /// `sys.monitoring`: the value the plain generator a `for` loop is
+    /// stepping returned with, for that loop's `STOP_ITERATION` event.
+    pub(crate) monitor_gen_return: Option<Value>,
     /// When an inlined comprehension (`FnCode::is_inlined_comp`, PEP 709) exits
     /// with an error via a non-trampolined call or coroutine resume, it skips
     /// recording a `<listcomp>`/`<setcomp>`/`<dictcomp>` traceback frame and
@@ -834,6 +1026,8 @@ impl InterpreterColdState {
             push_exc_ctx_marks: Vec::new(),
             safepoint_epoch: 0,
             safepoint_visits: 0,
+            monitor_skip_raise: false,
+            monitor_gen_return: None,
             inlined_comp_escaped_span: None,
             pending_caller_raise: None,
             pending_binary_resume: None,
@@ -1308,6 +1502,48 @@ pub(crate) struct VmFrameCache {
     /// handler's `END_EXCEPT` drops them, or stops parking the placeholder
     /// while an exception still uses it, before the activation goes on.
     pub(crate) spare_lists_frames: std::cell::Cell<bool>,
+    /// `sys.monitoring` step state of this activation (issue #3859); only
+    /// allocated while instruction-level monitoring events are enabled.
+    pub(crate) monitor: Option<Box<MonitorFrameState>>,
+}
+
+/// Per-activation `sys.monitoring` (PEP 669) state the cold step hook keeps
+/// to derive `LINE`, `BRANCH`, `JUMP`, `C_RETURN` / `C_RAISE` and
+/// `STOP_ITERATION` events from the sequence of executed instructions
+/// (issue #3859). Lives in the activation's [`VmFrameCache`], so it dies with
+/// a function frame; a generator resets it each time it is resumed.
+#[derive(Default)]
+pub(crate) struct MonitorFrameState {
+    /// Address of the `FnCode` this state tracks (`0`: not set up yet).
+    pub(crate) fncode: usize,
+    /// The last instruction the step hook saw in this activation.
+    pub(crate) last_pc: Option<u32>,
+    /// `last_pc` raised (or propagated) an exception: the next step is its
+    /// handler, not the control flow of `last_pc`.
+    pub(crate) last_pc_raised: bool,
+    /// The source line of the last instruction that had one (`0`: none).
+    pub(crate) last_line: u32,
+    /// The next instruction with a line reports it even when unchanged: the
+    /// activation just started or resumed (CPython's `RESUME`).
+    pub(crate) line_due: bool,
+    /// A call to a non-Python callable whose `C_RETURN` / `C_RAISE` is due:
+    /// `(offset pc, callable, arg0)`.
+    pub(crate) pending_call: Option<(u32, Value, Value)>,
+    /// What the `for` loop stepped by the last executed `ForIter*` iterates
+    /// over: a plain generator.
+    pub(crate) iterating_generator: bool,
+    /// The `yield from` / `await` at `last_pc` delegates to a generator or
+    /// coroutine, whose completion is a `STOP_ITERATION` event.
+    pub(crate) delegates_to_generator: bool,
+    /// The code object events of this activation report.
+    pub(crate) code_value: Option<Value>,
+    /// Identity the tools' local event sets are looked up by (the reported
+    /// code's `FnCode` address).
+    pub(crate) code_id: i64,
+    /// PEP 709: this is an inlined comprehension, so its events are reported
+    /// against the enclosing code (`code_value` / `code_id`) at the offset of
+    /// the instruction that runs it.
+    pub(crate) report_pc: Option<u32>,
 }
 
 /// The `f_locals` mapping a catching function frame owes to deferred

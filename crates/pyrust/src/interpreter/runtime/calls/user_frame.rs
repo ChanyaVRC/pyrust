@@ -152,7 +152,7 @@ impl Interpreter {
         // runs; RegSlice (raw pointer + len) is used instead, removing
         // the LLVM noalias constraint (issue #547).
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
-        let call_hook_res = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        let call_hook_res = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             self.vm_hook_function_call(code)
         } else {
             Ok(())
@@ -161,8 +161,12 @@ impl Interpreter {
             Ok(()) => self.run_bytecode_with_cells(code, regs_slice, cells_slice),
             Err(e) => Err(e),
         };
-        let vm_result = if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
-            match self.vm_hook_function_return(code, vm_result.as_ref().ok()) {
+        let vm_result = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            let exit = match &vm_result {
+                Ok(value) => super::execution::FrameExitKind::Return(value),
+                Err(err) => super::execution::FrameExitKind::Unwind(err),
+            };
+            match self.vm_hook_function_return(code, exit) {
                 Ok(()) => vm_result,
                 Err(e) => Err(e),
             }

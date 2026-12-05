@@ -79,7 +79,7 @@ impl Interpreter {
         number_of_locals: crate::bytecode::Reg,
         function: &Value,
     ) -> Result<MemoCallProbe> {
-        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_PROFILE) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(MemoCallProbe::Bypass);
         }
         let (function_id, positional_parameter_count) = match function.kind() {
