@@ -78,7 +78,7 @@ fn script_metadata_reflects_the_invocation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
         "True\nTrue\nTrue\n"
     );
 }
@@ -103,7 +103,10 @@ fn imported_modules_inherit_the_main_script_argv() {
         "script failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "True\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "True\n"
+    );
 }
 
 #[test]
@@ -132,7 +135,7 @@ fn main_module_is_registered_in_sys_modules_with_live_globals() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
         "True\nTrue\nTrue\nTrue\nTrue\nTrue\n"
     );
 }

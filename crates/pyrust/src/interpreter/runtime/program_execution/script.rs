@@ -434,7 +434,7 @@ impl Interpreter {
                         .render_value_as_str(&value)
                         .unwrap_or_else(|_| value.repr_raw());
                     let _ = std::io::Write::flush(&mut std::io::stdout());
-                    eprintln!("{text}");
+                    crate::error::eprint_line(&text);
                 }
                 // As in CPython's `Py_FinalizeEx`: `threading._shutdown()`
                 // waits for the non-daemon threads before atexit callbacks.

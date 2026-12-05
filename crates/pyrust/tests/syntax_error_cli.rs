@@ -33,7 +33,8 @@ fn assert_cli_syntax_error(source: &str, expected: &str) {
 
     assert!(!output.status.success(), "invalid source unexpectedly ran");
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
+        // Windows' default `sys.stderr` writes `\r\n` (#3858).
+        String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
         format!("SyntaxError: {expected}\n")
     );
 }

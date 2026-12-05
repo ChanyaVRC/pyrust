@@ -24,11 +24,9 @@ const OWNER: &str = "TextIOWrapper";
 
 /// The `newline` a standard stream starts with.
 ///
-/// CPython uses `None` on Windows (universal newlines on read, `\n` written as
-/// `\r\n`) and `"\n"` elsewhere.  The Windows translation is a separate change
-/// (issue U7), so every platform starts with `"\n"` here and keeps stdout
-/// byte-for-byte identical to what is written.
-const DEFAULT_NEWLINE: Option<&str> = Some("\n");
+/// CPython's `create_stdio` uses `None` on Windows (universal newlines on
+/// read, `\n` written as `\r\n`) and `"\n"` elsewhere (no translation).
+const DEFAULT_NEWLINE: Option<&str> = if cfg!(windows) { None } else { Some("\n") };
 
 /// `IncrementalNewlineDecoder.seennl` bits.
 const SEEN_LF: u8 = 1;
