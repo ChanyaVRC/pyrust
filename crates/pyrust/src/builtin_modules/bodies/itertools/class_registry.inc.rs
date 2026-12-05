@@ -405,6 +405,11 @@ pub(crate) fn prepare_module_classes(module_value: &Value) {
     let ValueKind::PyModule(module) = module_value.kind() else {
         return;
     };
+    if let Some(chain_val) = module.borrow().attrs.get("chain").cloned()
+        && let ValueKind::PyClass(chain_cls) = chain_val.kind()
+    {
+        crate::interpreter::install_native_class_getitem(chain_cls);
+    }
     let groupby = module.borrow().attrs.get("groupby").cloned();
     let grouper = module.borrow().attrs.get("_grouper").cloned();
     if let (Some(groupby), Some(grouper)) = (groupby, grouper)

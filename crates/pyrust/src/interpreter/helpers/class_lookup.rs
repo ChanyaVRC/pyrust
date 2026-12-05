@@ -733,6 +733,9 @@ pyrust_core::gil_local! {
             class.builtin_type_tag = Some(kind.tag());
             class.non_subclassable_name = kind.non_subclassable_name();
             let cls = Rc::new(RefCell::new(class));
+            if kind == BuiltinTypeClass::Enumerate {
+                install_native_class_getitem(&cls);
+            }
             if kind.is_descriptor_type() {
                 install_descriptor_type_fields(kind, &cls);
             } else if kind == BuiltinTypeClass::Slice {

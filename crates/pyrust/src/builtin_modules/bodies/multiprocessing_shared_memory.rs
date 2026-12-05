@@ -234,8 +234,13 @@ fn sl_item_format_code(val: &Value) -> Result<(usize, String, u8)> {
 
 pub(crate) fn post_load_init(
     _interp: &mut Interpreter,
-    _module: &Rc<RefCell<PyModule>>,
+    module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
+    if let Some(sl) = module.borrow().get_attr_value("ShareableList")
+        && let ValueKind::PyClass(sl_rc) = sl.kind()
+    {
+        crate::interpreter::install_classmethod_generic_alias(sl_rc);
+    }
     Ok(())
 }
 

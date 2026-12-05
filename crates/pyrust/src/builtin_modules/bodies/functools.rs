@@ -534,20 +534,6 @@ pyrust_module! {
         fn __get__(args) -> Result<Value> {
             cached_property_get(_interp, args)
         }
-
-        /// `__class_getitem__ = classmethod(GenericAlias)`.
-        #[classmethod]
-        fn __class_getitem__(
-            #[positional_only] cls: PyValueRef<'_>,
-            #[positional_only] item: PyValueRef<'_>,
-        ) -> Result<Value> {
-            let _ = _interp;
-            let args = match item.0.kind() {
-                ValueKind::Tuple(_) => item.0.clone(),
-                _ => Value::tuple(vec![item.0.clone()]),
-            };
-            Ok(pyrust_builtins::generic_alias::generic_alias(cls.0.clone(), args))
-        }
     }
 
     /// CPython: functools.cache(user_function).

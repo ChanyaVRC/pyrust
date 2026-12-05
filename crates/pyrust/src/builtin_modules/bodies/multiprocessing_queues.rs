@@ -52,6 +52,13 @@ pub(crate) fn post_load_init(
     let mut m = module.borrow_mut();
     m.insert_attr("Empty".to_string(), empty_cls);
     m.insert_attr("Full".to_string(), full_cls);
+    for name in ["Queue", "SimpleQueue"] {
+        if let Some(cls_val) = m.get_attr_value(name)
+            && let ValueKind::PyClass(cls_rc) = cls_val.kind()
+        {
+            crate::interpreter::install_classmethod_generic_alias(cls_rc);
+        }
+    }
     Ok(())
 }
 

@@ -2421,6 +2421,7 @@ pub(crate) fn post_load_init(
     cdata_base.borrow_mut().metatype = Some(Rc::clone(&cdata_meta));
     simple_base.borrow_mut().metatype = Some(Rc::clone(&simple_meta));
     array_base.borrow_mut().metatype = Some(Rc::clone(&array_meta));
+    crate::interpreter::install_native_class_getitem(&array_base);
     pointer_base.borrow_mut().metatype = Some(Rc::clone(&pointer_meta));
     struct_base.borrow_mut().metatype = Some(Rc::clone(&struct_meta));
     union_base.borrow_mut().metatype = Some(Rc::clone(&union_meta));

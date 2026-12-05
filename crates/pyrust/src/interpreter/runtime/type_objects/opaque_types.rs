@@ -200,6 +200,9 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
         class.error_name = Some(kind.token_name());
     }
     let class = Rc::new(RefCell::new(class));
+    if kind == OpaqueTypeClass::AsyncGenerator {
+        install_native_class_getitem(&class);
+    }
     object
         .borrow()
         .subclasses
