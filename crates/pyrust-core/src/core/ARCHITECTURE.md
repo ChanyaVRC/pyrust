@@ -16,6 +16,7 @@ re-exports the stable API that downstream crates already consume.
 | `pool` | Thread-local bounded fixed-size slab free lists (`POOL_B`, `POOL_OPAQUE`) |
 | `gc_traverse` | Conservative-by-default GC edge traversal protocol (`GcVisitor`, `GcTraverse`, `GcEdgeSink`) and generator hooks |
 | `gc_registry` | Side-slab generational tracking registry (`GcLink` back-links, `GcRegistryHot` inline in `HotTlsState`): `gc.get_count`, `gc.get_objects(generation)`, `gc.freeze` / `gc.unfreeze` |
+| `gc_collect` | CPython `gcmodule`-style trial-deletion cyclic garbage collector (`gc_collect`, register veto, underflow guard, PEP 442 component blocking) |
 | `object_model` | The mutually recursive `Value` representation, keys, containers, functions, and classes |
 
 The value representation remains cohesive on purpose. Its fragments share

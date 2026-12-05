@@ -109,6 +109,15 @@ impl NativeGcTraverse for RefState {
         }
         outcome
     }
+
+    fn gc_clear(&mut self) {
+        let detached = self
+            .slots
+            .try_borrow_mut()
+            .ok()
+            .map(|mut slots| std::mem::take(&mut *slots));
+        drop(detached);
+    }
 }
 
 /// Run `f` on the native state of a reference or proxy object.

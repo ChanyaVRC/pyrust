@@ -109,6 +109,22 @@ impl BuiltinTypeOps for TracebackOps {
         GcTraverse::Complete
     }
 
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<TracebackState>() else {
+                return;
+            };
+            (
+                std::mem::replace(&mut s.frame, Value::none()),
+                std::mem::replace(&mut s.next, Value::none()),
+            )
+        };
+        drop(detached);
+    }
+
     fn has_method(&self, name: &str) -> bool {
         name == "__dir__"
     }

@@ -316,6 +316,9 @@ pub struct GcRegistryHot {
     /// Set once a link failed to round-trip to its entry: entries may then
     /// be stale, so they are no longer materialized as `Value`s.
     poisoned: Cell<bool>,
+    /// Re-entrancy guard: set while a collection is running so nested
+    /// `gc.collect()` calls from callbacks or finalizers return `0` (CPython 3.12).
+    collecting: Cell<bool>,
     /// Untracks queued by threads that did not hold this registry's GIL.
     inbox: Arc<GcRemoteInbox>,
 }
@@ -332,6 +335,7 @@ impl GcRegistryHot {
             count0: Cell::new(0),
             threshold0: Cell::new(700),
             poisoned: Cell::new(false),
+            collecting: Cell::new(false),
             inbox: Arc::new(GcRemoteInbox::new()),
         }
     }
@@ -710,6 +714,55 @@ pub(crate) fn gc_generation_payloads(generation: usize) -> Vec<(GcKind, usize)> 
     if let Some(registry) = collector_registry() {
         registry.generation_payloads(generation, &mut out);
     }
+    out
+}
+
+/// RAII guard for the per-registry `collecting` re-entrancy flag.
+///
+/// While held, nested [`gc_enter_collecting`] calls return `None` so re-entrant
+/// `gc.collect()` invocations from callbacks or finalizers return `0` without
+/// touching the registry (matching CPython 3.12).
+pub struct GcCollectingGuard {
+    _not_send: std::marker::PhantomData<Rc<()>>,
+}
+
+impl Drop for GcCollectingGuard {
+    fn drop(&mut self) {
+        if let Some(tls) = try_active_tls() {
+            tls.gc_registry.collecting.set(false);
+        }
+    }
+}
+
+/// Enter a GC collection on the active registry, or return `None` if a
+/// collection is already in progress on this interpreter group.
+pub fn gc_enter_collecting() -> Option<GcCollectingGuard> {
+    let tls = try_active_tls()?;
+    if tls.gc_registry.collecting.get() {
+        return None;
+    }
+    tls.gc_registry.collecting.set(true);
+    Some(GcCollectingGuard {
+        _not_send: std::marker::PhantomData,
+    })
+}
+
+/// Merge generations `0..generation` into `generation` (as CPython does at the
+/// start of `gc_collect_main`) and snapshot every live entry in `generation`.
+/// Returns an empty list if the registry is unavailable or poisoned.
+pub(crate) fn gc_merge_and_snapshot_candidates(generation: usize) -> Vec<(GcKind, usize)> {
+    let target_gen = generation.min(GC_GENERATIONS - 1);
+    let Some(registry) = collector_registry() else {
+        return Vec::new();
+    };
+    if registry.poisoned.get() {
+        return Vec::new();
+    }
+    for younger in (0..target_gen).rev() {
+        registry.merge(younger, target_gen);
+    }
+    let mut out = Vec::new();
+    registry.generation_payloads(target_gen, &mut out);
     out
 }
 

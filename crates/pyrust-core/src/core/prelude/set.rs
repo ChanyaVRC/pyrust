@@ -486,6 +486,26 @@ impl PySet {
         self.python_hash_index = std::cell::OnceCell::new();
     }
 
+    /// Clear all entries and reset metadata like [`Self::clear`], detaching the
+    /// owned storage so the caller can drop keys after releasing its
+    /// `RefCell<PySet>` borrow (used by cyclic GC clearing).
+    fn clear_detached(
+        &mut self,
+    ) -> (
+        bool,
+        IndexSet<PyKey, PyKeyHasher>,
+        std::cell::OnceCell<Box<SetPythonHashIndex>>,
+    ) {
+        let changed = !self.entries.is_empty();
+        let entries = std::mem::take(&mut self.entries);
+        let hash_index = std::mem::take(&mut self.python_hash_index);
+        self.python_hash_initial_table_size = SET_PROBE_MINSIZE;
+        self.python_hash_mutation_journal = None;
+        self.live_object_key_count = 0;
+        self.live_dynamic_key_count = 0;
+        (changed, entries, hash_index)
+    }
+
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);

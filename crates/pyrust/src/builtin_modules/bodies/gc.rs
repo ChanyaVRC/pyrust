@@ -398,6 +398,20 @@ fn current_callbacks_snapshot(interp: &mut Interpreter) -> Vec<Value> {
     interp.collect_iterable(&cb_list).unwrap_or_default()
 }
 
+fn current_garbage_list(interp: &Interpreter) -> Value {
+    interp
+        .cold
+        .module_cache
+        .borrow()
+        .get("gc")
+        .and_then(|m| match m.kind() {
+            ValueKind::PyModule(mod_rc) => mod_rc.borrow().get_attr_value("garbage"),
+            _ => None,
+        })
+        .filter(|v| matches!(v.kind(), ValueKind::List(_)))
+        .unwrap_or_else(|| interp.features().gc().garbage.clone())
+}
+
 fn invoke_gc_callbacks(
     interp: &mut Interpreter,
     callbacks: &[Value],
@@ -463,24 +477,75 @@ pyrust_module! {
             return Err(PyError::named("ValueError", "invalid generation"));
         }
 
+        // Re-entrancy guard (CPython 3.12): nested `gc.collect()` calls from
+        // callbacks or finalizers return `0` without running a collection.
+        let Some(guard) = pyrust_core::gc_enter_collecting() else {
+            return Ok(Value::int(0));
+        };
+
         let callbacks = current_callbacks_snapshot(_interp);
         invoke_gc_callbacks(_interp, &callbacks, "start", generation_num, 0, 0);
 
-        // Reference counting already queued every unreachable instance with a
-        // `__del__`; run the finalizers that have not fired yet (#3341).
+        // Drain already-queued weakref callbacks, finalizers, and deferred
+        // iteration exits before inspecting the object graph (#3341, #3663).
+        if pyrust_core::has_pending_weakref_callbacks() {
+            _interp.drain_pending_weakref_callbacks();
+        }
         if pyrust_core::has_pending_finalizers() {
             _interp.run_pending_finalizers();
         }
-        // Close the `_IterationGuard`s of weak-container generators dropped
-        // mid-iteration, as CPython's generator finalisers do (#3663).
         crate::builtin_modules::weakref::run_deferred_iteration_exits(_interp);
 
+        let save_all = (_interp.features().gc().debug & DEBUG_SAVEALL) != 0;
+        let report = {
+            let root_slices: Vec<&[Value]> = _interp
+                .vm_frame_views
+                .iter()
+                .map(|view| unsafe {
+                    // SAFETY: active frame views on `vm_frame_views` point to
+                    // live register slices; values are read without cloning.
+                    std::slice::from_raw_parts(view.regs_ptr.as_ptr(), view.regs_len)
+                })
+                .collect();
+            pyrust_core::gc_collect_in_guard(
+                &guard,
+                pyrust_core::GcCollectOptions {
+                    generation: generation_num as usize,
+                    save_all,
+                    root_values: &root_slices,
+                    veto_nodes: &[],
+                },
+            )
+        };
+
+        if !report.saved.is_empty() {
+            let garbage_list = current_garbage_list(_interp);
+            let _ = garbage_list.list_extend(report.saved);
+        }
+
+        // Drain collateral weakref callbacks, finalizers, and deferred
+        // iteration exits triggered by releasing broken cycles.
+        if pyrust_core::has_pending_weakref_callbacks() {
+            _interp.drain_pending_weakref_callbacks();
+        }
+        if pyrust_core::has_pending_finalizers() {
+            _interp.run_pending_finalizers();
+        }
+        crate::builtin_modules::weakref::run_deferred_iteration_exits(_interp);
+        if pyrust_core::has_pending_weakref_callbacks() {
+            _interp.drain_pending_weakref_callbacks();
+        }
+
+        let collected = report.collected as i64;
+        let uncollectable = report.uncollectable as i64;
         {
             let mut state = _interp.features().gc_mut();
             let gen_idx = generation_num as usize;
             state.stats[gen_idx].0 += 1;
-            // CPython's `gc_collect_main` counter update; the young count is
-            // reset by the registry below.
+            state.stats[gen_idx].1 += collected;
+            state.stats[gen_idx].2 += uncollectable;
+            // CPython's `gc_collect_main` counter update; the young count was
+            // reset by the registry during survivor promotion.
             match gen_idx {
                 0 => state.older_counts.0 += 1,
                 1 => {
@@ -490,12 +555,17 @@ pyrust_module! {
                 _ => state.older_counts = (0, 0),
             }
         }
-        // Nothing is freed yet (cycle detection is U14c): every tracked
-        // object of the collected generations survives into the next one.
-        pyrust_core::gc_promote_survivors(generation_num as usize);
 
-        invoke_gc_callbacks(_interp, &callbacks, "stop", generation_num, 0, 0);
-        Ok(Value::int(0))
+        invoke_gc_callbacks(
+            _interp,
+            &callbacks,
+            "stop",
+            generation_num,
+            collected,
+            uncollectable,
+        );
+        drop(guard);
+        Ok(Value::int(collected))
     }
 
     fn get_count() -> Result<Value> {

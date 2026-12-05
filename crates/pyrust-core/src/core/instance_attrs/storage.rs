@@ -742,6 +742,27 @@ impl InstanceAttrs {
         self.drop_empty_aux();
     }
 
+    /// Detach all strong value edges (`entries`, `dict_ref`, `native_slots`,
+    /// `member_slots`, `builtin_data`) for cyclic GC clearing while preserving
+    /// `gc` and the PEP 442 `finalized` flag. Returned values must be dropped
+    /// after releasing the `RefCell<PyInstance>` borrow.
+    pub(crate) fn gc_clear_detached(&mut self) -> impl Sized + use<> {
+        let entries = std::mem::take(&mut self.entries);
+        let dict_ref = std::mem::replace(&mut self.dict_ref, Value::unset());
+        let (native_slots, member_slots, builtin_data) = if let Some(aux) = &mut self.aux {
+            aux.index = None;
+            (
+                std::mem::take(&mut aux.native_slots),
+                std::mem::take(&mut aux.member_slots),
+                aux.builtin_data.take(),
+            )
+        } else {
+            (Vec::new(), smallvec::SmallVec::new(), None)
+        };
+        self.drop_empty_aux();
+        (entries, dict_ref, native_slots, member_slots, builtin_data)
+    }
+
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&Rc<str>, &Value)> {
         self.entries.iter().map(|(k, v)| (k, v))

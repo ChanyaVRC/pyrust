@@ -1056,4 +1056,32 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
         visitor.value(&s.tail);
         pyrust_core::GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &pyrust_core::BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<DeferredTracebackState>() else {
+                return;
+            };
+            s.catch_live_view = None;
+            (
+                std::mem::take(&mut s.frames),
+                std::mem::replace(
+                    &mut s.catch_code,
+                    TracebackCatchCodeSnapshot::Module {
+                        filename: std::sync::Arc::from(""),
+                    },
+                ),
+                std::mem::replace(&mut s.catch_locals, CatchFrameLocals::Module),
+                std::mem::replace(&mut s.tail, Value::none()),
+            )
+        };
+        drop(detached);
+    }
+
+    fn is_internal_gc_helper(&self) -> bool {
+        true
+    }
 }

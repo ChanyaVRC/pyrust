@@ -194,6 +194,26 @@ impl BuiltinTypeOps for FrameOps {
         GcTraverse::Complete
     }
 
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(mut borrow) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_mut::<FrameState>() else {
+                return;
+            };
+            (
+                std::mem::replace(&mut s.code, Value::none()),
+                std::mem::replace(&mut s.back, Value::none()),
+                std::mem::replace(&mut s.globals, Value::none()),
+                std::mem::replace(&mut s.locals, Value::none()),
+                std::mem::replace(&mut s.builtins, Value::none()),
+                std::mem::replace(&mut s.trace, Value::none()),
+            )
+        };
+        drop(detached);
+    }
+
     fn has_method(&self, name: &str) -> bool {
         name == "clear"
     }

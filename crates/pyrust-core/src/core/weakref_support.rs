@@ -201,6 +201,28 @@ pub fn has_live_weakref_callbacks() -> bool {
     LIVE_WEAKREF_CALLBACK_COUNT.try_with(Cell::get).unwrap_or(0) != 0
 }
 
+/// Whether `target_addr` currently has at least one live weakref with a
+/// registered callback (used by U14c to block PEP 442-sensitive components
+/// until U14d implements weakref-callback ordering).
+pub(crate) fn target_has_live_weakref_callback(target_addr: usize) -> bool {
+    if !has_live_weakref_callbacks() {
+        return false;
+    }
+    LIVE_WEAKREF_REGISTRY
+        .try_with(|reg| {
+            let Ok(map) = reg.try_borrow() else {
+                return true;
+            };
+            let Some(entries) = map.get(&target_addr) else {
+                return false;
+            };
+            entries
+                .iter()
+                .any(|e| e.alive.get() && e.callback.try_borrow().map_or(true, |cb| cb.is_some()))
+        })
+        .unwrap_or(false)
+}
+
 /// Fast check: whether any finalized weakref callbacks are waiting to run.
 #[inline(always)]
 pub fn has_pending_weakref_callbacks() -> bool {

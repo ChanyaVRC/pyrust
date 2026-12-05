@@ -306,11 +306,16 @@ impl<'a> GcVisitor<'a> {
     }
 }
 
-/// `(traverse, clear)` hooks installed by `pyrust` for type-erased
-/// [`GeneratorCell`] payloads (`GeneratorFrame`, `AsyncGenASend`, …).
+/// `(traverse, clear, needs_finalization)` hooks installed by `pyrust` for
+/// type-erased [`GeneratorCell`] payloads (`GeneratorFrame`, `AsyncGenASend`, …).
+///
+/// `clear` receives the `RefCell<Box<dyn Any>>` directly so it can extract
+/// owned `Value`s under `try_borrow_mut()` and drop them after releasing the
+/// borrow.
 pub type GeneratorGcHooks = (
     fn(&dyn Any, &mut GcVisitor<'_>) -> GcTraverse,
-    fn(&mut dyn Any),
+    fn(&RefCell<Box<dyn Any>>),
+    fn(&dyn Any) -> bool,
 );
 
 static GENERATOR_GC_HOOKS: OnceLock<GeneratorGcHooks> = OnceLock::new();

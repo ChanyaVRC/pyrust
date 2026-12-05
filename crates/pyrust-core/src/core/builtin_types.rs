@@ -309,6 +309,15 @@ pub trait BuiltinTypeOps: Any {
     fn gc_clear(&self, state: &BuiltinState) {
         let _ = state;
     }
+
+    /// Whether this built-in object is an internal runtime helper (such as a
+    /// deferred traceback placeholder or native-state carrier) rather than a
+    /// Python-visible object. Internal helpers are still traversed and cleared
+    /// during cycle collection, but are excluded from `gc.collect()` return
+    /// counts and `DEBUG_SAVEALL` / `gc.garbage`.
+    fn is_internal_gc_helper(&self) -> bool {
+        self.is_internal_storage()
+    }
 }
 
 /// Return whether a type-erased built-in operations table has concrete type

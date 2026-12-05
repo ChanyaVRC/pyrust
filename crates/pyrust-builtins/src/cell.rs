@@ -131,6 +131,19 @@ impl BuiltinTypeOps for CellOps {
         visitor.cell(&s.slot);
         GcTraverse::Complete
     }
+
+    fn gc_clear(&self, state: &BuiltinState) {
+        let detached = {
+            let Ok(borrow) = state.try_borrow() else {
+                return;
+            };
+            let Some(s) = borrow.downcast_ref::<CellState>() else {
+                return;
+            };
+            s.slot.try_take()
+        };
+        drop(detached);
+    }
 }
 
 /// Construct a `cell` object wrapping a live [`CellSlot`].

@@ -235,6 +235,10 @@ pub(crate) mod native_state {
         fn truthy(&self, _state: &BuiltinState) -> bool {
             true
         }
+
+        fn is_internal_gc_helper(&self) -> bool {
+            true
+        }
     }
 
     struct TracedNativeStateOps<T: 'static>(std::marker::PhantomData<fn() -> T>);
@@ -272,6 +276,10 @@ pub(crate) mod native_state {
             {
                 typed.gc_clear();
             }
+        }
+
+        fn is_internal_gc_helper(&self) -> bool {
+            true
         }
     }
 
