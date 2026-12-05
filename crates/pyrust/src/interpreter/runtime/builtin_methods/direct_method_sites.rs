@@ -6,13 +6,67 @@
 // name table, a `pyrust_builtins` spec, or a registry key: it stores the opaque
 // `Copy` handles below and hands them back here on every hit.
 
+/// Hot exact-`str` methods cached directly on `Insn::CallMethod` and bound
+/// `Insn::Call` sites (#3634, #3829).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectStrMethod {
+    Upper,
+    Lower,
+    Strip,
+    Split,
+    RSplit,
+    Join,
+    StartsWith,
+    EndsWith,
+    Replace,
+    Find,
+    Format,
+}
+
+impl DirectStrMethod {
+    #[inline]
+    fn resolve(method: &str) -> Option<Self> {
+        match method {
+            "upper" => Some(Self::Upper),
+            "lower" => Some(Self::Lower),
+            "strip" => Some(Self::Strip),
+            "split" => Some(Self::Split),
+            "rsplit" => Some(Self::RSplit),
+            "join" => Some(Self::Join),
+            "startswith" => Some(Self::StartsWith),
+            "endswith" => Some(Self::EndsWith),
+            "replace" => Some(Self::Replace),
+            "find" => Some(Self::Find),
+            "format" => Some(Self::Format),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Upper => "upper",
+            Self::Lower => "lower",
+            Self::Strip => "strip",
+            Self::Split => "split",
+            Self::RSplit => "rsplit",
+            Self::Join => "join",
+            Self::StartsWith => "startswith",
+            Self::EndsWith => "endswith",
+            Self::Replace => "replace",
+            Self::Find => "find",
+            Self::Format => "format",
+        }
+    }
+}
+
 /// Per-kind typed route for an exact built-in container method.
 #[derive(Clone, Copy, Debug)]
 enum DirectContainerRoute {
     List(pyrust_builtins::list::MethodSpec),
     Dict(pyrust_builtins::dict::MethodSpec),
     Set(pyrust_builtins::set::MethodSpec),
-    Str(pyrust_builtins::string::DirectMethod),
+    Str(DirectStrMethod),
 }
 
 /// A non-dunder method on an exact built-in container receiver, resolved once
@@ -31,9 +85,10 @@ impl DirectContainerMethod {
     /// Resolve `method` on an exact built-in container `receiver`.
     ///
     /// `list` / `dict` / `set` publish full typed method specs; `str` caches
-    /// its hottest methods (`split`, `rsplit`, `join`, #3634).  Returns `None`
-    /// for other receivers/names (`tuple` / `bytes`, colder `str` methods,
-    /// dunder names, and unknown names).
+    /// its hottest methods (`upper`, `lower`, `strip`, `split`, `rsplit`,
+    /// `join`, `startswith`, `endswith`, `replace`, `find`, `format`,
+    /// #3634, #3829).  Returns `None` for other receivers/names (`tuple` /
+    /// `bytes`, colder `str` methods, dunder names, and unknown names).
     pub(crate) fn resolve(receiver: &Value, method: &str) -> Option<Self> {
         let kind = BuiltinContainerKind::classify(Some(receiver))?;
         if method.starts_with("__") {
@@ -50,7 +105,7 @@ impl DirectContainerMethod {
                 DirectContainerRoute::Set(pyrust_builtins::set::method_spec(method)?)
             }
             BuiltinContainerKind::Str => {
-                DirectContainerRoute::Str(pyrust_builtins::string::direct_method(method)?)
+                DirectContainerRoute::Str(DirectStrMethod::resolve(method)?)
             }
             BuiltinContainerKind::Tuple | BuiltinContainerKind::Bytes => return None,
         };
@@ -317,6 +372,258 @@ fn try_pure_dict_get(receiver: &Value, key: &Value, default: Option<&Value>) -> 
     None
 }
 
+/// Bit-test for `Py_UNICODE_ISSPACE` on an ASCII byte (`\t\n\x0b\x0c\r`,
+/// `\x1c`..=`\x1f`, and space).
+#[inline(always)]
+fn is_py_ascii_space_byte(c: u8) -> bool {
+    const PY_ASCII_SPACE_MASK: u64 = (0b1_1111 << 0x09) | (0b1111 << 0x1C) | (1 << 0x20);
+    c <= 0x20 && ((PY_ASCII_SPACE_MASK >> c) & 1) != 0
+}
+
+#[cold]
+#[inline(never)]
+fn str_upper_unicode(s: &str) -> Value {
+    Value::string(pyrust_builtins::string::unicode_upper(s))
+}
+
+#[cold]
+#[inline(never)]
+fn str_lower_unicode(s: &str) -> Value {
+    Value::string(pyrust_builtins::string::unicode_lower(s))
+}
+
+/// Direct 0-arg `s.upper()` for exact `str` receivers (#3829).
+/// Fills the NaN-boxed inline or owned string buffer in a single pass for
+/// ASCII receivers (zero intermediate `String` allocation) and delegates
+/// non-ASCII receivers to `pyrust_builtins::string::unicode_upper`.
+#[inline]
+fn str_upper_exact(receiver: &Value) -> Value {
+    let s = receiver.as_str().unwrap();
+    if receiver.str_is_ascii() {
+        let src = s.as_bytes();
+        // SAFETY: uppercasing ASCII bytes produces valid ASCII UTF-8 of the
+        // exact same length, and every byte in `buf` is initialized.
+        unsafe {
+            Value::string_from_fill(src.len(), |buf| {
+                for (dst, &b) in buf.iter_mut().zip(src) {
+                    *dst = b.to_ascii_uppercase();
+                }
+                Some(true)
+            })
+        }
+    } else {
+        str_upper_unicode(s)
+    }
+}
+
+/// Direct 0-arg `s.lower()` for exact `str` receivers (#3829).
+#[inline]
+fn str_lower_exact(receiver: &Value) -> Value {
+    let s = receiver.as_str().unwrap();
+    if receiver.str_is_ascii() {
+        let src = s.as_bytes();
+        // SAFETY: lowercasing ASCII bytes produces valid ASCII UTF-8 of the
+        // exact same length, and every byte in `buf` is initialized.
+        unsafe {
+            Value::string_from_fill(src.len(), |buf| {
+                for (dst, &b) in buf.iter_mut().zip(src) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                Some(true)
+            })
+        }
+    } else {
+        str_lower_unicode(s)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn str_strip_whitespace_unicode(receiver: &Value, s: &str) -> Value {
+    let mut start = 0usize;
+    let mut end = s.len();
+    while let Some((cp, next)) = pyrust_core::cesu8_next_codepoint(s, start) {
+        if !pyrust_builtins::string::is_python_space_cp(cp) {
+            break;
+        }
+        start = next;
+    }
+    while end > start {
+        match pyrust_core::cesu8_prev_codepoint(s, end) {
+            Some((cp, prev)) if pyrust_builtins::string::is_python_space_cp(cp) => {
+                end = prev;
+            }
+            _ => break,
+        }
+    }
+    if end - start == s.len() {
+        receiver.clone()
+    } else {
+        receiver.string_slice(start, end)
+    }
+}
+
+/// Direct 0-arg `s.strip()` (or `s.strip(None)`) for exact `str` receivers (#3829).
+#[inline]
+fn str_strip_whitespace_exact(receiver: &Value) -> Value {
+    let s = receiver.as_str().unwrap();
+    if !receiver.str_is_ascii() {
+        return str_strip_whitespace_unicode(receiver, s);
+    }
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut end = b.len();
+    while start < end && is_py_ascii_space_byte(b[start]) {
+        start += 1;
+    }
+    while end > start && is_py_ascii_space_byte(b[end - 1]) {
+        end -= 1;
+    }
+    if end - start == b.len() {
+        receiver.clone()
+    } else {
+        receiver.string_slice(start, end)
+    }
+}
+
+/// Direct 1-arg `s.strip(chars)` for exact `str` receivers with `None` or
+/// ASCII exact-`str` `chars` (#3829). Defers non-ASCII `chars`, `str`
+/// subclasses, and wrong-type arguments to `call_str_method`.
+#[inline]
+fn try_str_strip_1arg(receiver: &Value, arg: &Value) -> Option<Value> {
+    if arg.is_none() {
+        return Some(str_strip_whitespace_exact(receiver));
+    }
+    let chars = arg.as_str()?;
+    let s = receiver.as_str().unwrap();
+    if chars.is_empty() {
+        return Some(receiver.clone());
+    }
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut end = b.len();
+    if chars.len() == 1 {
+        // A 1-byte `&str` is strictly ASCII (< 0x80), which never appears as a
+        // continuation or lead byte of any multi-byte UTF-8/CESU-8 sequence.
+        let needle = chars.as_bytes()[0];
+        while start < end && b[start] == needle {
+            start += 1;
+        }
+        while end > start && b[end - 1] == needle {
+            end -= 1;
+        }
+    } else if chars.is_ascii() {
+        let mut bitmap = [0u64; 2];
+        for byte in chars.bytes() {
+            bitmap[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+        }
+        while start < end {
+            let c = b[start];
+            if c >= 0x80 || (bitmap[(c >> 6) as usize] & (1u64 << (c & 63))) == 0 {
+                break;
+            }
+            start += 1;
+        }
+        while end > start {
+            let c = b[end - 1];
+            if c >= 0x80 || (bitmap[(c >> 6) as usize] & (1u64 << (c & 63))) == 0 {
+                break;
+            }
+            end -= 1;
+        }
+    } else {
+        return None;
+    }
+    if end - start == b.len() {
+        Some(receiver.clone())
+    } else {
+        Some(receiver.string_slice(start, end))
+    }
+}
+
+/// Direct 1-arg `s.startswith(prefix)` / `s.endswith(suffix)` for exact `str`
+/// receivers with exact `str` or tuple-of-exact-`str` arguments (#3829).
+#[inline]
+fn try_str_affix_1arg(receiver: &Value, arg: &Value, is_prefix: bool) -> Option<Value> {
+    let s = receiver.as_str().unwrap();
+    if let Some(p) = arg.as_str() {
+        let matched = if is_prefix {
+            s.starts_with(p)
+        } else {
+            s.ends_with(p)
+        };
+        return Some(Value::bool_(matched));
+    }
+    if let ValueKind::Tuple(affixes) = arg.kind() {
+        for item in affixes.iter() {
+            let p = item.as_str()?;
+            let matched = if is_prefix {
+                s.starts_with(p)
+            } else {
+                s.ends_with(p)
+            };
+            if matched {
+                return Some(Value::bool_(true));
+            }
+        }
+        return Some(Value::bool_(false));
+    }
+    None
+}
+
+/// Direct 1-arg `s.find(sub)` for exact `str` receivers and exact `str`
+/// needles (#3829).
+#[inline]
+fn try_str_find_1arg(receiver: &Value, arg: &Value) -> Option<Value> {
+    let sub = arg.as_str()?;
+    if sub.is_empty() {
+        return Some(Value::int(0));
+    }
+    let s = receiver.as_str().unwrap();
+    match s.find(sub) {
+        Some(byte_pos) => {
+            let idx = if receiver.str_is_ascii() || s[..byte_pos].is_ascii() {
+                byte_pos
+            } else {
+                pyrust_core::str_codepoint_count(&s[..byte_pos])
+            };
+            Some(Value::int(idx as i64))
+        }
+        None => Some(Value::int(-1)),
+    }
+}
+
+/// Direct 2-arg `s.replace(old, new)` for exact `str` receivers and non-empty
+/// exact `str` needles (#3829). Empty needles and non-exact-`str` arguments
+/// defer to `call_str_method`.
+#[inline]
+fn try_str_replace_2arg(receiver: &Value, old_val: &Value, new_val: &Value) -> Option<Value> {
+    let old = old_val.as_str()?;
+    let new = new_val.as_str()?;
+    if old == new {
+        return Some(receiver.clone());
+    }
+    if old.is_empty() {
+        return None;
+    }
+    let s = receiver.as_str().unwrap();
+    let mut matches = s.match_indices(old);
+    let Some((first_start, first_part)) = matches.next() else {
+        return Some(receiver.clone());
+    };
+    let mut result = String::with_capacity(s.len());
+    result.push_str(&s[..first_start]);
+    result.push_str(new);
+    let mut last_end = first_start + first_part.len();
+    for (start, part) in matches {
+        result.push_str(&s[last_end..start]);
+        result.push_str(new);
+        last_end = start + part.len();
+    }
+    result.push_str(&s[last_end..]);
+    Some(Value::string(result))
+}
+
 impl Interpreter {
     /// Execute a cached exact-container method with positional `pos`.
     ///
@@ -329,35 +636,53 @@ impl Interpreter {
         receiver: Value,
         pos: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
-        let kw = PyDict::default();
         match handle.route {
             DirectContainerRoute::List(spec) => {
+                let kw = PyDict::default();
                 self.dispatch_list_container_spec(receiver, spec, pos.into_vec(), &kw)
             }
             DirectContainerRoute::Dict(spec) => {
+                let kw = PyDict::default();
                 self.dispatch_dict_container_spec(receiver, spec, pos, &kw, false)
             }
             DirectContainerRoute::Set(spec) => {
+                let kw = PyDict::default();
                 self.dispatch_set_container_spec(receiver, spec, pos.into_vec(), &kw)
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Format) => {
+                let template = receiver
+                    .as_str()
+                    .ok_or_else(|| PyError::runtime("internal: expected str".to_string()))?;
+                self.format_str_template(template, &pos, &[])
             }
             DirectContainerRoute::Str(method) => self.call_str_method(method.name(), receiver, pos),
         }
     }
 
     /// Allocation-free zero-argument form of [`Self::call_direct_container_method`]
-    /// for hot non-reentrant container methods (`str.split()`, `str.rsplit()`,
-    /// `list.pop()`, #3634, #3678). Returns `Ok(None)` when the handle has no
-    /// 0-arg fast body or needs slow-path error reporting.
+    /// for hot non-reentrant container methods (`str.upper()`, `str.lower()`,
+    /// `str.strip()`, `str.split()`, `str.rsplit()`, `list.pop()`,
+    /// #3634, #3678, #3829). Returns `Ok(None)` when the handle has no 0-arg
+    /// fast body or needs slow-path error reporting.
     #[inline]
     pub(crate) fn try_call_direct_container_method_0arg(
         handle: DirectContainerMethod,
         receiver: &Value,
     ) -> Result<Option<Value>> {
         match handle.route {
-            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Split) => {
+            DirectContainerRoute::Str(DirectStrMethod::Upper) => {
+                Ok(Some(str_upper_exact(receiver)))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Lower) => {
+                Ok(Some(str_lower_exact(receiver)))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Strip) => {
+                Ok(Some(str_strip_whitespace_exact(receiver)))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Split) => {
                 Ok(Some(pyrust_builtins::string::split_0arg(receiver)))
             }
-            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::RSplit) => {
+            DirectContainerRoute::Str(DirectStrMethod::RSplit) => {
                 Ok(Some(pyrust_builtins::string::rsplit_0arg(receiver)))
             }
             DirectContainerRoute::List(spec)
@@ -372,7 +697,9 @@ impl Interpreter {
     /// Single-dispatch allocation-free 1-arg form of
     /// [`Self::call_direct_container_method`] for hot non-reentrant container
     /// methods (`list.append(x)`, `dict.get(k)`, `set.add(int | str)`,
-    /// `str.join(list | tuple)`, `str.split(sep)`, `str.rsplit(sep)`).
+    /// `str.join(list | tuple)`, `str.split(sep)`, `str.rsplit(sep)`,
+    /// `str.strip(chars)`, `str.startswith(p)`, `str.endswith(s)`,
+    /// `str.find(sub)`).
     #[inline(always)]
     pub(crate) fn try_call_direct_container_method_1arg_direct(
         handle: DirectContainerMethod,
@@ -409,21 +736,34 @@ impl Interpreter {
                     .is_none()
                     .then(Value::none))
             }
-            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Join) => {
+            DirectContainerRoute::Str(DirectStrMethod::Join) => {
                 pyrust_builtins::string::try_join_exact_seq(receiver, arg)
             }
-            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::Split) => {
+            DirectContainerRoute::Str(DirectStrMethod::Split) => {
                 pyrust_builtins::string::try_split_1arg(receiver, arg)
             }
-            DirectContainerRoute::Str(pyrust_builtins::string::DirectMethod::RSplit) => {
+            DirectContainerRoute::Str(DirectStrMethod::RSplit) => {
                 pyrust_builtins::string::try_rsplit_1arg(receiver, arg)
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Strip) => {
+                Ok(try_str_strip_1arg(receiver, arg))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::StartsWith) => {
+                Ok(try_str_affix_1arg(receiver, arg, true))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::EndsWith) => {
+                Ok(try_str_affix_1arg(receiver, arg, false))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Find) => {
+                Ok(try_str_find_1arg(receiver, arg))
             }
             _ => Ok(None),
         }
     }
 
     /// Allocation-free borrowed two-argument form of
-    /// [`Self::call_direct_container_method`] for `dict.get(key, default)`.
+    /// [`Self::call_direct_container_method`] for `dict.get(key, default)`
+    /// and `str.replace(old, new)`.
     #[inline(always)]
     pub(crate) fn try_call_direct_container_method_2arg_ref(
         handle: DirectContainerMethod,
@@ -436,6 +776,9 @@ impl Interpreter {
                 if matches!(spec.method(), pyrust_builtins::dict::Method::Get) =>
             {
                 Ok(try_pure_dict_get(receiver, arg0, Some(arg1)))
+            }
+            DirectContainerRoute::Str(DirectStrMethod::Replace) => {
+                Ok(try_str_replace_2arg(receiver, arg0, arg1))
             }
             _ => Ok(None),
         }
@@ -672,5 +1015,146 @@ impl Interpreter {
             return Ok(result);
         }
         self.call_direct_bound_method_slow(handle, &function, pos)
+    }
+}
+
+#[cfg(test)]
+mod direct_str_method_site_tests {
+    use super::{DirectContainerMethod, Interpreter, Value, ValueKind};
+    use crate::bytecode::BuiltinMethodCacheEntry;
+
+    #[test]
+    fn direct_str_method_handles_resolve_and_stay_compact() {
+        assert!(
+            std::mem::size_of::<DirectContainerMethod>() <= 8,
+            "DirectContainerMethod grew to {} B",
+            std::mem::size_of::<DirectContainerMethod>()
+        );
+        let s = Value::string("hello");
+        for name in [
+            "upper",
+            "lower",
+            "strip",
+            "split",
+            "rsplit",
+            "join",
+            "startswith",
+            "endswith",
+            "replace",
+            "find",
+            "format",
+        ] {
+            let handle = DirectContainerMethod::resolve(&s, name)
+                .unwrap_or_else(|| panic!("expected DirectContainerMethod for str.{name}"));
+            assert_eq!(handle.method_name(), name);
+            assert!(handle.receiver_matches(Some(&s)));
+            assert!(!handle.receiver_matches(Some(&Value::bytes(b"hello".to_vec()))));
+            assert!(!handle.receiver_matches(Some(&Value::int(0))));
+            assert!(!handle.receiver_matches(None));
+        }
+        assert!(DirectContainerMethod::resolve(&s, "__len__").is_none());
+        assert!(DirectContainerMethod::resolve(&s, "no_such_method").is_none());
+        assert!(DirectContainerMethod::resolve(&Value::bytes(b"hi".to_vec()), "upper").is_none());
+    }
+
+    #[test]
+    fn hot_str_method_sites_stay_container_and_demote_on_polymorphism() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+class SubStr(str):
+    def upper(self):
+        return "override:" + str.upper(self)
+
+def m_upper(s): return s.upper()
+def m_lower(s): return s.lower()
+def m_strip(s): return s.strip()
+def m_split(s): return s.split()
+def m_join(s, xs): return s.join(xs)
+def m_startswith(s, p): return s.startswith(p)
+def m_endswith(s, p): return s.endswith(p)
+def m_replace(s, a, b): return s.replace(a, b)
+def m_find(s, sub): return s.find(sub)
+def m_format(s, x): return s.format(x)
+def m_poly_sub(s): return s.upper()
+def m_poly_bytes(s): return s.upper()
+
+for _ in range(4):
+    assert m_upper("abc") == "ABC"
+    assert m_lower("ABC") == "abc"
+    assert m_strip("  hi  ") == "hi"
+    assert m_split("a b") == ["a", "b"]
+    assert m_join("-", ["a", "b"]) == "a-b"
+    assert m_startswith("hello", "he") is True
+    assert m_endswith("hello", "lo") is True
+    assert m_replace("aab", "a", "x") == "xxb"
+    assert m_find("hello", "ll") == 2
+    assert m_format("v={}", 7) == "v=7"
+
+assert m_poly_sub("abc") == "ABC"
+assert m_poly_sub("abc") == "ABC"
+assert m_poly_sub(SubStr("abc")) == "override:ABC"
+
+assert m_poly_bytes("abc") == "ABC"
+assert m_poly_bytes(b"abc") == b"ABC"
+"#,
+                None,
+                None,
+            )
+            .expect("str method site cache probe script must execute");
+
+        let entry_at = |name: &str, interp: &mut Interpreter| {
+            let func = interp
+                .lookup_name(name)
+                .expect("lookup succeeds")
+                .unwrap_or_else(|| panic!("{name} must be defined"));
+            let ValueKind::UserFunction(f) = func.kind() else {
+                panic!("{name} must be a UserFunction");
+            };
+            let code = f
+                .precompiled_code
+                .as_deref()
+                .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+                .expect("FnCode");
+            let pc = code
+                .insns
+                .iter()
+                .position(|insn| matches!(insn, crate::bytecode::Insn::CallMethod { .. }))
+                .expect("CallMethod site");
+            code.builtin_method_cache.borrow().get(pc).cloned()
+        };
+
+        for fn_name in [
+            "m_upper",
+            "m_lower",
+            "m_strip",
+            "m_split",
+            "m_join",
+            "m_startswith",
+            "m_endswith",
+            "m_replace",
+            "m_find",
+            "m_format",
+        ] {
+            assert!(
+                matches!(
+                    entry_at(fn_name, &mut interp),
+                    Some(BuiltinMethodCacheEntry::Container(_))
+                ),
+                "{fn_name} should stay cached as Container, got {:?}",
+                entry_at(fn_name, &mut interp)
+            );
+        }
+
+        for poly_fn in ["m_poly_sub", "m_poly_bytes"] {
+            assert!(
+                matches!(
+                    entry_at(poly_fn, &mut interp),
+                    Some(BuiltinMethodCacheEntry::Megamorphic)
+                ),
+                "{poly_fn} should demote to Megamorphic after second receiver shape"
+            );
+        }
     }
 }
