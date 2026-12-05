@@ -127,7 +127,7 @@ pub(crate) fn call_descriptor_get(
         if instance.is_none() {
             return Ok(descriptor.clone());
         }
-        return native_field_get(interp, info, &instance);
+        return native_field_get(interp, descriptor, info, &instance);
     }
     // Tuple item descriptor on a tuple receiver: `instance[index]` straight
     // from the storage (anything else takes the descriptor's own `__get__`).
@@ -263,6 +263,7 @@ fn call_descriptor_set(
     {
         return Ok(Some(native_field_store(
             interp,
+            class_val,
             info,
             &instance,
             Some(value),
@@ -368,7 +369,9 @@ fn call_descriptor_delete(
     if let Some(info) =
         pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
     {
-        return Ok(Some(native_field_store(interp, info, &instance, None)));
+        return Ok(Some(native_field_store(
+            interp, class_val, info, &instance, None,
+        )));
     }
     // General user-defined data descriptor: look up __delete__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {

@@ -363,6 +363,7 @@ fn is_descriptor_subclass_instance(
 #[inline(never)]
 pub(crate) fn native_field_get(
     interp: &mut Interpreter,
+    descriptor: &Value,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
     instance: &Value,
 ) -> Result<Value> {
@@ -557,6 +558,55 @@ pub(crate) fn native_field_get(
             ops.getattr(state, info.attr_name)
                 .ok_or_else(|| native_field_wrong_receiver(info, instance))
         }
+        NativeFieldDomain::StructSeq => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            inst.borrow()
+                .attrs
+                .get(info.attr_name)
+                .cloned()
+                .ok_or_else(|| {
+                    pyrust_core::py_err!(
+                        "AttributeError",
+                        "'{}' object has no attribute '{}'",
+                        info.owner_name,
+                        info.attr_name
+                    )
+                })
+        }
+        NativeFieldDomain::Custom => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            let Some((Some(getter), _)) =
+                pyrust_builtins::native_field_descriptor::native_field_callbacks(descriptor)
+            else {
+                return Err(pyrust_core::py_err!(
+                    "AttributeError",
+                    "attribute '{}' of '{}' objects is not readable",
+                    info.attr_name,
+                    info.owner_name
+                ));
+            };
+            getter(instance)
+        }
     }
 }
 
@@ -692,6 +742,7 @@ pub(crate) fn frame_native_field_store(
 #[inline(never)]
 pub(crate) fn native_field_store(
     interp: &mut Interpreter,
+    descriptor: &Value,
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
     instance: &Value,
     value: Option<Value>,
@@ -988,6 +1039,49 @@ pub(crate) fn native_field_store(
                 )),
             }
         }
+        NativeFieldDomain::StructSeq => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+        }
+        NativeFieldDomain::Custom => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            let Some((_, Some(setter))) =
+                pyrust_builtins::native_field_descriptor::native_field_callbacks(descriptor)
+            else {
+                return match info.kind {
+                    NativeFieldKind::Member => {
+                        Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+                    }
+                    NativeFieldKind::Getset => Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '{}' of '{}' objects is not writable",
+                        info.attr_name,
+                        info.owner_name
+                    )),
+                };
+            };
+            setter(instance, value)
+        }
     }
 }
 
@@ -1027,7 +1121,7 @@ impl Interpreter {
                     }
                     return Ok(descriptor.clone());
                 }
-                native_field_get(self, info, &args[0])
+                native_field_get(self, descriptor, info, &args[0])
             }
             "__set__" => {
                 if args.len() != 2 {
@@ -1036,7 +1130,7 @@ impl Interpreter {
                         args.len()
                     ));
                 }
-                native_field_store(self, info, &args[0], Some(args[1].clone()))?;
+                native_field_store(self, descriptor, info, &args[0], Some(args[1].clone()))?;
                 Ok(Value::none())
             }
             _ => {
@@ -1046,7 +1140,7 @@ impl Interpreter {
                         args.len()
                     ));
                 }
-                native_field_store(self, info, &args[0], None)?;
+                native_field_store(self, descriptor, info, &args[0], None)?;
                 Ok(Value::none())
             }
         }
@@ -1166,5 +1260,5 @@ pub(crate) fn descriptor_type_field_store(
     };
     let field = class.borrow().attrs.get(name).cloned()?;
     let info = pyrust_builtins::native_field_descriptor::as_native_field_descriptor(&field)?;
-    Some(native_field_store(interp, info, target, value))
+    Some(native_field_store(interp, &field, info, target, value))
 }

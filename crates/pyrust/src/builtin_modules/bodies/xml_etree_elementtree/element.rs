@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ast::BinaryOp;
 use crate::builtin_modules::macros::native_state::{
-    has_native_state, set_native_state, with_native_state,
+    has_native_state, set_native_state, with_native_state, with_native_state_mut,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{
@@ -22,21 +22,113 @@ use crate::interpreter::{
 };
 use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, Value, ValueKind};
 
-/// Native child storage for an `Element` instance.
+/// Native storage for an `Element` instance (`tag`, `attrib`, `text`, `tail`,
+/// and child list).
 ///
 /// Storing children in an `Rc<RefCell<Vec<Value>>>` lets sequence iterators
 /// and `Element.iter()`/`itertext()` observe live mutations without holding
 /// any borrow across Python callbacks.
 pub(super) struct ElementState {
     pub(super) children: Rc<RefCell<Vec<Value>>>,
+    pub(super) tag: Value,
+    pub(super) attrib: Value,
+    pub(super) text: Value,
+    pub(super) tail: Value,
 }
 
 impl ElementState {
     pub(super) fn new() -> Self {
         Self {
             children: Rc::new(RefCell::new(Vec::new())),
+            tag: Value::none(),
+            attrib: Value::dict(PyDict::default()),
+            text: Value::none(),
+            tail: Value::none(),
         }
     }
+}
+
+pub(super) fn element_get_field(inst: &Value, name: &str) -> Result<Value> {
+    if !has_native_state::<ElementState>(inst) {
+        set_native_state(inst, ElementState::new())?;
+    }
+    with_native_state(
+        inst,
+        "xml.etree.ElementTree.Element",
+        |st: &ElementState| match name {
+            "tag" => Ok(st.tag.clone()),
+            "attrib" => Ok(st.attrib.clone()),
+            "text" => Ok(st.text.clone()),
+            "tail" => Ok(st.tail.clone()),
+            _ => Err(pyrust_core::py_err!(
+                "AttributeError",
+                "'xml.etree.ElementTree.Element' object has no attribute '{name}'"
+            )),
+        },
+    )
+}
+
+pub(super) fn element_set_or_del_field(
+    inst: &Value,
+    name: &str,
+    value: Option<Value>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Err(pyrust_core::py_err!(
+            "AttributeError",
+            "can't delete element attribute"
+        ));
+    };
+    if name == "attrib" {
+        ensure_dict_subclass(&value, "attrib")?;
+    }
+    if !has_native_state::<ElementState>(inst) {
+        set_native_state(inst, ElementState::new())?;
+    }
+    with_native_state_mut(
+        inst,
+        "xml.etree.ElementTree.Element",
+        |st: &mut ElementState| {
+            match name {
+                "tag" => st.tag = value,
+                "attrib" => st.attrib = value,
+                "text" => st.text = value,
+                "tail" => st.tail = value,
+                _ => {
+                    return Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "'xml.etree.ElementTree.Element' object has no attribute '{name}'"
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn get_tag(inst: &Value) -> Result<Value> {
+    element_get_field(inst, "tag")
+}
+pub(super) fn set_tag(inst: &Value, val: Option<Value>) -> Result<()> {
+    element_set_or_del_field(inst, "tag", val)
+}
+pub(super) fn get_attrib(inst: &Value) -> Result<Value> {
+    element_get_field(inst, "attrib")
+}
+pub(super) fn set_attrib(inst: &Value, val: Option<Value>) -> Result<()> {
+    element_set_or_del_field(inst, "attrib", val)
+}
+pub(super) fn get_text(inst: &Value) -> Result<Value> {
+    element_get_field(inst, "text")
+}
+pub(super) fn set_text(inst: &Value, val: Option<Value>) -> Result<()> {
+    element_set_or_del_field(inst, "text", val)
+}
+pub(super) fn get_tail(inst: &Value) -> Result<Value> {
+    element_get_field(inst, "tail")
+}
+pub(super) fn set_tail(inst: &Value, val: Option<Value>) -> Result<()> {
+    element_set_or_del_field(inst, "tail", val)
 }
 
 /// Ensure `inst` has an `ElementState` attached (needed e.g. after `Element.__new__`

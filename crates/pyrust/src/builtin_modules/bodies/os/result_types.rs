@@ -24,6 +24,77 @@ pyrust_struct_seq! {
     }
 }
 
+#[cfg(windows)]
+const STAT_RESULT_N_FIELDS: usize = 20;
+#[cfg(target_os = "macos")]
+const STAT_RESULT_N_FIELDS: usize = 22;
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const STAT_RESULT_N_FIELDS: usize = 19;
+
+#[cfg(windows)]
+const STAT_RESULT_NAMED_FIELDS: &[&str] = &[
+    "st_mode",
+    "st_ino",
+    "st_dev",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_size",
+    "st_atime",
+    "st_mtime",
+    "st_ctime",
+    "st_atime_ns",
+    "st_mtime_ns",
+    "st_ctime_ns",
+    "st_birthtime",
+    "st_birthtime_ns",
+    "st_file_attributes",
+    "st_reparse_tag",
+];
+
+#[cfg(target_os = "macos")]
+const STAT_RESULT_NAMED_FIELDS: &[&str] = &[
+    "st_mode",
+    "st_ino",
+    "st_dev",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_size",
+    "st_atime",
+    "st_mtime",
+    "st_ctime",
+    "st_atime_ns",
+    "st_mtime_ns",
+    "st_ctime_ns",
+    "st_blksize",
+    "st_blocks",
+    "st_rdev",
+    "st_flags",
+    "st_gen",
+    "st_birthtime",
+];
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const STAT_RESULT_NAMED_FIELDS: &[&str] = &[
+    "st_mode",
+    "st_ino",
+    "st_dev",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_size",
+    "st_atime",
+    "st_mtime",
+    "st_ctime",
+    "st_atime_ns",
+    "st_mtime_ns",
+    "st_ctime_ns",
+    "st_blksize",
+    "st_blocks",
+    "st_rdev",
+];
+
 // Thread-local justification:
 // (a) Why `thread_local!`: Holds `!Send` `Rc<RefCell<PyClass>>` singletons for
 //     `os.terminal_size` and `os.stat_result` structseq classes.
@@ -56,7 +127,14 @@ pyrust_core::gil_local! {
             attrs,
         );
         class.non_subclassable_name = Some("os.terminal_size");
-        Rc::new(RefCell::new(class))
+        class.error_name = Some("os.terminal_size");
+        let cls_rc = Rc::new(RefCell::new(class));
+        crate::builtin_modules::macros::install_struct_seq_descriptors(
+            &cls_rc,
+            "os.terminal_size",
+            &["columns", "lines"],
+        );
+        cls_rc
     };
 
     static STAT_RESULT_CLASS: Rc<RefCell<PyClass>> = {
@@ -70,7 +148,7 @@ pyrust_core::gil_local! {
             "__repr__".to_string(),
             Value::builtin_function(STAT_RESULT_REPR_REGISTRY),
         );
-        attrs.insert("n_fields".to_string(), Value::int(19));
+        attrs.insert("n_fields".to_string(), Value::int(STAT_RESULT_N_FIELDS as i64));
         attrs.insert("n_sequence_fields".to_string(), Value::int(10));
         attrs.insert("n_unnamed_fields".to_string(), Value::int(3));
         attrs.insert(
@@ -92,7 +170,14 @@ pyrust_core::gil_local! {
             attrs,
         );
         class.non_subclassable_name = Some("os.stat_result");
-        Rc::new(RefCell::new(class))
+        class.error_name = Some("os.stat_result");
+        let cls_rc = Rc::new(RefCell::new(class));
+        crate::builtin_modules::macros::install_struct_seq_descriptors(
+            &cls_rc,
+            "os.stat_result",
+            STAT_RESULT_NAMED_FIELDS,
+        );
+        cls_rc
     };
 }
 
@@ -248,9 +333,10 @@ pub(super) fn stat_result_new(
             values.len()
         ));
     }
-    if values.len() > 19 {
+    if values.len() > STAT_RESULT_N_FIELDS {
         return Err(pyrust_core::type_err!(
-            "os.stat_result() takes an at most 19-sequence ({}-sequence given)",
+            "os.stat_result() takes an at most {}-sequence ({}-sequence given)",
+            STAT_RESULT_N_FIELDS,
             values.len()
         ));
     }
@@ -270,28 +356,44 @@ pub(super) fn stat_result_new(
             .unwrap_or_else(Value::none)
     };
     let sequence_values = values[..10].to_vec();
-    Ok(make_result_instance(
-        class,
-        sequence_values,
-        [
-            ("st_mode", values[0].clone()),
-            ("st_ino", values[1].clone()),
-            ("st_dev", values[2].clone()),
-            ("st_nlink", values[3].clone()),
-            ("st_uid", values[4].clone()),
-            ("st_gid", values[5].clone()),
-            ("st_size", values[6].clone()),
-            ("st_atime", atime),
-            ("st_mtime", mtime),
-            ("st_ctime", ctime),
-            ("st_atime_ns", optional("st_atime_ns", 13)),
-            ("st_mtime_ns", optional("st_mtime_ns", 14)),
-            ("st_ctime_ns", optional("st_ctime_ns", 15)),
-            ("st_blksize", optional("st_blksize", 16)),
-            ("st_blocks", optional("st_blocks", 17)),
-            ("st_rdev", optional("st_rdev", 18)),
-        ],
-    ))
+    let mut named: Vec<(&'static str, Value)> = vec![
+        ("st_mode", values[0].clone()),
+        ("st_ino", values[1].clone()),
+        ("st_dev", values[2].clone()),
+        ("st_nlink", values[3].clone()),
+        ("st_uid", values[4].clone()),
+        ("st_gid", values[5].clone()),
+        ("st_size", values[6].clone()),
+        ("st_atime", atime),
+        ("st_mtime", mtime),
+        ("st_ctime", ctime),
+        ("st_atime_ns", optional("st_atime_ns", 13)),
+        ("st_mtime_ns", optional("st_mtime_ns", 14)),
+        ("st_ctime_ns", optional("st_ctime_ns", 15)),
+    ];
+    #[cfg(windows)]
+    {
+        named.push(("st_birthtime", optional("st_birthtime", 16)));
+        named.push(("st_birthtime_ns", optional("st_birthtime_ns", 17)));
+        named.push(("st_file_attributes", optional("st_file_attributes", 18)));
+        named.push(("st_reparse_tag", optional("st_reparse_tag", 19)));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        named.push(("st_blksize", optional("st_blksize", 16)));
+        named.push(("st_blocks", optional("st_blocks", 17)));
+        named.push(("st_rdev", optional("st_rdev", 18)));
+        named.push(("st_flags", optional("st_flags", 19)));
+        named.push(("st_gen", optional("st_gen", 20)));
+        named.push(("st_birthtime", optional("st_birthtime", 21)));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        named.push(("st_blksize", optional("st_blksize", 16)));
+        named.push(("st_blocks", optional("st_blocks", 17)));
+        named.push(("st_rdev", optional("st_rdev", 18)));
+    }
+    Ok(make_result_instance(class, sequence_values, named))
 }
 
 pub(super) fn terminal_size_repr(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -376,11 +478,46 @@ fn seconds_and_nanos(result: std::io::Result<std::time::SystemTime>) -> (f64, i6
         .unwrap_or((0.0, 0))
 }
 
-/// Query Windows `(st_ino, st_dev, st_nlink)` from an open OS `HANDLE`.
+#[cfg(windows)]
+fn win_handle_reparse_tag(raw_handle: windows_sys::Win32::Foundation::HANDLE, attrs: u32) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+        GetFileInformationByHandleEx,
+    };
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return 0;
+    }
+    // SAFETY: `tag_info` is zero-initialized and `raw_handle` is a borrowed Win32 handle.
+    unsafe {
+        let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            raw_handle,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        ) != 0
+        {
+            return tag_info.ReparseTag;
+        }
+    }
+    0
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(super) struct WinHandleFileInfo {
+    pub(super) ino: u64,
+    dev: u32,
+    nlink: u32,
+    file_attributes: u32,
+    reparse_tag: u32,
+}
+
+/// Query Windows file IDs and attributes from an open OS `HANDLE`.
 #[cfg(windows)]
 pub(super) fn win_handle_file_ids(
     raw_handle: windows_sys::Win32::Foundation::HANDLE,
-) -> Option<(u64, u32, u32)> {
+) -> Option<WinHandleFileInfo> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -389,16 +526,23 @@ pub(super) fn win_handle_file_ids(
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
         if GetFileInformationByHandle(raw_handle, &mut info) != 0 {
             let ino = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-            return Some((ino, info.dwVolumeSerialNumber, info.nNumberOfLinks));
+            let reparse_tag = win_handle_reparse_tag(raw_handle, info.dwFileAttributes);
+            return Some(WinHandleFileInfo {
+                ino,
+                dev: info.dwVolumeSerialNumber,
+                nlink: info.nNumberOfLinks,
+                file_attributes: info.dwFileAttributes,
+                reparse_tag,
+            });
         }
     }
     None
 }
 
-/// Query Windows `(st_ino, st_dev, st_nlink)` for a filesystem path without
+/// Query Windows file IDs and attributes for a filesystem path without
 /// requiring read/write permissions (`dwDesiredAccess = 0`).
 #[cfg(windows)]
-pub(super) fn win_path_file_ids(path: &Path, follow_symlinks: bool) -> Option<(u64, u32, u32)> {
+pub(super) fn win_path_file_ids(path: &Path, follow_symlinks: bool) -> Option<WinHandleFileInfo> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -431,9 +575,12 @@ pub(super) fn win_path_file_ids(path: &Path, follow_symlinks: bool) -> Option<(u
     }
 }
 
+#[cfg(not(windows))]
+type WinHandleFileInfo = (u64, u32, u32);
+
 fn build_stat_result_with_ids(
     metadata: &std::fs::Metadata,
-    override_ids: Option<(u64, u32, u32)>,
+    override_ids: Option<WinHandleFileInfo>,
 ) -> Value {
     let (modified, modified_ns) = seconds_and_nanos(metadata.modified());
     let (accessed, accessed_ns) = seconds_and_nanos(metadata.accessed());
@@ -455,8 +602,22 @@ fn build_stat_result_with_ids(
             ct_ns,
         )
     };
-    #[cfg(not(unix))]
-    let (mode, inode_val, links, user, group, device, ctime_f, ctime_ns_val) = {
+    #[cfg(windows)]
+    let (
+        mode,
+        inode_val,
+        links,
+        user,
+        group,
+        device,
+        ctime_f,
+        ctime_ns_val,
+        birthtime_f,
+        birthtime_ns_val,
+        file_attributes,
+        reparse_tag,
+    ) = {
+        use std::os::windows::fs::MetadataExt;
         let (created, created_ns) = seconds_and_nanos(metadata.created());
         let mode = if metadata.file_type().is_symlink() {
             0o120777_i64
@@ -467,7 +628,16 @@ fn build_stat_result_with_ids(
         } else {
             0o100666_i64
         };
-        let (ino, dev, nlink) = override_ids.unwrap_or((0, 0, 1));
+        let (ino, dev, nlink, file_attrs, rep_tag) = match override_ids {
+            Some(info) => (
+                info.ino,
+                info.dev,
+                info.nlink,
+                info.file_attributes,
+                info.reparse_tag,
+            ),
+            None => (0, 0, 1, metadata.file_attributes(), 0),
+        };
         let ino_val = if ino <= i64::MAX as u64 {
             Value::int(ino as i64)
         } else {
@@ -480,6 +650,34 @@ fn build_stat_result_with_ids(
             0_i64,
             0_i64,
             dev as i64,
+            created,
+            created_ns,
+            created,
+            created_ns,
+            file_attrs as i64,
+            rep_tag as i64,
+        )
+    };
+    #[cfg(all(not(unix), not(windows)))]
+    let (mode, inode_val, links, user, group, device, ctime_f, ctime_ns_val) = {
+        let _ = override_ids;
+        let (created, created_ns) = seconds_and_nanos(metadata.created());
+        let mode = if metadata.file_type().is_symlink() {
+            0o120777_i64
+        } else if metadata.is_dir() {
+            0o040777_i64
+        } else if metadata.permissions().readonly() {
+            0o100444_i64
+        } else {
+            0o100666_i64
+        };
+        (
+            mode,
+            Value::int(0),
+            1_i64,
+            0_i64,
+            0_i64,
+            0_i64,
             created,
             created_ns,
         )
@@ -498,28 +696,54 @@ fn build_stat_result_with_ids(
             Value::float(modified),
             Value::float(ctime_f),
         ];
-        make_result_instance(
-            Rc::clone(class),
-            visible.clone(),
-            [
-                ("st_mode", visible[0].clone()),
-                ("st_ino", visible[1].clone()),
-                ("st_dev", visible[2].clone()),
-                ("st_nlink", visible[3].clone()),
-                ("st_uid", visible[4].clone()),
-                ("st_gid", visible[5].clone()),
-                ("st_size", visible[6].clone()),
-                ("st_atime", visible[7].clone()),
-                ("st_mtime", visible[8].clone()),
-                ("st_ctime", visible[9].clone()),
-                ("st_atime_ns", Value::int(accessed_ns)),
-                ("st_mtime_ns", Value::int(modified_ns)),
-                ("st_ctime_ns", Value::int(ctime_ns_val)),
-                ("st_blksize", Value::none()),
-                ("st_blocks", Value::none()),
-                ("st_rdev", Value::none()),
-            ],
-        )
+        let mut named: Vec<(&'static str, Value)> = vec![
+            ("st_mode", visible[0].clone()),
+            ("st_ino", visible[1].clone()),
+            ("st_dev", visible[2].clone()),
+            ("st_nlink", visible[3].clone()),
+            ("st_uid", visible[4].clone()),
+            ("st_gid", visible[5].clone()),
+            ("st_size", visible[6].clone()),
+            ("st_atime", visible[7].clone()),
+            ("st_mtime", visible[8].clone()),
+            ("st_ctime", visible[9].clone()),
+            ("st_atime_ns", Value::int(accessed_ns)),
+            ("st_mtime_ns", Value::int(modified_ns)),
+            ("st_ctime_ns", Value::int(ctime_ns_val)),
+        ];
+        #[cfg(windows)]
+        {
+            named.push(("st_birthtime", Value::float(birthtime_f)));
+            named.push(("st_birthtime_ns", Value::int(birthtime_ns_val)));
+            named.push(("st_file_attributes", Value::int(file_attributes)));
+            named.push(("st_reparse_tag", Value::int(reparse_tag)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt as MacMetadataExt;
+            use std::os::unix::fs::MetadataExt;
+            let (birth_f, _) = seconds_and_nanos(metadata.created());
+            named.push(("st_blksize", Value::int(metadata.blksize() as i64)));
+            named.push(("st_blocks", Value::int(metadata.blocks() as i64)));
+            named.push(("st_rdev", Value::int(metadata.rdev() as i64)));
+            named.push(("st_flags", Value::int(metadata.st_flags() as i64)));
+            named.push(("st_gen", Value::int(metadata.st_gen() as i64)));
+            named.push(("st_birthtime", Value::float(birth_f)));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            named.push(("st_blksize", Value::int(metadata.blksize() as i64)));
+            named.push(("st_blocks", Value::int(metadata.blocks() as i64)));
+            named.push(("st_rdev", Value::int(metadata.rdev() as i64)));
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            named.push(("st_blksize", Value::none()));
+            named.push(("st_blocks", Value::none()));
+            named.push(("st_rdev", Value::none()));
+        }
+        make_result_instance(Rc::clone(class), visible, named)
     })
 }
 
@@ -603,6 +827,7 @@ pub(super) fn stat_result_from_borrowed_win_handle(
     let (atime, atime_ns) = filetime_to_unix(info.ftLastAccessTime);
     let (mtime, mtime_ns) = filetime_to_unix(info.ftLastWriteTime);
     let (ctime, ctime_ns) = filetime_to_unix(info.ftCreationTime);
+    let reparse_tag = win_handle_reparse_tag(raw_handle, attrs);
 
     Ok(STAT_RESULT_CLASS.with(|class| {
         let visible = vec![
@@ -634,9 +859,10 @@ pub(super) fn stat_result_from_borrowed_win_handle(
                 ("st_atime_ns", Value::int(atime_ns)),
                 ("st_mtime_ns", Value::int(mtime_ns)),
                 ("st_ctime_ns", Value::int(ctime_ns)),
-                ("st_blksize", Value::none()),
-                ("st_blocks", Value::none()),
-                ("st_rdev", Value::none()),
+                ("st_birthtime", Value::float(ctime)),
+                ("st_birthtime_ns", Value::int(ctime_ns)),
+                ("st_file_attributes", Value::int(attrs as i64)),
+                ("st_reparse_tag", Value::int(reparse_tag as i64)),
             ],
         )
     }))

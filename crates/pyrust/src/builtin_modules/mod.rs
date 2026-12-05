@@ -284,6 +284,7 @@ macro_rules! pyrust_builtin_modules {
                 "configparser" => return configparser::post_load_init(interp, module),
                 "urllib.parse" => return urllib_parse::post_load_init(interp, module),
                 "urllib.request" => return urllib_request::post_load_init(interp, module),
+                "urllib.robotparser" => return urllib_robotparser::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
                 "inspect" => return inspect::post_load_init(interp, module),

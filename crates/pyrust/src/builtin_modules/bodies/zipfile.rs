@@ -245,6 +245,29 @@ pyrust_module! {
         }
     }
 
+    #[slots(
+        "orig_filename",
+        "filename",
+        "date_time",
+        "compress_type",
+        "_compresslevel",
+        "comment",
+        "extra",
+        "create_system",
+        "create_version",
+        "extract_version",
+        "reserved",
+        "flag_bits",
+        "volume",
+        "internal_attr",
+        "external_attr",
+        "header_offset",
+        "CRC",
+        "compress_size",
+        "file_size",
+        "_raw_time",
+        "_end_offset"
+    )]
     class ZipInfo {
         constants {
             "__doc__" => Value::string(docs::ZIPINFO_DOC),

@@ -9,6 +9,8 @@
 //
 // Reference: <https://docs.python.org/3/library/urllib.robotparser.html>
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pyrust_derive::pyrust_module;
@@ -16,12 +18,35 @@ use pyrust_derive::pyrust_module;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyBool, PyStr, PyValue, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{Value, ValueKind};
+use crate::value::{PyModule, Value, ValueKind};
 
-pyrust_struct_seq! {
-    pub(crate) RequestRate in "urllib.robotparser" {
-        fields: [requests, seconds],
-    }
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let collections = interp.load_module("collections")?;
+    let namedtuple = interp.get_attr(&collections, "namedtuple")?;
+    let request_rate = interp.call_function_expanded(
+        namedtuple,
+        &[
+            ExpandedCallArg {
+                name: None,
+                value: Value::string("RequestRate"),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::string("requests seconds"),
+            },
+            ExpandedCallArg {
+                name: Some("module".to_string()),
+                value: Value::string("urllib.robotparser"),
+            },
+        ],
+    )?;
+    module
+        .borrow_mut()
+        .insert_attr("RequestRate".to_string(), request_rate);
+    Ok(())
 }
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
@@ -176,7 +201,6 @@ fn add_entry_to_parser(interp: &mut Interpreter, parser: &Value, entry: Value) -
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![Value::string("RobotFileParser")]),
-        "RequestRate" => RequestRate::class(),
     }
 
     class RuleLine {
@@ -492,10 +516,12 @@ pyrust_module! {
                                         && let (Ok(reqs), Ok(secs)) =
                                             (p0.parse::<i64>(), p1.parse::<i64>())
                                     {
-                                        let rr = RequestRate::make([
-                                            Value::int(reqs),
-                                            Value::int(secs),
-                                        ]);
+                                        let rr_cls = rp_attr(_interp, "RequestRate")?;
+                                        let rr = call_pos(
+                                            _interp,
+                                            rr_cls,
+                                            &[Value::int(reqs), Value::int(secs)],
+                                        )?;
                                         _interp.assign_attr(entry.clone(), "req_rate", rr)?;
                                     }
                                 }

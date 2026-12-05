@@ -1017,9 +1017,77 @@ pyrust_module! {
     // TarInfo
     // -----------------------------------------------------------------------
 
+    #[slots(
+        "name",
+        "mode",
+        "uid",
+        "gid",
+        "size",
+        "mtime",
+        "chksum",
+        "type",
+        "linkname",
+        "uname",
+        "gname",
+        "devmajor",
+        "devminor",
+        "offset",
+        "offset_data",
+        "pax_headers",
+        "sparse",
+        "tarfile",
+        "_sparse_structs",
+        "_link_target"
+    )]
     class TarInfo {
         constants {
             "__doc__" => Value::string(docs::TARINFO_DOC),
+            "__slots__" => {
+                let mut d = crate::value::PyDict::default();
+                for (k, v) in [
+                    ("name", Some("Name of the archive member.")),
+                    ("mode", Some("Permission bits.")),
+                    ("uid", Some("User ID of the user who originally stored this member.")),
+                    ("gid", Some("Group ID of the user who originally stored this member.")),
+                    ("size", Some("Size in bytes.")),
+                    ("mtime", Some("Time of last modification.")),
+                    ("chksum", Some("Header checksum.")),
+                    (
+                        "type",
+                        Some(
+                            "File type. type is usually one of these constants: REGTYPE, AREGTYPE, LNKTYPE, SYMTYPE, DIRTYPE, FIFOTYPE, CONTTYPE, CHRTYPE, BLKTYPE, GNUTYPE_SPARSE.",
+                        ),
+                    ),
+                    (
+                        "linkname",
+                        Some(
+                            "Name of the target file name, which is only present in TarInfo objects of type LNKTYPE and SYMTYPE.",
+                        ),
+                    ),
+                    ("uname", Some("User name.")),
+                    ("gname", Some("Group name.")),
+                    ("devmajor", Some("Device major number.")),
+                    ("devminor", Some("Device minor number.")),
+                    ("offset", Some("The tar header starts here.")),
+                    ("offset_data", Some("The file's data starts here.")),
+                    (
+                        "pax_headers",
+                        Some(
+                            "A dictionary containing key-value pairs of an associated pax extended header.",
+                        ),
+                    ),
+                    ("sparse", Some("Sparse member information.")),
+                    ("tarfile", None),
+                    ("_sparse_structs", None),
+                    ("_link_target", None),
+                ] {
+                    d.insert(
+                        crate::value::PyKey::str_from(k),
+                        v.map_or_else(Value::none, Value::string),
+                    );
+                }
+                Value::dict(d)
+            },
         }
 
         fn __init__(args) -> Result<Value> {

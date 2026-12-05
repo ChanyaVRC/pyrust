@@ -31,6 +31,8 @@ pub(crate) struct ModuleClass {
     pub(crate) cfg_attrs: Vec<Attribute>,
     /// Optional `#[native_state(T)]` Rust state type attached to instances.
     pub(crate) native_state: Option<Type>,
+    /// Optional `#[slots("a", "b", ...)]` slot descriptor names.
+    pub(crate) slots: Option<Vec<LitStr>>,
     pub(crate) name: Ident,
     /// Optional base-class expressions (empty => plain `object` subclass).
     pub(crate) bases: Vec<Expr>,
@@ -112,6 +114,7 @@ pub(crate) fn parse_class(input: ParseStream, attrs: Vec<Attribute>) -> syn::Res
     let ClassAttrs {
         cfg_attrs,
         native_state,
+        slots,
     } = parse_class_attrs(attrs)?;
 
     let class_kw: Ident = input.parse()?;
@@ -241,6 +244,7 @@ pub(crate) fn parse_class(input: ParseStream, attrs: Vec<Attribute>) -> syn::Res
         && accessors.is_empty()
         && constants.is_empty()
         && bases.is_empty()
+        && slots.is_none()
         && !iter_self
     {
         return Err(syn::Error::new(
@@ -254,6 +258,7 @@ pub(crate) fn parse_class(input: ParseStream, attrs: Vec<Attribute>) -> syn::Res
     Ok(ModuleClass {
         cfg_attrs,
         native_state,
+        slots,
         name,
         bases,
         constants,
@@ -561,6 +566,12 @@ pub(crate) fn emit_class_artefacts(class: &ModuleClass) -> ClassArtefacts {
         }
     };
 
+    let slots_install = class.slots.as_ref().map(|slot_lits| {
+        quote! {
+            crate::builtin_modules::macros::install_class_slots(&__cls, &[#(#slot_lits),*]);
+        }
+    });
+
     let class_item = quote! {
         #(#class_cfg)*
         {
@@ -586,6 +597,7 @@ pub(crate) fn emit_class_artefacts(class: &ModuleClass) -> ClassArtefacts {
                     __class_attrs,
                 )));
                 #(#classmethod_installs)*
+                #slots_install
                 #bases_link
                 __cls
             };
