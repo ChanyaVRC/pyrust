@@ -69,11 +69,7 @@ impl Interpreter {
         }
         if matches!(
             name,
-            "__basicsize__"
-                | "__itemsize__"
-                | "__flags__"
-                | "__weakrefoffset__"
-                | "__dictoffset__"
+            "__basicsize__" | "__itemsize__" | "__flags__" | "__weakrefoffset__" | "__dictoffset__"
         ) {
             return Ok(type_layout_int(&class, name));
         }
@@ -89,7 +85,9 @@ impl Interpreter {
                 .attrs
                 .get("__type_params__")
                 .cloned()
-                .filter(|v| !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(v))
+                .filter(|v| {
+                    !pyrust_builtins::native_field_descriptor::is_native_field_descriptor(v)
+                })
                 .unwrap_or_else(|| Value::tuple(Vec::new())));
         }
         if name == "__abstractmethods__" {
@@ -98,7 +96,10 @@ impl Interpreter {
             {
                 return Ok(stored);
             }
-            return Err(pyrust_core::py_err!("AttributeError", "__abstractmethods__"));
+            return Err(pyrust_core::py_err!(
+                "AttributeError",
+                "__abstractmethods__"
+            ));
         }
         if name == "mro" && !is_type_singleton {
             return Ok(pyrust_builtins::bound_method::bound_method(
@@ -603,7 +604,9 @@ pub(crate) fn type_layout_int(class: &Rc<RefCell<PyClass>>, attr: &str) -> Value
                 flags |= TPFLAGS_IS_ABSTRACT;
             }
             match class.borrow().canonical_tag {
-                Some(pyrust_core::CanonicalClassTag::Int | pyrust_core::CanonicalClassTag::Bool) => {
+                Some(
+                    pyrust_core::CanonicalClassTag::Int | pyrust_core::CanonicalClassTag::Bool,
+                ) => {
                     flags |= TPFLAGS_LONG_SUBCLASS;
                 }
                 Some(pyrust_core::CanonicalClassTag::List) => {

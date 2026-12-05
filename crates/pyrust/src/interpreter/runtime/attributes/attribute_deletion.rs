@@ -540,9 +540,13 @@ impl Interpreter {
                 "attribute '{name}' of 'type' objects is not writable"
             ));
         }
-        if name == "__abstractmethods__" && !class.borrow().attrs.contains_key("__abstractmethods__")
+        if name == "__abstractmethods__"
+            && !class.borrow().attrs.contains_key("__abstractmethods__")
         {
-            return Err(pyrust_core::py_err!("AttributeError", "__abstractmethods__"));
+            return Err(pyrust_core::py_err!(
+                "AttributeError",
+                "__abstractmethods__"
+            ));
         }
         // Class metadata is implemented by type-level descriptors in CPython.
         // `__name__` and `__qualname__` are always non-deletable descriptors on

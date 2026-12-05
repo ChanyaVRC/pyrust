@@ -174,9 +174,7 @@ impl Interpreter {
                             .ok()
                             .and_then(|v| v.as_str().map(str::to_string))
                             .unwrap_or_default();
-                        pyrust_core::type_err!(
-                            "descriptor '{desc_name}' needs an argument"
-                        )
+                        pyrust_core::type_err!("descriptor '{desc_name}' needs an argument")
                     })?;
                 let cls_val = cls_arg.value.clone();
                 let bound = self.call_descriptor_protocol_method(
@@ -469,10 +467,7 @@ impl Interpreter {
                     Value::tuple(vec![receiver, func_name]),
                 ]))
             }
-            (
-                "method_descriptor" | "member_descriptor" | "wrapper_descriptor",
-                "__reduce__",
-            ) => {
+            ("method_descriptor" | "member_descriptor" | "wrapper_descriptor", "__reduce__") => {
                 reject_kw()?;
                 if !pos.is_empty() {
                     return Err(pyrust_core::type_err!(
@@ -518,11 +513,7 @@ impl Interpreter {
                 }
                 let backing =
                     effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
-                crate::interpreter::typing_generic_alias_getitem(
-                    self,
-                    &backing,
-                    pos.pop().unwrap(),
-                )
+                crate::interpreter::typing_generic_alias_getitem(self, &backing, pos.pop().unwrap())
             }
             ("types.GenericAlias", "__mro_entries__") => {
                 let backing =
@@ -838,12 +829,15 @@ impl Interpreter {
                 }
                 return Ok(descriptor.clone());
             }
-            let applies = resolve_builtin_owner_class(class_name).is_some_and(|owner_cls| {
-                match value_class(&pos[0]).kind() {
+            let applies =
+                resolve_builtin_owner_class(class_name).is_some_and(|owner_cls| match value_class(
+                    &pos[0],
+                )
+                .kind()
+                {
                     ValueKind::PyClass(oc) => class_is_subclass_of(oc, &owner_cls),
                     _ => false,
-                }
-            });
+                });
             if !applies {
                 let actual = pyrust_core::error_type_name(&pos[0]);
                 return Err(pyrust_core::type_err!(

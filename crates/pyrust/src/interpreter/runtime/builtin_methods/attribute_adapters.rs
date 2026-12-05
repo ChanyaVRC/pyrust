@@ -298,12 +298,14 @@ pub(crate) fn bind_type_metaclass_fallback(
         "__prepare__" => {
             let meta = crate::interpreter::metaclass_of(class);
             let qualname = format!("{}.__prepare__", meta.borrow().qualname);
-            Some(pyrust_builtins::native_builtin_callable::native_class_builtin(
-                Value::builtin_function("type.__prepare__"),
-                Value::py_class(meta),
-                Rc::new("__prepare__".to_string()),
-                Rc::new(qualname),
-            ))
+            Some(
+                pyrust_builtins::native_builtin_callable::native_class_builtin(
+                    Value::builtin_function("type.__prepare__"),
+                    Value::py_class(meta),
+                    Rc::new("__prepare__".to_string()),
+                    Rc::new(qualname),
+                ),
+            )
         }
         _ => None,
     }

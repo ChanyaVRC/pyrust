@@ -597,7 +597,10 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
             for (method, descriptor) in [
                 ("__repr__", "classmethod_descriptor.__repr__"),
                 ("__call__", "classmethod_descriptor.__call__"),
-                ("__getattribute__", "classmethod_descriptor.__getattribute__"),
+                (
+                    "__getattribute__",
+                    "classmethod_descriptor.__getattribute__",
+                ),
                 ("__get__", "classmethod_descriptor.__get__"),
             ] {
                 attrs.insert(method.to_string(), Value::builtin_function(descriptor));

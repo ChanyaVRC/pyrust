@@ -878,7 +878,10 @@ pub(crate) fn native_field_store(
             if info.kind == NativeFieldKind::Member {
                 return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
             }
-            if matches!(info.attr_name, "__mro__" | "__dict__" | "__text_signature__") {
+            if matches!(
+                info.attr_name,
+                "__mro__" | "__dict__" | "__text_signature__"
+            ) {
                 return Err(pyrust_core::py_err!(
                     "AttributeError",
                     "attribute '{}' of 'type' objects is not writable",

@@ -204,7 +204,10 @@ pub(crate) fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
                 | "__delattr__"
         ),
         "method_descriptor" | "wrapper_descriptor" | "classmethod_descriptor" => {
-            matches!(dunder, "__repr__" | "__call__" | "__getattribute__" | "__get__")
+            matches!(
+                dunder,
+                "__repr__" | "__call__" | "__getattribute__" | "__get__"
+            )
         }
         "member_descriptor" | "getset_descriptor" => matches!(
             dunder,
