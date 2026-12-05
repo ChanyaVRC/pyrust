@@ -103,11 +103,6 @@ pub(crate) fn bind_builtin_class_special(
     class: &Rc<RefCell<PyClass>>,
     name: &str,
 ) -> Option<Value> {
-    // `BaseException.args` / `__cause__` / `__context__` / `__traceback__`
-    // are the getset descriptors CPython stores on `BaseException`.
-    if let Some(descriptor) = base_exception_getset_descriptor(class, name) {
-        return Some(descriptor);
-    }
     // Numeric-tower read-only properties and `conjugate` are concrete builtin
     // descriptors. Determine their owner from primitive singleton identity,
     // not from a Python-visible class name: `class int: pass` must not acquire
@@ -283,8 +278,11 @@ pub(super) fn resolve_builtin_owner_class(
     match owner {
         "object" => Some(crate::interpreter::object_class_singleton()),
         "type" => Some(crate::interpreter::type_class_singleton()),
+        "range" => Some(crate::interpreter::range_class_singleton()),
+        "slice" => Some(crate::interpreter::BuiltinTypeClass::Slice.singleton()),
         _ => crate::interpreter::primitive_class_by_name(owner)
             .or_else(|| dict_view_class_by_name(owner))
+            .or_else(|| crate::interpreter::lookup_exc_class(owner))
             // The concrete iterator types own their slot wrappers and method
             // descriptors too (`list_iterator.__next__.__objclass__`, #3852).
             .or_else(|| {
@@ -779,14 +777,6 @@ impl Interpreter {
             // protocol as bound methods (`S.x.__get__`, …), issue #2084.
             if pyrust_builtins::member_descriptor::is_member_descriptor(target)
                 && matches!(name, "__get__" | "__set__" | "__delete__")
-            {
-                return Ok(pyrust_builtins::bound_method::bound_method(
-                    name,
-                    target.clone(),
-                ));
-            }
-            if matches!(name, "__get__" | "__set__" | "__delete__")
-                && base_exception_getset_name(target).is_some()
             {
                 return Ok(pyrust_builtins::bound_method::bound_method(
                     name,

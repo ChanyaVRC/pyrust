@@ -141,14 +141,13 @@ fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     {
         return Some((type_name, dunder));
     }
-    // Issue #2399: `range` owns `__hash__`/`__bool__`/`__repr__` as its own slot
-    // wrappers (`<slot wrapper '__repr__' of 'range' objects>`), unlike the other
-    // primitives where these are inherited from `object` or synthesised via the
-    // type-qualified `primitive_owned_object_dunder` path.  range registers them
-    // directly as `BuiltinFunction("range.__X__")` (helpers.rs RANGE_CLASS init),
-    // so classify them here as wrapper_descriptor.  (`__str__` is NOT owned by
-    // range — it inherits `object.__str__` — so it is excluded.)
-    if type_name == "range" && matches!(dunder, "__hash__" | "__bool__" | "__repr__") {
+    // Issue #2399 / #3860: `range` and `slice` own `__hash__`/`__repr__`/
+    // `__getattribute__` (and `range` owns `__bool__`) as slot wrappers.
+    // (`__str__` is inherited from `object`, so it is excluded.)
+    if (type_name == "range"
+        && matches!(dunder, "__hash__" | "__bool__" | "__repr__" | "__getattribute__"))
+        || (type_name == "slice" && matches!(dunder, "__hash__" | "__repr__" | "__getattribute__"))
+    {
         return Some((type_name, dunder));
     }
     // The closed set of dunders pyrust exposes unbound as slot wrappers
@@ -273,11 +272,12 @@ fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
     {
         return Some((type_name, method));
     }
-    // Issue #2399: `range.__reversed__` is a method_descriptor (every other
-    // range dunder is a slot wrapper, handled by `slot_wrapper_parts`).
-    // `range` is not in `PRIMITIVE_TYPE_NAMES` (it is a VM-native type), so the
-    // guard below would otherwise reject it.
-    if (type_name, method) == ("range", "__reversed__") {
+    // Issue #2399 / #3860: `range` and `slice` own these method_descriptors
+    // (`range.__reversed__`/`__reduce__`/`count`/`index`, `slice.indices`/
+    // `__reduce__`).
+    if (type_name == "range" && matches!(method, "__reversed__" | "__reduce__" | "count" | "index"))
+        || (type_name == "slice" && matches!(method, "indices" | "__reduce__"))
+    {
         return Some((type_name, method));
     }
     // Issue #3816: `<method 'setter' of 'property' objects>`.

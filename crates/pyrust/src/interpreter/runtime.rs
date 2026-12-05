@@ -77,7 +77,7 @@ mod exceptions {
     include!("runtime/exceptions.rs");
 }
 use exceptions::{
-    ExceptionSlotPolicy, base_exception_getset_descriptor, base_exception_getset_name,
+    ExceptionSlotPolicy, exception_native_field_get, exception_native_field_store,
     exception_slot_policy, render_instance_repr,
 };
 pub(crate) use exceptions::{
@@ -168,8 +168,8 @@ mod builtin_methods {
         GeneratorKind, GetItemIter, IndexMap, Interpreter, IteratorPickleSurface, NativeIterFrame,
         NativeIteratorClass, PrimitiveClassKind, PrintOptions, PyBigInt, PyClass, PyDict, PyError,
         PyInstance, PyKey, PySet, PyToPrimitive, Rc, RefCell, RegSlice, Result, Value, ValueKind,
-        apply_format_spec, apply_format_spec_named, base_exception_getset_descriptor,
-        base_exception_getset_name, bind_class_level_method_wrapper, builtin_data_backing,
+        apply_format_spec, apply_format_spec_named, bind_class_level_method_wrapper,
+        builtin_data_backing,
         builtin_iterator_has_length_hint, builtin_iterator_pickle_surface, c3_linearize_classes,
         call_bytes_method_coerced_prevalidated, call_module_init, call_module_repr,
         canonical_class_by_tag, class_descriptor_display_name, class_direct_subclasses,
@@ -299,7 +299,8 @@ mod attributes {
         class_chain_new_slot_wrapped, class_has_custom_getattribute,
         class_hash_inherits_builtin_none, class_is_subclass_of, class_slot_answer,
         class_suppresses_instance_dict, descriptor_get_slot_raw_call, effective_builtin_receiver,
-        exception_slot_policy, full_type_name_str, invoke_class_method, is_custom_getattribute,
+        exception_native_field_get, exception_native_field_store, exception_slot_policy,
+        full_type_name_str, invoke_class_method, is_custom_getattribute,
         is_descriptor_type_method, is_descriptor_type_registry_name, is_exception_class,
         is_type_alias_class, is_typevar_class, lookup_class_attr, metaclass_dunder, metaclass_of,
         mro_has_unslotted_ancestor, mro_slot_allows, native_iterator_class, object_class_singleton,

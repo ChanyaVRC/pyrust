@@ -621,6 +621,8 @@ impl Interpreter {
                             | "complex"
                             | "frozenset"
                             | "mappingproxy"
+                            | "range"
+                            | "slice"
                     )
                 }) =>
             {
@@ -645,6 +647,8 @@ impl Interpreter {
                         // Issue #3326: method_descriptors since CPython 3.11.
                         | ("complex", "__complex__")
                         | ("bytes", "__bytes__")
+                        | ("range", "__reversed__" | "__reduce__")
+                        | ("slice", "__reduce__")
                         // Issue #2760: `__getnewargs__` is a method_descriptor on
                         // every numeric/immutable-sequence primitive, so its
                         // receiver-guard uses the "doesn't apply to" wording.
@@ -751,6 +755,12 @@ impl Interpreter {
                     ("mappingproxy", ValueKind::BuiltinObject { ops, .. })
                         if ops.canonical_class_tag()
                             == Some(pyrust_core::CanonicalClassTag::MappingProxy) =>
+                    {
+                        true
+                    }
+                    ("range", ValueKind::Range { .. } | ValueKind::BigRange { .. }) => true,
+                    ("slice", ValueKind::BuiltinObject { ops, .. })
+                        if pyrust_builtins::slice::is_slice_ops(ops) =>
                     {
                         true
                     }
@@ -948,6 +958,42 @@ impl Interpreter {
                         }
                     }
                     "mappingproxy" => {
+                        self.call_builtin_object_bound_method(&self_val, method, &mut pos, &kw)
+                    }
+                    "range" => {
+                        if method == "__reduce__" {
+                            if !kw.is_empty() {
+                                return Err(pyrust_core::type_err!(
+                                    "range.__reduce__() takes no keyword arguments"
+                                ));
+                            }
+                            return self.eval_object_reduce(&self_val, None);
+                        }
+                        match self_val.kind() {
+                            ValueKind::Range { .. } => {
+                                self.call_range_bound_method(&self_val, method, &mut pos, &kw)
+                            }
+                            ValueKind::BigRange { .. } => {
+                                self.call_big_range_bound_method(&self_val, method, &mut pos, &kw)
+                            }
+                            _ => unreachable!("kind_ok guard above"),
+                        }
+                    }
+                    "slice" => {
+                        if method == "__reduce__" {
+                            if !kw.is_empty() {
+                                return Err(pyrust_core::type_err!(
+                                    "slice.__reduce__() takes no keyword arguments"
+                                ));
+                            }
+                            if !pos.is_empty() {
+                                return Err(pyrust_core::type_err!(
+                                    "slice.__reduce__() takes no arguments ({} given)",
+                                    pos.len()
+                                ));
+                            }
+                            return self.eval_object_reduce(&self_val, None);
+                        }
                         self.call_builtin_object_bound_method(&self_val, method, &mut pos, &kw)
                     }
                     _ => unreachable!("guard matched type_name above"),

@@ -256,12 +256,12 @@ fn call_descriptor_set(
             Ok(())
         }));
     }
-    // Issue #3816: `property.fget`, `staticmethod.__func__`, ... member /
-    // getset descriptors.  Checked after the far more common `property`.
+    // Issue #3816 / #3860: native member / getset descriptors, after the far
+    // more common `property`.
     if let Some(info) =
         pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
     {
-        return Ok(Some(native_field_store(info, &instance, Some(value))));
+        return Ok(Some(native_field_store(interp, info, &instance, Some(value))));
     }
     // General user-defined data descriptor: look up __set__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {
@@ -358,11 +358,12 @@ fn call_descriptor_delete(
             Ok(())
         }));
     }
-    // Issue #3816: member / getset descriptors, after the common `property`.
+    // Issue #3816 / #3860: native member / getset descriptors, after the
+    // common `property`.
     if let Some(info) =
         pyrust_builtins::native_field_descriptor::as_native_field_descriptor(class_val)
     {
-        return Ok(Some(native_field_store(info, &instance, None)));
+        return Ok(Some(native_field_store(interp, info, &instance, None)));
     }
     // General user-defined data descriptor: look up __delete__ on the descriptor's class.
     if let ValueKind::PyInstance(inst) = class_val.kind() {

@@ -96,6 +96,7 @@ pub struct PrimitiveClassAttrs {
     pub flags: PrimitiveClassFlags,
     pub owned_slots: &'static [&'static str],
     pub slot_attr_policy: PrimitiveSlotAttrPolicy,
+    pub native_fields: &'static [crate::native_field_descriptor::NativeFieldSpec],
 }
 
 impl PrimitiveClassAttrs {
@@ -108,7 +109,16 @@ impl PrimitiveClassAttrs {
             flags: PrimitiveClassFlags::NONE,
             owned_slots: &[],
             slot_attr_policy: PrimitiveSlotAttrPolicy::MaterializeDeclared,
+            native_fields: &[],
         }
+    }
+
+    pub const fn with_native_fields(
+        mut self,
+        fields: &'static [crate::native_field_descriptor::NativeFieldSpec],
+    ) -> Self {
+        self.native_fields = fields;
+        self
     }
 
     pub const fn with_native_class_methods(mut self, methods: &'static [&'static str]) -> Self {

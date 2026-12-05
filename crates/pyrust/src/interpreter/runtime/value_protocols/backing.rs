@@ -83,7 +83,8 @@ pub(crate) fn slot_supports_descriptor_get(v: &Value) -> bool {
             true
         }
         ValueKind::BuiltinObject { .. }
-            if pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(v).is_some() =>
+            if pyrust_builtins::numeric_attrs_descriptor::as_getset_descriptor(v).is_some()
+                || pyrust_builtins::native_field_descriptor::is_native_field_descriptor(v) =>
         {
             true
         }

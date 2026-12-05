@@ -231,8 +231,9 @@ fn richcmp_operand_accepted(recv: &Value, operand: &Value, is_equality: bool) ->
     let rt = pyrust_core::builtin_type_name(recv);
     let ot = pyrust_core::builtin_type_name(operand);
     match &*rt {
-        // dict has equality but no ordering.
+        // dict and range have equality but no ordering.
         "dict" => is_equality && ot == "dict",
+        "range" => is_equality && ot == "range",
         // set and frozenset are interchangeable for both equality and the
         // subset/superset ordering comparisons.
         "set" | "frozenset" => matches!(&*ot, "set" | "frozenset"),
@@ -686,16 +687,33 @@ pub(super) fn slot_dunder_table(type_name: &str) -> &'static [(&'static str, u8)
             ("__str__", PA),
         ],
         "range" => &[
+            ("__repr__", PA),
+            ("__hash__", PA),
+            ("__getattribute__", PA),
+            ("__lt__", PA),
+            ("__le__", PA),
+            ("__eq__", PA),
+            ("__ne__", PA),
+            ("__gt__", PA),
+            ("__ge__", PA),
             ("__iter__", PA),
-            ("__reversed__", PA),
+            ("__bool__", PA),
             ("__len__", PA),
             ("__getitem__", PA),
             ("__contains__", PA),
+            ("__reversed__", PA),
+            ("__str__", P),
+        ],
+        "slice" => &[
+            ("__repr__", PA),
+            ("__hash__", PA),
+            ("__getattribute__", PA),
+            ("__lt__", PA),
+            ("__le__", PA),
             ("__eq__", PA),
             ("__ne__", PA),
-            ("__hash__", PA),
-            ("__bool__", PA),
-            ("__repr__", PA),
+            ("__gt__", PA),
+            ("__ge__", PA),
             ("__str__", P),
         ],
         _ => &[],
