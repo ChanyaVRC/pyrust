@@ -807,7 +807,10 @@ fn gc_automatic_trigger_follows_threshold_and_enabled() {
         held.push(new_list());
         assert!(!gc_collection_pending());
         gc_set_enabled(true);
-        assert!(!gc_collection_pending(), "nothing is requested retroactively");
+        assert!(
+            !gc_collection_pending(),
+            "nothing is requested retroactively"
+        );
         held.push(new_list());
         assert!(gc_take_collection_pending());
         assert!(!gc_collection_pending(), "taking the request clears it");
@@ -857,7 +860,10 @@ fn gc_automatic_trigger_waits_for_a_running_collection() {
         );
         drop(guard);
         let next = Value::list(Vec::new());
-        assert!(gc_collection_pending(), "the first allocation after it does");
+        assert!(
+            gc_collection_pending(),
+            "the first allocation after it does"
+        );
         drop((held, next));
     });
 }
@@ -867,7 +873,10 @@ fn gc_long_lived_guard_counts_survivors_like_cpython() {
     on_fresh_registry(|| {
         use crate::gc_registry::gc_promote_collected;
         use crate::{GcCollectOptions, Value, gc_collect, gc_full_collection_allowed};
-        assert!(gc_full_collection_allowed(), "no full collection yet: 0 >= 0 / 4");
+        assert!(
+            gc_full_collection_allowed(),
+            "no full collection yet: 0 >= 0 / 4"
+        );
 
         gc_promote_collected(2, 100);
         assert!(!gc_full_collection_allowed(), "pending 0 < 100 / 4");
