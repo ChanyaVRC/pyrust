@@ -1,30 +1,284 @@
-// `http.cookiejar` module — 100% native-Rust Python 3.12 implementation using
+// `http.cookiejar` module — 100% native-Rust Python 3.12.3 implementation using
 // PyRust's expanded macro toolkit (`pyrust_module!`, `exception`, `class`,
-// `#[varkwargs]`, `PyPath`).
+// `#[native_state]`, `post_load_init`).
 //
-// Provides `LoadError`, `Cookie`, `CookiePolicy`, `DefaultCookiePolicy`,
-// `CookieJar`, `FileCookieJar`, `MozillaCookieJar`, `LWPCookieJar`, and
-// standard RFC 2109/2965/6265 date, domain, and header helpers.
+// Provides `LoadError`, `Absent`, `Cookie`, `CookiePolicy`,
+// `DefaultCookiePolicy`, `CookieJar`, `FileCookieJar`, `MozillaCookieJar`,
+// `LWPCookieJar`, and all CPython 3.12.3 module-level helpers, constants,
+// compiled regex patterns, and `CookieJar` class-level regex attributes.
 //
-// Reference: <https://docs.python.org/3/library/http.cookiejar.html>
+// Reference: CPython 3.12.3 `Lib/http/cookiejar.py`
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pyrust_derive::pyrust_module;
 
+use crate::ast::BinaryOp;
+use crate::builtin_modules::bz2::support::is_exception;
+use crate::builtin_modules::operator::getitem_value;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyInt, PyPath, PyStr, PyValue, PyValueRef,
 };
-use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, value_class};
-use crate::value::{PyDict, PyKey, Value, ValueKind};
+use crate::interpreter::{
+    ExpandedCallArg, Interpreter, render_value_repr, value_class, values_are_identical,
+};
+use crate::value::{PyDict, PyKey, PyModule, Value, ValueKind};
 
-// ── Pure-Rust calendar & HTTP/ISO date helpers ───────────────────────────────
+// ── Constants matching CPython 3.12.3 `Lib/http/cookiejar.py` ────────────────
 
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const HTTPONLY_ATTR: &str = "HTTPOnly";
+const HTTPONLY_PREFIX: &str = "#HttpOnly_";
+const DEFAULT_HTTP_PORT: &str = "80";
+const MISSING_FILENAME_TEXT: &str =
+    "a filename was not supplied (nor was the CookieJar instance initialised with one)";
+const NETSCAPE_HEADER_TEXT: &str = "# Netscape HTTP Cookie File\n# http://curl.haxx.se/rfc/cookie_spec.html\n# This is a generated file!  Do not edit.\n\n";
+const EPOCH_YEAR: i64 = 1970;
+const MAXYEAR: i64 = 9999;
+
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+const MONTHS_LOWER: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+const HTTP_PATH_SAFE: &str = "%/;:@&=+$,!~*'()";
+
+const NETSCAPE_MAGIC_PAT: &str = "#( Netscape)? HTTP Cookie File";
+const TIMEZONE_PAT: &str = r"^([-+])?(\d\d?):?(\d\d)?$";
+const STRICT_DATE_PAT: &str =
+    r"^[SMTWF][a-z][a-z], (\d\d) ([JFMASOND][a-z][a-z]) (\d\d\d\d) (\d\d):(\d\d):(\d\d) GMT$";
+const WEEKDAY_PAT: &str = r"^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*,?\s*";
+const LOOSE_HTTP_DATE_PAT: &str = r"^
+    (\d\d?)            # day
+       (?:\s+|[-\/])
+    (\w+)              # month
+        (?:\s+|[-\/])
+    (\d+)              # year
+    (?:
+          (?:\s+|:)    # separator before clock
+       (\d\d?):(\d\d)  # hour:min
+       (?::(\d\d))?    # optional seconds
+    )?                 # optional clock
+       \s*
+    (?:
+       ([-+]?\d{2,4}|(?![APap][Mm]\b)[A-Za-z]+) # timezone
+       \s*
+    )?
+    (?:
+       \(\w+\)         # ASCII representation of timezone in parens.
+       \s*
+    )?$";
+const ISO_DATE_PAT_EXACT: &str = r#"^
+    (\d{4})              # year
+       [-\/]?
+    (\d\d?)              # numerical month
+       [-\/]?
+    (\d\d?)              # day
+   (?:
+         (?:\s+|[-:Tt])  # separator before clock
+      (\d\d?):?(\d\d)    # hour:min
+      (?::?(\d\d(?:\.\d*)?))?  # optional seconds (and fractional)
+   )?                    # optional clock
+      \s*
+   (?:
+      ([-+]?\d\d?:?(:?\d\d)?
+       |Z|z)             # timezone  (Z is "zero meridian", i.e. GMT)
+      \s*
+   )?$"#;
+
+const HEADER_TOKEN_PAT: &str = r"^\s*([^=\s;,]+)";
+const HEADER_QUOTED_VALUE_PAT: &str = r#"^\s*=\s*\"([^\"\\]*(?:\\.[^\"\\]*)*)\""#;
+const HEADER_VALUE_PAT: &str = r"^\s*=\s*([^\s;,]*)";
+const HEADER_ESCAPE_PAT: &str = r"\\(.)";
+const HEADER_JOIN_ESCAPE_PAT: &str = r#"([\"\\])"#;
+const IPV4_PAT: &str = r"\.\d+$";
+const CUT_PORT_PAT: &str = r":\d+$";
+const ESCAPED_CHAR_PAT: &str = r"%([0-9a-fA-F][0-9a-fA-F])";
+
+const CJ_NON_WORD_PAT: &str = r"\W";
+const CJ_QUOTE_PAT: &str = r#"([\"\\])"#;
+const CJ_STRICT_DOMAIN_PAT: &str = r"\.?[^.]*";
+const CJ_DOMAIN_PAT: &str = r"[^.]*";
+const CJ_DOTS_PAT: &str = r"^\.+";
+const CJ_MAGIC_PAT: &str = r"^\#LWP-Cookies-(\d+\.\d+)";
+
+const SLD_2CHAR_TLDS: [&str; 21] = [
+    "co", "ac", "com", "edu", "org", "net", "gov", "mil", "int", "aero", "biz", "cat", "coop",
+    "info", "jobs", "mobi", "museum", "name", "pro", "travel", "eu",
+];
+
+// ── Per-interpreter `gil_local!` state ───────────────────────────────────────
+
+struct State {
+    module: Rc<RefCell<PyModule>>,
+    deepvalues_iter_cls: Value,
+    absent_cls: Value,
+    word_only_re: Value,
+    header_junk_re: Value,
+    ws_re: Value,
+}
+
+// Per-interpreter state (`gil_local!`):
+// (a) Why: stores the hidden `_DeepValuesIter` class, `Absent` sentinel class,
+//     module handle, and internal pre-compiled regexes (`^\w+$`, `^[=\s;]*`,
+//     `\s+`) as `!Send` `Value` handles.
+// (b) Multi-interpreter / multi-threaded impact: `gil_local!` isolates each
+//     interpreter so classes and compiled regexes never leak across interpreters.
+pyrust_core::gil_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn with_state<R>(f: impl FnOnce(&State) -> R) -> Result<R> {
+    STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(f)
+            .ok_or_else(|| PyError::runtime("http.cookiejar: module state is not initialised".into()))
+    })
+}
+
+fn mod_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
+    let found = STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|s| s.module.borrow().attrs.get(name).cloned())
+    });
+    if let Some(v) = found {
+        return Ok(v);
+    }
+    let m = interp.load_module("http.cookiejar")?;
+    interp.get_attr(&m, name)
+}
+
+fn set_mod_attr(name: &str, val: Value) -> Result<()> {
+    with_state(|s| {
+        s.module.borrow_mut().insert_attr(name.to_string(), val);
+    })
+}
+
+// ── Native iterator state for `deepvalues(mapping)` ──────────────────────────
+
+#[derive(Default)]
+struct DeepValuesIterState {
+    /// Initial mapping to lazily expand on the first `__next__` call.
+    initial: Option<Value>,
+    /// DFS stack of iterators over snapped `list(mapping.values())`.
+    stack: Vec<std::vec::IntoIter<Value>>,
+    done: bool,
+}
+
+fn deepvalues_next(interp: &mut Interpreter, st: &mut DeepValuesIterState) -> Result<Value> {
+    if st.done {
+        return Err(PyError::named("StopIteration", ""));
+    }
+    if let Some(mapping) = st.initial.take() {
+        let vals_view = call_method(interp, &mapping, "values", &[])?;
+        let snapped = interp.collect_iterable(&vals_view)?;
+        st.stack.push(snapped.into_iter());
+    }
+    while let Some(top) = st.stack.last_mut() {
+        let Some(obj) = top.next() else {
+            st.stack.pop();
+            continue;
+        };
+        match interp.get_attr(&obj, "items") {
+            Ok(_) => {
+                let vals_view = call_method(interp, &obj, "values", &[])?;
+                let snapped = interp.collect_iterable(&vals_view)?;
+                st.stack.push(snapped.into_iter());
+            }
+            Err(err) if is_exception(interp, &err, "AttributeError") => {
+                return Ok(obj);
+            }
+            Err(err) => {
+                st.done = true;
+                return Err(err);
+            }
+        }
+    }
+    st.done = true;
+    Err(PyError::named("StopIteration", ""))
+}
+
+// ── Python interop & calendar helpers ────────────────────────────────────────
+
+fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
+    let expanded: Vec<ExpandedCallArg> = args
+        .iter()
+        .cloned()
+        .map(|value| ExpandedCallArg { name: None, value })
+        .collect();
+    interp.call_function_expanded(callee, &expanded)
+}
+
+fn call_kw(
+    interp: &mut Interpreter,
+    callee: Value,
+    pos: &[Value],
+    kw: &[(&str, Value)],
+) -> Result<Value> {
+    let mut expanded = Vec::with_capacity(pos.len() + kw.len());
+    for value in pos {
+        expanded.push(ExpandedCallArg {
+            name: None,
+            value: value.clone(),
+        });
+    }
+    for (k, value) in kw {
+        expanded.push(ExpandedCallArg {
+            name: Some((*k).to_string()),
+            value: value.clone(),
+        });
+    }
+    interp.call_function_expanded(callee, &expanded)
+}
+
+fn call_method(interp: &mut Interpreter, obj: &Value, name: &str, args: &[Value]) -> Result<Value> {
+    let m = interp.get_attr(obj, name)?;
+    call_pos(interp, m, args)
+}
+
+fn get_attr_truthy(interp: &mut Interpreter, obj: &Value, name: &str) -> Result<bool> {
+    let v = interp.get_attr(obj, name)?;
+    interp.truthy_value(&v)
+}
+
+fn value_as_f64(val: &Value) -> Option<f64> {
+    match val.kind() {
+        ValueKind::Float(f) => Some(f),
+        ValueKind::Int(i) => Some(i as f64),
+        ValueKind::Bool(b) => Some(if b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn is_str_instance(interp: &mut Interpreter, val: &Value) -> Result<bool> {
+    if val.as_str().is_some() {
+        return Ok(true);
+    }
+    let res = call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[val.clone(), Value::builtin_function("str")],
+    )?;
+    interp.truthy_value(&res)
+}
+
+fn compile_re(
+    interp: &mut Interpreter,
+    compile_fn: &Value,
+    pattern: &str,
+    flags: Option<&Value>,
+) -> Result<Value> {
+    match flags {
+        Some(f) => call_pos(interp, compile_fn.clone(), &[Value::string(pattern), f.clone()]),
+        None => call_pos(interp, compile_fn.clone(), &[Value::string(pattern)]),
+    }
+}
 
 fn now_unix_secs() -> f64 {
     SystemTime::now()
@@ -48,17 +302,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// Howard Hinnant's days-from-civil algorithm: (Y, M, D) -> days since 1970-01-01.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m_u = m as u64;
-    let doy = (153 * (if m_u > 2 { m_u - 3 } else { m_u + 9 }) + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 /// Weekday index matching Python (`0 = Mon .. 6 = Sun`) from days since 1970-01-01 (Thu = 3).
 fn weekday_from_days(days: i64) -> usize {
     (days + 3).rem_euclid(7) as usize
@@ -75,686 +318,773 @@ fn unix_to_ymdhms(ts: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
     (y, m, d, hh, mm, ss, wd)
 }
 
-fn ymdhms_to_unix(y: i64, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    let days = days_from_civil(y, m, d);
-    Some(days * 86_400 + (hh as i64) * 3600 + (mm as i64) * 60 + (ss as i64))
-}
-
-fn month_name_to_num(s: &str) -> Option<u32> {
-    let prefix: String = s.chars().take(3).collect();
-    match prefix.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
-}
-
-fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = s.split(':');
-    let hh: u32 = parts.next()?.parse().ok()?;
-    let mm: u32 = parts.next()?.parse().ok()?;
-    let ss: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    Some((hh, mm, ss))
-}
-
-fn expand_year(y: i64) -> i64 {
-    if (0..100).contains(&y) {
-        if y < 70 { 2000 + y } else { 1900 + y }
-    } else {
-        y
-    }
-}
-
-fn parse_tz_offset(tz: &str) -> i64 {
-    let t = tz.trim().to_ascii_uppercase();
-    if matches!(t.as_str(), "" | "GMT" | "UTC" | "UT" | "Z") {
-        return 0;
-    }
-    if (t.starts_with('+') || t.starts_with('-')) && t.len() >= 5 {
-        let sign = if t.starts_with('-') { -1 } else { 1 };
-        let digits: String = t[1..].chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 4
-            && let (Ok(hh), Ok(mm)) = (digits[0..2].parse::<i64>(), digits[2..4].parse::<i64>())
-        {
-            return sign * (hh * 3600 + mm * 60);
-        }
-    }
-    0
-}
-
-fn parse_iso2time(text: &str) -> Option<i64> {
-    let s = text.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    let date_part = &s[..10];
-    let mut dp = date_part.split('-');
-    let y: i64 = dp.next()?.parse().ok()?;
-    let m: u32 = dp.next()?.parse().ok()?;
-    let d: u32 = dp.next()?.parse().ok()?;
-    let rest = s[10..].trim();
-    if rest.is_empty() {
-        return ymdhms_to_unix(y, m, d, 0, 0, 0);
-    }
-    let rest = rest
-        .strip_prefix('T')
-        .or_else(|| rest.strip_prefix('t'))
-        .unwrap_or(rest)
-        .trim();
-    let (time_str, tz_str) = if let Some(stripped) = rest.strip_suffix('Z') {
-        (stripped, "Z")
-    } else if let Some(stripped) = rest.strip_suffix('z') {
-        (stripped, "Z")
-    } else if let Some(idx) = rest.find(['+', '-']) {
-        (&rest[..idx], &rest[idx..])
-    } else if let Some((t, tz)) = rest.split_once(' ') {
-        (t, tz)
-    } else {
-        (rest, "")
-    };
-    let (hh, mm, ss) = parse_hms(time_str.trim())?;
-    let base = ymdhms_to_unix(y, m, d, hh, mm, ss)?;
-    Some(base - parse_tz_offset(tz_str))
-}
-
-fn parse_http2time(text: &str) -> Option<i64> {
-    let s = text.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Strip optional weekday prefix ("Sun, " or "Sunday, ").
-    let body = if let Some((_, after)) = s.split_once(',') {
-        after.trim()
-    } else {
-        s
-    };
-    // Try ISO-8601 first if it starts with YYYY-MM-DD.
-    if body.len() >= 10
-        && body.as_bytes()[4] == b'-'
-        && body.as_bytes()[7] == b'-'
-        && let Some(ts) = parse_iso2time(body)
-    {
-        return Some(ts);
-    }
-
-    let tokens: Vec<&str> = body.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    // Format 1: RFC 850 / Netscape "DD-Mon-YYYY HH:MM:SS GMT" or "DD-Mon-YY HH:MM:SS GMT"
-    if tokens[0].contains('-') && tokens.len() >= 2 {
-        let dparts: Vec<&str> = tokens[0].split('-').collect();
-        if dparts.len() == 3
-            && let (Ok(d), Some(m), Ok(y_raw)) = (
-                dparts[0].parse::<u32>(),
-                month_name_to_num(dparts[1]),
-                dparts[2].parse::<i64>(),
+fn extract_timestamp(t: OptValueRef<'_>) -> Result<f64> {
+    match t.as_value() {
+        None => Ok(now_unix_secs()),
+        Some(v) if v.is_none() => Ok(now_unix_secs()),
+        Some(v) => value_as_f64(v).ok_or_else(|| {
+            PyError::named(
+                "TypeError",
+                "an integer or float is required",
             )
-            && let Some((hh, mm, ss)) = parse_hms(tokens[1])
-        {
-            let tz = tokens.get(2).copied().unwrap_or("");
-            let base = ymdhms_to_unix(expand_year(y_raw), m, d, hh, mm, ss)?;
-            return Some(base - parse_tz_offset(tz));
-        }
+        }),
     }
-
-    // Format 2: RFC 1123 / IMF-fixdate "DD Mon YYYY HH:MM:SS GMT"
-    if tokens.len() >= 4
-        && let (Ok(d), Some(m), Ok(y_raw)) = (
-            tokens[0].parse::<u32>(),
-            month_name_to_num(tokens[1]),
-            tokens[2].parse::<i64>(),
-        )
-        && let Some((hh, mm, ss)) = parse_hms(tokens[3])
-    {
-        let tz = tokens.get(4).copied().unwrap_or("");
-        let base = ymdhms_to_unix(expand_year(y_raw), m, d, hh, mm, ss)?;
-        return Some(base - parse_tz_offset(tz));
-    }
-
-    // Format 3: asctime "[Wdy] Mon DD HH:MM:SS YYYY"
-    let start = if tokens.len() >= 5 && month_name_to_num(tokens[1]).is_some() {
-        1
-    } else {
-        0
-    };
-    if tokens.len() >= start + 4
-        && let (Some(m), Ok(d), Some((hh, mm, ss)), Ok(y_raw)) = (
-            month_name_to_num(tokens[start]),
-            tokens[start + 1].parse::<u32>(),
-            parse_hms(tokens[start + 2]),
-            tokens[start + 3].parse::<i64>(),
-        )
-    {
-        let tz = tokens.get(start + 4).copied().unwrap_or("");
-        let base = ymdhms_to_unix(expand_year(y_raw), m, d, hh, mm, ss)?;
-        return Some(base - parse_tz_offset(tz));
-    }
-
-    None
 }
 
-fn format_time2isoz(ts: Option<f64>) -> String {
-    let t = ts.unwrap_or_else(now_unix_secs).floor() as i64;
+fn format_time2isoz(ts: f64) -> String {
+    let t = ts.floor() as i64;
     let (y, m, d, hh, mm, ss, _) = unix_to_ymdhms(t);
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}Z")
 }
 
-fn format_time2netscape(ts: Option<f64>) -> String {
-    let t = ts.unwrap_or_else(now_unix_secs).floor() as i64;
+fn format_time2netscape(ts: f64) -> String {
+    let t = ts.floor() as i64;
     let (y, m, d, hh, mm, ss, wd) = unix_to_ymdhms(t);
-    let wdy = WEEKDAYS[wd];
+    let wdy = DAYS[wd];
     let mon = MONTHS[(m - 1) as usize];
     format!("{wdy}, {d:02}-{mon}-{y:04} {hh:02}:{mm:02}:{ss:02} GMT")
 }
 
-// ── Domain, host, path, and header parsing helpers ───────────────────────────
-
-fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
-    let expanded: Vec<ExpandedCallArg> = args
-        .iter()
-        .cloned()
-        .map(|value| ExpandedCallArg { name: None, value })
-        .collect();
-    interp.call_function_expanded(callee, &expanded)
-}
-
-fn call_method(interp: &mut Interpreter, obj: &Value, name: &str, args: &[Value]) -> Result<Value> {
-    let m = interp.get_attr(obj, name)?;
-    call_pos(interp, m, args)
-}
-
-fn get_attr_truthy(interp: &mut Interpreter, obj: &Value, name: &str) -> Result<bool> {
-    let v = interp.get_attr(obj, name)?;
-    interp.truthy_value(&v)
-}
-
-fn value_as_f64(val: &Value) -> Option<f64> {
-    match val.kind() {
-        ValueKind::Float(f) => Some(f),
-        ValueKind::Int(i) => Some(i as f64),
-        _ => None,
-    }
-}
-
-fn cj_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
-    let m = interp.load_module("http.cookiejar")?;
-    interp.get_attr(&m, name)
-}
-
 fn raise_load_error(interp: &mut Interpreter, msg: impl Into<String>) -> PyError {
     let msg = msg.into();
-    match cj_attr(interp, "LoadError").and_then(|cls| call_pos(interp, cls, &[Value::string(&msg)]))
+    match mod_attr(interp, "LoadError").and_then(|cls| call_pos(interp, cls, &[Value::string(&msg)]))
     {
         Ok(exc) => PyError::raised(exc),
         Err(e) => e,
     }
 }
 
-fn is_ipv4_literal(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
+fn debug_log(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    let dbg = mod_attr(interp, "debug")?;
+    if !interp.truthy_value(&dbg)? {
+        return Ok(Value::none());
     }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+    let mut logger = mod_attr(interp, "logger")?;
+    if !interp.truthy_value(&logger)? {
+        let logging = interp.load_module("logging")?;
+        let get_logger = interp.get_attr(&logging, "getLogger")?;
+        logger = call_pos(interp, get_logger, &[Value::string("http.cookiejar")])?;
+        set_mod_attr("logger", logger.clone())?;
+    }
+    call_method(interp, &logger, "debug", args)
 }
 
-fn is_hdn_str(text: &str) -> bool {
-    if text.is_empty() || is_ipv4_literal(text) {
-        return false;
-    }
-    if text.starts_with('[') && text.ends_with(']') {
-        return false;
-    }
-    let parts: Vec<&str> = text.split('.').collect();
-    for part in &parts {
-        if part.is_empty() {
-            return false;
-        }
-        if !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return false;
-        }
-    }
-    true
+fn warn_unhandled_exception_impl(interp: &mut Interpreter) -> Result<Value> {
+    let io_mod = interp.load_module("io")?;
+    let warnings_mod = interp.load_module("warnings")?;
+    let traceback_mod = interp.load_module("traceback")?;
+    let string_io = interp.get_attr(&io_mod, "StringIO")?;
+    let f = call_pos(interp, string_io, &[])?;
+    let print_exc = interp.get_attr(&traceback_mod, "print_exc")?;
+    call_pos(interp, print_exc, &[Value::none(), f.clone()])?;
+    let msg_val = call_method(interp, &f, "getvalue", &[])?;
+    let msg = msg_val.as_str().unwrap_or_default();
+    let warn_fn = interp.get_attr(&warnings_mod, "warn")?;
+    call_kw(
+        interp,
+        warn_fn,
+        &[Value::string(format!("http.cookiejar bug!\n{msg}"))],
+        &[("stacklevel", Value::int(2))],
+    )?;
+    Ok(Value::none())
 }
 
-fn domain_match_str(a: &str, b: &str) -> bool {
-    let a = a.to_ascii_lowercase();
-    let b = b.to_ascii_lowercase();
-    if a == b {
-        return true;
-    }
-    if !is_hdn_str(&a) {
-        return false;
-    }
-    if let Some(i) = a.rfind(&b)
-        && i + b.len() == a.len()
-        && b.starts_with('.')
-        && !a.starts_with('.')
-    {
-        return true;
-    }
-    false
-}
+// ── Date/time parsing helpers (exact CPython 3.12.3 parity) ──────────────────
 
-fn user_domain_match_str(a: &str, b: &str) -> bool {
-    let a = a.to_ascii_lowercase();
-    let b = b.to_ascii_lowercase();
-    if !(a.starts_with('.') && b.starts_with('.')) {
-        return a == b;
+fn timegm_impl(interp: &mut Interpreter, tt: &Value) -> Result<Value> {
+    let items = interp.collect_iterable(tt)?;
+    if items.len() < 6 {
+        return Err(PyError::named(
+            "ValueError",
+            format!("not enough values to unpack (expected 6, got {})", items.len()),
+        ));
     }
-    if a == b {
-        return true;
-    }
-    if !is_hdn_str(&a[1..]) {
-        return false;
-    }
-    a.ends_with(&b)
-}
+    let year = items[0].as_int().or_else(|| value_as_f64(&items[0]).map(|f| f as i64));
+    let month = items[1].as_int().or_else(|| value_as_f64(&items[1]).map(|f| f as i64));
+    let mday = items[2].as_int().or_else(|| value_as_f64(&items[2]).map(|f| f as i64));
+    let hour = items[3].as_int().or_else(|| value_as_f64(&items[3]).map(|f| f as i64));
+    let min = items[4].as_int().or_else(|| value_as_f64(&items[4]).map(|f| f as i64));
+    let sec = value_as_f64(&items[5]);
 
-fn reach_str(h: &str) -> String {
-    if let Some(i) = h.find('.') {
-        let rest = &h[i..];
-        if !is_hdn_str(h) {
-            return h.to_string();
-        }
-        if rest.matches('.').count() >= 2 || rest == ".local" {
-            return rest.to_string();
-        }
-    }
-    h.to_string()
-}
-
-fn strip_port(host: &str) -> (&str, Option<&str>) {
-    if let Some(rest) = host.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let addr = &host[..=end + 1];
-            let tail = &rest[end + 1..];
-            if let Some(p) = tail.strip_prefix(':') {
-                return (addr, if p.is_empty() { None } else { Some(p) });
-            }
-            return (addr, None);
-        }
-        return (host, None);
-    }
-    if let Some((h, p)) = host.rsplit_once(':')
-        && p.bytes().all(|b| b.is_ascii_digit())
-    {
-        return (h, if p.is_empty() { None } else { Some(p) });
-    }
-    (host, None)
-}
-
-fn url_scheme_host_path(url: &str) -> (String, String, String) {
-    let (scheme, rest) = if let Some((sc, r)) = url.split_once("://") {
-        (sc.to_ascii_lowercase(), r)
-    } else if let Some((sc, r)) = url.split_once(':') {
-        (sc.to_ascii_lowercase(), r)
-    } else {
-        (String::new(), url)
-    };
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let (netloc, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => match rest.find('?') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        },
-    };
-    let host_port = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
-    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    (scheme, host_port.to_string(), path.to_string())
-}
-
-fn get_request_full_url(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    if let Ok(m) = interp.get_attr(request, "get_full_url") {
-        let v = call_pos(interp, m, &[])?;
-        if let Some(s) = v.as_str() {
-            return Ok(s.to_string());
-        }
-    }
-    if let Ok(v) = interp.get_attr(request, "full_url")
-        && let Some(s) = v.as_str()
-    {
-        return Ok(s.to_string());
-    }
-    Ok(String::new())
-}
-
-fn request_host_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    let url = get_request_full_url(interp, request)?;
-    let (_, mut host_port, _) = url_scheme_host_path(&url);
-    if host_port.is_empty()
-        && let Ok(gh) = interp.get_attr(request, "get_header")
-        && let Ok(v) = call_pos(interp, gh, &[Value::string("Host"), Value::string("")])
-        && let Some(s) = v.as_str()
-    {
-        host_port = s.to_string();
-    }
-    let (host, _) = strip_port(&host_port);
-    Ok(host.to_ascii_lowercase())
-}
-
-fn request_port_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    let url = get_request_full_url(interp, request)?;
-    let (scheme, host_port, _) = url_scheme_host_path(&url);
-    let (_, port_opt) = strip_port(&host_port);
-    if let Some(p) = port_opt {
-        return Ok(p.to_string());
-    }
-    if scheme == "https" {
-        Ok("443".to_string())
-    } else {
-        Ok("80".to_string())
-    }
-}
-
-fn eff_request_host_pair(interp: &mut Interpreter, request: &Value) -> Result<(String, String)> {
-    let erhn = request_host_str(interp, request)?;
-    let req_type = interp
-        .get_attr(request, "type")
+    let epoch_year = mod_attr(interp, "EPOCH_YEAR")
         .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let req_host = if !erhn.contains('.') && !is_ipv4_literal(&erhn) && !erhn.is_empty() {
-        format!("{erhn}.local")
-    } else {
-        erhn.clone()
-    };
-    let erhn_eff = if erhn.is_empty() && req_type == "file" {
-        "localhost.local".to_string()
-    } else {
-        req_host.clone()
-    };
-    Ok((erhn_eff, erhn))
-}
+        .and_then(|v| v.as_int())
+        .unwrap_or(EPOCH_YEAR);
 
-fn request_path_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    let url = get_request_full_url(interp, request)?;
-    let (_, _, path) = url_scheme_host_path(&url);
-    if path.is_empty() || !path.starts_with('/') {
-        return Ok(format!("/{path}"));
+    if let (Some(y), Some(mo), Some(md), Some(hr), Some(mi), Some(se)) =
+        (year, month, mday, hour, min, sec)
+        && y >= epoch_year
+        && (1..=12).contains(&mo)
+        && (1..=31).contains(&md)
+        && (0..=24).contains(&hr)
+        && (0..=59).contains(&mi)
+        && (0.0..=61.0).contains(&se)
+    {
+        let timegm_fn = mod_attr(interp, "timegm")?;
+        return call_pos(interp, timegm_fn, std::slice::from_ref(tt));
     }
-    Ok(path)
+    Ok(Value::none())
 }
 
-fn default_cookie_path(req_path: &str) -> String {
-    if let Some(idx) = req_path.rfind('/') {
-        if idx == 0 {
-            "/".to_string()
-        } else {
-            req_path[..idx].to_string()
+fn offset_from_tz_string_impl(interp: &mut Interpreter, tz: &Value) -> Result<Value> {
+    let utc_zones = mod_attr(interp, "UTC_ZONES")?;
+    let in_utc = interp.eval_binary(tz.clone(), BinaryOp::In, utc_zones)?;
+    if interp.truthy_value(&in_utc)? {
+        return Ok(Value::int(0));
+    }
+    let tz_re = mod_attr(interp, "TIMEZONE_RE")?;
+    let m = call_method(interp, &tz_re, "search", std::slice::from_ref(tz))?;
+    if m.is_none() {
+        return Ok(Value::none());
+    }
+    let g1 = call_method(interp, &m, "group", &[Value::int(1)])?;
+    let g2 = call_method(interp, &m, "group", &[Value::int(2)])?;
+    let g3 = call_method(interp, &m, "group", &[Value::int(3)])?;
+
+    let g2_int = call_pos(interp, Value::builtin_function("int"), &[g2])?
+        .as_int()
+        .unwrap_or(0);
+    let mut offset = 3600 * g2_int;
+    if interp.truthy_value(&g3)? {
+        let g3_int = call_pos(interp, Value::builtin_function("int"), &[g3])?
+            .as_int()
+            .unwrap_or(0);
+        offset += 60 * g3_int;
+    }
+    if g1.as_str() == Some("-") {
+        offset = -offset;
+    }
+    Ok(Value::int(offset))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn str2time_impl(
+    interp: &mut Interpreter,
+    day: &Value,
+    mon: &Value,
+    yr: &Value,
+    hr: &Value,
+    min: &Value,
+    sec: &Value,
+    tz: &Value,
+) -> Result<Value> {
+    let int_fn = Value::builtin_function("int");
+    let yr_val = call_pos(interp, int_fn.clone(), std::slice::from_ref(yr))?;
+    let mut yr_i = yr_val.as_int().unwrap_or(i64::MAX);
+    if yr_i > MAXYEAR {
+        return Ok(Value::none());
+    }
+
+    // Translate month name (or numeric month) to 1..=12.
+    let mon_lower = call_method(interp, mon, "lower", &[])?;
+    let mon_num: i64 = if let Some(ms) = mon_lower.as_str()
+        && let Some(idx) = MONTHS_LOWER.iter().position(|&m| m == ms)
+    {
+        (idx as i64) + 1
+    } else {
+        match call_pos(interp, int_fn.clone(), std::slice::from_ref(mon)) {
+            Ok(v) => {
+                let imon = v.as_int().unwrap_or(0);
+                if (1..=12).contains(&imon) {
+                    imon
+                } else {
+                    return Ok(Value::none());
+                }
+            }
+            Err(err) if is_exception(interp, &err, "ValueError") => return Ok(Value::none()),
+            Err(err) => return Err(err),
         }
+    };
+
+    let zero = Value::int(0);
+    let hr_v = if hr.is_none() { &zero } else { hr };
+    let min_v = if min.is_none() { &zero } else { min };
+    let sec_v = if sec.is_none() { &zero } else { sec };
+
+    let day_i = call_pos(interp, int_fn.clone(), std::slice::from_ref(day))?;
+    let hr_i = call_pos(interp, int_fn.clone(), std::slice::from_ref(hr_v))?;
+    let min_i = call_pos(interp, int_fn.clone(), std::slice::from_ref(min_v))?;
+    let sec_i = call_pos(interp, int_fn, std::slice::from_ref(sec_v))?;
+
+    if yr_i < 1000 {
+        let time_mod = interp.load_module("time")?;
+        let now_val = call_method(interp, &time_mod, "time", &[])?;
+        let local = call_method(interp, &time_mod, "localtime", &[now_val])?;
+        let cur_yr_val = getitem_value(interp, local, Value::int(0))?;
+        let cur_yr = cur_yr_val.as_int().unwrap_or(2000);
+        let mut m = cur_yr % 100;
+        let tmp = yr_i;
+        yr_i = yr_i + cur_yr - m;
+        m -= tmp;
+        if m.abs() > 50 {
+            if m > 0 {
+                yr_i += 100;
+            } else {
+                yr_i -= 100;
+            }
+        }
+    }
+
+    let tt = Value::tuple(vec![
+        Value::int(yr_i),
+        Value::int(mon_num),
+        day_i,
+        hr_i,
+        min_i,
+        sec_i,
+        tz.clone(),
+    ]);
+    let t = timegm_impl(interp, &tt)?;
+    if t.is_none() {
+        return Ok(Value::none());
+    }
+
+    let tz_str = if tz.is_none() {
+        Value::string("UTC")
     } else {
-        "/".to_string()
+        call_method(interp, tz, "upper", &[])?
+    };
+    let offset = offset_from_tz_string_impl(interp, &tz_str)?;
+    if offset.is_none() {
+        return Ok(Value::none());
     }
+    interp.eval_binary(t, BinaryOp::Sub, offset)
 }
 
-fn request_scheme_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    if let Ok(t) = interp.get_attr(request, "type")
-        && let Some(s) = t.as_str()
-    {
-        return Ok(s.to_ascii_lowercase());
+fn http2time_impl(interp: &mut Interpreter, text: &Value) -> Result<Value> {
+    let strict_re = mod_attr(interp, "STRICT_DATE_RE")?;
+    let m = call_method(interp, &strict_re, "search", std::slice::from_ref(text))?;
+    if !m.is_none() {
+        let groups_val = call_method(interp, &m, "groups", &[])?;
+        let g = interp.collect_iterable(&groups_val)?;
+        if g.len() == 6 {
+            let mon_low = call_method(interp, &g[1], "lower", &[])?;
+            let months_lower = mod_attr(interp, "MONTHS_LOWER")?;
+            let mon_idx = call_method(interp, &months_lower, "index", &[mon_low])?
+                .as_int()
+                .unwrap_or(0);
+            let int_fn = Value::builtin_function("int");
+            let float_fn = Value::builtin_function("float");
+            let tt = Value::tuple(vec![
+                call_pos(interp, int_fn.clone(), std::slice::from_ref(&g[2]))?,
+                Value::int(mon_idx + 1),
+                call_pos(interp, int_fn.clone(), std::slice::from_ref(&g[0]))?,
+                call_pos(interp, int_fn.clone(), std::slice::from_ref(&g[3]))?,
+                call_pos(interp, int_fn, std::slice::from_ref(&g[4]))?,
+                call_pos(interp, float_fn, std::slice::from_ref(&g[5]))?,
+            ]);
+            return timegm_impl(interp, &tt);
+        }
     }
-    let url = get_request_full_url(interp, request)?;
-    Ok(url_scheme_host_path(&url).0)
+
+    let stripped = call_method(interp, text, "lstrip", &[])?;
+    let weekday_re = mod_attr(interp, "WEEKDAY_RE")?;
+    let cleaned = call_method(
+        interp,
+        &weekday_re,
+        "sub",
+        &[Value::string(""), stripped, Value::int(1)],
+    )?;
+    let loose_re = mod_attr(interp, "LOOSE_HTTP_DATE_RE")?;
+    let m = call_method(interp, &loose_re, "search", &[cleaned])?;
+    if m.is_none() {
+        return Ok(Value::none());
+    }
+    let groups_val = call_method(interp, &m, "groups", &[])?;
+    let g = interp.collect_iterable(&groups_val)?;
+    if g.len() < 7 {
+        return Ok(Value::none());
+    }
+    str2time_impl(interp, &g[0], &g[1], &g[2], &g[3], &g[4], &g[5], &g[6])
 }
 
-fn request_origin_host_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
-    if let Ok(v) = interp.get_attr(request, "origin_req_host")
-        && let Some(s) = v.as_str()
-    {
-        return Ok(s.to_ascii_lowercase());
+fn iso2time_impl(interp: &mut Interpreter, text: &Value) -> Result<Value> {
+    let stripped = call_method(interp, text, "lstrip", &[])?;
+    let iso_re = mod_attr(interp, "ISO_DATE_RE")?;
+    let m = call_method(interp, &iso_re, "search", &[stripped])?;
+    if m.is_none() {
+        return Ok(Value::none());
     }
-    request_host_str(interp, request)
+    let groups_val = call_method(interp, &m, "groups", &[])?;
+    let g = interp.collect_iterable(&groups_val)?;
+    if g.len() < 7 {
+        return Ok(Value::none());
+    }
+    // groups: (yr, mon, day, hr, min, sec, tz, _)
+    str2time_impl(interp, &g[2], &g[1], &g[0], &g[3], &g[4], &g[5], &g[6])
 }
 
-fn request_unverifiable_bool(interp: &mut Interpreter, request: &Value) -> Result<bool> {
-    if let Ok(v) = interp.get_attr(request, "unverifiable") {
-        return interp.truthy_value(&v);
+// ── Header parsing & joining helpers ─────────────────────────────────────────
+
+fn unmatched_impl(interp: &mut Interpreter, match_obj: &Value) -> Result<Value> {
+    let span = call_method(interp, match_obj, "span", &[Value::int(0)])?;
+    let bounds = interp.collect_iterable(&span)?;
+    let start = bounds.first().and_then(Value::as_int).unwrap_or(0) as usize;
+    let end = bounds.get(1).and_then(Value::as_int).unwrap_or(0) as usize;
+    let string_val = interp.get_attr(match_obj, "string")?;
+    let s = string_val.as_str().ok_or_else(|| {
+        PyError::named("TypeError", "match.string must be a str")
+    })?;
+    let mut out = String::with_capacity(s.len());
+    for (idx, ch) in s.chars().enumerate() {
+        if idx < start || idx >= end {
+            out.push(ch);
+        }
+    }
+    Ok(Value::string(out))
+}
+
+fn split_header_words_impl(interp: &mut Interpreter, header_values: &Value) -> Result<Value> {
+    if is_str_instance(interp, header_values)? {
+        return Err(PyError::named("AssertionError", ""));
+    }
+    let token_re = mod_attr(interp, "HEADER_TOKEN_RE")?;
+    let quoted_re = mod_attr(interp, "HEADER_QUOTED_VALUE_RE")?;
+    let value_re = mod_attr(interp, "HEADER_VALUE_RE")?;
+    let escape_re = mod_attr(interp, "HEADER_ESCAPE_RE")?;
+    let junk_re = with_state(|s| s.header_junk_re.clone())?;
+
+    let mut result: Vec<Value> = Vec::new();
+    for orig_text in interp.collect_iterable(header_values)? {
+        let mut text = orig_text.clone();
+        let mut pairs: Vec<Value> = Vec::new();
+        while interp.truthy_value(&text)? {
+            let m = call_method(interp, &token_re, "search", std::slice::from_ref(&text))?;
+            if !m.is_none() {
+                text = unmatched_impl(interp, &m)?;
+                let name = call_method(interp, &m, "group", &[Value::int(1)])?;
+                let mq = call_method(interp, &quoted_re, "search", std::slice::from_ref(&text))?;
+                let value = if !mq.is_none() {
+                    text = unmatched_impl(interp, &mq)?;
+                    let raw = call_method(interp, &mq, "group", &[Value::int(1)])?;
+                    call_method(interp, &escape_re, "sub", &[Value::string(r"\1"), raw])?
+                } else {
+                    let mv = call_method(interp, &value_re, "search", std::slice::from_ref(&text))?;
+                    if !mv.is_none() {
+                        text = unmatched_impl(interp, &mv)?;
+                        let raw = call_method(interp, &mv, "group", &[Value::int(1)])?;
+                        call_method(interp, &raw, "rstrip", &[])?
+                    } else {
+                        Value::none()
+                    }
+                };
+                pairs.push(Value::tuple(vec![name, value]));
+            } else {
+                let lstripped = call_method(interp, &text, "lstrip", &[])?;
+                if lstripped.as_str().is_some_and(|s| s.starts_with(',')) {
+                    let rest = &lstripped.as_str().unwrap()[1..];
+                    text = Value::string(rest);
+                    if !pairs.is_empty() {
+                        result.push(Value::list(std::mem::take(&mut pairs)));
+                    }
+                } else {
+                    let subn_res =
+                        call_method(interp, &junk_re, "subn", &[Value::string(""), text.clone()])?;
+                    let parts = interp.collect_iterable(&subn_res)?;
+                    let non_junk = parts.first().cloned().unwrap_or_else(|| Value::string(""));
+                    let nr_junk = parts.get(1).and_then(Value::as_int).unwrap_or(0);
+                    if nr_junk <= 0 {
+                        let o = orig_text.as_str().unwrap_or_default();
+                        let t = text.as_str().unwrap_or_default();
+                        return Err(PyError::named(
+                            "AssertionError",
+                            format!("split_header_words bug: '{o}', '{t}'"),
+                        ));
+                    }
+                    text = non_junk;
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            result.push(Value::list(pairs));
+        }
+    }
+    Ok(Value::list(result))
+}
+
+fn join_header_words_impl(interp: &mut Interpreter, lists: &Value) -> Result<Value> {
+    let join_escape_re = mod_attr(interp, "HEADER_JOIN_ESCAPE_RE")?;
+    let word_only_re = with_state(|s| s.word_only_re.clone())?;
+
+    let mut headers: Vec<String> = Vec::new();
+    for pairs in interp.collect_iterable(lists)? {
+        let mut attr: Vec<String> = Vec::new();
+        for pair in interp.collect_iterable(&pairs)? {
+            let items = interp.collect_iterable(&pair)?;
+            if items.len() != 2 {
+                return Err(PyError::named(
+                    "ValueError",
+                    format!("expected 2 values to unpack, got {}", items.len()),
+                ));
+            }
+            let k_val = &items[0];
+            let v_val = &items[1];
+            let k_str = k_val.as_str().map(str::to_string).unwrap_or_else(|| {
+                call_pos(interp, Value::builtin_function("str"), std::slice::from_ref(k_val))
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            });
+            if !v_val.is_none() {
+                let m = call_method(interp, &word_only_re, "search", std::slice::from_ref(v_val))?;
+                let v_formatted = if m.is_none() {
+                    let escaped = call_method(
+                        interp,
+                        &join_escape_re,
+                        "sub",
+                        &[Value::string(r"\\\1"), v_val.clone()],
+                    )?;
+                    let es = escaped.as_str().unwrap_or_default();
+                    format!("\"{es}\"")
+                } else {
+                    v_val.as_str().unwrap_or_default().to_string()
+                };
+                attr.push(format!("{k_str}={v_formatted}"));
+            } else {
+                attr.push(k_str);
+            }
+        }
+        if !attr.is_empty() {
+            headers.push(attr.join("; "));
+        }
+    }
+    Ok(Value::string(headers.join(", ")))
+}
+
+fn strip_quotes_str(text: &str) -> String {
+    let text = text.strip_prefix('"').unwrap_or(text);
+    let text = text.strip_suffix('"').unwrap_or(text);
+    text.to_string()
+}
+
+fn parse_ns_headers_impl(interp: &mut Interpreter, ns_headers: &Value) -> Result<Value> {
+    const KNOWN_ATTRS: [&str; 7] = [
+        "expires", "domain", "path", "secure", "version", "port", "max-age",
+    ];
+    let mut result: Vec<Value> = Vec::new();
+    for ns_header_val in interp.collect_iterable(ns_headers)? {
+        let ns_header = ns_header_val.as_str().ok_or_else(|| {
+            PyError::named("TypeError", "header must be a str")
+        })?;
+        let mut pairs: Vec<Value> = Vec::new();
+        let mut version_set = false;
+        for (ii, raw_param) in ns_header.split(';').enumerate() {
+            let param_val = call_method(interp, &Value::string(raw_param), "strip", &[])?;
+            let param = param_val.as_str().unwrap_or_default();
+            let (raw_key, has_sep, raw_val) = match param.split_once('=') {
+                Some((k, v)) => (k, true, v),
+                None => (param, false, ""),
+            };
+            let key_val = call_method(interp, &Value::string(raw_key), "strip", &[])?;
+            let mut key = key_val.as_str().unwrap_or_default().to_string();
+            if key.is_empty() {
+                if ii == 0 {
+                    break;
+                } else {
+                    continue;
+                }
+            }
+            let mut val: Value = if has_sep {
+                call_method(interp, &Value::string(raw_val), "strip", &[])?
+            } else {
+                Value::none()
+            };
+            if ii != 0 {
+                let lc = key.to_lowercase();
+                if KNOWN_ATTRS.contains(&lc.as_str()) {
+                    key = lc;
+                }
+                if key == "version" {
+                    if let Some(vs) = val.as_str() {
+                        val = Value::string(strip_quotes_str(vs));
+                    }
+                    version_set = true;
+                } else if key == "expires"
+                    && let Some(vs) = val.as_str()
+                {
+                    let unquoted = Value::string(strip_quotes_str(vs));
+                    val = http2time_impl(interp, &unquoted)?;
+                }
+            }
+            pairs.push(Value::tuple(vec![Value::string(key), val]));
+        }
+        if !pairs.is_empty() {
+            if !version_set {
+                pairs.push(Value::tuple(vec![
+                    Value::string("version"),
+                    Value::string("0"),
+                ]));
+            }
+            result.push(Value::list(pairs));
+        }
+    }
+    Ok(Value::list(result))
+}
+
+// ── Domain, host, path, port, and URL helpers (exact CPython 3.12.3 parity) ──
+
+fn ipv4_re_search(interp: &mut Interpreter, text: &str) -> Result<bool> {
+    let ipv4_re = mod_attr(interp, "IPV4_RE")?;
+    let m = call_method(interp, &ipv4_re, "search", &[Value::string(text)])?;
+    Ok(!m.is_none())
+}
+
+fn is_hdn_impl(interp: &mut Interpreter, text: &str) -> Result<bool> {
+    if ipv4_re_search(interp, text)? {
+        return Ok(false);
+    }
+    if text.is_empty() {
+        return Ok(false);
+    }
+    if text.starts_with('.') || text.ends_with('.') {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn liberal_is_hdn_impl(interp: &mut Interpreter, text: &str) -> Result<bool> {
+    Ok(!ipv4_re_search(interp, text)?)
+}
+
+fn domain_match_impl(interp: &mut Interpreter, a: &str, b: &str) -> Result<bool> {
+    let a = a.to_lowercase();
+    let b = b.to_lowercase();
+    if a == b {
+        return Ok(true);
+    }
+    if !is_hdn_impl(interp, &a)? {
+        return Ok(false);
+    }
+    let Some(i) = a.rfind(&b) else {
+        return Ok(false);
+    };
+    if i == 0 {
+        return Ok(false);
+    }
+    if !b.starts_with('.') {
+        return Ok(false);
+    }
+    if !is_hdn_impl(interp, &b[1..])? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn user_domain_match_impl(interp: &mut Interpreter, a: &str, b: &str) -> Result<bool> {
+    let a = a.to_lowercase();
+    let b = b.to_lowercase();
+    if !(liberal_is_hdn_impl(interp, &a)? && liberal_is_hdn_impl(interp, &b)?) {
+        return Ok(a == b);
+    }
+    let initial_dot = b.starts_with('.');
+    if initial_dot && a.ends_with(&b) {
+        return Ok(true);
+    }
+    if !initial_dot && a == b {
+        return Ok(true);
     }
     Ok(false)
 }
 
-/// Split a single `Set-Cookie` / `Set-Cookie2` / `Set-Cookie3` header into
-/// `(key, Option<value>)` pairs (preserving quoted values and escaping).
-fn parse_cookie_attrs_str(header: &str) -> Vec<(String, Option<String>)> {
-    let mut pairs = Vec::new();
-    let bytes = header.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+fn reach_impl(interp: &mut Interpreter, h: &str) -> Result<String> {
+    if let Some(i) = h.find('.') {
+        let b = &h[i + 1..];
+        if is_hdn_impl(interp, h)? && (b.contains('.') || b == "local") {
+            return Ok(format!(".{b}"));
+        }
+    }
+    Ok(h.to_string())
+}
 
-    while i < len {
-        // Skip whitespace and stray semicolons.
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let start = i;
-        while i < len && bytes[i] != b'=' && bytes[i] != b';' {
-            i += 1;
-        }
-        let key = header[start..i].trim().to_string();
-        if i < len && bytes[i] == b'=' {
-            i += 1;
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
+fn request_host_impl(interp: &mut Interpreter, request: &Value) -> Result<String> {
+    let url = call_method(interp, request, "get_full_url", &[])?;
+    let urllib_parse = interp.load_module("urllib.parse")?;
+    let parsed = call_method(interp, &urllib_parse, "urlparse", &[url])?;
+    let mut host = getitem_value(interp, parsed, Value::int(1))?;
+    if host.as_str() == Some("") {
+        host = call_method(
+            interp,
+            request,
+            "get_header",
+            &[Value::string("Host"), Value::string("")],
+        )?;
+    }
+    let cut_re = mod_attr(interp, "cut_port_re")?;
+    let cut = call_method(interp, &cut_re, "sub", &[Value::string(""), host, Value::int(1)])?;
+    let low = call_method(interp, &cut, "lower", &[])?;
+    Ok(low.as_str().unwrap_or_default().to_string())
+}
+
+fn eff_request_host_impl(interp: &mut Interpreter, request: &Value) -> Result<(String, String)> {
+    let req_host = request_host_impl(interp, request)?;
+    let erhn = if !req_host.contains('.') {
+        format!("{req_host}.local")
+    } else {
+        req_host.clone()
+    };
+    Ok((req_host, erhn))
+}
+
+fn uppercase_escaped_char_impl(interp: &mut Interpreter, match_obj: &Value) -> Result<Value> {
+    let g1 = call_method(interp, match_obj, "group", &[Value::int(1)])?;
+    let up = call_method(interp, &g1, "upper", &[])?;
+    let s = up.as_str().unwrap_or_default();
+    Ok(Value::string(format!("%{s}")))
+}
+
+fn escape_path_impl(interp: &mut Interpreter, path: &Value) -> Result<Value> {
+    let urllib_parse = interp.load_module("urllib.parse")?;
+    let safe = mod_attr(interp, "HTTP_PATH_SAFE")?;
+    let quoted = call_method(interp, &urllib_parse, "quote", &[path.clone(), safe])?;
+    let escaped_re = mod_attr(interp, "ESCAPED_CHAR_RE")?;
+    let upper_fn = mod_attr(interp, "uppercase_escaped_char")?;
+    call_method(interp, &escaped_re, "sub", &[upper_fn, quoted])
+}
+
+fn request_path_impl(interp: &mut Interpreter, request: &Value) -> Result<String> {
+    let url = call_method(interp, request, "get_full_url", &[])?;
+    let urllib_parse = interp.load_module("urllib.parse")?;
+    let parts = call_method(interp, &urllib_parse, "urlsplit", &[url])?;
+    let raw_path = interp.get_attr(&parts, "path")?;
+    let escaped = escape_path_impl(interp, &raw_path)?;
+    let path = escaped.as_str().unwrap_or_default();
+    if !path.starts_with('/') {
+        Ok(format!("/{path}"))
+    } else {
+        Ok(path.to_string())
+    }
+}
+
+fn request_port_impl(interp: &mut Interpreter, request: &Value) -> Result<Value> {
+    let host_val = interp.get_attr(request, "host")?;
+    let host = host_val.as_str().unwrap_or_default();
+    if let Some(i) = host.find(':') {
+        let port = &host[i + 1..];
+        let port_val = Value::string(port);
+        match call_pos(interp, Value::builtin_function("int"), std::slice::from_ref(&port_val)) {
+            Ok(_) => Ok(port_val),
+            Err(err) if is_exception(interp, &err, "ValueError") => {
+                let _ = debug_log(
+                    interp,
+                    &[Value::string("nonnumeric port: '%s'"), port_val],
+                );
+                Ok(Value::none())
             }
-            let val = if i < len && bytes[i] == b'"' {
-                i += 1;
-                let mut buf = String::new();
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        buf.push(bytes[i + 1] as char);
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        let ch = header[i..].chars().next().unwrap();
-                        buf.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                while i < len && bytes[i] != b';' {
-                    i += 1;
-                }
-                buf
-            } else {
-                let vstart = i;
-                while i < len && bytes[i] != b';' {
-                    i += 1;
-                }
-                header[vstart..i].trim().to_string()
-            };
-            pairs.push((key, Some(val)));
-        } else if !key.is_empty() {
-            pairs.push((key, None));
+            Err(err) => Err(err),
         }
+    } else {
+        mod_attr(interp, "DEFAULT_HTTP_PORT")
     }
-    pairs
 }
 
-fn escape_lwp_value(val: &str) -> String {
-    let needs_quote = val.is_empty()
-        || val
-            .bytes()
-            .any(|b| b <= 0x20 || matches!(b, b';' | b',' | b'"' | b'\\' | b'='));
-    if !needs_quote {
-        return val.to_string();
-    }
-    let mut out = String::with_capacity(val.len() + 2);
-    out.push('"');
-    for ch in val.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
+fn is_third_party_impl(interp: &mut Interpreter, request: &Value) -> Result<bool> {
+    let req_host = request_host_impl(interp, request)?;
+    let origin_val = interp.get_attr(request, "origin_req_host")?;
+    let origin = origin_val.as_str().unwrap_or_default();
+    let r = reach_impl(interp, origin)?;
+    Ok(!domain_match_impl(interp, &req_host, &r)?)
 }
 
-fn format_lwp_cookie_str(interp: &mut Interpreter, cookie: &Value) -> Result<String> {
-    let name = interp
-        .get_attr(cookie, "name")?
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let value_val = interp.get_attr(cookie, "value")?;
-    let path = interp
-        .get_attr(cookie, "path")?
-        .as_str()
-        .unwrap_or("/")
-        .to_string();
-    let domain = interp
-        .get_attr(cookie, "domain")?
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let port_val = interp.get_attr(cookie, "port")?;
-    let port_spec = get_attr_truthy(interp, cookie, "port_specified")?;
+fn request_scheme_str(interp: &mut Interpreter, request: &Value) -> Result<String> {
+    let t = interp.get_attr(request, "type")?;
+    Ok(t.as_str().unwrap_or_default().to_string())
+}
+
+// ── LWP serialization helper (exact CPython 3.12.3 parity) ───────────────────
+
+fn lwp_cookie_str_impl(interp: &mut Interpreter, cookie: &Value) -> Result<Value> {
+    let name = interp.get_attr(cookie, "name")?;
+    let value = interp.get_attr(cookie, "value")?;
+    let path = interp.get_attr(cookie, "path")?;
+    let domain = interp.get_attr(cookie, "domain")?;
+    let port = interp.get_attr(cookie, "port")?;
     let path_spec = get_attr_truthy(interp, cookie, "path_specified")?;
+    let port_spec = get_attr_truthy(interp, cookie, "port_specified")?;
     let domain_dot = get_attr_truthy(interp, cookie, "domain_initial_dot")?;
     let secure = get_attr_truthy(interp, cookie, "secure")?;
-    let expires_val = interp.get_attr(cookie, "expires")?;
+    let expires = interp.get_attr(cookie, "expires")?;
     let discard = get_attr_truthy(interp, cookie, "discard")?;
-    let comment_val = interp.get_attr(cookie, "comment")?;
-    let comment_url_val = interp.get_attr(cookie, "comment_url")?;
-    let version = interp.get_attr(cookie, "version")?.as_int().unwrap_or(0);
+    let comment = interp.get_attr(cookie, "comment")?;
+    let comment_url = interp.get_attr(cookie, "comment_url")?;
+    let version = interp.get_attr(cookie, "version")?;
 
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(v) = value_val.as_str() {
-        parts.push(format!("{name}={}", escape_lwp_value(v)));
-    } else {
-        parts.push(name);
-    }
-    parts.push(format!("path={}", escape_lwp_value(&path)));
-    parts.push(format!("domain={}", escape_lwp_value(&domain)));
-    if let Some(p) = port_val.as_str() {
-        parts.push(format!("port={}", escape_lwp_value(p)));
+    let mut h: Vec<Value> = vec![
+        Value::tuple(vec![name, value]),
+        Value::tuple(vec![Value::string("path"), path]),
+        Value::tuple(vec![Value::string("domain"), domain]),
+    ];
+    if !port.is_none() {
+        h.push(Value::tuple(vec![Value::string("port"), port]));
     }
     if path_spec {
-        parts.push("path_spec".to_string());
+        h.push(Value::tuple(vec![Value::string("path_spec"), Value::none()]));
     }
     if port_spec {
-        parts.push("port_spec".to_string());
+        h.push(Value::tuple(vec![Value::string("port_spec"), Value::none()]));
     }
     if domain_dot {
-        parts.push("domain_dot".to_string());
+        h.push(Value::tuple(vec![Value::string("domain_dot"), Value::none()]));
     }
     if secure {
-        parts.push("secure".to_string());
+        h.push(Value::tuple(vec![Value::string("secure"), Value::none()]));
     }
-    if !expires_val.is_none()
-        && let Some(t) = value_as_f64(&expires_val)
-    {
-        parts.push(format!("expires=\"{}\"", format_time2isoz(Some(t))));
+    if interp.truthy_value(&expires)? {
+        let exp_f = call_pos(interp, Value::builtin_function("float"), &[expires])?;
+        let exp_ts = value_as_f64(&exp_f).unwrap_or(0.0);
+        h.push(Value::tuple(vec![
+            Value::string("expires"),
+            Value::string(format_time2isoz(exp_ts)),
+        ]));
     }
     if discard {
-        parts.push("discard".to_string());
+        h.push(Value::tuple(vec![Value::string("discard"), Value::none()]));
     }
-    if let Some(c) = comment_val.as_str() {
-        parts.push(format!("comment={}", escape_lwp_value(c)));
+    if interp.truthy_value(&comment)? {
+        h.push(Value::tuple(vec![Value::string("comment"), comment]));
     }
-    if let Some(cu) = comment_url_val.as_str() {
-        parts.push(format!("commenturl={}", escape_lwp_value(cu)));
+    if interp.truthy_value(&comment_url)? {
+        h.push(Value::tuple(vec![
+            Value::string("commenturl"),
+            comment_url,
+        ]));
     }
-    if let Ok(rest) = interp.get_attr(cookie, "_rest")
-        && let Some(d) = rest.as_dict()
-    {
-        let mut keys: Vec<(String, Value)> = Vec::new();
-        for (k, v) in d.iter() {
-            if let PyKey::Str(sv) = k
-                && let Some(ks) = sv.as_str()
-            {
-                keys.push((ks.to_string(), v.clone()));
-            }
-        }
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, v) in keys {
-            if v.is_none() {
-                parts.push(k);
-            } else if let Some(vs) = v.as_str() {
-                parts.push(format!("{k}={}", escape_lwp_value(vs)));
-            }
-        }
+
+    let rest = interp.get_attr(cookie, "_rest")?;
+    let keys_view = call_method(interp, &rest, "keys", &[])?;
+    let sorted_keys = call_pos(interp, Value::builtin_function("sorted"), &[keys_view])?;
+    let str_fn = Value::builtin_function("str");
+    for k in interp.collect_iterable(&sorted_keys)? {
+        let v = getitem_value(interp, rest.clone(), k.clone())?;
+        let vs = call_pos(interp, str_fn.clone(), &[v])?;
+        h.push(Value::tuple(vec![k, vs]));
     }
-    parts.push(format!("version={version}"));
-    Ok(parts.join("; "))
+
+    let ver_str = call_pos(interp, str_fn, &[version])?;
+    h.push(Value::tuple(vec![Value::string("version"), ver_str]));
+
+    let outer = Value::list(vec![Value::list(h)]);
+    join_header_words_impl(interp, &outer)
 }
 
-/// Extract all `Set-Cookie` and `Set-Cookie2` header values from `response`.
-fn extract_set_cookie_headers(
-    interp: &mut Interpreter,
-    response: &Value,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let headers_obj = if let Ok(info_fn) = interp.get_attr(response, "info") {
-        call_pos(interp, info_fn, &[])?
-    } else if let Ok(h) = interp.get_attr(response, "headers") {
-        h
-    } else if let Ok(m) = interp.get_attr(response, "msg") {
-        m
-    } else {
-        return Ok((Vec::new(), Vec::new()));
-    };
+// ── CookieJar internal helpers ───────────────────────────────────────────────
 
-    let fetch_all = |interp: &mut Interpreter, hdr_name: &str| -> Result<Vec<String>> {
-        if let Ok(get_all) = interp.get_attr(&headers_obj, "get_all") {
-            let res = call_pos(interp, get_all, &[Value::string(hdr_name)])?;
-            if !res.is_none() {
-                let items = interp.collect_iterable(&res)?;
-                return Ok(items
-                    .into_iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect());
-            }
-            return Ok(Vec::new());
-        }
-        if let Ok(get_fn) = interp.get_attr(&headers_obj, "get") {
-            let res = call_pos(interp, get_fn, &[Value::string(hdr_name)])?;
-            if let Some(s) = res.as_str() {
-                return Ok(vec![s.to_string()]);
-            }
-        }
-        Ok(Vec::new())
-    };
-
-    let ns = fetch_all(interp, "Set-Cookie")?;
-    let rfc = fetch_all(interp, "Set-Cookie2")?;
-    Ok((ns, rfc))
+fn make_deepvalues_iter(interp: &mut Interpreter, mapping: Value) -> Result<Value> {
+    let cls = with_state(|s| s.deepvalues_iter_cls.clone())?;
+    call_pos(interp, cls, &[mapping])
 }
 
 #[allow(clippy::too_many_arguments)]
 fn construct_cookie(
     interp: &mut Interpreter,
-    version: i64,
-    name: String,
+    version: Value,
+    name: Value,
     value: Value,
     port: Value,
     port_specified: bool,
-    domain: String,
+    domain: Value,
     domain_specified: bool,
     domain_initial_dot: bool,
-    path: String,
+    path: Value,
     path_specified: bool,
     secure: bool,
     expires: Value,
@@ -762,22 +1092,21 @@ fn construct_cookie(
     comment: Value,
     comment_url: Value,
     rest: Value,
-    rfc2109: bool,
 ) -> Result<Value> {
-    let cookie_cls = cj_attr(interp, "Cookie")?;
+    let cookie_cls = mod_attr(interp, "Cookie")?;
     call_pos(
         interp,
         cookie_cls,
         &[
-            Value::int(version),
-            Value::string(name),
+            version,
+            name,
             value,
             port,
             Value::bool_(port_specified),
-            Value::string(domain),
+            domain,
             Value::bool_(domain_specified),
             Value::bool_(domain_initial_dot),
-            Value::string(path),
+            path,
             Value::bool_(path_specified),
             Value::bool_(secure),
             expires,
@@ -785,209 +1114,8 @@ fn construct_cookie(
             comment,
             comment_url,
             rest,
-            Value::bool_(rfc2109),
         ],
     )
-}
-
-fn cookie_from_set_cookie_header(
-    interp: &mut Interpreter,
-    header: &str,
-    request: &Value,
-    is_rfc2965: bool,
-) -> Result<Option<Value>> {
-    let attrs = parse_cookie_attrs_str(header);
-    if attrs.is_empty() {
-        return Ok(None);
-    }
-    let (name, raw_val) = &attrs[0];
-    if name.is_empty() {
-        return Ok(None);
-    }
-    let value = match raw_val {
-        Some(v) => Value::string(v.clone()),
-        None => Value::none(),
-    };
-
-    let (eff_host, _) = eff_request_host_pair(interp, request)?;
-    let req_path = request_path_str(interp, request)?;
-
-    let mut version: i64 = if is_rfc2965 { 1 } else { 0 };
-    let mut port = Value::none();
-    let mut port_specified = false;
-    let mut domain = eff_host;
-    let mut domain_specified = false;
-    let mut domain_initial_dot = false;
-    let mut path = default_cookie_path(&req_path);
-    let mut path_specified = false;
-    let mut secure = false;
-    let mut expires = Value::none();
-    let mut has_max_age = false;
-    let mut discard = true;
-    let mut comment = Value::none();
-    let mut comment_url = Value::none();
-    let mut rfc2109 = false;
-    let mut rest_dict = PyDict::default();
-
-    for (k, v_opt) in attrs.iter().skip(1) {
-        let kl = k.to_ascii_lowercase();
-        match kl.as_str() {
-            "domain" => {
-                if let Some(d) = v_opt
-                    && !d.is_empty()
-                {
-                    let d_low = d.to_ascii_lowercase();
-                    domain_initial_dot = d_low.starts_with('.');
-                    domain = if domain_initial_dot {
-                        d_low
-                    } else {
-                        format!(".{d_low}")
-                    };
-                    domain_specified = true;
-                }
-            }
-            "path" => {
-                if let Some(p) = v_opt
-                    && !p.is_empty()
-                {
-                    path = p.clone();
-                    path_specified = true;
-                }
-            }
-            "secure" => {
-                secure = true;
-            }
-            "expires" => {
-                if !has_max_age
-                    && let Some(e_str) = v_opt
-                    && let Some(ts) = parse_http2time(e_str)
-                {
-                    expires = Value::int(ts);
-                    discard = false;
-                }
-            }
-            "max-age" => {
-                if let Some(ma_str) = v_opt
-                    && let Ok(delta) = ma_str.trim().parse::<i64>()
-                {
-                    let ts = (now_unix_secs().floor() as i64) + delta;
-                    expires = Value::int(ts);
-                    discard = false;
-                    has_max_age = true;
-                }
-            }
-            "version" => {
-                if let Some(ver_str) = v_opt
-                    && let Ok(ver) = ver_str.trim().parse::<i64>()
-                {
-                    version = ver;
-                    if !is_rfc2965 {
-                        rfc2109 = true;
-                    }
-                }
-            }
-            "port" => {
-                port_specified = true;
-                if let Some(p_str) = v_opt {
-                    port = Value::string(p_str.clone());
-                } else {
-                    port = Value::string(request_port_str(interp, request)?);
-                }
-            }
-            "comment" => {
-                if let Some(c) = v_opt {
-                    comment = Value::string(c.clone());
-                }
-            }
-            "commenturl" => {
-                if let Some(cu) = v_opt {
-                    comment_url = Value::string(cu.clone());
-                }
-            }
-            "discard" => {
-                discard = true;
-            }
-            _ => {
-                let rv = match v_opt {
-                    Some(v) => Value::string(v.clone()),
-                    None => Value::none(),
-                };
-                rest_dict.insert(PyKey::str_from(k), rv);
-            }
-        }
-    }
-
-    let cookie = construct_cookie(
-        interp,
-        version,
-        name.clone(),
-        value,
-        port,
-        port_specified,
-        domain,
-        domain_specified,
-        domain_initial_dot,
-        path,
-        path_specified,
-        secure,
-        expires,
-        discard,
-        comment,
-        comment_url,
-        Value::dict(rest_dict),
-        rfc2109,
-    )?;
-    Ok(Some(cookie))
-}
-
-fn collect_all_cookies_sorted(interp: &mut Interpreter, jar: &Value) -> Result<Vec<Value>> {
-    let cookies_dict = interp.get_attr(jar, "_cookies")?;
-    let Some(dom_map) = cookies_dict.as_dict() else {
-        return Ok(Vec::new());
-    };
-    let mut domains: Vec<(String, Value)> = Vec::new();
-    for (k, v) in dom_map.iter() {
-        if let PyKey::Str(sv) = k
-            && let Some(ds) = sv.as_str()
-        {
-            domains.push((ds.to_string(), v.clone()));
-        }
-    }
-    domains.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    for (_, path_dict_val) in domains {
-        let Some(path_map) = path_dict_val.as_dict() else {
-            continue;
-        };
-        let mut paths: Vec<(String, Value)> = Vec::new();
-        for (pk, pv) in path_map.iter() {
-            if let PyKey::Str(sv) = pk
-                && let Some(ps) = sv.as_str()
-            {
-                paths.push((ps.to_string(), pv.clone()));
-            }
-        }
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, name_dict_val) in paths {
-            let Some(name_map) = name_dict_val.as_dict() else {
-                continue;
-            };
-            let mut names: Vec<(String, Value)> = Vec::new();
-            for (nk, nv) in name_map.iter() {
-                if let PyKey::Str(sv) = nk
-                    && let Some(ns) = sv.as_str()
-                {
-                    names.push((ns.to_string(), nv.clone()));
-                }
-            }
-            names.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, cookie) in names {
-                out.push(cookie);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn snapshot_cookies_dict(cookies_val: &Value) -> Value {
@@ -1022,16 +1150,12 @@ fn resolve_jar_filename(
         _ => interp.get_attr(jar, "filename")?,
     };
     if chosen.is_none() {
-        return Err(PyError::named("ValueError", "missing filename".to_string()));
+        return Err(PyError::named("ValueError", MISSING_FILENAME_TEXT));
     }
-    if let Some(s) = chosen.as_str() {
+    let os_mod = interp.load_module("os")?;
+    let fspath = call_method(interp, &os_mod, "fspath", &[chosen])?;
+    if let Some(s) = fspath.as_str() {
         return Ok(s.to_string());
-    }
-    if let Ok(fspath_fn) = interp.get_attr(&chosen, "__fspath__") {
-        let p = call_pos(interp, fspath_fn, &[])?;
-        if let Some(s) = p.as_str() {
-            return Ok(s.to_string());
-        }
     }
     Err(PyError::named(
         "TypeError",
@@ -1072,6 +1196,168 @@ fn read_all_text_from_file(interp: &mut Interpreter, f: &Value) -> Result<String
     ))
 }
 
+fn with_cookies_lock<F>(interp: &mut Interpreter, jar: &Value, body: F) -> Result<Value>
+where
+    F: FnOnce(&mut Interpreter) -> Result<Value>,
+{
+    let lock = interp.get_attr(jar, "_cookies_lock")?;
+    call_method(interp, &lock, "acquire", &[])?;
+    let res = body(interp);
+    let _ = call_method(interp, &lock, "release", &[]);
+    res
+}
+
+fn get_now_attr(interp: &mut Interpreter, jar: &Value) -> f64 {
+    interp
+        .get_attr(jar, "_now")
+        .ok()
+        .and_then(|v| value_as_f64(&v))
+        .unwrap_or_else(|| now_unix_secs().floor())
+}
+
+// ── Post-load module initialization ──────────────────────────────────────────
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    // Imports matching CPython 3.12.3 `Lib/http/cookiejar.py`
+    let os_mod = interp.load_module("os")?;
+    let copy_mod = interp.load_module("copy")?;
+    let datetime_mod = interp.load_module("datetime")?;
+    let re_mod = interp.load_module("re")?;
+    let time_mod = interp.load_module("time")?;
+    let _urllib_parse = interp.load_module("urllib.parse")?;
+    let _urllib_request = interp.load_module("urllib.request")?;
+    let urllib_mod = interp.load_module("urllib")?;
+    let threading_mod = interp.load_module("threading")?;
+    let http_client = interp.load_module("http.client")?;
+    let http_mod = interp.load_module("http")?;
+    let calendar_mod = interp.load_module("calendar")?;
+    let timegm_fn = interp.get_attr(&calendar_mod, "timegm")?;
+
+    let http_port = interp.get_attr(&http_client, "HTTP_PORT")?;
+    let default_http_port = call_pos(interp, Value::builtin_function("str"), &[http_port])?;
+
+    let compile_fn = interp.get_attr(&re_mod, "compile")?;
+    let re_ascii = interp.get_attr(&re_mod, "ASCII")?;
+    let re_i = interp.get_attr(&re_mod, "I")?;
+    let re_x = interp.get_attr(&re_mod, "X")?;
+    let re_i_ascii = interp.eval_binary(re_i, BinaryOp::BitOr, re_ascii.clone())?;
+    let re_x_ascii = interp.eval_binary(re_x, BinaryOp::BitOr, re_ascii.clone())?;
+
+    // Module-level compiled regexes
+    let netscape_magic_rgx = compile_re(interp, &compile_fn, NETSCAPE_MAGIC_PAT, None)?;
+    let timezone_re = compile_re(interp, &compile_fn, TIMEZONE_PAT, Some(&re_ascii))?;
+    let strict_date_re = compile_re(interp, &compile_fn, STRICT_DATE_PAT, Some(&re_ascii))?;
+    let weekday_re = compile_re(interp, &compile_fn, WEEKDAY_PAT, Some(&re_i_ascii))?;
+    let loose_http_date_re = compile_re(interp, &compile_fn, LOOSE_HTTP_DATE_PAT, Some(&re_x_ascii))?;
+    let iso_date_re = compile_re(interp, &compile_fn, ISO_DATE_PAT_EXACT, Some(&re_x_ascii))?;
+    let header_token_re = compile_re(interp, &compile_fn, HEADER_TOKEN_PAT, None)?;
+    let header_quoted_value_re = compile_re(interp, &compile_fn, HEADER_QUOTED_VALUE_PAT, None)?;
+    let header_value_re = compile_re(interp, &compile_fn, HEADER_VALUE_PAT, None)?;
+    let header_escape_re = compile_re(interp, &compile_fn, HEADER_ESCAPE_PAT, None)?;
+    let header_join_escape_re = compile_re(interp, &compile_fn, HEADER_JOIN_ESCAPE_PAT, None)?;
+    let ipv4_re = compile_re(interp, &compile_fn, IPV4_PAT, Some(&re_ascii))?;
+    let cut_port_re = compile_re(interp, &compile_fn, CUT_PORT_PAT, Some(&re_ascii))?;
+    let escaped_char_re = compile_re(interp, &compile_fn, ESCAPED_CHAR_PAT, None)?;
+
+    // Internal helper regexes (not exposed on module)
+    let word_only_re = compile_re(interp, &compile_fn, r"^\w+$", None)?;
+    let header_junk_re = compile_re(interp, &compile_fn, r"^[=\s;]*", None)?;
+    let ws_re = compile_re(interp, &compile_fn, r"\s+", None)?;
+
+    // CookieJar class-level regex attributes
+    let cj_cls = module.borrow().attrs.get("CookieJar").cloned();
+    if let Some(cj_cls) = cj_cls {
+        for (attr, pat, flags) in [
+            ("non_word_re", CJ_NON_WORD_PAT, None),
+            ("quote_re", CJ_QUOTE_PAT, None),
+            ("strict_domain_re", CJ_STRICT_DOMAIN_PAT, None),
+            ("domain_re", CJ_DOMAIN_PAT, None),
+            ("dots_re", CJ_DOTS_PAT, None),
+            ("magic_re", CJ_MAGIC_PAT, Some(&re_ascii)),
+        ] {
+            let compiled = compile_re(interp, &compile_fn, pat, flags)?;
+            interp.assign_attr(cj_cls.clone(), attr, compiled)?;
+        }
+    }
+
+    // Build `UTC_ZONES = {"GMT": None, "UTC": None, "UT": None, "Z": None}`
+    let mut utc_zones_dict = PyDict::default();
+    for z in ["GMT", "UTC", "UT", "Z"] {
+        utc_zones_dict.insert(PyKey::str_from(z), Value::none());
+    }
+    let utc_zones = Value::dict(utc_zones_dict);
+
+    // Extract private `_DeepValuesIter` class and remove from public module namespace.
+    let deepvalues_iter_cls = module
+        .borrow_mut()
+        .attrs
+        .shift_remove("_DeepValuesIter")
+        .ok_or_else(|| PyError::runtime("http.cookiejar: missing _DeepValuesIter".into()))?;
+    // Create empty sentinel class `Absent` (`class Absent: pass`).
+    let mut absent_ns = PyDict::default();
+    absent_ns.insert(PyKey::str_from("__module__"), Value::string("http.cookiejar"));
+    let absent_cls = call_pos(
+        interp,
+        Value::builtin_function("type"),
+        &[
+            Value::string("Absent"),
+            Value::tuple(Vec::new()),
+            Value::dict(absent_ns),
+        ],
+    )?;
+
+    // Insert all module-level imports, constants, and compiled regexes deterministically.
+    {
+        let mut m = module.borrow_mut();
+        for (name, val) in [
+            ("os", os_mod),
+            ("copy", copy_mod),
+            ("datetime", datetime_mod),
+            ("re", re_mod),
+            ("time", time_mod),
+            ("urllib", urllib_mod),
+            ("_threading", threading_mod),
+            ("http", http_mod),
+            ("timegm", timegm_fn),
+            ("DEFAULT_HTTP_PORT", default_http_port),
+            ("NETSCAPE_MAGIC_RGX", netscape_magic_rgx),
+            ("UTC_ZONES", utc_zones),
+            ("TIMEZONE_RE", timezone_re),
+            ("STRICT_DATE_RE", strict_date_re),
+            ("WEEKDAY_RE", weekday_re),
+            ("LOOSE_HTTP_DATE_RE", loose_http_date_re),
+            ("ISO_DATE_RE", iso_date_re),
+            ("HEADER_TOKEN_RE", header_token_re),
+            ("HEADER_QUOTED_VALUE_RE", header_quoted_value_re),
+            ("HEADER_VALUE_RE", header_value_re),
+            ("HEADER_ESCAPE_RE", header_escape_re),
+            ("HEADER_JOIN_ESCAPE_RE", header_join_escape_re),
+            ("IPV4_RE", ipv4_re),
+            ("cut_port_re", cut_port_re),
+            ("ESCAPED_CHAR_RE", escaped_char_re),
+            ("Absent", absent_cls.clone()),
+        ] {
+            m.insert_attr(name.to_string(), val);
+        }
+    }
+
+    STATE.with(|slot| {
+        *slot.borrow_mut() = Some(State {
+            module: Rc::clone(module),
+            deepvalues_iter_cls,
+            absent_cls,
+            word_only_re,
+            header_junk_re,
+            ws_re,
+        });
+    });
+
+    Ok(())
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -1084,72 +1370,183 @@ pyrust_module! {
             Value::string("LoadError"),
             Value::string("MozillaCookieJar"),
         ]),
-        "DEFAULT_HTTP_PORT" => Value::string("80"),
+        "debug" => Value::bool_(false),
+        "logger" => Value::none(),
+        "HTTPONLY_ATTR" => Value::string(HTTPONLY_ATTR),
+        "HTTPONLY_PREFIX" => Value::string(HTTPONLY_PREFIX),
+        "DEFAULT_HTTP_PORT" => Value::string(DEFAULT_HTTP_PORT),
+        "MISSING_FILENAME_TEXT" => Value::string(MISSING_FILENAME_TEXT),
+        "NETSCAPE_HEADER_TEXT" => Value::string(NETSCAPE_HEADER_TEXT),
+        "EPOCH_YEAR" => Value::int(EPOCH_YEAR),
+        "DAYS" => Value::list(DAYS.iter().map(|s| Value::string(*s)).collect()),
+        "MONTHS" => Value::list(MONTHS.iter().map(|s| Value::string(*s)).collect()),
+        "MONTHS_LOWER" => Value::list(MONTHS_LOWER.iter().map(|s| Value::string(*s)).collect()),
+        "HTTP_PATH_SAFE" => Value::string(HTTP_PATH_SAFE),
     }
 
     /// Raised when `FileCookieJar.load()` fails to load a cookie file.
     exception LoadError(OSError);
 
-    fn http2time(text: PyStr<'_>) -> Result<Value> {
-        match parse_http2time(&text.0) {
-            Some(ts) => Ok(Value::int(ts)),
-            None => Ok(Value::none()),
+    // Hidden iterator backing `deepvalues(mapping)` (removed from module namespace in `post_load_init`).
+    #[native_state(DeepValuesIterState)]
+    class _DeepValuesIter {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            mapping: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            set_state(
+                self_val.0,
+                DeepValuesIterState {
+                    initial: Some(mapping.0),
+                    stack: Vec::new(),
+                    done: false,
+                },
+            )?;
+            Ok(Value::none())
+        }
+
+        fn __iter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(self_val.0.clone())
+        }
+
+        fn __next__(#[state_mut] st: &mut DeepValuesIterState) -> Result<Value> {
+            deepvalues_next(_interp, st)
         }
     }
 
-    fn iso2time(text: PyStr<'_>) -> Result<Value> {
-        match parse_iso2time(&text.0) {
-            Some(ts) => Ok(Value::int(ts)),
-            None => Ok(Value::none()),
-        }
+    // ── Module-level helper functions ────────────────────────────────────────
+
+    fn _debug(#[varargs] args: &[Value]) -> Result<Value> {
+        debug_log(_interp, args)
+    }
+
+    fn _warn_unhandled_exception() -> Result<Value> {
+        warn_unhandled_exception_impl(_interp)
+    }
+
+    fn _timegm(tt: PyValue) -> Result<Value> {
+        timegm_impl(_interp, &tt.0)
     }
 
     fn time2isoz(#[default(OptionalArg::Omitted)] t: OptValueRef<'_>) -> Result<Value> {
-        let ts = t.as_value().filter(|v| !v.is_none()).and_then(value_as_f64);
+        let ts = extract_timestamp(t)?;
         Ok(Value::string(format_time2isoz(ts)))
     }
 
     fn time2netscape(#[default(OptionalArg::Omitted)] t: OptValueRef<'_>) -> Result<Value> {
-        let ts = t.as_value().filter(|v| !v.is_none()).and_then(value_as_f64);
+        let ts = extract_timestamp(t)?;
         Ok(Value::string(format_time2netscape(ts)))
+    }
+
+    fn offset_from_tz_string(tz: PyValue) -> Result<Value> {
+        offset_from_tz_string_impl(_interp, &tz.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn _str2time(
+        day: PyValue,
+        mon: PyValue,
+        yr: PyValue,
+        hr: PyValue,
+        min: PyValue,
+        sec: PyValue,
+        tz: PyValue,
+    ) -> Result<Value> {
+        str2time_impl(_interp, &day.0, &mon.0, &yr.0, &hr.0, &min.0, &sec.0, &tz.0)
+    }
+
+    fn http2time(text: PyValue) -> Result<Value> {
+        http2time_impl(_interp, &text.0)
+    }
+
+    fn iso2time(text: PyValue) -> Result<Value> {
+        iso2time_impl(_interp, &text.0)
+    }
+
+    fn unmatched(r#match: PyValue) -> Result<Value> {
+        unmatched_impl(_interp, &r#match.0)
+    }
+
+    fn split_header_words(header_values: PyValue) -> Result<Value> {
+        split_header_words_impl(_interp, &header_values.0)
+    }
+
+    fn join_header_words(lists: PyValue) -> Result<Value> {
+        join_header_words_impl(_interp, &lists.0)
+    }
+
+    fn strip_quotes(text: PyStr<'_>) -> Result<Value> {
+        Ok(Value::string(strip_quotes_str(&text.0)))
+    }
+
+    fn parse_ns_headers(ns_headers: PyValue) -> Result<Value> {
+        parse_ns_headers_impl(_interp, &ns_headers.0)
     }
 
     #[py_name = "is_HDN"]
     fn is_hdn(text: PyStr<'_>) -> Result<Value> {
-        Ok(Value::bool_(is_hdn_str(&text.0)))
+        Ok(Value::bool_(is_hdn_impl(_interp, &text.0)?))
     }
 
-    fn domain_match(a: PyStr<'_>, b: PyStr<'_>) -> Result<Value> {
-        Ok(Value::bool_(domain_match_str(&a.0, &b.0)))
+    #[allow(non_snake_case)]
+    fn domain_match(A: PyStr<'_>, B: PyStr<'_>) -> Result<Value> {
+        Ok(Value::bool_(domain_match_impl(_interp, &A.0, &B.0)?))
     }
 
-    fn user_domain_match(a: PyStr<'_>, b: PyStr<'_>) -> Result<Value> {
-        Ok(Value::bool_(user_domain_match_str(&a.0, &b.0)))
+    #[py_name = "liberal_is_HDN"]
+    fn liberal_is_hdn(text: PyStr<'_>) -> Result<Value> {
+        Ok(Value::bool_(liberal_is_hdn_impl(_interp, &text.0)?))
     }
 
-    fn reach(h: PyStr<'_>) -> Result<Value> {
-        Ok(Value::string(reach_str(&h.0)))
+    #[allow(non_snake_case)]
+    fn user_domain_match(A: PyStr<'_>, B: PyStr<'_>) -> Result<Value> {
+        Ok(Value::bool_(user_domain_match_impl(_interp, &A.0, &B.0)?))
     }
 
     fn request_host(request: PyValue) -> Result<Value> {
-        Ok(Value::string(request_host_str(_interp, &request.0)?))
-    }
-
-    fn request_port(request: PyValue) -> Result<Value> {
-        Ok(Value::string(request_port_str(_interp, &request.0)?))
-    }
-
-    fn request_path(request: PyValue) -> Result<Value> {
-        Ok(Value::string(request_path_str(_interp, &request.0)?))
+        Ok(Value::string(request_host_impl(_interp, &request.0)?))
     }
 
     fn eff_request_host(request: PyValue) -> Result<Value> {
-        let (eff, orig) = eff_request_host_pair(_interp, &request.0)?;
-        Ok(Value::tuple(vec![Value::string(eff), Value::string(orig)]))
+        let (req_host, erhn) = eff_request_host_impl(_interp, &request.0)?;
+        Ok(Value::tuple(vec![
+            Value::string(req_host),
+            Value::string(erhn),
+        ]))
+    }
+
+    fn request_path(request: PyValue) -> Result<Value> {
+        Ok(Value::string(request_path_impl(_interp, &request.0)?))
+    }
+
+    fn request_port(request: PyValue) -> Result<Value> {
+        request_port_impl(_interp, &request.0)
+    }
+
+    fn uppercase_escaped_char(r#match: PyValue) -> Result<Value> {
+        uppercase_escaped_char_impl(_interp, &r#match.0)
+    }
+
+    fn escape_path(path: PyValue) -> Result<Value> {
+        escape_path_impl(_interp, &path.0)
+    }
+
+    fn reach(h: PyStr<'_>) -> Result<Value> {
+        Ok(Value::string(reach_impl(_interp, &h.0)?))
+    }
+
+    fn is_third_party(request: PyValue) -> Result<Value> {
+        Ok(Value::bool_(is_third_party_impl(_interp, &request.0)?))
+    }
+
+    fn deepvalues(mapping: PyValue) -> Result<Value> {
+        make_deepvalues_iter(_interp, mapping.0)
     }
 
     fn lwp_cookie_str(cookie: PyValue) -> Result<Value> {
-        Ok(Value::string(format_lwp_cookie_str(_interp, &cookie.0)?))
+        lwp_cookie_str_impl(_interp, &cookie.0)
     }
 
     // ── Cookie ───────────────────────────────────────────────────────────────
@@ -1177,60 +1574,44 @@ pyrust_module! {
             #[default(false.into())] rfc2109: PyBool,
         ) -> Result<Value> {
             let version_val = if version.0.is_none() {
-                Value::int(0)
+                Value::none()
             } else {
-                version.0
+                call_pos(_interp, Value::builtin_function("int"), &[version.0])?
             };
-            let port_spec = _interp.truthy_value(&port_specified.0)?;
-            if port.0.is_none() && port_spec {
+            let expires_val = if expires.0.is_none() {
+                Value::none()
+            } else {
+                let fl = call_pos(_interp, Value::builtin_function("float"), &[expires.0])?;
+                call_pos(_interp, Value::builtin_function("int"), &[fl])?
+            };
+            if port.0.is_none() && matches!(port_specified.0.kind(), ValueKind::Bool(true)) {
                 return Err(PyError::named(
                     "ValueError",
                     "if port is None, port_specified must be false",
                 ));
             }
-            let mut rest_copy = PyDict::default();
-            if let Some(d) = rest.0.as_dict() {
-                for (k, v) in d.iter() {
-                    rest_copy.insert(k.clone(), v.clone());
-                }
-            }
-            let expires_norm = if expires.0.is_none() || expires.0.as_str() == Some("") {
-                Value::none()
-            } else if let Some(s) = expires.0.as_str() {
-                match s.parse::<i64>() {
-                    Ok(i) => Value::int(i),
-                    Err(_) => expires.0,
-                }
-            } else {
-                expires.0
-            };
+            let domain_low = call_method(_interp, &domain.0, "lower", &[])?;
+            let copy_mod = _interp.load_module("copy")?;
+            let rest_copy = call_method(_interp, &copy_mod, "copy", &[rest.0])?;
+
             let attrs: [(&str, Value); 17] = [
                 ("version", version_val),
                 ("name", name.0),
                 ("value", value.0),
                 ("port", port.0),
-                ("port_specified", Value::bool_(port_spec)),
-                ("domain", domain.0),
-                (
-                    "domain_specified",
-                    Value::bool_(_interp.truthy_value(&domain_specified.0)?),
-                ),
-                (
-                    "domain_initial_dot",
-                    Value::bool_(_interp.truthy_value(&domain_initial_dot.0)?),
-                ),
+                ("port_specified", port_specified.0),
+                ("domain", domain_low),
+                ("domain_specified", domain_specified.0),
+                ("domain_initial_dot", domain_initial_dot.0),
                 ("path", path.0),
-                (
-                    "path_specified",
-                    Value::bool_(_interp.truthy_value(&path_specified.0)?),
-                ),
-                ("secure", Value::bool_(_interp.truthy_value(&secure.0)?)),
-                ("expires", expires_norm),
-                ("discard", Value::bool_(_interp.truthy_value(&discard.0)?)),
+                ("path_specified", path_specified.0),
+                ("secure", secure.0),
+                ("expires", expires_val),
+                ("discard", discard.0),
                 ("comment", comment.0),
                 ("comment_url", comment_url.0),
-                ("_rest", Value::dict(rest_copy)),
                 ("rfc2109", Value::bool_(rfc2109.0)),
+                ("_rest", rest_copy),
             ];
             for (k, v) in attrs {
                 _interp.assign_attr(self_val.0.clone(), k, v)?;
@@ -1240,36 +1621,30 @@ pyrust_module! {
 
         fn has_nonstandard_attr(
             #[positional_only] self_val: PyValueRef<'_>,
-            name: PyStr<'_>,
+            name: PyValue,
         ) -> Result<Value> {
             let rest = _interp.get_attr(self_val.0, "_rest")?;
-            let found = rest
-                .as_dict()
-                .is_some_and(|d| d.get(&PyKey::str_from(&name.0)).is_some());
-            Ok(Value::bool_(found))
+            let res = _interp.eval_binary(name.0, BinaryOp::In, rest)?;
+            Ok(Value::bool_(_interp.truthy_value(&res)?))
         }
 
         fn get_nonstandard_attr(
             #[positional_only] self_val: PyValueRef<'_>,
-            name: PyStr<'_>,
+            name: PyValue,
             #[default(OptionalArg::Omitted)] default: OptValueRef<'_>,
         ) -> Result<Value> {
             let rest = _interp.get_attr(self_val.0, "_rest")?;
-            if let Some(d) = rest.as_dict()
-                && let Some(v) = d.get(&PyKey::str_from(&name.0))
-            {
-                return Ok(v.clone());
-            }
-            Ok(default.as_value().cloned().unwrap_or_else(Value::none))
+            let def = default.as_value().cloned().unwrap_or_else(Value::none);
+            call_method(_interp, &rest, "get", &[name.0, def])
         }
 
         fn set_nonstandard_attr(
             #[positional_only] self_val: PyValueRef<'_>,
-            name: PyStr<'_>,
+            name: PyValue,
             value: PyValue,
         ) -> Result<Value> {
             let rest = _interp.get_attr(self_val.0, "_rest")?;
-            rest.dict_insert(PyKey::str_from(&name.0), value.0)?;
+            call_method(_interp, &rest, "__setitem__", &[name.0, value.0])?;
             Ok(Value::none())
         }
 
@@ -1281,13 +1656,12 @@ pyrust_module! {
             if expires.is_none() {
                 return Ok(Value::bool_(false));
             }
-            let now_ts = now
-                .as_value()
-                .filter(|v| !v.is_none())
-                .and_then(value_as_f64)
-                .unwrap_or_else(now_unix_secs);
-            let exp_ts = value_as_f64(&expires);
-            Ok(Value::bool_(exp_ts.is_some_and(|e| e <= now_ts)))
+            let now_val = match now.as_value() {
+                Some(v) if !v.is_none() => v.clone(),
+                _ => Value::float(now_unix_secs()),
+            };
+            let cmp = _interp.eval_binary(expires, BinaryOp::Le, now_val)?;
+            Ok(Value::bool_(_interp.truthy_value(&cmp)?))
         }
 
         fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -1310,8 +1684,11 @@ pyrust_module! {
                 .to_string();
             let nv = if let Some(vs) = val.as_str() {
                 format!("{name}={vs}")
-            } else {
+            } else if val.is_none() {
                 name
+            } else {
+                let s = call_pos(_interp, Value::builtin_function("str"), &[val])?;
+                format!("{name}={}", s.as_str().unwrap_or_default())
             };
             let dom_port = if let Some(ps) = port.as_str() {
                 format!("{domain}:{ps}")
@@ -1322,6 +1699,12 @@ pyrust_module! {
         }
 
         fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let cls = value_class(self_val.0);
+            let cls_name = _interp
+                .get_attr(&cls, "__name__")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "Cookie".to_string());
             let fields = [
                 ("version", "version"),
                 ("name", "name"),
@@ -1347,25 +1730,19 @@ pyrust_module! {
                 let r = render_value_repr(_interp, &v)?;
                 parts.push(format!("{label}={r}"));
             }
-            Ok(Value::string(format!("Cookie({})", parts.join(", "))))
+            Ok(Value::string(format!("{cls_name}({})", parts.join(", "))))
         }
     }
 
     // ── CookiePolicy & DefaultCookiePolicy ───────────────────────────────────
 
     class CookiePolicy {
-        constants {
-            "netscape" => Value::bool_(true),
-            "rfc2965" => Value::bool_(false),
-            "hide_cookie2" => Value::bool_(false),
-        }
-
         fn set_ok(
             #[positional_only] _self: PyValueRef<'_>,
             _cookie: PyValue,
             _request: PyValue,
         ) -> Result<Value> {
-            Err(PyError::named("NotImplementedError", "set_ok"))
+            Err(PyError::named("NotImplementedError", ""))
         }
 
         fn return_ok(
@@ -1373,7 +1750,7 @@ pyrust_module! {
             _cookie: PyValue,
             _request: PyValue,
         ) -> Result<Value> {
-            Err(PyError::named("NotImplementedError", "return_ok"))
+            Err(PyError::named("NotImplementedError", ""))
         }
 
         fn domain_return_ok(
@@ -1428,17 +1805,15 @@ pyrust_module! {
                 _ => Value::none(),
             };
             let sec_protos = match secure_protocols.as_value() {
-                Some(v) if !v.is_none() => Value::tuple(_interp.collect_iterable(v)?),
-                _ => Value::tuple(vec![Value::string("https"), Value::string("wss")]),
+                Some(v) => v.clone(),
+                None => Value::tuple(vec![Value::string("https"), Value::string("wss")]),
             };
             let r2109 = match rfc2109_as_netscape.as_value() {
                 Some(v) => v.clone(),
                 None => Value::none(),
             };
             let ns_dom = strict_ns_domain.expect_i64(FN_NAME, "strict_ns_domain")?;
-            let attrs: [(&str, Value); 14] = [
-                ("_blocked_domains", blocked),
-                ("_allowed_domains", allowed),
+            let attrs: [(&str, Value); 13] = [
                 ("netscape", Value::bool_(netscape.0)),
                 ("rfc2965", Value::bool_(rfc2965.0)),
                 ("rfc2109_as_netscape", r2109),
@@ -1459,7 +1834,8 @@ pyrust_module! {
                 ),
                 ("strict_ns_set_path", Value::bool_(strict_ns_set_path.0)),
                 ("secure_protocols", sec_protos),
-                ("_now", Value::int(now_unix_secs().floor() as i64)),
+                ("_blocked_domains", blocked),
+                ("_allowed_domains", allowed),
             ];
             for (k, v) in attrs {
                 _interp.assign_attr(self_val.0.clone(), k, v)?;
@@ -1487,7 +1863,7 @@ pyrust_module! {
             let blocked = _interp.get_attr(self_val.0, "_blocked_domains")?;
             for item in _interp.collect_iterable(&blocked)? {
                 if let Some(d) = item.as_str()
-                    && user_domain_match_str(&domain.0, d)
+                    && user_domain_match_impl(_interp, &domain.0, d)?
                 {
                     return Ok(Value::bool_(true));
                 }
@@ -1522,7 +1898,7 @@ pyrust_module! {
             }
             for item in _interp.collect_iterable(&allowed)? {
                 if let Some(d) = item.as_str()
-                    && user_domain_match_str(&domain.0, d)
+                    && user_domain_match_impl(_interp, &domain.0, d)?
                 {
                     return Ok(Value::bool_(false));
                 }
@@ -1535,19 +1911,16 @@ pyrust_module! {
             cookie: PyValue,
             _request: PyValue,
         ) -> Result<Value> {
-            let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
-            if ver == 0 && !get_attr_truthy(_interp, self_val.0, "netscape")? {
+            let ver_val = _interp.get_attr(&cookie.0, "version")?;
+            if ver_val.is_none() {
                 return Ok(Value::bool_(false));
             }
+            let ver = ver_val.as_int().unwrap_or(0);
             if ver > 0 && !get_attr_truthy(_interp, self_val.0, "rfc2965")? {
-                let rfc2109 = get_attr_truthy(_interp, &cookie.0, "rfc2109")?;
-                let as_ns = _interp.get_attr(self_val.0, "rfc2109_as_netscape")?;
-                let allow_2109 = rfc2109
-                    && (as_ns.is_none() || _interp.truthy_value(&as_ns)?)
-                    && get_attr_truthy(_interp, self_val.0, "netscape")?;
-                if !allow_2109 {
-                    return Ok(Value::bool_(false));
-                }
+                return Ok(Value::bool_(false));
+            }
+            if ver == 0 && !get_attr_truthy(_interp, self_val.0, "netscape")? {
+                return Ok(Value::bool_(false));
             }
             Ok(Value::bool_(true))
         }
@@ -1557,19 +1930,15 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            if request_unverifiable_bool(_interp, &request.0)? {
+            if get_attr_truthy(_interp, &request.0, "unverifiable")?
+                && is_third_party_impl(_interp, &request.0)?
+            {
                 let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
-                let strict = if ver == 0 {
-                    get_attr_truthy(_interp, self_val.0, "strict_ns_unverifiable")?
-                } else {
-                    get_attr_truthy(_interp, self_val.0, "strict_rfc2965_unverifiable")?
-                };
-                if strict {
-                    let origin = request_origin_host_str(_interp, &request.0)?;
-                    let host = request_host_str(_interp, &request.0)?;
-                    if origin != host && !domain_match_str(&host, &format!(".{origin}")) {
-                        return Ok(Value::bool_(false));
-                    }
+                if ver > 0 && get_attr_truthy(_interp, self_val.0, "strict_rfc2965_unverifiable")? {
+                    return Ok(Value::bool_(false));
+                }
+                if ver == 0 && get_attr_truthy(_interp, self_val.0, "strict_ns_unverifiable")? {
+                    return Ok(Value::bool_(false));
                 }
             }
             Ok(Value::bool_(true))
@@ -1598,19 +1967,19 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            let path_spec = get_attr_truthy(_interp, &cookie.0, "path_specified")?;
-            if path_spec {
+            if get_attr_truthy(_interp, &cookie.0, "path_specified")? {
                 let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
-                let check =
-                    ver > 0 || get_attr_truthy(_interp, self_val.0, "strict_ns_set_path")?;
-                if check {
-                    let req_path = request_path_str(_interp, &request.0)?;
-                    let c_path = _interp
-                        .get_attr(&cookie.0, "path")?
-                        .as_str()
-                        .unwrap_or("/")
-                        .to_string();
-                    if !req_path.starts_with(&c_path) {
+                if ver > 0
+                    || (ver == 0 && get_attr_truthy(_interp, self_val.0, "strict_ns_set_path")?)
+                {
+                    let c_path = _interp.get_attr(&cookie.0, "path")?;
+                    let ok = call_method(
+                        _interp,
+                        self_val.0,
+                        "path_return_ok",
+                        &[c_path, request.0],
+                    )?;
+                    if !_interp.truthy_value(&ok)? {
                         return Ok(Value::bool_(false));
                     }
                 }
@@ -1637,25 +2006,47 @@ pyrust_module! {
             if _interp.truthy_value(&not_alw)? {
                 return Ok(Value::bool_(false));
             }
-            let dom_spec = get_attr_truthy(_interp, &cookie.0, "domain_specified")?;
-            if dom_spec {
-                let (req_host, erhn) = eff_request_host_pair(_interp, &request.0)?;
-                let strict_dom = get_attr_truthy(_interp, self_val.0, "strict_domain")?;
-                if strict_dom && domain.matches('.').count() < 2 && domain != ".local" {
-                    return Ok(Value::bool_(false));
+            if get_attr_truthy(_interp, &cookie.0, "domain_specified")? {
+                let (req_host, erhn) = eff_request_host_impl(_interp, &request.0)?;
+                if get_attr_truthy(_interp, self_val.0, "strict_domain")?
+                    && domain.matches('.').count() >= 2
+                    && let Some(i) = domain.rfind('.')
+                    && let Some(j) = domain[..i].rfind('.')
+                    && j == 0
+                {
+                    let tld = &domain[i + 1..];
+                    let sld = domain[j + 1..i].to_lowercase();
+                    if tld.len() == 2 && SLD_2CHAR_TLDS.contains(&sld.as_str()) {
+                        return Ok(Value::bool_(false));
+                    }
                 }
-                if !domain_match_str(&req_host, &domain) && !domain_match_str(&erhn, &domain) {
+                let undotted_domain = domain.strip_prefix('.').unwrap_or(&domain);
+                let embedded_dots = undotted_domain.contains('.');
+                if !embedded_dots && !erhn.ends_with(".local") {
                     return Ok(Value::bool_(false));
                 }
                 let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
+                if ver == 0 {
+                    let dot_erhn = format!(".{erhn}");
+                    if !(erhn.ends_with(&domain)
+                        || erhn.ends_with(&format!("{undotted_domain}.local")))
+                        && !erhn.starts_with('.')
+                        && !dot_erhn.ends_with(&domain)
+                    {
+                        return Ok(Value::bool_(false));
+                    }
+                }
                 let ns_dom = _interp
                     .get_attr(self_val.0, "strict_ns_domain")?
                     .as_int()
                     .unwrap_or(0);
-                if ver > 0 || (ns_dom & 4) != 0 {
-                    let dom_no_dot = domain.trim_start_matches('.');
-                    let host_prefix = req_host.strip_suffix(dom_no_dot).unwrap_or("");
-                    if host_prefix.trim_end_matches('.').contains('.') {
+                if (ver > 0 || (ns_dom & 4) != 0) && !domain_match_impl(_interp, &erhn, &domain)? {
+                    return Ok(Value::bool_(false));
+                }
+                if ver > 0 || (ns_dom & 1) != 0 {
+                    let prefix_len = req_host.len().saturating_sub(domain.len());
+                    let host_prefix = &req_host[..prefix_len];
+                    if host_prefix.contains('.') && !ipv4_re_search(_interp, &req_host)? {
                         return Ok(Value::bool_(false));
                     }
                 }
@@ -1668,16 +2059,34 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            let port_spec = get_attr_truthy(_interp, &cookie.0, "port_specified")?;
-            if port_spec {
-                let req_port = request_port_str(_interp, &request.0)?;
+            if get_attr_truthy(_interp, &cookie.0, "port_specified")? {
+                let req_port_val = request_port_impl(_interp, &request.0)?;
+                let req_port = if req_port_val.is_none() {
+                    "80".to_string()
+                } else {
+                    req_port_val.as_str().unwrap_or("80").to_string()
+                };
                 let c_port = _interp
                     .get_attr(&cookie.0, "port")?
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let matches = c_port.split(',').any(|p| p.trim() == req_port);
-                return Ok(Value::bool_(matches));
+                let int_fn = Value::builtin_function("int");
+                let mut matched = false;
+                for p in c_port.split(',') {
+                    match call_pos(_interp, int_fn.clone(), &[Value::string(p)]) {
+                        Ok(_) => {}
+                        Err(err) if is_exception(_interp, &err, "ValueError") => {
+                            return Ok(Value::bool_(false));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    if p == req_port {
+                        matched = true;
+                        break;
+                    }
+                }
+                return Ok(Value::bool_(matched));
             }
             Ok(Value::bool_(true))
         }
@@ -1687,6 +2096,10 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
+            let name = _interp.get_attr(&cookie.0, "name")?;
+            if name.is_none() {
+                return Err(PyError::named("AssertionError", ""));
+            }
             for check in [
                 "set_ok_version",
                 "set_ok_verifiability",
@@ -1714,10 +2127,10 @@ pyrust_module! {
             _request: PyValue,
         ) -> Result<Value> {
             let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
-            if ver == 0 && !get_attr_truthy(_interp, self_val.0, "netscape")? {
+            if ver > 0 && !get_attr_truthy(_interp, self_val.0, "rfc2965")? {
                 return Ok(Value::bool_(false));
             }
-            if ver > 0 && !get_attr_truthy(_interp, self_val.0, "rfc2965")? {
+            if ver == 0 && !get_attr_truthy(_interp, self_val.0, "netscape")? {
                 return Ok(Value::bool_(false));
             }
             Ok(Value::bool_(true))
@@ -1728,7 +2141,18 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            call_method(_interp, self_val.0, "set_ok_verifiability", &[cookie.0, request.0])
+            if get_attr_truthy(_interp, &request.0, "unverifiable")?
+                && is_third_party_impl(_interp, &request.0)?
+            {
+                let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
+                if ver > 0 && get_attr_truthy(_interp, self_val.0, "strict_rfc2965_unverifiable")? {
+                    return Ok(Value::bool_(false));
+                }
+                if ver == 0 && get_attr_truthy(_interp, self_val.0, "strict_ns_unverifiable")? {
+                    return Ok(Value::bool_(false));
+                }
+            }
+            Ok(Value::bool_(true))
         }
 
         fn return_ok_secure(
@@ -1736,15 +2160,14 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            let secure = get_attr_truthy(_interp, &cookie.0, "secure")?;
-            if secure {
+            if get_attr_truthy(_interp, &cookie.0, "secure")? {
                 let scheme = request_scheme_str(_interp, &request.0)?;
                 let protos = _interp.get_attr(self_val.0, "secure_protocols")?;
-                let ok = _interp
-                    .collect_iterable(&protos)?
-                    .iter()
-                    .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&scheme)));
-                return Ok(Value::bool_(ok));
+                let in_protos =
+                    _interp.eval_binary(Value::string(scheme), BinaryOp::In, protos)?;
+                if !_interp.truthy_value(&in_protos)? {
+                    return Ok(Value::bool_(false));
+                }
             }
             Ok(Value::bool_(true))
         }
@@ -1767,9 +2190,16 @@ pyrust_module! {
             request: PyValue,
         ) -> Result<Value> {
             let port_val = _interp.get_attr(&cookie.0, "port")?;
-            if let Some(c_port) = port_val.as_str() {
-                let req_port = request_port_str(_interp, &request.0)?;
-                let ok = c_port.split(',').any(|p| p.trim() == req_port);
+            if _interp.truthy_value(&port_val)?
+                && let Some(c_port) = port_val.as_str()
+            {
+                let req_port_val = request_port_impl(_interp, &request.0)?;
+                let req_port = if req_port_val.is_none() {
+                    "80".to_string()
+                } else {
+                    req_port_val.as_str().unwrap_or("80").to_string()
+                };
+                let ok = c_port.split(',').any(|p| p == req_port);
                 return Ok(Value::bool_(ok));
             }
             Ok(Value::bool_(true))
@@ -1780,8 +2210,36 @@ pyrust_module! {
             cookie: PyValue,
             request: PyValue,
         ) -> Result<Value> {
-            let domain = _interp.get_attr(&cookie.0, "domain")?;
-            call_method(_interp, self_val.0, "domain_return_ok", &[domain, request.0])
+            let (_, erhn) = eff_request_host_impl(_interp, &request.0)?;
+            let domain = _interp
+                .get_attr(&cookie.0, "domain")?
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let dotdomain = if !domain.is_empty() && !domain.starts_with('.') {
+                format!(".{domain}")
+            } else {
+                domain.clone()
+            };
+            let ver = _interp.get_attr(&cookie.0, "version")?.as_int().unwrap_or(0);
+            let ns_dom = _interp
+                .get_attr(self_val.0, "strict_ns_domain")?
+                .as_int()
+                .unwrap_or(0);
+            if ver == 0
+                && (ns_dom & 2) != 0
+                && !get_attr_truthy(_interp, &cookie.0, "domain_specified")?
+                && domain != erhn
+            {
+                return Ok(Value::bool_(false));
+            }
+            if ver > 0 && !domain_match_impl(_interp, &erhn, &domain)? {
+                return Ok(Value::bool_(false));
+            }
+            if ver == 0 && !format!(".{erhn}").ends_with(&dotdomain) {
+                return Ok(Value::bool_(false));
+            }
+            Ok(Value::bool_(true))
         }
 
         fn return_ok(
@@ -1815,23 +2273,28 @@ pyrust_module! {
             domain: PyStr<'_>,
             request: PyValue,
         ) -> Result<Value> {
-            let (req_host, erhn) = eff_request_host_pair(_interp, &request.0)?;
-            let dom = domain.0.to_ascii_lowercase();
-            let req_dot = format!(".{erhn}");
-            let matched = if dom.starts_with('.') {
-                domain_match_str(&req_host, &dom) || req_dot == dom
+            let (mut req_host, mut erhn) = eff_request_host_impl(_interp, &request.0)?;
+            if !req_host.starts_with('.') {
+                req_host.insert(0, '.');
+            }
+            if !erhn.starts_with('.') {
+                erhn.insert(0, '.');
+            }
+            let dom = domain.0.as_ref();
+            let dotdomain = if !dom.is_empty() && !dom.starts_with('.') {
+                format!(".{dom}")
             } else {
-                req_host == dom || erhn == dom
+                dom.to_string()
             };
-            if !matched {
+            if !(req_host.ends_with(&dotdomain) || erhn.ends_with(&dotdomain)) {
                 return Ok(Value::bool_(false));
             }
-            let blk = call_method(_interp, self_val.0, "is_blocked", &[Value::string(&dom)])?;
+            let blk = call_method(_interp, self_val.0, "is_blocked", &[Value::string(dom)])?;
             if _interp.truthy_value(&blk)? {
                 return Ok(Value::bool_(false));
             }
             let not_alw =
-                call_method(_interp, self_val.0, "is_not_allowed", &[Value::string(&dom)])?;
+                call_method(_interp, self_val.0, "is_not_allowed", &[Value::string(dom)])?;
             if _interp.truthy_value(&not_alw)? {
                 return Ok(Value::bool_(false));
             }
@@ -1843,8 +2306,17 @@ pyrust_module! {
             path: PyStr<'_>,
             request: PyValue,
         ) -> Result<Value> {
-            let req_path = request_path_str(_interp, &request.0)?;
-            Ok(Value::bool_(req_path.starts_with(path.0.as_ref())))
+            let req_path = request_path_impl(_interp, &request.0)?;
+            let p = path.0.as_ref();
+            if req_path == p {
+                return Ok(Value::bool_(true));
+            }
+            if req_path.starts_with(p)
+                && (p.ends_with('/') || req_path.as_bytes().get(p.len()) == Some(&b'/'))
+            {
+                return Ok(Value::bool_(true));
+            }
+            Ok(Value::bool_(false))
         }
     }
 
@@ -1858,11 +2330,14 @@ pyrust_module! {
             let pol = match policy.as_value() {
                 Some(v) if !v.is_none() => v.clone(),
                 _ => {
-                    let dcp = cj_attr(_interp, "DefaultCookiePolicy")?;
+                    let dcp = mod_attr(_interp, "DefaultCookiePolicy")?;
                     call_pos(_interp, dcp, &[])?
                 }
             };
+            let threading_mod = mod_attr(_interp, "_threading")?;
+            let rlock = call_method(_interp, &threading_mod, "RLock", &[])?;
             _interp.assign_attr(self_val.0.clone(), "_policy", pol)?;
+            _interp.assign_attr(self_val.0.clone(), "_cookies_lock", rlock)?;
             _interp.assign_attr(
                 self_val.0.clone(),
                 "_cookies",
@@ -1879,159 +2354,26 @@ pyrust_module! {
             Ok(Value::none())
         }
 
-        fn set_cookie(
+        fn _cookies_for_domain(
             #[positional_only] self_val: PyValueRef<'_>,
-            cookie: PyValue,
-        ) -> Result<Value> {
-            let domain = _interp
-                .get_attr(&cookie.0, "domain")?
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let path = _interp
-                .get_attr(&cookie.0, "path")?
-                .as_str()
-                .unwrap_or("/")
-                .to_string();
-            let name = _interp
-                .get_attr(&cookie.0, "name")?
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-
-            let cookies = _interp.get_attr(self_val.0, "_cookies")?;
-            let dom_dict = {
-                let existing = cookies
-                    .as_dict()
-                    .and_then(|d| d.get(&PyKey::str_from(&domain)).cloned());
-                match existing {
-                    Some(v) => v,
-                    None => {
-                        let nd = Value::dict(PyDict::default());
-                        cookies.dict_insert(PyKey::str_from(&domain), nd.clone())?;
-                        nd
-                    }
-                }
-            };
-            let path_dict = {
-                let existing = dom_dict
-                    .as_dict()
-                    .and_then(|d| d.get(&PyKey::str_from(&path)).cloned());
-                match existing {
-                    Some(v) => v,
-                    None => {
-                        let nd = Value::dict(PyDict::default());
-                        dom_dict.dict_insert(PyKey::str_from(&path), nd.clone())?;
-                        nd
-                    }
-                }
-            };
-            path_dict.dict_insert(PyKey::str_from(&name), cookie.0)?;
-            Ok(Value::none())
-        }
-
-        fn set_cookie_if_ok(
-            #[positional_only] self_val: PyValueRef<'_>,
-            cookie: PyValue,
+            domain: PyValue,
             request: PyValue,
         ) -> Result<Value> {
             let policy = _interp.get_attr(self_val.0, "_policy")?;
-            let _ = _interp.assign_attr(
-                policy.clone(),
-                "_now",
-                Value::int(now_unix_secs().floor() as i64),
-            );
-            let ok = call_method(
+            let dom_ok = call_method(
                 _interp,
                 &policy,
-                "set_ok",
-                &[cookie.0.clone(), request.0],
+                "domain_return_ok",
+                &[domain.0.clone(), request.0.clone()],
             )?;
-            if _interp.truthy_value(&ok)? {
-                call_method(_interp, self_val.0, "set_cookie", &[cookie.0])?;
+            if !_interp.truthy_value(&dom_ok)? {
+                return Ok(Value::list(Vec::new()));
             }
-            Ok(Value::none())
-        }
-
-        fn make_cookies(
-            #[positional_only] _self: PyValueRef<'_>,
-            response: PyValue,
-            request: PyValue,
-        ) -> Result<Value> {
-            let (ns_headers, rfc_headers) = extract_set_cookie_headers(_interp, &response.0)?;
+            let cookies_map = _interp.get_attr(self_val.0, "_cookies")?;
+            let cookies_by_path = getitem_value(_interp, cookies_map, domain.0)?;
+            let path_keys = call_method(_interp, &cookies_by_path, "keys", &[])?;
             let mut cookies = Vec::new();
-            for h in ns_headers {
-                if let Some(c) = cookie_from_set_cookie_header(_interp, &h, &request.0, false)? {
-                    cookies.push(c);
-                }
-            }
-            for h in rfc_headers {
-                if let Some(c) = cookie_from_set_cookie_header(_interp, &h, &request.0, true)? {
-                    cookies.push(c);
-                }
-            }
-            Ok(Value::list(cookies))
-        }
-
-        fn extract_cookies(
-            #[positional_only] self_val: PyValueRef<'_>,
-            response: PyValue,
-            request: PyValue,
-        ) -> Result<Value> {
-            let policy = _interp.get_attr(self_val.0, "_policy")?;
-            let now = now_unix_secs().floor() as i64;
-            let _ = _interp.assign_attr(policy.clone(), "_now", Value::int(now));
-            let cookies_val = call_method(
-                _interp,
-                self_val.0,
-                "make_cookies",
-                &[response.0, request.0.clone()],
-            )?;
-            for cookie in _interp.collect_iterable(&cookies_val)? {
-                let ok = call_method(
-                    _interp,
-                    &policy,
-                    "set_ok",
-                    &[cookie.clone(), request.0.clone()],
-                )?;
-                if _interp.truthy_value(&ok)? {
-                    let expired =
-                        call_method(_interp, &cookie, "is_expired", &[Value::int(now)])?;
-                    if _interp.truthy_value(&expired)? {
-                        let d = _interp.get_attr(&cookie, "domain")?;
-                        let p = _interp.get_attr(&cookie, "path")?;
-                        let n = _interp.get_attr(&cookie, "name")?;
-                        let _ = call_method(_interp, self_val.0, "clear", &[d, p, n]);
-                    } else {
-                        call_method(_interp, self_val.0, "set_cookie", &[cookie])?;
-                    }
-                }
-            }
-            Ok(Value::none())
-        }
-
-        fn add_cookie_header(
-            #[positional_only] self_val: PyValueRef<'_>,
-            request: PyValue,
-        ) -> Result<Value> {
-            let policy = _interp.get_attr(self_val.0, "_policy")?;
-            let now = now_unix_secs().floor() as i64;
-            let _ = _interp.assign_attr(policy.clone(), "_now", Value::int(now));
-
-            let all_cookies = collect_all_cookies_sorted(_interp, self_val.0)?;
-            let mut matched: Vec<(usize, Value)> = Vec::new();
-            for cookie in all_cookies {
-                let domain = _interp.get_attr(&cookie, "domain")?;
-                let path = _interp.get_attr(&cookie, "path")?;
-                let dom_ok = call_method(
-                    _interp,
-                    &policy,
-                    "domain_return_ok",
-                    &[domain, request.0.clone()],
-                )?;
-                if !_interp.truthy_value(&dom_ok)? {
-                    continue;
-                }
+            for path in _interp.collect_iterable(&path_keys)? {
                 let path_ok = call_method(
                     _interp,
                     &policy,
@@ -2041,53 +2383,721 @@ pyrust_module! {
                 if !_interp.truthy_value(&path_ok)? {
                     continue;
                 }
-                let ret_ok = call_method(
-                    _interp,
-                    &policy,
-                    "return_ok",
-                    &[cookie.clone(), request.0.clone()],
-                )?;
-                if !_interp.truthy_value(&ret_ok)? {
-                    continue;
+                let cookies_by_name = getitem_value(_interp, cookies_by_path.clone(), path)?;
+                let vals = call_method(_interp, &cookies_by_name, "values", &[])?;
+                for cookie in _interp.collect_iterable(&vals)? {
+                    let ret_ok = call_method(
+                        _interp,
+                        &policy,
+                        "return_ok",
+                        &[cookie.clone(), request.0.clone()],
+                    )?;
+                    if _interp.truthy_value(&ret_ok)? {
+                        cookies.push(cookie);
+                    }
                 }
-                let plen = path.as_str().map(str::len).unwrap_or(0);
-                matched.push((plen, cookie));
             }
-            // Longer paths first (RFC 6265 / CPython ordering).
-            matched.sort_by_key(|a| std::cmp::Reverse(a.0));
+            Ok(Value::list(cookies))
+        }
 
-            let mut pairs: Vec<String> = Vec::with_capacity(matched.len());
-            for (_, cookie) in matched {
+        fn _cookies_for_request(
+            #[positional_only] self_val: PyValueRef<'_>,
+            request: PyValue,
+        ) -> Result<Value> {
+            let cookies_map = _interp.get_attr(self_val.0, "_cookies")?;
+            let dom_keys = call_method(_interp, &cookies_map, "keys", &[])?;
+            let mut cookies = Vec::new();
+            for domain in _interp.collect_iterable(&dom_keys)? {
+                let dom_cookies = call_method(
+                    _interp,
+                    self_val.0,
+                    "_cookies_for_domain",
+                    &[domain, request.0.clone()],
+                )?;
+                cookies.extend(_interp.collect_iterable(&dom_cookies)?);
+            }
+            Ok(Value::list(cookies))
+        }
+
+        fn _cookie_attrs(
+            #[positional_only] self_val: PyValueRef<'_>,
+            cookies: PyValue,
+        ) -> Result<Value> {
+            let mut cookie_list = _interp.collect_iterable(&cookies.0)?;
+            let mut keyed: Vec<(usize, Value)> = Vec::with_capacity(cookie_list.len());
+            for c in cookie_list.drain(..) {
+                let p = _interp.get_attr(&c, "path")?;
+                let plen = p.as_str().map(|s| s.chars().count()).unwrap_or(0);
+                keyed.push((plen, c));
+            }
+            // Stable descending sort by path length (longest/most specific first).
+            keyed.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            let non_word_re = _interp.get_attr(self_val.0, "non_word_re")?;
+            let quote_re = _interp.get_attr(self_val.0, "quote_re")?;
+
+            let mut version_set = false;
+            let mut attrs: Vec<Value> = Vec::new();
+            for (_, cookie) in keyed {
+                let version = _interp.get_attr(&cookie, "version")?.as_int().unwrap_or(0);
+                if !version_set {
+                    version_set = true;
+                    if version > 0 {
+                        attrs.push(Value::string(format!("$Version={version}")));
+                    }
+                }
+                let raw_val = _interp.get_attr(&cookie, "value")?;
+                let value = if !raw_val.is_none() && version > 0 {
+                    let m =
+                        call_method(_interp, &non_word_re, "search", std::slice::from_ref(&raw_val))?;
+                    if !m.is_none() {
+                        call_method(
+                            _interp,
+                            &quote_re,
+                            "sub",
+                            &[Value::string(r"\\\1"), raw_val.clone()],
+                        )?
+                    } else {
+                        raw_val.clone()
+                    }
+                } else {
+                    raw_val.clone()
+                };
                 let name = _interp
                     .get_attr(&cookie, "name")?
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let val = _interp.get_attr(&cookie, "value")?;
-                if let Some(vs) = val.as_str() {
-                    pairs.push(format!("{name}={vs}"));
+                if raw_val.is_none() {
+                    attrs.push(Value::string(name));
                 } else {
-                    pairs.push(name);
+                    let vs = value.as_str().unwrap_or_default();
+                    attrs.push(Value::string(format!("{name}={vs}")));
+                }
+                if version > 0 {
+                    if get_attr_truthy(_interp, &cookie, "path_specified")? {
+                        let p = _interp
+                            .get_attr(&cookie, "path")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        attrs.push(Value::string(format!("$Path=\"{p}\"")));
+                    }
+                    let domain = _interp
+                        .get_attr(&cookie, "domain")?
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(stripped) = domain.strip_prefix('.') {
+                        let d_out = if !get_attr_truthy(_interp, &cookie, "domain_initial_dot")? {
+                            stripped
+                        } else {
+                            &domain
+                        };
+                        attrs.push(Value::string(format!("$Domain=\"{d_out}\"")));
+                    }
+                    let port = _interp.get_attr(&cookie, "port")?;
+                    if !port.is_none() {
+                        let mut p = "$Port".to_string();
+                        if get_attr_truthy(_interp, &cookie, "port_specified")? {
+                            let ps = port.as_str().unwrap_or_default();
+                            p.push_str(&format!("=\"{ps}\""));
+                        }
+                        attrs.push(Value::string(p));
+                    }
                 }
             }
-            if !pairs.is_empty() {
-                let has_cookie = if let Ok(hh) = _interp.get_attr(&request.0, "has_header") {
-                    let r = call_pos(_interp, hh, &[Value::string("Cookie")])?;
-                    _interp.truthy_value(&r)?
+            Ok(Value::list(attrs))
+        }
+
+        fn add_cookie_header(
+            #[positional_only] self_val: PyValueRef<'_>,
+            request: PyValue,
+        ) -> Result<Value> {
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let now = Value::int(now_unix_secs().floor() as i64);
+                let policy = interp.get_attr(self_val.0, "_policy")?;
+                let _ = interp.assign_attr(policy.clone(), "_now", now.clone());
+                interp.assign_attr(self_val.0.clone(), "_now", now)?;
+
+                let cookies =
+                    call_method(interp, self_val.0, "_cookies_for_request", std::slice::from_ref(&request.0))?;
+                let attrs =
+                    call_method(interp, self_val.0, "_cookie_attrs", std::slice::from_ref(&cookies))?;
+                let attr_items = interp.collect_iterable(&attrs)?;
+                if !attr_items.is_empty() {
+                    let has_cookie =
+                        call_method(interp, &request.0, "has_header", &[Value::string("Cookie")])?;
+                    if !interp.truthy_value(&has_cookie)? {
+                        let joined: Vec<String> = attr_items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                        call_method(
+                            interp,
+                            &request.0,
+                            "add_unredirected_header",
+                            &[Value::string("Cookie"), Value::string(joined.join("; "))],
+                        )?;
+                    }
+                }
+                if get_attr_truthy(interp, &policy, "rfc2965")?
+                    && !get_attr_truthy(interp, &policy, "hide_cookie2")?
+                {
+                    let has_c2 =
+                        call_method(interp, &request.0, "has_header", &[Value::string("Cookie2")])?;
+                    if !interp.truthy_value(&has_c2)? {
+                        for c in interp.collect_iterable(&cookies)? {
+                            let ver = interp.get_attr(&c, "version")?.as_int().unwrap_or(0);
+                            if ver != 1 {
+                                call_method(
+                                    interp,
+                                    &request.0,
+                                    "add_unredirected_header",
+                                    &[Value::string("Cookie2"), Value::string("$Version=\"1\"")],
+                                )?;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Value::none())
+            })?;
+            call_method(_interp, self_val.0, "clear_expired_cookies", &[])?;
+            Ok(Value::none())
+        }
+
+        fn _normalized_cookie_tuples(
+            #[positional_only] self_val: PyValueRef<'_>,
+            attrs_set: PyValue,
+        ) -> Result<Value> {
+            const BOOLEAN_ATTRS: [&str; 2] = ["discard", "secure"];
+            const VALUE_ATTRS: [&str; 8] = [
+                "version",
+                "expires",
+                "max-age",
+                "domain",
+                "path",
+                "port",
+                "comment",
+                "commenturl",
+            ];
+            let now_i = get_now_attr(_interp, self_val.0) as i64;
+            let int_fn = Value::builtin_function("int");
+            let mut cookie_tuples: Vec<Value> = Vec::new();
+
+            for cookie_attrs_val in _interp.collect_iterable(&attrs_set.0)? {
+                let cookie_attrs = _interp.collect_iterable(&cookie_attrs_val)?;
+                if cookie_attrs.is_empty() {
+                    continue;
+                }
+                let first = _interp.collect_iterable(&cookie_attrs[0])?;
+                if first.len() != 2 {
+                    continue;
+                }
+                let name = first[0].clone();
+                let value = first[1].clone();
+
+                let mut max_age_set = false;
+                let mut bad_cookie = false;
+                let mut standard = PyDict::default();
+                let mut rest = PyDict::default();
+
+                for pair_val in cookie_attrs.iter().skip(1) {
+                    let pair = _interp.collect_iterable(pair_val)?;
+                    if pair.len() != 2 {
+                        continue;
+                    }
+                    let mut k = pair[0].as_str().unwrap_or_default().to_string();
+                    let mut v = pair[1].clone();
+                    let lc = k.to_lowercase();
+                    if VALUE_ATTRS.contains(&lc.as_str()) || BOOLEAN_ATTRS.contains(&lc.as_str()) {
+                        k = lc;
+                    }
+                    if BOOLEAN_ATTRS.contains(&k.as_str()) && v.is_none() {
+                        v = Value::bool_(true);
+                    }
+                    if standard.get(&PyKey::str_from(&k)).is_some() {
+                        continue;
+                    }
+                    if k == "domain" {
+                        if v.is_none() {
+                            bad_cookie = true;
+                            break;
+                        }
+                        v = call_method(_interp, &v, "lower", &[])?;
+                    }
+                    if k == "expires" {
+                        if max_age_set {
+                            continue;
+                        }
+                        if v.is_none() {
+                            continue;
+                        }
+                    }
+                    if k == "max-age" {
+                        max_age_set = true;
+                        match call_pos(_interp, int_fn.clone(), std::slice::from_ref(&v)) {
+                            Ok(iv) => {
+                                let delta = iv.as_int().unwrap_or(0);
+                                k = "expires".to_string();
+                                v = Value::int(now_i + delta);
+                            }
+                            Err(err) if is_exception(_interp, &err, "ValueError") => {
+                                bad_cookie = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if VALUE_ATTRS.contains(&k.as_str()) || BOOLEAN_ATTRS.contains(&k.as_str()) {
+                        if v.is_none() && !matches!(k.as_str(), "port" | "comment" | "commenturl") {
+                            bad_cookie = true;
+                            break;
+                        }
+                        standard.insert(PyKey::str_from(&k), v);
+                    } else {
+                        rest.insert(PyKey::str_from(&k), v);
+                    }
+                }
+                if bad_cookie {
+                    continue;
+                }
+                cookie_tuples.push(Value::tuple(vec![
+                    name,
+                    value,
+                    Value::dict(standard),
+                    Value::dict(rest),
+                ]));
+            }
+            Ok(Value::list(cookie_tuples))
+        }
+
+        fn _cookie_from_cookie_tuple(
+            #[positional_only] self_val: PyValueRef<'_>,
+            tup: PyValue,
+            request: PyValue,
+        ) -> Result<Value> {
+            let items = _interp.collect_iterable(&tup.0)?;
+            if items.len() != 4 {
+                return Err(PyError::named(
+                    "ValueError",
+                    format!("not enough values to unpack (expected 4, got {})", items.len()),
+                ));
+            }
+            let name = items[0].clone();
+            let value = items[1].clone();
+            let standard = &items[2];
+            let rest = items[3].clone();
+
+            let absent = with_state(|s| s.absent_cls.clone())?;
+            let get_std = |interp: &mut Interpreter, key: &str, default: Value| -> Result<Value> {
+                call_method(interp, standard, "get", &[Value::string(key), default])
+            };
+
+            let domain_raw = get_std(_interp, "domain", absent.clone())?;
+            let path_raw = get_std(_interp, "path", absent.clone())?;
+            let port_raw = get_std(_interp, "port", absent.clone())?;
+            let expires_raw = get_std(_interp, "expires", absent.clone())?;
+
+            let version_raw = get_std(_interp, "version", Value::none())?;
+            let version = if version_raw.is_none() {
+                Value::none()
+            } else {
+                match call_pos(_interp, Value::builtin_function("int"), &[version_raw]) {
+                    Ok(v) => v,
+                    Err(err) if is_exception(_interp, &err, "ValueError") => return Ok(Value::none()),
+                    Err(err) => return Err(err),
+                }
+            };
+            let secure = {
+                let s = get_std(_interp, "secure", Value::bool_(false))?;
+                _interp.truthy_value(&s)?
+            };
+            let mut discard = {
+                let d = get_std(_interp, "discard", Value::bool_(false))?;
+                _interp.truthy_value(&d)?
+            };
+            let comment = get_std(_interp, "comment", Value::none())?;
+            let comment_url = get_std(_interp, "commenturl", Value::none())?;
+
+            // Path
+            let (path, path_specified) =
+                if !values_are_identical(&path_raw, &absent) && path_raw.as_str() != Some("") {
+                    (escape_path_impl(_interp, &path_raw)?, true)
                 } else {
-                    false
+                    let mut p = request_path_impl(_interp, &request.0)?;
+                    if let Some(i) = p.rfind('/') {
+                        if version.as_int() == Some(0) {
+                            p.truncate(i);
+                        } else {
+                            p.truncate(i + 1);
+                        }
+                    }
+                    if p.is_empty() {
+                        p = "/".to_string();
+                    }
+                    (Value::string(p), false)
                 };
-                if !has_cookie {
-                    let header_val = pairs.join("; ");
-                    call_method(
+
+            // Domain
+            let domain_specified = !values_are_identical(&domain_raw, &absent);
+            let domain_initial_dot =
+                domain_specified && domain_raw.as_str().is_some_and(|s| s.starts_with('.'));
+            let domain = if !domain_specified {
+                let (_, erhn) = eff_request_host_impl(_interp, &request.0)?;
+                Value::string(erhn)
+            } else if let Some(ds) = domain_raw.as_str() {
+                if ds.starts_with('.') {
+                    domain_raw
+                } else {
+                    Value::string(format!(".{ds}"))
+                }
+            } else {
+                domain_raw
+            };
+
+            // Port
+            let (port, port_specified) = if !values_are_identical(&port_raw, &absent) {
+                if port_raw.is_none() {
+                    (request_port_impl(_interp, &request.0)?, false)
+                } else {
+                    let ws_re = with_state(|s| s.ws_re.clone())?;
+                    let cleaned = call_method(_interp, &ws_re, "sub", &[Value::string(""), port_raw])?;
+                    (cleaned, true)
+                }
+            } else {
+                (Value::none(), false)
+            };
+
+            // Expires & discard
+            let expires = if values_are_identical(&expires_raw, &absent) {
+                discard = true;
+                Value::none()
+            } else {
+                let now_val = _interp
+                    .get_attr(self_val.0, "_now")
+                    .unwrap_or_else(|_| Value::int(now_unix_secs().floor() as i64));
+                let is_past = _interp.eval_binary(expires_raw.clone(), BinaryOp::Le, now_val)?;
+                if _interp.truthy_value(&is_past)? {
+                    let _ = call_method(
                         _interp,
-                        &request.0,
-                        "add_unredirected_header",
-                        &[Value::string("Cookie"), Value::string(header_val)],
-                    )?;
+                        self_val.0,
+                        "clear",
+                        &[domain.clone(), path.clone(), name.clone()],
+                    );
+                    return Ok(Value::none());
+                }
+                expires_raw
+            };
+
+            construct_cookie(
+                _interp,
+                version,
+                name,
+                value,
+                port,
+                port_specified,
+                domain,
+                domain_specified,
+                domain_initial_dot,
+                path,
+                path_specified,
+                secure,
+                expires,
+                discard,
+                comment,
+                comment_url,
+                rest,
+            )
+        }
+
+        fn _cookies_from_attrs_set(
+            #[positional_only] self_val: PyValueRef<'_>,
+            attrs_set: PyValue,
+            request: PyValue,
+        ) -> Result<Value> {
+            let tuples = call_method(
+                _interp,
+                self_val.0,
+                "_normalized_cookie_tuples",
+                &[attrs_set.0],
+            )?;
+            let mut cookies = Vec::new();
+            for tup in _interp.collect_iterable(&tuples)? {
+                let cookie = call_method(
+                    _interp,
+                    self_val.0,
+                    "_cookie_from_cookie_tuple",
+                    &[tup, request.0.clone()],
+                )?;
+                if _interp.truthy_value(&cookie)? {
+                    cookies.push(cookie);
+                }
+            }
+            Ok(Value::list(cookies))
+        }
+
+        fn _process_rfc2109_cookies(
+            #[positional_only] self_val: PyValueRef<'_>,
+            cookies: PyValue,
+        ) -> Result<Value> {
+            let policy = _interp.get_attr(self_val.0, "_policy")?;
+            let rfc2109_as_ns = match _interp.get_attr(&policy, "rfc2109_as_netscape") {
+                Ok(v) if !v.is_none() => _interp.truthy_value(&v)?,
+                _ => !get_attr_truthy(_interp, &policy, "rfc2965")?,
+            };
+            for cookie in _interp.collect_iterable(&cookies.0)? {
+                let ver = _interp.get_attr(&cookie, "version")?.as_int();
+                if ver == Some(1) {
+                    _interp.assign_attr(cookie.clone(), "rfc2109", Value::bool_(true))?;
+                    if rfc2109_as_ns {
+                        _interp.assign_attr(cookie, "version", Value::int(0))?;
+                    }
                 }
             }
             Ok(Value::none())
+        }
+
+        fn make_cookies(
+            #[positional_only] self_val: PyValueRef<'_>,
+            response: PyValue,
+            request: PyValue,
+        ) -> Result<Value> {
+            let headers = call_method(_interp, &response.0, "info", &[])?;
+            let rfc2965_hdrs = call_method(
+                _interp,
+                &headers,
+                "get_all",
+                &[Value::string("Set-Cookie2"), Value::list(Vec::new())],
+            )?;
+            let rfc2965_hdrs = if rfc2965_hdrs.is_none() {
+                Value::list(Vec::new())
+            } else {
+                rfc2965_hdrs
+            };
+            let ns_hdrs = call_method(
+                _interp,
+                &headers,
+                "get_all",
+                &[Value::string("Set-Cookie"), Value::list(Vec::new())],
+            )?;
+            let ns_hdrs = if ns_hdrs.is_none() {
+                Value::list(Vec::new())
+            } else {
+                ns_hdrs
+            };
+
+            let policy = _interp.get_attr(self_val.0, "_policy")?;
+            let now = Value::int(now_unix_secs().floor() as i64);
+            let _ = _interp.assign_attr(policy.clone(), "_now", now.clone());
+            _interp.assign_attr(self_val.0.clone(), "_now", now)?;
+
+            let rfc2965 = get_attr_truthy(_interp, &policy, "rfc2965")?;
+            let netscape = get_attr_truthy(_interp, &policy, "netscape")?;
+            let has_rfc = _interp.truthy_value(&rfc2965_hdrs)?;
+            let has_ns = _interp.truthy_value(&ns_hdrs)?;
+
+            if (!has_rfc && !has_ns)
+                || (!has_ns && !rfc2965)
+                || (!has_rfc && !netscape)
+                || (!netscape && !rfc2965)
+            {
+                return Ok(Value::list(Vec::new()));
+            }
+
+            let mut cookies: Vec<Value> = match split_header_words_impl(_interp, &rfc2965_hdrs)
+                .and_then(|attrs| {
+                    call_method(
+                        _interp,
+                        self_val.0,
+                        "_cookies_from_attrs_set",
+                        &[attrs, request.0.clone()],
+                    )
+                })
+                .and_then(|v| _interp.collect_iterable(&v))
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = warn_unhandled_exception_impl(_interp);
+                    Vec::new()
+                }
+            };
+
+            if has_ns && netscape {
+                let ns_cookies_val = match parse_ns_headers_impl(_interp, &ns_hdrs).and_then(
+                    |attrs| {
+                        call_method(
+                            _interp,
+                            self_val.0,
+                            "_cookies_from_attrs_set",
+                            &[attrs, request.0.clone()],
+                        )
+                    },
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = warn_unhandled_exception_impl(_interp);
+                        Value::list(Vec::new())
+                    }
+                };
+                call_method(
+                    _interp,
+                    self_val.0,
+                    "_process_rfc2109_cookies",
+                    std::slice::from_ref(&ns_cookies_val),
+                )?;
+                let ns_cookies = _interp.collect_iterable(&ns_cookies_val)?;
+                if rfc2965 {
+                    let mut lookup = std::collections::HashSet::new();
+                    for c in &cookies {
+                        let d = _interp
+                            .get_attr(c, "domain")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let p = _interp
+                            .get_attr(c, "path")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let n = _interp
+                            .get_attr(c, "name")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        lookup.insert((d, p, n));
+                    }
+                    for nc in ns_cookies {
+                        let d = _interp
+                            .get_attr(&nc, "domain")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let p = _interp
+                            .get_attr(&nc, "path")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let n = _interp
+                            .get_attr(&nc, "name")?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        if !lookup.contains(&(d, p, n)) {
+                            cookies.push(nc);
+                        }
+                    }
+                } else {
+                    cookies.extend(ns_cookies);
+                }
+            }
+
+            Ok(Value::list(cookies))
+        }
+
+        fn set_cookie(
+            #[positional_only] self_val: PyValueRef<'_>,
+            cookie: PyValue,
+        ) -> Result<Value> {
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let domain = interp
+                    .get_attr(&cookie.0, "domain")?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let path = interp
+                    .get_attr(&cookie.0, "path")?
+                    .as_str()
+                    .unwrap_or("/")
+                    .to_string();
+                let name = interp
+                    .get_attr(&cookie.0, "name")?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+
+                let cookies = interp.get_attr(self_val.0, "_cookies")?;
+                let dom_dict = {
+                    let existing = cookies
+                        .as_dict()
+                        .and_then(|d| d.get(&PyKey::str_from(&domain)).cloned());
+                    match existing {
+                        Some(v) => v,
+                        None => {
+                            let nd = Value::dict(PyDict::default());
+                            cookies.dict_insert(PyKey::str_from(&domain), nd.clone())?;
+                            nd
+                        }
+                    }
+                };
+                let path_dict = {
+                    let existing = dom_dict
+                        .as_dict()
+                        .and_then(|d| d.get(&PyKey::str_from(&path)).cloned());
+                    match existing {
+                        Some(v) => v,
+                        None => {
+                            let nd = Value::dict(PyDict::default());
+                            dom_dict.dict_insert(PyKey::str_from(&path), nd.clone())?;
+                            nd
+                        }
+                    }
+                };
+                path_dict.dict_insert(PyKey::str_from(&name), cookie.0)?;
+                Ok(Value::none())
+            })
+        }
+
+        fn set_cookie_if_ok(
+            #[positional_only] self_val: PyValueRef<'_>,
+            cookie: PyValue,
+            request: PyValue,
+        ) -> Result<Value> {
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let policy = interp.get_attr(self_val.0, "_policy")?;
+                let now = Value::int(now_unix_secs().floor() as i64);
+                let _ = interp.assign_attr(policy.clone(), "_now", now.clone());
+                interp.assign_attr(self_val.0.clone(), "_now", now)?;
+                let ok = call_method(
+                    interp,
+                    &policy,
+                    "set_ok",
+                    &[cookie.0.clone(), request.0],
+                )?;
+                if interp.truthy_value(&ok)? {
+                    call_method(interp, self_val.0, "set_cookie", &[cookie.0])?;
+                }
+                Ok(Value::none())
+            })
+        }
+
+        fn extract_cookies(
+            #[positional_only] self_val: PyValueRef<'_>,
+            response: PyValue,
+            request: PyValue,
+        ) -> Result<Value> {
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let policy = interp.get_attr(self_val.0, "_policy")?;
+                let cookies_val = call_method(
+                    interp,
+                    self_val.0,
+                    "make_cookies",
+                    &[response.0, request.0.clone()],
+                )?;
+                for cookie in interp.collect_iterable(&cookies_val)? {
+                    let ok = call_method(
+                        interp,
+                        &policy,
+                        "set_ok",
+                        &[cookie.clone(), request.0.clone()],
+                    )?;
+                    if interp.truthy_value(&ok)? {
+                        call_method(interp, self_val.0, "set_cookie", &[cookie])?;
+                    }
+                }
+                Ok(Value::none())
+            })
         }
 
         fn clear(
@@ -2103,13 +3113,13 @@ pyrust_module! {
             if n_opt.is_some() && (d_opt.is_none() || p_opt.is_none()) {
                 return Err(PyError::named(
                     "ValueError",
-                    "domain and path must be specified to remove a cookie by name",
+                    "domain and path must be given to remove a cookie by name",
                 ));
             }
             if p_opt.is_some() && d_opt.is_none() {
                 return Err(PyError::named(
                     "ValueError",
-                    "domain must be specified to remove cookies by path",
+                    "domain must be given to remove cookies by path",
                 ));
             }
             let cookies = _interp.get_attr(self_val.0, "_cookies")?;
@@ -2157,52 +3167,45 @@ pyrust_module! {
         }
 
         fn clear_session_cookies(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let all = collect_all_cookies_sorted(_interp, self_val.0)?;
-            let mut keep = Vec::new();
-            for c in all {
-                if !get_attr_truthy(_interp, &c, "discard")? {
-                    keep.push(c);
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let all = interp.collect_iterable(self_val.0)?;
+                for c in all {
+                    if get_attr_truthy(interp, &c, "discard")? {
+                        let d = interp.get_attr(&c, "domain")?;
+                        let p = interp.get_attr(&c, "path")?;
+                        let n = interp.get_attr(&c, "name")?;
+                        call_method(interp, self_val.0, "clear", &[d, p, n])?;
+                    }
                 }
-            }
-            _interp.assign_attr(
-                self_val.0.clone(),
-                "_cookies",
-                Value::dict(PyDict::default()),
-            )?;
-            for c in keep {
-                call_method(_interp, self_val.0, "set_cookie", &[c])?;
-            }
-            Ok(Value::none())
+                Ok(Value::none())
+            })
         }
 
         fn clear_expired_cookies(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let now = now_unix_secs();
-            let all = collect_all_cookies_sorted(_interp, self_val.0)?;
-            let mut keep = Vec::new();
-            for c in all {
-                let expired = call_method(_interp, &c, "is_expired", &[Value::float(now)])?;
-                if !_interp.truthy_value(&expired)? {
-                    keep.push(c);
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let now = Value::float(now_unix_secs());
+                let all = interp.collect_iterable(self_val.0)?;
+                for c in all {
+                    let expired =
+                        call_method(interp, &c, "is_expired", std::slice::from_ref(&now))?;
+                    if interp.truthy_value(&expired)? {
+                        let d = interp.get_attr(&c, "domain")?;
+                        let p = interp.get_attr(&c, "path")?;
+                        let n = interp.get_attr(&c, "name")?;
+                        call_method(interp, self_val.0, "clear", &[d, p, n])?;
+                    }
                 }
-            }
-            _interp.assign_attr(
-                self_val.0.clone(),
-                "_cookies",
-                Value::dict(PyDict::default()),
-            )?;
-            for c in keep {
-                call_method(_interp, self_val.0, "set_cookie", &[c])?;
-            }
-            Ok(Value::none())
+                Ok(Value::none())
+            })
         }
 
         fn __iter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let all = collect_all_cookies_sorted(_interp, self_val.0)?;
-            call_pos(_interp, Value::builtin_function("iter"), &[Value::list(all)])
+            let cookies = _interp.get_attr(self_val.0, "_cookies")?;
+            make_deepvalues_iter(_interp, cookies)
         }
 
         fn __len__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let all = collect_all_cookies_sorted(_interp, self_val.0)?;
+            let all = _interp.collect_iterable(self_val.0)?;
             Ok(Value::int(all.len() as i64))
         }
 
@@ -2213,17 +3216,28 @@ pyrust_module! {
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| "CookieJar".to_string());
-            let all = collect_all_cookies_sorted(_interp, self_val.0)?;
+            let all = _interp.collect_iterable(self_val.0)?;
+            let mut parts = Vec::with_capacity(all.len());
+            for c in &all {
+                parts.push(render_value_repr(_interp, c)?);
+            }
+            Ok(Value::string(format!("<{cls_name}[{}]>", parts.join(", "))))
+        }
+
+        fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let cls = value_class(self_val.0);
+            let cls_name = _interp
+                .get_attr(&cls, "__name__")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "CookieJar".to_string());
+            let all = _interp.collect_iterable(self_val.0)?;
             let mut parts = Vec::with_capacity(all.len());
             for c in &all {
                 let s = call_pos(_interp, Value::builtin_function("str"), std::slice::from_ref(c))?;
                 parts.push(s.as_str().unwrap_or_default().to_string());
             }
             Ok(Value::string(format!("<{cls_name}[{}]>", parts.join(", "))))
-        }
-
-        fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            call_method(_interp, self_val.0, "__repr__", &[])
         }
     }
 
@@ -2240,22 +3254,14 @@ pyrust_module! {
                 Some(v) => v.clone(),
                 None => Value::none(),
             };
-            let cj_cls = cj_attr(_interp, "CookieJar")?;
+            let cj_cls = mod_attr(_interp, "CookieJar")?;
             let cj_init = _interp.get_attr(&cj_cls, "__init__")?;
             call_pos(_interp, cj_init, &[self_val.0.clone(), pol_arg])?;
 
             let fname_val = match filename.as_value() {
                 Some(v) if !v.is_none() => {
-                    if v.as_str().is_some() {
-                        v.clone()
-                    } else if let Ok(fspath_fn) = _interp.get_attr(v, "__fspath__") {
-                        call_pos(_interp, fspath_fn, &[])?
-                    } else {
-                        return Err(PyError::named(
-                            "TypeError",
-                            "filename must be a string or PathLike object",
-                        ));
-                    }
+                    let os_mod = _interp.load_module("os")?;
+                    call_method(_interp, &os_mod, "fspath", std::slice::from_ref(v))?
                 }
                 _ => Value::none(),
             };
@@ -2274,10 +3280,7 @@ pyrust_module! {
             #[default(false.into())] _ignore_discard: PyBool,
             #[default(false.into())] _ignore_expires: PyBool,
         ) -> Result<Value> {
-            Err(PyError::named(
-                "NotImplementedError",
-                "FileCookieJar.save() is abstract",
-            ))
+            Err(PyError::named("NotImplementedError", ""))
         }
 
         fn load(
@@ -2290,7 +3293,7 @@ pyrust_module! {
             let f = call_pos(
                 _interp,
                 Value::builtin_function("open"),
-                &[Value::string(&fname), Value::string("r")],
+                &[Value::string(&fname)],
             )?;
             let res = call_method(
                 _interp,
@@ -2314,37 +3317,38 @@ pyrust_module! {
             #[default(false.into())] ignore_discard: PyBool,
             #[default(false.into())] ignore_expires: PyBool,
         ) -> Result<Value> {
-            let backup = snapshot_cookies_dict(&_interp.get_attr(self_val.0, "_cookies")?);
-            call_method(_interp, self_val.0, "clear", &[])?;
-            let fname_arg = filename.as_value().cloned().unwrap_or_else(Value::none);
-            let res = call_method(
-                _interp,
-                self_val.0,
-                "load",
-                &[
-                    fname_arg,
-                    Value::bool_(ignore_discard.0),
-                    Value::bool_(ignore_expires.0),
-                ],
-            );
-            if let Err(err) = res {
-                let _ = _interp.assign_attr(self_val.0.clone(), "_cookies", backup);
-                return Err(err);
-            }
-            Ok(Value::none())
+            let fname = resolve_jar_filename(_interp, self_val.0, filename)?;
+            with_cookies_lock(_interp, self_val.0, |interp| {
+                let backup = snapshot_cookies_dict(&interp.get_attr(self_val.0, "_cookies")?);
+                interp.assign_attr(
+                    self_val.0.clone(),
+                    "_cookies",
+                    Value::dict(PyDict::default()),
+                )?;
+                let res = call_method(
+                    interp,
+                    self_val.0,
+                    "load",
+                    &[
+                        Value::string(&fname),
+                        Value::bool_(ignore_discard.0),
+                        Value::bool_(ignore_expires.0),
+                    ],
+                );
+                if let Err(err) = res {
+                    if is_exception(interp, &err, "OSError") {
+                        let _ = interp.assign_attr(self_val.0.clone(), "_cookies", backup);
+                    }
+                    return Err(err);
+                }
+                Ok(Value::none())
+            })
         }
     }
 
     // ── MozillaCookieJar ─────────────────────────────────────────────────────
 
     class MozillaCookieJar("FileCookieJar") {
-        constants {
-            "magic_re" => Value::string("#( Netscape)? HTTP Cookie File"),
-            "header" => Value::string(
-                "# Netscape HTTP Cookie File\n# https://curl.haxx.se/rfc/cookie_spec.html\n# This is a generated file!  Do not edit.\n\n"
-            ),
-        }
-
         fn save(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] filename: OptValueRef<'_>,
@@ -2352,18 +3356,17 @@ pyrust_module! {
             #[default(false.into())] ignore_expires: PyBool,
         ) -> Result<Value> {
             let fname = resolve_jar_filename(_interp, self_val.0, filename)?;
-            let header = _interp
-                .get_attr(self_val.0, "header")?
-                .as_str()
-                .unwrap_or("# Netscape HTTP Cookie File\n\n")
-                .to_string();
+            let header = mod_attr(_interp, "NETSCAPE_HEADER_TEXT")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| NETSCAPE_HEADER_TEXT.to_string());
             let now = now_unix_secs();
             let mut out = String::from(&header);
-            for cookie in collect_all_cookies_sorted(_interp, self_val.0)? {
+            for cookie in _interp.collect_iterable(self_val.0)? {
                 if should_skip_cookie(_interp, &cookie, ignore_discard.0, ignore_expires.0, now)? {
                     continue;
                 }
-                let domain = _interp
+                let mut domain = _interp
                     .get_attr(&cookie, "domain")?
                     .as_str()
                     .unwrap_or_default()
@@ -2404,6 +3407,15 @@ pyrust_module! {
                 } else {
                     (String::new(), name)
                 };
+                let has_ho = call_method(
+                    _interp,
+                    &cookie,
+                    "has_nonstandard_attr",
+                    &[Value::string(HTTPONLY_ATTR)],
+                )?;
+                if _interp.truthy_value(&has_ho)? {
+                    domain = format!("{HTTPONLY_PREFIX}{domain}");
+                }
                 out.push_str(&format!(
                     "{domain}\t{initial_dot}\t{path}\t{secure}\t{expires_str}\t{col_name}\t{col_val}\n"
                 ));
@@ -2421,11 +3433,12 @@ pyrust_module! {
             ignore_expires: PyBool,
         ) -> Result<Value> {
             let content = read_all_text_from_file(_interp, &f.0)?;
-            let mut lines = content.lines();
+            let mut lines = content.split('\n');
             let first_line = lines.next().unwrap_or("");
-            if !(first_line.starts_with("# Netscape HTTP Cookie File")
-                || first_line.starts_with("# HTTP Cookie File"))
-            {
+            let magic_rgx = mod_attr(_interp, "NETSCAPE_MAGIC_RGX")?;
+            let magic_m =
+                call_method(_interp, &magic_rgx, "match", &[Value::string(first_line)])?;
+            if magic_m.is_none() {
                 return Err(raise_load_error(
                     _interp,
                     format!(
@@ -2436,70 +3449,72 @@ pyrust_module! {
             }
             let now = now_unix_secs();
             for raw_line in lines {
-                let line = raw_line.trim_end_matches(['\r', '\n']);
-                if line.trim().is_empty() {
-                    continue;
-                }
+                let line = raw_line.trim_end_matches('\r');
                 let mut rest_dict = PyDict::default();
-                let effective = if let Some(stripped) = line.strip_prefix("#HttpOnly_") {
-                    rest_dict.insert(PyKey::str_from("HttpOnly"), Value::none());
+                let effective = if let Some(stripped) = line.strip_prefix(HTTPONLY_PREFIX) {
+                    rest_dict.insert(PyKey::str_from(HTTPONLY_ATTR), Value::string(""));
                     stripped
-                } else if line.trim_start().starts_with('#') {
-                    continue;
                 } else {
                     line
                 };
+                let trimmed = effective.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('$') {
+                    continue;
+                }
                 let cols: Vec<&str> = effective.split('\t').collect();
-                if cols.len() < 6 {
+                if cols.len() != 7 {
+                    let _ = warn_unhandled_exception_impl(_interp);
                     return Err(raise_load_error(
                         _interp,
-                        format!("invalid Netscape format cookies file: {line:?}"),
+                        format!(
+                            "invalid Netscape format cookies file {:?}: {line:?}",
+                            filename.as_path().display().to_string()
+                        ),
                     ));
                 }
                 let domain = cols[0].to_string();
-                let domain_specified = cols[1].eq_ignore_ascii_case("TRUE");
-                let initial_dot = domain.starts_with('.');
+                let domain_specified = cols[1] == "TRUE";
                 let path = cols[2].to_string();
-                let secure = cols[3].eq_ignore_ascii_case("TRUE");
+                let secure = cols[3] == "TRUE";
+                let initial_dot = domain.starts_with('.');
+                if domain_specified != initial_dot {
+                    let _ = warn_unhandled_exception_impl(_interp);
+                    return Err(raise_load_error(
+                        _interp,
+                        format!(
+                            "invalid Netscape format cookies file {:?}: {line:?}",
+                            filename.as_path().display().to_string()
+                        ),
+                    ));
+                }
                 let (expires, discard) = if cols[4].is_empty() {
                     (Value::none(), true)
-                } else if let Ok(ts) = cols[4].parse::<i64>() {
-                    if ts == 0 {
-                        (Value::none(), true)
-                    } else {
-                        (Value::int(ts), false)
-                    }
                 } else {
-                    (Value::none(), true)
+                    (Value::string(cols[4]), false)
                 };
-                let (name, value) = if cols.len() >= 7 {
-                    if cols[5].is_empty() {
-                        (cols[6].to_string(), Value::none())
-                    } else {
-                        (cols[5].to_string(), Value::string(cols[6]))
-                    }
+                let (name, value) = if cols[5].is_empty() {
+                    (Value::string(cols[6]), Value::none())
                 } else {
-                    (cols[5].to_string(), Value::string(""))
+                    (Value::string(cols[5]), Value::string(cols[6]))
                 };
                 let cookie = construct_cookie(
                     _interp,
-                    0,
+                    Value::int(0),
                     name,
                     value,
                     Value::none(),
                     false,
-                    domain,
+                    Value::string(domain),
                     domain_specified,
                     initial_dot,
-                    path,
-                    !cols[2].is_empty(),
+                    Value::string(path),
+                    false,
                     secure,
                     expires,
                     discard,
                     Value::none(),
                     Value::none(),
                     Value::dict(rest_dict),
-                    false,
                 )?;
                 if should_skip_cookie(
                     _interp,
@@ -2519,10 +3534,6 @@ pyrust_module! {
     // ── LWPCookieJar ─────────────────────────────────────────────────────────
 
     class LWPCookieJar("FileCookieJar") {
-        constants {
-            "magic_re" => Value::string("#LWP-Cookies-(\\d+\\.\\d+)"),
-        }
-
         fn as_lwp_str(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(true.into())] ignore_discard: PyBool,
@@ -2530,12 +3541,13 @@ pyrust_module! {
         ) -> Result<Value> {
             let now = now_unix_secs();
             let mut lines = Vec::new();
-            for cookie in collect_all_cookies_sorted(_interp, self_val.0)? {
+            for cookie in _interp.collect_iterable(self_val.0)? {
                 if should_skip_cookie(_interp, &cookie, ignore_discard.0, ignore_expires.0, now)? {
                     continue;
                 }
-                let s = format_lwp_cookie_str(_interp, &cookie)?;
-                lines.push(format!("Set-Cookie3: {s}\n"));
+                let s = lwp_cookie_str_impl(_interp, &cookie)?;
+                let ss = s.as_str().unwrap_or_default();
+                lines.push(format!("Set-Cookie3: {ss}\n"));
             }
             Ok(Value::string(lines.concat()))
         }
@@ -2567,10 +3579,27 @@ pyrust_module! {
             ignore_discard: PyBool,
             ignore_expires: PyBool,
         ) -> Result<Value> {
-            let content = read_all_text_from_file(_interp, &f.0)?;
-            let mut lines = content.lines();
-            let first_line = lines.next().unwrap_or("");
-            if !first_line.starts_with("#LWP-Cookies-") {
+            const BOOLEAN_ATTRS: [&str; 5] = [
+                "port_spec",
+                "path_spec",
+                "domain_dot",
+                "secure",
+                "discard",
+            ];
+            const VALUE_ATTRS: [&str; 7] = [
+                "version",
+                "port",
+                "path",
+                "domain",
+                "expires",
+                "comment",
+                "commenturl",
+            ];
+
+            let magic = call_method(_interp, &f.0, "readline", &[])?;
+            let magic_re = _interp.get_attr(self_val.0, "magic_re")?;
+            let magic_m = call_method(_interp, &magic_re, "search", &[magic])?;
+            if magic_m.is_none() {
                 return Err(raise_load_error(
                     _interp,
                     format!(
@@ -2580,127 +3609,107 @@ pyrust_module! {
                 ));
             }
             let now = now_unix_secs();
-            for raw_line in lines {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let Some(rest_str) = line.strip_prefix("Set-Cookie3:") else {
+            let content = read_all_text_from_file(_interp, &f.0)?;
+            for raw_line in content.lines() {
+                let Some(rest_str) = raw_line.strip_prefix("Set-Cookie3:") else {
                     continue;
                 };
-                let pairs = parse_cookie_attrs_str(rest_str.trim());
-                if pairs.is_empty() {
-                    continue;
-                }
-                let (name, raw_val) = &pairs[0];
-                let value = match raw_val {
-                    Some(v) => Value::string(v.clone()),
-                    None => Value::none(),
-                };
-                let mut version = 0i64;
-                let mut port = Value::none();
-                let mut port_specified = false;
-                let mut domain = String::new();
-                let mut domain_specified = false;
-                let mut domain_initial_dot = false;
-                let mut path = "/".to_string();
-                let mut path_specified = false;
-                let mut secure = false;
-                let mut expires = Value::none();
-                let mut discard = false;
-                let mut comment = Value::none();
-                let mut comment_url = Value::none();
-                let mut rest_dict = PyDict::default();
+                let trimmed = rest_str.trim();
+                let words = split_header_words_impl(
+                    _interp,
+                    &Value::list(vec![Value::string(trimmed)]),
+                )?;
+                for data_val in _interp.collect_iterable(&words)? {
+                    let data = _interp.collect_iterable(&data_val)?;
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let first = _interp.collect_iterable(&data[0])?;
+                    if first.len() != 2 {
+                        continue;
+                    }
+                    let name = first[0].clone();
+                    let value = first[1].clone();
 
-                for (k, v_opt) in pairs.iter().skip(1) {
-                    match k.as_str() {
-                        "path" => {
-                            if let Some(p) = v_opt {
-                                path = p.clone();
-                            }
+                    let mut standard = PyDict::default();
+                    for k in BOOLEAN_ATTRS {
+                        standard.insert(PyKey::str_from(k), Value::bool_(false));
+                    }
+                    let mut rest_dict = PyDict::default();
+                    for pair_val in data.iter().skip(1) {
+                        let pair = _interp.collect_iterable(pair_val)?;
+                        if pair.len() != 2 {
+                            continue;
                         }
-                        "domain" => {
-                            if let Some(d) = v_opt {
-                                domain = d.clone();
-                                domain_specified = domain.starts_with('.');
-                            }
+                        let mut k = pair[0].as_str().unwrap_or_default().to_string();
+                        let v = pair[1].clone();
+                        let lc = k.to_lowercase();
+                        if VALUE_ATTRS.contains(&lc.as_str()) || BOOLEAN_ATTRS.contains(&lc.as_str())
+                        {
+                            k = lc;
                         }
-                        "port" => {
-                            if let Some(p) = v_opt {
-                                port = Value::string(p.clone());
-                            }
-                        }
-                        "path_spec" => path_specified = true,
-                        "port_spec" => port_specified = true,
-                        "domain_dot" => {
-                            domain_initial_dot = true;
-                            domain_specified = true;
-                        }
-                        "secure" => secure = true,
-                        "discard" => discard = true,
-                        "expires" => {
-                            if let Some(es) = v_opt
-                                && let Some(ts) = parse_iso2time(es)
-                            {
-                                expires = Value::int(ts);
-                            }
-                        }
-                        "comment" => {
-                            if let Some(c) = v_opt {
-                                comment = Value::string(c.clone());
-                            }
-                        }
-                        "commenturl" => {
-                            if let Some(cu) = v_opt {
-                                comment_url = Value::string(cu.clone());
-                            }
-                        }
-                        "version" => {
-                            if let Some(vs) = v_opt
-                                && let Ok(v) = vs.parse::<i64>()
-                            {
-                                version = v;
-                            }
-                        }
-                        _ => {
-                            let rv = match v_opt {
-                                Some(v) => Value::string(v.clone()),
-                                None => Value::none(),
-                            };
-                            rest_dict.insert(PyKey::str_from(k), rv);
+                        if BOOLEAN_ATTRS.contains(&k.as_str()) {
+                            let bv = if v.is_none() { Value::bool_(true) } else { v };
+                            standard.insert(PyKey::str_from(&k), bv);
+                        } else if VALUE_ATTRS.contains(&k.as_str()) {
+                            standard.insert(PyKey::str_from(&k), v);
+                        } else {
+                            rest_dict.insert(PyKey::str_from(&k), v);
                         }
                     }
+
+                    let get_h = |key: &str| -> Value {
+                        standard
+                            .get(&PyKey::str_from(key))
+                            .cloned()
+                            .unwrap_or_else(Value::none)
+                    };
+                    let mut expires = get_h("expires");
+                    let mut discard = _interp.truthy_value(&get_h("discard"))?;
+                    if !expires.is_none() {
+                        expires = iso2time_impl(_interp, &expires)?;
+                    }
+                    if expires.is_none() {
+                        discard = true;
+                    }
+                    let domain_val = get_h("domain");
+                    let domain_str = domain_val.as_str().unwrap_or_default().to_string();
+                    let domain_specified = domain_str.starts_with('.');
+                    let port_spec = _interp.truthy_value(&get_h("port_spec"))?;
+                    let domain_dot = _interp.truthy_value(&get_h("domain_dot"))?;
+                    let path_spec = _interp.truthy_value(&get_h("path_spec"))?;
+                    let secure = _interp.truthy_value(&get_h("secure"))?;
+
+                    let cookie = construct_cookie(
+                        _interp,
+                        get_h("version"),
+                        name,
+                        value,
+                        get_h("port"),
+                        port_spec,
+                        domain_val,
+                        domain_specified,
+                        domain_dot,
+                        get_h("path"),
+                        path_spec,
+                        secure,
+                        expires,
+                        discard,
+                        get_h("comment"),
+                        get_h("commenturl"),
+                        Value::dict(rest_dict),
+                    )?;
+                    if should_skip_cookie(
+                        _interp,
+                        &cookie,
+                        ignore_discard.0,
+                        ignore_expires.0,
+                        now,
+                    )? {
+                        continue;
+                    }
+                    call_method(_interp, self_val.0, "set_cookie", &[cookie])?;
                 }
-                let cookie = construct_cookie(
-                    _interp,
-                    version,
-                    name.clone(),
-                    value,
-                    port,
-                    port_specified,
-                    domain,
-                    domain_specified,
-                    domain_initial_dot,
-                    path,
-                    path_specified,
-                    secure,
-                    expires,
-                    discard,
-                    comment,
-                    comment_url,
-                    Value::dict(rest_dict),
-                    false,
-                )?;
-                if should_skip_cookie(
-                    _interp,
-                    &cookie,
-                    ignore_discard.0,
-                    ignore_expires.0,
-                    now,
-                )? {
-                    continue;
-                }
-                call_method(_interp, self_val.0, "set_cookie", &[cookie])?;
             }
             Ok(Value::none())
         }

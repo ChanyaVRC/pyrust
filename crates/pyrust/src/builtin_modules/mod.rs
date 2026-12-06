@@ -309,6 +309,7 @@ macro_rules! pyrust_builtin_modules {
                 "http" => return http::post_load_init(interp, module),
                 "http.client" => return http_client::post_load_init(interp, module),
                 "http.server" => return http_server::post_load_init(interp, module),
+                "http.cookiejar" => return http_cookiejar::post_load_init(interp, module),
                 "copyreg" => return copyreg::post_load_init(interp, module),
                 "types" => return types::post_load_init(interp, module),
                 "graphlib" => return graphlib::post_load_init(interp, module),
