@@ -42,6 +42,50 @@ pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
 // (b) Rebuilt every time `_signal` is initialised; empty before that.
 pyrust_core::gil_local! {
     static HANDLERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    static WAKEUP: RefCell<WakeupState> = const { RefCell::new(WakeupState::new()) };
+}
+
+struct WakeupState {
+    fd: i64,
+    warn_on_full_buffer: bool,
+    #[cfg(windows)]
+    is_socket: bool,
+}
+
+impl WakeupState {
+    const fn new() -> Self {
+        Self {
+            fd: -1,
+            warn_on_full_buffer: true,
+            #[cfg(windows)]
+            is_socket: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_wakeup_ffi {
+    pub(super) const SOL_SOCKET: i32 = 0xffff;
+    pub(super) const SO_ERROR: i32 = 0x1007;
+    pub(super) const WSAEWOULDBLOCK: i32 = 10035;
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        #[link_name = "getsockopt"]
+        pub(super) fn ws_getsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *mut u8,
+            optlen: *mut i32,
+        ) -> i32;
+
+        #[link_name = "send"]
+        pub(super) fn ws_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+
+        #[link_name = "WSAGetLastError"]
+        pub(super) fn wsa_get_last_error() -> i32;
+    }
 }
 
 /// The signal mask of the (single) Python thread (`pthread_sigmask`).
@@ -465,6 +509,220 @@ fn raise_signal_impl(interp: &mut Interpreter, signalnum: &Value) -> Result<Valu
     deliver(interp, sig)
 }
 
+/// Write the 1-byte signal number to the registered wakeup fd/socket (if any).
+fn write_wakeup_fd(sig: i64) {
+    let (fd, warn, _is_socket) = WAKEUP.with(|w| {
+        let w = w.borrow();
+        #[cfg(windows)]
+        let is_sock = w.is_socket;
+        #[cfg(not(windows))]
+        let is_sock = false;
+        (w.fd, w.warn_on_full_buffer, is_sock)
+    });
+    if fd == -1 {
+        return;
+    }
+    let byte = [sig as u8];
+    #[cfg(unix)]
+    {
+        loop {
+            // SAFETY: `byte` is a 1-byte readable buffer and `fd` was validated
+            // as non-blocking by `set_wakeup_fd`.
+            let rc = unsafe { libc::write(fd as libc::c_int, byte.as_ptr().cast(), 1) };
+            if rc >= 0 {
+                return;
+            }
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0);
+            if code == libc::EINTR {
+                continue;
+            }
+            if (code == libc::EAGAIN || code == libc::EWOULDBLOCK) && !warn {
+                return;
+            }
+            if warn {
+                eprintln!(
+                    "Exception ignored when trying to write to the signal wakeup fd:\nOSError: {err}"
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if _is_socket {
+            // SAFETY: `byte` is a 1-byte readable buffer and `fd` was validated as a socket.
+            let rc = unsafe { win_wakeup_ffi::ws_send(fd as usize, byte.as_ptr(), 1, 0) };
+            if rc < 0 {
+                // SAFETY: plain Winsock error query.
+                let code = unsafe { win_wakeup_ffi::wsa_get_last_error() };
+                if code == win_wakeup_ffi::WSAEWOULDBLOCK && !warn {
+                    return;
+                }
+                if warn {
+                    let err = std::io::Error::from_raw_os_error(code);
+                    eprintln!(
+                        "Exception ignored when trying to write to the signal wakeup fd:\nOSError: {err}"
+                    );
+                }
+            }
+        } else if let Some(handle) = crate::builtin_modules::os::fd_ops::lookup_win_handle(fd) {
+            let mut written: u32 = 0;
+            // SAFETY: `handle` is an open Win32 handle from `os::fd_ops` and `byte` is 1 byte.
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::WriteFile(
+                    handle as windows_sys::Win32::Foundation::HANDLE,
+                    byte.as_ptr(),
+                    1,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 && warn {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Exception ignored when trying to write to the signal wakeup fd:\nOSError: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// Check that the caller is on the interpreter's main thread.
+fn check_main_thread(interp: &mut Interpreter) -> Result<()> {
+    let is_main = std::ptr::eq(
+        pyrust_core::active_tls(),
+        pyrust_core::home_tls_owner().as_ptr(),
+    );
+    if !is_main {
+        return Err(value_error(
+            "set_wakeup_fd only works in main thread of the main interpreter",
+        ));
+    }
+    if let Ok(modules) = interp.import_module_registry()
+        && let Some(threading_mod) = modules
+            .as_dict()
+            .and_then(|d| d.get(&crate::value::PyKey::str_from("threading")).cloned())
+        && !threading_mod.is_none()
+        && let Ok(current_fn) = interp.get_attr(&threading_mod, "current_thread")
+        && let Ok(main_fn) = interp.get_attr(&threading_mod, "main_thread")
+    {
+        let current = interp.call_function_expanded(current_fn, &[])?;
+        let main = interp.call_function_expanded(main_fn, &[])?;
+        if !current.is_identical_to(&main) {
+            return Err(value_error(
+                "set_wakeup_fd only works in main thread of the main interpreter",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `_signal.set_wakeup_fd(fd, /, *, warn_on_full_buffer=True)`.
+fn set_wakeup_fd_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let pos: Vec<&Value> = args
+        .iter()
+        .filter(|a| a.name.is_none())
+        .map(|a| &a.value)
+        .collect();
+    if pos.is_empty() {
+        return Err(type_error(
+            "set_wakeup_fd() takes exactly 1 positional argument (0 given)".to_string(),
+        ));
+    }
+    if pos.len() > 1 {
+        return Err(type_error(format!(
+            "set_wakeup_fd() takes at most 1 positional argument ({} given)",
+            pos.len()
+        )));
+    }
+    let mut warn_val: Option<&Value> = None;
+    for arg in args {
+        if let Some(name) = arg.name.as_deref() {
+            if name == "warn_on_full_buffer" {
+                warn_val = Some(&arg.value);
+            } else {
+                return Err(type_error(format!(
+                    "'{name}' is an invalid keyword argument for set_wakeup_fd()"
+                )));
+            }
+        }
+    }
+    let fd_val = pos[0];
+    let fd: i64 = {
+        const OVERFLOW: &str = "int too big to convert";
+        let n = interp.value_to_isize(fd_val, OVERFLOW)?;
+        #[cfg(unix)]
+        if n > i64::from(i32::MAX) || n < i64::from(i32::MIN) {
+            return Err(PyError::named("OverflowError", OVERFLOW.to_string()));
+        }
+        n
+    };
+    let warn_on_full_buffer = match warn_val {
+        Some(v) => crate::builtin_modules::bz2::support::truthy(interp, v)?,
+        None => true,
+    };
+
+    check_main_thread(interp)?;
+
+    #[cfg(windows)]
+    let mut is_socket = false;
+
+    if fd != -1 {
+        #[cfg(unix)]
+        {
+            // SAFETY: `fcntl(F_GETFL)` has no memory-safety preconditions.
+            let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL, 0) };
+            if flags == -1 {
+                return Err(value_error("invalid fd"));
+            }
+            if (flags & libc::O_NONBLOCK) == 0 {
+                return Err(value_error(&format!(
+                    "the fd {fd} must be in non-blocking mode"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut so_err: i32 = 0;
+            let mut so_len: i32 = std::mem::size_of::<i32>() as i32;
+            // SAFETY: `so_err` and `so_len` are valid writable stack variables.
+            let rc = unsafe {
+                win_wakeup_ffi::ws_getsockopt(
+                    fd as usize,
+                    win_wakeup_ffi::SOL_SOCKET,
+                    win_wakeup_ffi::SO_ERROR,
+                    (&mut so_err as *mut i32).cast::<u8>(),
+                    &mut so_len,
+                )
+            };
+            if rc == 0 {
+                is_socket = true;
+            } else if crate::builtin_modules::os::fd_ops::lookup_win_handle(fd).is_some() {
+                is_socket = false;
+            } else {
+                return Err(PyError::from_io_error(
+                    &crate::builtin_modules::os::fd_ops::ebadf_error(),
+                    None,
+                ));
+            }
+        }
+    }
+
+    let prev = WAKEUP.with(|w| {
+        let mut w = w.borrow_mut();
+        let old = w.fd;
+        w.fd = fd;
+        w.warn_on_full_buffer = warn_on_full_buffer;
+        #[cfg(windows)]
+        {
+            w.is_socket = is_socket;
+        }
+        old
+    });
+    Ok(Value::int(prev))
+}
+
 /// Run the disposition of `sig`: the Python handler, nothing for `SIG_IGN`,
 /// or the platform default action.
 fn deliver(interp: &mut Interpreter, sig: i64) -> Result<Value> {
@@ -474,6 +732,7 @@ fn deliver(interp: &mut Interpreter, sig: i64) -> Result<Value> {
         Some(_) => default_action(sig),
         None if handler.is_none() => Ok(Value::none()),
         None => {
+            write_wakeup_fd(sig);
             let frame = interp.build_frame_object(0, pyrust_core::get_current_vm_line() as i64);
             let call_args = [
                 ExpandedCallArg {
@@ -622,6 +881,7 @@ pub(crate) fn post_load_init(
         }
     }
     HANDLERS.with(|handlers| *handlers.borrow_mut() = table);
+    WAKEUP.with(|wakeup| *wakeup.borrow_mut() = WakeupState::new());
     Ok(())
 }
 
@@ -661,6 +921,10 @@ pyrust_module! {
     fn getsignal(args) -> Result<Value> {
         let vals = positional_args(args, FN_NAME, 1)?;
         getsignal_impl(_interp, &vals[0])
+    }
+
+    fn set_wakeup_fd(args) -> Result<Value> {
+        set_wakeup_fd_impl(_interp, args)
     }
 
     #[cfg(unix)]

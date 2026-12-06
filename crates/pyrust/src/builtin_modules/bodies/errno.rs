@@ -12,6 +12,59 @@
 use crate::value::{PyDict, PyKey, Value};
 use pyrust_derive::pyrust_module;
 
+/// Windows Winsock `WSA*` error constants matching CPython 3.12.3 on Windows.
+#[cfg(windows)]
+const WSA_ENTRIES: &[(i64, &str)] = &[
+    (10000, "WSABASEERR"),
+    (10004, "WSAEINTR"),
+    (10009, "WSAEBADF"),
+    (10013, "WSAEACCES"),
+    (10014, "WSAEFAULT"),
+    (10022, "WSAEINVAL"),
+    (10024, "WSAEMFILE"),
+    (10035, "WSAEWOULDBLOCK"),
+    (10036, "WSAEINPROGRESS"),
+    (10037, "WSAEALREADY"),
+    (10038, "WSAENOTSOCK"),
+    (10039, "WSAEDESTADDRREQ"),
+    (10040, "WSAEMSGSIZE"),
+    (10041, "WSAEPROTOTYPE"),
+    (10042, "WSAENOPROTOOPT"),
+    (10043, "WSAEPROTONOSUPPORT"),
+    (10044, "WSAESOCKTNOSUPPORT"),
+    (10045, "WSAEOPNOTSUPP"),
+    (10046, "WSAEPFNOSUPPORT"),
+    (10047, "WSAEAFNOSUPPORT"),
+    (10048, "WSAEADDRINUSE"),
+    (10049, "WSAEADDRNOTAVAIL"),
+    (10050, "WSAENETDOWN"),
+    (10051, "WSAENETUNREACH"),
+    (10052, "WSAENETRESET"),
+    (10053, "WSAECONNABORTED"),
+    (10054, "WSAECONNRESET"),
+    (10055, "WSAENOBUFS"),
+    (10056, "WSAEISCONN"),
+    (10057, "WSAENOTCONN"),
+    (10058, "WSAESHUTDOWN"),
+    (10059, "WSAETOOMANYREFS"),
+    (10060, "WSAETIMEDOUT"),
+    (10061, "WSAECONNREFUSED"),
+    (10062, "WSAELOOP"),
+    (10063, "WSAENAMETOOLONG"),
+    (10064, "WSAEHOSTDOWN"),
+    (10065, "WSAEHOSTUNREACH"),
+    (10066, "WSAENOTEMPTY"),
+    (10067, "WSAEPROCLIM"),
+    (10068, "WSAEUSERS"),
+    (10069, "WSAEDQUOT"),
+    (10070, "WSAESTALE"),
+    (10071, "WSAEREMOTE"),
+    (10091, "WSASYSNOTREADY"),
+    (10092, "WSAVERNOTSUPPORTED"),
+    (10093, "WSANOTINITIALISED"),
+    (10101, "WSAEDISCON"),
+];
+
 /// Build the `errorcode` dict: maps int error-code → canonical name string.
 ///
 /// The insertion order determines which name wins when two names share the
@@ -167,6 +220,10 @@ fn make_errorcode() -> Value {
     for (code, name) in entries {
         map.insert(PyKey::Int(*code), Value::string(*name));
     }
+    #[cfg(windows)]
+    for (code, name) in WSA_ENTRIES {
+        map.insert(PyKey::Int(*code), Value::string(*name));
+    }
     Value::dict(map)
 }
 
@@ -309,6 +366,104 @@ pyrust_module! {
         "ERFKILL"           => Value::int(132),
         // EDEADLOCK is an alias for EDEADLK on Linux.
         "EDEADLOCK"         => Value::int(35),
+
+        // Windows Winsock WSA* error constants (CPython 3.12.3 Windows).
+        #[cfg(windows)]
+        "WSABASEERR"         => Value::int(10000),
+        #[cfg(windows)]
+        "WSAEINTR"           => Value::int(10004),
+        #[cfg(windows)]
+        "WSAEBADF"           => Value::int(10009),
+        #[cfg(windows)]
+        "WSAEACCES"          => Value::int(10013),
+        #[cfg(windows)]
+        "WSAEFAULT"          => Value::int(10014),
+        #[cfg(windows)]
+        "WSAEINVAL"          => Value::int(10022),
+        #[cfg(windows)]
+        "WSAEMFILE"          => Value::int(10024),
+        #[cfg(windows)]
+        "WSAEWOULDBLOCK"     => Value::int(10035),
+        #[cfg(windows)]
+        "WSAEINPROGRESS"     => Value::int(10036),
+        #[cfg(windows)]
+        "WSAEALREADY"        => Value::int(10037),
+        #[cfg(windows)]
+        "WSAENOTSOCK"        => Value::int(10038),
+        #[cfg(windows)]
+        "WSAEDESTADDRREQ"    => Value::int(10039),
+        #[cfg(windows)]
+        "WSAEMSGSIZE"        => Value::int(10040),
+        #[cfg(windows)]
+        "WSAEPROTOTYPE"      => Value::int(10041),
+        #[cfg(windows)]
+        "WSAENOPROTOOPT"     => Value::int(10042),
+        #[cfg(windows)]
+        "WSAEPROTONOSUPPORT" => Value::int(10043),
+        #[cfg(windows)]
+        "WSAESOCKTNOSUPPORT" => Value::int(10044),
+        #[cfg(windows)]
+        "WSAEOPNOTSUPP"      => Value::int(10045),
+        #[cfg(windows)]
+        "WSAEPFNOSUPPORT"    => Value::int(10046),
+        #[cfg(windows)]
+        "WSAEAFNOSUPPORT"    => Value::int(10047),
+        #[cfg(windows)]
+        "WSAEADDRINUSE"      => Value::int(10048),
+        #[cfg(windows)]
+        "WSAEADDRNOTAVAIL"   => Value::int(10049),
+        #[cfg(windows)]
+        "WSAENETDOWN"        => Value::int(10050),
+        #[cfg(windows)]
+        "WSAENETUNREACH"     => Value::int(10051),
+        #[cfg(windows)]
+        "WSAENETRESET"       => Value::int(10052),
+        #[cfg(windows)]
+        "WSAECONNABORTED"    => Value::int(10053),
+        #[cfg(windows)]
+        "WSAECONNRESET"      => Value::int(10054),
+        #[cfg(windows)]
+        "WSAENOBUFS"         => Value::int(10055),
+        #[cfg(windows)]
+        "WSAEISCONN"         => Value::int(10056),
+        #[cfg(windows)]
+        "WSAENOTCONN"        => Value::int(10057),
+        #[cfg(windows)]
+        "WSAESHUTDOWN"       => Value::int(10058),
+        #[cfg(windows)]
+        "WSAETOOMANYREFS"    => Value::int(10059),
+        #[cfg(windows)]
+        "WSAETIMEDOUT"       => Value::int(10060),
+        #[cfg(windows)]
+        "WSAECONNREFUSED"    => Value::int(10061),
+        #[cfg(windows)]
+        "WSAELOOP"           => Value::int(10062),
+        #[cfg(windows)]
+        "WSAENAMETOOLONG"    => Value::int(10063),
+        #[cfg(windows)]
+        "WSAEHOSTDOWN"       => Value::int(10064),
+        #[cfg(windows)]
+        "WSAEHOSTUNREACH"    => Value::int(10065),
+        #[cfg(windows)]
+        "WSAENOTEMPTY"       => Value::int(10066),
+        #[cfg(windows)]
+        "WSAEPROCLIM"        => Value::int(10067),
+        #[cfg(windows)]
+        "WSAEUSERS"          => Value::int(10068),
+        #[cfg(windows)]
+        "WSAEDQUOT"          => Value::int(10069),
+        #[cfg(windows)]
+        "WSAESTALE"          => Value::int(10070),
+        #[cfg(windows)]
+        "WSAEREMOTE"         => Value::int(10071),
+        #[cfg(windows)]
+        "WSASYSNOTREADY"     => Value::int(10091),
+        #[cfg(windows)]
+        "WSAVERNOTSUPPORTED" => Value::int(10092),
+        #[cfg(windows)]
+        "WSANOTINITIALISED"  => Value::int(10093),
+        #[cfg(windows)]
+        "WSAEDISCON"         => Value::int(10101),
 
         // errorcode: maps int code → canonical name string.
         "errorcode"         => make_errorcode(),

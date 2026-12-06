@@ -19,6 +19,9 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
         "_signal.getsignal" | "signal.getsignal" => {
             "Return the current action for the given signal.\n\nThe return value can be:\n  SIG_IGN -- if the signal is being ignored\n  SIG_DFL -- if the default action for the signal is in effect\n  None    -- if an unknown handler is in effect\n  anything else -- the callable Python object used as a handler"
         }
+        "_signal.set_wakeup_fd" => {
+            "set_wakeup_fd(fd, *, warn_on_full_buffer=True) -> fd\n\nSets the fd to be written to (with the signal number) when a signal\ncomes in.  A library can use this to wakeup select or poll.\nThe previous fd or -1 is returned.\n\nThe fd must be non-blocking."
+        }
         "_signal.valid_signals" | "signal.valid_signals" => {
             "Return a set of valid signal numbers on this platform.\n\nThe signal numbers returned by this function can be safely passed to\nfunctions like `pthread_sigmask`."
         }

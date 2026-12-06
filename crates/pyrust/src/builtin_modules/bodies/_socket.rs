@@ -130,6 +130,9 @@ mod plat {
     pub const ECONNREFUSED: i64 = 10061;
     pub const ETIMEDOUT: i64 = 10060;
     pub const EAGAIN: i64 = 10035;
+    pub const SIO_RCVALL: u32 = 0x9800_0001;
+    pub const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+    pub const SIO_LOOPBACK_FAST_PATH: u32 = 0x9800_0010;
 }
 
 // ── Cross-platform low-level socket FFI ──────────────────────────────────────
@@ -214,6 +217,26 @@ mod win_ffi {
 
         #[link_name = "closesocket"]
         pub fn ws_closesocket(s: usize) -> i32;
+
+        #[link_name = "WSAIoctl"]
+        pub fn ws_ioctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const u8,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut u8,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut u8,
+            lp_completion_routine: *const u8,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct TcpKeepalive {
+        pub onoff: u32,
+        pub keepalivetime: u32,
+        pub keepaliveinterval: u32,
     }
 }
 
@@ -778,6 +801,64 @@ fn raw_close(raw: i64) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn raw_wsaioctl_u32(raw: i64, cmd: u32, val: u32) -> std::io::Result<u32> {
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `val` is a 4-byte POD input buffer and `bytes_returned` is writable.
+    let rc = unsafe {
+        win_ffi::ws_ioctl(
+            raw as usize,
+            cmd,
+            (&val as *const u32).cast::<u8>(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(bytes_returned)
+    } else {
+        Err(last_socket_error())
+    }
+}
+
+#[cfg(windows)]
+fn raw_wsaioctl_keepalive(
+    raw: i64,
+    onoff: u32,
+    keepalivetime: u32,
+    keepaliveinterval: u32,
+) -> std::io::Result<u32> {
+    let ka = win_ffi::TcpKeepalive {
+        onoff,
+        keepalivetime,
+        keepaliveinterval,
+    };
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `ka` is a `#[repr(C)]` `tcp_keepalive` input buffer.
+    let rc = unsafe {
+        win_ffi::ws_ioctl(
+            raw as usize,
+            plat::SIO_KEEPALIVE_VALS,
+            (&ka as *const win_ffi::TcpKeepalive).cast::<u8>(),
+            std::mem::size_of::<win_ffi::TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(bytes_returned)
+    } else {
+        Err(last_socket_error())
+    }
+}
+
 #[cfg(unix)]
 fn tcp_listener_raw(l: &TcpListener) -> i64 {
     use std::os::unix::io::AsRawFd;
@@ -915,6 +996,10 @@ struct SocketOptions {
     v6only: i32,
     rcvbuf: Option<i32>,
     sndbuf: Option<i32>,
+    #[cfg(windows)]
+    keepalive_vals: Option<(u32, u32, u32)>,
+    #[cfg(windows)]
+    loopback_fast_path: Option<i32>,
 }
 
 /// Live OS socket of a `_socket_handle`.
@@ -1128,6 +1213,15 @@ impl SocketHandleState {
             if let Some(sz) = self.opts.sndbuf {
                 let _ =
                     raw_setsockopt_int(raw, plat::SOL_SOCKET as i32, plat::SO_SNDBUF as i32, sz);
+            }
+            #[cfg(windows)]
+            {
+                if let Some((onoff, time, interval)) = self.opts.keepalive_vals {
+                    let _ = raw_wsaioctl_keepalive(raw, onoff, time, interval);
+                }
+                if let Some(val) = self.opts.loopback_fast_path {
+                    let _ = raw_wsaioctl_u32(raw, plat::SIO_LOOPBACK_FAST_PATH, val as u32);
+                }
             }
         }
         if let SocketBackend::ConnectedTcp { stream } = &self.backend
@@ -2023,7 +2117,7 @@ pub(crate) fn post_load_init(
 
 /// `_socket`'s namespace in `socketmodule.c`'s order (the method table, then
 /// the module-level objects); the constants follow.
-const MODULE_ORDER: [&str; 28] = [
+const MODULE_ORDER: [&str; 31] = [
     "gethostbyname",
     "gethostbyname_ex",
     "gethostbyaddr",
@@ -2045,6 +2139,9 @@ const MODULE_ORDER: [&str; 28] = [
     "getnameinfo",
     "getdefaulttimeout",
     "setdefaulttimeout",
+    "if_nameindex",
+    "if_nametoindex",
+    "if_indextoname",
     "herror",
     "gaierror",
     "error",
@@ -2145,6 +2242,11 @@ pyrust_module! {
 
         fn gettimeout(args) -> Result<Value> {
             methods::gettimeout(_interp, args)
+        }
+
+        #[cfg(windows)]
+        fn ioctl(args) -> Result<Value> {
+            methods::ioctl(_interp, args)
         }
 
         fn listen(args) -> Result<Value> {
@@ -2287,6 +2389,18 @@ pyrust_module! {
     fn htons(args) -> Result<Value> {
         let x = methods::u16_arg(_interp, "htons", args)?;
         Ok(Value::int(i64::from(x.to_be())))
+    }
+
+    fn if_indextoname(args) -> Result<Value> {
+        methods::if_indextoname(_interp, args)
+    }
+
+    fn if_nameindex(args) -> Result<Value> {
+        methods::if_nameindex(_interp, args)
+    }
+
+    fn if_nametoindex(args) -> Result<Value> {
+        methods::if_nametoindex(_interp, args)
     }
 
     fn inet_aton(args) -> Result<Value> {
