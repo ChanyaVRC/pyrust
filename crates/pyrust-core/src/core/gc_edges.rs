@@ -492,12 +492,30 @@ pub(crate) unsafe fn strong_count(node: GcNodeRef) -> usize {
 // Representation-level collector helpers (U14c)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Strong owner keeping one unreachable graph node alive throughout the clear
-/// phase (step 5–7) so clearing an earlier node cannot free a later node's
-/// allocation before its `clear_node` runs.
+/// Strong owner keeping one unreachable graph node alive from step 5 until the
+/// release (step 7), so neither a finalizer nor clearing an earlier node can
+/// free a later node's allocation.
+///
+/// Each hold owns **exactly one** strong count of its node, which the
+/// resurrection check (step 5c) subtracts again. `Rc` payloads are therefore
+/// held as bare `Rc`s rather than as `Value`s: a `Value` for them is a fresh
+/// handle slot that Python code could share (a finalizer storing `self`),
+/// which would hide a resurrection behind the hold's own count.
 #[allow(dead_code)] // Inner strong owners are held solely for their `Drop`.
 pub(crate) enum GcHeldNode {
+    /// A handle slot (sharing the node's own slot), a list or a tuple.
     Value(Value),
+    Dict(Rc<RefCell<PyDict>>),
+    Set(Rc<SetInner>),
+    Instance(Rc<RefCell<PyInstance>>),
+    Class(Rc<RefCell<PyClass>>),
+    Function(Rc<UserFunction>),
+    Generator(Rc<GeneratorCell>),
+    Module(Rc<RefCell<PyModule>>),
+    Builtin {
+        ops: &'static dyn BuiltinTypeOps,
+        state: BuiltinState,
+    },
     Cell(crate::environment::CellSlot),
     Env(EnvRef),
     ValueBox(Rc<RefCell<Value>>),
@@ -506,13 +524,28 @@ pub(crate) enum GcHeldNode {
 }
 
 impl GcHeldNode {
-    /// Extract the Python-visible `Value` for `DEBUG_SAVEALL` / `gc.garbage`,
-    /// cloning without releasing the hold guard.
+    /// A Python-visible `Value` for the held object (`DEBUG_SAVEALL` /
+    /// `gc.garbage`), without releasing the hold. Internal helper nodes have
+    /// none.
     #[inline]
     pub(crate) fn clone_value(&self) -> Option<Value> {
         match self {
             Self::Value(v) => Some(v.clone()),
-            _ => None,
+            Self::Dict(rc) => Some(Value::dict_shared(Rc::clone(rc))),
+            Self::Set(rc) => Some(Value::set_shared(Rc::clone(rc))),
+            Self::Instance(rc) => Some(Value::py_instance(Rc::clone(rc))),
+            Self::Class(rc) => Some(Value::py_class(Rc::clone(rc))),
+            Self::Function(rc) => Some(Value::user_function(Rc::clone(rc))),
+            Self::Generator(rc) => Some(Value::generator_shared(Rc::clone(rc))),
+            Self::Module(rc) => Some(Value::py_module(Rc::clone(rc))),
+            Self::Builtin { ops, state } => {
+                Some(Value::builtin_object_shared(*ops, Rc::clone(state)))
+            }
+            Self::Cell(_)
+            | Self::Env(_)
+            | Self::ValueBox(_)
+            | Self::OnceValueBox(_)
+            | Self::FrozenSetKey(_) => None,
         }
     }
 }
@@ -527,6 +560,7 @@ pub(crate) fn gc_node_ref_from_kind(kind: GcKind, addr: usize) -> GcNodeRef {
         GcKind::Instance => GcNodeRef::Instance(addr as *const RefCell<PyInstance>),
         GcKind::Function => GcNodeRef::Function(addr as *const UserFunction),
         GcKind::Generator => GcNodeRef::Generator(addr as *const GeneratorCell),
+        GcKind::Class => GcNodeRef::Class(addr as *const RefCell<PyClass>),
     }
 }
 
@@ -576,6 +610,9 @@ pub(crate) unsafe fn is_node_tracked(node: GcNodeRef) -> bool {
             (*ptr)
                 .try_borrow()
                 .map_or(true, |inst| inst.attrs.gc.is_tracked())
+        },
+        GcNodeRef::Class(ptr) => unsafe {
+            (*ptr).try_borrow().map_or(true, |cls| cls.gc.is_tracked())
         },
         _ => false,
     }
@@ -651,37 +688,41 @@ pub(crate) unsafe fn node_is_python_visible(node: GcNodeRef) -> bool {
     }
 }
 
-/// Whether `node` has a pending PEP 442 finalizer (`__del__` on an
-/// unfinalized instance, or a suspended generator whose `needs_finalization()`
-/// is true). Used in U14c to block PEP 442-sensitive unreachable components.
+/// PEP 442 `finalize_garbage` for one unreachable node (U14d step 5b): when
+/// `node` has a finalizer that has not run yet — `__del__` on an instance, or
+/// a suspended generator whose `close()` would run code — mark it finalized
+/// (CPython's `_PyGCHead_SET_FINALIZED`) and return a fresh `Value` for the
+/// interpreter to finalize. The flag is checked and set at the moment the
+/// node is reached, so a node finalized meanwhile (by another finalizer's
+/// side effects) is skipped, and no finalizer ever runs twice.
 ///
 /// # Safety
 /// The allocation referenced by `node` must remain live for this call.
-pub(crate) unsafe fn node_needs_finalization(node: GcNodeRef) -> bool {
+pub(crate) unsafe fn claim_node_finalizer(node: GcNodeRef) -> Option<Value> {
     match node {
         GcNodeRef::Instance(ptr) => {
             if !finalizers_armed() {
-                return false;
+                return None;
             }
-            let cell = unsafe { &*ptr };
-            let Ok(inst) = cell.try_borrow() else {
-                return true;
-            };
-            !inst.attrs.is_finalized() && class_has_finalizer(&inst.class)
+            let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(ptr) });
+            {
+                let mut inst = rc.try_borrow_mut().ok()?;
+                if inst.attrs.is_finalized() || !class_has_finalizer(&inst.class) {
+                    return None;
+                }
+                inst.attrs.mark_finalized();
+            }
+            // The instance leaves the "awaiting `__del__`" population, as it
+            // does when the refcount path queues it (`push_pending_finalizer`).
+            let _ = LIVE_FINALIZABLE.try_with(|c| c.set(c.get().saturating_sub(1)));
+            Some(Value::py_instance(Rc::clone(&rc)))
         }
         GcNodeRef::Generator(ptr) => {
-            let cell = unsafe { &*ptr };
-            let Ok(state) = cell.try_borrow() else {
-                return true;
-            };
-            let Some((_traverse_fn, _clear_fn, needs_fin_fn)) =
-                crate::gc_traverse::generator_gc_hooks()
-            else {
-                return false;
-            };
-            needs_fin_fn(&**state)
+            let (_traverse_fn, _clear_fn, claim_fn) = crate::gc_traverse::generator_gc_hooks()?;
+            let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(ptr) });
+            claim_fn(&rc.state).then(|| Value::generator_shared(Rc::clone(&rc)))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -729,8 +770,8 @@ pub(crate) unsafe fn node_weakref_target_addr(node: GcNodeRef) -> Option<usize> 
     }
 }
 
-/// Materialize an owning strong handle for `node` so it cannot be freed during
-/// the clear phase (step 5).
+/// Materialize an owning strong handle for `node` so it cannot be freed before
+/// the release (step 5). The hold owns exactly one strong count of `node`.
 ///
 /// # Safety
 /// The allocation referenced by `node` must currently be live with strong count
@@ -758,27 +799,27 @@ pub(crate) unsafe fn hold_node(node: GcNodeRef) -> GcHeldNode {
             }
             GcNodeRef::Dict(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::dict_shared(Rc::from_raw(ptr)))
+                GcHeldNode::Dict(Rc::from_raw(ptr))
             }
             GcNodeRef::Set(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::set_shared(Rc::from_raw(ptr)))
+                GcHeldNode::Set(Rc::from_raw(ptr))
             }
             GcNodeRef::Instance(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::py_instance(Rc::from_raw(ptr)))
+                GcHeldNode::Instance(Rc::from_raw(ptr))
             }
             GcNodeRef::Class(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::py_class(Rc::from_raw(ptr)))
+                GcHeldNode::Class(Rc::from_raw(ptr))
             }
             GcNodeRef::Function(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::user_function(Rc::from_raw(ptr)))
+                GcHeldNode::Function(Rc::from_raw(ptr))
             }
             GcNodeRef::Generator(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::generator_shared(Rc::from_raw(ptr)))
+                GcHeldNode::Generator(Rc::from_raw(ptr))
             }
             GcNodeRef::Cell(ptr) => {
                 Rc::increment_strong_count(ptr);
@@ -802,11 +843,14 @@ pub(crate) unsafe fn hold_node(node: GcNodeRef) -> GcHeldNode {
             }
             GcNodeRef::Builtin { ops, state } => {
                 Rc::increment_strong_count(state);
-                GcHeldNode::Value(Value::builtin_object_shared(ops, Rc::from_raw(state)))
+                GcHeldNode::Builtin {
+                    ops,
+                    state: Rc::from_raw(state),
+                }
             }
             GcNodeRef::Module(ptr) => {
                 Rc::increment_strong_count(ptr);
-                GcHeldNode::Value(Value::py_module(Rc::from_raw(ptr)))
+                GcHeldNode::Module(Rc::from_raw(ptr))
             }
         }
     }
@@ -968,12 +1012,29 @@ pub(crate) unsafe fn clear_node(node: GcNodeRef) {
             let rc = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(state) });
             ops.gc_clear(&rc);
         }
-        // Immutable, barrier, or deferred to U14d (`Class`).
+        GcNodeRef::Class(ptr) => {
+            // CPython's `type_clear`: invalidate the class's caches, then clear
+            // its namespace. Bases, metaclass and MRO stay, so the class remains
+            // a valid type for any instance finalized while the garbage is
+            // released.
+            let cell = unsafe { &*ptr };
+            let dropped = {
+                let Ok(mut cls) = cell.try_borrow_mut() else {
+                    return;
+                };
+                cls.bump_mutation_version();
+                let attrs: Vec<(String, Value)> = cls.attrs.drain(..).collect();
+                let plan = cls.construction_cache.get_mut().take();
+                (attrs, plan)
+            };
+            crate::class_epoch::bump_class_epoch();
+            drop(dropped);
+        }
+        // Immutable or barrier.
         GcNodeRef::Slot(_)
         | GcNodeRef::Tuple(_)
         | GcNodeRef::OnceValueBox(_)
         | GcNodeRef::FrozenSetKey(_)
-        | GcNodeRef::Class(_)
         | GcNodeRef::Module(_) => {}
     }
 }

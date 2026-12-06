@@ -69,6 +69,19 @@ impl GcTracked for RefCell<PyInstance> {
     }
 }
 
+impl GcTracked for RefCell<PyClass> {
+    const KIND: GcKind = GcKind::Class;
+
+    #[inline(always)]
+    fn gc_link(&self) -> Option<&GcLink> {
+        // SAFETY: as for `RefCell<PyDict>`; the link is `PyClass::gc`, which
+        // untracks itself when the class body is dropped (U14d).
+        unsafe { self.try_borrow_unguarded() }
+            .ok()
+            .map(|class| &*class.gc)
+    }
+}
+
 /// Materialize a strong `Value` for a registered payload.
 ///
 /// # Safety
@@ -106,6 +119,11 @@ unsafe fn value_from_gc_payload(kind: GcKind, addr: usize) -> Value {
                 let ptr = addr as *const GeneratorCell;
                 Rc::increment_strong_count(ptr);
                 Value::generator_shared(Rc::from_raw(ptr))
+            }
+            GcKind::Class => {
+                let ptr = addr as *const RefCell<PyClass>;
+                Rc::increment_strong_count(ptr);
+                Value::py_class(Rc::from_raw(ptr))
             }
         }
     }
@@ -150,6 +168,7 @@ pub fn gc_value_payload_addr(value: &Value) -> Option<usize> {
             Opaque::PyInstance(rc) => Some(Rc::as_ptr(rc) as usize),
             Opaque::UserFunction(rc) => Some(Rc::as_ptr(rc) as usize),
             Opaque::Generator(rc) => Some(Rc::as_ptr(rc) as usize),
+            Opaque::PyClass(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
         },
         _ => None,

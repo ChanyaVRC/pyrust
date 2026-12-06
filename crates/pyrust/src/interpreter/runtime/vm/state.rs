@@ -982,24 +982,34 @@ pub(crate) fn generator_state_gc_clear(cell: &std::cell::RefCell<Box<dyn std::an
     drop(detached);
 }
 
-/// Whether a [`GeneratorCell`] payload has pending PEP 442 finalization
-/// (`try`/`finally`, `yield from`, or an asyncgen finalizer hook).
-pub(crate) fn generator_state_needs_finalization(state: &dyn std::any::Any) -> bool {
-    if let Some(frame) = state.downcast_ref::<GeneratorFrame>() {
-        if frame.cold.try_borrow().is_err() {
-            return true;
-        }
-        return frame.needs_finalization();
+/// PEP 442 finalization claim for a [`GeneratorCell`] payload found in cyclic
+/// garbage (U14d): when the suspended frame would run code if finalized
+/// (`try`/`finally`, `yield from`, or an asyncgen finalizer hook, see
+/// [`GeneratorFrame::needs_finalization`]), mark it finalized — so neither a
+/// later collection nor its eventual drop finalizes it again — and return
+/// `true` for the collector to hand it to the interpreter's finalizer.
+pub(crate) fn generator_state_claim_finalization(
+    cell: &std::cell::RefCell<Box<dyn std::any::Any>>,
+) -> bool {
+    let Ok(mut state) = cell.try_borrow_mut() else {
+        return false;
+    };
+    let Some(frame) = state.downcast_mut::<GeneratorFrame>() else {
+        return false;
+    };
+    if frame.cold.try_borrow().is_err() || !frame.needs_finalization() {
+        return false;
     }
-    false
+    frame.finalized = true;
+    true
 }
 
-/// Bundle `(traverse, clear, needs_finalization)` hooks for
+/// Bundle `(traverse, clear, claim_finalization)` hooks for
 /// [`pyrust_core::install_generator_gc_hooks`].
 pub(crate) fn generator_state_gc_hooks() -> pyrust_core::GeneratorGcHooks {
     (
         generator_state_gc_traverse,
         generator_state_gc_clear,
-        generator_state_needs_finalization,
+        generator_state_claim_finalization,
     )
 }

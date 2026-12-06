@@ -306,16 +306,19 @@ impl<'a> GcVisitor<'a> {
     }
 }
 
-/// `(traverse, clear, needs_finalization)` hooks installed by `pyrust` for
+/// `(traverse, clear, claim_finalization)` hooks installed by `pyrust` for
 /// type-erased [`GeneratorCell`] payloads (`GeneratorFrame`, `AsyncGenASend`, …).
 ///
 /// `clear` receives the `RefCell<Box<dyn Any>>` directly so it can extract
 /// owned `Value`s under `try_borrow_mut()` and drop them after releasing the
-/// borrow.
+/// borrow. `claim_finalization` is PEP 442's "check and set `FINALIZED`"
+/// step for cyclic garbage (U14d): when the suspended frame would run code if
+/// closed, it marks the frame finalized and returns `true`, so the collector
+/// hands it to the interpreter's finalizer exactly once.
 pub type GeneratorGcHooks = (
     fn(&dyn Any, &mut GcVisitor<'_>) -> GcTraverse,
     fn(&RefCell<Box<dyn Any>>),
-    fn(&dyn Any) -> bool,
+    fn(&RefCell<Box<dyn Any>>) -> bool,
 );
 
 static GENERATOR_GC_HOOKS: OnceLock<GeneratorGcHooks> = OnceLock::new();

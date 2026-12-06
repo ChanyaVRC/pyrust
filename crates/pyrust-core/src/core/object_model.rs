@@ -26,8 +26,8 @@ use crate::cycle_guards::{EqGuard, ReprGuard};
 use crate::environment::{EnvRef, Environment, NameSet};
 use crate::errors::{PyError, Result};
 use crate::gc_registry::{
-    GC_PERMANENT_GENERATION, GcKind, GcLink, GcTracked, gc_generation_payloads, gc_track,
-    gc_untrack,
+    GC_PERMANENT_GENERATION, GcKind, GcLink, GcOwnedLink, GcTracked, gc_generation_payloads,
+    gc_track, gc_untrack,
 };
 use crate::gc_traverse::{GcNodeRef, GcTraverse, GcVisitor};
 use crate::numeric_ops::bigint_float_eq;

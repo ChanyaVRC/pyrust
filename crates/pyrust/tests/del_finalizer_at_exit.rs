@@ -5,8 +5,9 @@
 //!
 //! The normal-exit order is covered by the parity fixture
 //! `tests/cases/dunder/test_del_finalizer.py`; these tests cover the exits
-//! the parity harness cannot express: `sys.exit`, an uncaught exception, and
-//! the default `sys.unraisablehook` output.
+//! the parity harness cannot express: `sys.exit`, an uncaught exception, the
+//! default `sys.unraisablehook` output, and the cyclic collection at exit
+//! (#3876).
 
 use std::env;
 use std::path::PathBuf;
@@ -158,6 +159,65 @@ fn finalizer_resurrecting_into_a_global_runs_once() {
     );
     assert!(output.status.success(), "{}", stderr_str(&output));
     assert_eq!(stdout_str(&output), "del\nkept 1\n");
+}
+
+#[test]
+fn cyclic_garbage_is_finalized_at_exit_before_globals() {
+    // CPython 3.12 collects cycles at exit while `__main__`'s globals are
+    // still bound, whether or not automatic collection is enabled (#3876).
+    for (tag, prelude) in [("cycle", ""), ("cycle_gc_off", "import gc\ngc.disable()\n")] {
+        let output = run_script(
+            tag,
+            &format!(
+                "{prelude}{TRACKED}\
+                 def make():\n\
+                 \x20   a = Tracked('cyc')\n\
+                 \x20   a.me = a\n\
+                 make()\n\
+                 g = Tracked('global')\n\
+                 print('end')\n"
+            ),
+        );
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert_eq!(stdout_str(&output), "end\ndel cyc\ndel global\n", "{tag}");
+    }
+}
+
+#[test]
+fn global_cycle_is_finalized_at_exit() {
+    let output = run_script(
+        "global_cycle",
+        &format!(
+            "{TRACKED}\
+             a = Tracked('gcyc')\n\
+             a.me = a\n\
+             print('end')\n"
+        ),
+    );
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "end\ndel gcyc\n");
+}
+
+#[test]
+fn exit_collection_calls_weakref_and_gc_callbacks() {
+    // `PyGC_Collect()` at exit invokes `gc.callbacks` only while `gc` is
+    // enabled; the weakref callback of cyclic garbage runs either way.
+    let body = "import gc, weakref\n\
+                class N: pass\n\
+                def make():\n\
+                \x20   a = N()\n\
+                \x20   a.me = a\n\
+                \x20   return weakref.ref(a, lambda r: print('cb at exit'))\n\
+                r = make()\n\
+                gc.callbacks.append(lambda phase, info: print('gc', phase))\n";
+    for (tag, toggle, expected) in [
+        ("gc_on", "", "end\ngc start\ncb at exit\ngc stop\n"),
+        ("gc_off", "gc.disable()\n", "end\ncb at exit\n"),
+    ] {
+        let output = run_script(tag, &format!("{body}{toggle}print('end')\n"));
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert_eq!(stdout_str(&output), expected, "{tag}");
+    }
 }
 
 #[test]

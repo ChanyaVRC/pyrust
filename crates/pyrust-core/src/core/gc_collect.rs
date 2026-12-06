@@ -1,13 +1,21 @@
-//! CPython `gcmodule`-style trial-deletion cyclic garbage collector (U14c).
+//! CPython `gcmodule`-style trial-deletion cyclic garbage collector (U14c),
+//! with PEP 442 finalization of cyclic garbage (U14d).
 //!
-//! Runs only at explicit safepoints (`gc.collect(generation)` in U14c;
-//! automatic `VM_HOOK_GC` safepoints in U14e) with `&mut Interpreter` and no
-//! interpreter-internal `RefCell` borrows held.
+//! Runs only at explicit safepoints (`gc.collect(generation)`, the final
+//! collection at interpreter exit; automatic `VM_HOOK_GC` safepoints in U14e)
+//! with `&mut Interpreter` and no interpreter-internal `RefCell` borrows held.
 //!
-//! # Algorithm (steps 0–8)
+//! # Algorithm
 //!
-//! 0. **Guard & merge.** Re-entrant collections return `0` immediately via
-//!    [`GcCollectingGuard`]. Younger generations `0..generation` are merged
+//! A collection is driven in three calls so the interpreter can run Python
+//! code (weakref callbacks and finalizers) between them, exactly where
+//! CPython's `gc_collect_main` does:
+//!
+//! [`gc_collect_begin`] — steps 0–5a, no Python code runs:
+//!
+//! 0. **Guard & merge.** The caller holds the per-registry
+//!    [`GcCollectingGuard`], so nested collections (from callbacks or
+//!    finalizers) return `0`. Younger generations `0..generation` are merged
 //!    into `generation`; the permanent generation (`gc.freeze()`) is never
 //!    collected.
 //! 1. **`update_refs`.** Snapshot every registered candidate in `generation`
@@ -19,29 +27,44 @@
 //!    `OnceValueBox`, `FrozenSetKey`, `Builtin`, plus untracked mutable kinds
 //!    in full gen-2 collections). Older/permanent tracked nodes and `Module`s
 //!    are barriers. Any `GcTraverse::Opaque` outcome pins the source node.
-//!    If any edge would underflow `gc_refs < 0`, the clear phase aborts cleanly
+//!    If any edge would underflow `gc_refs < 0`, the collection aborts cleanly
 //!    (fail-safe leak rather than corrupting live objects).
 //! 3. **`move_unreachable`.** BFS from every node with `gc_refs > 0` across the
 //!    recorded internal edges to mark all externally reachable nodes. Promote
 //!    all collected generations to `(generation + 1).min(2)` and reset `count0`
 //!    now, before any clear or drop runs.
-//! 4. **Safety vetoes.** Apply the active-register veto (`root_values` and
-//!    `veto_nodes`). Build a union-find over unreachable-internal edges and
-//!    block any connected component containing a PEP 442-sensitive node
-//!    (unfinalized `__del__` instance, suspended generator needing
-//!    finalization, or referent with a live weakref callback) until U14d.
-//! 5. **`Hold`.** Materialize owning strong handles for every unblocked
-//!    unreachable node so clearing one node cannot free another prematurely.
-//! 6. **`Clear` (`tp_clear`).** Under `DEBUG_SAVEALL`, save Python-visible
-//!    unreachable values for `gc.garbage` without clearing; otherwise break
+//! 4. **Safety veto.** Apply the active-register veto (`root_values` and
+//!    `veto_nodes`). Everything still unmarked is the unreachable set `U`.
+//! 5. **`Hold`.** Take exactly one owning strong count of every node in `U`,
+//!    so no member can be freed by Python code or by clearing until step 7.
+//!
+//!    5a. **`handle_weakrefs`.** Clear every weakref whose weakref object is
+//!    itself in `U`, then every weakref to a member of `U`. A cleared weakref
+//!    with a callback is queued for the interpreter's callback runner only if
+//!    the weakref object is *not* garbage; garbage weakrefs drop their
+//!    callback unseen (CPython 3.12.3). This happens before any finalizer.
+//!
+//! [`GcCollection::next_finalizer`] — step 5b (`finalize_garbage`): walks `U`
+//! in collection order, marks each instance whose class defines `__del__`,
+//! and each suspended generator whose `close()` would run code, as finalized
+//! (once ever, PEP 442) and hands it to the interpreter.
+//!
+//! [`GcCollection::finish`] — steps 5c–8, no Python code runs:
+//!
+//!    5c. **`handle_resurrected_objects`.** Re-run `update_refs` /
+//!    `subtract_refs` over `U` alone, discounting the hold. A member a
+//!    finalizer made reachable again, and everything it reaches inside `U`,
+//!    is resurrected: it stays alive (already promoted) and is never cleared.
+//! 6. **`Clear` (`tp_clear`).** Under `DEBUG_SAVEALL`, save the Python-visible
+//!    survivors of `U` for `gc.garbage` without clearing; otherwise break
 //!    cycles via `clear_node` through each kind's canonical mutation API.
-//! 7. **`Release`.** Drop `hold`, letting normal Rust `Rc::drop` free the
+//! 7. **`Release`.** Drop the hold, letting normal Rust `Rc::drop` free the
 //!    broken cycles and queue collateral weakref/finalizer hooks.
 //! 8. **Report.** Return the count of Python-visible objects collected (or
 //!    saved under `DEBUG_SAVEALL`), excluding internal helper nodes.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use rustc_hash::FxBuildHasher;
@@ -54,11 +77,11 @@ use crate::gc_registry::{
 use crate::gc_traverse::{GcEdgeSink, GcNodeKey, GcNodeRef, GcTraverse, GcVisitor};
 use crate::object_model::{
     BuiltinState, BuiltinTypeOps, FrozenSetKey, GcHeldNode, GeneratorCell, PyClass, PyDict,
-    PyInstance, PyModule, SetInner, UserFunction, Value, clear_node, for_each_edge,
-    gc_node_ref_from_kind, gc_value_node, gc_value_payload_node, has_live_weakref_callbacks,
-    hold_node, is_node_borrow_pinned, is_node_tracked, node_is_python_visible,
-    node_needs_finalization, node_weakref_target_addr, strong_count,
-    target_has_live_weakref_callback,
+    PyInstance, PyModule, SetInner, UserFunction, Value, claim_node_finalizer, clear_node,
+    clear_weakrefs_owned_by_garbage, for_each_edge, gc_node_ref_from_kind, gc_value_node,
+    gc_value_payload_node, has_live_weakrefs, hold_node, is_node_borrow_pinned, is_node_tracked,
+    node_is_python_visible, node_weakref_target_addr, queue_object_finalizer,
+    queue_weakref_callbacks, strong_count, take_weakref_entries_for,
 };
 
 /// Sentinel `gc_refs` marking a node as externally reachable regardless of
@@ -74,7 +97,8 @@ pub struct GcCollectOptions<'a> {
     /// objects to [`GcCollectReport::saved`] instead of clearing them.
     pub save_all: bool,
     /// Active VM frame register slices (borrowed without cloning) for the
-    /// release-mode safety veto and debug-mode cross-check.
+    /// release-mode safety veto and debug-mode cross-check. Only read by
+    /// [`gc_collect_begin`], before any Python code runs.
     pub root_values: &'a [&'a [Value]],
     /// Explicit node keys to veto as externally reachable.
     pub veto_nodes: &'a [GcNodeKey],
@@ -97,7 +121,8 @@ pub struct GcCollectReport {
     /// Number of Python-visible objects collected (or saved under
     /// `DEBUG_SAVEALL`), excluding internal helper nodes.
     pub collected: usize,
-    /// Number of uncollectable objects (`0` in U14c).
+    /// Number of uncollectable objects (always `0`: PEP 442 finalizers never
+    /// make garbage uncollectable).
     pub uncollectable: usize,
     /// Python-visible unreachable objects saved when `save_all` is set.
     pub saved: Vec<Value>,
@@ -116,41 +141,9 @@ struct NodeState {
     edge_end: u32,
 }
 
-/// Disjoint-set (union-find) over node indices `0..n` with path halving.
-struct UnionFind {
-    parent: Vec<u32>,
-}
-
-impl UnionFind {
-    fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len as u32).collect(),
-        }
-    }
-
-    #[inline]
-    fn find(&mut self, mut x: u32) -> u32 {
-        while self.parent[x as usize] != x {
-            let grand = self.parent[self.parent[x as usize] as usize];
-            self.parent[x as usize] = grand;
-            x = grand;
-        }
-        x
-    }
-
-    #[inline]
-    fn union(&mut self, a: u32, b: u32) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb as usize] = ra;
-        }
-    }
-}
-
-/// Decide whether an unindexed target node discovered during `subtract_refs`
-/// should be pulled into the candidate graph (pass-through) or ignored
-/// (barrier).
+/// Decide whether an unindexed target node discovered during the first
+/// `subtract_refs` pass should be pulled into the candidate graph
+/// (pass-through) or ignored (barrier).
 ///
 /// # Safety
 /// `node` must point to a live allocation reachable via a live strong edge.
@@ -171,20 +164,21 @@ unsafe fn is_pass_through(node: GcNodeRef, full_collection: bool) -> bool {
         // Modules are always barriers: never collected, edges not followed.
         GcNodeRef::Module(_) => false,
 
-        // Untracked mutable kinds become pass-through only in full (gen 2)
-        // collections.
-        GcNodeRef::Env(_) | GcNodeRef::Class(_) => full_collection,
+        // Scope namespaces are never tracked: pass-through only in full
+        // (gen 2) collections.
+        GcNodeRef::Env(_) => full_collection,
 
         // Trackable kinds not already in `index`:
         // - If tracked (`GcLink != 0`), they belong to an older or permanent
         //   generation and are always barriers.
-        // - If untracked (`GcLink == 0`, e.g., natively constructed exception
-        //   instances or untracked iterators), they become pass-through in
-        //   full collections and barriers in young collections.
+        // - If untracked (`GcLink == 0`, e.g., natively constructed instances,
+        //   built-in classes or untracked iterators), they become pass-through
+        //   in full collections and barriers in young collections.
         GcNodeRef::List(_)
         | GcNodeRef::Dict(_)
         | GcNodeRef::Set(_)
         | GcNodeRef::Instance(_)
+        | GcNodeRef::Class(_)
         | GcNodeRef::Function(_)
         | GcNodeRef::Generator(_) => {
             if !full_collection {
@@ -195,14 +189,38 @@ unsafe fn is_pass_through(node: GcNodeRef, full_collection: bool) -> bool {
     }
 }
 
-/// Edge sink for step 2 (`subtract_refs`): decrements `gc_refs` for each
-/// internal edge, pulls pass-through targets into the worklist, records
-/// internal edges for steps 3 and 4, and flags underflow.
+/// Whether `node` is a pure handle slot: the `OpaqueSlot` wrapping an `Rc`
+/// payload (instance, dict, class, ...) rather than an object of its own.
+///
+/// # Safety
+/// `node` must point to a live allocation.
+#[inline]
+unsafe fn is_handle_slot(node: GcNodeRef) -> bool {
+    matches!(node, GcNodeRef::Slot(_)) && !unsafe { node_is_python_visible(node) }
+}
+
+/// Which unindexed nodes `subtract_refs` pulls into the graph.
+#[derive(Clone, Copy)]
+enum PassThrough {
+    /// First pass (step 2): pass-through kinds, plus untracked mutable kinds
+    /// in full collections.
+    Collect { full_collection: bool },
+    /// Resurrection check (step 5c): only pure handle slots. A finalizer that
+    /// stores `self` makes a fresh handle slot for the same object, which is
+    /// an internal edge in CPython terms; every other new object (a tuple, a
+    /// bound method, a closure cell) is new tracked memory outside the
+    /// garbage, which CPython counts as an external reference.
+    HandlesOnly,
+}
+
+/// Edge sink for `subtract_refs`: decrements `gc_refs` for each internal edge,
+/// pulls pass-through targets into the worklist, records internal edges for
+/// reachability propagation, and flags underflow.
 struct SubtractSink<'a> {
     nodes: &'a mut Vec<NodeState>,
     index: &'a mut HashMap<GcNodeKey, u32, FxBuildHasher>,
     edges: &'a mut Vec<u32>,
-    full_collection: bool,
+    pass_through: PassThrough,
     aborted_underflow: &'a mut bool,
 }
 
@@ -227,7 +245,13 @@ impl SubtractSink<'_> {
         }
 
         // Target is not yet in `index`: ignore barriers, pull in pass-throughs.
-        if !unsafe { is_pass_through(target, self.full_collection) } {
+        let pull = match self.pass_through {
+            PassThrough::Collect { full_collection } => unsafe {
+                is_pass_through(target, full_collection)
+            },
+            PassThrough::HandlesOnly => unsafe { is_handle_slot(target) },
+        };
+        if !pull {
             return;
         }
         let count = unsafe { strong_count(target) };
@@ -333,6 +357,55 @@ impl GcEdgeSink for SubtractSink<'_> {
     }
 }
 
+/// `subtract_refs`: an iterative worklist over `nodes` (which grows as
+/// pass-through nodes are discovered), recording each node's internal edges.
+/// Only one `RefCell` borrow is open at a time. Returns `true` if an edge
+/// would have underflowed `gc_refs`.
+///
+/// # Safety
+/// Every node in `nodes` (and every node reachable from them through a live
+/// strong edge) must stay live for the duration of the call.
+unsafe fn subtract_refs(
+    nodes: &mut Vec<NodeState>,
+    index: &mut HashMap<GcNodeKey, u32, FxBuildHasher>,
+    edges: &mut Vec<u32>,
+    pass_through: PassThrough,
+) -> bool {
+    let mut aborted_underflow = false;
+    let mut i = 0usize;
+    while i < nodes.len() && !aborted_underflow {
+        if nodes[i].gc_refs == PINNED {
+            let pos = edges.len() as u32;
+            nodes[i].edge_start = pos;
+            nodes[i].edge_end = pos;
+            i += 1;
+            continue;
+        }
+        let node = nodes[i].node;
+        let edge_start = edges.len() as u32;
+        let outcome = {
+            let mut sink = SubtractSink {
+                nodes,
+                index,
+                edges,
+                pass_through,
+                aborted_underflow: &mut aborted_underflow,
+            };
+            let mut visitor = GcVisitor::new(&mut sink);
+            // SAFETY: guaranteed live by the caller.
+            unsafe { for_each_edge(node, &mut visitor) }
+        };
+        let edge_end = edges.len() as u32;
+        nodes[i].edge_start = edge_start;
+        nodes[i].edge_end = edge_end;
+        if outcome == GcTraverse::Opaque {
+            nodes[i].gc_refs = PINNED;
+        }
+        i += 1;
+    }
+    aborted_underflow
+}
+
 /// Propagate `reachable = true` across recorded internal edges from `queue`.
 fn propagate_reachable(nodes: &mut [NodeState], edges: &[u32], queue: &mut VecDeque<u32>) {
     while let Some(src) = queue.pop_front() {
@@ -347,11 +420,237 @@ fn propagate_reachable(nodes: &mut [NodeState], edges: &[u32], queue: &mut VecDe
     }
 }
 
-/// Run a cyclic garbage collection pass, acquiring the per-registry
-/// re-entrancy guard automatically.
+/// Mark every node with `gc_refs > 0` reachable, then everything it reaches.
+fn mark_reachable(nodes: &mut [NodeState], edges: &[u32]) {
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for (idx, state) in nodes.iter_mut().enumerate() {
+        if state.gc_refs > 0 {
+            state.reachable = true;
+            queue.push_back(idx as u32);
+        }
+    }
+    propagate_reachable(nodes, edges, &mut queue);
+}
+
+/// An in-progress collection between [`gc_collect_begin`] and
+/// [`GcCollection::finish`].
+///
+/// It owns one strong count of every unreachable node (the hold), so the
+/// garbage stays allocated while the interpreter runs weakref callbacks and
+/// finalizers. The caller keeps its [`GcCollectingGuard`] for the whole
+/// lifetime of the collection. Dropping it without calling `finish` simply
+/// releases the hold: nothing is cleared and the garbage is freed (or
+/// resurrected) by reference counting alone.
+pub struct GcCollection {
+    /// The unreachable set `U`, in collection order.
+    unreachable: Vec<GcNodeRef>,
+    /// One strong owner per node of `unreachable`, index for index.
+    hold: Vec<GcHeldNode>,
+    save_all: bool,
+    /// Next `unreachable` index for [`GcCollection::next_finalizer`].
+    finalize_next: usize,
+    aborted_underflow: bool,
+}
+
+impl GcCollection {
+    fn nothing(aborted_underflow: bool) -> Self {
+        Self {
+            unreachable: Vec::new(),
+            hold: Vec::new(),
+            save_all: false,
+            finalize_next: 0,
+            aborted_underflow,
+        }
+    }
+
+    /// Number of unreachable nodes (Python-visible or internal) found.
+    pub fn unreachable_len(&self) -> usize {
+        self.unreachable.len()
+    }
+
+    /// Step 5b (`finalize_garbage`): the next unreachable object whose PEP 442
+    /// finalizer has not run yet, already marked finalized. The caller runs
+    /// it (`__del__`, or closing a suspended generator) before asking for the
+    /// next one, so a finalizer's side effects are seen by later checks.
+    pub fn next_finalizer(&mut self) -> Option<Value> {
+        while let Some(&node) = self.unreachable.get(self.finalize_next) {
+            self.finalize_next += 1;
+            // SAFETY: `hold` keeps every unreachable node alive.
+            if let Some(object) = unsafe { claim_node_finalizer(node) } {
+                return Some(object);
+            }
+        }
+        None
+    }
+
+    /// Steps 5c–8: drop resurrected objects from the garbage, clear (or save)
+    /// the rest, release the hold, and report.
+    pub fn finish(self) -> GcCollectReport {
+        let GcCollection {
+            unreachable,
+            hold,
+            save_all,
+            aborted_underflow,
+            ..
+        } = self;
+        if unreachable.is_empty() {
+            return GcCollectReport {
+                aborted_underflow,
+                ..Default::default()
+            };
+        }
+
+        // Step 5c: `handle_resurrected_objects`.
+        // SAFETY: `hold` keeps every unreachable node alive.
+        let Some(still_unreachable) = (unsafe { find_still_unreachable(&unreachable) }) else {
+            // A miscounted edge: keep everything (fail-safe leak).
+            drop(hold);
+            return GcCollectReport {
+                aborted_underflow: true,
+                ..Default::default()
+            };
+        };
+
+        // Step 6: `Clear` (`tp_clear`), or `DEBUG_SAVEALL`.
+        let mut collected = 0usize;
+        let mut saved: Vec<Value> = Vec::new();
+        for (i, &node) in unreachable.iter().enumerate() {
+            // SAFETY: held.
+            if still_unreachable[i] && unsafe { node_is_python_visible(node) } {
+                collected += 1;
+                if save_all && let Some(value) = hold[i].clone_value() {
+                    saved.push(value);
+                }
+            }
+        }
+        if !save_all {
+            for (i, &node) in unreachable.iter().enumerate() {
+                if still_unreachable[i] {
+                    // SAFETY: `hold` keeps every unreachable node alive for
+                    // the entire loop.
+                    unsafe { clear_node(node) };
+                }
+            }
+        }
+
+        // Step 7: `Release` — normal `Rc::drop` frees the broken cycles and
+        // queues any collateral weakref / finalizer hooks.
+        drop(hold);
+
+        // Step 8: Report.
+        GcCollectReport {
+            collected,
+            uncollectable: 0,
+            saved,
+            aborted_underflow: false,
+            reentered: false,
+        }
+    }
+}
+
+/// Step 5c: re-run `update_refs` / `subtract_refs` over the unreachable set
+/// alone, discounting the hold's one count per node. Returns, index for index,
+/// whether each node is still garbage; `None` if an edge would underflow.
+///
+/// # Safety
+/// Every node in `unreachable` must be held alive.
+unsafe fn find_still_unreachable(unreachable: &[GcNodeRef]) -> Option<Vec<bool>> {
+    let mut nodes: Vec<NodeState> = Vec::with_capacity(unreachable.len());
+    let mut index: HashMap<GcNodeKey, u32, FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(unreachable.len() * 2, FxBuildHasher);
+    for &node in unreachable {
+        let gc_refs = if unsafe { is_node_borrow_pinned(node) } {
+            PINNED
+        } else {
+            match unsafe { strong_count(node) } {
+                // The hold owns one count; `0` cannot happen while held.
+                0 => PINNED,
+                count if count >= PINNED as usize => PINNED,
+                count => count as i64 - 1,
+            }
+        };
+        let idx = u32::try_from(nodes.len()).ok()?;
+        nodes.push(NodeState {
+            node,
+            gc_refs,
+            reachable: false,
+            edge_start: 0,
+            edge_end: 0,
+        });
+        index.insert(node.key(), idx);
+    }
+    let mut edges: Vec<u32> = Vec::with_capacity(nodes.len() * 2);
+    // SAFETY: the unreachable nodes are held; discovered handle slots are
+    // reached through live strong edges of held nodes.
+    if unsafe { subtract_refs(&mut nodes, &mut index, &mut edges, PassThrough::HandlesOnly) } {
+        return None;
+    }
+    mark_reachable(&mut nodes, &edges);
+    Some(
+        nodes[..unreachable.len()]
+            .iter()
+            .map(|state| !state.reachable)
+            .collect(),
+    )
+}
+
+/// Step 5a: CPython's `handle_weakrefs`, run before any finalizer.
+///
+/// Weakrefs whose weakref object is itself garbage are cleared first, whatever
+/// their referent, and their callbacks are dropped unseen. Then every weakref
+/// to a garbage object is cleared (`wr()` is `None` from now on, even if the
+/// object is resurrected), and its callback is queued for the interpreter's
+/// callback runner only if the weakref object outlives the garbage. Callbacks
+/// run in collection order, most recent weakref first per object.
+///
+/// # Safety
+/// Every node in `unreachable` must be held alive.
+unsafe fn handle_weakrefs(unreachable: &[GcNodeRef]) {
+    if !has_live_weakrefs() {
+        return;
+    }
+    // Weakref objects are (native-state) instances.
+    let garbage_instances: HashSet<usize, FxBuildHasher> = unreachable
+        .iter()
+        .filter_map(|node| match node {
+            GcNodeRef::Instance(ptr) => Some(*ptr as usize),
+            _ => None,
+        })
+        .collect();
+    let mut dropped: Vec<Value> = clear_weakrefs_owned_by_garbage(&garbage_instances);
+    let mut callbacks: Vec<(Value, Value)> = Vec::new();
+    for &node in unreachable {
+        if !has_live_weakrefs() {
+            break;
+        }
+        // SAFETY: held.
+        let Some(addr) = (unsafe { node_weakref_target_addr(node) }) else {
+            continue;
+        };
+        for taken in take_weakref_entries_for(addr) {
+            let Some(callback) = taken.callback else {
+                continue;
+            };
+            match taken.wrapper.upgrade() {
+                Some(wrapper) if !garbage_instances.contains(&(Rc::as_ptr(&wrapper) as usize)) => {
+                    callbacks.push((Value::py_instance(wrapper), callback));
+                }
+                _ => dropped.push(callback),
+            }
+        }
+    }
+    queue_weakref_callbacks(callbacks);
+    // Release unused callbacks outside every registry borrow.
+    drop(dropped);
+}
+
+/// Run a standalone cyclic garbage collection pass, acquiring the
+/// per-registry re-entrancy guard automatically.
 ///
 /// If a collection is already in progress on this interpreter group, returns
-/// immediately with `reentered: true` and `collected: 0`.
+/// immediately with `reentered: true` and `collected: 0`. See
+/// [`gc_collect_in_guard`] for how finalizers are handled without an
+/// interpreter.
 pub fn gc_collect(options: GcCollectOptions<'_>) -> GcCollectReport {
     let Some(guard) = gc_enter_collecting() else {
         return GcCollectReport {
@@ -362,13 +661,29 @@ pub fn gc_collect(options: GcCollectOptions<'_>) -> GcCollectReport {
     gc_collect_in_guard(&guard, options)
 }
 
-/// Run a cyclic garbage collection pass while the caller already holds
-/// [`GcCollectingGuard`] (used by `gc.collect()` so the re-entrancy guard spans
-/// `"start"`/`"stop"` callbacks and post-collection finalizer/weakref drains).
+/// Run a standalone cyclic garbage collection pass while the caller already
+/// holds [`GcCollectingGuard`].
+///
+/// There is no interpreter to call into here: weakref callbacks are left in
+/// the pending-callback queue and finalizers in the pending-finalizer queue,
+/// both of which the interpreter drains at its next safepoint. A queued
+/// finalizer keeps its object (and whatever it reaches) alive, so it is
+/// resurrected by this pass and freed by a later one once it has run.
 pub fn gc_collect_in_guard(
-    _guard: &GcCollectingGuard,
+    guard: &GcCollectingGuard,
     options: GcCollectOptions<'_>,
 ) -> GcCollectReport {
+    let mut collection = gc_collect_begin(guard, options);
+    while let Some(object) = collection.next_finalizer() {
+        queue_object_finalizer(object);
+    }
+    collection.finish()
+}
+
+/// Steps 0–5a of a collection (see the module docs). The caller then drains
+/// the queued weakref callbacks, runs every [`GcCollection::next_finalizer`],
+/// and calls [`GcCollection::finish`], all while holding `_guard`.
+pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_>) -> GcCollection {
     let generation = options.generation.min(GC_GENERATIONS - 1);
     let full_collection = generation == GC_GENERATIONS - 1;
 
@@ -376,7 +691,7 @@ pub fn gc_collect_in_guard(
     // builds, and merge generations `0..generation` into `generation`.
     if gc_registry_poisoned() {
         gc_promote_survivors(generation);
-        return GcCollectReport::default();
+        return GcCollection::nothing(false);
     }
     #[cfg(debug_assertions)]
     debug_assert_eq!(
@@ -388,7 +703,7 @@ pub fn gc_collect_in_guard(
     let candidates = gc_merge_and_snapshot_candidates(generation);
     if candidates.is_empty() {
         gc_promote_survivors(generation);
-        return GcCollectReport::default();
+        return GcCollection::nothing(false);
     }
 
     // Step 1: `update_refs` — seed candidate nodes and read live strong counts
@@ -415,10 +730,7 @@ pub fn gc_collect_in_guard(
         };
         let Ok(idx) = u32::try_from(nodes.len()) else {
             gc_promote_survivors(generation);
-            return GcCollectReport {
-                aborted_underflow: true,
-                ..Default::default()
-            };
+            return GcCollection::nothing(true);
         };
         nodes.push(NodeState {
             node,
@@ -430,70 +742,33 @@ pub fn gc_collect_in_guard(
         index.insert(key, idx);
     }
 
-    // Step 2: `subtract_refs` — iterative worklist over `nodes` (which grows as
-    // pass-through nodes are discovered). Only one `RefCell` borrow is open at
-    // a time.
+    // Step 2: `subtract_refs`.
     let mut edges: Vec<u32> = Vec::with_capacity(nodes.len() * 2);
-    let mut aborted_underflow = false;
-    let mut i = 0usize;
-    while i < nodes.len() {
-        if aborted_underflow {
-            break;
-        }
-        if nodes[i].gc_refs == PINNED {
-            let pos = edges.len() as u32;
-            nodes[i].edge_start = pos;
-            nodes[i].edge_end = pos;
-            i += 1;
-            continue;
-        }
-        let node = nodes[i].node;
-        let edge_start = edges.len() as u32;
-        let outcome = {
-            let mut sink = SubtractSink {
-                nodes: &mut nodes,
-                index: &mut index,
-                edges: &mut edges,
-                full_collection,
-                aborted_underflow: &mut aborted_underflow,
-            };
-            let mut visitor = GcVisitor::new(&mut sink);
-            // SAFETY: every registered candidate and discovered pass-through
-            // allocation stays live through steps 1–4 because no values are
-            // mutated or dropped until step 6.
-            unsafe { for_each_edge(node, &mut visitor) }
-        };
-        let edge_end = edges.len() as u32;
-        nodes[i].edge_start = edge_start;
-        nodes[i].edge_end = edge_end;
-        if outcome == GcTraverse::Opaque {
-            nodes[i].gc_refs = PINNED;
-        }
-        i += 1;
-    }
+    // SAFETY: every registered candidate and discovered pass-through
+    // allocation stays live through steps 1–4 because nothing is mutated or
+    // dropped (and no Python code runs) until the hold is taken.
+    let aborted_underflow = unsafe {
+        subtract_refs(
+            &mut nodes,
+            &mut index,
+            &mut edges,
+            PassThrough::Collect { full_collection },
+        )
+    };
 
     // Fail-safe underflow guard: abort the clear phase cleanly and leave every
     // object untouched rather than risking corrupting a live container.
     if aborted_underflow {
         gc_promote_survivors(generation);
-        return GcCollectReport {
-            aborted_underflow: true,
-            ..Default::default()
-        };
+        return GcCollection::nothing(true);
     }
 
     // Step 3: `move_unreachable` — seed reachability from every node with
     // external references (`gc_refs > 0`) and propagate over recorded edges.
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    for (idx, state) in nodes.iter_mut().enumerate() {
-        if state.gc_refs > 0 {
-            state.reachable = true;
-            queue.push_back(idx as u32);
-        }
-    }
-    propagate_reachable(&mut nodes, &edges, &mut queue);
+    mark_reachable(&mut nodes, &edges);
 
-    // Step 4a: Active-register safety veto (and debug-build cross-check).
+    // Step 4: Active-register safety veto (and debug-build cross-check).
+    let mut queue: VecDeque<u32> = VecDeque::new();
     for slice in options.root_values {
         for value in *slice {
             for cand in [gc_value_node(value), gc_value_payload_node(value)]
@@ -526,99 +801,39 @@ pub fn gc_collect_in_guard(
         propagate_reachable(&mut nodes, &edges, &mut queue);
     }
 
-    // Promote surviving generations now, before any clearing or drops can
-    // reuse registry slab entries.
+    // Promote surviving generations now, before any clearing, drops or Python
+    // code can reuse registry slab entries. Unreachable members are promoted
+    // too: CPython moves resurrected objects to the older generation, and the
+    // rest is untracked when it is freed.
     gc_promote_survivors(generation);
 
-    // Fast exit if everything is reachable.
-    if nodes.iter().all(|state| state.reachable) {
-        return GcCollectReport::default();
+    let unreachable: Vec<GcNodeRef> = nodes
+        .iter()
+        .filter(|state| !state.reachable)
+        .map(|state| state.node)
+        .collect();
+    if unreachable.is_empty() {
+        return GcCollection::nothing(false);
     }
 
-    // Step 4b: Union-find blocking of PEP 442-sensitive unreachable components
-    // (unblocked in U14d once PEP 442 ordering is implemented).
-    let mut uf = UnionFind::new(nodes.len());
-    for (src, state) in nodes.iter().enumerate() {
-        if state.reachable {
-            continue;
-        }
-        for &dst in &edges[state.edge_start as usize..state.edge_end as usize] {
-            if !nodes[dst as usize].reachable {
-                uf.union(src as u32, dst);
-            }
-        }
-    }
-
-    let check_weakref_cbs = has_live_weakref_callbacks();
-    let mut blocked_roots = vec![false; nodes.len()];
-    for (idx, state) in nodes.iter().enumerate() {
-        if state.reachable {
-            continue;
-        }
-        let node = state.node;
-        let sensitive = unsafe { node_needs_finalization(node) }
-            || (check_weakref_cbs
-                && unsafe { node_weakref_target_addr(node) }
-                    .is_some_and(target_has_live_weakref_callback));
-        if sensitive {
-            let root = uf.find(idx as u32) as usize;
-            blocked_roots[root] = true;
-        }
-    }
-
-    let mut unblocked: Vec<u32> = Vec::new();
-    for (idx, state) in nodes.iter().enumerate() {
-        if !state.reachable && !blocked_roots[uf.find(idx as u32) as usize] {
-            unblocked.push(idx as u32);
-        }
-    }
-    if unblocked.is_empty() {
-        return GcCollectReport::default();
-    }
-
-    // Step 5: `Hold` — materialize strong owners for every unblocked
-    // unreachable node so clearing earlier nodes cannot free later nodes.
-    let mut hold: Vec<GcHeldNode> = Vec::with_capacity(unblocked.len());
-    let mut saved: Vec<Value> = Vec::new();
-    let mut collected: usize = 0;
-
-    for &idx in &unblocked {
-        let node = nodes[idx as usize].node;
-        // SAFETY: all allocations in `unblocked` are still live (nothing has
+    // Step 5: `Hold` — one owning strong count per unreachable node.
+    let hold: Vec<GcHeldNode> = unreachable
+        .iter()
+        // SAFETY: all unreachable allocations are still live (nothing has
         // been mutated or dropped yet).
-        let held = unsafe { hold_node(node) };
-        if unsafe { node_is_python_visible(node) } {
-            collected += 1;
-            if options.save_all
-                && let Some(val) = held.clone_value()
-            {
-                saved.push(val);
-            }
-        }
-        hold.push(held);
-    }
+        .map(|&node| unsafe { hold_node(node) })
+        .collect();
 
-    // Step 6: `Clear` (`tp_clear`) — unless `DEBUG_SAVEALL` is active, break
-    // outgoing strong edges through each kind's canonical mutation API.
-    if !options.save_all {
-        for &idx in &unblocked {
-            // SAFETY: `hold` keeps every allocation in `unblocked` alive for
-            // the entire loop.
-            unsafe { clear_node(nodes[idx as usize].node) };
-        }
-    }
+    // Step 5a: `handle_weakrefs`.
+    // SAFETY: `hold` keeps every unreachable node alive.
+    unsafe { handle_weakrefs(&unreachable) };
 
-    // Step 7: `Release` — drop strong holds so normal Rust `Rc::drop` frees
-    // the broken cycles and queues any collateral weakref / finalizer hooks.
-    drop(hold);
-
-    // Step 8: Report.
-    GcCollectReport {
-        collected,
-        uncollectable: 0,
-        saved,
+    GcCollection {
+        unreachable,
+        hold,
+        save_all: options.save_all,
+        finalize_next: 0,
         aborted_underflow: false,
-        reentered: false,
     }
 }
 
@@ -631,13 +846,14 @@ mod tests {
     use indexmap::IndexMap;
 
     use crate::environment::{CellSlot, Environment};
-    use crate::gc_collect::{GcCollectOptions, gc_collect};
+    use crate::gc_collect::{GcCollectOptions, gc_collect, gc_collect_begin};
     use crate::gc_registry::{GcLink, gc_enter_collecting, gc_track, gc_tracked_count};
     use crate::gc_traverse::{GcNodeRef, GcTraverse, GcVisitor};
     use crate::object_model::{
         BuiltinState, BuiltinTypeOps, InstanceAttrs, ListInner, PyClass, PyDict, PyInstance, PyKey,
         UserFunction, UserFunctionKind, Value, WeakTarget, arm_finalizers, disarm_finalizers,
-        gc_value_node, register_weakref,
+        gc_value_node, has_live_weakref_callbacks, register_weakref, take_pending_finalizers,
+        take_pending_weakref_callbacks,
     };
 
     fn list_rc(value: &Value) -> Rc<ListInner> {
@@ -1094,74 +1310,246 @@ mod tests {
         });
     }
 
+    /// A class whose instances have a `__del__` finalizer (the attribute's
+    /// value is irrelevant to the core collector), with finalizers armed.
+    fn del_class() -> Rc<RefCell<PyClass>> {
+        let mut attrs = IndexMap::new();
+        attrs.insert("__del__".to_string(), Value::none());
+        arm_finalizers();
+        Rc::new(RefCell::new(PyClass::new(
+            "DelNode", "DelNode", None, attrs,
+        )))
+    }
+
+    fn instance_rc(value: &Value) -> Rc<RefCell<PyInstance>> {
+        Rc::clone(value.as_py_instance_rc().expect("instance value"))
+    }
+
     #[test]
-    fn gc_collect_blocks_del_and_weakref_callback_components_in_u14c() {
+    fn gc_collect_finalizes_cyclic_del_instance_exactly_once() {
         on_fresh_registry(|| {
-            // 1. Instance with `__del__` in a cycle is blocked in U14c.
-            let mut attrs = IndexMap::new();
-            attrs.insert("__del__".to_string(), Value::none());
-            let del_cls = Rc::new(RefCell::new(PyClass::new(
-                "DelNode", "DelNode", None, attrs,
-            )));
-            arm_finalizers();
+            let cls = del_class();
+            let inst = tracked_instance(&cls);
+            let weak = Rc::downgrade(&inst);
+            let peer = Value::list(vec![Value::py_instance(Rc::clone(&inst))]);
+            let weak_peer = list_weak(&peer);
+            inst.borrow_mut().attrs.insert("l", peer);
+            drop(inst);
 
-            let del_inst = tracked_instance(&del_cls);
-            let weak_del = Rc::downgrade(&del_inst);
-            let peer_list = Value::list(vec![Value::py_instance(Rc::clone(&del_inst))]);
-            let weak_peer = list_weak(&peer_list);
-            del_inst.borrow_mut().attrs.insert("l", peer_list);
-            drop(del_inst);
+            let guard = gc_enter_collecting().expect("enter collecting");
+            let mut collection = gc_collect_begin(&guard, GcCollectOptions::default());
+            assert_eq!(
+                collection.unreachable_len(),
+                3,
+                "instance, its handle slot, list"
+            );
+            let finalized = collection.next_finalizer().expect("__del__ is due");
+            assert!(instance_rc(&finalized).borrow().attrs.is_finalized());
+            assert!(
+                collection.next_finalizer().is_none(),
+                "one finalizer per object"
+            );
+            // `__del__` ran and did not keep `self`.
+            drop(finalized);
+            let report = collection.finish();
+            drop(guard);
+            assert!(!report.aborted_underflow);
+            assert_eq!(report.collected, 2);
+            assert!(weak.upgrade().is_none(), "finalized cycle is freed");
+            assert!(weak_peer.upgrade().is_none());
+            assert!(take_pending_finalizers().is_empty(), "no refcount re-queue");
+            assert_eq!(gc_tracked_count(), 0);
+            disarm_finalizers();
+        });
+    }
 
+    #[test]
+    fn gc_collect_resurrected_object_is_kept_and_never_refinalized() {
+        on_fresh_registry(|| {
+            let cls = del_class();
+            let inst = tracked_instance(&cls);
+            let weak = Rc::downgrade(&inst);
+            let self_ref = Value::py_instance(Rc::clone(&inst));
+            inst.borrow_mut().attrs.insert("me", self_ref);
+            drop(inst);
+
+            // `__del__` stores `self` somewhere reachable: a resurrection.
+            let guard = gc_enter_collecting().expect("enter collecting");
+            let mut collection = gc_collect_begin(&guard, GcCollectOptions::default());
+            let resurrected = collection.next_finalizer().expect("__del__ is due");
+            let report = collection.finish();
+            drop(guard);
+            assert_eq!(report.collected, 0, "a resurrected object is not garbage");
+            let alive = weak.upgrade().expect("resurrected object survives");
+            assert!(
+                alive.borrow().attrs.get("me").is_some(),
+                "a resurrected object is not cleared"
+            );
+            assert!(alive.borrow().attrs.is_finalized());
+            drop(alive);
+
+            // Unreachable again: collected without running `__del__` twice.
+            drop(resurrected);
+            let guard = gc_enter_collecting().expect("enter collecting");
+            let mut collection = gc_collect_begin(&guard, GcCollectOptions::default());
+            assert!(collection.next_finalizer().is_none(), "PEP 442: runs once");
+            let report = collection.finish();
+            drop(guard);
+            assert_eq!(report.collected, 1);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(gc_tracked_count(), 0);
+            disarm_finalizers();
+        });
+    }
+
+    #[test]
+    fn gc_collect_standalone_queues_finalizers_and_resurrects_until_they_ran() {
+        on_fresh_registry(|| {
+            let cls = del_class();
+            let inst = tracked_instance(&cls);
+            let weak = Rc::downgrade(&inst);
+            let self_ref = Value::py_instance(Rc::clone(&inst));
+            inst.borrow_mut().attrs.insert("me", self_ref);
+            drop(inst);
+
+            // Without an interpreter the finalizer is queued, which keeps the
+            // object alive (resurrected) until the queue is drained.
             let report = gc_collect(GcCollectOptions::default());
             assert_eq!(report.collected, 0);
-            assert!(
-                weak_del.upgrade().is_some(),
-                "__del__ cycle blocked in U14c"
-            );
-            assert!(
-                weak_peer.upgrade().is_some(),
-                "peer in __del__ component also blocked"
-            );
+            let queued = take_pending_finalizers();
+            assert_eq!(queued.len(), 1);
+            assert!(weak.upgrade().is_some());
+            drop(queued);
 
-            // 2. Instance with a live weakref callback is blocked in U14c.
-            let plain_cls = plain_class();
-            let cb_inst = tracked_instance(&plain_cls);
-            let weak_cb = Rc::downgrade(&cb_inst);
-            let cb_val = Value::py_instance(Rc::clone(&cb_inst));
-            let (_wt, target_addr) = WeakTarget::downgrade_value(&cb_val).expect("weakrefable");
-            let dummy_wrapper = tracked_instance(&plain_cls);
-            let alive = Rc::new(Cell::new(true));
-            let callback = Rc::new(RefCell::new(Some(Value::int(1))));
-            let handle_id = register_weakref(
-                target_addr,
-                0,
-                Rc::downgrade(&dummy_wrapper),
-                Rc::clone(&alive),
-                Rc::clone(&callback),
-            );
-            cb_inst.borrow_mut().attrs.insert("me", cb_val);
-            drop(cb_inst);
-
-            let report2 = gc_collect(GcCollectOptions::default());
-            assert_eq!(report2.collected, 0);
-            assert!(
-                weak_cb.upgrade().is_some(),
-                "weakref-callback cycle blocked in U14c"
-            );
-
-            // Cleanup.
-            crate::unregister_weakref(target_addr, handle_id);
-            if let Some(rc) = weak_cb.upgrade() {
-                rc.borrow_mut().attrs.clear();
-            }
-            if let Some(rc) = weak_del.upgrade() {
-                rc.borrow_mut().attrs.clear();
-            }
-            if let Some(rc) = weak_peer.upgrade() {
-                rc.items.borrow_mut().clear();
-            }
-            drop(dummy_wrapper);
+            let report = gc_collect(GcCollectOptions::default());
+            assert_eq!(report.collected, 1);
+            assert!(take_pending_finalizers().is_empty());
+            assert!(weak.upgrade().is_none());
             disarm_finalizers();
+        });
+    }
+
+    /// Register a weakref (with a callback) to `target` whose weakref object is
+    /// `wrapper`; returns the shared `alive` flag.
+    fn register_callback_weakref(
+        target: &Value,
+        wrapper: &Rc<RefCell<PyInstance>>,
+        callback: Value,
+    ) -> Rc<Cell<bool>> {
+        let (_target, target_addr) = WeakTarget::downgrade_value(target).expect("weakrefable");
+        let alive = Rc::new(Cell::new(true));
+        register_weakref(
+            target_addr,
+            0,
+            Rc::downgrade(wrapper),
+            Rc::clone(&alive),
+            Rc::new(RefCell::new(Some(callback))),
+        );
+        alive
+    }
+
+    #[test]
+    fn gc_collect_calls_back_reachable_weakrefs_to_garbage_most_recent_first() {
+        on_fresh_registry(|| {
+            let cls = plain_class();
+            let inst = tracked_instance(&cls);
+            let weak = Rc::downgrade(&inst);
+            let value = Value::py_instance(Rc::clone(&inst));
+            // Two reachable weakref objects with callbacks.
+            let first_wrapper = tracked_instance(&cls);
+            let second_wrapper = tracked_instance(&cls);
+            let first_alive = register_callback_weakref(&value, &first_wrapper, Value::int(1));
+            let second_alive = register_callback_weakref(&value, &second_wrapper, Value::int(2));
+            inst.borrow_mut().attrs.insert("me", value);
+            drop(inst);
+
+            let report = gc_collect(GcCollectOptions::default());
+            assert_eq!(report.collected, 1);
+            assert!(weak.upgrade().is_none());
+            assert!(
+                !first_alive.get() && !second_alive.get(),
+                "weakrefs cleared"
+            );
+            let pending = take_pending_weakref_callbacks();
+            let order: Vec<i64> = pending
+                .iter()
+                .map(|(_, cb)| cb.as_int().expect("int callback"))
+                .collect();
+            assert_eq!(order, vec![2, 1], "LIFO, as CPython walks the weakref list");
+            assert!(
+                pending[0]
+                    .0
+                    .as_py_instance_rc()
+                    .is_some_and(|rc| Rc::ptr_eq(rc, &second_wrapper)),
+                "the callback receives its weakref object"
+            );
+            assert!(!has_live_weakref_callbacks());
+        });
+    }
+
+    #[test]
+    fn gc_collect_drops_callbacks_of_weakrefs_that_are_garbage_themselves() {
+        on_fresh_registry(|| {
+            let cls = plain_class();
+            let inst = tracked_instance(&cls);
+            let weak = Rc::downgrade(&inst);
+            let value = Value::py_instance(Rc::clone(&inst));
+            // The weakref object lives in the cycle: `inst.r = ref(inst, cb)`.
+            let wrapper = tracked_instance(&cls);
+            let weak_wrapper = Rc::downgrade(&wrapper);
+            let alive = register_callback_weakref(&value, &wrapper, Value::int(1));
+            inst.borrow_mut()
+                .attrs
+                .insert("r", Value::py_instance(Rc::clone(&wrapper)));
+            drop(wrapper);
+            // A garbage weakref to a *live* object is cleared too, silently.
+            let live_cls = plain_class();
+            let live = Value::py_instance(tracked_instance(&live_cls));
+            let live_wrapper = tracked_instance(&cls);
+            let live_alive = register_callback_weakref(&live, &live_wrapper, Value::int(2));
+            inst.borrow_mut()
+                .attrs
+                .insert("r2", Value::py_instance(Rc::clone(&live_wrapper)));
+            drop(live_wrapper);
+            inst.borrow_mut().attrs.insert("me", value);
+            drop(inst);
+
+            let report = gc_collect(GcCollectOptions::default());
+            assert_eq!(report.collected, 3);
+            assert!(weak.upgrade().is_none());
+            assert!(weak_wrapper.upgrade().is_none());
+            assert!(!alive.get() && !live_alive.get());
+            assert!(
+                take_pending_weakref_callbacks().is_empty(),
+                "a garbage weakref never calls back"
+            );
+            assert!(!has_live_weakref_callbacks());
+            drop(live);
+        });
+    }
+
+    #[test]
+    fn gc_collect_frees_tracked_class_with_instance_of_itself() {
+        on_fresh_registry(|| {
+            // `class A: pass; A.inst = A()`: class -> attrs -> instance -> class.
+            let cls = plain_class();
+            gc_track(&cls);
+            let weak_cls = Rc::downgrade(&cls);
+            let inst = tracked_instance(&cls);
+            cls.borrow_mut()
+                .attrs
+                .insert("inst".to_string(), Value::py_instance(inst));
+            assert_eq!(gc_tracked_count(), 2);
+            drop(cls);
+
+            assert!(
+                weak_cls.upgrade().is_some(),
+                "class cycle leaks by refcount"
+            );
+            let report = gc_collect(GcCollectOptions::default());
+            assert_eq!(report.collected, 2);
+            assert!(weak_cls.upgrade().is_none(), "class freed by the collector");
+            assert_eq!(gc_tracked_count(), 0);
         });
     }
 
