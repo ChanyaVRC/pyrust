@@ -4,7 +4,9 @@
 //! `get_inheritable`, `set_inheritable`, and Unix `get_blocking`/`set_blocking`.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(windows))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
@@ -49,9 +51,21 @@ pub(crate) const O_TRUNC: i64 = 0x0200;
 #[cfg(not(unix))]
 pub(crate) const O_EXCL: i64 = 0x0400;
 #[cfg(windows)]
+pub(super) const O_RANDOM: i64 = 0x0010;
+#[cfg(windows)]
+pub(super) const O_SEQUENTIAL: i64 = 0x0020;
+#[cfg(windows)]
+pub(super) const O_TEMPORARY: i64 = 0x0040;
+#[cfg(windows)]
+pub(super) const O_NOINHERIT: i64 = 0x0080;
+#[cfg(windows)]
+pub(super) const O_SHORT_LIVED: i64 = 0x1000;
+#[cfg(windows)]
 pub(super) const O_TEXT: i64 = 0x4000;
 #[cfg(windows)]
 pub(super) const O_BINARY: i64 = 0x8000;
+#[cfg(windows)]
+pub(super) const TMP_MAX: i64 = 2_147_483_647;
 
 pub(super) const SEEK_SET: i64 = 0;
 pub(super) const SEEK_CUR: i64 = 1;
@@ -414,6 +428,31 @@ pub(super) fn open_path(path: PyPath, flags: i64, mode: i64) -> Result<Value> {
                 opts.write(true);
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_RANDOM_ACCESS,
+                FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let mut custom_flags: u32 = 0;
+            if (flags & O_RANDOM) != 0 {
+                custom_flags |= FILE_FLAG_RANDOM_ACCESS;
+            }
+            if (flags & O_SEQUENTIAL) != 0 {
+                custom_flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+            }
+            if (flags & O_SHORT_LIVED) != 0 {
+                custom_flags |= FILE_ATTRIBUTE_TEMPORARY;
+            }
+            if (flags & O_TEMPORARY) != 0 {
+                custom_flags |= FILE_FLAG_DELETE_ON_CLOSE;
+                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            }
+            if custom_flags != 0 {
+                opts.custom_flags(custom_flags);
+            }
+        }
         let file = opts
             .open(p)
             .map_err(|e| PyError::from_io_error(&e, Some(&p_str)))?;
@@ -462,12 +501,60 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
     }
     let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(file) = table.get_mut(&fd) {
-        let mut buf = vec![0u8; n as usize];
-        let count = file
-            .read(&mut buf)
-            .map_err(|e| PyError::from_io_error(&e, None))?;
-        buf.truncate(count);
-        return Ok(Value::bytes(buf));
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{
+                ERROR_BROKEN_PIPE, ERROR_NO_DATA, GetLastError, HANDLE,
+            };
+            use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+            let to_read = (n as usize).min(u32::MAX as usize);
+            let mut buf = vec![0u8; to_read];
+            let mut bytes_read: u32 = 0;
+            let handle = file.as_raw_handle() as HANDLE;
+            // SAFETY: `handle` is held alive by `FD_TABLE` and `buf` has length `to_read`.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    to_read as u32,
+                    &mut bytes_read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the error set by `ReadFile`.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    return Ok(Value::bytes(Vec::new()));
+                }
+                if err == ERROR_NO_DATA {
+                    return Err(PyError::new(crate::error::PyErrorKind::OsError {
+                        class_name: "BlockingIOError",
+                        errno: 11,
+                        strerror: "Resource temporarily unavailable".to_string(),
+                        filename: None,
+                        filename2: None,
+                    }));
+                }
+                return Err(PyError::from_io_error(
+                    &std::io::Error::from_raw_os_error(err as i32),
+                    None,
+                ));
+            }
+            buf.truncate(bytes_read as usize);
+            return Ok(Value::bytes(buf));
+        }
+        #[cfg(not(windows))]
+        {
+            let mut buf = vec![0u8; n as usize];
+            let count = file
+                .read(&mut buf)
+                .map_err(|e| PyError::from_io_error(&e, None))?;
+            buf.truncate(count);
+            return Ok(Value::bytes(buf));
+        }
     }
     drop(table);
     #[cfg(unix)]
@@ -896,47 +983,160 @@ pub(super) fn set_inheritable(fd: i64, inheritable: bool) -> Result<Value> {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn get_blocking(fd: i64) -> Result<Value> {
-    if fd < 0 || fd > i32::MAX as i64 {
-        return Err(PyError::from_io_error(&ebadf_error(), None));
+#[cfg(windows)]
+fn index_to_win_handle(
+    handle: &crate::interpreter::builtin_args::PyIndex,
+) -> Result<windows_sys::Win32::Foundation::HANDLE> {
+    use num_traits::ToPrimitive;
+    if let Some(v) = handle.as_isize() {
+        return Ok(v as usize as windows_sys::Win32::Foundation::HANDLE);
     }
-    // SAFETY: `fcntl(F_GETFL)` safely checks flags or returns -1/EBADF.
-    let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(PyError::from_io_error(
-            &std::io::Error::last_os_error(),
-            None,
-        ));
+    let bi = handle.to_bigint();
+    if let Some(u) = bi.to_usize() {
+        return Ok(u as windows_sys::Win32::Foundation::HANDLE);
     }
-    Ok(Value::bool_((flags & libc::O_NONBLOCK) == 0))
+    Err(PyError::named(
+        "OverflowError",
+        "int too big to convert".to_string(),
+    ))
 }
 
-#[cfg(unix)]
-pub(super) fn set_blocking(fd: i64, blocking: bool) -> Result<Value> {
-    if fd < 0 || fd > i32::MAX as i64 {
-        return Err(PyError::from_io_error(&ebadf_error(), None));
-    }
-    // SAFETY: `fcntl(F_GETFL / F_SETFL)` toggles `O_NONBLOCK`.
-    unsafe {
-        let flags = libc::fcntl(fd as libc::c_int, libc::F_GETFL);
+#[cfg(windows)]
+pub(super) fn get_handle_inheritable(
+    handle: &crate::interpreter::builtin_args::PyIndex,
+) -> Result<Value> {
+    let raw = index_to_win_handle(handle)?;
+    let inheritable =
+        get_handle_inheritable_raw(raw).map_err(|e| PyError::from_io_error(&e, None))?;
+    Ok(Value::bool_(inheritable))
+}
+
+#[cfg(windows)]
+pub(super) fn set_handle_inheritable(
+    handle: &crate::interpreter::builtin_args::PyIndex,
+    inheritable: bool,
+) -> Result<Value> {
+    let raw = index_to_win_handle(handle)?;
+    set_handle_inheritable_raw(raw, inheritable).map_err(|e| PyError::from_io_error(&e, None))?;
+    Ok(Value::none())
+}
+
+pub(super) fn get_blocking(fd: i64) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        if fd < 0 || fd > i32::MAX as i64 {
+            return Err(PyError::from_io_error(&ebadf_error(), None));
+        }
+        // SAFETY: `fcntl(F_GETFL)` safely checks flags or returns -1/EBADF.
+        let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL) };
         if flags < 0 {
             return Err(PyError::from_io_error(
                 &std::io::Error::last_os_error(),
                 None,
             ));
         }
-        let new_flags = if blocking {
-            flags & !libc::O_NONBLOCK
-        } else {
-            flags | libc::O_NONBLOCK
+        Ok(Value::bool_((flags & libc::O_NONBLOCK) == 0))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Pipes::{GetNamedPipeHandleStateW, PIPE_NOWAIT};
+        let Some(raw) = lookup_win_handle(fd) else {
+            return Err(PyError::new(crate::error::PyErrorKind::OsError {
+                class_name: "OSError",
+                errno: 9,
+                strerror: "Bad file descriptor".to_string(),
+                filename: None,
+                filename2: None,
+            }));
         };
-        if libc::fcntl(fd as libc::c_int, libc::F_SETFL, new_flags) < 0 {
+        let mut state: u32 = 0;
+        // SAFETY: `raw` is a valid Win32 handle looked up from `FD_TABLE` or
+        // borrowed stdio/file handles; `state` is a valid out-pointer.
+        let ok = unsafe {
+            GetNamedPipeHandleStateW(
+                raw as HANDLE,
+                &mut state,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
             return Err(PyError::from_io_error(
                 &std::io::Error::last_os_error(),
                 None,
             ));
         }
+        Ok(Value::bool_((state & PIPE_NOWAIT) == 0))
     }
-    Ok(Value::none())
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = fd;
+        Err(PyError::from_io_error(&ebadf_error(), None))
+    }
+}
+
+pub(super) fn set_blocking(fd: i64, blocking: bool) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        if fd < 0 || fd > i32::MAX as i64 {
+            return Err(PyError::from_io_error(&ebadf_error(), None));
+        }
+        // SAFETY: `fcntl(F_GETFL / F_SETFL)` toggles `O_NONBLOCK`.
+        unsafe {
+            let flags = libc::fcntl(fd as libc::c_int, libc::F_GETFL);
+            if flags < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+            let new_flags = if blocking {
+                flags & !libc::O_NONBLOCK
+            } else {
+                flags | libc::O_NONBLOCK
+            };
+            if libc::fcntl(fd as libc::c_int, libc::F_SETFL, new_flags) < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+        }
+        Ok(Value::none())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PIPE_WAIT, SetNamedPipeHandleState};
+        let Some(raw) = lookup_win_handle(fd) else {
+            return Err(PyError::new(crate::error::PyErrorKind::OsError {
+                class_name: "OSError",
+                errno: 9,
+                strerror: "Bad file descriptor".to_string(),
+                filename: None,
+                filename2: None,
+            }));
+        };
+        let mode: u32 = if blocking { PIPE_WAIT } else { PIPE_NOWAIT };
+        // SAFETY: `raw` is a valid Win32 handle and `mode` is a valid in-pointer.
+        let ok = unsafe {
+            SetNamedPipeHandleState(raw as HANDLE, &mode, std::ptr::null(), std::ptr::null())
+        };
+        if ok == 0 {
+            return Err(PyError::from_io_error(
+                &std::io::Error::last_os_error(),
+                None,
+            ));
+        }
+        Ok(Value::none())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (fd, blocking);
+        Err(PyError::from_io_error(&ebadf_error(), None))
+    }
 }

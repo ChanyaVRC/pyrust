@@ -110,10 +110,11 @@ for module in (email, unittest):
     print(module.__name__, "__path__ is locations:",
           module.__path__ is module.__spec__.submodule_search_locations)
 
-# CPython's `os.path` *is* `ntpath` / `posixpath`; PyRust's is a distinct
-# module registered as `os.path`.  Either way its spec names the module itself,
-# so `importlib.reload` (which looks `spec.name` up in `sys.modules`) works.
-print("os.path:", os.path.__spec__.name == os.path.__name__,
+# `os.path` aliases `ntpath` on Windows and `posixpath` on POSIX (#3907),
+# matching CPython 3.12.3: its spec names that platform module, and
+# `importlib.reload(os.path)` resolves `spec.name` in `sys.modules`.
+print("os.path:", os.path.__name__,
+      os.path.__spec__.name == os.path.__name__,
       sys.modules[os.path.__spec__.name] is os.path,
       os.path.__package__ == os.path.__spec__.parent,
       os.path.__loader__ is os.path.__spec__.loader,

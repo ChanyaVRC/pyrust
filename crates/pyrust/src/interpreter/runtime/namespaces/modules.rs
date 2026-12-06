@@ -240,6 +240,17 @@ impl Interpreter {
         self.insert_import_registry(name, module.clone())
     }
 
+    /// Publish a module alias in both `module_cache` and `sys.modules`
+    /// (e.g. `sys.modules["os.path"] = ntpath` on Windows or `posixpath` on
+    /// POSIX, matching CPython 3.12's `Lib/os.py`).
+    pub(crate) fn register_module_alias(&mut self, alias: &str, module: &Value) -> Result<()> {
+        self.cold
+            .module_cache
+            .borrow_mut()
+            .insert(alias.to_string(), module.clone());
+        self.register_in_sys_modules(alias, module)
+    }
+
     /// Remove a module whose initialization raised from both import caches.
     ///
     /// This applies equally to filesystem modules and built-in modules whose
@@ -1003,12 +1014,9 @@ impl Interpreter {
     /// `submodule_search_locations = []` (`is_package=True`), so its
     /// `spec.parent` is its own name.
     ///
-    /// The spec is always named after the module itself.  CPython's `os.path`
-    /// *is* `ntpath` / `posixpath` and its spec says so, but PyRust's is a
-    /// distinct module registered as `os.path`; naming its spec after the
-    /// platform module would break `spec.name == __name__` and
-    /// `importlib.reload(os.path)`, which looks `spec.name` up in
-    /// `sys.modules`.
+    /// The spec is always named after the module itself (`os.path` aliases
+    /// `ntpath` / `posixpath` directly, so its spec carries that name and
+    /// `importlib.reload(os.path)` resolves `spec.name` in `sys.modules`).
     fn native_module_spec(&mut self, name: &str) -> Result<Value> {
         let machinery = self.load_module("importlib.machinery")?;
         let spec_class = self.get_attr(&machinery, "ModuleSpec")?;

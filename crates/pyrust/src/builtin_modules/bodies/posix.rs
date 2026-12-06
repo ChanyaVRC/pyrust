@@ -396,6 +396,8 @@ const OS_TO_POSIX_EXPORTS: &[&str] = &[
     "umask",
     "getlogin",
     "times",
+    "execv",
+    "execve",
     "fspath",
 ];
 

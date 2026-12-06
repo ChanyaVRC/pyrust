@@ -12,6 +12,10 @@ use pyrust_derive::pyrust_module;
 #[path = "ntpath/ops.rs"]
 pub(crate) mod ops;
 
+#[cfg(test)]
+#[path = "os_path/tests.rs"]
+mod nt_tests;
+
 use crate::builtin_modules::genericpath::ops as gp;
 
 pyrust_module! {
