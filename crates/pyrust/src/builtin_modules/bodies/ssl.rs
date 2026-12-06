@@ -6,21 +6,24 @@
 // Reference: <https://docs.python.org/3.12/library/ssl.html>
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use pyrust_derive::pyrust_module;
-use rustls::Connection;
+use rustls::server::Acceptor;
+use rustls::{CipherSuite, Connection, ProtocolVersion};
 
 use crate::builtin_modules::macros::native_state::{
     has_native_state, set_native_state, with_native_state, with_native_state_mut,
 };
 use crate::builtin_modules::ssl_engine::{
-    self, CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED, MemoryBioInner, MemoryBioState,
-    OPENSSL_VERSION_NUMBER_VAL, OPENSSL_VERSION_STR, PROTOCOL_TLS, PROTOCOL_TLS_CLIENT,
-    PROTOCOL_TLS_SERVER, PROTOCOL_TLSV1, PROTOCOL_TLSV1_1, PROTOCOL_TLSV1_2,
+    self, CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED, ConnSessionStore, DhParamsError, KeyLogSink,
+    MemoryBioInner, MemoryBioState, OPENSSL_VERSION_NUMBER_VAL, OPENSSL_VERSION_STR, PROTOCOL_TLS,
+    PROTOCOL_TLS_CLIENT, PROTOCOL_TLS_SERVER, PROTOCOL_TLSV1, PROTOCOL_TLSV1_1, PROTOCOL_TLSV1_2,
     PURPOSE_CLIENT_AUTH_OID, PURPOSE_SERVER_AUTH_NID, PURPOSE_SERVER_AUTH_OID, SSL_ERROR_SSL,
-    SslContextState, TLS_VERSION_MAXIMUM_SUPPORTED, TLS_VERSION_MINIMUM_SUPPORTED,
+    SessionSlot, SslContextState, TLS_VERSION_MAXIMUM_SUPPORTED, TLS_VERSION_MINIMUM_SUPPORTED,
     TLS_VERSION_SSLV3, TLS_VERSION_TLSV1, TLS_VERSION_TLSV1_1, TLS_VERSION_TLSV1_2,
     TLS_VERSION_TLSV1_3,
 };
@@ -157,35 +160,81 @@ crate::pyrust_int_flag! {
 // ── Native state types for SSLSession, SSLObject & SSLSocket ─────────────────
 
 struct SslSessionState {
-    id: Vec<u8>,
-    time: i64,
-    timeout: i64,
-    ticket_lifetime_hint: i64,
-    has_ticket: bool,
+    slot: Arc<SessionSlot>,
+}
+
+enum TlsConnState {
+    Client {
+        conn: Connection,
+        store: Arc<ConnSessionStore>,
+    },
+    ServerAccepting(Box<Acceptor>),
+    ServerActive {
+        conn: Connection,
+        client_ciphers: Vec<CipherSuite>,
+    },
+    Failed,
+}
+
+impl TlsConnState {
+    fn conn(&self) -> Option<&Connection> {
+        match self {
+            Self::Client { conn, .. } | Self::ServerActive { conn, .. } => Some(conn),
+            Self::ServerAccepting(_) | Self::Failed => None,
+        }
+    }
+
+    fn conn_mut(&mut self) -> Option<&mut Connection> {
+        match self {
+            Self::Client { conn, .. } | Self::ServerActive { conn, .. } => Some(conn),
+            Self::ServerAccepting(_) | Self::Failed => None,
+        }
+    }
+
+    fn client_store(&self) -> Option<&Arc<ConnSessionStore>> {
+        match self {
+            Self::Client { store, .. } => Some(store),
+            _ => None,
+        }
+    }
+
+    fn client_ciphers(&self) -> Option<&[CipherSuite]> {
+        match self {
+            Self::ServerActive { client_ciphers, .. } => Some(client_ciphers),
+            _ => None,
+        }
+    }
 }
 
 struct SslObjectState {
-    conn: Connection,
+    tls: TlsConnState,
     incoming: Rc<RefCell<MemoryBioInner>>,
     outgoing: Rc<RefCell<MemoryBioInner>>,
     context: Value,
     server_side: bool,
     server_hostname: Option<String>,
     verify_mode: i64,
+    handshake_started: bool,
     handshake_done: bool,
     shutdown_sent: bool,
+    seed_session: Option<Arc<SessionSlot>>,
+    fallback_session: Option<Arc<SessionSlot>>,
 }
 
 struct SslSocketState {
-    conn: Option<Connection>,
+    tls: Option<TlsConnState>,
     context: Value,
     server_side: bool,
     server_hostname: Option<String>,
     do_handshake_on_connect: bool,
     suppress_ragged_eofs: bool,
     verify_mode: i64,
+    handshake_started: bool,
     handshake_done: bool,
     connected: bool,
+    pending_session: Option<Value>,
+    seed_session: Option<Arc<SessionSlot>>,
+    fallback_session: Option<Arc<SessionSlot>>,
 }
 
 // ── Helper functions ─────────────────────────────────────────────────────────
@@ -801,6 +850,397 @@ fn write_into_py_buffer(buf_val: &Value, data: &[u8]) -> Result<Value> {
     Ok(Value::int(data.len() as i64))
 }
 
+fn extract_crt_fopen_path(
+    interp: &mut Interpreter,
+    val: &Value,
+    fn_name: &str,
+    arg_name: &str,
+) -> Result<(std::path::PathBuf, String, Value)> {
+    #[cfg(windows)]
+    {
+        let _ = (interp, fn_name, arg_name);
+        let Some(s) = val.as_str() else {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "str file path expected under Windows, got <class '{}'>",
+                    value_type_name_str(val)
+                ),
+            ));
+        };
+        if s.contains('\0') {
+            return Err(PyError::named("ValueError", "embedded null character"));
+        }
+        Ok((std::path::PathBuf::from(s), s.to_string(), val.clone()))
+    }
+    #[cfg(not(windows))]
+    {
+        let p = PyPath::try_from_value_with_interp(interp, val, fn_name, arg_name)?;
+        let disp = p.as_path().to_string_lossy().into_owned();
+        let s_val = Value::string(&disp);
+        Ok((p.into_path_buf(), disp, s_val))
+    }
+}
+
+fn is_py_callable(interp: &mut Interpreter, val: &Value) -> Result<bool> {
+    let res = call_pos(
+        interp,
+        Value::builtin_function("callable"),
+        std::slice::from_ref(val),
+    )?;
+    interp.truthy_value(&res)
+}
+
+fn make_ssl_session(interp: &mut Interpreter, slot: Arc<SessionSlot>) -> Result<Value> {
+    let cls_val = ssl_mod_attr(interp, "SSLSession")?;
+    let ValueKind::PyClass(cls_rc) = cls_val.kind() else {
+        return Err(PyError::runtime("ssl.SSLSession is not a class".to_string()));
+    };
+    let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+        class: Rc::clone(cls_rc),
+        attrs: InstanceAttrs::new(),
+    })));
+    set_native_state(&inst, SslSessionState { slot })?;
+    Ok(inst)
+}
+
+fn validate_session_for_conn(
+    ctx_id: u64,
+    server_side: bool,
+    handshake_done: bool,
+    session_val: &Value,
+) -> Result<Arc<SessionSlot>> {
+    if !has_native_state::<SslSessionState>(session_val) {
+        return Err(PyError::named("TypeError", "Value is not a SSLSession."));
+    }
+    let slot = with_native_state::<SslSessionState, _>(session_val, "SSLSession", |s| {
+        Ok(Arc::clone(&s.slot))
+    })?;
+    if slot.context_id != ctx_id {
+        return Err(PyError::named(
+            "ValueError",
+            "Session refers to a different SSLContext.",
+        ));
+    }
+    if server_side {
+        return Err(PyError::named(
+            "ValueError",
+            "Cannot set session for server-side SSLSocket.",
+        ));
+    }
+    if handshake_done {
+        return Err(PyError::named(
+            "ValueError",
+            "Cannot set session after handshake.",
+        ));
+    }
+    Ok(slot)
+}
+
+fn current_session_value(
+    interp: &mut Interpreter,
+    tls: &TlsConnState,
+    server_side: bool,
+    handshake_done: bool,
+    seed_session: Option<&Arc<SessionSlot>>,
+    fallback_session: Option<&Arc<SessionSlot>>,
+) -> Result<Value> {
+    if server_side {
+        if handshake_done
+            && let Some(slot) = fallback_session
+        {
+            return make_ssl_session(interp, Arc::clone(slot));
+        }
+        return Ok(Value::none());
+    }
+    if let Some(store) = tls.client_store()
+        && let Some(slot) = store.latest()
+    {
+        return make_ssl_session(interp, slot);
+    }
+    if handshake_done {
+        if tls.conn().is_some_and(ssl_engine::session_reused)
+            && let Some(slot) = seed_session
+        {
+            return make_ssl_session(interp, Arc::clone(slot));
+        }
+        if let Some(slot) = fallback_session {
+            return make_ssl_session(interp, Arc::clone(slot));
+        }
+        return Ok(Value::none());
+    }
+    if let Some(slot) = seed_session {
+        return make_ssl_session(interp, Arc::clone(slot));
+    }
+    Ok(Value::none())
+}
+
+fn format_shared_ciphers(ctx_val: &Value, offered: &[CipherSuite]) -> Result<Value> {
+    let pairs = with_native_state::<SslContextState, _>(ctx_val, "SSLContext", |ctx| {
+        Ok(ctx.shared_ciphers(offered))
+    })?;
+    let items: Vec<Value> = pairs
+        .into_iter()
+        .map(|(name, proto, bits)| {
+            Value::tuple(vec![
+                Value::string(name),
+                Value::string(proto),
+                Value::int(bits),
+            ])
+        })
+        .collect();
+    Ok(Value::list(items))
+}
+
+fn get_channel_binding_impl(
+    tls: Option<&TlsConnState>,
+    handshake_done: bool,
+    cb_type: &str,
+) -> Result<Value> {
+    if cb_type != "tls-unique" {
+        let msg = if tls.is_some() {
+            format!("'{cb_type}' channel binding type not implemented")
+        } else {
+            format!("{cb_type} channel binding type not implemented")
+        };
+        return Err(PyError::named("ValueError", msg));
+    }
+    if !handshake_done {
+        return Ok(Value::none());
+    }
+    Ok(tls
+        .and_then(TlsConnState::conn)
+        .and_then(ssl_engine::tls_unique_binding)
+        .map(Value::bytes)
+        .unwrap_or_else(Value::none))
+}
+
+fn verify_client_post_handshake_impl(
+    interp: &mut Interpreter,
+    tls: &TlsConnState,
+    server_side: bool,
+    handshake_done: bool,
+) -> Result<Value> {
+    let is_tls13 = handshake_done
+        && tls.conn().and_then(|c| c.protocol_version()) == Some(ProtocolVersion::TLSv1_3);
+    if !is_tls13 {
+        return Err(ssl_engine::raise_ssl_error(
+            interp,
+            "SSLError",
+            266,
+            "WRONG_SSL_VERSION",
+            "wrong ssl version",
+        ));
+    }
+    if !server_side {
+        return Err(ssl_engine::raise_ssl_error(
+            interp,
+            "SSLError",
+            284,
+            "NOT_SERVER",
+            "not server",
+        ));
+    }
+    Err(ssl_engine::raise_ssl_error(
+        interp,
+        "SSLError",
+        279,
+        "EXTENSION_NOT_RECEIVED",
+        "extension not received",
+    ))
+}
+
+fn run_sni_callback(
+    interp: &mut Interpreter,
+    self_val: &Value,
+    ctx_val: &Value,
+    sni: Option<&str>,
+) -> std::result::Result<(), u8> {
+    let cb_opt = with_native_state::<SslContextState, _>(ctx_val, "SSLContext", |c| {
+        Ok(c.sni_callback.clone())
+    })
+    .ok()
+    .flatten();
+    let Some(cb) = cb_opt else {
+        return Ok(());
+    };
+    let sni_val = sni.map_or_else(Value::none, Value::string);
+    match call_pos(interp, cb, &[self_val.clone(), sni_val, ctx_val.clone()]) {
+        Err(_) => Err(80), // ALERT_DESCRIPTION_INTERNAL_ERROR
+        Ok(ret) if ret.is_none() => Ok(()),
+        Ok(ret) => {
+            if let Ok(idx) = PyIndex::try_from_value_with_interp(interp, &ret, "sni_callback", "alert")
+                && let Ok(code) = idx.expect_i64("sni_callback", "alert")
+                && (0..=255).contains(&code)
+            {
+                return Err(code as u8);
+            }
+            Err(80)
+        }
+    }
+}
+
+fn record_handshake_start(ctx_val: &Value, server_side: bool) {
+    let _ = with_native_state::<SslContextState, _>(ctx_val, "SSLContext", |c| {
+        let mut s = c.stats.borrow_mut();
+        if server_side {
+            s.accept += 1;
+        } else {
+            s.connect += 1;
+        }
+        Ok(())
+    });
+}
+
+fn record_handshake_complete(ctx_val: &Value, server_side: bool, reused: bool) {
+    let _ = with_native_state::<SslContextState, _>(ctx_val, "SSLContext", |c| {
+        let mut s = c.stats.borrow_mut();
+        if server_side {
+            s.accept_good += 1;
+        } else {
+            s.connect_good += 1;
+        }
+        if reused {
+            s.hits += 1;
+        }
+        Ok(())
+    });
+}
+
+fn ssl_object_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> Result<()> {
+    let (already_done, first_start, server_side, ctx_val, incoming, outgoing, acceptor_opt) =
+        with_native_state_mut::<SslObjectState, _>(self_val, "SSLObject", |st| {
+            if st.handshake_done {
+                return Ok((
+                    true,
+                    false,
+                    st.server_side,
+                    st.context.clone(),
+                    Rc::clone(&st.incoming),
+                    Rc::clone(&st.outgoing),
+                    None,
+                ));
+            }
+            let first = !st.handshake_started;
+            st.handshake_started = true;
+            let acc = if matches!(st.tls, TlsConnState::ServerAccepting(_)) {
+                match std::mem::replace(&mut st.tls, TlsConnState::Failed) {
+                    TlsConnState::ServerAccepting(a) => Some(a),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Ok((
+                false,
+                first,
+                st.server_side,
+                st.context.clone(),
+                Rc::clone(&st.incoming),
+                Rc::clone(&st.outgoing),
+                acc,
+            ))
+        })?;
+    if already_done {
+        return Ok(());
+    }
+    if first_start {
+        record_handshake_start(&ctx_val, server_side);
+    }
+
+    if let Some(mut acceptor) = acceptor_opt {
+        let accepted = match ssl_engine::bio_accept(interp, &mut acceptor, &incoming, &outgoing) {
+            Ok(a) => a,
+            Err(acc_err) => {
+                if !acc_err.fatal {
+                    let _ = with_native_state_mut::<SslObjectState, _>(
+                        self_val,
+                        "SSLObject",
+                        |st| {
+                            st.tls = TlsConnState::ServerAccepting(acceptor);
+                            Ok(())
+                        },
+                    );
+                }
+                return Err(acc_err.error);
+            }
+        };
+        let sni = accepted.client_hello().server_name().map(str::to_owned);
+        let client_ciphers = accepted.client_hello().cipher_suites().to_vec();
+        if let Err(alert_desc) = run_sni_callback(interp, self_val, &ctx_val, sni.as_deref()) {
+            outgoing
+                .borrow_mut()
+                .write_bytes(&ssl_engine::fatal_alert_record(alert_desc));
+            return Err(ssl_engine::raise_ssl_error(
+                interp,
+                "SSLError",
+                SSL_ERROR_SSL,
+                "CALLBACK_FAILED",
+                "callback failed",
+            ));
+        }
+        let active_ctx = with_native_state::<SslObjectState, _>(self_val, "SSLObject", |st| {
+            Ok(st.context.clone())
+        })?;
+        let ctx_snap =
+            with_native_state::<SslContextState, _>(&active_ctx, "SSLContext", |c| Ok(c.clone()))?;
+        if !ctx_snap.has_server_credentials() {
+            outgoing
+                .borrow_mut()
+                .write_bytes(&ssl_engine::fatal_alert_record(40));
+            return Err(ssl_engine::no_shared_cipher_error(interp));
+        }
+        let server_cfg = ctx_snap.build_server_config(interp)?;
+        let conn = match ssl_engine::finish_server_accept(interp, accepted, server_cfg) {
+            Ok(c) => c,
+            Err((py_err, alert_bytes)) => {
+                outgoing.borrow_mut().write_bytes(&alert_bytes);
+                return Err(py_err);
+            }
+        };
+        with_native_state_mut::<SslObjectState, _>(self_val, "SSLObject", |st| {
+            st.tls = TlsConnState::ServerActive {
+                conn,
+                client_ciphers,
+            };
+            st.verify_mode = ctx_snap.verify_mode;
+            Ok(())
+        })?;
+    }
+
+    let (active_ctx, reused) =
+        with_native_state_mut::<SslObjectState, _>(self_val, "SSLObject", |st| {
+            let Some(conn) = st.tls.conn_mut() else {
+                return Err(ssl_engine::raise_ssl_error(
+                    interp,
+                    "SSLError",
+                    SSL_ERROR_SSL,
+                    "SSL_ERROR",
+                    "TLS handshake failed",
+                ));
+            };
+            ssl_engine::bio_do_handshake(interp, conn, &st.incoming, &st.outgoing)?;
+            let reused = ssl_engine::session_reused(conn);
+            st.handshake_done = true;
+            let ctx_id =
+                with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
+                    Ok(c.context_id)
+                })
+                .unwrap_or(0);
+            if st.fallback_session.is_none() {
+                let id = if st.server_side {
+                    ssl_engine::random_session_id()
+                } else {
+                    Vec::new()
+                };
+                st.fallback_session = Some(Arc::new(SessionSlot::without_ticket(ctx_id, id)));
+            }
+            Ok((st.context.clone(), reused))
+        })?;
+    record_handshake_complete(&active_ctx, server_side, reused);
+    Ok(())
+}
+
 fn get_sock_handle(interp: &mut Interpreter, sock_val: &Value) -> Result<Value> {
     interp.get_attr(sock_val, "_handle").map_err(|_| {
         PyError::named(
@@ -825,6 +1265,7 @@ struct SslSocketInit<'a> {
     do_handshake_on_connect: bool,
     suppress_ragged_eofs: bool,
     connected: bool,
+    session_val: Option<Value>,
 }
 
 fn instantiate_ssl_socket(interp: &mut Interpreter, init: SslSocketInit<'_>) -> Result<Value> {
@@ -845,31 +1286,62 @@ fn instantiate_ssl_socket(interp: &mut Interpreter, init: SslSocketInit<'_>) -> 
         attrs,
     })));
 
-    let conn = if init.connected {
+    let (tls, seed_session, pending_session) = if init.connected {
         if init.server_side {
-            Some(init.ctx_snapshot.build_server_connection(interp)?)
-        } else {
-            Some(
-                init.ctx_snapshot
-                    .build_client_connection(interp, init.server_hostname.as_deref())?,
+            if let Some(ref sv) = init.session_val {
+                let _ = validate_session_for_conn(init.ctx_snapshot.context_id, true, false, sv)?;
+            }
+            (
+                Some(TlsConnState::ServerAccepting(Box::default())),
+                None,
+                None,
             )
+        } else {
+            let seed = match init.session_val {
+                Some(ref sv) => Some(validate_session_for_conn(
+                    init.ctx_snapshot.context_id,
+                    false,
+                    false,
+                    sv,
+                )?),
+                None => None,
+            };
+            let store = Arc::new(ConnSessionStore::new(
+                init.ctx_snapshot.context_id,
+                seed.as_deref(),
+            ));
+            let conn = init.ctx_snapshot.build_client_connection(
+                interp,
+                init.server_hostname.as_deref(),
+                Arc::clone(&store),
+            )?;
+            (Some(TlsConnState::Client { conn, store }), seed, None)
         }
     } else {
-        None
+        if init.server_side
+            && let Some(ref sv) = init.session_val
+        {
+            let _ = validate_session_for_conn(init.ctx_snapshot.context_id, true, false, sv)?;
+        }
+        (None, None, init.session_val)
     };
 
     set_native_state(
         &inst,
         SslSocketState {
-            conn,
+            tls,
             context: init.context_val,
             server_side: init.server_side,
             server_hostname: init.server_hostname,
             do_handshake_on_connect: init.do_handshake_on_connect,
             suppress_ragged_eofs: init.suppress_ragged_eofs,
             verify_mode: init.ctx_snapshot.verify_mode,
+            handshake_started: false,
             handshake_done: false,
             connected: init.connected,
+            pending_session,
+            seed_session,
+            fallback_session: None,
         },
     )?;
 
@@ -882,27 +1354,48 @@ fn instantiate_ssl_socket(interp: &mut Interpreter, init: SslSocketInit<'_>) -> 
 
 fn ssl_socket_ensure_conn(interp: &mut Interpreter, self_val: &Value) -> Result<()> {
     let needs_conn =
-        with_native_state::<SslSocketState, _>(self_val, "SSLSocket", |st| Ok(st.conn.is_none()))?;
+        with_native_state::<SslSocketState, _>(self_val, "SSLSocket", |st| Ok(st.tls.is_none()))?;
     if !needs_conn {
         return Ok(());
     }
-    let (ctx_val, server_side, hostname) =
+    let (ctx_val, server_side, hostname, pending_session) =
         with_native_state::<SslSocketState, _>(self_val, "SSLSocket", |st| {
             Ok((
                 st.context.clone(),
                 st.server_side,
                 st.server_hostname.clone(),
+                st.pending_session.clone(),
             ))
         })?;
     let ctx_snap =
         with_native_state::<SslContextState, _>(&ctx_val, "SSLContext", |c| Ok(c.clone()))?;
-    let new_conn = if server_side {
-        ctx_snap.build_server_connection(interp)?
+    let (new_tls, seed_session) = if server_side {
+        if let Some(ref sv) = pending_session {
+            let _ = validate_session_for_conn(ctx_snap.context_id, true, false, sv)?;
+        }
+        (TlsConnState::ServerAccepting(Box::default()), None)
     } else {
-        ctx_snap.build_client_connection(interp, hostname.as_deref())?
+        let seed = match pending_session {
+            Some(ref sv) => Some(validate_session_for_conn(
+                ctx_snap.context_id,
+                false,
+                false,
+                sv,
+            )?),
+            None => None,
+        };
+        let store = Arc::new(ConnSessionStore::new(ctx_snap.context_id, seed.as_deref()));
+        let conn = ctx_snap.build_client_connection(
+            interp,
+            hostname.as_deref(),
+            Arc::clone(&store),
+        )?;
+        (TlsConnState::Client { conn, store }, seed)
     };
     with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
-        st.conn = Some(new_conn);
+        st.tls = Some(new_tls);
+        st.seed_session = seed_session;
+        st.pending_session = None;
         st.verify_mode = ctx_snap.verify_mode;
         Ok(())
     })
@@ -917,15 +1410,113 @@ fn ssl_socket_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
         ));
     }
     ssl_socket_ensure_conn(interp, self_val)?;
-    with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
-        let Some(ref mut conn) = st.conn else {
-            return Err(PyError::named("ValueError", "SSLSocket is not connected"));
+
+    let (already_done, first_start, server_side, ctx_val, acceptor_opt) =
+        with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
+            if st.handshake_done {
+                return Ok((true, false, st.server_side, st.context.clone(), None));
+            }
+            let first = !st.handshake_started;
+            st.handshake_started = true;
+            let acc = if matches!(st.tls, Some(TlsConnState::ServerAccepting(_))) {
+                match st.tls.replace(TlsConnState::Failed) {
+                    Some(TlsConnState::ServerAccepting(a)) => Some(a),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Ok((false, first, st.server_side, st.context.clone(), acc))
+        })?;
+    if already_done {
+        return Ok(());
+    }
+    if first_start {
+        record_handshake_start(&ctx_val, server_side);
+    }
+
+    if let Some(mut acceptor) = acceptor_opt {
+        let accepted = match ssl_engine::sock_accept(interp, &mut acceptor, &handle) {
+            Ok(a) => a,
+            Err(acc_err) => {
+                if !acc_err.fatal {
+                    let _ = with_native_state_mut::<SslSocketState, _>(
+                        self_val,
+                        "SSLSocket",
+                        |st| {
+                            st.tls = Some(TlsConnState::ServerAccepting(acceptor));
+                            Ok(())
+                        },
+                    );
+                }
+                return Err(acc_err.error);
+            }
         };
-        ssl_engine::sock_do_handshake(interp, conn, &handle)?;
-        st.handshake_done = true;
-        st.connected = true;
-        Ok(())
-    })
+        let sni = accepted.client_hello().server_name().map(str::to_owned);
+        let client_ciphers = accepted.client_hello().cipher_suites().to_vec();
+        if let Err(alert_desc) = run_sni_callback(interp, self_val, &ctx_val, sni.as_deref()) {
+            ssl_engine::sock_send_raw(&handle, &ssl_engine::fatal_alert_record(alert_desc));
+            return Err(ssl_engine::raise_ssl_error(
+                interp,
+                "SSLError",
+                SSL_ERROR_SSL,
+                "CALLBACK_FAILED",
+                "callback failed",
+            ));
+        }
+        let active_ctx = with_native_state::<SslSocketState, _>(self_val, "SSLSocket", |st| {
+            Ok(st.context.clone())
+        })?;
+        let ctx_snap =
+            with_native_state::<SslContextState, _>(&active_ctx, "SSLContext", |c| Ok(c.clone()))?;
+        if !ctx_snap.has_server_credentials() {
+            ssl_engine::sock_send_raw(&handle, &ssl_engine::fatal_alert_record(40));
+            return Err(ssl_engine::no_shared_cipher_error(interp));
+        }
+        let server_cfg = ctx_snap.build_server_config(interp)?;
+        let conn = match ssl_engine::finish_server_accept(interp, accepted, server_cfg) {
+            Ok(c) => c,
+            Err((py_err, alert_bytes)) => {
+                ssl_engine::sock_send_raw(&handle, &alert_bytes);
+                return Err(py_err);
+            }
+        };
+        with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
+            st.tls = Some(TlsConnState::ServerActive {
+                conn,
+                client_ciphers,
+            });
+            st.verify_mode = ctx_snap.verify_mode;
+            Ok(())
+        })?;
+    }
+
+    let (active_ctx, reused) =
+        with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
+            let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut) else {
+                return Err(PyError::named("ValueError", "SSLSocket is not connected"));
+            };
+            ssl_engine::sock_do_handshake(interp, conn, &handle)?;
+            let reused = ssl_engine::session_reused(conn);
+            st.handshake_done = true;
+            st.connected = true;
+            let ctx_id =
+                with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
+                    Ok(c.context_id)
+                })
+                .unwrap_or(0);
+            if st.fallback_session.is_none() {
+                let id = if st.server_side {
+                    ssl_engine::random_session_id()
+                } else {
+                    Vec::new()
+                };
+                st.fallback_session = Some(Arc::new(SessionSlot::without_ticket(ctx_id, id)));
+            }
+            Ok((st.context.clone(), reused))
+        })?;
+    record_handshake_complete(&active_ctx, server_side, reused);
+    Ok(())
 }
 
 fn ssl_socket_read_impl(
@@ -970,7 +1561,7 @@ fn ssl_socket_read_impl(
 
     let data = with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
         let suppress = st.suppress_ragged_eofs;
-        let Some(ref mut conn) = st.conn else {
+        let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut) else {
             return Err(PyError::named(
                 "ValueError",
                 "Read on closed or unwrapped SSL socket.",
@@ -1000,7 +1591,7 @@ fn ssl_socket_write_impl(interp: &mut Interpreter, self_val: &Value, data: &[u8]
         ssl_socket_do_handshake_impl(interp, self_val)?;
     }
     with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
-        let Some(ref mut conn) = st.conn else {
+        let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut) else {
             return Err(PyError::named(
                 "ValueError",
                 "Write on closed or unwrapped SSL socket.",
@@ -1336,6 +1927,7 @@ pyrust_module! {
     class SSLSession {
         constants {
             "__module__" => Value::string("_ssl"),
+            "__hash__" => Value::none(),
         }
 
         fn __new__(args) -> Result<Value> {
@@ -1346,34 +1938,64 @@ pyrust_module! {
             ))
         }
 
+        fn __eq__(
+            #[state] st: &SslSessionState,
+            other: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            if !has_native_state::<SslSessionState>(other.0) {
+                return Ok(Value::not_implemented());
+            }
+            let eq = with_native_state::<SslSessionState, _>(other.0, "SSLSession", |o| {
+                Ok(Arc::ptr_eq(&st.slot, &o.slot)
+                    || (!st.slot.id.is_empty() && st.slot.id == o.slot.id))
+            })?;
+            Ok(Value::bool_(eq))
+        }
+
+        fn __ne__(
+            #[state] st: &SslSessionState,
+            other: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            if !has_native_state::<SslSessionState>(other.0) {
+                return Ok(Value::not_implemented());
+            }
+            let eq = with_native_state::<SslSessionState, _>(other.0, "SSLSession", |o| {
+                Ok(Arc::ptr_eq(&st.slot, &o.slot)
+                    || (!st.slot.id.is_empty() && st.slot.id == o.slot.id))
+            })?;
+            Ok(Value::bool_(!eq))
+        }
+
         #[getter]
         fn id(#[state] st: &SslSessionState) -> Result<Value> {
             let _ = _interp;
-            Ok(Value::bytes(st.id.clone()))
+            Ok(Value::bytes(st.slot.id.clone()))
         }
 
         #[getter]
         fn time(#[state] st: &SslSessionState) -> Result<Value> {
             let _ = _interp;
-            Ok(Value::int(st.time))
+            Ok(Value::int(st.slot.time))
         }
 
         #[getter]
         fn timeout(#[state] st: &SslSessionState) -> Result<Value> {
             let _ = _interp;
-            Ok(Value::int(st.timeout))
+            Ok(Value::int(st.slot.timeout))
         }
 
         #[getter]
         fn ticket_lifetime_hint(#[state] st: &SslSessionState) -> Result<Value> {
             let _ = _interp;
-            Ok(Value::int(st.ticket_lifetime_hint))
+            Ok(Value::int(st.slot.ticket_lifetime_hint))
         }
 
         #[getter]
         fn has_ticket(#[state] st: &SslSessionState) -> Result<Value> {
             let _ = _interp;
-            Ok(Value::bool_(st.has_ticket))
+            Ok(Value::bool_(st.slot.has_ticket))
         }
     }
 
@@ -1453,14 +2075,13 @@ pyrust_module! {
             ))
         }
 
-        fn do_handshake(#[state_mut] st: &mut SslObjectState) -> Result<Value> {
-            ssl_engine::bio_do_handshake(_interp, &mut st.conn, &st.incoming, &st.outgoing)?;
-            st.handshake_done = true;
+        fn do_handshake(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            ssl_object_do_handshake_impl(_interp, self_val.0)?;
             Ok(Value::none())
         }
 
         fn read(
-            #[state_mut] st: &mut SslObjectState,
+            #[positional_only] self_val: PyValueRef<'_>,
             #[default(1024_i64.into())] len: PyIndex,
             #[default(OptionalArg::Omitted)] buffer: OptValueRef<'_>,
         ) -> Result<Value> {
@@ -1468,9 +2089,9 @@ pyrust_module! {
             if len_i64 < 0 {
                 return Err(PyError::named("ValueError", "size should not be negative"));
             }
-            if !st.handshake_done {
-                ssl_engine::bio_do_handshake(_interp, &mut st.conn, &st.incoming, &st.outgoing)?;
-                st.handshake_done = true;
+            let need_hs = with_state(self_val.0, |st| Ok(!st.handshake_done))?;
+            if need_hs {
+                ssl_object_do_handshake_impl(_interp, self_val.0)?;
             }
             let buf_opt = buffer.as_value().filter(|v| !v.is_none());
             let max_len = if let Some(buf_v) = buf_opt {
@@ -1491,13 +2112,20 @@ pyrust_module! {
                 (len_i64 as usize).min(16 * 1024 * 1024)
             };
 
-            let data = ssl_engine::bio_read(
-                _interp,
-                &mut st.conn,
-                &st.incoming,
-                &st.outgoing,
-                max_len,
-            )?;
+            let data = with_state_mut(self_val.0, |st| {
+                let incoming = Rc::clone(&st.incoming);
+                let outgoing = Rc::clone(&st.outgoing);
+                let Some(conn) = st.tls.conn_mut() else {
+                    return Err(ssl_engine::raise_ssl_error(
+                        _interp,
+                        "SSLError",
+                        SSL_ERROR_SSL,
+                        "SSL_ERROR",
+                        "TLS connection is not active",
+                    ));
+                };
+                ssl_engine::bio_read(_interp, conn, &incoming, &outgoing, max_len)
+            })?;
             if let Some(buf_v) = buf_opt {
                 write_into_py_buffer(buf_v, &data)
             } else {
@@ -1506,29 +2134,45 @@ pyrust_module! {
         }
 
         fn write(
-            #[state_mut] st: &mut SslObjectState,
+            #[positional_only] self_val: PyValueRef<'_>,
             data: PyBytesLike<'_>,
         ) -> Result<Value> {
-            if !st.handshake_done {
-                ssl_engine::bio_do_handshake(_interp, &mut st.conn, &st.incoming, &st.outgoing)?;
-                st.handshake_done = true;
+            let need_hs = with_state(self_val.0, |st| Ok(!st.handshake_done))?;
+            if need_hs {
+                ssl_object_do_handshake_impl(_interp, self_val.0)?;
             }
-            if st.shutdown_sent {
-                return Err(ssl_engine::raise_zero_return(_interp));
-            }
-            let n = ssl_engine::bio_write(_interp, &mut st.conn, &st.outgoing, data.as_bytes())?;
+            let n = with_state_mut(self_val.0, |st| {
+                if st.shutdown_sent {
+                    return Err(ssl_engine::raise_zero_return(_interp));
+                }
+                let outgoing = Rc::clone(&st.outgoing);
+                let Some(conn) = st.tls.conn_mut() else {
+                    return Err(ssl_engine::raise_ssl_error(
+                        _interp,
+                        "SSLError",
+                        SSL_ERROR_SSL,
+                        "SSL_ERROR",
+                        "TLS connection is not active",
+                    ));
+                };
+                ssl_engine::bio_write(_interp, conn, &outgoing, data.as_bytes())
+            })?;
             Ok(Value::int(n as i64))
         }
 
         fn unwrap(#[state_mut] st: &mut SslObjectState) -> Result<Value> {
-            if !st.shutdown_sent {
-                st.conn.send_close_notify();
-                st.shutdown_sent = true;
-            }
-            ssl_engine::flush_tls_to_bio(&mut st.conn, &st.outgoing);
-            // Consume any pending close_notify from incoming if already present.
-            if st.incoming.borrow().pending() > 0 {
-                let _ = ssl_engine::bio_read(_interp, &mut st.conn, &st.incoming, &st.outgoing, 1);
+            let incoming = Rc::clone(&st.incoming);
+            let outgoing = Rc::clone(&st.outgoing);
+            if let Some(conn) = st.tls.conn_mut() {
+                if !st.shutdown_sent {
+                    conn.send_close_notify();
+                    st.shutdown_sent = true;
+                }
+                ssl_engine::flush_tls_to_bio(conn, &outgoing);
+                // Consume any pending close_notify from incoming if already present.
+                if incoming.borrow().pending() > 0 {
+                    let _ = ssl_engine::bio_read(_interp, conn, &incoming, &outgoing, 1);
+                }
             }
             Ok(Value::none())
         }
@@ -1543,7 +2187,11 @@ pyrust_module! {
             if !st.handshake_done {
                 return Ok(Value::none());
             }
-            Ok(format_version_value(&st.conn))
+            Ok(st
+                .tls
+                .conn()
+                .map(format_version_value)
+                .unwrap_or_else(Value::none))
         }
 
         fn cipher(#[state] st: &SslObjectState) -> Result<Value> {
@@ -1551,7 +2199,22 @@ pyrust_module! {
             if !st.handshake_done {
                 return Ok(Value::none());
             }
-            Ok(format_cipher_value(&st.conn))
+            Ok(st
+                .tls
+                .conn()
+                .map(format_cipher_value)
+                .unwrap_or_else(Value::none))
+        }
+
+        fn shared_ciphers(#[state] st: &SslObjectState) -> Result<Value> {
+            let _ = _interp;
+            if !st.server_side || !st.handshake_done {
+                return Ok(Value::none());
+            }
+            let Some(offered) = st.tls.client_ciphers() else {
+                return Ok(Value::none());
+            };
+            format_shared_ciphers(&st.context, offered)
         }
 
         fn compression(#[state] _st: &SslObjectState) -> Result<Value> {
@@ -1564,12 +2227,28 @@ pyrust_module! {
             if !st.handshake_done {
                 return Ok(Value::none());
             }
-            Ok(format_alpn_value(&st.conn))
+            Ok(st
+                .tls
+                .conn()
+                .map(format_alpn_value)
+                .unwrap_or_else(Value::none))
         }
 
         fn selected_npn_protocol(#[state] _st: &SslObjectState) -> Result<Value> {
             let _ = _interp;
             Ok(Value::none())
+        }
+
+        fn get_channel_binding(
+            #[state] st: &SslObjectState,
+            #[default("tls-unique".into())] cb_type: PyStr<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            get_channel_binding_impl(Some(&st.tls), st.handshake_done, &cb_type.0)
+        }
+
+        fn verify_client_post_handshake(#[state] st: &SslObjectState) -> Result<Value> {
+            verify_client_post_handshake_impl(_interp, &st.tls, st.server_side, st.handshake_done)
         }
 
         fn getpeercert(
@@ -1580,12 +2259,22 @@ pyrust_module! {
             if !st.handshake_done {
                 return Err(PyError::named("ValueError", "handshake not done yet"));
             }
-            format_peercert(&st.conn, st.verify_mode, binary_form.0)
+            let Some(conn) = st.tls.conn() else {
+                return Ok(if binary_form.0 {
+                    Value::none()
+                } else {
+                    Value::dict(PyDict::default())
+                });
+            };
+            format_peercert(conn, st.verify_mode, binary_form.0)
         }
 
         fn get_unverified_chain(#[state] st: &SslObjectState) -> Result<Value> {
             let _ = _interp;
-            let certs = ssl_engine::peer_cert_chain_der(&st.conn);
+            let Some(conn) = st.tls.conn() else {
+                return Ok(Value::none());
+            };
+            let certs = ssl_engine::peer_cert_chain_der(conn);
             if certs.is_empty() {
                 return Ok(Value::none());
             }
@@ -1597,8 +2286,64 @@ pyrust_module! {
             if st.verify_mode == CERT_NONE {
                 return Ok(Value::list(Vec::new()));
             }
-            let certs = ssl_engine::peer_cert_chain_der(&st.conn);
+            let Some(conn) = st.tls.conn() else {
+                return Ok(Value::list(Vec::new()));
+            };
+            let certs = ssl_engine::peer_cert_chain_der(conn);
             Ok(Value::list(certs.into_iter().map(Value::bytes).collect()))
+        }
+
+        #[getter]
+        fn session(#[state] st: &SslObjectState) -> Result<Value> {
+            current_session_value(
+                _interp,
+                &st.tls,
+                st.server_side,
+                st.handshake_done,
+                st.seed_session.as_ref(),
+                st.fallback_session.as_ref(),
+            )
+        }
+
+        #[setter("session")]
+        fn set_session(
+            #[positional_only] self_val: PyValueRef<'_>,
+            session: PyValue,
+        ) -> Result<Value> {
+            let (ctx_val, server_side, handshake_done, hostname) =
+                with_state(self_val.0, |st| {
+                    Ok((
+                        st.context.clone(),
+                        st.server_side,
+                        st.handshake_done,
+                        st.server_hostname.clone(),
+                    ))
+                })?;
+            let ctx_snap =
+                with_native_state::<SslContextState, _>(&ctx_val, "SSLContext", |c| Ok(c.clone()))?;
+            let slot = validate_session_for_conn(
+                ctx_snap.context_id,
+                server_side,
+                handshake_done,
+                &session.0,
+            )?;
+            let store = Arc::new(ConnSessionStore::new(ctx_snap.context_id, Some(&slot)));
+            let conn =
+                ctx_snap.build_client_connection(_interp, hostname.as_deref(), Arc::clone(&store))?;
+            with_state_mut(self_val.0, |st| {
+                st.tls = TlsConnState::Client { conn, store };
+                st.seed_session = Some(slot);
+                Ok(())
+            })?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn session_reused(#[state] st: &SslObjectState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(
+                st.handshake_done && st.tls.conn().is_some_and(ssl_engine::session_reused),
+            ))
         }
 
         #[getter]
@@ -1625,13 +2370,15 @@ pyrust_module! {
         #[setter("context")]
         fn set_context(#[state_mut] st: &mut SslObjectState, ctx: PyValue) -> Result<Value> {
             let _ = _interp;
-            if !has_native_state::<SslContextState>(&ctx.0) {
-                return Err(PyError::named(
-                    "TypeError",
-                    "context must be an SSLContext instance",
-                ));
-            }
+            let verify_mode =
+                with_native_state::<SslContextState, _>(&ctx.0, "SSLContext", |c| {
+                    Ok(c.verify_mode)
+                })
+                .map_err(|_| {
+                    PyError::named("TypeError", "context must be an SSLContext instance")
+                })?;
             st.context = ctx.0;
+            st.verify_mode = verify_mode;
             Ok(Value::none())
         }
     }
@@ -1655,6 +2402,7 @@ pyrust_module! {
                 st.connected = true;
                 Ok(st.do_handshake_on_connect)
             })?;
+            ssl_socket_ensure_conn(_interp, self_val.0)?;
             if do_hs {
                 ssl_socket_do_handshake_impl(_interp, self_val.0)?;
             }
@@ -1670,6 +2418,7 @@ pyrust_module! {
                         st.connected = true;
                         Ok(st.do_handshake_on_connect)
                     })?;
+                ssl_socket_ensure_conn(_interp, self_val.0)?;
                 if do_hs {
                     ssl_socket_do_handshake_impl(_interp, self_val.0)?;
                 }
@@ -1714,6 +2463,7 @@ pyrust_module! {
                     do_handshake_on_connect: do_hs,
                     suppress_ragged_eofs: suppress,
                     connected: true,
+                    session_val: None,
                 },
             )?;
             Ok(Value::tuple(vec![peer_ssl, peer_addr]))
@@ -1826,15 +2576,57 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn recvmsg(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: HashMap<String, Value>,
+        ) -> Result<Value> {
+            let cls = _interp.get_attr(self_val.0, "__class__")?;
+            let cls_str = call_pos(_interp, Value::builtin_function("str"), &[cls])?;
+            let cls_repr = cls_str.as_str().unwrap_or("<class 'ssl.SSLSocket'>");
+            Err(PyError::named(
+                "NotImplementedError",
+                format!("recvmsg not allowed on instances of {cls_repr}"),
+            ))
+        }
+
+        fn recvmsg_into(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: HashMap<String, Value>,
+        ) -> Result<Value> {
+            let cls = _interp.get_attr(self_val.0, "__class__")?;
+            let cls_str = call_pos(_interp, Value::builtin_function("str"), &[cls])?;
+            let cls_repr = cls_str.as_str().unwrap_or("<class 'ssl.SSLSocket'>");
+            Err(PyError::named(
+                "NotImplementedError",
+                format!("recvmsg_into not allowed on instances of {cls_repr}"),
+            ))
+        }
+
+        fn sendmsg(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: HashMap<String, Value>,
+        ) -> Result<Value> {
+            let cls = _interp.get_attr(self_val.0, "__class__")?;
+            let cls_str = call_pos(_interp, Value::builtin_function("str"), &[cls])?;
+            let cls_repr = cls_str.as_str().unwrap_or("<class 'ssl.SSLSocket'>");
+            Err(PyError::named(
+                "NotImplementedError",
+                format!("sendmsg not allowed on instances of {cls_repr}"),
+            ))
+        }
+
         fn unwrap(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let handle = get_sock_handle(_interp, self_val.0)?;
             with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
-                if let Some(ref mut conn) = st.conn {
+                if let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut) {
                     conn.send_close_notify();
                     let _ = ssl_engine::sock_flush_tls(_interp, conn, &handle);
                     let _ = ssl_engine::sock_tls_shutdown_read(_interp, conn, &handle);
                 }
-                st.conn = None;
+                st.tls = None;
                 st.handshake_done = false;
                 Ok(())
             })?;
@@ -1852,7 +2644,7 @@ pyrust_module! {
             let how_i64 = how.expect_i64(FN_NAME, "how")?;
             let handle = get_sock_handle(_interp, self_val.0)?;
             with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
-                if let Some(ref mut conn) = st.conn {
+                if let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut) {
                     conn.send_close_notify();
                     let _ = ssl_engine::sock_flush_tls(_interp, conn, &handle);
                 }
@@ -1865,14 +2657,14 @@ pyrust_module! {
         fn _real_close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let handle = get_sock_handle(_interp, self_val.0)?;
             let _ = with_native_state_mut::<SslSocketState, _>(self_val.0, "SSLSocket", |st| {
-                if let Some(ref mut conn) = st.conn
+                if let Some(conn) = st.tls.as_mut().and_then(TlsConnState::conn_mut)
                     && st.handshake_done
                     && !super::_socket::is_closed_handle(&handle)
                 {
                     conn.send_close_notify();
                     let _ = ssl_engine::sock_flush_tls(_interp, conn, &handle);
                 }
-                st.conn = None;
+                st.tls = None;
                 st.handshake_done = false;
                 Ok(())
             });
@@ -1891,8 +2683,9 @@ pyrust_module! {
                 return Ok(Value::none());
             }
             Ok(st
-                .conn
+                .tls
                 .as_ref()
+                .and_then(TlsConnState::conn)
                 .map(format_version_value)
                 .unwrap_or_else(Value::none))
         }
@@ -1903,10 +2696,22 @@ pyrust_module! {
                 return Ok(Value::none());
             }
             Ok(st
-                .conn
+                .tls
                 .as_ref()
+                .and_then(TlsConnState::conn)
                 .map(format_cipher_value)
                 .unwrap_or_else(Value::none))
+        }
+
+        fn shared_ciphers(#[state] st: &SslSocketState) -> Result<Value> {
+            let _ = _interp;
+            if !st.server_side || !st.handshake_done {
+                return Ok(Value::none());
+            }
+            let Some(offered) = st.tls.as_ref().and_then(TlsConnState::client_ciphers) else {
+                return Ok(Value::none());
+            };
+            format_shared_ciphers(&st.context, offered)
         }
 
         fn compression(#[state] _st: &SslSocketState) -> Result<Value> {
@@ -1920,8 +2725,9 @@ pyrust_module! {
                 return Ok(Value::none());
             }
             Ok(st
-                .conn
+                .tls
                 .as_ref()
+                .and_then(TlsConnState::conn)
                 .map(format_alpn_value)
                 .unwrap_or_else(Value::none))
         }
@@ -1929,6 +2735,39 @@ pyrust_module! {
         fn selected_npn_protocol(#[state] _st: &SslSocketState) -> Result<Value> {
             let _ = _interp;
             Ok(Value::none())
+        }
+
+        fn get_channel_binding(
+            #[state] st: &SslSocketState,
+            #[default("tls-unique".into())] cb_type: PyStr<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            get_channel_binding_impl(st.tls.as_ref(), st.handshake_done, &cb_type.0)
+        }
+
+        fn verify_client_post_handshake(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let has_tls = with_state(self_val.0, |st| Ok(st.tls.is_some()))?;
+            if !has_tls {
+                let s = call_pos(
+                    _interp,
+                    Value::builtin_function("str"),
+                    std::slice::from_ref(self_val.0),
+                )?;
+                let repr_s = s.as_str().unwrap_or("<ssl.SSLSocket>");
+                return Err(PyError::named(
+                    "ValueError",
+                    format!("No SSL wrapper around {repr_s}"),
+                ));
+            }
+            with_state(self_val.0, |st| {
+                let Some(ref tls) = st.tls else {
+                    return Err(PyError::named(
+                        "ValueError",
+                        "No SSL wrapper around SSLSocket",
+                    ));
+                };
+                verify_client_post_handshake_impl(_interp, tls, st.server_side, st.handshake_done)
+            })
         }
 
         fn getpeercert(
@@ -1939,7 +2778,7 @@ pyrust_module! {
             if !st.handshake_done {
                 return Err(PyError::named("ValueError", "handshake not done yet"));
             }
-            let Some(ref conn) = st.conn else {
+            let Some(conn) = st.tls.as_ref().and_then(TlsConnState::conn) else {
                 return Ok(if binary_form.0 {
                     Value::none()
                 } else {
@@ -1951,7 +2790,7 @@ pyrust_module! {
 
         fn get_unverified_chain(#[state] st: &SslSocketState) -> Result<Value> {
             let _ = _interp;
-            let Some(ref conn) = st.conn else {
+            let Some(conn) = st.tls.as_ref().and_then(TlsConnState::conn) else {
                 return Ok(Value::none());
             };
             let certs = ssl_engine::peer_cert_chain_der(conn);
@@ -1966,11 +2805,83 @@ pyrust_module! {
             if st.verify_mode == CERT_NONE {
                 return Ok(Value::list(Vec::new()));
             }
-            let Some(ref conn) = st.conn else {
+            let Some(conn) = st.tls.as_ref().and_then(TlsConnState::conn) else {
                 return Ok(Value::list(Vec::new()));
             };
             let certs = ssl_engine::peer_cert_chain_der(conn);
             Ok(Value::list(certs.into_iter().map(Value::bytes).collect()))
+        }
+
+        #[getter]
+        fn session(#[state] st: &SslSocketState) -> Result<Value> {
+            let Some(ref tls) = st.tls else {
+                return Ok(Value::none());
+            };
+            current_session_value(
+                _interp,
+                tls,
+                st.server_side,
+                st.handshake_done,
+                st.seed_session.as_ref(),
+                st.fallback_session.as_ref(),
+            )
+        }
+
+        #[setter("session")]
+        fn set_session(
+            #[positional_only] self_val: PyValueRef<'_>,
+            session: PyValue,
+        ) -> Result<Value> {
+            let (has_tls, ctx_val, server_side, handshake_done, hostname) =
+                with_state(self_val.0, |st| {
+                    Ok((
+                        st.tls.is_some(),
+                        st.context.clone(),
+                        st.server_side,
+                        st.handshake_done,
+                        st.server_hostname.clone(),
+                    ))
+                })?;
+            if !has_tls {
+                with_state_mut(self_val.0, |st| {
+                    st.pending_session = if session.0.is_none() {
+                        None
+                    } else {
+                        Some(session.0)
+                    };
+                    Ok(())
+                })?;
+                return Ok(Value::none());
+            }
+            let ctx_snap =
+                with_native_state::<SslContextState, _>(&ctx_val, "SSLContext", |c| Ok(c.clone()))?;
+            let slot = validate_session_for_conn(
+                ctx_snap.context_id,
+                server_side,
+                handshake_done,
+                &session.0,
+            )?;
+            let store = Arc::new(ConnSessionStore::new(ctx_snap.context_id, Some(&slot)));
+            let conn =
+                ctx_snap.build_client_connection(_interp, hostname.as_deref(), Arc::clone(&store))?;
+            with_state_mut(self_val.0, |st| {
+                st.tls = Some(TlsConnState::Client { conn, store });
+                st.seed_session = Some(slot);
+                st.pending_session = None;
+                Ok(())
+            })?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn session_reused(#[state] st: &SslSocketState) -> Result<Value> {
+            let _ = _interp;
+            let Some(ref tls) = st.tls else {
+                return Ok(Value::none());
+            };
+            Ok(Value::bool_(
+                st.handshake_done && tls.conn().is_some_and(ssl_engine::session_reused),
+            ))
         }
 
         #[getter]
@@ -1997,13 +2908,15 @@ pyrust_module! {
         #[setter("context")]
         fn set_context(#[state_mut] st: &mut SslSocketState, ctx: PyValue) -> Result<Value> {
             let _ = _interp;
-            if !has_native_state::<SslContextState>(&ctx.0) {
-                return Err(PyError::named(
-                    "TypeError",
-                    "context must be an SSLContext instance",
-                ));
-            }
+            let verify_mode =
+                with_native_state::<SslContextState, _>(&ctx.0, "SSLContext", |c| {
+                    Ok(c.verify_mode)
+                })
+                .map_err(|_| {
+                    PyError::named("TypeError", "context must be an SSLContext instance")
+                })?;
             st.context = ctx.0;
+            st.verify_mode = verify_mode;
             Ok(Value::none())
         }
     }
@@ -2183,6 +3096,132 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        #[getter]
+        fn security_level(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::int(st.security_level))
+        }
+
+        #[getter]
+        fn num_tickets(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::int(st.num_tickets))
+        }
+
+        #[setter("num_tickets")]
+        fn set_num_tickets(
+            #[state_mut] st: &mut SslContextState,
+            val: PyIndex,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let v = val.expect_i64(FN_NAME, "num_tickets")?;
+            if v < 0 {
+                return Err(PyError::named("ValueError", "value must be non-negative"));
+            }
+            if st.protocol != PROTOCOL_TLS_SERVER {
+                return Err(PyError::named(
+                    "ValueError",
+                    "SSLContext is not a server context.",
+                ));
+            }
+            st.num_tickets = v;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn hostname_checks_common_name(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(st.hostname_checks_common_name))
+        }
+
+        #[setter("hostname_checks_common_name")]
+        fn set_hostname_checks_common_name(
+            #[state_mut] st: &mut SslContextState,
+            val: PyValueRef<'_>,
+        ) -> Result<Value> {
+            st.hostname_checks_common_name = _interp.truthy_value(val.0)?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn keylog_filename(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.keylog_filename.clone().unwrap_or_else(Value::none))
+        }
+
+        #[setter("keylog_filename")]
+        fn set_keylog_filename(
+            #[state_mut] st: &mut SslContextState,
+            val: PyValue,
+        ) -> Result<Value> {
+            if val.0.is_none() {
+                st.keylog_filename = None;
+                st.keylog = None;
+                return Ok(Value::none());
+            }
+            let (path, display_name, stored) =
+                extract_crt_fopen_path(_interp, &val.0, FN_NAME, "keylog_filename")?;
+            let sink = KeyLogSink::open(&path)
+                .map_err(|e| ssl_engine::crt_io_error(&e, &display_name))?;
+            st.keylog_filename = Some(stored);
+            st.keylog = Some(Arc::new(sink));
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn sni_callback(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.sni_callback.clone().unwrap_or_else(Value::none))
+        }
+
+        #[setter("sni_callback")]
+        fn set_sni_callback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            let proto = with_state(self_val.0, |st| Ok(st.protocol))?;
+            if proto == PROTOCOL_TLS_CLIENT {
+                return Err(PyError::named(
+                    "ValueError",
+                    "sni_callback cannot be set on TLS_CLIENT context",
+                ));
+            }
+            if val.0.is_none() {
+                with_state_mut(self_val.0, |st| {
+                    st.sni_callback = None;
+                    Ok(())
+                })?;
+                return Ok(Value::none());
+            }
+            if !is_py_callable(_interp, &val.0)? {
+                return Err(PyError::named("TypeError", "not a callable object"));
+            }
+            with_state_mut(self_val.0, |st| {
+                st.sni_callback = Some(val.0);
+                Ok(())
+            })?;
+            Ok(Value::none())
+        }
+
+        fn set_servername_callback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            server_name_callback: PyValue,
+        ) -> Result<Value> {
+            if server_name_callback.0.is_none() {
+                _interp.assign_attr(self_val.0.clone(), "sni_callback", Value::none())?;
+            } else {
+                if !is_py_callable(_interp, &server_name_callback.0)? {
+                    return Err(PyError::named("TypeError", "not a callable object"));
+                }
+                _interp.assign_attr(
+                    self_val.0.clone(),
+                    "sni_callback",
+                    server_name_callback.0,
+                )?;
+            }
+            Ok(Value::none())
+        }
+
         fn load_cert_chain(
             #[state_mut] st: &mut SslContextState,
             certfile: PyPath,
@@ -2310,12 +3349,68 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn set_npn_protocols(
+            #[positional_only] self_val: PyValueRef<'_>,
+            npn_protocols: PyValue,
+        ) -> Result<Value> {
+            if let Ok(warnings_mod) = _interp.load_module("warnings")
+                && let Ok(warn_fn) = _interp.get_attr(&warnings_mod, "warn")
+            {
+                let dep_warn = _interp
+                    .load_module("builtins")
+                    .and_then(|b| _interp.get_attr(&b, "DeprecationWarning"))
+                    .unwrap_or_else(|_| Value::none());
+                let _ = _interp.call_function_expanded(
+                    warn_fn,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::string("ssl NPN is deprecated, use ALPN instead"),
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: dep_warn,
+                        },
+                        ExpandedCallArg {
+                            name: Some("stacklevel".to_string()),
+                            value: Value::int(2),
+                        },
+                    ],
+                );
+            }
+            let items = _interp.collect_iterable(&npn_protocols.0)?;
+            let mut protos: Vec<u8> = Vec::new();
+            for item in items {
+                let encoded = call_pos(
+                    _interp,
+                    Value::builtin_function("bytes"),
+                    &[item, Value::string("ascii")],
+                )?;
+                let bl =
+                    PyBytesLike::try_from_value_with_interp(_interp, &encoded, FN_NAME, "protocol")?;
+                let raw = bl.as_bytes();
+                if raw.is_empty() || raw.len() > 255 {
+                    return Err(ssl_engine::raise_ssl_error(
+                        _interp,
+                        "SSLError",
+                        SSL_ERROR_SSL,
+                        "",
+                        "NPN protocols must be 1 to 255 in length",
+                    ));
+                }
+                protos.push(raw.len() as u8);
+                protos.extend_from_slice(raw);
+            }
+            let setter = _interp.get_attr(self_val.0, "_set_npn_protocols")?;
+            call_pos(_interp, setter, &[Value::bytes(protos)])?;
+            Ok(Value::none())
+        }
+
         fn set_ciphers(
             #[state_mut] st: &mut SslContextState,
             cipherlist: PyStr<'_>,
         ) -> Result<Value> {
-            let trimmed = cipherlist.0.trim();
-            if trimmed.is_empty() {
+            if !st.apply_cipher_string(&cipherlist.0) {
                 return Err(ssl_engine::raise_ssl_error(
                     _interp,
                     "SSLError",
@@ -2324,8 +3419,104 @@ pyrust_module! {
                     "No cipher can be selected.",
                 ));
             }
-            st.cipher_list = Some(trimmed.to_string());
             Ok(Value::none())
+        }
+
+        fn get_ciphers(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            let ciphers = st.enabled_ciphers();
+            let mut out = Vec::with_capacity(ciphers.len());
+            for c in ciphers {
+                let mut d = PyDict::default();
+                d.insert(PyKey::str_from("id"), Value::int(c.id));
+                d.insert(PyKey::str_from("name"), Value::string(c.name));
+                d.insert(PyKey::str_from("protocol"), Value::string(c.protocol));
+                d.insert(
+                    PyKey::str_from("description"),
+                    Value::string(c.description()),
+                );
+                d.insert(PyKey::str_from("strength_bits"), Value::int(c.bits));
+                d.insert(PyKey::str_from("alg_bits"), Value::int(c.bits));
+                d.insert(PyKey::str_from("aead"), Value::bool_(true));
+                d.insert(PyKey::str_from("symmetric"), Value::string(c.symmetric));
+                d.insert(PyKey::str_from("digest"), Value::none());
+                d.insert(PyKey::str_from("kea"), Value::string(c.kea));
+                d.insert(PyKey::str_from("auth"), Value::string(c.auth));
+                out.push(Value::dict(d));
+            }
+            Ok(Value::list(out))
+        }
+
+        fn set_ecdh_curve(
+            #[state_mut] st: &mut SslContextState,
+            name: PyPath,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let name_str = name.as_path().to_string_lossy();
+            match ssl_engine::ecdh_curve_group(name_str.as_bytes()) {
+                Some(group_opt) => {
+                    st.ecdh_group = group_opt;
+                    Ok(Value::none())
+                }
+                None => Err(PyError::named(
+                    "ValueError",
+                    format!("unknown elliptic curve name '{name_str}'"),
+                )),
+            }
+        }
+
+        fn load_dh_params(#[state] _st: &SslContextState, path: PyValue) -> Result<Value> {
+            let (path_buf, display, _) =
+                extract_crt_fopen_path(_interp, &path.0, FN_NAME, "path")?;
+            let data =
+                std::fs::read(&path_buf).map_err(|e| ssl_engine::crt_io_error(&e, &display))?;
+            match ssl_engine::validate_dh_params_pem(&data) {
+                Ok(()) => Ok(Value::none()),
+                Err(DhParamsError::NoStartLine) => Err(ssl_engine::raise_ssl_error_in_library(
+                    _interp,
+                    108,
+                    Some("PEM"),
+                    Some("NO_START_LINE"),
+                    "no start line",
+                )),
+                Err(DhParamsError::BadEndLine) => Err(ssl_engine::raise_ssl_error_in_library(
+                    _interp,
+                    102,
+                    Some("PEM"),
+                    Some("BAD_END_LINE"),
+                    "bad end line",
+                )),
+                Err(DhParamsError::BadBase64) => Err(ssl_engine::raise_ssl_error_in_library(
+                    _interp,
+                    100,
+                    Some("PEM"),
+                    Some("BAD_BASE64_DECODE"),
+                    "bad base64 decode",
+                )),
+                Err(DhParamsError::Asn1) => Err(ssl_engine::raise_ssl_error_in_library(
+                    _interp,
+                    524301,
+                    Some("PEM"),
+                    None,
+                    "ASN1 lib",
+                )),
+                Err(DhParamsError::Empty) => Err(ssl_engine::raise_ssl_error_in_library(
+                    _interp,
+                    0,
+                    None,
+                    None,
+                    "unknown error",
+                )),
+            }
+        }
+
+        fn session_stats(#[state] st: &SslContextState) -> Result<Value> {
+            let _ = _interp;
+            let mut d = PyDict::default();
+            for (k, v) in st.session_stats_items() {
+                d.insert(PyKey::str_from(k), Value::int(v));
+            }
+            Ok(Value::dict(d))
         }
 
         fn get_ca_certs(
@@ -2370,7 +3561,7 @@ pyrust_module! {
             outgoing: PyValue,
             #[default(false.into())] server_side: PyBool,
             #[default(OptionalArg::Omitted)] server_hostname: OptValueRef<'_>,
-            #[default(OptionalArg::Omitted)] _session: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] session: OptValueRef<'_>,
         ) -> Result<Value> {
             if !has_native_state::<MemoryBioState>(&incoming.0) {
                 return Err(PyError::named(
@@ -2401,10 +3592,32 @@ pyrust_module! {
                 })?;
 
             let ctx_snap = with_state(self_val.0, |c| Ok(c.clone()))?;
-            let conn = if server_side.0 {
-                ctx_snap.build_server_connection(_interp)?
+            let session_opt = session.as_value().filter(|v| !v.is_none());
+            let (tls, seed_session) = if server_side.0 {
+                if let Some(sv) = session_opt {
+                    let _ = validate_session_for_conn(ctx_snap.context_id, true, false, sv)?;
+                }
+                (TlsConnState::ServerAccepting(Box::default()), None)
             } else {
-                ctx_snap.build_client_connection(_interp, hostname.as_deref())?
+                let seed = match session_opt {
+                    Some(sv) => Some(validate_session_for_conn(
+                        ctx_snap.context_id,
+                        false,
+                        false,
+                        sv,
+                    )?),
+                    None => None,
+                };
+                let store = Arc::new(ConnSessionStore::new(
+                    ctx_snap.context_id,
+                    seed.as_deref(),
+                ));
+                let conn = ctx_snap.build_client_connection(
+                    _interp,
+                    hostname.as_deref(),
+                    Arc::clone(&store),
+                )?;
+                (TlsConnState::Client { conn, store }, seed)
             };
 
             let cls_val = ssl_mod_attr(_interp, "SSLObject")?;
@@ -2418,15 +3631,18 @@ pyrust_module! {
             set_native_state(
                 &inst,
                 SslObjectState {
-                    conn,
+                    tls,
                     incoming: inc_rc,
                     outgoing: out_rc,
                     context: self_val.0.clone(),
                     server_side: server_side.0,
                     server_hostname: hostname,
                     verify_mode: ctx_snap.verify_mode,
+                    handshake_started: false,
                     handshake_done: false,
                     shutdown_sent: false,
+                    seed_session,
+                    fallback_session: None,
                 },
             )?;
             Ok(inst)
@@ -2439,7 +3655,7 @@ pyrust_module! {
             #[default(true.into())] do_handshake_on_connect: PyBool,
             #[default(true.into())] suppress_ragged_eofs: PyBool,
             #[default(OptionalArg::Omitted)] server_hostname: OptValueRef<'_>,
-            #[default(OptionalArg::Omitted)] _session: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] session: OptValueRef<'_>,
         ) -> Result<Value> {
             let hostname = parse_optional_hostname(server_hostname)?;
             if server_side.0 && hostname.is_some() {
@@ -2455,13 +3671,19 @@ pyrust_module! {
             let sock_type = _interp.get_attr(&sock.0, "_type")?;
             let proto = _interp.get_attr(&sock.0, "_proto")?;
 
-            // Validate hostname requirement before detaching the socket.
+            // Validate hostname and session requirements before detaching the socket.
             let ctx_snap = with_state(self_val.0, |c| Ok(c.clone()))?;
             if !server_side.0 && ctx_snap.check_hostname && hostname.is_none() {
                 return Err(PyError::named(
                     "ValueError",
                     "check_hostname requires server_hostname",
                 ));
+            }
+            let session_val = session.as_value().filter(|v| !v.is_none()).cloned();
+            if let Some(ref sv) = session_val
+                && (connected || server_side.0)
+            {
+                let _ = validate_session_for_conn(ctx_snap.context_id, server_side.0, false, sv)?;
             }
 
             let owned_handle = super::_socket::detach_socket_handle(&raw_handle)?;
@@ -2481,6 +3703,7 @@ pyrust_module! {
                     do_handshake_on_connect: do_handshake_on_connect.0,
                     suppress_ragged_eofs: suppress_ragged_eofs.0,
                     connected,
+                    session_val,
                 },
             )
         }
@@ -2533,6 +3756,21 @@ pyrust_module! {
         } else if purpose_nid == PURPOSE_SERVER_AUTH_NID {
             let load_def = _interp.get_attr(&ctx, "load_default_certs")?;
             call_pos(_interp, load_def, &[purpose_val])?;
+        }
+        let ignore_env = _interp
+            .load_module("sys")
+            .and_then(|s| _interp.get_attr(&s, "flags"))
+            .and_then(|f| _interp.get_attr(&f, "ignore_environment"))
+            .and_then(|v| _interp.truthy_value(&v))
+            .unwrap_or(false);
+        if !ignore_env
+            && let Ok(os_mod) = _interp.load_module("os")
+            && let Ok(environ) = _interp.get_attr(&os_mod, "environ")
+            && let Ok(get_fn) = _interp.get_attr(&environ, "get")
+            && let Ok(kl_val) = call_pos(_interp, get_fn, &[Value::string("SSLKEYLOGFILE")])
+            && _interp.truthy_value(&kl_val).unwrap_or(false)
+        {
+            _interp.assign_attr(ctx.clone(), "keylog_filename", kl_val)?;
         }
         Ok(ctx)
     }

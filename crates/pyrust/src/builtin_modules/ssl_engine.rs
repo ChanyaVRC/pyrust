@@ -7,21 +7,31 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{
+    ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+    WebPkiServerVerifier,
+};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{
+    Accepted, Acceptor, ProducesTickets, ServerSessionMemoryCache, WebPkiClientVerifier,
+};
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct,
-    ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct, KeyLog,
+    NamedGroup, PeerIncompatible, ProtocolVersion, RootCertStore, ServerConfig, SignatureScheme,
     SupportedCipherSuite, SupportedProtocolVersion,
 };
 use x509_parser::extensions::{GeneralName, ParsedExtension};
@@ -97,12 +107,6 @@ pub(crate) const SSL_ERROR_INVALID_ERROR_CODE: i64 = 10;
 pub(crate) const OPENSSL_VERSION_STR: &str = "rustls 0.23 (pure-Rust TLS, OpenSSL 3.0 compatible)";
 pub(crate) const OPENSSL_VERSION_NUMBER_VAL: i64 = 0x3000_0000;
 
-// ── Crypto provider ──────────────────────────────────────────────────────────
-
-pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_rustcrypto::provider())
-}
-
 // ── Shared native states ─────────────────────────────────────────────────────
 
 pub(crate) struct MemoryBioInner {
@@ -150,6 +154,23 @@ pub(crate) struct MemoryBioState {
     pub(crate) inner: Rc<RefCell<MemoryBioInner>>,
 }
 
+/// Per-context handshake counters behind `SSLContext.session_stats()`
+/// (OpenSSL's `SSL_CTX_sess_*` statistics).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionStats {
+    pub(crate) connect: i64,
+    pub(crate) connect_good: i64,
+    pub(crate) accept: i64,
+    pub(crate) accept_good: i64,
+    pub(crate) hits: i64,
+}
+
+/// Source of the identities that tie an `SSLSession` to the context it came
+/// from (CPython compares the underlying `SSL_CTX` pointers).
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+type ClientConfigCache = Rc<RefCell<Option<(u64, Arc<ClientConfig>)>>>;
+
 #[derive(Clone)]
 pub(crate) struct SslContextState {
     pub(crate) protocol: i64,
@@ -160,7 +181,13 @@ pub(crate) struct SslContextState {
     pub(crate) options: i64,
     pub(crate) verify_flags: i64,
     pub(crate) alpn_protocols: Vec<Vec<u8>>,
-    pub(crate) cipher_list: Option<String>,
+    /// Enabled TLS 1.2 suites, as indices into [`TLS12_CIPHERS`] in
+    /// preference order (the result of the last `set_ciphers()`).
+    pub(crate) tls12_ciphers: Vec<usize>,
+    /// OpenSSL security level (`@SECLEVEL=N`, default 2).
+    pub(crate) security_level: i64,
+    /// Key-exchange group pinned by `set_ecdh_curve()` (when rustls has it).
+    pub(crate) ecdh_group: Option<NamedGroup>,
     pub(crate) cert_chain: Vec<CertificateDer<'static>>,
     pub(crate) private_key: Option<Vec<u8>>,
     pub(crate) private_key_kind: Option<PrivateKeyKind>,
@@ -169,6 +196,27 @@ pub(crate) struct SslContextState {
     /// `SSLContext.post_handshake_auth` (TLS 1.3 post-handshake client
     /// authentication); recorded only, as rustls has no PHA.
     pub(crate) post_handshake_auth: bool,
+    /// `SSLContext.hostname_checks_common_name`; recorded only, as webpki
+    /// never matches the subject common name.
+    pub(crate) hostname_checks_common_name: bool,
+    /// `SSLContext.num_tickets`: TLS 1.3 tickets a server sends.
+    pub(crate) num_tickets: i64,
+    /// `SSLContext.keylog_filename` as given, and the sink writing to it.
+    pub(crate) keylog_filename: Option<Value>,
+    pub(crate) keylog: Option<Arc<KeyLogSink>>,
+    /// `SSLContext.sni_callback`.
+    pub(crate) sni_callback: Option<Value>,
+    pub(crate) context_id: u64,
+    /// Shared by every snapshot of one context: handshakes started from a
+    /// snapshot still count toward the context's `session_stats()`.
+    pub(crate) stats: Rc<RefCell<SessionStats>>,
+    /// Server-side session tickets and session-ID cache shared by all
+    /// connections of the context, so later handshakes can resume.
+    pub(crate) ticketer: Arc<TicketStore>,
+    pub(crate) server_sessions: Arc<ServerSessionMemoryCache>,
+    /// Client configuration reused while the context's settings stay the
+    /// same: rustls only resumes a session under the same verifier object.
+    client_config_cache: ClientConfigCache,
 }
 
 #[derive(Clone, Copy)]
@@ -219,14 +267,78 @@ impl SslContextState {
             options: OP_ALL | OP_NO_SSLV2 | OP_NO_SSLV3 | OP_NO_COMPRESSION,
             verify_flags: VERIFY_X509_STRICT | VERIFY_X509_TRUSTED_FIRST,
             alpn_protocols: Vec::new(),
-            cipher_list: None,
+            tls12_ciphers: evaluate_cipher_string(DEFAULT_CIPHER_STRING)
+                .map(|(ciphers, _)| ciphers)
+                .unwrap_or_default(),
+            security_level: 2,
+            ecdh_group: None,
             cert_chain: Vec::new(),
             private_key: None,
             private_key_kind: None,
             use_webpki_roots: false,
             ca_certs: Vec::new(),
             post_handshake_auth: false,
+            hostname_checks_common_name: true,
+            num_tickets: 2,
+            keylog_filename: None,
+            keylog: None,
+            sni_callback: None,
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stats: Rc::new(RefCell::new(SessionStats::default())),
+            ticketer: Arc::new(TicketStore::new(true)),
+            server_sessions: ServerSessionMemoryCache::new(256),
+            client_config_cache: Rc::new(RefCell::new(None)),
         })
+    }
+
+    /// The rustls provider for this context: CPython's TLS 1.3 suites, the
+    /// `set_ciphers()` TLS 1.2 selection, and the `set_ecdh_curve()` group.
+    pub(crate) fn build_crypto_provider(&self) -> Arc<CryptoProvider> {
+        let base = rustls_rustcrypto::provider();
+        let mut cipher_suites: Vec<SupportedCipherSuite> =
+            TLS13_CIPHERS.iter().map(|c| c.suite).collect();
+        cipher_suites.extend(self.tls12_ciphers.iter().map(|&i| TLS12_CIPHERS[i].suite));
+        let mut kx_groups = base.kx_groups.clone();
+        if let Some(group) = self.ecdh_group {
+            let pinned: Vec<_> = kx_groups
+                .iter()
+                .copied()
+                .filter(|kx| kx.name() == group)
+                .collect();
+            if !pinned.is_empty() {
+                kx_groups = pinned;
+            }
+        }
+        Arc::new(CryptoProvider {
+            cipher_suites,
+            kx_groups,
+            ..base
+        })
+    }
+
+    /// Settings that shape a client configuration: a change rebuilds it.
+    fn client_config_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        (
+            self.verify_mode,
+            self.check_hostname,
+            self.minimum_version,
+            self.maximum_version,
+            self.options & (OP_NO_TLSV1_2 | OP_NO_TLSV1_3),
+            &self.tls12_ciphers,
+            self.ecdh_group.map(u16::from),
+            self.use_webpki_roots,
+        )
+            .hash(&mut h);
+        for cert in self.ca_certs.iter().chain(&self.cert_chain) {
+            cert.as_ref().hash(&mut h);
+        }
+        self.private_key.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn has_server_credentials(&self) -> bool {
+        !self.cert_chain.is_empty() && self.private_key.is_some()
     }
 
     pub(crate) fn clone_private_key(&self) -> Option<PrivateKeyDer<'static>> {
@@ -311,19 +423,21 @@ impl SslContextState {
         }
     }
 
-    pub(crate) fn build_client_connection(
-        &self,
-        interp: &mut Interpreter,
-        server_hostname: Option<&str>,
-    ) -> Result<Connection> {
-        if self.check_hostname && server_hostname.is_none() {
-            return Err(PyError::named(
-                "ValueError",
-                "check_hostname requires server_hostname",
-            ));
+    /// The client configuration shared by every connection of this context
+    /// while its settings stay unchanged (see `client_config_cache`).
+    fn base_client_config(&self, interp: &mut Interpreter) -> Result<Arc<ClientConfig>> {
+        let fingerprint = self.client_config_fingerprint();
+        let cached = self
+            .client_config_cache
+            .borrow()
+            .as_ref()
+            .filter(|(fp, _)| *fp == fingerprint)
+            .map(|(_, cfg)| Arc::clone(cfg));
+        if let Some(cfg) = cached {
+            return Ok(cfg);
         }
 
-        let provider = crypto_provider();
+        let provider = self.build_crypto_provider();
         let versions = self.enabled_protocol_versions(interp)?;
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&versions)
@@ -372,7 +486,7 @@ impl SslContextState {
             }
         };
 
-        let mut config = if !self.cert_chain.is_empty()
+        let config = if !self.cert_chain.is_empty()
             && let Some(key) = self.clone_private_key()
         {
             builder
@@ -381,12 +495,37 @@ impl SslContextState {
         } else {
             builder.with_no_client_auth()
         };
+        let config = Arc::new(config);
+        *self.client_config_cache.borrow_mut() = Some((fingerprint, Arc::clone(&config)));
+        Ok(config)
+    }
 
+    /// A client connection whose sessions (offered and received) go through
+    /// `store`.
+    pub(crate) fn build_client_connection(
+        &self,
+        interp: &mut Interpreter,
+        server_hostname: Option<&str>,
+        store: Arc<ConnSessionStore>,
+    ) -> Result<Connection> {
+        if self.check_hostname && server_hostname.is_none() {
+            return Err(PyError::named(
+                "ValueError",
+                "check_hostname requires server_hostname",
+            ));
+        }
+
+        let base_cfg = self.base_client_config(interp)?;
+        let mut config = (*base_cfg).clone();
+        config.resumption = Resumption::store(store);
         if !self.alpn_protocols.is_empty() {
             config.alpn_protocols = self.alpn_protocols.clone();
         }
         // Enable SNI only when server_hostname was explicitly provided as a DNS name.
         config.enable_sni = server_hostname.is_some();
+        if let Some(sink) = &self.keylog {
+            config.key_log = Arc::clone(sink) as Arc<dyn KeyLog>;
+        }
 
         let server_name: ServerName<'static> = match server_hostname {
             Some(host) => ServerName::try_from(host.to_string()).map_err(|_| {
@@ -400,27 +539,20 @@ impl SslContextState {
         Ok(Connection::Client(conn))
     }
 
-    pub(crate) fn build_server_connection(&self, interp: &mut Interpreter) -> Result<Connection> {
+    /// The server configuration a connection accepted under this context
+    /// uses. Callers check [`Self::has_server_credentials`] first.
+    pub(crate) fn build_server_config(
+        &self,
+        interp: &mut Interpreter,
+    ) -> Result<Arc<ServerConfig>> {
         let Some(key) = self.clone_private_key() else {
-            return Err(raise_ssl_error(
-                interp,
-                "SSLError",
-                SSL_ERROR_SSL,
-                "NO_CERTIFICATE_OR_PRIVATE_KEY",
-                "server SSLContext requires load_cert_chain() before wrapping a socket",
-            ));
+            return Err(no_shared_cipher_error(interp));
         };
         if self.cert_chain.is_empty() {
-            return Err(raise_ssl_error(
-                interp,
-                "SSLError",
-                SSL_ERROR_SSL,
-                "NO_CERTIFICATE_OR_PRIVATE_KEY",
-                "server SSLContext requires a certificate chain",
-            ));
+            return Err(no_shared_cipher_error(interp));
         }
 
-        let provider = crypto_provider();
+        let provider = self.build_crypto_provider();
         let versions = self.enabled_protocol_versions(interp)?;
         let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&versions)
@@ -469,10 +601,75 @@ impl SslContextState {
         if !self.alpn_protocols.is_empty() {
             config.alpn_protocols = self.alpn_protocols.clone();
         }
+        config.session_storage = Arc::clone(&self.server_sessions) as _;
+        config.ticketer = if self.options & OP_NO_TICKET != 0 {
+            Arc::new(TicketStore::new(false))
+        } else {
+            Arc::clone(&self.ticketer) as _
+        };
+        config.send_tls13_tickets = usize::try_from(self.num_tickets).unwrap_or(0);
+        config.ignore_client_order = self.options & OP_CIPHER_SERVER_PREFERENCE != 0;
+        if let Some(sink) = &self.keylog {
+            config.key_log = Arc::clone(sink) as Arc<dyn KeyLog>;
+        }
+        Ok(Arc::new(config))
+    }
 
-        let conn =
-            ServerConnection::new(Arc::new(config)).map_err(|e| rustls_err_to_py(interp, &e))?;
-        Ok(Connection::Server(conn))
+    /// The `SSLContext.session_stats()` counters (CPython key order).
+    pub(crate) fn session_stats_items(&self) -> [(&'static str, i64); 11] {
+        let s = *self.stats.borrow();
+        [
+            ("number", 0),
+            ("connect", s.connect),
+            ("connect_good", s.connect_good),
+            ("connect_renegotiate", 0),
+            ("accept", s.accept),
+            ("accept_good", s.accept_good),
+            ("accept_renegotiate", 0),
+            ("hits", s.hits),
+            ("misses", 0),
+            ("timeouts", 0),
+            ("cache_full", 0),
+        ]
+    }
+
+    /// `(name, protocol, bits)` for the server's suites the client offered,
+    /// in the server's preference order (CPython's `shared_ciphers()`).
+    pub(crate) fn shared_ciphers(
+        &self,
+        offered: &[rustls::CipherSuite],
+    ) -> Vec<(&'static str, &'static str, i64)> {
+        TLS13_CIPHERS
+            .iter()
+            .chain(self.tls12_ciphers.iter().map(|&i| &TLS12_CIPHERS[i]))
+            .filter(|c| offered.contains(&c.suite.suite()))
+            .map(|c| (c.name, c.protocol, c.bits))
+            .collect()
+    }
+
+    /// Every enabled suite, TLS 1.3 first (CPython's `get_ciphers()` order).
+    pub(crate) fn enabled_ciphers(&self) -> Vec<&'static CipherInfo> {
+        TLS13_CIPHERS
+            .iter()
+            .chain(self.tls12_ciphers.iter().map(|&i| &TLS12_CIPHERS[i]))
+            .collect()
+    }
+
+    /// Parses and applies an OpenSSL cipher string (including `@SECLEVEL=N`).
+    /// Returns `false` when no cipher can be selected or an invalid `@SECLEVEL`
+    /// is specified.
+    pub(crate) fn apply_cipher_string(&mut self, spec: &str) -> bool {
+        let Some((active, seclevel)) = evaluate_cipher_string(spec) else {
+            return false;
+        };
+        if let Some(level) = seclevel {
+            self.security_level = level;
+        }
+        if active.is_empty() {
+            return false;
+        }
+        self.tls12_ciphers = active;
+        true
     }
 }
 
@@ -650,6 +847,42 @@ pub(crate) fn raise_ssl_error(
     } else {
         format!("[SSL: {reason}] {msg}")
     };
+    let reason = (!reason.is_empty()).then_some(reason);
+    build_ssl_error(
+        interp,
+        class_name,
+        errno_val,
+        &full_msg,
+        Some("SSL"),
+        reason,
+    )
+}
+
+/// An `SSLError` from another OpenSSL library (CPython's
+/// `fill_and_set_sslerror`): `[LIB: REASON] msg`, `[LIB] msg` or `msg`.
+pub(crate) fn raise_ssl_error_in_library(
+    interp: &mut Interpreter,
+    errno_val: i64,
+    library: Option<&str>,
+    reason: Option<&str>,
+    msg: &str,
+) -> PyError {
+    let full_msg = match (library, reason) {
+        (Some(lib), Some(reason)) => format!("[{lib}: {reason}] {msg}"),
+        (Some(lib), None) => format!("[{lib}] {msg}"),
+        _ => msg.to_string(),
+    };
+    build_ssl_error(interp, "SSLError", errno_val, &full_msg, library, reason)
+}
+
+fn build_ssl_error(
+    interp: &mut Interpreter,
+    class_name: &str,
+    errno_val: i64,
+    full_msg: &str,
+    library: Option<&str>,
+    reason: Option<&str>,
+) -> PyError {
     let Ok(ssl_mod) = interp.load_module("ssl") else {
         return PyError::named("OSError", full_msg);
     };
@@ -663,21 +896,21 @@ pub(crate) fn raise_ssl_error(
         },
         ExpandedCallArg {
             name: None,
-            value: Value::string(&full_msg),
+            value: Value::string(full_msg),
         },
     ];
     let Ok(inst) = interp.call_function_expanded(cls, &args) else {
         return PyError::named("OSError", full_msg);
     };
-    let _ = interp.assign_attr(inst.clone(), "library", Value::string("SSL"));
+    let _ = interp.assign_attr(
+        inst.clone(),
+        "library",
+        library.map_or_else(Value::none, Value::string),
+    );
     let _ = interp.assign_attr(
         inst.clone(),
         "reason",
-        if reason.is_empty() {
-            Value::none()
-        } else {
-            Value::string(reason)
-        },
+        reason.map_or_else(Value::none, Value::string),
     );
     PyError::raised(inst)
 }
@@ -796,13 +1029,19 @@ pub(crate) fn rustls_err_to_py(interp: &mut Interpreter, err: &rustls::Error) ->
             "NO_APPLICATION_PROTOCOL",
             "no application protocol",
         ),
-        rustls::Error::AlertReceived(alert) => raise_ssl_error(
-            interp,
-            "SSLError",
-            SSL_ERROR_SSL,
-            "TLSV1_ALERT",
-            &format!("TLS alert received: {alert:?}"),
-        ),
+        rustls::Error::AlertReceived(alert) => match alert_reason(u8::from(*alert)) {
+            Some((reason, msg)) => raise_ssl_error(interp, "SSLError", SSL_ERROR_SSL, reason, msg),
+            None => raise_ssl_error(
+                interp,
+                "SSLError",
+                SSL_ERROR_SSL,
+                "TLSV1_ALERT",
+                &format!("TLS alert received: {alert:?}"),
+            ),
+        },
+        rustls::Error::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon) => {
+            no_shared_cipher_error(interp)
+        }
         other => raise_ssl_error(
             interp,
             "SSLError",
@@ -1665,4 +1904,1046 @@ pub(crate) fn sock_tls_write(
     })?;
     sock_flush_tls(interp, conn, handle)?;
     Ok(n)
+}
+
+// ── Cipher catalogue (OpenSSL names, ids and descriptions) ───────────────────
+
+/// One cipher suite as OpenSSL's `SSL_CIPHER_*` accessors describe it.
+pub(crate) struct CipherInfo {
+    pub(crate) suite: SupportedCipherSuite,
+    pub(crate) name: &'static str,
+    pub(crate) protocol: &'static str,
+    pub(crate) id: i64,
+    pub(crate) bits: i64,
+    kx: &'static str,
+    au: &'static str,
+    enc: &'static str,
+    pub(crate) symmetric: &'static str,
+    pub(crate) kea: &'static str,
+    pub(crate) auth: &'static str,
+    /// The OpenSSL cipher-string words selecting this (TLS 1.2) suite.
+    aliases: &'static [&'static str],
+}
+
+impl CipherInfo {
+    /// `SSL_CIPHER_description()` without its trailing newline.
+    pub(crate) fn description(&self) -> String {
+        format!(
+            "{:<30} {:<7} Kx={:<8} Au={:<5} Enc={:<22} Mac=AEAD",
+            self.name, self.protocol, self.kx, self.au, self.enc
+        )
+    }
+}
+
+/// TLS 1.3 suites in OpenSSL's default `TLS_AES_256_GCM_SHA384:
+/// TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256` order.
+pub(crate) static TLS13_CIPHERS: [CipherInfo; 3] = [
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS13_AES_256_GCM_SHA384,
+        name: "TLS_AES_256_GCM_SHA384",
+        protocol: "TLSv1.3",
+        id: 0x0300_1302,
+        bits: 256,
+        kx: "any",
+        au: "any",
+        enc: "AESGCM(256)",
+        symmetric: "aes-256-gcm",
+        kea: "kx-any",
+        auth: "auth-any",
+        aliases: &[],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256,
+        name: "TLS_CHACHA20_POLY1305_SHA256",
+        protocol: "TLSv1.3",
+        id: 0x0300_1303,
+        bits: 256,
+        kx: "any",
+        au: "any",
+        enc: "CHACHA20/POLY1305(256)",
+        symmetric: "chacha20-poly1305",
+        kea: "kx-any",
+        auth: "auth-any",
+        aliases: &[],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS13_AES_128_GCM_SHA256,
+        name: "TLS_AES_128_GCM_SHA256",
+        protocol: "TLSv1.3",
+        id: 0x0300_1301,
+        bits: 128,
+        kx: "any",
+        au: "any",
+        enc: "AESGCM(128)",
+        symmetric: "aes-128-gcm",
+        kea: "kx-any",
+        auth: "auth-any",
+        aliases: &[],
+    },
+];
+
+const TLS12_CIPHER_COUNT: usize = 6;
+
+/// TLS 1.2 suites in OpenSSL's internal preference ("master") order, which
+/// is the order `ALL` / `HIGH` / `DEFAULT` select them in.
+pub(crate) static TLS12_CIPHERS: [CipherInfo; TLS12_CIPHER_COUNT] = [
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        name: "ECDHE-ECDSA-AES256-GCM-SHA384",
+        protocol: "TLSv1.2",
+        id: 0x0300_C02C,
+        bits: 256,
+        kx: "ECDH",
+        au: "ECDSA",
+        enc: "AESGCM(256)",
+        symmetric: "aes-256-gcm",
+        kea: "kx-ecdhe",
+        auth: "auth-ecdsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aECDSA",
+            "ECDSA", "AES", "AES256", "AESGCM",
+        ],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        name: "ECDHE-RSA-AES256-GCM-SHA384",
+        protocol: "TLSv1.2",
+        id: 0x0300_C030,
+        bits: 256,
+        kx: "ECDH",
+        au: "RSA",
+        enc: "AESGCM(256)",
+        symmetric: "aes-256-gcm",
+        kea: "kx-ecdhe",
+        auth: "auth-rsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aRSA", "AES",
+            "AES256", "AESGCM",
+        ],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        name: "ECDHE-ECDSA-CHACHA20-POLY1305",
+        protocol: "TLSv1.2",
+        id: 0x0300_CCA9,
+        bits: 256,
+        kx: "ECDH",
+        au: "ECDSA",
+        enc: "CHACHA20/POLY1305(256)",
+        symmetric: "chacha20-poly1305",
+        kea: "kx-ecdhe",
+        auth: "auth-ecdsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aECDSA",
+            "ECDSA", "CHACHA20",
+        ],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        name: "ECDHE-RSA-CHACHA20-POLY1305",
+        protocol: "TLSv1.2",
+        id: 0x0300_CCA8,
+        bits: 256,
+        kx: "ECDH",
+        au: "RSA",
+        enc: "CHACHA20/POLY1305(256)",
+        symmetric: "chacha20-poly1305",
+        kea: "kx-ecdhe",
+        auth: "auth-rsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aRSA",
+            "CHACHA20",
+        ],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        name: "ECDHE-ECDSA-AES128-GCM-SHA256",
+        protocol: "TLSv1.2",
+        id: 0x0300_C02B,
+        bits: 128,
+        kx: "ECDH",
+        au: "ECDSA",
+        enc: "AESGCM(128)",
+        symmetric: "aes-128-gcm",
+        kea: "kx-ecdhe",
+        auth: "auth-ecdsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aECDSA",
+            "ECDSA", "AES", "AES128", "AESGCM",
+        ],
+    },
+    CipherInfo {
+        suite: rustls_rustcrypto::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        name: "ECDHE-RSA-AES128-GCM-SHA256",
+        protocol: "TLSv1.2",
+        id: 0x0300_C02F,
+        bits: 128,
+        kx: "ECDH",
+        au: "RSA",
+        enc: "AESGCM(128)",
+        symmetric: "aes-128-gcm",
+        kea: "kx-ecdhe",
+        auth: "auth-rsa",
+        aliases: &[
+            "ALL", "HIGH", "TLSv1.2", "kECDHE", "kEECDH", "ECDHE", "EECDH", "ECDH", "aRSA", "AES",
+            "AES128", "AESGCM",
+        ],
+    },
+];
+
+/// CPython 3.12's `PY_SSL_DEFAULT_CIPHER_STRING`.
+pub(crate) const DEFAULT_CIPHER_STRING: &str =
+    "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:!aNULL:!eNULL:!aDSS:!SHA1:!AESCCM";
+
+fn cipher_matches(cipher: &CipherInfo, word: &str) -> bool {
+    !word.is_empty() && (cipher.name == word || cipher.aliases.contains(&word))
+}
+
+/// Evaluates an OpenSSL cipher string over the TLS 1.2 suites rustls
+/// implements, following `ssl_cipher_process_rulestr`: rules separated by
+/// `:`, ` `, `,` or `;`; `+` inside a rule intersects; prefixes `!` (kill
+/// for good), `-` (remove), `+` (move to the end); `@STRENGTH` sorts by key
+/// size, `@SECLEVEL=0..=5` updates the security level, and other `@` commands
+/// are ignored; `DEFAULT` only counts first. Words OpenSSL knows but no
+/// implemented suite matches select nothing.
+///
+/// Returns `None` on an invalid `@SECLEVEL` argument; otherwise returns the
+/// selected suite indices (possibly empty) and any parsed security level.
+pub(crate) fn evaluate_cipher_string(spec: &str) -> Option<(Vec<usize>, Option<i64>)> {
+    const SEPARATORS: [char; 4] = [':', ' ', ',', ';'];
+    let mut active: Vec<usize> = Vec::new();
+    let mut killed = [false; TLS12_CIPHER_COUNT];
+    let mut seclevel: Option<i64> = None;
+    let mut rules = spec;
+    if let Some(after) = spec.strip_prefix("DEFAULT")
+        && (after.is_empty() || after.starts_with(SEPARATORS))
+    {
+        active.extend(0..TLS12_CIPHER_COUNT);
+        rules = after;
+    }
+    for token in rules.split(SEPARATORS).filter(|t| !t.is_empty()) {
+        if let Some(command) = token.strip_prefix('@') {
+            if command == "STRENGTH" {
+                active.sort_by_key(|&i| std::cmp::Reverse(TLS12_CIPHERS[i].bits));
+            } else if let Some(val) = command.strip_prefix("SECLEVEL=") {
+                let level: i64 = val.parse().ok()?;
+                if !(0..=5).contains(&level) {
+                    return None;
+                }
+                seclevel = Some(level);
+            }
+            continue;
+        }
+        let (op, rule) = match token.as_bytes()[0] {
+            op @ (b'!' | b'-' | b'+') => (op, &token[1..]),
+            _ => (b'a', token),
+        };
+        let selected: Vec<usize> = (0..TLS12_CIPHER_COUNT)
+            .filter(|&i| {
+                rule.split('+')
+                    .all(|word| cipher_matches(&TLS12_CIPHERS[i], word))
+            })
+            .collect();
+        match op {
+            b'!' => {
+                for &i in &selected {
+                    killed[i] = true;
+                }
+                active.retain(|i| !selected.contains(i));
+            }
+            b'-' => active.retain(|i| !selected.contains(i)),
+            b'+' => {
+                let (moved, kept): (Vec<usize>, Vec<usize>) =
+                    active.iter().copied().partition(|i| selected.contains(i));
+                active = kept;
+                active.extend(moved);
+            }
+            _ => {
+                for i in selected {
+                    if !killed[i] && !active.contains(&i) {
+                        active.push(i);
+                    }
+                }
+            }
+        }
+    }
+    Some((active, seclevel))
+}
+
+/// What `SSLContext.set_ecdh_curve(name)` does with an OpenSSL curve short
+/// name: `None` for names `OBJ_sn2nid` + `SSL_CTX_set1_groups` reject, else
+/// the rustls group to pin (`Some(None)` for valid TLS groups rustls lacks,
+/// which leave the default groups in place).
+pub(crate) fn ecdh_curve_group(name: &[u8]) -> Option<Option<NamedGroup>> {
+    match name {
+        b"prime256v1" => Some(Some(NamedGroup::secp256r1)),
+        b"secp384r1" => Some(Some(NamedGroup::secp384r1)),
+        b"X25519" => Some(Some(NamedGroup::X25519)),
+        b"secp521r1" | b"X448" | b"secp224r1" | b"secp256k1" | b"secp224k1" | b"secp192k1"
+        | b"prime192v1" | b"secp160k1" | b"secp160r1" | b"secp160r2" | b"brainpoolP256r1"
+        | b"brainpoolP384r1" | b"brainpoolP512r1" | b"sect163k1" | b"sect163r1" | b"sect163r2"
+        | b"sect193r1" | b"sect193r2" | b"sect233k1" | b"sect233r1" | b"sect239k1"
+        | b"sect283k1" | b"sect283r1" | b"sect409k1" | b"sect409r1" | b"sect571k1"
+        | b"sect571r1" | b"ffdhe2048" | b"ffdhe3072" | b"ffdhe4096" | b"ffdhe6144"
+        | b"ffdhe8192" => Some(None),
+        _ => None,
+    }
+}
+
+// ── Locking, time, hex and hashing helpers ───────────────────────────────────
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+}
+
+fn hex_decode(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
+fn sha256(data: &[u8]) -> Vec<u8> {
+    let hash = match rustls_rustcrypto::TLS13_AES_128_GCM_SHA256 {
+        SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider,
+        SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider,
+    };
+    hash.hash(data).as_ref().to_vec()
+}
+
+/// 32 random bytes, the size of OpenSSL session ids.
+pub(crate) fn random_session_id() -> Vec<u8> {
+    let mut id = vec![0u8; 32];
+    let _ = getrandom::getrandom(&mut id);
+    id
+}
+
+/// An `OSError` for a failed C `fopen()`: CPython opens keylog and DH
+/// parameter files through the C runtime, whose errors are errno-based
+/// (`[Errno 2] No such file or directory`) even on Windows.
+pub(crate) fn crt_io_error(err: &io::Error, filename: &str) -> PyError {
+    #[cfg(windows)]
+    {
+        let (class_name, errno, strerror) = match err.kind() {
+            io::ErrorKind::NotFound => ("FileNotFoundError", 2, "No such file or directory"),
+            io::ErrorKind::PermissionDenied => ("PermissionError", 13, "Permission denied"),
+            _ => return PyError::from_io_error(err, Some(filename)),
+        };
+        PyError::new(crate::error::PyErrorKind::OsError {
+            class_name,
+            errno,
+            strerror: strerror.to_string(),
+            filename: Some(filename.to_string()),
+            filename2: None,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        PyError::from_io_error(err, Some(filename))
+    }
+}
+
+// ── Key log (SSLContext.keylog_filename) ─────────────────────────────────────
+
+#[cfg(windows)]
+const KEYLOG_NEWLINE: &str = "\r\n";
+#[cfg(not(windows))]
+const KEYLOG_NEWLINE: &str = "\n";
+
+/// NSS key log writer behind `SSLContext.keylog_filename`, writing the
+/// lines OpenSSL's keylog callback produces (text mode, so CRLF on Windows).
+pub(crate) struct KeyLogSink {
+    file: Mutex<fs::File>,
+}
+
+impl fmt::Debug for KeyLogSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyLogSink")
+    }
+}
+
+impl KeyLogSink {
+    /// Opens `path` for appending and writes CPython's header line. CPython
+    /// writes it when `ftell()` of the fresh append stream is 0: every time
+    /// under the Windows CRT, only for an empty file elsewhere.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        let empty = file.metadata().map(|m| m.len() == 0).unwrap_or(true);
+        if cfg!(windows) || empty {
+            file.write_all(
+                format!("# TLS secrets log file, generated by OpenSSL / Python{KEYLOG_NEWLINE}")
+                    .as_bytes(),
+            )?;
+        }
+        Ok(Self {
+            file: Mutex::new(file),
+        })
+    }
+}
+
+impl KeyLog for KeyLogSink {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        let mut line =
+            String::with_capacity(label.len() + 2 * (client_random.len() + secret.len()) + 4);
+        line.push_str(label);
+        line.push(' ');
+        push_hex(&mut line, client_random);
+        line.push(' ');
+        push_hex(&mut line, secret);
+        line.push_str(KEYLOG_NEWLINE);
+        let _ = lock(&self.file).write_all(line.as_bytes());
+    }
+}
+
+// ── Sessions and tickets ─────────────────────────────────────────────────────
+
+/// OpenSSL's default session timeout and ticket lifetime hint, in seconds.
+pub(crate) const SESSION_TIMEOUT: i64 = 7200;
+const MAX_STORED_TICKETS: usize = 1024;
+
+/// Server-side session tickets. Each ticket is a random handle for the
+/// session state kept here, valid for repeated resumption like OpenSSL's
+/// stateless tickets, with OpenSSL's 7200 s lifetime hint.
+pub(crate) struct TicketStore {
+    enabled: bool,
+    tickets: Mutex<VecDeque<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl fmt::Debug for TicketStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketStore")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TicketStore {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            tickets: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl ProducesTickets for TicketStore {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn lifetime(&self) -> u32 {
+        SESSION_TIMEOUT as u32
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let handle = random_session_id();
+        let mut tickets = lock(&self.tickets);
+        if tickets.len() >= MAX_STORED_TICKETS {
+            tickets.pop_front();
+        }
+        tickets.push_back((handle.clone(), plain.to_vec()));
+        Some(handle)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        lock(&self.tickets)
+            .iter()
+            .find(|(handle, _)| handle.as_slice() == cipher)
+            .map(|(_, plain)| plain.clone())
+    }
+}
+
+/// A client session rustls can resume.
+#[derive(Debug)]
+pub(crate) enum ResumableSession {
+    Tls12(Tls12ClientSessionValue),
+    Tls13(Tls13ClientSessionValue),
+}
+
+/// The state behind one `SSLSession` object.
+pub(crate) struct SessionSlot {
+    pub(crate) id: Vec<u8>,
+    pub(crate) time: i64,
+    pub(crate) timeout: i64,
+    pub(crate) ticket_lifetime_hint: i64,
+    pub(crate) has_ticket: bool,
+    /// The `SSLContext` the session belongs to.
+    pub(crate) context_id: u64,
+    resumable: Mutex<Option<ResumableSession>>,
+}
+
+/// The value of `field: value` in a derived `Debug` rendering, for the
+/// session fields rustls keeps private (ticket bytes, lifetime, session id).
+fn debug_field<'a>(debug: &'a str, field: &str) -> Option<&'a str> {
+    let key = format!(" {field}: ");
+    let start = debug.find(&key)? + key.len();
+    let rest = &debug[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+impl SessionSlot {
+    /// A session without resumption data: the server's view of a connection,
+    /// or a TLS 1.3 client's before the server sent a ticket.
+    pub(crate) fn without_ticket(context_id: u64, id: Vec<u8>) -> Self {
+        Self {
+            id,
+            time: unix_now(),
+            timeout: SESSION_TIMEOUT,
+            ticket_lifetime_hint: 0,
+            has_ticket: false,
+            context_id,
+            resumable: Mutex::new(None),
+        }
+    }
+
+    fn from_resumable(context_id: u64, value: ResumableSession) -> Self {
+        let debug = format!("{value:?}");
+        let ticket = debug_field(&debug, "ticket")
+            .map(hex_decode)
+            .unwrap_or_default();
+        let lifetime = debug_field(&debug, "lifetime_secs")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        // OpenSSL names a ticket-based session by the SHA-256 of the ticket.
+        let id = if ticket.is_empty() {
+            debug_field(&debug, "session_id")
+                .map(hex_decode)
+                .unwrap_or_default()
+        } else {
+            sha256(&ticket)
+        };
+        Self {
+            id,
+            time: unix_now(),
+            timeout: SESSION_TIMEOUT,
+            ticket_lifetime_hint: lifetime,
+            has_ticket: !ticket.is_empty(),
+            context_id,
+            resumable: Mutex::new(Some(value)),
+        }
+    }
+
+    /// The value to offer for resumption. TLS 1.2 sessions can be offered
+    /// repeatedly; a TLS 1.3 ticket can be handed to rustls only once.
+    fn resumption_value(&self) -> Option<ResumableSession> {
+        let mut slot = lock(&self.resumable);
+        match slot.as_ref()? {
+            ResumableSession::Tls12(value) => Some(ResumableSession::Tls12(value.clone())),
+            ResumableSession::Tls13(_) => slot.take(),
+        }
+    }
+}
+
+/// Per-connection client session store: offers the session set through
+/// `SSLSocket.session` / `wrap_*(session=)` and records the ones the server
+/// issues, newest last (`SSL_get1_session`).
+pub(crate) struct ConnSessionStore {
+    context_id: u64,
+    seed: Mutex<Option<ResumableSession>>,
+    latest: Mutex<Option<Arc<SessionSlot>>>,
+    kx_hint: Mutex<Option<NamedGroup>>,
+}
+
+impl fmt::Debug for ConnSessionStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnSessionStore")
+            .field("context_id", &self.context_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnSessionStore {
+    pub(crate) fn new(context_id: u64, seed: Option<&SessionSlot>) -> Self {
+        Self {
+            context_id,
+            seed: Mutex::new(seed.and_then(SessionSlot::resumption_value)),
+            latest: Mutex::new(None),
+            kx_hint: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn latest(&self) -> Option<Arc<SessionSlot>> {
+        lock(&self.latest).clone()
+    }
+
+    fn record(&self, value: ResumableSession) {
+        let slot = SessionSlot::from_resumable(self.context_id, value);
+        *lock(&self.latest) = Some(Arc::new(slot));
+    }
+}
+
+impl ClientSessionStore for ConnSessionStore {
+    fn set_kx_hint(&self, _server_name: ServerName<'static>, group: NamedGroup) {
+        *lock(&self.kx_hint) = Some(group);
+    }
+
+    fn kx_hint(&self, _server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        *lock(&self.kx_hint)
+    }
+
+    fn set_tls12_session(&self, _server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
+        self.record(ResumableSession::Tls12(value));
+    }
+
+    fn tls12_session(&self, _server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        match lock(&self.seed).as_ref() {
+            Some(ResumableSession::Tls12(value)) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn remove_tls12_session(&self, _server_name: &ServerName<'static>) {
+        let mut seed = lock(&self.seed);
+        if matches!(*seed, Some(ResumableSession::Tls12(_))) {
+            *seed = None;
+        }
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        _server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        self.record(ResumableSession::Tls13(value));
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        _server_name: &ServerName<'static>,
+    ) -> Option<Tls13ClientSessionValue> {
+        let mut seed = lock(&self.seed);
+        match seed.take() {
+            Some(ResumableSession::Tls13(value)) => Some(value),
+            other => {
+                *seed = other;
+                None
+            }
+        }
+    }
+}
+
+/// `SSLSocket.session_reused`: whether the handshake resumed a session.
+pub(crate) fn session_reused(conn: &Connection) -> bool {
+    conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed)
+}
+
+/// `get_channel_binding('tls-unique')`. rustls keeps the Finished messages
+/// private, so the binding is exported keying material of the same length
+/// (12 bytes on TLS 1.2, the suite hash size on TLS 1.3); both peers derive
+/// the same value, unique per connection.
+pub(crate) fn tls_unique_binding(conn: &Connection) -> Option<Vec<u8>> {
+    if conn.is_handshaking() {
+        return None;
+    }
+    let len = match conn.negotiated_cipher_suite()? {
+        SupportedCipherSuite::Tls12(_) => 12,
+        SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider.output_len(),
+    };
+    conn.export_keying_material(vec![0u8; len], b"EXPORTER-PyRust-tls-unique", None)
+        .ok()
+}
+
+// ── DH parameters (SSLContext.load_dh_params) ────────────────────────────────
+
+/// Why `PEM_read_DHparams` rejected a file.
+pub(crate) enum DhParamsError {
+    /// `[PEM: NO_START_LINE] no start line`.
+    NoStartLine,
+    /// `[PEM: BAD_END_LINE] bad end line`.
+    BadEndLine,
+    /// `[PEM: BAD_BASE64_DECODE] bad base64 decode`.
+    BadBase64,
+    /// `[PEM] ASN1 lib`.
+    Asn1,
+    /// An empty body: OpenSSL leaves no error on the queue.
+    Empty,
+}
+
+/// One DER TLV at `pos`: `(tag, content start, content end)`.
+fn der_tlv(der: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
+    let tag = *der.get(pos)?;
+    let first = *der.get(pos + 1)?;
+    let (len, header) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | usize::from(*der.get(pos + 2 + i)?);
+        }
+        (len, 2 + n)
+    };
+    let start = pos + header;
+    let end = start.checked_add(len)?;
+    (end <= der.len()).then_some((tag, start, end))
+}
+
+/// `DHparameter ::= SEQUENCE { prime INTEGER, base INTEGER,
+/// privateValueLength INTEGER OPTIONAL }`.
+fn is_dh_parameter_der(der: &[u8]) -> bool {
+    let Some((0x30, start, end)) = der_tlv(der, 0) else {
+        return false;
+    };
+    if end != der.len() {
+        return false;
+    }
+    let mut pos = start;
+    let mut integers = 0;
+    while pos < end {
+        match der_tlv(der, pos) {
+            Some((0x02, s, e)) if e > s && e <= end => {
+                integers += 1;
+                pos = e;
+            }
+            _ => return false,
+        }
+    }
+    (2..=3).contains(&integers)
+}
+
+/// Checks a DH parameters PEM file the way `PEM_read_DHparams` reads it.
+pub(crate) fn validate_dh_params_pem(data: &[u8]) -> std::result::Result<(), DhParamsError> {
+    let text = String::from_utf8_lossy(data);
+    let mut lines = text.lines().map(str::trim);
+    let label = loop {
+        let Some(line) = lines.next() else {
+            return Err(DhParamsError::NoStartLine);
+        };
+        if let Some(label) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|rest| rest.strip_suffix("-----"))
+            && matches!(label, "DH PARAMETERS" | "X9.42 DH PARAMETERS")
+        {
+            break label;
+        }
+    };
+    let footer = format!("-----END {label}-----");
+    let mut body = String::new();
+    let mut closed = false;
+    for line in lines {
+        if line == footer {
+            closed = true;
+            break;
+        }
+        body.push_str(line);
+    }
+    if !closed {
+        return Err(DhParamsError::BadEndLine);
+    }
+    if body.is_empty() {
+        return Err(DhParamsError::Empty);
+    }
+    let der = base64_decode(&body).map_err(|_| DhParamsError::BadBase64)?;
+    if is_dh_parameter_der(&der) {
+        Ok(())
+    } else {
+        Err(DhParamsError::Asn1)
+    }
+}
+
+// ── TLS alerts and the server accept phase ───────────────────────────────────
+
+/// A fatal TLS alert record (used before a connection exists to send it).
+pub(crate) fn fatal_alert_record(description: u8) -> [u8; 7] {
+    [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, description]
+}
+
+/// OpenSSL's `SSL_R_*` reason (`SSL_AD_REASON_OFFSET + description`) for a
+/// fatal alert received from the peer.
+fn alert_reason(description: u8) -> Option<(&'static str, &'static str)> {
+    Some(match description {
+        10 => (
+            "SSLV3_ALERT_UNEXPECTED_MESSAGE",
+            "sslv3 alert unexpected message",
+        ),
+        20 => ("SSLV3_ALERT_BAD_RECORD_MAC", "sslv3 alert bad record mac"),
+        21 => (
+            "TLSV1_ALERT_DECRYPTION_FAILED",
+            "tlsv1 alert decryption failed",
+        ),
+        22 => ("TLSV1_ALERT_RECORD_OVERFLOW", "tlsv1 alert record overflow"),
+        30 => (
+            "SSLV3_ALERT_DECOMPRESSION_FAILURE",
+            "sslv3 alert decompression failure",
+        ),
+        40 => (
+            "SSLV3_ALERT_HANDSHAKE_FAILURE",
+            "sslv3 alert handshake failure",
+        ),
+        41 => ("SSLV3_ALERT_NO_CERTIFICATE", "sslv3 alert no certificate"),
+        42 => ("SSLV3_ALERT_BAD_CERTIFICATE", "sslv3 alert bad certificate"),
+        43 => (
+            "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE",
+            "sslv3 alert unsupported certificate",
+        ),
+        44 => (
+            "SSLV3_ALERT_CERTIFICATE_REVOKED",
+            "sslv3 alert certificate revoked",
+        ),
+        45 => (
+            "SSLV3_ALERT_CERTIFICATE_EXPIRED",
+            "sslv3 alert certificate expired",
+        ),
+        46 => (
+            "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+            "sslv3 alert certificate unknown",
+        ),
+        47 => (
+            "SSLV3_ALERT_ILLEGAL_PARAMETER",
+            "sslv3 alert illegal parameter",
+        ),
+        48 => ("TLSV1_ALERT_UNKNOWN_CA", "tlsv1 alert unknown ca"),
+        49 => ("TLSV1_ALERT_ACCESS_DENIED", "tlsv1 alert access denied"),
+        50 => ("TLSV1_ALERT_DECODE_ERROR", "tlsv1 alert decode error"),
+        51 => ("TLSV1_ALERT_DECRYPT_ERROR", "tlsv1 alert decrypt error"),
+        60 => (
+            "TLSV1_ALERT_EXPORT_RESTRICTION",
+            "tlsv1 alert export restriction",
+        ),
+        70 => (
+            "TLSV1_ALERT_PROTOCOL_VERSION",
+            "tlsv1 alert protocol version",
+        ),
+        71 => (
+            "TLSV1_ALERT_INSUFFICIENT_SECURITY",
+            "tlsv1 alert insufficient security",
+        ),
+        80 => ("TLSV1_ALERT_INTERNAL_ERROR", "tlsv1 alert internal error"),
+        86 => (
+            "TLSV1_ALERT_INAPPROPRIATE_FALLBACK",
+            "tlsv1 alert inappropriate fallback",
+        ),
+        90 => ("TLSV1_ALERT_USER_CANCELLED", "tlsv1 alert user cancelled"),
+        100 => (
+            "TLSV1_ALERT_NO_RENEGOTIATION",
+            "tlsv1 alert no renegotiation",
+        ),
+        109 => (
+            "TLSV13_ALERT_MISSING_EXTENSION",
+            "tlsv13 alert missing extension",
+        ),
+        110 => ("TLSV1_UNSUPPORTED_EXTENSION", "tlsv1 unsupported extension"),
+        111 => (
+            "TLSV1_CERTIFICATE_UNOBTAINABLE",
+            "tlsv1 certificate unobtainable",
+        ),
+        112 => ("TLSV1_UNRECOGNIZED_NAME", "tlsv1 unrecognized name"),
+        113 => (
+            "TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE",
+            "tlsv1 bad certificate status response",
+        ),
+        114 => (
+            "TLSV1_BAD_CERTIFICATE_HASH_VALUE",
+            "tlsv1 bad certificate hash value",
+        ),
+        115 => (
+            "TLSV1_ALERT_UNKNOWN_PSK_IDENTITY",
+            "tlsv1 alert unknown psk identity",
+        ),
+        116 => (
+            "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+            "tlsv13 alert certificate required",
+        ),
+        120 => (
+            "TLSV1_ALERT_NO_APPLICATION_PROTOCOL",
+            "tlsv1 alert no application protocol",
+        ),
+        _ => return None,
+    })
+}
+
+/// `[SSL: NO_SHARED_CIPHER] no shared cipher`: what a server without a
+/// certificate reports for a ClientHello (answering it with a
+/// `handshake_failure` alert).
+pub(crate) fn no_shared_cipher_error(interp: &mut Interpreter) -> PyError {
+    raise_ssl_error(
+        interp,
+        "SSLError",
+        SSL_ERROR_SSL,
+        "NO_SHARED_CIPHER",
+        "no shared cipher",
+    )
+}
+
+/// A failed accept step. `fatal` failures end the handshake; the others
+/// (`SSLWantReadError`, socket timeouts) can be retried.
+pub(crate) struct AcceptError {
+    pub(crate) error: PyError,
+    pub(crate) fatal: bool,
+}
+
+impl AcceptError {
+    fn fatal(error: PyError) -> Self {
+        Self { error, fatal: true }
+    }
+
+    fn retry(error: PyError) -> Self {
+        Self {
+            error,
+            fatal: false,
+        }
+    }
+}
+
+fn accept_failure(
+    interp: &mut Interpreter,
+    err: &rustls::Error,
+    mut alert: rustls::server::AcceptedAlert,
+) -> (PyError, Vec<u8>) {
+    let mut out = Vec::new();
+    let _ = alert.write_all(&mut out);
+    (rustls_err_to_py(interp, err), out)
+}
+
+/// Turns an [`Accepted`] ClientHello into a live server [`Connection`],
+/// returning any fatal alert bytes rustls generated on failure.
+pub(crate) fn finish_server_accept(
+    interp: &mut Interpreter,
+    accepted: Accepted,
+    config: Arc<ServerConfig>,
+) -> std::result::Result<Connection, (PyError, Vec<u8>)> {
+    match accepted.into_connection(config) {
+        Ok(conn) => Ok(Connection::Server(conn)),
+        Err((err, alert)) => Err(accept_failure(interp, &err, alert)),
+    }
+}
+
+/// Feeds a server's incoming MemoryBIO to `acceptor` until it holds a whole
+/// ClientHello. On a protocol error the alert rustls produced is queued on
+/// `outgoing`.
+pub(crate) fn bio_accept(
+    interp: &mut Interpreter,
+    acceptor: &mut Acceptor,
+    incoming: &Rc<RefCell<MemoryBioInner>>,
+    outgoing: &Rc<RefCell<MemoryBioInner>>,
+) -> std::result::Result<Accepted, AcceptError> {
+    loop {
+        match acceptor.accept() {
+            Ok(Some(accepted)) => return Ok(accepted),
+            Ok(None) => {}
+            Err((err, alert)) => {
+                let (py_err, alert_bytes) = accept_failure(interp, &err, alert);
+                outgoing.borrow_mut().write_bytes(&alert_bytes);
+                return Err(AcceptError::fatal(py_err));
+            }
+        }
+        let chunk = incoming.borrow_mut().read_bytes(None);
+        if chunk.is_empty() {
+            if incoming.borrow().is_eof() {
+                return Err(AcceptError::fatal(raise_ssl_eof(
+                    interp,
+                    "EOF occurred in violation of protocol",
+                )));
+            }
+            return Err(AcceptError::retry(raise_want_read(interp)));
+        }
+        let mut cursor = Cursor::new(&chunk);
+        while (cursor.position() as usize) < chunk.len() {
+            match acceptor.read_tls(&mut cursor) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(AcceptError::fatal(raise_ssl_error(
+                        interp,
+                        "SSLError",
+                        SSL_ERROR_SSL,
+                        "TLS_READ_ERROR",
+                        &e.to_string(),
+                    )));
+                }
+            }
+        }
+        let pos = cursor.position() as usize;
+        if pos < chunk.len() {
+            let mut inc = incoming.borrow_mut();
+            for &b in chunk[pos..].iter().rev() {
+                inc.buf.push_front(b);
+            }
+        }
+    }
+}
+
+/// Writes raw bytes (an alert record) to a socket, ignoring failures: the
+/// peer may already be gone.
+pub(crate) fn sock_send_raw(handle: &Value, data: &[u8]) {
+    let mut written = 0usize;
+    while written < data.len() {
+        match super::_socket::handle_write_raw(handle, &data[written..]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => written += n,
+        }
+    }
+}
+
+/// Socket counterpart of [`bio_accept`].
+pub(crate) fn sock_accept(
+    interp: &mut Interpreter,
+    acceptor: &mut Acceptor,
+    handle: &Value,
+) -> std::result::Result<Accepted, AcceptError> {
+    loop {
+        match acceptor.accept() {
+            Ok(Some(accepted)) => return Ok(accepted),
+            Ok(None) => {}
+            Err((err, alert)) => {
+                let (py_err, alert_bytes) = accept_failure(interp, &err, alert);
+                sock_send_raw(handle, &alert_bytes);
+                return Err(AcceptError::fatal(py_err));
+            }
+        }
+        let mut wire = [0u8; 16384];
+        let n = super::_socket::handle_read_raw(handle, &mut wire)
+            .map_err(|e| AcceptError::retry(map_sock_io_err(interp, handle, &e, true)))?;
+        if n == 0 {
+            return Err(AcceptError::fatal(raise_ssl_eof(
+                interp,
+                "EOF occurred in violation of protocol",
+            )));
+        }
+        let mut cursor = Cursor::new(&wire[..n]);
+        while (cursor.position() as usize) < n {
+            match acceptor.read_tls(&mut cursor) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(AcceptError::fatal(raise_ssl_error(
+                        interp,
+                        "SSLError",
+                        SSL_ERROR_SSL,
+                        "TLS_READ_ERROR",
+                        &e.to_string(),
+                    )));
+                }
+            }
+        }
+    }
 }
