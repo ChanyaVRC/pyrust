@@ -554,6 +554,34 @@ pub(crate) struct MapIter {
     pub(crate) func: Value,
     pub(crate) sources: IterSrcBuf,
     pub(crate) done: bool,
+    /// Typed positional fast entry of `func`, resolved once at construction
+    /// (see [`MapIter::new`]).  `func` is immutable, so the entry stays valid
+    /// for the iterator's whole life.
+    pub(crate) fast: Option<crate::builtin_registry::BuiltinFastDispatchFn>,
+}
+
+impl MapIter {
+    /// Build a `map` cursor, resolving the one-argument fast entry of `func`.
+    ///
+    /// Only a plain registry builtin (no dotted `object.*`/protocol name)
+    /// whose typed fast entry accepts one positional argument gets a cached
+    /// entry; everything else keeps the generic call path.
+    pub(crate) fn new(func: Value, sources: IterSrcBuf) -> Self {
+        let fast = match func.kind() {
+            ValueKind::BuiltinFunction(name) if !name.contains('.') => {
+                crate::builtin_registry::lookup_registration(name)
+                    .filter(|reg| (reg.min_arity..=reg.max_arity).contains(&1))
+                    .and_then(|reg| reg.fast)
+            }
+            _ => None,
+        };
+        Self {
+            func,
+            sources,
+            done: false,
+            fast,
+        }
+    }
 }
 
 pub(crate) struct FilterIter {

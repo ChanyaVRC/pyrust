@@ -717,11 +717,7 @@ pyrust_module! {
             .map(|a| make_iterator(_interp, &a.value))
             .collect();
         let sources = sources?;
-        Ok(Value::generator(Box::new(MapIter {
-            func,
-            sources,
-            done: false,
-        })))
+        Ok(Value::generator(Box::new(MapIter::new(func, sources))))
     }
 
     /// CPython: filter(func, iterable) — keep elements where func is truthy.

@@ -91,11 +91,9 @@ pub(crate) fn copy_iterator_object(value: &Value, deep: bool) -> Result<Iterator
     }
     if tid == TypeId::of::<MapIter>() {
         let it = expect_state::<MapIter>(&**borrow)?;
-        return Ok(rebuilt(MapIter {
-            func: it.func.clone(),
-            sources: it.sources.clone(),
-            done: it.done,
-        }));
+        let mut copy = MapIter::new(it.func.clone(), it.sources.clone());
+        copy.done = it.done;
+        return Ok(rebuilt(copy));
     }
     if tid == TypeId::of::<FilterIter>() {
         let it = expect_state::<FilterIter>(&**borrow)?;
