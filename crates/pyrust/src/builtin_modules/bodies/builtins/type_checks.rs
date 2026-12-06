@@ -607,6 +607,7 @@ fn issubclass_check(
     if let ValueKind::PyClass(classinfo_rc) = classinfo.kind()
         && let Some(delegate) = crate::builtin_modules::typing::legacy_alias_delegate(classinfo_rc)
     {
+        crate::interpreter::record_issubclass_plain_target(classinfo_rc, false);
         return issubclass_check(fn_name, cls, &delegate, interp);
     }
     // PEP 604: `issubclass(X, int | str)` — unwrap UnionType to its __args__.
@@ -655,6 +656,7 @@ fn issubclass_check(
             crate::interpreter::metaclass_dunder_for_call(classinfo_rc, "__subclasscheck__")
                 .transpose()?
         {
+            crate::interpreter::record_issubclass_plain_target(classinfo_rc, false);
             let call_args = [crate::interpreter::ExpandedCallArg {
                 name: None,
                 value: cls.clone(),
@@ -675,6 +677,7 @@ fn issubclass_check(
             .get("__subclasscheck__")
             .is_some_and(is_class_level_check_hook);
         if has_sc {
+            crate::interpreter::record_issubclass_plain_target(classinfo_rc, false);
             let classinfo_val = Value::py_class(Rc::clone(classinfo_rc));
             let sc_fn = interp.get_attr(&classinfo_val, "__subclasscheck__")?;
             let call_args = [crate::interpreter::ExpandedCallArg {
@@ -735,11 +738,16 @@ fn issubclass_check(
         && !crate::builtin_modules::typing::is_protocol_marker_class(classinfo_rc)
         && class_is_protocol(classinfo_rc)
     {
+        crate::interpreter::record_issubclass_plain_target(classinfo_rc, false);
         return protocol_structural_issubclass(cls, classinfo_rc);
     }
     match (cls.kind(), classinfo.kind()) {
         // User-defined → user-defined: walk the `base` chain.
+        // Stamp `expected` for the zero-dispatch `issubclass_fast` path (#3916)
+        // only after all hook, legacy-alias, union, and Protocol rungs above
+        // have declined.
         (ValueKind::PyClass(c), ValueKind::PyClass(expected)) => {
+            crate::interpreter::record_issubclass_plain_target(expected, true);
             Ok(class_is_subclass_of(c, expected))
         }
         // User-defined → builtin type token: never a match in PyRust

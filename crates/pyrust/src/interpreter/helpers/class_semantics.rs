@@ -1,3 +1,4 @@
+#[inline]
 pub(crate) fn class_is_subclass_of(
     class: &Rc<RefCell<PyClass>>,
     expected: &Rc<RefCell<PyClass>>,
@@ -10,25 +11,18 @@ pub(crate) fn class_is_subclass_of(
     // `__mro__`.  `class_is_subclass_of(_, object)` must agree so
     // `issubclass(int, int.__bases__[0])` and `isinstance(x, object)`
     // hold — see Copilot review on #463.
-    if Rc::ptr_eq(expected, &object_class_singleton()) {
+    if expected.borrow().canonical_tag == Some(pyrust_core::CanonicalClassTag::Object) {
         return true;
     }
-    let (base, extra_bases) = {
-        let borrowed = class.borrow();
-        (borrowed.base.clone(), borrowed.extra_bases.clone())
-    };
-    if base.is_some_and(|base| class_is_subclass_of(&base, expected)) {
-        return true;
-    }
-    extra_bases
-        .iter()
-        .any(|b| class_is_subclass_of(b, expected))
+    class_inherits_from_borrowing(class, expected)
 }
 
 const ISINSTANCE_PLAIN_TARGET_KNOWN: u8 = 1 << 0;
 const ISINSTANCE_PLAIN_TARGET: u8 = 1 << 1;
 const ISINSTANCE_PLAIN_RECEIVER_KNOWN: u8 = 1 << 2;
 const ISINSTANCE_PLAIN_RECEIVER: u8 = 1 << 3;
+const ISSUBCLASS_PLAIN_TARGET_KNOWN: u8 = 1 << 4;
+const ISSUBCLASS_PLAIN_TARGET: u8 = 1 << 5;
 const ISINSTANCE_FAST_MAX_TUPLE_DEPTH: u8 = 8;
 
 /// Merge one `(known, value)` bit pair into `PyClass::isinstance_plan_cache`,
@@ -69,6 +63,24 @@ pub(crate) fn record_isinstance_plain_target(class: &Rc<RefCell<PyClass>>, is_pl
         0
     };
     merge_isinstance_plan_bits(class, ISINSTANCE_PLAIN_TARGET_KNOWN, value_bits);
+}
+
+/// Record whether `class` is a plain `issubclass(..., class)` target under its
+/// current `(mutation_version, class_epoch)` stamp (issue #3916).
+///
+/// The slow path (`issubclass_check`) passes `true` only after verifying that
+/// `class` has no metaclass `__subclasscheck__`, no class-level
+/// `__subclasscheck__` hook, is not a structural `typing.Protocol`, and has no
+/// `legacy_alias_delegate`.  Any subsequent class, base, or metaclass mutation
+/// bumps the class epoch and invalidates the stamp.
+#[inline]
+pub(crate) fn record_issubclass_plain_target(class: &Rc<RefCell<PyClass>>, is_plain_target: bool) {
+    let value_bits = if is_plain_target {
+        ISSUBCLASS_PLAIN_TARGET
+    } else {
+        0
+    };
+    merge_isinstance_plan_bits(class, ISSUBCLASS_PLAIN_TARGET_KNOWN, value_bits);
 }
 
 /// Whether instances of `class` cannot forge `__class__` on an `isinstance`
@@ -120,6 +132,57 @@ fn isinstance_plan_has_plain_target(class: &PyClass) -> bool {
             cached_version,
             cached_epoch,
         )
+}
+
+#[inline]
+fn issubclass_plan_has_plain_target(class: &PyClass) -> bool {
+    let Some((cached_version, cached_epoch, bits)) = class.isinstance_plan_cache.get() else {
+        return false;
+    };
+    (bits & (ISSUBCLASS_PLAIN_TARGET_KNOWN | ISSUBCLASS_PLAIN_TARGET))
+        == (ISSUBCLASS_PLAIN_TARGET_KNOWN | ISSUBCLASS_PLAIN_TARGET)
+        && pyrust_core::class_cache_stamp_matches(
+            class.mutation_version.get(),
+            cached_version,
+            cached_epoch,
+        )
+}
+
+/// Zero-dispatch `issubclass(cls, classinfo)` fast path (issue #3916).
+///
+/// Only handles single `PyClass`-vs-`PyClass` checks. Unlike `isinstance`,
+/// CPython 3.12's `PyObject_IsSubclass` dispatches `type(classinfo).__subclasscheck__`
+/// even when `cls is classinfo`, so `Rc::ptr_eq` is checked only after proving
+/// that `classinfo` is hook-free (canonical `object`/primitive or stamped plain
+/// target under its current `(mutation_version, class_epoch)` stamp).
+///
+/// Returns `None` for non-class `cls`, tuple/union/instance/invalid `classinfo`,
+/// uncached targets, or hook-bearing/Protocol/legacy-alias targets so the caller
+/// falls through to canonical `issubclass_check`.
+#[inline]
+pub(crate) fn issubclass_fast(cls: &Value, classinfo: &Value) -> Option<bool> {
+    let (
+        Some(pyrust_core::Opaque::PyClass(cls_rc)),
+        Some(pyrust_core::Opaque::PyClass(classinfo_rc)),
+    ) = (cls.as_opaque(), classinfo.as_opaque())
+    else {
+        return None;
+    };
+    let is_plain = {
+        let classinfo_borrowed = classinfo_rc.borrow();
+        if let Some(tag) = classinfo_borrowed.canonical_tag {
+            if tag == pyrust_core::CanonicalClassTag::Object {
+                return Some(true);
+            }
+            tag.is_primitive()
+        } else {
+            issubclass_plan_has_plain_target(&classinfo_borrowed)
+        }
+    };
+    if !is_plain {
+        return None;
+    }
+    Some(Rc::ptr_eq(cls_rc, classinfo_rc) || class_inherits_from_borrowing(cls_rc, classinfo_rc))
 }
 
 /// Non-cloning MRO base-chain search (excludes the universal `object` root,
@@ -1101,5 +1164,130 @@ mod isinstance_fast_tests {
             nested = Value::tuple(vec![nested]);
         }
         assert_eq!(isinstance_fast(&inst, &nested), None);
+    }
+
+    #[test]
+    fn issubclass_fast_plan_bits_do_not_disturb_isinstance_bits() {
+        let cls = make_class("SharedStamp", None);
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        record_isinstance_plain_target(&cls, true);
+        record_issubclass_plain_target(&cls, true);
+
+        let (_, _, bits) = cls.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_TARGET
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+                | ISSUBCLASS_PLAIN_TARGET_KNOWN
+                | ISSUBCLASS_PLAIN_TARGET
+        );
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        assert!(isinstance_plan_has_plain_target(&cls.borrow()));
+        assert!(issubclass_plan_has_plain_target(&cls.borrow()));
+
+        // Flipping issubclass target to false must preserve bits 0..=3.
+        record_issubclass_plain_target(&cls, false);
+        let (_, _, bits) = cls.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_TARGET
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+                | ISSUBCLASS_PLAIN_TARGET_KNOWN
+        );
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        assert!(isinstance_plan_has_plain_target(&cls.borrow()));
+        assert!(!issubclass_plan_has_plain_target(&cls.borrow()));
+
+        // Flipping isinstance target to false must preserve bits 4..=5.
+        record_issubclass_plain_target(&cls, true);
+        record_isinstance_plain_target(&cls, false);
+        let (_, _, bits) = cls.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+                | ISSUBCLASS_PLAIN_TARGET_KNOWN
+                | ISSUBCLASS_PLAIN_TARGET
+        );
+        assert!(class_is_plain_isinstance_receiver(&cls));
+        assert!(!isinstance_plan_has_plain_target(&cls.borrow()));
+        assert!(issubclass_plan_has_plain_target(&cls.borrow()));
+    }
+
+    #[test]
+    fn issubclass_fast_respects_stamp_mro_object_primitives_and_invalidation() {
+        let base_a = make_class("SubBaseA", None);
+        let base_b = make_class("SubBaseB", None);
+        let mixin = make_class("SubMixin", None);
+        let child = make_class("SubChild", Some(Rc::clone(&base_a)));
+        child.borrow_mut().extra_bases.push(Rc::clone(&mixin));
+
+        let a_val = Value::py_class(Rc::clone(&base_a));
+        let b_val = Value::py_class(Rc::clone(&base_b));
+        let mixin_val = Value::py_class(Rc::clone(&mixin));
+        let child_val = Value::py_class(Rc::clone(&child));
+
+        // Unstamped target falls back even for self-checks (`issubclass(A, A)`),
+        // because CPython dispatches metaclass `__subclasscheck__` before identity.
+        assert_eq!(issubclass_fast(&a_val, &a_val), None);
+        assert_eq!(issubclass_fast(&child_val, &a_val), None);
+        assert_eq!(issubclass_fast(&child_val, &mixin_val), None);
+
+        // Non-plain stamp also falls back even for self-checks.
+        record_issubclass_plain_target(&base_a, false);
+        assert_eq!(issubclass_fast(&a_val, &a_val), None);
+        assert_eq!(issubclass_fast(&child_val, &a_val), None);
+
+        // Stamped plain targets settle directly.
+        record_issubclass_plain_target(&base_a, true);
+        record_issubclass_plain_target(&base_b, true);
+        record_issubclass_plain_target(&mixin, true);
+        assert_eq!(issubclass_fast(&a_val, &a_val), Some(true));
+        assert_eq!(issubclass_fast(&child_val, &a_val), Some(true));
+        assert_eq!(issubclass_fast(&child_val, &mixin_val), Some(true));
+        assert_eq!(issubclass_fast(&child_val, &b_val), Some(false));
+
+        // Non-class operands always fall back so hooks / TypeError order holds.
+        assert_eq!(issubclass_fast(&Value::int(5), &a_val), None);
+        assert_eq!(issubclass_fast(&child_val, &Value::int(5)), None);
+
+        // Canonical `object` and primitive targets answer without needing a stamp.
+        let obj_val = Value::py_class(object_class_singleton());
+        assert_eq!(issubclass_fast(&child_val, &obj_val), Some(true));
+        assert_eq!(issubclass_fast(&Value::int(5), &obj_val), None);
+        let int_cls = primitive_class_by_name("int").unwrap();
+        let bool_cls = primitive_class_by_name("bool").unwrap();
+        let int_val = Value::py_class(int_cls);
+        let bool_val = Value::py_class(bool_cls);
+        assert_eq!(issubclass_fast(&bool_val, &int_val), Some(true));
+        assert_eq!(issubclass_fast(&int_val, &bool_val), Some(false));
+        assert_eq!(issubclass_fast(&int_val, &int_val), Some(true));
+
+        // Live `__bases__` walk sees reassignment; epoch bump invalidates stamps.
+        {
+            let mut c = child.borrow_mut();
+            c.base = Some(Rc::clone(&base_b));
+            c.bump_mutation_version();
+        }
+        pyrust_core::bump_class_epoch();
+        assert_eq!(issubclass_fast(&child_val, &a_val), None);
+        assert_eq!(issubclass_fast(&child_val, &b_val), None);
+
+        record_issubclass_plain_target(&base_a, true);
+        record_issubclass_plain_target(&base_b, true);
+        assert_eq!(issubclass_fast(&child_val, &a_val), Some(false));
+        assert_eq!(issubclass_fast(&child_val, &b_val), Some(true));
+
+        // Saturated mutation_version refuses to cache.
+        let sat = make_class("SubSaturated", None);
+        sat.borrow().mutation_version.set(u64::MAX);
+        record_issubclass_plain_target(&sat, true);
+        assert_eq!(sat.borrow().isinstance_plan_cache.get(), None);
+        assert!(!issubclass_plan_has_plain_target(&sat.borrow()));
     }
 }
