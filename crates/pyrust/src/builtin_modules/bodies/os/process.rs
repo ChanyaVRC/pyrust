@@ -1,18 +1,37 @@
 //! Process & system control operations exposed by `os`:
 //! `system`, `popen` (`_wrap_close`), `kill`, `waitpid`,
-//! `waitstatus_to_exitcode`, `abort`, `umask`, `getlogin`, and `times`.
+//! `waitstatus_to_exitcode`, `abort`, `umask`, `getlogin`, `times`,
+//! `exec*` (`execv`/`execve`/`execl`/`execle`/`execlp`/`execlpe`/`execvp`/`execvpe`),
+//! and `spawn*` (`spawnv`/`spawnve`/`spawnl`/`spawnle`, plus Unix `spawnvp*`/`spawnlp*`).
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 
+use crate::builtin_modules::genericpath::ops as gp;
 use crate::builtin_modules::macros::native_state::set_native_state;
-use crate::error::{PyError, Result};
-use crate::interpreter::Interpreter;
+use crate::error::{PyError, PyErrorKind, Result};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
 
+use super::environment;
 use super::result_types::make_times_result;
+
+// ── Process creation mode constants (`P_*`) ──────────────────────────────────
+
+pub(super) const P_WAIT: i64 = 0;
+pub(super) const P_NOWAIT: i64 = 1;
+#[cfg(windows)]
+pub(super) const P_OVERLAY: i64 = 2;
+#[cfg(windows)]
+pub(super) const P_NOWAITO: i64 = 3;
+#[cfg(not(windows))]
+pub(super) const P_NOWAITO: i64 = 1;
+#[cfg(windows)]
+pub(super) const P_DETACH: i64 = 4;
 
 fn shell_command(cmd: &str) -> Command {
     #[cfg(windows)]
@@ -392,41 +411,24 @@ pub(super) fn waitpid(pid: i64, options: i64) -> Result<Value> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            GetExitCodeProcess, INFINITE, WaitForSingleObject,
         };
-        if options != 0 {
-            return Err(PyError::named(
-                "OSError",
-                "options must be 0 on Windows".to_string(),
-            ));
-        }
+        // CPython on Windows calls UCRT `_cwait(&status, pid, options)`, where
+        // `pid` is a Win32 process HANDLE returned by `os.spawn*(P_NOWAIT, ...)`
+        // and `options` is ignored.
+        let _ = options;
         if pid <= 0 {
-            return Err(PyError::named(
-                "ChildProcessError",
-                "No child processes".to_string(),
-            ));
+            return Err(crt_errno_to_py(10, None));
         }
-        // SAFETY: waits on process handle and reads its exit code.
+        let handle = pid as usize as HANDLE;
+        // SAFETY: `handle` is validated by `WaitForSingleObject`; invalid
+        // handles return `WAIT_FAILED` without crashing.
         unsafe {
-            let handle = OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid as u32,
-            );
-            if handle.is_null() {
-                return Err(PyError::named(
-                    "ChildProcessError",
-                    "No child processes".to_string(),
-                ));
-            }
             let wait_res = WaitForSingleObject(handle, INFINITE);
             if wait_res == WAIT_FAILED {
-                let err = std::io::Error::last_os_error();
-                CloseHandle(handle);
-                return Err(PyError::from_io_error(&err, None));
+                return Err(crt_errno_to_py(10, None));
             }
             let mut exit_code: u32 = 0;
             let ok = GetExitCodeProcess(handle, &mut exit_code);
@@ -661,4 +663,805 @@ pub(super) fn times() -> Result<Value> {
     {
         Ok(make_times_result(0.0, 0.0, 0.0, 0.0, 0.0))
     }
+}
+
+// ── exec* and spawn* helpers ─────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn crt_errno_to_py(errno: i32, filename: Option<&str>) -> PyError {
+    let (class_name, msg): (&'static str, &'static str) = match errno {
+        2 => ("FileNotFoundError", "No such file or directory"),
+        7 => ("OSError", "Arg list too long"),
+        8 => ("OSError", "Exec format error"),
+        9 => ("OSError", "Bad file descriptor"),
+        10 => ("ChildProcessError", "No child processes"),
+        11 => ("BlockingIOError", "Resource temporarily unavailable"),
+        12 => ("OSError", "Not enough space"),
+        13 => ("PermissionError", "Permission denied"),
+        17 => ("FileExistsError", "File exists"),
+        20 => ("NotADirectoryError", "Not a directory"),
+        21 => ("IsADirectoryError", "Is a directory"),
+        22 => ("OSError", "Invalid argument"),
+        _ => ("OSError", "OS error"),
+    };
+    PyError::new(PyErrorKind::OsError {
+        class_name,
+        errno: errno as i64,
+        strerror: msg.to_string(),
+        filename: filename.map(str::to_owned),
+        filename2: None,
+    })
+}
+
+fn flush_std_streams() {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
+/// Extract a list or tuple of path/string arguments (`argv`).
+fn extract_argv_list(
+    interp: &mut Interpreter,
+    argv: &Value,
+    fn_name: &str,
+) -> Result<Vec<OsString>> {
+    let items: Vec<Value> = match argv.kind() {
+        ValueKind::List(l) => l.clone(),
+        ValueKind::Tuple(t) => t.to_vec(),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                format!("{fn_name}() arg 2 must be a tuple or list"),
+            ));
+        }
+    };
+    extract_argv_slice(interp, &items, fn_name)
+}
+
+fn extract_argv_slice(
+    interp: &mut Interpreter,
+    items: &[Value],
+    fn_name: &str,
+) -> Result<Vec<OsString>> {
+    if items.is_empty() {
+        return Err(PyError::named(
+            "ValueError",
+            format!("{fn_name}() arg 2 cannot be empty"),
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let pv = gp::fspath_resolve(interp, item).map_err(|_| {
+            PyError::named(
+                "TypeError",
+                format!("{fn_name}() arg 2 must contain only strings"),
+            )
+        })?;
+        let pb = pv.to_path_buf().map_err(|_| {
+            PyError::named(
+                "TypeError",
+                format!("{fn_name}() arg 2 must contain only strings"),
+            )
+        })?;
+        out.push(pb.into_os_string());
+    }
+    if out[0].is_empty() {
+        return Err(PyError::named(
+            "ValueError",
+            format!("{fn_name}() arg 2 first element cannot be empty"),
+        ));
+    }
+    Ok(out)
+}
+
+/// Extract an environment mapping (`dict`, `os.environ`, or any mapping with
+/// `.keys()` and `__getitem__`) into `(key, value)` `OsString` pairs.
+fn extract_env_pairs(
+    interp: &mut Interpreter,
+    env: &Value,
+) -> Result<Vec<(OsString, OsString)>> {
+    let keys_fn = interp.get_attr(env, "keys")?;
+    let keys_obj = interp.call_function_expanded(keys_fn, &[])?;
+    let keys = interp.collect_iterable(&keys_obj)?;
+    let getitem_fn = interp.get_attr(env, "__getitem__")?;
+    let mut raw_pairs: Vec<(Value, Value)> = Vec::with_capacity(keys.len());
+    for k in keys {
+        let v = interp.call_function_expanded(
+            getitem_fn.clone(),
+            &[ExpandedCallArg {
+                name: None,
+                value: k.clone(),
+            }],
+        )?;
+        raw_pairs.push((k, v));
+    }
+
+    let mut pairs = Vec::with_capacity(raw_pairs.len());
+    for (k_val, v_val) in raw_pairs {
+        let k_pv = gp::fspath_resolve(interp, &k_val)?;
+        let v_pv = gp::fspath_resolve(interp, &v_val)?;
+        let k_pb = k_pv.to_path_buf()?;
+        let v_pb = v_pv.to_path_buf()?;
+        let k_os = k_pb.into_os_string();
+        let v_os = v_pb.into_os_string();
+        if k_os.is_empty() || k_os.to_string_lossy().contains('=') {
+            return Err(PyError::named(
+                "ValueError",
+                "illegal environment variable name".to_string(),
+            ));
+        }
+        pairs.push((k_os, v_os));
+    }
+    Ok(pairs)
+}
+
+#[cfg(windows)]
+fn os_str_to_wide_nul(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = s.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(PyError::named(
+            "ValueError",
+            "embedded null character".to_string(),
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn build_wide_cmdline(argv: &[OsString]) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut cmdline: Vec<u16> = Vec::new();
+    for (i, arg) in argv.iter().enumerate() {
+        if i > 0 {
+            cmdline.push(u16::from(b' '));
+        }
+        for unit in arg.encode_wide() {
+            if unit == 0 {
+                return Err(PyError::named(
+                    "ValueError",
+                    "embedded null character".to_string(),
+                ));
+            }
+            cmdline.push(unit);
+        }
+    }
+    cmdline.push(0);
+    Ok(cmdline)
+}
+
+#[cfg(windows)]
+fn build_wide_env_block(pairs: &[(OsString, OsString)]) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // Win32 `CreateProcessW(CREATE_UNICODE_ENVIRONMENT)` requires entries sorted
+    // case-insensitively by name, each NUL-terminated, with a trailing NUL.
+    let mut sorted: Vec<(&OsString, &OsString)> = pairs.iter().map(|(k, v)| (k, v)).collect();
+    sorted.sort_by(|(a, _), (b, _)| {
+        a.to_string_lossy()
+            .to_uppercase()
+            .cmp(&b.to_string_lossy().to_uppercase())
+    });
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in sorted {
+        for unit in k.encode_wide() {
+            if unit == 0 {
+                return Err(PyError::named(
+                    "ValueError",
+                    "embedded null character".to_string(),
+                ));
+            }
+            block.push(unit);
+        }
+        block.push(u16::from(b'='));
+        for unit in v.encode_wide() {
+            if unit == 0 {
+                return Err(PyError::named(
+                    "ValueError",
+                    "embedded null character".to_string(),
+                ));
+            }
+            block.push(unit);
+        }
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// Spawn a Windows process via Win32 `CreateProcessW` (immune to UCRT's
+/// `_wspawnve` / `_wexecve` environment-block crash on hosts without `=C:`
+/// hidden drive variables, and thread-safe).
+#[cfg(windows)]
+fn create_process_windows(
+    path: &std::path::Path,
+    argv: &[OsString],
+    env: Option<&[(OsString, OsString)]>,
+    detached: bool,
+) -> Result<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let path_disp = path.to_string_lossy();
+    if path.as_os_str().is_empty() {
+        return Err(crt_errno_to_py(22, Some(&path_disp)));
+    }
+    let wide_path = os_str_to_wide_nul(path.as_os_str())?;
+    let mut cmdline = build_wide_cmdline(argv)?;
+    let env_block = match env {
+        Some(pairs) => Some(build_wide_env_block(pairs)?),
+        None => None,
+    };
+
+    let mut flags: u32 = 0;
+    if env_block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    if detached {
+        flags |= DETACHED_PROCESS;
+    }
+
+    flush_std_streams();
+    // SAFETY: `si` and `pi` are zero-initialized; all wide buffers are
+    // NUL-terminated (and `cmdline` is mutable as required by `CreateProcessW`).
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let env_ptr = env_block
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr().cast::<std::ffi::c_void>());
+        let ok = CreateProcessW(
+            wide_path.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // inherit handles (including stdio)
+            flags,
+            env_ptr,
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(PyError::from_io_error(&err, Some(&path_disp)));
+        }
+        CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+}
+
+#[cfg(unix)]
+fn os_str_to_cstring(s: &std::ffi::OsStr) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes())
+        .map_err(|_| PyError::named("ValueError", "embedded null byte".to_string()))
+}
+
+#[cfg(unix)]
+fn build_c_argv(argv: &[OsString]) -> Result<Vec<std::ffi::CString>> {
+    argv.iter().map(|a| os_str_to_cstring(a)).collect()
+}
+
+#[cfg(unix)]
+fn build_c_envp(pairs: &[(OsString, OsString)]) -> Result<Vec<std::ffi::CString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        let mut bytes = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+        bytes.extend_from_slice(k.as_bytes());
+        bytes.push(b'=');
+        bytes.extend_from_slice(v.as_bytes());
+        let c = std::ffi::CString::new(bytes)
+            .map_err(|_| PyError::named("ValueError", "embedded null byte".to_string()))?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+fn path_has_dirname(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let (head, _) = crate::builtin_modules::ntpath::ops::nt_split_str(&s);
+        !head.is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        let (head, _) = crate::builtin_modules::posixpath::ops::posix_split_str(&s);
+        !head.is_empty()
+    }
+}
+
+fn resolve_exec_candidates(
+    interp: &mut Interpreter,
+    file_path: PathBuf,
+    env: Option<&Value>,
+) -> Result<Vec<PathBuf>> {
+    if path_has_dirname(&file_path) {
+        return Ok(vec![file_path]);
+    }
+    let path_list_val = environment::get_exec_path(interp, env)?;
+    let dirs = interp.collect_iterable(&path_list_val)?;
+    let mut out = Vec::with_capacity(dirs.len());
+    for dir_val in dirs {
+        let dir_pv = gp::fspath_resolve(interp, &dir_val)?;
+        let dir_pb = dir_pv.to_path_buf()?;
+        out.push(dir_pb.join(&file_path));
+    }
+    Ok(out)
+}
+
+fn exec_raw(
+    path: &std::path::Path,
+    argv: &[OsString],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Value> {
+    let path_disp = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let _ = path_disp;
+        let handle = create_process_windows(path, argv, env, false)?;
+        // SAFETY: `handle` is an open process handle returned by `CreateProcessW`.
+        unsafe { CloseHandle(handle) };
+        std::process::exit(0);
+    }
+    #[cfg(unix)]
+    {
+        let c_path = os_str_to_cstring(path.as_os_str())?;
+        let c_argv = build_c_argv(argv)?;
+        let mut argv_ptrs: Vec<*const std::ffi::c_char> =
+            c_argv.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+        flush_std_streams();
+        if let Some(pairs) = env {
+            let c_envp = build_c_envp(pairs)?;
+            let mut envp_ptrs: Vec<*const std::ffi::c_char> =
+                c_envp.iter().map(|s| s.as_ptr()).collect();
+            envp_ptrs.push(std::ptr::null());
+            // SAFETY: all CStrings are NUL-terminated and outlive the call.
+            unsafe { libc::execve(c_path.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+        } else {
+            // SAFETY: all CStrings are NUL-terminated and outlive the call.
+            unsafe { libc::execv(c_path.as_ptr(), argv_ptrs.as_ptr()) };
+        }
+        Err(PyError::from_io_error(
+            &std::io::Error::last_os_error(),
+            Some(&path_disp),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, argv, env, path_disp);
+        Err(PyError::named(
+            "NotImplementedError",
+            "os.execv is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+pub(super) fn execv(interp: &mut Interpreter, path: &Value, argv: &Value) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, path)?;
+    let pb = pv.to_path_buf()?;
+    let args = extract_argv_list(interp, argv, "execv")?;
+    exec_raw(&pb, &args, None)
+}
+
+pub(super) fn execve(
+    interp: &mut Interpreter,
+    path: &Value,
+    argv: &Value,
+    env: &Value,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, path)?;
+    let pb = pv.to_path_buf()?;
+    let args = extract_argv_list(interp, argv, "execve")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    exec_raw(&pb, &args, Some(&pairs))
+}
+
+pub(super) fn execl(interp: &mut Interpreter, file: &Value, args: &[Value]) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, args, "execv")?;
+    exec_raw(&pb, &argv, None)
+}
+
+pub(super) fn execle(interp: &mut Interpreter, file: &Value, args: &[Value]) -> Result<Value> {
+    let Some((env, rest)) = args.split_last() else {
+        return Err(PyError::named(
+            "IndexError",
+            "tuple index out of range".to_string(),
+        ));
+    };
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, rest, "execve")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    exec_raw(&pb, &argv, Some(&pairs))
+}
+
+fn execvpe_impl(
+    interp: &mut Interpreter,
+    file: &Value,
+    argv: &[OsString],
+    env: Option<&Value>,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let env_pairs = match env {
+        Some(e) => Some(extract_env_pairs(interp, e)?),
+        None => None,
+    };
+    let candidates = resolve_exec_candidates(interp, pb.clone(), env)?;
+    let mut saved_exc: Option<PyError> = None;
+    let mut last_exc: Option<PyError> = None;
+    for candidate in candidates {
+        match exec_raw(&candidate, argv, env_pairs.as_deref()) {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                let is_not_found =
+                    err.class_name_is("FileNotFoundError") || err.class_name_is("NotADirectoryError");
+                if is_not_found {
+                    last_exc = Some(err);
+                } else if err.class_name_is("OSError") {
+                    if saved_exc.is_none() {
+                        saved_exc = Some(err);
+                    } else {
+                        last_exc = Some(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = saved_exc.or(last_exc) {
+        Err(err)
+    } else {
+        let disp = pb.to_string_lossy();
+        Err(PyError::new(PyErrorKind::OsError {
+            class_name: "FileNotFoundError",
+            errno: 2,
+            strerror: "No such file or directory".to_string(),
+            filename: Some(disp.into_owned()),
+            filename2: None,
+        }))
+    }
+}
+
+pub(super) fn execvp(interp: &mut Interpreter, file: &Value, args: &Value) -> Result<Value> {
+    let argv = extract_argv_list(interp, args, "execv")?;
+    execvpe_impl(interp, file, &argv, None)
+}
+
+pub(super) fn execvpe(
+    interp: &mut Interpreter,
+    file: &Value,
+    args: &Value,
+    env: &Value,
+) -> Result<Value> {
+    let argv = extract_argv_list(interp, args, "execve")?;
+    execvpe_impl(interp, file, &argv, Some(env))
+}
+
+pub(super) fn execlp(interp: &mut Interpreter, file: &Value, args: &[Value]) -> Result<Value> {
+    let argv = extract_argv_slice(interp, args, "execv")?;
+    execvpe_impl(interp, file, &argv, None)
+}
+
+pub(super) fn execlpe(interp: &mut Interpreter, file: &Value, args: &[Value]) -> Result<Value> {
+    let Some((env, rest)) = args.split_last() else {
+        return Err(PyError::named(
+            "IndexError",
+            "tuple index out of range".to_string(),
+        ));
+    };
+    let argv = extract_argv_slice(interp, rest, "execve")?;
+    execvpe_impl(interp, file, &argv, Some(env))
+}
+
+#[cfg(windows)]
+fn spawn_windows_raw(
+    mode: i64,
+    path: &std::path::Path,
+    argv: &[OsString],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Value> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    if !matches!(mode, P_WAIT | P_NOWAIT | P_OVERLAY | P_NOWAITO | P_DETACH) {
+        return Err(crt_errno_to_py(22, None));
+    }
+    let handle = create_process_windows(path, argv, env, mode == P_DETACH)?;
+    match mode {
+        P_WAIT => {
+            // SAFETY: `handle` is an open process handle returned by `CreateProcessW`.
+            unsafe {
+                let wait_res = WaitForSingleObject(handle, INFINITE);
+                if wait_res == WAIT_FAILED {
+                    let err = std::io::Error::last_os_error();
+                    CloseHandle(handle);
+                    return Err(PyError::from_io_error(&err, None));
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code);
+                let err = std::io::Error::last_os_error();
+                CloseHandle(handle);
+                if ok == 0 {
+                    return Err(PyError::from_io_error(&err, None));
+                }
+                Ok(Value::int(exit_code as i32 as i64))
+            }
+        }
+        P_NOWAIT | P_NOWAITO => Ok(Value::int(handle as isize as i64)),
+        P_DETACH => {
+            // SAFETY: `handle` is owned by this function.
+            unsafe { CloseHandle(handle) };
+            Ok(Value::int(0))
+        }
+        P_OVERLAY => {
+            // SAFETY: `handle` is owned by this function.
+            unsafe { CloseHandle(handle) };
+            std::process::exit(0);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_raw(
+    mode: i64,
+    candidates: &[PathBuf],
+    argv: &[OsString],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Value> {
+    let c_paths: Vec<std::ffi::CString> = candidates
+        .iter()
+        .map(|p| os_str_to_cstring(p.as_os_str()))
+        .collect::<Result<Vec<_>>>()?;
+    let c_argv = build_c_argv(argv)?;
+    let mut argv_ptrs: Vec<*const std::ffi::c_char> =
+        c_argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let c_envp = match env {
+        Some(pairs) => Some(build_c_envp(pairs)?),
+        None => None,
+    };
+    let envp_ptrs: Option<Vec<*const std::ffi::c_char>> = c_envp.as_ref().map(|vec| {
+        let mut ptrs: Vec<*const std::ffi::c_char> = vec.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        ptrs
+    });
+
+    flush_std_streams();
+    // SAFETY: `fork()` creates a child process; the child executes only
+    // async-signal-safe `execv`/`execve` and `_exit(127)` using pre-built buffers.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(PyError::from_io_error(
+            &std::io::Error::last_os_error(),
+            None,
+        ));
+    }
+    if pid == 0 {
+        for c_path in &c_paths {
+            if let Some(ref eptrs) = envp_ptrs {
+                unsafe { libc::execve(c_path.as_ptr(), argv_ptrs.as_ptr(), eptrs.as_ptr()) };
+            } else {
+                unsafe { libc::execv(c_path.as_ptr(), argv_ptrs.as_ptr()) };
+            }
+        }
+        unsafe { libc::_exit(127) };
+    }
+    if mode == P_NOWAIT {
+        return Ok(Value::int(pid as i64));
+    }
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `status` is a valid out-pointer.
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PyError::from_io_error(&err, None));
+        }
+        if libc::WIFSTOPPED(status) {
+            continue;
+        }
+        return waitstatus_to_exitcode(status as i64);
+    }
+}
+
+pub(super) fn spawnv(
+    interp: &mut Interpreter,
+    mode: i64,
+    path: &Value,
+    argv: &Value,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, path)?;
+    let pb = pv.to_path_buf()?;
+    let args = extract_argv_list(interp, argv, "spawnv")?;
+    #[cfg(windows)]
+    {
+        spawn_windows_raw(mode, &pb, &args, None)
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_raw(mode, &[pb], &args, None)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (mode, pb, args);
+        Err(PyError::named(
+            "NotImplementedError",
+            "os.spawnv is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+pub(super) fn spawnve(
+    interp: &mut Interpreter,
+    mode: i64,
+    path: &Value,
+    argv: &Value,
+    env: &Value,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, path)?;
+    let pb = pv.to_path_buf()?;
+    let args = extract_argv_list(interp, argv, "spawnve")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    #[cfg(windows)]
+    {
+        spawn_windows_raw(mode, &pb, &args, Some(&pairs))
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_raw(mode, &[pb], &args, Some(&pairs))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (mode, pb, args, pairs);
+        Err(PyError::named(
+            "NotImplementedError",
+            "os.spawnve is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+pub(super) fn spawnl(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, args, "spawnv")?;
+    #[cfg(windows)]
+    {
+        spawn_windows_raw(mode, &pb, &argv, None)
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_raw(mode, &[pb], &argv, None)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (mode, pb, argv);
+        Err(PyError::named(
+            "NotImplementedError",
+            "os.spawnl is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+pub(super) fn spawnle(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    let Some((env, rest)) = args.split_last() else {
+        return Err(PyError::named(
+            "IndexError",
+            "tuple index out of range".to_string(),
+        ));
+    };
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, rest, "spawnve")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    #[cfg(windows)]
+    {
+        spawn_windows_raw(mode, &pb, &argv, Some(&pairs))
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_raw(mode, &[pb], &argv, Some(&pairs))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (mode, pb, argv, pairs);
+        Err(PyError::named(
+            "NotImplementedError",
+            "os.spawnle is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn spawnvp(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &Value,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_list(interp, args, "spawnvp")?;
+    let candidates = resolve_exec_candidates(interp, pb, None)?;
+    spawn_unix_raw(mode, &candidates, &argv, None)
+}
+
+#[cfg(unix)]
+pub(super) fn spawnvpe(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &Value,
+    env: &Value,
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_list(interp, args, "spawnvpe")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    let candidates = resolve_exec_candidates(interp, pb, Some(env))?;
+    spawn_unix_raw(mode, &candidates, &argv, Some(&pairs))
+}
+
+#[cfg(unix)]
+pub(super) fn spawnlp(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, args, "spawnvp")?;
+    let candidates = resolve_exec_candidates(interp, pb, None)?;
+    spawn_unix_raw(mode, &candidates, &argv, None)
+}
+
+#[cfg(unix)]
+pub(super) fn spawnlpe(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    let Some((env, rest)) = args.split_last() else {
+        return Err(PyError::named(
+            "IndexError",
+            "tuple index out of range".to_string(),
+        ));
+    };
+    let pv = gp::fspath_resolve(interp, file)?;
+    let pb = pv.to_path_buf()?;
+    let argv = extract_argv_slice(interp, rest, "spawnvpe")?;
+    let pairs = extract_env_pairs(interp, env)?;
+    let candidates = resolve_exec_candidates(interp, pb, Some(env))?;
+    spawn_unix_raw(mode, &candidates, &argv, Some(&pairs))
 }

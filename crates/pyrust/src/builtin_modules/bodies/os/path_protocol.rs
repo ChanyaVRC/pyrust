@@ -251,8 +251,12 @@ pub(super) fn post_load_os_module(
     interp: &mut Interpreter,
     mod_rc: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
-    // 1a. Bind `os.path` via `load_module` so `os.path` constructs at most once.
-    let os_path = interp.load_module("os.path")?;
+    // 1a. Alias `os.path` to the platform path module (`ntpath` on Windows,
+    // `posixpath` on POSIX) and publish it in `sys.modules["os.path"]`,
+    // matching CPython 3.12's `Lib/os.py`.
+    let platform_path_name = if cfg!(windows) { "ntpath" } else { "posixpath" };
+    let os_path = interp.load_module(platform_path_name)?;
+    interp.register_module_alias("os.path", &os_path)?;
     mod_rc.borrow_mut().insert_attr("path".to_string(), os_path);
 
     // 1b. On Unix, mirror POSIX-only exports and install `os.environb`.

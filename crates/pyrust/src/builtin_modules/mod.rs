@@ -634,13 +634,13 @@ pyrust_builtin_modules! {
     errno,
     @flat builtins,
     // Cross-platform path modules (issue #3245): pure native Rust, importable
-    // on ALL platforms matching CPython 3.12. Must precede `os.path` and `os`.
+    // on ALL platforms matching CPython 3.12. Must precede `os`.
     genericpath,
     posixpath,
     ntpath,
     nturl2path,
-    "os.path" as os_path,
-    // `os` binds `os.path` via `os::post_load_init` using `interp.load_module("os.path")`.
+    // `os` aliases `os.path` (and `sys.modules["os.path"]`) to `ntpath` on
+    // Windows and `posixpath` on POSIX via `os::post_load_init` (#3907).
     os,
     // Generation-bound factory callables and dynamic helper classes are
     // installed after the fresh module enters this Interpreter's import cache.
@@ -1584,15 +1584,16 @@ mod lazy_facade_tests {
         reset_builtin_load_counts();
         let mut interp = Interpreter::default();
         interp.load_module("site").expect("startup import site");
+        let platform_path = if cfg!(windows) { "ntpath" } else { "posixpath" };
         assert_eq!(
             builtin_load_count("os"),
             1,
             "os must construct at most once at startup"
         );
         assert_eq!(
-            builtin_load_count("os.path"),
+            builtin_load_count(platform_path),
             1,
-            "os.path must construct at most once at startup"
+            "{platform_path} (aliased as os.path) must construct at most once at startup"
         );
     }
 
@@ -1600,10 +1601,11 @@ mod lazy_facade_tests {
     fn eager_cpython_submodules_construct_exactly_once() {
         reset_builtin_load_counts();
         let mut interp = Interpreter::default();
+        let platform_path = if cfg!(windows) { "ntpath" } else { "posixpath" };
         interp.load_module("os").expect("import os");
         interp.load_module("os.path").expect("import os.path");
         assert_eq!(builtin_load_count("os"), 1);
-        assert_eq!(builtin_load_count("os.path"), 1);
+        assert_eq!(builtin_load_count(platform_path), 1);
 
         interp.load_module("encodings").expect("import encodings");
         interp

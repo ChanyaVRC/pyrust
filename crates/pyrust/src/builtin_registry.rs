@@ -1288,10 +1288,10 @@ mod tests {
 
         // A dotted module: the longest prefix owns the name, so the parent
         // package is never consulted.
-        let nested = module_row("os.path").regs[0].name;
+        let nested = module_row("urllib.parse").regs[0].name;
         let (found, consulted) = consulted_during(|| lookup_registration(nested));
         assert!(found.is_some_and(|registration| std::ptr::eq(registration.name, nested)));
-        assert_eq!(consulted, ["os.path"]);
+        assert_eq!(consulted, ["urllib.parse"]);
 
         // A class member: `os.stat_result` is not a module, so the search
         // falls back to the shorter prefix that is.
