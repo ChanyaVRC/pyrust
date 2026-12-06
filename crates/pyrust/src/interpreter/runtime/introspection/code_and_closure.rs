@@ -663,14 +663,31 @@ impl Interpreter {
             };
             cells.push(slot);
         }
-        let Some(template) = code_obj::function_template(&code) else {
-            return Err(pyrust_core::type_err!(
-                "types.FunctionType() is not supported for code objects that \
-                 were not taken from a function in pyrust"
-            ));
-        };
-        let precompiled_code =
-            code_obj::with_raw_code(&code, Rc::clone).or_else(|| template.precompiled_code.clone());
+        let (template, precompiled_code, global_names_override) =
+            if let Some(template) = code_obj::function_template(&code) {
+                let precompiled = code_obj::with_raw_code(&code, Rc::clone)
+                    .or_else(|| template.precompiled_code.clone());
+                (Some(template), precompiled, None)
+            } else if let Some((compiled_code, name_mode)) =
+                crate::interpreter::with_code_state(&code, |cs| {
+                    (Rc::clone(&cs.code), cs.name_mode.clone())
+                })
+            {
+                let (fncode, gnames) = match name_mode {
+                    Some(program) => {
+                        let nm = program.name_mode_code()?;
+                        (Rc::clone(&nm.code), Some(Rc::clone(&nm.global_names)))
+                    }
+                    None => (compiled_code, None),
+                };
+                let precompiled: Rc<dyn std::any::Any> = fncode;
+                (None, Some(precompiled), gnames)
+            } else {
+                return Err(pyrust_core::type_err!(
+                    "types.FunctionType() is not supported for code objects that \
+                     were not taken from a function in pyrust"
+                ));
+            };
         // Closure cells follow the compiled body's free-variable slot order;
         // the caller supplied them in `co_freevars` order.
         let closure_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]> = match precompiled_code
@@ -699,7 +716,37 @@ impl Interpreter {
             .flatten()
             .unwrap_or_else(Value::none);
 
-        let function = function_from_layout(&template, env, closure_cells, precompiled_code);
+        let function = match template {
+            Some(template) => function_from_layout(&template, env, closure_cells, precompiled_code),
+            None => UserFunction {
+                id: crate::value::next_fn_id(),
+                kind: UserFunctionKind::Regular,
+                name: Rc::from(co_name.as_str()),
+                qualname: Rc::from(co_qualname.as_str()),
+                name_overrides: RefCell::new(None),
+                module: RefCell::new(Value::unset()),
+                doc: RefCell::new(Value::none()),
+                attrs: RefCell::new(None),
+                annotations: RefCell::new(Value::unset()),
+                defaults_override: RefCell::new(None),
+                params: Vec::new(),
+                param_binds: Rc::new(Vec::new()),
+                memo_positional_parameter_count: 0,
+                trampoline_arity: UserFunction::TRAMPOLINE_INELIGIBLE,
+                self_bind: None,
+                local_names: Rc::new(std::collections::HashSet::new()),
+                local_index: Rc::new(std::collections::HashMap::new()),
+                global_names: global_names_override.unwrap_or_default(),
+                nonlocal_names: Rc::new(std::collections::HashSet::new()),
+                env,
+                closure_cells,
+                is_memo_pure: false,
+                iterable_coroutine: std::cell::Cell::new(false),
+                gc: pyrust_core::GcLink::new(),
+                precompiled_code,
+                wrapped_func: None,
+            },
+        };
         *function.module.borrow_mut() = module;
         if co_name != *function.name {
             function.set_user_name(co_name);

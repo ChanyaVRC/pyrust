@@ -41,7 +41,12 @@ pub(crate) struct NativeModuleCode {
 pub(crate) fn is_native_package_main_submodule(name: &str) -> bool {
     matches!(
         name,
-        "zipfile.__main__" | "unittest.__main__" | "venv.__main__" | "ensurepip.__main__"
+        "zipfile.__main__"
+            | "unittest.__main__"
+            | "venv.__main__"
+            | "ensurepip.__main__"
+            | "sqlite3.__main__"
+            | "asyncio.__main__"
     )
 }
 
@@ -95,9 +100,8 @@ pub(crate) fn is_c_builtin_without_code(interp: &mut Interpreter, name: &str) ->
 /// CPython under `alter_sys=True` and `_run_module_as_main`.
 pub(crate) fn native_module_origin(name: &str) -> String {
     match name {
-        "zipfile.__main__" | "unittest.__main__" | "venv.__main__" | "ensurepip.__main__" => {
-            "__main__.py".to_string()
-        }
+        "zipfile.__main__" | "unittest.__main__" | "venv.__main__" | "ensurepip.__main__"
+        | "sqlite3.__main__" | "asyncio.__main__" => "__main__.py".to_string(),
         "json.tool" => "tool.py".to_string(),
         "http.server" => "server.py".to_string(),
         "ensurepip._uninstall" => "_uninstall.py".to_string(),
@@ -351,6 +355,7 @@ fn run_native_cli_entrypoint(
     interp: &mut Interpreter,
     module_name: &str,
     native_mod: &Value,
+    target_ns: Option<&Value>,
     is_main: bool,
 ) -> Result<()> {
     let unconditional = matches!(module_name, "unittest.__main__" | "venv.__main__");
@@ -492,6 +497,20 @@ fn run_native_cli_entrypoint(
             method(interp, native_mod, "demo", &[])?;
             Ok(())
         }
+        "sqlite3.__main__" => {
+            let sys = interp.load_module("sys")?;
+            let argv = attr(interp, &sys, "argv")?;
+            let rest = match argv.kind() {
+                ValueKind::List(items) => Value::list(items.iter().skip(1).cloned().collect()),
+                _ => Value::list(Vec::new()),
+            };
+            method(interp, native_mod, "main", &[rest])?;
+            Ok(())
+        }
+        "asyncio.__main__" => {
+            crate::builtin_modules::asyncio_main::run_main(interp, target_ns)?;
+            Ok(())
+        }
         "unittest.__main__" => {
             let sys = interp.load_module("sys")?;
             let argv = attr(interp, &sys, "argv")?;
@@ -541,7 +560,7 @@ pub(crate) fn exec_native_module_code(
         if let Some(ns) = target_ns {
             populate_namespace(interp, module_name, &native_mod, ns)?;
         }
-        run_native_cli_entrypoint(interp, module_name, &native_mod, is_main)
+        run_native_cli_entrypoint(interp, module_name, &native_mod, target_ns, is_main)
     })();
     guard.restore(interp);
     outcome

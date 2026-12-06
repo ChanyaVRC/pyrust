@@ -81,6 +81,13 @@ fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
             "simple_server.py",
             "import _pyrust_cli\n_pyrust_cli.wsgiref_simple_server()\n",
         ),
+        "sqlite3" | "sqlite3.__main__" => (
+            "__main__.py",
+            "import sys, sqlite3.__main__\nsqlite3.__main__.main(sys.argv[1:])\n",
+        ),
+        "asyncio" | "asyncio.__main__" => {
+            ("__main__.py", "import _pyrust_cli\n_pyrust_cli.asyncio()\n")
+        }
         // `unittest/__main__.py` names its prog `<python> -m unittest` and
         // hides the frames of `__main__` from failure tracebacks.
         "unittest" | "unittest.__main__" => {

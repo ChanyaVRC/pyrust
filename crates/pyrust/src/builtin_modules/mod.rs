@@ -317,6 +317,7 @@ macro_rules! pyrust_builtin_modules {
                 "csv" => return csv::post_load_init(interp, module),
                 "sqlite3" => return sqlite3::post_load_init(interp, module),
                 "sqlite3.dbapi2" => return sqlite3_dbapi2::post_load_init(interp, module),
+                "sqlite3.__main__" => return sqlite3_main::post_load_init(interp, module),
                 "fractions" => return fractions::post_load_init(interp, module),
                 "decimal" => return decimal::post_load_init(interp, module),
                 "datetime" => return datetime::post_load_init(interp, module),
@@ -432,6 +433,7 @@ macro_rules! pyrust_builtin_modules {
                 }
                 "codecs" => return codecs::post_load_init(interp, module),
                 "asyncio" => return asyncio::post_load_init(interp, module),
+                "asyncio.__main__" => return asyncio_main::post_load_init(interp, module),
                 "asyncio.proactor_events" => {
                     return asyncio_proactor_events::post_load_init(interp, module);
                 }
@@ -599,6 +601,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| pickle::native_doc(registry_key))
         .or_else(|| ast::native_doc(registry_key))
         .or_else(|| sqlite3::native_doc(registry_key))
+        .or_else(|| sqlite3_main::native_doc(registry_key))
         .or_else(|| logging::native_doc(registry_key))
         .or_else(|| weakref::native_doc(registry_key))
         .or_else(|| argparse::native_doc(registry_key))
@@ -687,6 +690,7 @@ pyrust_builtin_modules! {
     // event loop, streams, transports/protocols, TLS, Runner, subprocesses,
     // and 26 `asyncio.*` submodules.
     asyncio,
+    "asyncio.__main__" as asyncio_main,
     // `asyncio.proactor_events` (issue #3898): the proactor transports and
     // `BaseProactorEventLoop`; imports on every platform.
     "asyncio.proactor_events" as asyncio_proactor_events,
@@ -1144,6 +1148,7 @@ pyrust_builtin_modules! {
     // (`rusqlite::ffi`).
     sqlite3,
     "sqlite3.dbapi2" as sqlite3_dbapi2,
+    "sqlite3.__main__" as sqlite3_main,
     // `unittest.mock` (issues #3222, #3705): 100% native Rust port of
     // CPython 3.12.3's mocking/patching library (`Mock`, `MagicMock`,
     // `AsyncMock`, `PropertyMock`, `patch`, `create_autospec`, `mock_open`,
