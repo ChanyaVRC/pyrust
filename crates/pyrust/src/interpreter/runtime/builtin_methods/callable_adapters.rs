@@ -153,10 +153,13 @@ impl Interpreter {
     }
 
     /// Direct zero-dispatch fast path for canonical 2-argument builtins at
-    /// plain `Insn::Call` sites when `sys.setprofile` is inactive (issue #3820).
+    /// plain `Insn::Call` sites when `sys.setprofile` is inactive (issues
+    /// #3820, #3916).
     ///
     /// - `isinstance(obj, classinfo)`: runs [`crate::interpreter::isinstance_fast`]
     ///   following CPython 3.12's `Py_IS_TYPE` order and per-class plan stamps.
+    /// - `issubclass(cls, classinfo)`: runs [`crate::interpreter::issubclass_fast`]
+    ///   for plain `PyClass`-vs-`PyClass` checks using per-class plan stamps.
     ///
     /// Returns `None` for any other builtin, uninitialized register slots,
     /// uncached or hook-bearing targets, custom `__class__` receivers, unions,
@@ -172,6 +175,7 @@ impl Interpreter {
         }
         match builtin_name {
             "isinstance" => crate::interpreter::isinstance_fast(arg0, arg1).map(Value::bool_),
+            "issubclass" => crate::interpreter::issubclass_fast(arg0, arg1).map(Value::bool_),
             _ => None,
         }
     }
