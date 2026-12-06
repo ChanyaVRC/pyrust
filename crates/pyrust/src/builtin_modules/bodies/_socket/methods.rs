@@ -27,6 +27,8 @@ use super::{
     resolve_socket_addr, sockaddr_to_py, timeout_to_py, udp_socket_raw, with_socket,
     with_socket_mut, wrap_socket_handle,
 };
+#[cfg(windows)]
+use super::{raw_wsaioctl_keepalive, raw_wsaioctl_u32};
 
 // ── Argument parsing ─────────────────────────────────────────────────────────
 
@@ -580,6 +582,165 @@ pub(crate) fn share(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resul
         return Err(PyError::from_io_error(&super::last_socket_error(), None));
     }
     Ok(Value::bytes(info))
+}
+
+#[cfg(windows)]
+fn int_wrapping_u32(value: &Value) -> u32 {
+    if let Some(n) = int_i64(value) {
+        return n as u64 as u32;
+    }
+    let inner = crate::interpreter::builtin_data_backing(value).unwrap_or_else(|| value.clone());
+    match inner.kind() {
+        ValueKind::BigInt(bi) => {
+            let (sign, digits) = bi.to_u32_digits();
+            let low = digits.first().copied().unwrap_or(0);
+            if matches!(sign, num_bigint::Sign::Minus) {
+                low.wrapping_neg()
+            } else {
+                low
+            }
+        }
+        ValueKind::Int(n) => n as u64 as u32,
+        ValueKind::Bool(b) => u32::from(b),
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+fn ioctl_u32_arg(value: &Value, expected: &str) -> Result<u32> {
+    if !crate::builtin_modules::bz2::support::is_int(value) {
+        return Err(type_error(format!(
+            "{expected}, not {}",
+            value_type_name_str(value)
+        )));
+    }
+    Ok(int_wrapping_u32(value))
+}
+
+#[cfg(windows)]
+fn ioctl_seq3(interp: &mut Interpreter, value: &Value) -> Result<[Value; 3]> {
+    let items: Vec<Value> = match value.kind() {
+        ValueKind::Tuple(t) => t.to_vec(),
+        ValueKind::List(l) => l.clone(),
+        ValueKind::Bytes(b) => b.iter().map(|&x| Value::int(i64::from(x))).collect(),
+        ValueKind::Str(s) => s.chars().map(|c| Value::string(c.to_string())).collect(),
+        _ => {
+            if let Some(b) = extract_bytes_like(value) {
+                b.into_iter().map(|x| Value::int(i64::from(x))).collect()
+            } else {
+                let has_len = interp.get_attr(value, "__len__").is_ok();
+                let has_getitem = interp.get_attr(value, "__getitem__").is_ok();
+                if !(has_len && has_getitem) {
+                    return Err(type_error(format!(
+                        "ioctl() argument 2 must be 3-item sequence, not {}",
+                        value_type_name_str(value)
+                    )));
+                }
+                interp.collect_iterable(value)?
+            }
+        }
+    };
+    if items.len() != 3 {
+        return Err(type_error(format!(
+            "ioctl() argument 2 must be sequence of length 3, not {}",
+            items.len()
+        )));
+    }
+    let mut it = items.into_iter();
+    Ok([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()])
+}
+
+/// `ioctl(cmd, option)` (Windows): control the socket with `WSAIoctl`.
+#[cfg(windows)]
+pub(crate) fn ioctl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let (this, [cmd_val, opt_val]) = meth_tuple::<2, 2>("ioctl", args)?;
+    let cmd_v = cmd_val.unwrap_or_else(Value::none);
+    let opt_v = opt_val.unwrap_or_else(Value::none);
+    let cmd = ioctl_u32_arg(&cmd_v, "ioctl() argument 1 must be int")?;
+
+    enum IoctlOp {
+        RcvAll(u32),
+        KeepAlive(u32, u32, u32),
+        LoopbackFastPath(i32),
+    }
+
+    let op = match cmd {
+        plat::SIO_RCVALL => {
+            let idx = index_of(interp, &opt_v)?;
+            IoctlOp::RcvAll(int_wrapping_u32(&idx))
+        }
+        plat::SIO_KEEPALIVE_VALS => {
+            let items = ioctl_seq3(interp, &opt_v)?;
+            let onoff = ioctl_u32_arg(&items[0], "ioctl() argument 2, item 0 must be int")?;
+            let time = ioctl_u32_arg(&items[1], "ioctl() argument 2, item 1 must be int")?;
+            let interval = ioctl_u32_arg(&items[2], "ioctl() argument 2, item 2 must be int")?;
+            IoctlOp::KeepAlive(onoff, time, interval)
+        }
+        plat::SIO_LOOPBACK_FAST_PATH => {
+            let idx = index_of(interp, &opt_v)?;
+            IoctlOp::LoopbackFastPath(int_wrapping_u32(&idx) as i32)
+        }
+        _ => {
+            return Err(PyError::named(
+                "ValueError",
+                format!("invalid ioctl command {cmd}"),
+            ));
+        }
+    };
+
+    let handle = handle_of(interp, &this)?;
+    let run_ioctl = |raw: i64, op: &IoctlOp| -> std::io::Result<u32> {
+        match *op {
+            IoctlOp::RcvAll(val) => raw_wsaioctl_u32(raw, plat::SIO_RCVALL, val),
+            IoctlOp::KeepAlive(onoff, time, interval) => {
+                raw_wsaioctl_keepalive(raw, onoff, time, interval)
+            }
+            IoctlOp::LoopbackFastPath(val) => {
+                raw_wsaioctl_u32(raw, plat::SIO_LOOPBACK_FAST_PATH, val as u32)
+            }
+        }
+    };
+
+    with_socket_mut(&handle, |sock| {
+        if matches!(sock.backend, SocketBackend::Closed) {
+            return Err(closed_socket_error());
+        }
+        let bytes_returned = if let Some(raw) = sock.raw_handle() {
+            run_ioctl(raw, &op).map_err(|e| PyError::from_io_error(&e, None))?
+        } else {
+            // Unbound socket has no OS handle yet; validate via a temporary
+            // Winsock socket with matching (family, type, proto), then persist
+            // the setting so it is replayed when bind()/connect() creates it.
+            super::resolver::ensure_winsock();
+            // SAFETY: creating a temporary Winsock handle with valid parameters.
+            let tmp = unsafe {
+                wsa::socket_w(
+                    sock.family as i32,
+                    sock.sock_type as i32,
+                    sock.proto as i32,
+                    std::ptr::null(),
+                    0,
+                    wsa::WSA_FLAG_OVERLAPPED | wsa::WSA_FLAG_NO_HANDLE_INHERIT,
+                )
+            };
+            if tmp == wsa::INVALID_SOCKET {
+                return Err(PyError::from_io_error(&super::last_socket_error(), None));
+            }
+            let res = run_ioctl(tmp as i64, &op);
+            let _ = super::raw_close(tmp as i64);
+            res.map_err(|e| PyError::from_io_error(&e, None))?
+        };
+        match op {
+            IoctlOp::KeepAlive(onoff, time, interval) => {
+                sock.opts.keepalive_vals = Some((onoff, time, interval));
+            }
+            IoctlOp::LoopbackFastPath(val) => {
+                sock.opts.loopback_fast_path = Some(val);
+            }
+            IoctlOp::RcvAll(_) => {}
+        }
+        Ok(Value::int(i64::from(bytes_returned)))
+    })
 }
 
 /// `_socket.socket.__init__(self, family=-1, type=-1, proto=-1, fileno=None)`.
@@ -1522,4 +1683,229 @@ pub(crate) fn inet_ntop(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> R
         "ValueError",
         format!("unknown address family {af}"),
     ))
+}
+
+// ── Network interface lookup functions ───────────────────────────────────────
+
+#[cfg(windows)]
+mod iphlp {
+    #[repr(C)]
+    pub(super) struct MibIfRow2 {
+        pub interface_luid: u64,
+        pub interface_index: u32,
+        _rest: [u8; 1352 - 12],
+    }
+
+    #[repr(C)]
+    pub(super) struct MibIfTable2 {
+        pub num_entries: u32,
+        pub table: [MibIfRow2; 1],
+    }
+
+    const _: () = assert!(std::mem::size_of::<MibIfRow2>() == 1352);
+    const _: () = assert!(std::mem::offset_of!(MibIfTable2, table) == 8);
+
+    /// `NDIS_IF_MAX_STRING_SIZE + 1`.
+    pub(super) const IF_NAMESIZE: usize = 257;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        pub(super) fn GetIfTable2(table: *mut *mut MibIfTable2) -> u32;
+        pub(super) fn FreeMibTable(memory: *mut std::ffi::c_void);
+        pub(super) fn ConvertInterfaceLuidToNameW(
+            interface_luid: *const u64,
+            interface_name: *mut u16,
+            length: usize,
+        ) -> u32;
+        pub(super) fn if_nametoindex(interface_name: *const u8) -> u32;
+        pub(super) fn if_indextoname(interface_index: u32, interface_name: *mut u8) -> *mut u8;
+    }
+}
+
+/// `_socket.if_nameindex()` -> `list[tuple[int, str]]`.
+pub(crate) fn if_nameindex(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    module_noargs("_socket.if_nameindex", args)?;
+    #[cfg(windows)]
+    {
+        struct TableGuard(*mut iphlp::MibIfTable2);
+        impl Drop for TableGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `GetIfTable2`.
+                    unsafe { iphlp::FreeMibTable(self.0.cast()) };
+                }
+            }
+        }
+        let mut table_ptr: *mut iphlp::MibIfTable2 = std::ptr::null_mut();
+        // SAFETY: `GetIfTable2` writes an allocated table pointer to `table_ptr`.
+        let rc = unsafe { iphlp::GetIfTable2(&mut table_ptr) };
+        if rc != 0 {
+            return Err(PyError::from_io_error(
+                &std::io::Error::from_raw_os_error(rc as i32),
+                None,
+            ));
+        }
+        let _guard = TableGuard(table_ptr);
+        // SAFETY: `GetIfTable2` succeeded, so `table_ptr` points to a valid
+        // `MibIfTable2` with `num_entries` contiguous `MibIfRow2` elements.
+        let num_entries = unsafe { (*table_ptr).num_entries as usize };
+        let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table).cast::<iphlp::MibIfRow2>() };
+        let mut out = Vec::with_capacity(num_entries);
+        for i in 0..num_entries {
+            // SAFETY: `i < num_entries` is within the OS-allocated table.
+            let row = unsafe { &*rows_ptr.add(i) };
+            let mut buf = [0u16; iphlp::IF_NAMESIZE];
+            // SAFETY: `row.interface_luid` is valid and `buf` has `IF_NAMESIZE` UTF-16 units.
+            let conv = unsafe {
+                iphlp::ConvertInterfaceLuidToNameW(&row.interface_luid, buf.as_mut_ptr(), buf.len())
+            };
+            if conv != 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::from_raw_os_error(conv as i32),
+                    None,
+                ));
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            out.push(Value::tuple(vec![
+                Value::int(i64::from(row.interface_index)),
+                Value::string(name),
+            ]));
+        }
+        Ok(Value::list(out))
+    }
+    #[cfg(unix)]
+    {
+        struct NameIndexGuard(*mut libc::if_nameindex);
+        impl Drop for NameIndexGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `libc::if_nameindex`.
+                    unsafe { libc::if_freenameindex(self.0) };
+                }
+            }
+        }
+        // SAFETY: plain POSIX call returning a NUL-terminated array or NULL.
+        let head = unsafe { libc::if_nameindex() };
+        if head.is_null() {
+            return Err(PyError::from_io_error(
+                &std::io::Error::last_os_error(),
+                None,
+            ));
+        }
+        let _guard = NameIndexGuard(head);
+        let mut out = Vec::new();
+        let mut cur = head;
+        // SAFETY: `if_nameindex` terminates the array with `{0, NULL}`.
+        unsafe {
+            while (*cur).if_index != 0 || !(*cur).if_name.is_null() {
+                let idx = i64::from((*cur).if_index);
+                let name = if (*cur).if_name.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr((*cur).if_name)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                out.push(Value::tuple(vec![Value::int(idx), Value::string(name)]));
+                cur = cur.add(1);
+            }
+        }
+        Ok(Value::list(out))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(Value::list(Vec::new()))
+    }
+}
+
+/// `_socket.if_nametoindex(if_name)` -> `int`.
+pub(crate) fn if_nametoindex(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let [name_arg] = parse_tuple::<1, 1>("if_nametoindex", args)?;
+    let pv = crate::builtin_modules::genericpath::ops::fspath_resolve(
+        interp,
+        &name_arg.unwrap_or_else(Value::none),
+    )?;
+    let raw_bytes: Vec<u8> = match pv {
+        crate::builtin_modules::genericpath::ops::PathValue::Str(s) => s.into_bytes(),
+        crate::builtin_modules::genericpath::ops::PathValue::Bytes(b) => b,
+    };
+    let c_name = std::ffi::CString::new(raw_bytes)
+        .map_err(|_| PyError::named("ValueError", "embedded null byte"))?;
+    #[cfg(windows)]
+    let idx: u32 = {
+        // SAFETY: `c_name` is a valid NUL-terminated C string.
+        unsafe { iphlp::if_nametoindex(c_name.as_ptr().cast::<u8>()) }
+    };
+    #[cfg(unix)]
+    let idx: u32 = {
+        // SAFETY: `c_name` is a valid NUL-terminated C string.
+        unsafe { libc::if_nametoindex(c_name.as_ptr()) }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let idx: u32 = 0;
+
+    if idx == 0 {
+        return Err(PyError::named("OSError", "no interface with this name"));
+    }
+    Ok(Value::int(i64::from(idx)))
+}
+
+/// `_socket.if_indextoname(if_index)` -> `str`.
+pub(crate) fn if_indextoname(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let val = module_one("_socket.if_indextoname", args)?;
+    if !crate::builtin_modules::bz2::support::is_int(&val) {
+        return Err(type_error("an integer is required".to_string()));
+    }
+    let idx: u32 = match int_i64(&val) {
+        Some(n) if n < 0 => {
+            return Err(PyError::named(
+                "OverflowError",
+                "can't convert negative value to unsigned int",
+            ));
+        }
+        Some(n) if n <= i64::from(u32::MAX) => n as u32,
+        _ => {
+            return Err(PyError::named(
+                "OverflowError",
+                "Python int too large to convert to C unsigned long",
+            ));
+        }
+    };
+    #[cfg(windows)]
+    {
+        let mut buf = [0u8; iphlp::IF_NAMESIZE];
+        // SAFETY: `buf` holds `IF_NAMESIZE` writable bytes.
+        let ptr = unsafe { iphlp::if_indextoname(idx, buf.as_mut_ptr()) };
+        if ptr.is_null() {
+            return Err(os_error(0, "Error"));
+        }
+        // SAFETY: `ptr` points to a NUL-terminated string inside `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr(ptr.cast::<std::ffi::c_char>()) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(Value::string(name))
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE + 1];
+        // SAFETY: `buf` holds `IF_NAMESIZE + 1` writable bytes.
+        let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr()) };
+        if ptr.is_null() {
+            return Err(PyError::from_io_error(
+                &std::io::Error::last_os_error(),
+                None,
+            ));
+        }
+        // SAFETY: `ptr` points to a NUL-terminated string inside `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(Value::string(name))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = idx;
+        Err(os_error(0, "Error"))
+    }
 }
