@@ -143,6 +143,22 @@ impl Interpreter {
             regs[dst as usize] = Value::bool_(found == matches!(op, BinaryOp::In));
             return Ok(None);
         }
+        // `a is b` / `a is not b` (#3917): direct identity comparison without
+        // cloning operands or warming the arithmetic inline cache.  An unset
+        // register still goes through `vm_read` so `UnboundLocalError` /
+        // `NameError` diagnostics stay exact without touching `binop_cache`.
+        if let BinaryOp::Is | BinaryOp::IsNot = op {
+            let left = &regs[lhs as usize];
+            let right = &regs[rhs as usize];
+            if !left.is_unset() && !right.is_unset() {
+                let identical = left.is_identical_to(right);
+                regs[dst as usize] = Value::bool_(identical == matches!(op, BinaryOp::Is));
+                return Ok(None);
+            }
+            let _ = vm_read(regs, lhs, num_locals)?;
+            let _ = vm_read(regs, rhs, num_locals)?;
+            unreachable!("at least one identity operand was unset");
+        }
         // User-class operator dunder cache (#3572): a hit is handed back to
         // the dispatch loop, which runs it on the call trampoline.
         if regs[lhs as usize]
@@ -676,5 +692,195 @@ impl Interpreter {
             regs[dst as usize] = self.call_property_getter_slow(fget, receiver)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod identity_binop_fast_tests {
+    use super::{BinaryOp, Interpreter, RegSlice, Value};
+    use crate::bytecode::{BinOpCacheEntry, FnCode, Insn};
+
+    fn binop_code(op: BinaryOp) -> FnCode {
+        FnCode {
+            insns: vec![Insn::BinOp(2, 0, op, 1)],
+            descs: Vec::new(),
+            filename: std::sync::Arc::from("<test>"),
+            qualname: std::sync::Arc::from("<test>"),
+            lineno_table: crate::bytecode::LinenoTable::empty(),
+            col_table: crate::bytecode::ColTable::empty(),
+            first_lineno: 0,
+            consts: vec![],
+            names: vec![],
+            num_regs: 3,
+            num_iters: 0,
+            num_locals: 2,
+            fn_protos: vec![],
+            cell_slots: smallvec::smallvec![],
+            own_cell_count: 0,
+            free_var_candidates: std::cell::OnceCell::new(),
+            is_generator: false,
+            is_coroutine: false,
+            is_class_method: false,
+            is_function_scope: false,
+            is_nested: false,
+            is_inlined_comp: false,
+            comp_enclosing_locals: None,
+            attr_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            global_cache: std::cell::RefCell::new(Vec::new()),
+            global_store_cache: std::cell::RefCell::new(Vec::new()),
+            global_cache_interest_masks: Vec::new(),
+            binop_cache: std::cell::RefCell::new(Vec::new()),
+            kwcall_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            fmt_spec_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            call_builtin_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            builtin_method_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            user_dunder_cache: std::cell::RefCell::new(crate::bytecode::SiteCache::new()),
+            super_method_cache: std::cell::RefCell::new(crate::bytecode::SparsePcCache::new()),
+            cached_code_object: std::cell::RefCell::new(None),
+            exc_table: Vec::new(),
+            has_exc_handlers: false,
+            dead_temps: Default::default(),
+        }
+    }
+
+    fn run_binop_identity(
+        interp: &mut Interpreter,
+        code: &FnCode,
+        lhs: Value,
+        op: BinaryOp,
+        rhs: Value,
+    ) -> crate::interpreter::Result<bool> {
+        let mut slots = vec![lhs, rhs, Value::none()];
+        // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+        let mut regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+        let dunder = interp.exec_binop(&mut regs, code, 1, 2, 0, op, 1, 2)?;
+        assert!(dunder.is_none(), "identity never dispatches a user dunder");
+        assert!(slots[2].is_bool());
+        Ok(slots[2].as_bool())
+    }
+
+    #[test]
+    fn binop_identity_fast_arm_handles_values_and_leaves_cache_empty() {
+        let mut interp = Interpreter::default();
+        let is_code = binop_code(BinaryOp::Is);
+        let is_not_code = binop_code(BinaryOp::IsNot);
+
+        let list_a = Value::list(vec![Value::int(1)]);
+        let list_b = Value::list(vec![Value::int(1)]);
+        let nan_a = Value::float(f64::NAN);
+        let nan_b = Value::float(f64::NAN);
+        let ve_rc = crate::interpreter::lookup_exc_class("ValueError").unwrap();
+        let te_rc = crate::interpreter::lookup_exc_class("TypeError").unwrap();
+        // Two separate `Value::py_class` opaque allocations wrapping the same `Rc<PyClass>`,
+        // matching two separate `type(x)` calls.
+        let ve_cls_a = Value::py_class(std::rc::Rc::clone(&ve_rc));
+        let ve_cls_b = Value::py_class(ve_rc);
+        let te_cls = Value::py_class(te_rc);
+
+        let cases = [
+            (Value::none(), Value::none(), true),
+            (Value::none(), Value::bool_(false), false),
+            (Value::bool_(true), Value::int(1), false),
+            (Value::int(7), Value::int(7), true),
+            (Value::float(0.0), Value::float(-0.0), false),
+            (nan_a.clone(), nan_a.clone(), true),
+            (nan_a, nan_b, false),
+            (list_a.clone(), list_a.clone(), true),
+            (list_a, list_b, false),
+            (ve_cls_a.clone(), ve_cls_b, true),
+            (ve_cls_a, te_cls, false),
+        ];
+
+        for (lhs, rhs, expected) in cases {
+            assert_eq!(
+                run_binop_identity(
+                    &mut interp,
+                    &is_code,
+                    lhs.clone(),
+                    BinaryOp::Is,
+                    rhs.clone()
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                run_binop_identity(&mut interp, &is_not_code, lhs, BinaryOp::IsNot, rhs).unwrap(),
+                !expected
+            );
+        }
+
+        // Neither `is` nor `is not` should warm or allocate binop_cache entries.
+        assert!(
+            is_code
+                .binop_cache
+                .borrow()
+                .iter()
+                .all(|e| matches!(e, BinOpCacheEntry::Empty))
+        );
+        assert!(
+            is_not_code
+                .binop_cache
+                .borrow()
+                .iter()
+                .all(|e| matches!(e, BinOpCacheEntry::Empty))
+        );
+    }
+
+    #[test]
+    fn binop_identity_fast_arm_preserves_dst_aliasing_and_unset_errors() {
+        let mut interp = Interpreter::default();
+        let code = binop_code(BinaryOp::Is);
+
+        // `dst == lhs` aliasing must compute identity before overwriting `regs[dst]`.
+        let list = Value::list(vec![Value::int(1)]);
+        let mut slots = vec![list.clone(), list, Value::none()];
+        // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+        let mut regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+        let dunder = interp
+            .exec_binop(&mut regs, &code, 1, 0, 0, BinaryOp::Is, 1, 2)
+            .unwrap();
+        assert!(dunder.is_none());
+        assert!(slots[0].is_bool() && slots[0].as_bool());
+
+        // Unset local LHS and RHS in `exec_binop_cold_state` still route through
+        // `vm_read` and raise NameError (local < num_locals) or internal temp error.
+        let mut run_cold =
+            |lhs: Value, op: BinaryOp, rhs: Value, num_locals: crate::bytecode::Reg| {
+                let mut slots = vec![lhs, rhs, Value::none()];
+                // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+                let mut regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+                interp.exec_binop_cold_state(
+                    &mut regs,
+                    &code,
+                    0,
+                    BinOpCacheEntry::Empty,
+                    2,
+                    0,
+                    op,
+                    1,
+                    num_locals,
+                )
+            };
+        let err_lhs = run_cold(Value::unset(), BinaryOp::Is, Value::none(), 2).unwrap_err();
+        assert!(
+            err_lhs
+                .to_string()
+                .contains("local variable referenced before assignment"),
+            "unexpected lhs error: {err_lhs}"
+        );
+        let err_rhs = run_cold(Value::none(), BinaryOp::IsNot, Value::unset(), 2).unwrap_err();
+        assert!(
+            err_rhs
+                .to_string()
+                .contains("local variable referenced before assignment"),
+            "unexpected rhs error: {err_rhs}"
+        );
+        let err_temp = run_cold(Value::unset(), BinaryOp::Is, Value::none(), 0).unwrap_err();
+        assert!(
+            err_temp
+                .to_string()
+                .contains("internal: temp register read before write"),
+            "unexpected temp error: {err_temp}"
+        );
     }
 }
