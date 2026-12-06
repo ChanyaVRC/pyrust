@@ -9,7 +9,11 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::ssl_engine::{
     PURPOSE_CLIENT_AUTH_NID, PURPOSE_CLIENT_AUTH_OID, PURPOSE_SERVER_AUTH_NID,
-    PURPOSE_SERVER_AUTH_OID,
+    PURPOSE_SERVER_AUTH_OID, SSL_ERROR_EOF, SSL_ERROR_INVALID_ERROR_CODE, SSL_ERROR_SSL,
+    SSL_ERROR_SYSCALL, SSL_ERROR_WANT_CONNECT, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE,
+    SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN, TLS_VERSION_MAXIMUM_SUPPORTED,
+    TLS_VERSION_MINIMUM_SUPPORTED, TLS_VERSION_SSLV3, TLS_VERSION_TLSV1, TLS_VERSION_TLSV1_1,
+    TLS_VERSION_TLSV1_2, TLS_VERSION_TLSV1_3,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyBool, PyIndex, PyStr};
@@ -26,6 +30,7 @@ const SSL_REEXPORTS: &[&str] = &[
     "SSLCertVerificationError",
     "MemoryBIO",
     "SSLObject",
+    "SSLSession",
     "CERT_NONE",
     "CERT_OPTIONAL",
     "CERT_REQUIRED",
@@ -75,16 +80,9 @@ const SSL_REEXPORTS: &[&str] = &[
     "OPENSSL_VERSION",
     "OPENSSL_VERSION_INFO",
     "OPENSSL_VERSION_NUMBER",
-    "SSL_ERROR_SSL",
-    "SSL_ERROR_WANT_READ",
-    "SSL_ERROR_WANT_WRITE",
-    "SSL_ERROR_WANT_X509_LOOKUP",
-    "SSL_ERROR_SYSCALL",
-    "SSL_ERROR_ZERO_RETURN",
-    "SSL_ERROR_WANT_CONNECT",
-    "SSL_ERROR_EOF",
-    "SSL_ERROR_INVALID_ERROR_CODE",
-    "get_default_verify_paths",
+    "RAND_bytes",
+    "RAND_status",
+    "RAND_add",
 ];
 
 pub(crate) fn post_load_init(
@@ -93,6 +91,12 @@ pub(crate) fn post_load_init(
 ) -> Result<()> {
     let ssl_mod = interp.load_module("ssl")?;
     for &name in SSL_REEXPORTS {
+        if let Ok(val) = interp.get_attr(&ssl_mod, name) {
+            module.borrow_mut().insert_attr(name.to_string(), val);
+        }
+    }
+    #[cfg(windows)]
+    for name in ["enum_certificates", "enum_crls"] {
         if let Ok(val) = interp.get_attr(&ssl_mod, name) {
             module.borrow_mut().insert_attr(name.to_string(), val);
         }
@@ -111,28 +115,108 @@ pub(crate) fn post_load_init(
 }
 
 pyrust_module! {
+    constants {
+        "ALERT_DESCRIPTION_CLOSE_NOTIFY" => Value::int(0),
+        "ALERT_DESCRIPTION_UNEXPECTED_MESSAGE" => Value::int(10),
+        "ALERT_DESCRIPTION_BAD_RECORD_MAC" => Value::int(20),
+        "ALERT_DESCRIPTION_RECORD_OVERFLOW" => Value::int(22),
+        "ALERT_DESCRIPTION_DECOMPRESSION_FAILURE" => Value::int(30),
+        "ALERT_DESCRIPTION_HANDSHAKE_FAILURE" => Value::int(40),
+        "ALERT_DESCRIPTION_BAD_CERTIFICATE" => Value::int(42),
+        "ALERT_DESCRIPTION_UNSUPPORTED_CERTIFICATE" => Value::int(43),
+        "ALERT_DESCRIPTION_CERTIFICATE_REVOKED" => Value::int(44),
+        "ALERT_DESCRIPTION_CERTIFICATE_EXPIRED" => Value::int(45),
+        "ALERT_DESCRIPTION_CERTIFICATE_UNKNOWN" => Value::int(46),
+        "ALERT_DESCRIPTION_ILLEGAL_PARAMETER" => Value::int(47),
+        "ALERT_DESCRIPTION_UNKNOWN_CA" => Value::int(48),
+        "ALERT_DESCRIPTION_ACCESS_DENIED" => Value::int(49),
+        "ALERT_DESCRIPTION_DECODE_ERROR" => Value::int(50),
+        "ALERT_DESCRIPTION_DECRYPT_ERROR" => Value::int(51),
+        "ALERT_DESCRIPTION_PROTOCOL_VERSION" => Value::int(70),
+        "ALERT_DESCRIPTION_INSUFFICIENT_SECURITY" => Value::int(71),
+        "ALERT_DESCRIPTION_INTERNAL_ERROR" => Value::int(80),
+        "ALERT_DESCRIPTION_USER_CANCELLED" => Value::int(90),
+        "ALERT_DESCRIPTION_NO_RENEGOTIATION" => Value::int(100),
+        "ALERT_DESCRIPTION_UNSUPPORTED_EXTENSION" => Value::int(110),
+        "ALERT_DESCRIPTION_CERTIFICATE_UNOBTAINABLE" => Value::int(111),
+        "ALERT_DESCRIPTION_UNRECOGNIZED_NAME" => Value::int(112),
+        "ALERT_DESCRIPTION_BAD_CERTIFICATE_STATUS_RESPONSE" => Value::int(113),
+        "ALERT_DESCRIPTION_BAD_CERTIFICATE_HASH_VALUE" => Value::int(114),
+        "ALERT_DESCRIPTION_UNKNOWN_PSK_IDENTITY" => Value::int(115),
+
+        "SSL_ERROR_SSL" => Value::int(SSL_ERROR_SSL),
+        "SSL_ERROR_WANT_READ" => Value::int(SSL_ERROR_WANT_READ),
+        "SSL_ERROR_WANT_WRITE" => Value::int(SSL_ERROR_WANT_WRITE),
+        "SSL_ERROR_WANT_X509_LOOKUP" => Value::int(SSL_ERROR_WANT_X509_LOOKUP),
+        "SSL_ERROR_SYSCALL" => Value::int(SSL_ERROR_SYSCALL),
+        "SSL_ERROR_ZERO_RETURN" => Value::int(SSL_ERROR_ZERO_RETURN),
+        "SSL_ERROR_WANT_CONNECT" => Value::int(SSL_ERROR_WANT_CONNECT),
+        "SSL_ERROR_EOF" => Value::int(SSL_ERROR_EOF),
+        "SSL_ERROR_INVALID_ERROR_CODE" => Value::int(SSL_ERROR_INVALID_ERROR_CODE),
+
+        "OP_ENABLE_KTLS" => Value::int(0x0000_0008),
+        "HAS_TLS_UNIQUE" => Value::bool_(true),
+        "ENCODING_PEM" => Value::int(1),
+        "ENCODING_DER" => Value::int(2),
+        "PROTO_MINIMUM_SUPPORTED" => Value::int(TLS_VERSION_MINIMUM_SUPPORTED),
+        "PROTO_MAXIMUM_SUPPORTED" => Value::int(TLS_VERSION_MAXIMUM_SUPPORTED),
+        "PROTO_SSLv3" => Value::int(TLS_VERSION_SSLV3),
+        "PROTO_TLSv1" => Value::int(TLS_VERSION_TLSV1),
+        "PROTO_TLSv1_1" => Value::int(TLS_VERSION_TLSV1_1),
+        "PROTO_TLSv1_2" => Value::int(TLS_VERSION_TLSV1_2),
+        "PROTO_TLSv1_3" => Value::int(TLS_VERSION_TLSV1_3),
+    }
+
+    fn get_default_verify_paths() -> Result<Value> {
+        let _ = _interp;
+        let default_cafile = if cfg!(windows) {
+            "C:\\Program Files\\Common Files\\SSL/cert.pem"
+        } else {
+            "/etc/ssl/cert.pem"
+        };
+        let default_capath = if cfg!(windows) {
+            "C:\\Program Files\\Common Files\\SSL/certs"
+        } else {
+            "/etc/ssl/certs"
+        };
+        Ok(Value::tuple(vec![
+            Value::string("SSL_CERT_FILE"),
+            Value::string(default_cafile),
+            Value::string("SSL_CERT_DIR"),
+            Value::string(default_capath),
+        ]))
+    }
+
     fn txt2obj(
         string: PyStr<'_>,
-        #[default(false.into())] _name: PyBool,
+        #[default(false.into())] name: PyBool,
     ) -> Result<Value> {
         let _ = _interp;
         match string.0.as_ref() {
-            PURPOSE_SERVER_AUTH_OID | "serverAuth" | "TLS Web Server Authentication" => {
-                Ok(Value::tuple(vec![
-                    Value::int(PURPOSE_SERVER_AUTH_NID),
-                    Value::string("serverAuth"),
-                    Value::string("TLS Web Server Authentication"),
-                    Value::string(PURPOSE_SERVER_AUTH_OID),
-                ]))
-            }
-            PURPOSE_CLIENT_AUTH_OID | "clientAuth" | "TLS Web Client Authentication" => {
-                Ok(Value::tuple(vec![
-                    Value::int(PURPOSE_CLIENT_AUTH_NID),
-                    Value::string("clientAuth"),
-                    Value::string("TLS Web Client Authentication"),
-                    Value::string(PURPOSE_CLIENT_AUTH_OID),
-                ]))
-            }
+            PURPOSE_SERVER_AUTH_OID => Ok(Value::tuple(vec![
+                Value::int(PURPOSE_SERVER_AUTH_NID),
+                Value::string("serverAuth"),
+                Value::string("TLS Web Server Authentication"),
+                Value::string(PURPOSE_SERVER_AUTH_OID),
+            ])),
+            PURPOSE_CLIENT_AUTH_OID => Ok(Value::tuple(vec![
+                Value::int(PURPOSE_CLIENT_AUTH_NID),
+                Value::string("clientAuth"),
+                Value::string("TLS Web Client Authentication"),
+                Value::string(PURPOSE_CLIENT_AUTH_OID),
+            ])),
+            "serverAuth" | "TLS Web Server Authentication" if name.0 => Ok(Value::tuple(vec![
+                Value::int(PURPOSE_SERVER_AUTH_NID),
+                Value::string("serverAuth"),
+                Value::string("TLS Web Server Authentication"),
+                Value::string(PURPOSE_SERVER_AUTH_OID),
+            ])),
+            "clientAuth" | "TLS Web Client Authentication" if name.0 => Ok(Value::tuple(vec![
+                Value::int(PURPOSE_CLIENT_AUTH_NID),
+                Value::string("clientAuth"),
+                Value::string("TLS Web Client Authentication"),
+                Value::string(PURPOSE_CLIENT_AUTH_OID),
+            ])),
             other => Err(PyError::named(
                 "ValueError",
                 format!("unknown object '{other}'"),
