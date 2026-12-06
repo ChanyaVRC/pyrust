@@ -340,6 +340,16 @@ impl Interpreter {
         rhs: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
     ) -> Result<bool> {
+        // `a is b` / `a is not b` (#3917): direct identity check without
+        // `vm_read` clones, `eval_binary`, or `truthy_value`.  An unset
+        // register falls through to `vm_read` for exact diagnostics.
+        if let crate::ast::BinaryOp::Is | crate::ast::BinaryOp::IsNot = op
+            && !regs[lhs as usize].is_unset()
+            && !regs[rhs as usize].is_unset()
+        {
+            let identical = regs[lhs as usize].is_identical_to(&regs[rhs as usize]);
+            return Ok(identical == matches!(op, crate::ast::BinaryOp::Is));
+        }
         let l = vm_read(regs, lhs, num_locals)?;
         let r = vm_read(regs, rhs, num_locals)?;
         let result = self.eval_binary(l, op, r)?;
@@ -357,6 +367,13 @@ impl Interpreter {
         constant: &Value,
         num_locals: crate::bytecode::Reg,
     ) -> Result<bool> {
+        if let crate::ast::BinaryOp::Is | crate::ast::BinaryOp::IsNot = op
+            && !regs[lhs as usize].is_unset()
+            && !constant.is_unset()
+        {
+            let identical = regs[lhs as usize].is_identical_to(constant);
+            return Ok(identical == matches!(op, crate::ast::BinaryOp::Is));
+        }
         let l = vm_read(regs, lhs, num_locals)?;
         let result = self.eval_binary(l, op, constant.clone())?;
         self.truthy_value(&result)
@@ -1002,5 +1019,125 @@ impl Interpreter {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_cmp_jump_fast_tests {
+    use super::{Interpreter, RegSlice, Value};
+    use crate::ast::BinaryOp;
+
+    fn run_cmp_jump(
+        interp: &mut Interpreter,
+        lhs: Value,
+        op: BinaryOp,
+        rhs: Value,
+        num_locals: crate::bytecode::Reg,
+    ) -> crate::interpreter::Result<bool> {
+        let mut slots = vec![lhs, rhs];
+        // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+        let regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+        interp.exec_cmp_jump_slow(&regs, 0, op, 1, num_locals)
+    }
+
+    fn run_cmp_jump_const(
+        interp: &mut Interpreter,
+        lhs: Value,
+        op: BinaryOp,
+        constant: &Value,
+        num_locals: crate::bytecode::Reg,
+    ) -> crate::interpreter::Result<bool> {
+        let mut slots = vec![lhs];
+        // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+        let regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+        interp.exec_cmp_jump_const_slow(&regs, 0, op, constant, num_locals)
+    }
+
+    #[test]
+    fn cmp_jump_slow_identity_fast_arm_handles_values_and_unset_errors() {
+        let mut interp = Interpreter::default();
+        let list_a = Value::list(vec![Value::int(1)]);
+        let list_b = Value::list(vec![Value::int(1)]);
+        let nan_a = Value::float(f64::NAN);
+        let nan_b = Value::float(f64::NAN);
+        let ve_rc = crate::interpreter::lookup_exc_class("ValueError").unwrap();
+        let te_rc = crate::interpreter::lookup_exc_class("TypeError").unwrap();
+        let ve_cls_a = Value::py_class(std::rc::Rc::clone(&ve_rc));
+        let ve_cls_b = Value::py_class(ve_rc);
+        let te_cls = Value::py_class(te_rc);
+
+        let cases = [
+            (Value::none(), Value::none(), true),
+            (Value::bool_(true), Value::int(1), false),
+            (Value::int(42), Value::int(42), true),
+            (Value::float(0.0), Value::float(-0.0), false),
+            (nan_a.clone(), nan_a.clone(), true),
+            (nan_a, nan_b, false),
+            (list_a.clone(), list_a.clone(), true),
+            (list_a.clone(), list_b.clone(), false),
+            (ve_cls_a.clone(), ve_cls_b, true),
+            (ve_cls_a, te_cls, false),
+            (Value::ellipsis(), Value::ellipsis(), true),
+        ];
+
+        for (lhs, rhs, expected) in cases {
+            assert_eq!(
+                run_cmp_jump(&mut interp, lhs.clone(), BinaryOp::Is, rhs.clone(), 2).unwrap(),
+                expected
+            );
+            assert_eq!(
+                run_cmp_jump(&mut interp, lhs.clone(), BinaryOp::IsNot, rhs.clone(), 2).unwrap(),
+                !expected
+            );
+            assert_eq!(
+                run_cmp_jump_const(&mut interp, lhs.clone(), BinaryOp::Is, &rhs, 1).unwrap(),
+                expected
+            );
+            assert_eq!(
+                run_cmp_jump_const(&mut interp, lhs, BinaryOp::IsNot, &rhs, 1).unwrap(),
+                !expected
+            );
+        }
+
+        // Unset local operands must still raise NameError via `vm_read`.
+        let err_lhs =
+            run_cmp_jump(&mut interp, Value::unset(), BinaryOp::Is, Value::none(), 2).unwrap_err();
+        assert!(
+            err_lhs
+                .to_string()
+                .contains("local variable referenced before assignment"),
+            "unexpected lhs error: {err_lhs}"
+        );
+        let err_rhs = run_cmp_jump(
+            &mut interp,
+            Value::none(),
+            BinaryOp::IsNot,
+            Value::unset(),
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            err_rhs
+                .to_string()
+                .contains("local variable referenced before assignment"),
+            "unexpected rhs error: {err_rhs}"
+        );
+        let err_const =
+            run_cmp_jump_const(&mut interp, Value::unset(), BinaryOp::Is, &list_a, 1).unwrap_err();
+        assert!(
+            err_const
+                .to_string()
+                .contains("local variable referenced before assignment"),
+            "unexpected const lhs error: {err_const}"
+        );
+        // Unset temp register (>= num_locals) must keep internal temp diagnostic.
+        let err_temp =
+            run_cmp_jump(&mut interp, Value::unset(), BinaryOp::Is, Value::none(), 0).unwrap_err();
+        assert!(
+            err_temp
+                .to_string()
+                .contains("internal: temp register read before write"),
+            "unexpected temp error: {err_temp}"
+        );
     }
 }
