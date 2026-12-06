@@ -138,12 +138,7 @@ impl Interpreter {
                 let class_name = class.borrow().name.clone();
                 reject_keyword_args_expanded(&class_name, args)?;
             }
-            let values: smallvec::SmallVec<[Value; 4]> =
-                args.iter().map(|arg| arg.value.clone()).collect();
-            return Ok(instantiate_base_layout_exception(
-                class,
-                Value::tuple_from_slice(&values),
-            ));
+            return Ok(instantiate_base_layout_exception_expanded(class, args).0);
         }
 
         // CPython 3.12: NameError.__init__ accepts exactly one keyword argument

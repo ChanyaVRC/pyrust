@@ -208,11 +208,21 @@ pub(crate) fn oserror_uses_init(kinds: &ExcClassKinds) -> bool {
 }
 
 /// Allocate an exception instance registered with the cyclic collector, so an
+/// exception → traceback → frame-locals cycle holding it can be freed (U14d),
+/// returning whether the allocation made an automatic collection due (U14e).
+fn tracked_exception_returning_pending(
+    class: Rc<RefCell<PyClass>>,
+    attrs: InstanceAttrs,
+) -> (Value, bool) {
+    let instance = Rc::new(RefCell::new(PyInstance { class, attrs }));
+    let pending = pyrust_core::gc_track_returns_pending(&instance);
+    (Value::py_instance(instance), pending)
+}
+
+/// Allocate an exception instance registered with the cyclic collector, so an
 /// exception → traceback → frame-locals cycle holding it can be freed (U14d).
 fn tracked_exception(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -> Value {
-    let instance = Rc::new(RefCell::new(PyInstance { class, attrs }));
-    pyrust_core::gc_track(&instance);
-    Value::py_instance(instance)
+    tracked_exception_returning_pending(class, attrs).0
 }
 
 /// Allocate an `OSError`-family instance whose arguments are parsed later by
@@ -287,12 +297,14 @@ pub(crate) fn parse_exception_keywords(
 //     group share the handles (they alias the group's interned key strings);
 //     independent interpreters on other OS threads own their own pair.
 pyrust_core::gil_local! {
-    /// Shared key handles for the two C-style slots every `BaseException`
-    /// instance starts with, so constructing an exception does not look the
-    /// names up in the attribute-key interner each time (issue #3426).
-    static BASE_EXCEPTION_SLOT_KEYS: (Rc<str>, Rc<str>) = (
+    /// Shared key handles for the C-style slots built-in exceptions start with
+    /// (`args`, `__traceback__`, and `StopIteration`'s `value`), so
+    /// constructing an exception does not look the names up in the
+    /// attribute-key interner each time (issues #3426, #3918).
+    static BASE_EXCEPTION_SLOT_KEYS: (Rc<str>, Rc<str>, Rc<str>) = (
         pyrust_core::intern_attr_key("args"),
         pyrust_core::intern_attr_key("__traceback__"),
+        pyrust_core::intern_attr_key("value"),
     );
 }
 
@@ -303,7 +315,7 @@ pyrust_core::gil_local! {
 /// `capacity` is the number of slots the caller expects the instance to end
 /// up with, so a family that adds its own attributes does not reallocate.
 fn base_exception_attrs(args: Value, capacity: usize) -> InstanceAttrs {
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key)| {
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
         InstanceAttrs::from_native_slots(
             [
                 (Rc::clone(args_key), args),
@@ -314,12 +326,109 @@ fn base_exception_attrs(args: Value, capacity: usize) -> InstanceAttrs {
     })
 }
 
+/// Slot storage for a freshly allocated `StopIteration`-layout instance:
+/// `args`, `__traceback__` (`None`), and `value` (`args[0]` or `None`), built
+/// with pre-interned slot keys and recycled aux storage (issue #3918).
+fn stop_iteration_attrs(args: Value, value: Value) -> InstanceAttrs {
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
+        InstanceAttrs::from_native_slots(
+            [
+                (Rc::clone(args_key), args),
+                (Rc::clone(traceback_key), Value::none()),
+                (Rc::clone(value_key), value),
+            ],
+            3,
+        )
+    })
+}
+
+/// `true` when `kinds` belongs exclusively to the `StopIteration` built-in
+/// exception family (`args`, `__traceback__`, and `value` only — no other
+/// built-in family adds attributes or argument validation).
+#[inline]
+pub(crate) fn is_stop_iteration_layout_only(kinds: &ExcClassKinds) -> bool {
+    kinds.stop_iteration
+        && !(kinds.syntax_error
+            || kinds.os_error
+            || kinds.system_exit
+            || kinds.unicode_decode_error
+            || kinds.unicode_encode_error
+            || kinds.unicode_translate_error
+            || kinds.name_error
+            || kinds.import_error
+            || kinds.attribute_error
+            || kinds.base_exception_group)
+}
+
+/// Pack all-positional [`ExpandedCallArg`]s straight into a tuple without an
+/// intermediate `SmallVec` copy for the common 0- to 3-argument shapes
+/// (issue #3918).
+fn tuple_from_expanded_positional(args: &[ExpandedCallArg]) -> Value {
+    match args {
+        [] => Value::tuple_from_slice(&[]),
+        [a] => Value::tuple_from_slice(std::slice::from_ref(&a.value)),
+        [a, b] => Value::tuple_pair(a.value.clone(), b.value.clone()),
+        [a, b, c] => Value::tuple_triple(a.value.clone(), b.value.clone(), c.value.clone()),
+        _ => Value::tuple(args.iter().map(|arg| arg.value.clone()).collect()),
+    }
+}
+
 /// Allocate an instance of an exception class that carries nothing beyond
 /// `BaseException`'s own state ([`ExcClassKinds::has_base_layout_only`]),
-/// from its already-built `args` tuple.
-pub(crate) fn instantiate_base_layout_exception(class: Rc<RefCell<PyClass>>, args: Value) -> Value {
-    let attrs = base_exception_attrs(args, 2);
-    tracked_exception(class, attrs)
+/// packing `args` straight into its `args` tuple and reporting whether the
+/// tracked allocation made an automatic GC collection due (U14d/U14e).
+pub(crate) fn instantiate_base_layout_exception_returning_pending(
+    class: Rc<RefCell<PyClass>>,
+    args: &[Value],
+) -> (Value, bool) {
+    let attrs = base_exception_attrs(Value::tuple_from_slice(args), 2);
+    tracked_exception_returning_pending(class, attrs)
+}
+
+/// [`instantiate_base_layout_exception_returning_pending`] for an already
+/// keyword-free `&[ExpandedCallArg]` slice, skipping any intermediate copy.
+pub(crate) fn instantiate_base_layout_exception_expanded(
+    class: Rc<RefCell<PyClass>>,
+    args: &[ExpandedCallArg],
+) -> (Value, bool) {
+    let attrs = base_exception_attrs(tuple_from_expanded_positional(args), 2);
+    tracked_exception_returning_pending(class, attrs)
+}
+
+/// Allocate an instance of an exception class that carries nothing beyond
+/// `BaseException`'s own state ([`ExcClassKinds::has_base_layout_only`]),
+/// packing `args` straight into its `args` tuple (issue #3918).
+pub(crate) fn instantiate_base_layout_exception(
+    class: Rc<RefCell<PyClass>>,
+    args: &[Value],
+) -> Value {
+    instantiate_base_layout_exception_returning_pending(class, args).0
+}
+
+/// Allocate a `StopIteration`-layout exception (`args`, `__traceback__`, and
+/// `value = args[0] if args else None`) directly from `args`, reporting
+/// whether the tracked allocation made an automatic GC collection due
+/// (issue #3918).
+pub(crate) fn instantiate_stop_iteration_exception_returning_pending(
+    class: Rc<RefCell<PyClass>>,
+    args: &[Value],
+) -> (Value, bool) {
+    let value = args.first().cloned().unwrap_or_else(Value::none);
+    let attrs = stop_iteration_attrs(Value::tuple_from_slice(args), value);
+    tracked_exception_returning_pending(class, attrs)
+}
+
+/// [`instantiate_stop_iteration_exception_returning_pending`] for an already
+/// keyword-free `&[ExpandedCallArg]` slice, skipping any intermediate copy.
+pub(crate) fn instantiate_stop_iteration_exception_expanded(
+    class: Rc<RefCell<PyClass>>,
+    args: &[ExpandedCallArg],
+) -> (Value, bool) {
+    let value = args
+        .first()
+        .map_or_else(Value::none, |arg| arg.value.clone());
+    let attrs = stop_iteration_attrs(tuple_from_expanded_positional(args), value);
+    tracked_exception_returning_pending(class, attrs)
 }
 
 /// [`instantiate_exception`] for exactly one argument.  The interpreter's own
@@ -328,7 +437,10 @@ pub(crate) fn instantiate_base_layout_exception(class: Rc<RefCell<PyClass>>, arg
 pub(crate) fn instantiate_exception_with_arg(class: Rc<RefCell<PyClass>>, arg: Value) -> Value {
     let kinds = classify_exception_class(&class);
     if kinds.has_base_layout_only() {
-        return instantiate_base_layout_exception(class, Value::tuple_from_slice(&[arg]));
+        return instantiate_base_layout_exception(class, &[arg]);
+    }
+    if is_stop_iteration_layout_only(&kinds) {
+        return instantiate_stop_iteration_exception_returning_pending(class, &[arg]).0;
     }
     instantiate_exception_with_kinds(class, vec![arg], &kinds)
 }
@@ -356,7 +468,13 @@ pub(crate) fn instantiate_exception_with_kinds(
     // the argument vector becomes the `args` tuple directly and no family
     // check below applies (issue #3426).
     if kinds.has_base_layout_only() {
-        return instantiate_base_layout_exception(class, Value::tuple(args));
+        let attrs = base_exception_attrs(Value::tuple(args), 2);
+        return tracked_exception(class, attrs);
+    }
+    if is_stop_iteration_layout_only(kinds) {
+        let value = args.first().cloned().unwrap_or_else(Value::none);
+        let attrs = stop_iteration_attrs(Value::tuple(args), value);
+        return tracked_exception(class, attrs);
     }
     // Every family below adds at least one attribute to the two base slots.
     let mut attrs = base_exception_attrs(Value::tuple(args.clone()), 4);

@@ -153,9 +153,11 @@ fn resolve_construction_plan_cached(class: &Rc<RefCell<PyClass>>) -> Option<Cons
 ///   slot was never wrapped (#1143 / #2335), and `__init__` resolves to
 ///   `object.__init__`, to an ordinary Python function, or to a native
 ///   function with a [`NativeInitPlan`] (#3566),
-/// - for an exception class (issue #3426): it carries only `BaseException`'s
-///   own state, and neither it nor an ancestor defines `__new__`, `__init__`
-///   or `__del__` (see [`PlainClassShape::BaseLayoutException`]).
+/// - for an exception class (issues #3426, #3918): it carries only
+///   `BaseException`'s own state ([`PlainClassShape::BaseLayoutException`]) or
+///   `StopIteration`'s `args` + `value` layout
+///   ([`PlainClassShape::StopIterationLayout`]), and neither it nor an
+///   ancestor defines `__new__`, `__init__` or `__del__`.
 ///
 /// Every one of those facts is a function of class attributes along the class
 /// and metaclass MROs, and every class-attribute write or delete bumps both
@@ -196,6 +198,12 @@ enum PlainClassShape {
     /// and nothing else runs (issue #3426).  Such a plan never has an
     /// `__init__` or a finalizer.
     BaseLayoutException,
+    /// `StopIteration`, or a subclass that adds neither a constructor, a
+    /// finalizer, nor another built-in exception family's state: the
+    /// positional arguments become `args` and `value` is `args[0]` (or
+    /// `None` when empty) (issue #3918).  Such a plan never has an
+    /// `__init__` or a finalizer.
+    StopIterationLayout,
 }
 
 /// The resolved `__init__` of a [`PlainClassPlan`]: an ordinary Python
@@ -345,6 +353,25 @@ impl PlainClassPlan {
         self.shape == PlainClassShape::BaseLayoutException
     }
 
+    /// The plan constructs `StopIteration` (or a plain subclass) carrying only
+    /// `BaseException`'s own state plus the `value` slot (issue #3918).
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn is_stop_iteration_layout(&self) -> bool {
+        self.shape == PlainClassShape::StopIterationLayout
+    }
+
+    /// The plan constructs a planned exception layout (`BaseLayoutException`
+    /// or `StopIterationLayout`) that packs positional arguments directly into
+    /// native slots with no Python constructor or finalizer (issue #3918).
+    #[inline]
+    pub(crate) fn is_exception_layout(&self) -> bool {
+        matches!(
+            self.shape,
+            PlainClassShape::BaseLayoutException | PlainClassShape::StopIterationLayout
+        )
+    }
+
     /// The ordinary-function `__init__` an all-positional construction may
     /// run on the VM call trampoline (issue #3567), or `None` when
     /// construction is allocation only, the `__init__` is native, or its
@@ -468,7 +495,7 @@ impl Interpreter {
         }
         let exception_kinds = classify_exception_class(class);
         if exception_kinds.exception {
-            return Self::resolve_base_layout_exception_plan(class, stamp, exception_kinds);
+            return Self::resolve_exception_plan(class, stamp, exception_kinds);
         }
         if class_is_subclass_of(class, &type_class_singleton()) {
             return None;
@@ -477,31 +504,39 @@ impl Interpreter {
     }
 
     /// The exception half of [`Self::resolve_plain_class_plan`], mirroring
-    /// `default_construct` and `construct_exception_instance` (issue #3426).
+    /// `default_construct` and `construct_exception_instance` (issues #3426,
+    /// #3918).
     ///
-    /// Only a class those two would construct by packing the positional
-    /// arguments into `args` is planned: any built-in family with attributes
-    /// or argument validation of its own, any `__new__` / `__init__` along
-    /// the chain, and any `__del__` (whose constructions the generic path
-    /// counts, #3341) stays on the generic path.
-    fn resolve_base_layout_exception_plan(
+    /// Only a class those two would construct by packing positional arguments
+    /// into `BaseException`'s native slots (or `StopIteration`'s `args` +
+    /// `value` slots) is planned: any other built-in family with attributes or
+    /// argument validation of its own, any `__new__` / `__init__` along the
+    /// chain, and any `__del__` (whose constructions the generic path counts,
+    /// #3341) stays on the generic path.
+    fn resolve_exception_plan(
         class: &Rc<RefCell<PyClass>>,
         stamp: (u64, u64),
         kinds: crate::interpreter::ExcClassKinds,
     ) -> Option<PlainClassPlan> {
-        if !kinds.has_base_layout_only()
-            || kinds.has_user_new
+        if kinds.has_user_new
             || kinds.has_user_init
             || lookup_class_attr(class, "__del__").is_some()
         {
             return None;
         }
+        let shape = if kinds.has_base_layout_only() {
+            PlainClassShape::BaseLayoutException
+        } else if crate::interpreter::is_stop_iteration_layout_only(&kinds) {
+            PlainClassShape::StopIterationLayout
+        } else {
+            return None;
+        };
         Some(PlainClassPlan {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
             init: None,
             has_finalizer: false,
-            shape: PlainClassShape::BaseLayoutException,
+            shape,
         })
     }
 
