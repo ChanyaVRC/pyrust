@@ -32,7 +32,9 @@ use crate::builtin_modules::asyncio_rt::{
         self, DatagramTransportState, HandleState, LoopState, PipeReadTransportState,
         PipeWriteTransportState, ServerState, SocketTransportState, SubprocessTransportState,
     },
+    loop_apis, loop_apis_unix,
 };
+use crate::builtin_modules::contextlib::coroutine::coroutine;
 use crate::builtin_modules::macros::native_state::{
     has_native_state, set_native_state, with_native_state, with_native_state_mut,
 };
@@ -494,6 +496,10 @@ const CLASS_MODULES: &[(&str, &str)] = &[
     ("StreamReader", "asyncio.streams"),
     ("StreamWriter", "asyncio.streams"),
     ("StreamReaderProtocol", "asyncio.streams"),
+    ("FlowControlMixin", "asyncio.streams"),
+    ("_SendfileFallbackProtocol", "asyncio.base_events"),
+    ("_UnixReadPipeTransport", "asyncio.unix_events"),
+    ("_UnixWritePipeTransport", "asyncio.unix_events"),
     ("Runner", "asyncio.runners"),
     ("Process", "asyncio.subprocess"),
     ("SubprocessStreamProtocol", "asyncio.subprocess"),
@@ -607,6 +613,31 @@ pub(crate) fn post_load_init(
                 .borrow_mut()
                 .insert_attr(attr_name.to_string(), submod);
         }
+    }
+    // 4. `_SelectorSocketTransport._sendfile_compatible = TRY_NATIVE`, and
+    //    keep the helper classes that CPython only defines in submodules
+    //    out of the `asyncio` namespace (the submodules copied them above).
+    if let Ok(mode) = interp
+        .load_module("asyncio.constants")
+        .and_then(|c| interp.get_attr(&c, "_SendfileMode"))
+        .and_then(|m| interp.get_attr(&m, "TRY_NATIVE"))
+        && let Some(val) = module.borrow().get_attr_value("_SelectorSocketTransport")
+        && let ValueKind::PyClass(cls_rc) = val.kind()
+    {
+        let mut cls = cls_rc.borrow_mut();
+        cls.attrs.insert("_sendfile_compatible".to_string(), mode);
+        cls.bump_mutation_version();
+    }
+    if let Some(val) = module.borrow().get_attr_value("_UnixReadPipeTransport")
+        && let ValueKind::PyClass(cls_rc) = val.kind()
+    {
+        let mut cls = cls_rc.borrow_mut();
+        cls.attrs
+            .insert("max_size".to_string(), Value::int(256 * 1024));
+        cls.bump_mutation_version();
+    }
+    for hidden in ["FlowControlMixin", "_SendfileFallbackProtocol"] {
+        module.borrow_mut().remove_attr(hidden);
     }
     Ok(())
 }
@@ -3036,16 +3067,17 @@ pyrust_module! {
     class TransportSocket {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
-            #[default(OptionalArg::Omitted)] sock: OptValueRef<'_>,
+            sock: PyValue,
         ) -> Result<Value> {
             let _ = _interp;
-            set_state(
-                self_val.0,
-                TransportSocketState {
-                    sock: opt_value_cloned(sock).unwrap_or_else(Value::none),
-                },
-            )?;
+            set_state(self_val.0, TransportSocketState { sock: sock.0 })?;
             Ok(Value::none())
+        }
+
+        #[getter]
+        fn _sock(#[state] st: &TransportSocketState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.sock.clone())
         }
 
         #[getter]
@@ -3063,36 +3095,137 @@ pyrust_module! {
             _interp.get_attr(&st.sock, "proto")
         }
 
-        fn getsockname(#[state] st: &TransportSocketState) -> Result<Value> {
-            asyncio_rt::call_method(_interp, &st.sock, "getsockname", &[])
-        }
-
-        fn getpeername(#[state] st: &TransportSocketState) -> Result<Value> {
-            asyncio_rt::call_method(_interp, &st.sock, "getpeername", &[])
-        }
-
-        fn getsockopt(
-            #[state] st: &TransportSocketState,
-            #[varargs] args: &[Value],
-        ) -> Result<Value> {
-            asyncio_rt::call_method(_interp, &st.sock, "getsockopt", args)
+        fn __getstate__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "TypeError",
+                "Cannot serialize asyncio.TransportSocket object",
+            ))
         }
 
         fn fileno(#[state] st: &TransportSocketState) -> Result<Value> {
             asyncio_rt::call_method(_interp, &st.sock, "fileno", &[])
         }
 
+        fn dup(#[state] st: &TransportSocketState) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "dup", &[])
+        }
+
+        fn get_inheritable(#[state] st: &TransportSocketState) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "get_inheritable", &[])
+        }
+
+        fn shutdown(#[state] st: &TransportSocketState, how: PyValue) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "shutdown", &[how.0])
+        }
+
+        fn getsockopt(
+            #[state] st: &TransportSocketState,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let m = _interp.get_attr(&st.sock, "getsockopt")?;
+            let kw: Vec<(&str, Value)> = kwargs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            asyncio_rt::call_kw(_interp, m, args, &kw)
+        }
+
+        fn setsockopt(
+            #[state] st: &TransportSocketState,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let m = _interp.get_attr(&st.sock, "setsockopt")?;
+            let kw: Vec<(&str, Value)> = kwargs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            asyncio_rt::call_kw(_interp, m, args, &kw)?;
+            Ok(Value::none())
+        }
+
+        fn getpeername(#[state] st: &TransportSocketState) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "getpeername", &[])
+        }
+
+        fn getsockname(#[state] st: &TransportSocketState) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "getsockname", &[])
+        }
+
+        fn getsockbyname(#[state] st: &TransportSocketState) -> Result<Value> {
+            asyncio_rt::call_method(_interp, &st.sock, "getsockbyname", &[])
+        }
+
+        fn settimeout(#[state] st: &TransportSocketState, value: PyValue) -> Result<Value> {
+            let _ = st;
+            let zero = match value.0.as_int() {
+                Some(n) => n == 0,
+                None => value.0.as_float().is_some_and(|f| f == 0.0),
+            };
+            if zero {
+                return Ok(Value::none());
+            }
+            Err(PyError::named(
+                "ValueError",
+                "settimeout(): only 0 timeout is allowed on transport sockets",
+            ))
+        }
+
         fn gettimeout(#[state] st: &TransportSocketState) -> Result<Value> {
-            asyncio_rt::call_method(_interp, &st.sock, "gettimeout", &[])
+            let _ = (_interp, st);
+            Ok(Value::int(0))
         }
 
-        fn getblocking(#[state] st: &TransportSocketState) -> Result<Value> {
-            asyncio_rt::call_method(_interp, &st.sock, "getblocking", &[])
+        fn setblocking(#[state] st: &TransportSocketState, flag: PyValue) -> Result<Value> {
+            let _ = st;
+            if !_interp.truthy_value(&flag.0)? {
+                return Ok(Value::none());
+            }
+            Err(PyError::named(
+                "ValueError",
+                "setblocking(): transport sockets cannot be blocking",
+            ))
         }
 
-        fn __repr__(#[state] st: &TransportSocketState) -> Result<Value> {
-            let sr = render_value_repr(_interp, &st.sock)?;
-            Ok(Value::string(format!("<asyncio.TransportSocket {sr}>")))
+        fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let this = self_val.0;
+            let fd = asyncio_rt::call_method(_interp, this, "fileno", &[])?;
+            let family = _interp.get_attr(this, "family")?;
+            let ty = _interp.get_attr(this, "type")?;
+            let proto = _interp.get_attr(this, "proto")?;
+            let strf = |interp: &mut Interpreter, v: &Value| -> Result<String> {
+                let s = asyncio_rt::call_pos(
+                    interp,
+                    Value::builtin_function("str"),
+                    std::slice::from_ref(v),
+                )?;
+                Ok(s.as_str().unwrap_or_default().to_string())
+            };
+            let mut s = format!(
+                "<asyncio.TransportSocket fd={}, family={}, type={}, proto={}",
+                strf(_interp, &fd)?,
+                strf(_interp, &family)?,
+                strf(_interp, &ty)?,
+                strf(_interp, &proto)?
+            );
+            if fd.as_int() != Some(-1) {
+                for (meth, label) in [("getsockname", "laddr"), ("getpeername", "raddr")] {
+                    match asyncio_rt::call_method(_interp, this, meth, &[]) {
+                        Ok(addr) => {
+                            if _interp.truthy_value(&addr)? {
+                                s = format!("{s}, {label}={}", strf(_interp, &addr)?);
+                            }
+                        }
+                        Err(e) => {
+                            let ev = asyncio_rt::pyerror_to_exc_value(_interp, e)?;
+                            if !asyncio_rt::is_isinstance(
+                                _interp,
+                                &ev,
+                                &Value::py_class(lookup_exc_class("OSError").expect("OSError")),
+                            ) {
+                                return Err(PyError::raised(ev));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Value::string(format!("{s}>")))
         }
     }
 
@@ -3112,6 +3245,56 @@ pyrust_module! {
         fn is_closing(#[state] st: &SocketTransportState) -> Result<Value> {
             let _ = _interp;
             Ok(Value::bool_(st.closing))
+        }
+
+        #[getter]
+        fn _sock(#[state] st: &SocketTransportState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.sock.clone())
+        }
+
+        #[getter]
+        fn _loop(#[state] st: &SocketTransportState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.loop_val.clone())
+        }
+
+        #[getter]
+        fn _protocol_paused(#[state] st: &SocketTransportState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(st.protocol_paused))
+        }
+
+        fn _make_empty_waiter(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let (already, is_empty, loop_val) = with_state(self_val.0, |st| {
+                Ok((
+                    st.empty_waiter.is_some(),
+                    st.write_buf.is_empty(),
+                    st.loop_val.clone(),
+                ))
+            })?;
+            if already {
+                return Err(PyError::named(
+                    "RuntimeError",
+                    "Empty waiter is already set",
+                ));
+            }
+            let waiter = asyncio_rt::call_method(_interp, &loop_val, "create_future", &[])?;
+            if is_empty {
+                asyncio_rt::call_method(_interp, &waiter, "set_result", &[Value::none()])?;
+            } else {
+                with_state_mut(self_val.0, |st| {
+                    st.empty_waiter = Some(waiter.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(waiter)
+        }
+
+        fn _reset_empty_waiter(#[state_mut] st: &mut SocketTransportState) -> Result<Value> {
+            let _ = _interp;
+            st.empty_waiter = None;
+            Ok(Value::none())
         }
 
         fn close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -3789,6 +3972,384 @@ pyrust_module! {
             let _ = _interp;
             Err(PyError::named("NotImplementedError", String::new()))
         }
+
+        fn _timer_handle_cancelled(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn add_reader(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn add_signal_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn add_writer(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn call_exception_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn connect_accepted_socket(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn connect_read_pipe(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn connect_write_pipe(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn create_connection(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn create_datagram_endpoint(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn create_server(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn create_unix_connection(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn create_unix_server(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn default_exception_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn get_debug(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn get_exception_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn get_task_factory(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn getaddrinfo(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn getnameinfo(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn remove_reader(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn remove_signal_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn remove_writer(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn run_in_executor(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn sendfile(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn set_debug(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn set_default_executor(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn set_exception_handler(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn set_task_factory(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn shutdown_asyncgens(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn shutdown_default_executor(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_accept(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_connect(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_recv(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_recv_into(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_recvfrom(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_recvfrom_into(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_sendall(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_sendfile(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn sock_sendto(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn start_tls(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn subprocess_exec(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
+
+        fn subprocess_shell(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let _ = (_interp, _args, _kwargs);
+            coroutine(|_| Err(PyError::named("NotImplementedError", String::new())))
+        }
     }
 
     #[native_state(LoopState)]
@@ -4334,6 +4895,178 @@ pyrust_module! {
             )
         }
 
+        fn sock_recvfrom(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            bufsize: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            loop_apis::sock_recvfrom(self_val.0.clone(), sock.0, bufsize.0)
+        }
+
+        fn sock_recvfrom_into(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            buf: PyValue,
+            #[default(OptionalArg::Omitted)] nbytes: OptValueRef<'_>,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let nbytes = nbytes.as_value().cloned().unwrap_or_else(|| Value::int(0));
+            loop_apis::sock_recvfrom_into(self_val.0.clone(), sock.0, buf.0, nbytes)
+        }
+
+        fn sock_sendto(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            data: PyValue,
+            address: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            loop_apis::sock_sendto(self_val.0.clone(), sock.0, data.0, address.0)
+        }
+
+        fn sock_sendfile(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            file: PyValue,
+            #[default(OptionalArg::Omitted)] offset: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] count: OptValueRef<'_>,
+            #[keyword_only] #[default(true.into())] fallback: PyBool,
+        ) -> Result<Value> {
+            let offset = offset.as_value().cloned().unwrap_or_else(|| Value::int(0));
+            let count = count.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis::sock_sendfile(self_val.0.clone(), sock.0, file.0, offset, count, fallback.0)
+        }
+
+        fn _sock_sendfile_native(
+            #[positional_only] _self: PyValueRef<'_>,
+            sock: PyValue,
+            file: PyValue,
+            _offset: PyValue,
+            _count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sock_sendfile_native_unavailable(sock.0, file.0)
+        }
+
+        fn _sock_sendfile_fallback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            file: PyValue,
+            offset: PyValue,
+            count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sock_sendfile_fallback(self_val.0.clone(), sock.0, file.0, offset.0, count.0)
+        }
+
+        fn _check_sendfile_params(
+            #[positional_only] _self: PyValueRef<'_>,
+            sock: PyValue,
+            file: PyValue,
+            offset: PyValue,
+            count: PyValue,
+        ) -> Result<Value> {
+            loop_apis::check_sendfile_params(_interp, &sock.0, &file.0, &offset.0, &count.0)?;
+            Ok(Value::none())
+        }
+
+        fn sendfile(
+            #[positional_only] self_val: PyValueRef<'_>,
+            transport: PyValue,
+            file: PyValue,
+            #[default(OptionalArg::Omitted)] offset: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] count: OptValueRef<'_>,
+            #[keyword_only] #[default(true.into())] fallback: PyBool,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let offset = offset.as_value().cloned().unwrap_or_else(|| Value::int(0));
+            let count = count.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis::sendfile(self_val.0.clone(), transport.0, file.0, offset, count, fallback.0)
+        }
+
+        fn _sendfile_native(
+            #[positional_only] _self: PyValueRef<'_>,
+            _transp: PyValue,
+            _file: PyValue,
+            _offset: PyValue,
+            _count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sendfile_native_unavailable()
+        }
+
+        fn _sendfile_fallback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            transp: PyValue,
+            file: PyValue,
+            offset: PyValue,
+            count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sendfile_fallback(self_val.0.clone(), transp.0, file.0, offset.0, count.0)
+        }
+
+        fn connect_accepted_socket(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol_factory: PyValue,
+            sock: PyValue,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_handshake_timeout: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_shutdown_timeout: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let none = |v: OptValueRef<'_>| v.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis::connect_accepted_socket(
+                self_val.0.clone(),
+                protocol_factory.0,
+                sock.0,
+                none(ssl),
+                none(ssl_handshake_timeout),
+                none(ssl_shutdown_timeout),
+            )
+        }
+
+        fn connect_read_pipe(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol_factory: PyValue,
+            pipe: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis_unix::connect_pipe(self_val.0.clone(), protocol_factory.0, pipe.0, false)
+        }
+
+        fn connect_write_pipe(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol_factory: PyValue,
+            pipe: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis_unix::connect_pipe(self_val.0.clone(), protocol_factory.0, pipe.0, true)
+        }
+
+        fn _make_read_pipe_transport(
+            #[positional_only] _self: PyValueRef<'_>,
+            _pipe: PyValue,
+            _protocol: PyValue,
+            #[default(OptionalArg::Omitted)] _waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] _extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
+        fn _make_write_pipe_transport(
+            #[positional_only] _self: PyValueRef<'_>,
+            _pipe: PyValue,
+            _protocol: PyValue,
+            #[default(OptionalArg::Omitted)] _waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] _extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+
         fn getaddrinfo(
             #[positional_only] self_val: PyValueRef<'_>,
             host: PyValue,
@@ -4615,10 +5348,175 @@ pyrust_module! {
     }
 
     #[native_state(LoopState)]
-    class BaseSelectorEventLoop("BaseEventLoop") {}
+    class BaseSelectorEventLoop("BaseEventLoop") {
+        fn _sendfile_native(
+            #[positional_only] self_val: PyValueRef<'_>,
+            transp: PyValue,
+            file: PyValue,
+            offset: PyValue,
+            count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::selector_sendfile_native(
+                self_val.0.clone(),
+                transp.0,
+                file.0,
+                offset.0,
+                count.0,
+            )
+        }
+    }
 
     #[native_state(LoopState)]
-    class SelectorEventLoop("BaseSelectorEventLoop") {}
+    class SelectorEventLoop("BaseSelectorEventLoop") {
+        fn add_signal_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sig: PyValue,
+            callback: PyValue,
+            #[varargs] args: &[Value],
+        ) -> Result<Value> {
+            loop_apis_unix::add_signal_handler(
+                _interp,
+                self_val.0,
+                sig.0,
+                callback.0,
+                args.to_vec(),
+            )?;
+            Ok(Value::none())
+        }
+
+        fn remove_signal_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sig: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::bool_(loop_apis_unix::remove_signal_handler(
+                _interp,
+                self_val.0,
+                sig.0,
+            )?))
+        }
+
+        fn close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let base = asyncio_rt::asyncio_attr(_interp, "BaseEventLoop")?;
+            let close = _interp.get_attr(&base, "close")?;
+            asyncio_rt::call_pos(_interp, close, std::slice::from_ref(self_val.0))?;
+            loop_apis_unix::remove_all_signal_handlers(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn _make_read_pipe_transport(
+            #[positional_only] self_val: PyValueRef<'_>,
+            pipe: PyValue,
+            protocol: PyValue,
+            #[default(OptionalArg::Omitted)] waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let cls = asyncio_rt::asyncio_attr(_interp, "_UnixReadPipeTransport")?;
+            asyncio_rt::call_pos(
+                _interp,
+                cls,
+                &[
+                    self_val.0.clone(),
+                    pipe.0,
+                    protocol.0,
+                    opt_value_cloned(waiter).unwrap_or_else(Value::none),
+                    opt_value_cloned(extra).unwrap_or_else(Value::none),
+                ],
+            )
+        }
+
+        fn _make_write_pipe_transport(
+            #[positional_only] self_val: PyValueRef<'_>,
+            pipe: PyValue,
+            protocol: PyValue,
+            #[default(OptionalArg::Omitted)] waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let cls = asyncio_rt::asyncio_attr(_interp, "_UnixWritePipeTransport")?;
+            asyncio_rt::call_pos(
+                _interp,
+                cls,
+                &[
+                    self_val.0.clone(),
+                    pipe.0,
+                    protocol.0,
+                    opt_value_cloned(waiter).unwrap_or_else(Value::none),
+                    opt_value_cloned(extra).unwrap_or_else(Value::none),
+                ],
+            )
+        }
+
+        fn _sock_sendfile_native(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            file: PyValue,
+            offset: PyValue,
+            count: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            loop_apis_unix::unix_sock_sendfile_native(
+                self_val.0.clone(),
+                sock.0,
+                file.0,
+                offset.0,
+                count.0,
+            )
+        }
+
+        fn create_unix_connection(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol_factory: PyValue,
+            #[default(OptionalArg::Omitted)] path: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] sock: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] server_hostname: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_handshake_timeout: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_shutdown_timeout: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let n = |v: OptValueRef<'_>| v.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis_unix::create_unix_connection(
+                self_val.0.clone(),
+                loop_apis_unix::UnixConnectArgs {
+                    protocol_factory: protocol_factory.0,
+                    path: n(path),
+                    ssl: n(ssl),
+                    sock: n(sock),
+                    server_hostname: n(server_hostname),
+                    ssl_handshake_timeout: n(ssl_handshake_timeout),
+                    ssl_shutdown_timeout: n(ssl_shutdown_timeout),
+                },
+            )
+        }
+
+        fn create_unix_server(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol_factory: PyValue,
+            #[default(OptionalArg::Omitted)] path: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] sock: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] backlog: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_handshake_timeout: OptValueRef<'_>,
+            #[keyword_only] #[default(OptionalArg::Omitted)] ssl_shutdown_timeout: OptValueRef<'_>,
+            #[keyword_only] #[default(true.into())] start_serving: PyBool,
+        ) -> Result<Value> {
+            let _ = _interp;
+            let n = |v: OptValueRef<'_>| v.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis_unix::create_unix_server(
+                self_val.0.clone(),
+                loop_apis_unix::UnixServerArgs {
+                    protocol_factory: protocol_factory.0,
+                    path: n(path),
+                    sock: n(sock),
+                    backlog: backlog.as_value().cloned().unwrap_or_else(|| Value::int(100)),
+                    ssl: n(ssl),
+                    ssl_handshake_timeout: n(ssl_handshake_timeout),
+                    ssl_shutdown_timeout: n(ssl_shutdown_timeout),
+                    start_serving: Value::bool_(start_serving.0),
+                },
+            )
+        }
+    }
 
     class AbstractEventLoopPolicy {
         fn get_event_loop(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
@@ -4912,11 +5810,14 @@ pyrust_module! {
             Ok(Value::none())
         }
 
-        fn _set_transport(
+        fn set_transport(
             #[state_mut] st: &mut StreamReaderState,
             transport: PyValue,
         ) -> Result<Value> {
             let _ = _interp;
+            if st.transport.is_some() {
+                return Err(PyError::named("AssertionError", "Transport already set"));
+            }
             st.transport = Some(transport.0);
             Ok(Value::none())
         }
@@ -5064,8 +5965,340 @@ pyrust_module! {
         }
     }
 
+    /// `asyncio.streams.FlowControlMixin` (#3903).
+    class FlowControlMixin("Protocol") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] r#loop: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let lp = r#loop.as_value().cloned().unwrap_or_else(Value::none);
+            loop_apis::fcm_init(_interp, self_val.0, lp)?;
+            Ok(Value::none())
+        }
+
+        fn pause_writing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis::fcm_pause_writing(_interp, self_val.0)
+        }
+
+        fn resume_writing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis::fcm_resume_writing(_interp, self_val.0)
+        }
+
+        fn connection_lost(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            loop_apis::fcm_connection_lost(_interp, self_val.0, exc.0)
+        }
+
+        fn _drain_helper(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::fcm_drain_helper(self_val.0.clone())
+        }
+
+        fn _get_close_waiter(
+            #[positional_only] _self: PyValueRef<'_>,
+            _stream: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+    }
+
+    /// `asyncio.base_events._SendfileFallbackProtocol`.
+    class _SendfileFallbackProtocol("Protocol") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            transp: PyValue,
+        ) -> Result<Value> {
+            loop_apis::sfp_init(_interp, self_val.0, &transp.0)?;
+            Ok(Value::none())
+        }
+
+        fn drain(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sfp_drain(self_val.0.clone())
+        }
+
+        fn connection_made(
+            #[positional_only] _self: PyValueRef<'_>,
+            _transport: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "RuntimeError",
+                "Invalid state: connection should have been established already.",
+            ))
+        }
+
+        fn connection_lost(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            loop_apis::sfp_connection_lost(_interp, self_val.0, exc.0)
+        }
+
+        fn pause_writing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis::sfp_pause_writing(_interp, self_val.0)
+        }
+
+        fn resume_writing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis::sfp_resume_writing(_interp, self_val.0)
+        }
+
+        fn data_received(
+            #[positional_only] _self: PyValueRef<'_>,
+            _data: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "RuntimeError",
+                "Invalid state: reading should be paused",
+            ))
+        }
+
+        fn eof_received(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "RuntimeError",
+                "Invalid state: reading should be paused",
+            ))
+        }
+
+        fn restore(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            loop_apis::sfp_restore(self_val.0.clone())
+        }
+    }
+
+    /// `asyncio.unix_events._UnixReadPipeTransport` (#3903).
+    class _UnixReadPipeTransport("ReadTransport") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            r#loop: PyValue,
+            pipe: PyValue,
+            protocol: PyValue,
+            #[default(OptionalArg::Omitted)] waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let base = asyncio_rt::asyncio_attr(_interp, "BaseTransport")?;
+            let init = _interp.get_attr(&base, "__init__")?;
+            let extra_val = opt_value_cloned(extra).unwrap_or_else(Value::none);
+            asyncio_rt::call_pos(_interp, init, &[self_val.0.clone(), extra_val])?;
+            transport_extra_set(self_val.0, "pipe", pipe.0.clone())?;
+            let waiter = opt_value_cloned(waiter).unwrap_or_else(Value::none);
+            loop_apis_unix::urt_init(_interp, self_val.0, r#loop.0, pipe.0, protocol.0, waiter)?;
+            Ok(Value::none())
+        }
+
+        fn _add_reader(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fd: PyValue,
+            callback: PyValue,
+        ) -> Result<Value> {
+            loop_apis_unix::urt_add_reader(_interp, self_val.0, fd.0, callback.0)?;
+            Ok(Value::none())
+        }
+
+        fn is_reading(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::bool_(loop_apis_unix::urt_is_reading(_interp, self_val.0)?))
+        }
+
+        fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::string(loop_apis_unix::pipe_repr(_interp, self_val.0)?))
+        }
+
+        fn _read_ready(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::urt_read_ready(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn pause_reading(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::urt_pause_reading(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn resume_reading(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::urt_resume_reading(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn set_protocol(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "_protocol", protocol.0)?;
+            Ok(Value::none())
+        }
+
+        fn get_protocol(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_protocol")
+        }
+
+        fn is_closing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_closing")
+        }
+
+        fn close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let closing = _interp.get_attr(self_val.0, "_closing")?;
+            if !_interp.truthy_value(&closing)? {
+                loop_apis_unix::pipe_close(_interp, self_val.0, Value::none(), false)?;
+            }
+            Ok(Value::none())
+        }
+
+        fn _fatal_error(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+            #[default(OptionalArg::Omitted)] message: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = message;
+            loop_apis_unix::pipe_close(_interp, self_val.0, exc.0, false)?;
+            Ok(Value::none())
+        }
+
+        fn _close(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            loop_apis_unix::pipe_close(_interp, self_val.0, exc.0, false)?;
+            Ok(Value::none())
+        }
+
+        fn _call_connection_lost(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            loop_apis_unix::pipe_call_connection_lost(_interp, self_val.0, exc.0)?;
+            Ok(Value::none())
+        }
+    }
+
+    /// `asyncio.unix_events._UnixWritePipeTransport` (#3903).
+    class _UnixWritePipeTransport("_FlowControlMixin", "WriteTransport") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            r#loop: PyValue,
+            pipe: PyValue,
+            protocol: PyValue,
+            #[default(OptionalArg::Omitted)] waiter: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let base = asyncio_rt::asyncio_attr(_interp, "_FlowControlMixin")?;
+            let init = _interp.get_attr(&base, "__init__")?;
+            let extra_val = opt_value_cloned(extra).unwrap_or_else(Value::none);
+            asyncio_rt::call_pos(
+                _interp,
+                init,
+                &[self_val.0.clone(), extra_val, r#loop.0.clone()],
+            )?;
+            transport_extra_set(self_val.0, "pipe", pipe.0.clone())?;
+            let waiter = opt_value_cloned(waiter).unwrap_or_else(Value::none);
+            loop_apis_unix::uwt_init(_interp, self_val.0, r#loop.0, pipe.0, protocol.0, waiter)?;
+            Ok(Value::none())
+        }
+
+        fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::string(loop_apis_unix::pipe_repr(_interp, self_val.0)?))
+        }
+
+        fn get_write_buffer_size(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let buf = _interp.get_attr(self_val.0, "_buffer")?;
+            asyncio_rt::call_pos(
+                _interp,
+                Value::builtin_function("len"),
+                std::slice::from_ref(&buf),
+            )
+        }
+
+        fn _read_ready(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::uwt_read_ready(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn write(
+            #[positional_only] self_val: PyValueRef<'_>,
+            data: PyValue,
+        ) -> Result<Value> {
+            loop_apis_unix::uwt_write(_interp, self_val.0, data.0)?;
+            Ok(Value::none())
+        }
+
+        fn _write_ready(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::uwt_write_ready(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn can_write_eof(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(true))
+        }
+
+        fn write_eof(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::uwt_write_eof(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn set_protocol(
+            #[positional_only] self_val: PyValueRef<'_>,
+            protocol: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "_protocol", protocol.0)?;
+            Ok(Value::none())
+        }
+
+        fn get_protocol(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_protocol")
+        }
+
+        fn is_closing(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_closing")
+        }
+
+        fn close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let pipe = _interp.get_attr(self_val.0, "_pipe")?;
+            let closing = _interp.get_attr(self_val.0, "_closing")?;
+            if !pipe.is_none() && !_interp.truthy_value(&closing)? {
+                loop_apis_unix::uwt_write_eof(_interp, self_val.0)?;
+            }
+            Ok(Value::none())
+        }
+
+        fn abort(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            loop_apis_unix::pipe_close(_interp, self_val.0, Value::none(), true)?;
+            Ok(Value::none())
+        }
+
+        fn _fatal_error(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+            #[default(OptionalArg::Omitted)] message: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = message;
+            loop_apis_unix::pipe_close(_interp, self_val.0, exc.0, true)?;
+            Ok(Value::none())
+        }
+
+        fn _close(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] exc: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let exc = opt_value_cloned(exc).unwrap_or_else(Value::none);
+            loop_apis_unix::pipe_close(_interp, self_val.0, exc, true)?;
+            Ok(Value::none())
+        }
+
+        fn _call_connection_lost(
+            #[positional_only] self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            loop_apis_unix::pipe_call_connection_lost(_interp, self_val.0, exc.0)?;
+            Ok(Value::none())
+        }
+    }
+
     #[native_state(StreamReaderProtocolState)]
-    class StreamReaderProtocol("Protocol") {
+    class StreamReaderProtocol("FlowControlMixin", "Protocol") {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             stream_reader: PyValue,
@@ -5085,7 +6318,7 @@ pyrust_module! {
                         Some(stream_reader.0)
                     },
                     client_connected_cb: opt_value_cloned(client_connected_cb),
-                    loop_val: lv,
+                    loop_val: lv.clone(),
                     over_ssl: false,
                     transport: None,
                     paused: false,
@@ -5096,6 +6329,7 @@ pyrust_module! {
                     stream_writer: None,
                 },
             )?;
+            loop_apis::fcm_init(_interp, self_val.0, lv)?;
             Ok(Value::none())
         }
 
@@ -5128,7 +6362,7 @@ pyrust_module! {
                 let _ = asyncio_rt::call_method(
                     _interp,
                     reader,
-                    "_set_transport",
+                    "set_transport",
                     std::slice::from_ref(&transport.0),
                 );
             }

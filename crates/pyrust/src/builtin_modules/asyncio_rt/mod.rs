@@ -6,6 +6,8 @@
 
 pub(crate) mod awaitable;
 pub(crate) mod io_engine;
+pub(crate) mod loop_apis;
+pub(crate) mod loop_apis_unix;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
