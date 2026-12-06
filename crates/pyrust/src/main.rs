@@ -855,7 +855,33 @@ fn strip_first_line(src: &str) -> String {
     }
 }
 
+fn is_importer_script_target(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        return true;
+    }
+    if p.is_file()
+        && let Ok(bytes) = std::fs::read(p)
+    {
+        return builtin_modules::zipimport::parse_zip_toc(&bytes).is_ok();
+    }
+    false
+}
+
 fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result<()> {
+    if is_importer_script_target(path) {
+        let path_owned = path.to_string();
+        let script_args = script_args.to_vec();
+        let inspect = inspect_after_run(&config);
+        return run_on_interpreter_thread(move || {
+            let mut interp = Interpreter::with_importer_path_and_args(&path_owned, &script_args);
+            interp.set_runtime_config(config);
+            interp.set_defer_system_exit(inspect);
+            interp.initialize_cli_startup()?;
+            let res = interp.run_importer_as_main();
+            finish_cli_interpreter(&mut interp, res, inspect)
+        });
+    }
     let raw_src = std::fs::read_to_string(path)
         .map_err(|e| PyError::runtime(format!("failed to read '{path}': {e}")))?;
     let src = if config.skip_first_line {

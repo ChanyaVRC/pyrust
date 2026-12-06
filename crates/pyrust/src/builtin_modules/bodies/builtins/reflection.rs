@@ -334,6 +334,26 @@ pyrust_module! {
 
         // Code object path (both `compile()` objects and `func.__code__`).
         if pyrust_builtins::code::is_code(source_val) {
+            if let Some(native_mod_name) = pyrust_builtins::code::with_exec_meta(source_val, |m| {
+                m.downcast_ref::<crate::builtin_modules::runpy::native_modules::NativeModuleCode>()
+                    .map(|n| n.module_name.clone())
+            })
+            .flatten()
+            {
+                if closure_opt.is_some() {
+                    return Err(PyError::named(
+                        "TypeError",
+                        "cannot use a closure with this code object".to_string(),
+                    ));
+                }
+                crate::builtin_modules::runpy::native_modules::exec_native_module_code(
+                    _interp,
+                    &native_mod_name,
+                    globals_opt.as_ref(),
+                    locals_opt.as_ref(),
+                )?;
+                return Ok(Value::none());
+            }
             let compiled = crate::interpreter::with_code_state(source_val, |cs| {
                 (Rc::clone(&cs.code), cs.mode, Rc::clone(&cs.local_index))
             })
@@ -445,6 +465,20 @@ pyrust_module! {
         }
         // Code object path (from compile() or func.__code__).
         if pyrust_builtins::code::is_code(source_val) {
+            if let Some(native_mod_name) = pyrust_builtins::code::with_exec_meta(source_val, |m| {
+                m.downcast_ref::<crate::builtin_modules::runpy::native_modules::NativeModuleCode>()
+                    .map(|n| n.module_name.clone())
+            })
+            .flatten()
+            {
+                crate::builtin_modules::runpy::native_modules::exec_native_module_code(
+                    _interp,
+                    &native_mod_name,
+                    globals_opt.as_ref(),
+                    locals_opt.as_ref(),
+                )?;
+                return Ok(Value::none());
+            }
             if let Some(result) = crate::interpreter::with_code_state(source_val, |cs| {
                 use crate::interpreter::CodeMode;
                 match cs.mode {

@@ -185,7 +185,61 @@ fn stmts_have_module_annotations(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// Resolve `path` to an absolute path while lexically normalizing `.` / `..`
+/// components and preserving an explicit trailing separator (matching CPython
+/// 3.12's `_Py_abspath` on directory / zipapp execution targets).
+fn abspath_preserving_trailing_sep(path: &str) -> std::path::PathBuf {
+    let trailing_sep = path.ends_with('/') || (cfg!(windows) && path.ends_with('\\'));
+    let raw = if std::path::Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if trailing_sep {
+        let mut s = normalized.to_string_lossy().into_owned();
+        if !s.ends_with(std::path::MAIN_SEPARATOR) {
+            s.push(std::path::MAIN_SEPARATOR);
+        }
+        return std::path::PathBuf::from(s);
+    }
+    normalized
+}
+
 impl Interpreter {
+    /// Create an interpreter for a directory or ZIP/zipapp (`.zip` / `.pyz`)
+    /// execution target (`pyrust <dir_or_archive> [args...]`).
+    ///
+    /// Matches CPython 3.12: `sys.argv = [path, args...]`, `sys.path[0]` is
+    /// unconditionally set to `abspath(path)` (even under `-P` / `-I`), and
+    /// [`Self::run_importer_as_main`] executes `__main__.py` via
+    /// `runpy._run_module_as_main("__main__", False)`.
+    pub fn with_importer_path_and_args(path: &str, args: &[String]) -> Self {
+        let abs_path = abspath_preserving_trailing_sep(path);
+        let mut script_argv = Vec::with_capacity(args.len() + 1);
+        script_argv.push(path.to_string());
+        script_argv.extend(args.iter().cloned());
+        let mut interp = Self::default();
+        interp.cold.script_dir = Some(abs_path);
+        interp.cold.script_force_sys_path = true;
+        interp.cold.script_filename = Some(std::sync::Arc::from(path));
+        interp.cold.script_define_file_dunder = false;
+        interp.cold.script_package = None;
+        interp.cold.script_argv = script_argv;
+        interp
+    }
+
     /// Create an interpreter for a named script plus the arguments supplied
     /// after that script on the command line. The resulting context backs
     /// `__file__` and `sys.argv`.
@@ -409,7 +463,7 @@ impl Interpreter {
             let _ = self.load_module("site")?;
         }
 
-        if !self.cold.runtime_config.safe_path {
+        if !self.cold.runtime_config.safe_path || self.cold.script_force_sys_path {
             let entry = self
                 .cold
                 .script_dir
@@ -607,6 +661,60 @@ impl Interpreter {
         self.update_sys_argv0(&argv0)?;
 
         self.exec_program_with_linenos(&program, &linenos, &src, false)
+    }
+
+    /// Execute `__main__` from a directory or ZIP/zipapp archive already
+    /// prepended to `sys.path[0]` (`pyrust <dir_or_archive> [args...]`),
+    /// matching CPython 3.12's `runpy._run_module_as_main("__main__", False)`.
+    pub fn run_importer_as_main(&mut self) -> Result<()> {
+        let _int_max_str_digits_guard = IntMaxStrDigitsExecutionGuard::enter(self);
+        self.ensure_main_module_registered();
+        self.seed_module_dunders(false, false);
+        self.initialize_script_argv()?;
+
+        pyrust_core::reset_captured_error_frames();
+        let outcome = (|| -> Result<Value> {
+            let runpy = self.load_module("runpy")?;
+            let run_fn = self.get_attr(&runpy, "_run_module_as_main")?;
+            self.call_function_expanded(
+                run_fn,
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::string("__main__"),
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::bool_(false),
+                    },
+                ],
+            )
+        })();
+
+        match outcome {
+            Ok(_) => {
+                self.join_non_daemon_threads();
+                self.run_atexit_callbacks();
+                self.join_non_daemon_threads();
+                Ok(())
+            }
+            Err(err) => {
+                self.exit_if_system_exit(&err);
+                let mut frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+                for fi in &mut frames {
+                    if fi.source_line.is_none() {
+                        fi.source_line = resolve_frame_source_line(&fi.filename, fi.lineno, "", "");
+                    }
+                }
+                let filename = self
+                    .cold
+                    .script_filename
+                    .clone()
+                    .unwrap_or_else(|| std::sync::Arc::from("<string>"));
+                let text = self.render_uncaught_text(&err, &frames, &filename, "", true);
+                Err(self.dispatch_uncaught_exception(&err, frames, text, &filename, ""))
+            }
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

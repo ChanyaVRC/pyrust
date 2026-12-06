@@ -23,6 +23,8 @@
 mod api;
 #[path = "runpy/docs.rs"]
 mod docs;
+#[path = "runpy/native_modules.rs"]
+pub(crate) mod native_modules;
 #[path = "runpy/support.rs"]
 mod support;
 
