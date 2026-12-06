@@ -244,6 +244,82 @@ impl Interpreter {
         interp
     }
 
+    /// Create an interpreter for a stdin session that has no script name on
+    /// the command line: `pyrust < file`, `echo code | pyrust`, bare `pyrust`
+    /// and `pyrust -i`.
+    ///
+    /// Matches CPython 3.12: `sys.argv == ['']`, `sys.path[0] == ''`, and code
+    /// objects and tracebacks use `"<stdin>"`.  A non-interactive run goes
+    /// through `PyRun_SimpleFile`, which defines `__file__ = '<stdin>'`
+    /// (`define_file_dunder`); an interactive loop does not.  `argv0` is `""`
+    /// for the implicit forms and `"-"` when `-` was given explicitly.
+    pub fn with_stdin_session(argv0: &str, args: &[String], define_file_dunder: bool) -> Self {
+        let mut script_argv = Vec::with_capacity(args.len() + 1);
+        script_argv.push(argv0.to_string());
+        script_argv.extend(args.iter().cloned());
+        let mut interp = Self::default();
+        interp.cold.script_dir = Some(std::path::PathBuf::from(""));
+        interp.cold.script_filename = Some(std::sync::Arc::from("<stdin>"));
+        interp.cold.script_define_file_dunder = define_file_dunder;
+        interp.cold.script_package = None;
+        interp.cold.script_argv = script_argv;
+        interp
+    }
+
+    /// Switch the running session to the interactive stdin loop that follows
+    /// a script, `-c` command or module under `-i`: tracebacks now name
+    /// `"<stdin>"` and `__file__` is no longer (re)seeded.
+    pub fn enter_interactive_stdin(&mut self) {
+        self.cold.script_filename = Some(std::sync::Arc::from("<stdin>"));
+        self.cold.script_define_file_dunder = false;
+        self.cold.defer_system_exit = false;
+    }
+
+    /// While `defer` is set an uncaught `SystemExit` is reported like any
+    /// other error instead of ending the process (`-i`: the interactive loop
+    /// still follows).
+    pub fn set_defer_system_exit(&mut self, defer: bool) {
+        self.cold.defer_system_exit = defer;
+    }
+
+    /// Run the `PYTHONSTARTUP` file `path` (source `src`) in `__main__`.
+    ///
+    /// Mirrors `PyRun_SimpleFileExFlags`: `__file__` is the startup path while
+    /// the file runs and is removed again afterwards, expression statements
+    /// are not echoed, and `atexit` handlers registered by the file stay
+    /// registered.  An uncaught `SystemExit` ends the process.
+    pub fn run_startup_file(&mut self, path: &str, src: &str) -> Result<()> {
+        let saved_filename = self.cold.script_filename.clone();
+        let saved_define = self.cold.script_define_file_dunder;
+        self.cold.script_filename = Some(std::sync::Arc::from(path));
+        self.cold.script_define_file_dunder = true;
+        let result = self.run_startup_source(path, src);
+        self.cold.script_filename = saved_filename;
+        self.cold.script_define_file_dunder = saved_define;
+        if let Ok(main) = self.load_module("__main__") {
+            let _ = self.delete_attr(main, "__file__");
+        }
+        result
+    }
+
+    fn run_startup_source(&mut self, path: &str, src: &str) -> Result<()> {
+        let (program, linenos) = self.parse_source_to_stmts_with_warnings(src, path)?;
+        let _int_max_str_digits_guard = IntMaxStrDigitsExecutionGuard::enter(self);
+        let result = self
+            .try_exec_vm_script_with_src(
+                &program,
+                &linenos,
+                src,
+                false,
+                ScriptErrorMode::FormatUncaught,
+            )
+            .unwrap_or_else(|| Err(PyError::runtime("compilation failed".to_string())));
+        if let Err(err) = &result {
+            self.exit_if_system_exit(err);
+        }
+        result
+    }
+
     /// Create an interpreter configured for `-m <module> [args...]`.
     ///
     /// Prepends the current working directory to `sys.path` and starts with
@@ -403,6 +479,9 @@ impl Interpreter {
     /// matching CPython's exit-code extraction rules and running `atexit`
     /// callbacks before termination.
     fn exit_if_system_exit(&mut self, err: &PyError) {
+        if self.cold.defer_system_exit {
+            return;
+        }
         if let pyrust_core::PyErrorKind::Raised(exc) = err.kind()
             && let ValueKind::PyInstance(inst) = exc.kind()
         {
@@ -530,6 +609,7 @@ impl Interpreter {
         self.exec_program_with_linenos(&program, &linenos, &src, false)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn exec_program(&mut self, program: &[Stmt], repl_mode: bool) -> Result<()> {
         self.exec_program_with_linenos(program, &[], "", repl_mode)
     }
@@ -1148,7 +1228,9 @@ impl Interpreter {
                 // SystemExit so that `exec_program`'s SystemExit handler still
                 // receives the original `PyError::Raised(SystemExit)` variant
                 // (not a pre-formatted `PyError::Runtime` string).
-                let is_system_exit = e.class_name_is("SystemExit");
+                // Under `-i` the interactive loop follows, so the SystemExit
+                // is reported with a traceback like any other error instead.
+                let is_system_exit = e.class_name_is("SystemExit") && !self.cold.defer_system_exit;
                 // Take the captured frames regardless; cleans the thread-local
                 // for the next invocation.
                 let inner_frames = pyrust_core::take_captured_error_frames().unwrap_or_default();

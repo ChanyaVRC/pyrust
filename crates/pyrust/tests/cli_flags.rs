@@ -953,11 +953,21 @@ fn flags_bytes_warning_verbose_skip_first_line_quiet_inspect_help_and_pyc() {
     assert!(skip_out.status.success(), "{}", stderr_str(&skip_out));
     assert_eq!(stdout_str(&skip_out), "line 3\n");
 
-    // -q suppresses REPL banner.
-    let repl_quiet = run_cli_with_stdin(None, &["-q"], "print(1 + 2)\nexit\n");
+    // -q suppresses the interactive banner (stderr); stdout carries only results.
+    let repl_quiet = run_cli_with_stdin(None, &["-i", "-q"], "print(1 + 2)\n");
     assert!(repl_quiet.status.success(), "{}", stderr_str(&repl_quiet));
-    assert!(!stdout_str(&repl_quiet).contains("PyRust 0.2"));
-    assert!(stdout_str(&repl_quiet).contains("3"));
+    assert_eq!(stdout_str(&repl_quiet), "3\n");
+    assert_eq!(stderr_str(&repl_quiet), ">>> >>> \n");
+
+    // Without -i, piped stdin is a plain script: no banner and no prompts.
+    let piped_script = run_cli_with_stdin(None, &[], "print(1 + 2)\n");
+    assert!(
+        piped_script.status.success(),
+        "{}",
+        stderr_str(&piped_script)
+    );
+    assert_eq!(stdout_str(&piped_script), "3\n");
+    assert_eq!(stderr_str(&piped_script), "");
 
     // -i drops into interactive REPL preserving script variables.
     let inspect_out = run_cli_with_stdin(

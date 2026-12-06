@@ -13,8 +13,11 @@ fn pyrust_bin() -> PathBuf {
     )
 }
 
+/// Drive the interactive loop with piped input.  A pipe is only interactive
+/// under `-i` (CPython runs other piped stdin as a plain script).
 fn run_repl(input: &str) -> (String, String) {
     let mut child = Command::new(pyrust_bin())
+        .args(["-i", "-q"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -52,7 +55,13 @@ fn terminal_parse_error_is_normalized() {
 fn compound_statement_still_waits_for_blank_line() {
     let (stdout, stderr) = run_repl("if True:\n    print(\"continued\")\n\nexit\n");
     assert!(stdout.contains("continued"), "got stdout:\n{stdout}");
-    assert!(stderr.is_empty(), "got stderr:\n{stderr}");
+    // Only prompts (and the newline at EOF) reach stderr: no error text.
+    assert!(
+        stderr
+            .chars()
+            .all(|c| matches!(c, '>' | '.' | ' ' | '\n' | '\r')),
+        "got stderr:\n{stderr}"
+    );
 }
 
 #[test]
