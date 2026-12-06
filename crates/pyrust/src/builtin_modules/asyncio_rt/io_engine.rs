@@ -87,11 +87,14 @@ pub(crate) fn handle_run(interp: &mut Interpreter, handle: &Value) -> Result<()>
     if cancelled {
         return Ok(());
     }
+    let outer_frames = pyrust_core::take_captured_error_frames();
     if let Err(err) = run_in_context(interp, &ctx, &cb, &args) {
         let exc_val = pyerror_to_exc_value(interp, err)?;
         if super::is_base_fatal_error_val(interp, &exc_val) {
             return Err(PyError::raised(exc_val));
         }
+        super::attach_captured_traceback(interp, &exc_val);
+        pyrust_core::restore_captured_error_frames(outer_frames);
         let handle_repr = render_value_repr(interp, handle).unwrap_or_else(|_| "<Handle>".into());
         let context_dict = make_py_dict(&[
             (
@@ -102,6 +105,8 @@ pub(crate) fn handle_run(interp: &mut Interpreter, handle: &Value) -> Result<()>
             ("exception", exc_val),
         ]);
         let _ = call_method(interp, &loop_val, "call_exception_handler", &[context_dict]);
+    } else {
+        pyrust_core::restore_captured_error_frames(outer_frames);
     }
     Ok(())
 }
@@ -736,7 +741,16 @@ pub(crate) fn loop_create_task_native(
         return Ok(task);
     }
     let task = alloc_asyncio_instance(interp, "Task")?;
-    init_task_instance(interp, &task, coro, loop_val.clone(), name, context, false)?;
+    init_task_instance(
+        interp,
+        &task,
+        coro,
+        loop_val.clone(),
+        name,
+        context,
+        false,
+        true,
+    )?;
     Ok(task)
 }
 
@@ -1047,6 +1061,7 @@ fn loop_run_once(
             break;
         };
         handle_run(interp, &handle)?;
+        drop(handle);
         run_due_finalizers(interp);
     }
     Ok(())
@@ -1107,6 +1122,18 @@ pub(crate) fn loop_run_until_complete(
     check_loop_not_running(loop_val)?;
     let new_task = !super::is_future_obj(interp, &future_or_coro);
     let fut = super::ensure_future_impl(interp, future_or_coro, Some(loop_val.clone()))?;
+    if new_task {
+        if has_native_state::<FutureState>(&fut) {
+            let _ = with_native_state_mut::<FutureState, _>(&fut, "Future", |st| {
+                if let Some(ref mut t) = st.task {
+                    t.log_destroy_pending = false;
+                }
+                Ok(())
+            });
+        } else {
+            let _ = interp.assign_attr(fut.clone(), "_log_destroy_pending", Value::bool_(false));
+        }
+    }
     let stop_cb = interp.get_attr(loop_val, "_stop_on_done")?;
     if has_native_state::<FutureState>(&fut) {
         future_add_done_callback(interp, &fut, stop_cb, None)?;
@@ -1148,7 +1175,19 @@ pub(crate) fn loop_run_until_complete(
 
     if let Err(e) = run_res {
         if new_task {
-            let _ = future_cancel(interp, &fut, None);
+            if has_native_state::<FutureState>(&fut) {
+                let done_not_canc = with_native_state::<FutureState, _>(&fut, "Future", |st| {
+                    Ok(st.is_done() && !st.is_cancelled())
+                })
+                .unwrap_or(false);
+                if done_not_canc {
+                    let _ = super::future_exception(interp, &fut);
+                } else {
+                    let _ = future_cancel(interp, &fut, None);
+                }
+            } else {
+                let _ = future_cancel(interp, &fut, None);
+            }
         }
         return Err(e);
     }
