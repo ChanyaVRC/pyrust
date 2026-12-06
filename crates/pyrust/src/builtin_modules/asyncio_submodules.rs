@@ -436,7 +436,7 @@ define_asyncio_reexport_submodules! {
             "open_connection",
             "start_server",
         ],
-        extra: [],
+        extra: ["FlowControlMixin"],
         init(_interp, module) {
             module.borrow_mut().insert_attr(
                 "_DEFAULT_LIMIT".to_string(),
@@ -577,7 +577,7 @@ define_asyncio_reexport_submodules! {
     asyncio_base_events => (
         "asyncio.base_events",
         all: ["BaseEventLoop", "Server"],
-        extra: [],
+        extra: ["_SendfileFallbackProtocol"],
         init(_interp, _module) { Ok(()) }
     ),
     asyncio_selector_events => (

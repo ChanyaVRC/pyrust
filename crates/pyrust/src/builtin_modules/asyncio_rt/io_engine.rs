@@ -1322,6 +1322,7 @@ pub(crate) struct SocketTransportState {
     pub(crate) extra: Vec<(String, Value)>,
     pub(crate) tls: Option<TlsLayer>,
     pub(crate) waiter: Option<Value>,
+    pub(crate) empty_waiter: Option<Value>,
 }
 
 impl SocketTransportState {
@@ -1386,12 +1387,16 @@ pub(crate) fn create_socket_transport(
             extra,
             tls,
             waiter,
+            empty_waiter: None,
         },
     )?;
 
     let has_tls = with_native_state::<SocketTransportState, _>(&inst, "Transport", |st| {
         Ok(st.tls.is_some())
     })?;
+    if has_tls {
+        set_transport_sendfile_fallback(interp, &inst)?;
+    }
 
     // Register reader watcher on the loop.
     let on_read = interp.get_attr(&inst, "_read_ready")?;
@@ -1810,7 +1815,7 @@ pub(crate) fn transport_write_ready(interp: &mut Interpreter, transport: &Value)
     match call_method(interp, &sock, "send", &[Value::bytes(buf)]) {
         Ok(n_val) => {
             let sent = n_val.as_int().unwrap_or(0) as usize;
-            let (now_empty, should_resume, closing, eof_written) =
+            let (now_empty, should_resume, empty_waiter, closing, eof_written) =
                 with_native_state_mut::<SocketTransportState, _>(transport, "Transport", |st| {
                     let take = sent.min(st.write_buf.len());
                     st.write_buf.drain(..take);
@@ -1821,13 +1826,17 @@ pub(crate) fn transport_write_ready(interp: &mut Interpreter, transport: &Value)
                     } else {
                         None
                     };
-                    Ok((empty, resume, st.closing, st.eof_written))
+                    let ew = if empty { st.empty_waiter.take() } else { None };
+                    Ok((empty, resume, ew, st.closing, st.eof_written))
                 })?;
             if let Some(proto) = should_resume {
                 let _ = call_method(interp, &proto, "resume_writing", &[]);
             }
             if now_empty {
                 let _ = loop_remove_writer(&loop_val, fd);
+                if let Some(w) = empty_waiter {
+                    let _ = super::future_set_result_if_pending(interp, &w, Value::none());
+                }
                 if closing {
                     transport_finish_close(interp, transport, None)?;
                 } else if eof_written {
@@ -1964,17 +1973,40 @@ pub(crate) fn transport_finish_close(
     transport: &Value,
     exc: Option<Value>,
 ) -> Result<()> {
-    let (should_call, sock, protocol) =
+    let (should_call, sock, protocol, empty_waiter) =
         with_native_state_mut::<SocketTransportState, _>(transport, "Transport", |st| {
             if st.conn_lost_called {
-                return Ok((false, st.sock.clone(), st.protocol.clone()));
+                return Ok((false, st.sock.clone(), st.protocol.clone(), None));
             }
             st.closed = true;
             st.conn_lost_called = true;
-            Ok((true, st.sock.clone(), st.protocol.clone()))
+            Ok((
+                true,
+                st.sock.clone(),
+                st.protocol.clone(),
+                st.empty_waiter.take(),
+            ))
         })?;
     if !should_call {
         return Ok(());
+    }
+    if let Some(w) = empty_waiter {
+        let is_done = call_method(interp, &w, "done", &[])
+            .ok()
+            .and_then(|v| interp.truthy_value(&v).ok())
+            .unwrap_or(true);
+        if !is_done {
+            let err_val = match &exc {
+                Some(e) => e.clone(),
+                None => call_pos(
+                    interp,
+                    Value::py_class(lookup_exc_class("ConnectionError").expect("ConnectionError")),
+                    &[Value::string("Connection is closed by peer")],
+                )
+                .unwrap_or_else(|_| Value::none()),
+            };
+            let _ = call_method(interp, &w, "set_exception", &[err_val]);
+        }
     }
     let _ = call_method(interp, &sock, "close", &[]);
     let exc_arg = exc.unwrap_or_else(Value::none);
@@ -2668,7 +2700,18 @@ pub(crate) fn upgrade_transport_to_tls(
         st.tls = Some(tls);
         Ok(())
     })?;
+    set_transport_sendfile_fallback(interp, transport)?;
     transport_drive_tls(interp, transport)
+}
+
+fn set_transport_sendfile_fallback(interp: &mut Interpreter, transport: &Value) -> Result<()> {
+    if let Ok(c) = interp.load_module("asyncio.constants")
+        && let Ok(m) = interp.get_attr(&c, "_SendfileMode")
+        && let Ok(fb) = interp.get_attr(&m, "FALLBACK")
+    {
+        interp.assign_attr(transport.clone(), "_sendfile_compatible", fb)?;
+    }
+    Ok(())
 }
 
 /// Check if a Python dict/mapping represents `env` for subprocess.

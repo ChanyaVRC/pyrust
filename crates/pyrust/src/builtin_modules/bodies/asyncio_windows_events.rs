@@ -243,6 +243,30 @@ mod imp {
         Ok(())
     }
 
+    /// An unbound datagram socket has no OS handle here yet; Windows
+    /// auto-binds on the first `WSASendTo`, so bind the wildcard address up
+    /// front (a bound or connected socket rejects the call, which is fine).
+    fn ensure_udp_handle(interp: &mut Interpreter, sock: &Value) -> Result<()> {
+        let Ok(ty) = ga(interp, sock, "type") else {
+            return Ok(());
+        };
+        let dgram = module_attr(interp, "socket", "SOCK_DGRAM")?;
+        let same = cm(interp, &ty, "__eq__", &[dgram])?;
+        if !truthy(interp, &same)? {
+            return Ok(());
+        }
+        // The family may be an enum member, so try both wildcards rather than
+        // comparing it; the wrong one fails to resolve and a bound or
+        // connected socket rejects the call, both of which are fine.
+        for host in ["0.0.0.0", "::"] {
+            let addr = Value::tuple(vec![Value::string(host), Value::int(0)]);
+            if cm(interp, sock, "bind", &[addr]).is_ok() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn register_with_iocp(interp: &mut Interpreter, this: &Value, obj: &Value) -> Result<()> {
         let registered = ga(interp, this, "_registered")?;
         let present = cm(
@@ -1511,6 +1535,7 @@ mod imp {
                 #[default(OptionalArg::Omitted)] addr: OptValueRef<'_>,
             ) -> Result<Value> {
                 let (this, conn) = (self_val.0, conn.0);
+                ensure_udp_handle(_interp, &conn)?;
                 register_with_iocp(_interp, this, &conn)?;
                 let ov = new_ov(_interp)?;
                 let fd = fileno(_interp, &conn)?;
