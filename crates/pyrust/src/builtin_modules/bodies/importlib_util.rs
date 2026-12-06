@@ -1206,7 +1206,9 @@ pub(crate) fn find_spec_private_impl(
 
     if let Some(text) = name.as_str()
         && (crate::builtin_modules::is_builtin_module(text)
-            || crate::builtin_modules::runpy::native_modules::is_native_package_main_submodule(text))
+            || crate::builtin_modules::runpy::native_modules::is_native_package_main_submodule(
+                text,
+            ))
     {
         return builtin_spec(interp, text);
     }

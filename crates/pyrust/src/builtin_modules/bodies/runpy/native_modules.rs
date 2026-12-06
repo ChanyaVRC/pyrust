@@ -26,7 +26,7 @@ use crate::interpreter::Interpreter;
 use crate::value::{PyKey, Value, ValueKind};
 
 use super::support::{
-    attr, call_kw, delitem, getitem, method, s, setitem, str_of, try_catch, truthy,
+    attr, call_kw, delitem, getitem, method, s, setitem, str_of, truthy, try_catch,
 };
 
 /// Opaque marker stored in `CodeState.exec_meta` for a code object that
@@ -382,7 +382,8 @@ fn run_native_cli_entrypoint(
                 Err(caught) => {
                     if caught.is("BrokenPipeError") {
                         return caught.handle(interp, |interp, exc| {
-                            let errno = attr(interp, exc, "errno").unwrap_or_else(|_| Value::int(1));
+                            let errno =
+                                attr(interp, exc, "errno").unwrap_or_else(|_| Value::int(1));
                             call_sys_exit(interp, errno)
                         });
                     }
@@ -421,19 +422,8 @@ fn run_native_cli_entrypoint(
             method(interp, native_mod, "main", &[argv])?;
             Ok(())
         }
-        "gzip"
-        | "base64"
-        | "zipfile.__main__"
-        | "tarfile"
-        | "ast"
-        | "py_compile"
-        | "quopri"
-        | "tabnanny"
-        | "zipapp"
-        | "cProfile"
-        | "profile"
-        | "trace"
-        | "pdb" => {
+        "gzip" | "base64" | "zipfile.__main__" | "tarfile" | "ast" | "py_compile" | "quopri"
+        | "tabnanny" | "zipapp" | "cProfile" | "profile" | "trace" | "pdb" => {
             method(interp, native_mod, "main", &[])?;
             Ok(())
         }
@@ -526,10 +516,7 @@ pub(crate) fn build_native_run_spec(
         interp,
         spec_cls,
         &[mod_name.clone(), loader.clone()],
-        &[
-            ("origin", s(origin)),
-            ("is_package", Value::bool_(false)),
-        ],
+        &[("origin", s(origin)), ("is_package", Value::bool_(false))],
     )
 }
 
