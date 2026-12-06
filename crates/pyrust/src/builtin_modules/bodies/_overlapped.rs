@@ -22,8 +22,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
-    OVERLAPPED, PostQueuedCompletionStatus,
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
+    PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
 use windows_sys::Win32::System::Threading::{
@@ -32,12 +32,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::builtin_modules::_winapi::{
-    INFINITE, INVALID_HANDLE, as_handle, format_system_message, handle_from_index,
-    handle_to_value, has_overlapped_io_completed, last_error, wide, win_error, win_error_as,
+    INFINITE, INVALID_HANDLE, as_handle, format_system_message, handle_from_index, handle_to_value,
+    has_overlapped_io_completed, last_error, wide, win_error, win_error_as,
 };
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::interpreter::builtin_args::{PyBool, PyBytesLike, PyIndex, PyStr, PyValue, PyValueRef};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
 
 // ── Winsock ──────────────────────────────────────────────────────────────────
@@ -247,12 +247,7 @@ fn extension_fns() -> Result<ExtensionFns> {
             })
         }
     });
-    fns.ok_or_else(|| {
-        PyError::named(
-            "OSError",
-            "failed to load the Winsock extension functions",
-        )
-    })
+    fns.ok_or_else(|| PyError::named("OSError", "failed to load the Winsock extension functions"))
 }
 
 // ── Errors and addresses ─────────────────────────────────────────────────────
@@ -293,16 +288,13 @@ fn parse_address(interp: &mut Interpreter, obj: &Value, fn_name: &str) -> Result
         })
     };
     let u64_of = |interp: &mut Interpreter, v: &Value| -> Result<u64> {
-        let index = <PyIndex as crate::interpreter::builtin_args::FromValue>::try_from_value_with_interp(
-            interp, v, fn_name, "address",
-        )?;
+        let index =
+            <PyIndex as crate::interpreter::builtin_args::FromValue>::try_from_value_with_interp(
+                interp, v, fn_name, "address",
+            )?;
         let n = index.expect_i64(fn_name, "address")?;
-        u64::try_from(n).map_err(|_| {
-            PyError::named(
-                "OverflowError",
-                "unsigned short is less than minimum",
-            )
-        })
+        u64::try_from(n)
+            .map_err(|_| PyError::named("OverflowError", "unsigned short is less than minimum"))
     };
     match items.len() {
         2 => {
@@ -446,10 +438,7 @@ impl OverlappedState {
 
     fn start(&mut self, ty: OpType, handle: isize) -> Result<()> {
         if self.ty != OpType::None {
-            return Err(PyError::named(
-                "ValueError",
-                "operation already attempted",
-            ));
+            return Err(PyError::named("ValueError", "operation already attempted"));
         }
         self.ty = ty;
         self.handle = handle;
@@ -474,17 +463,26 @@ impl Drop for OverlappedState {
             let wait = unsafe { CancelIoEx(as_handle(self.handle), &*self.ov) } != 0;
             // SAFETY: as above.
             let ok = unsafe {
-                GetOverlappedResult(as_handle(self.handle), &*self.ov, &mut bytes, i32::from(wait))
+                GetOverlappedResult(
+                    as_handle(self.handle),
+                    &*self.ov,
+                    &mut bytes,
+                    i32::from(wait),
+                )
             };
             let err = if ok != 0 { ERROR_SUCCESS } else { last_error() };
-            if !matches!(err, ERROR_SUCCESS | ERROR_NOT_FOUND | ERROR_OPERATION_ABORTED) {
+            if !matches!(
+                err,
+                ERROR_SUCCESS | ERROR_NOT_FOUND | ERROR_OPERATION_ABORTED
+            ) {
                 // The kernel may still write into this memory: leak it
                 // rather than let it be reused.
                 let ov = std::mem::replace(&mut self.ov, Box::new(unsafe { std::mem::zeroed() }));
                 std::mem::forget(ov);
                 std::mem::forget(std::mem::take(&mut self.read_buf));
                 std::mem::forget(std::mem::take(&mut self.write_buf));
-                let addr = std::mem::replace(&mut self.from_addr, Box::new([0; SOCKADDR_STORAGE_LEN]));
+                let addr =
+                    std::mem::replace(&mut self.from_addr, Box::new([0; SOCKADDR_STORAGE_LEN]));
                 std::mem::forget(addr);
                 let len = std::mem::replace(&mut self.from_len, Box::new(0));
                 std::mem::forget(len);
@@ -580,16 +578,10 @@ fn ov_getresult(interp: &mut Interpreter, self_val: &Value, wait: bool) -> Resul
     let (ty, handle, ov_ptr) = with_ov(self_val, |st| Ok((st.ty, st.handle, st.ov_ptr())))?;
     match ty {
         OpType::None => {
-            return Err(PyError::named(
-                "ValueError",
-                "operation not yet attempted",
-            ));
+            return Err(PyError::named("ValueError", "operation not yet attempted"));
         }
         OpType::NotStarted => {
-            return Err(PyError::named(
-                "ValueError",
-                "operation failed to start",
-            ));
+            return Err(PyError::named("ValueError", "operation failed to start"));
         }
         _ => {}
     }
@@ -663,12 +655,14 @@ fn ov_getresult(interp: &mut Interpreter, self_val: &Value, wait: bool) -> Resul
 
 fn u32_of(index: &PyIndex, fn_name: &str, arg: &str) -> Result<u32> {
     let n = index.expect_i64(fn_name, arg)?;
-    u32::try_from(n).or_else(|_| i32::try_from(n).map(|v| v as u32)).map_err(|_| {
-        PyError::named(
-            "OverflowError",
-            "Python int too large to convert to C unsigned long",
-        )
-    })
+    u32::try_from(n)
+        .or_else(|_| i32::try_from(n).map(|v| v as u32))
+        .map_err(|_| {
+            PyError::named(
+                "OverflowError",
+                "Python int too large to convert to C unsigned long",
+            )
+        })
 }
 
 // ── `RegisterWaitWithQueue` ──────────────────────────────────────────────────
@@ -696,7 +690,10 @@ unsafe extern "system" fn post_to_queue_callback(param: *mut c_void, timer_or_wa
     }
 }
 
-fn new_overlapped_instance(class: &Rc<RefCell<crate::value::PyClass>>, event: isize) -> Result<Value> {
+fn new_overlapped_instance(
+    class: &Rc<RefCell<crate::value::PyClass>>,
+    event: isize,
+) -> Result<Value> {
     let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(class),
         attrs: InstanceAttrs::new(),

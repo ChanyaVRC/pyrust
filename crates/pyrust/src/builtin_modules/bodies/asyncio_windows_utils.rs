@@ -82,7 +82,11 @@ mod imp {
     }
 
     /// `windows_utils.pipe(...)` from Rust (`Popen`).
-    fn make_pipe(interp: &mut Interpreter, duplex: bool, overlapped: (bool, bool)) -> Result<(Value, Value)> {
+    fn make_pipe(
+        interp: &mut Interpreter,
+        duplex: bool,
+        overlapped: (bool, bool),
+    ) -> Result<(Value, Value)> {
         let pipe = module_attr(interp, "asyncio.windows_utils", "pipe")?;
         let res = crate::builtin_modules::asyncio_rt::call_kw(
             interp,

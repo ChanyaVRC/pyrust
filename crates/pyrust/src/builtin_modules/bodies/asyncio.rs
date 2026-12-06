@@ -204,7 +204,10 @@ fn flow_control_protocol_call(interp: &mut Interpreter, this: &Value, method: &s
     }
     let loop_val = interp.get_attr(this, "_loop")?;
     let context = asyncio_rt::make_py_dict(&[
-        ("message", Value::string(format!("protocol.{method}() failed"))),
+        (
+            "message",
+            Value::string(format!("protocol.{method}() failed")),
+        ),
         ("exception", exc),
         ("transport", this.clone()),
         ("protocol", protocol),

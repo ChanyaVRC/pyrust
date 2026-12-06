@@ -11,13 +11,11 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::rc::Rc;
 
-
 use pyrust_derive::pyrust_module;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle,
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GetLastError,
-    HANDLE, HMODULE,
+    CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GetLastError, HANDLE, HMODULE,
 };
 use windows_sys::Win32::Globalization::{GetACP, LCMapStringEx};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -31,7 +29,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
 };
 use windows_sys::Win32::System::Environment::NeedCurrentDirectoryForExePathW;
-use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -221,7 +221,11 @@ pub(crate) fn win_error(interp: &mut Interpreter, code: u32) -> PyError {
 
 /// `PyErr_SetExcFromWindowsErr(cls, code)`: like [`win_error`], but an
 /// instance of the given `OSError` subclass.
-pub(crate) fn win_error_as(interp: &mut Interpreter, code: u32, class_name: &'static str) -> PyError {
+pub(crate) fn win_error_as(
+    interp: &mut Interpreter,
+    code: u32,
+    class_name: &'static str,
+) -> PyError {
     let message =
         format_system_message(code, true).unwrap_or_else(|| format!("Windows Error 0x{code:x}"));
     let errno = winerror_to_errno(code);
@@ -283,9 +287,8 @@ pub(crate) fn has_overlapped_io_completed(ov: &OVERLAPPED) -> bool {
 fn sigint_event() -> isize {
     static EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
     // SAFETY: an unnamed manual-reset event, kept for the process lifetime.
-    *EVENT.get_or_init(|| unsafe {
-        CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) as isize
-    })
+    *EVENT
+        .get_or_init(|| unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) as isize })
 }
 
 /// A NUL-terminated UTF-16 copy of `s`.
@@ -423,10 +426,7 @@ fn new_win_overlapped(interp: &mut Interpreter, handle: isize) -> Result<Value> 
     Ok(inst)
 }
 
-fn with_win_ov<R>(
-    ov: &Value,
-    f: impl FnOnce(&mut WinOverlappedState) -> Result<R>,
-) -> Result<R> {
+fn with_win_ov<R>(ov: &Value, f: impl FnOnce(&mut WinOverlappedState) -> Result<R>) -> Result<R> {
     crate::builtin_modules::macros::native_state::with_native_state_mut::<WinOverlappedState, _>(
         ov,
         "Overlapped",
@@ -625,7 +625,12 @@ fn create_junction(interp: &mut Interpreter, src: &str, dst: &str) -> Result<()>
     let src_w = wide(src);
     // SAFETY: querying the required length first.
     let needed = unsafe {
-        GetFullPathNameW(src_w.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+        GetFullPathNameW(
+            src_w.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
     };
     if needed == 0 {
         return Err(last_win_error(interp));
@@ -724,11 +729,7 @@ fn create_junction(interp: &mut Interpreter, src: &str, dst: &str) -> Result<()>
     Ok(())
 }
 
-fn win_overlapped_result(
-    interp: &mut Interpreter,
-    self_val: &Value,
-    wait: bool,
-) -> Result<Value> {
+fn win_overlapped_result(interp: &mut Interpreter, self_val: &Value, wait: bool) -> Result<Value> {
     let (handle, ov_ptr) = with_win_ov(self_val, |st| Ok((st.handle, st.ov_ptr())))?;
     let mut transferred = 0u32;
     let res = interp.release_gil_during(|| {
@@ -1800,4 +1801,3 @@ pyrust_module! {
         Ok(Value::none())
     }
 }
-

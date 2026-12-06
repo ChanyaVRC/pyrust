@@ -71,8 +71,9 @@ mod imp {
         as_handle, handle_from_value as handle_of, handle_to_value, win_error,
     };
     use crate::builtin_modules::asyncio_proactor_events::{
-        asyncio_class, attr_truthy, bind_module_refs, call, class_of_value, class_rc, cm, exc_is, exc_of,
-        finish_class, ga, ga_opt, len_of, make_closure, module_attr, opt, repr_of, sa, truthy,
+        asyncio_class, attr_truthy, bind_module_refs, call, class_of_value, class_rc, cm, exc_is,
+        exc_of, finish_class, ga, ga_opt, len_of, make_closure, module_attr, opt, repr_of, sa,
+        truthy,
     };
     use crate::builtin_modules::asyncio_rt::{self, io_engine::LoopWaker};
     use crate::builtin_modules::contextlib::coroutine::{Flow, coroutine};
@@ -191,7 +192,11 @@ mod imp {
         }
     }
 
-    fn call_exception_handler(interp: &mut Interpreter, loop_val: &Value, context: Value) -> Result<()> {
+    fn call_exception_handler(
+        interp: &mut Interpreter,
+        loop_val: &Value,
+        context: Value,
+    ) -> Result<()> {
         cm(interp, loop_val, "call_exception_handler", &[context])?;
         Ok(())
     }
@@ -200,8 +205,9 @@ mod imp {
         if timeout.is_none() {
             return Ok(INFINITE as u32);
         }
-        let secs = <PyNumber as FromValue>::try_from_value_with_interp(interp, timeout, "", "timeout")?
-            .as_f64();
+        let secs =
+            <PyNumber as FromValue>::try_from_value_with_interp(interp, timeout, "", "timeout")?
+                .as_f64();
         if poll && secs < 0.0 {
             return Err(PyError::named("ValueError", "negative timeout"));
         }
@@ -239,7 +245,12 @@ mod imp {
 
     fn register_with_iocp(interp: &mut Interpreter, this: &Value, obj: &Value) -> Result<()> {
         let registered = ga(interp, this, "_registered")?;
-        let present = cm(interp, &registered, "__contains__", std::slice::from_ref(obj))?;
+        let present = cm(
+            interp,
+            &registered,
+            "__contains__",
+            std::slice::from_ref(obj),
+        )?;
         if !truthy(interp, &present)? {
             cm(interp, &registered, "add", std::slice::from_ref(obj))?;
             let fd = cm(interp, obj, "fileno", &[])?;
@@ -257,15 +268,30 @@ mod imp {
         Ok(fut)
     }
 
-    fn register(interp: &mut Interpreter, this: &Value, ov: Value, obj: Value, callback: Value) -> Result<Value> {
+    fn register(
+        interp: &mut Interpreter,
+        this: &Value,
+        ov: Value,
+        obj: Value,
+        callback: Value,
+    ) -> Result<Value> {
         check_closed(interp, this)?;
         let loop_val = ga(interp, this, "_loop")?;
         let cls = this_attr(interp, "_OverlappedFuture")?;
-        let f = kw(interp, cls, std::slice::from_ref(&ov), &[("loop", loop_val)])?;
+        let f = kw(
+            interp,
+            cls,
+            std::slice::from_ref(&ov),
+            &[("loop", loop_val)],
+        )?;
         drop_source_traceback_frame(interp, &f)?;
         let pending = ga(interp, &ov, "pending")?;
         if !truthy(interp, &pending)? {
-            match call(interp, callback.clone(), &[Value::none(), Value::none(), ov.clone()]) {
+            match call(
+                interp,
+                callback.clone(),
+                &[Value::none(), Value::none(), ov.clone()],
+            ) {
                 Ok(value) => {
                     cm(interp, &f, "set_result", &[value])?;
                 }
@@ -365,7 +391,12 @@ mod imp {
 
     /// `IocpProactor._poll(timeout)`; with `waker`, a blocking wait can be
     /// interrupted by the owning loop's `call_soon_threadsafe()`.
-    fn poll(interp: &mut Interpreter, this: &Value, mut ms: u32, waker: Option<&LoopWaker>) -> Result<()> {
+    fn poll(
+        interp: &mut Interpreter,
+        this: &Value,
+        mut ms: u32,
+        waker: Option<&LoopWaker>,
+    ) -> Result<()> {
         let iocp = ga(interp, this, "_iocp")?;
         let port = handle_of(interp, &iocp)?;
         loop {
@@ -424,7 +455,13 @@ mod imp {
                 }
                 continue;
             }
-            complete(interp, this, entry, Value::int(i64::from(transferred)), key_val)?;
+            complete(
+                interp,
+                this,
+                entry,
+                Value::int(i64::from(transferred)),
+                key_val,
+            )?;
         }
         let unregistered = ga(interp, this, "_unregistered")?;
         let cache = ga(interp, this, "_cache")?;
@@ -553,12 +590,22 @@ mod imp {
         let wait_handle = call(
             interp,
             register,
-            &[handle.clone(), iocp, address.clone(), Value::int(i64::from(ms))],
+            &[
+                handle.clone(),
+                iocp,
+                address.clone(),
+                Value::int(i64::from(ms)),
+            ],
         )?;
         let loop_val = ga(interp, this, "_loop")?;
         let f = if is_cancel {
             let cls = this_attr(interp, "_WaitCancelFuture")?;
-            kw(interp, cls, &[ov.clone(), handle, wait_handle], &[("loop", loop_val)])?
+            kw(
+                interp,
+                cls,
+                &[ov.clone(), handle, wait_handle],
+                &[("loop", loop_val)],
+            )?
         } else {
             let cls = this_attr(interp, "_WaitHandleFuture")?;
             kw(
@@ -594,7 +641,8 @@ mod imp {
                 continue;
             };
             let cancelled = cm(interp, &fut, "cancelled", &[])?;
-            if truthy(interp, &cancelled)? || asyncio_rt::is_isinstance(interp, &fut, &wait_cancel) {
+            if truthy(interp, &cancelled)? || asyncio_rt::is_isinstance(interp, &fut, &wait_cancel)
+            {
                 continue;
             }
             if let Err(err) = cm(interp, &fut, "cancel", &[]) {
@@ -636,9 +684,10 @@ mod imp {
         }
         sa(interp, this, "_results", Value::list(Vec::new()))?;
         let iocp = ga(interp, this, "_iocp")?;
-        crate::builtin_modules::macros::native_state::try_with_native_state::<IocpState, _>(this, |st| {
-            st.port.set(0)
-        });
+        crate::builtin_modules::macros::native_state::try_with_native_state::<IocpState, _>(
+            this,
+            |st| st.port.set(0),
+        );
         let close = winapi_fn(interp, "CloseHandle")?;
         call(interp, close, &[iocp])?;
         sa(interp, this, "_iocp", Value::none())
@@ -655,7 +704,14 @@ mod imp {
         loop_val: Value,
     ) -> Result<()> {
         let future = future_class(interp)?;
-        call_base(interp, &future, "__init__", this, &[], &[("loop", loop_val)])?;
+        call_base(
+            interp,
+            &future,
+            "__init__",
+            this,
+            &[],
+            &[("loop", loop_val)],
+        )?;
         drop_source_traceback_frame(interp, this)?;
         sa(interp, this, "_ov", ov)?;
         sa(interp, this, "_handle", handle)?;
@@ -673,7 +729,10 @@ mod imp {
         let winerror = ga_opt(interp, &exc, "winerror")?;
         if winerror.as_int() != Some(ERROR_IO_PENDING) {
             let context = asyncio_rt::make_py_dict(&[
-                ("message", Value::string("Failed to unregister the wait handle")),
+                (
+                    "message",
+                    Value::string("Failed to unregister the wait handle"),
+                ),
                 ("exception", exc),
                 ("future", this.clone()),
             ]);
@@ -705,7 +764,8 @@ mod imp {
         let constant = |interp: &mut Interpreter, name: &str| -> Result<i64> {
             Ok(interp.get_attr(&winapi, name)?.as_int().unwrap_or(0))
         };
-        let mut flags = constant(interp, "PIPE_ACCESS_DUPLEX")? | constant(interp, "FILE_FLAG_OVERLAPPED")?;
+        let mut flags =
+            constant(interp, "PIPE_ACCESS_DUPLEX")? | constant(interp, "FILE_FLAG_OVERLAPPED")?;
         if first {
             flags |= constant(interp, "FILE_FLAG_FIRST_PIPE_INSTANCE")?;
         }
@@ -769,7 +829,12 @@ mod imp {
                 return Ok(Value::none());
             }
             let proactor = ga(interp, this, "_proactor")?;
-            cm(interp, &proactor, "accept_pipe", std::slice::from_ref(&pipe))
+            cm(
+                interp,
+                &proactor,
+                "accept_pipe",
+                std::slice::from_ref(&pipe),
+            )
         })();
         let pipe_open = |interp: &mut Interpreter, pipe: &Value| -> Result<bool> {
             if pipe.is_none() || !truthy(interp, pipe)? {
@@ -782,7 +847,12 @@ mod imp {
             Ok(fut) if fut.is_none() => Ok(()),
             Ok(fut) => {
                 sa(interp, server, "_accept_pipe_future", fut.clone())?;
-                cm(interp, &fut, "add_done_callback", std::slice::from_ref(again))?;
+                cm(
+                    interp,
+                    &fut,
+                    "add_done_callback",
+                    std::slice::from_ref(again),
+                )?;
                 Ok(())
             }
             Err(err) => {
@@ -1689,7 +1759,9 @@ mod imp {
             Value::builtin_function("type"),
             &[Value::string(name), Value::tuple(vec![base]), namespace],
         )?;
-        module.borrow_mut().insert_attr(name.to_string(), cls.clone());
+        module
+            .borrow_mut()
+            .insert_attr(name.to_string(), cls.clone());
         Ok(cls)
     }
 
@@ -1721,8 +1793,10 @@ mod imp {
         finish_class(
             &overlapped_future,
             vec![Rc::clone(&future)],
-            doc("Subclass of Future which represents an overlapped operation.\n\n    \
-                 Cancelling it will immediately cancel the overlapped operation.\n    "),
+            doc(
+                "Subclass of Future which represents an overlapped operation.\n\n    \
+                 Cancelling it will immediately cancel the overlapped operation.\n    ",
+            ),
         );
         finish_class(
             &base_wait,
@@ -1732,22 +1806,34 @@ mod imp {
         finish_class(
             &wait_cancel,
             vec![Rc::clone(&base_wait)],
-            doc("Subclass of Future which represents a wait for the cancellation of a\n    \
-                 _WaitHandleFuture using an event.\n    "),
+            doc(
+                "Subclass of Future which represents a wait for the cancellation of a\n    \
+                 _WaitHandleFuture using an event.\n    ",
+            ),
         );
-        finish_class(&wait_handle, vec![base_wait], vec![("__doc__", Value::none())]);
+        finish_class(
+            &wait_handle,
+            vec![base_wait],
+            vec![("__doc__", Value::none())],
+        );
         finish_class(
             &pipe_server,
             vec![Rc::clone(&object)],
-            doc("Class representing a pipe server.\n\n    This is much like a bound, \
-                 listening socket.\n    "),
+            doc(
+                "Class representing a pipe server.\n\n    This is much like a bound, \
+                 listening socket.\n    ",
+            ),
         );
         finish_class(
             &proactor_loop,
             vec![base_proactor],
             doc("Windows version of proactor event loop using IOCP."),
         );
-        finish_class(&iocp, vec![object], doc("Proactor implementation using IOCP."));
+        finish_class(
+            &iocp,
+            vec![object],
+            doc("Proactor implementation using IOCP."),
+        );
         finish_class(
             &subprocess,
             vec![subprocess_transport],
@@ -1759,7 +1845,10 @@ mod imp {
             module,
             "_WindowsSelectorEventLoop",
             base_selector,
-            &[("__doc__", Value::string("Windows version of selector event loop."))],
+            &[(
+                "__doc__",
+                Value::string("Windows version of selector event loop."),
+            )],
         )?;
         plain_class(
             interp,
@@ -1825,7 +1914,9 @@ mod imp {
             ],
         );
         if let Ok(partial) = module_attr(interp, "functools", "partial") {
-            module.borrow_mut().insert_attr("partial".to_string(), partial);
+            module
+                .borrow_mut()
+                .insert_attr("partial".to_string(), partial);
         }
         let _ = (
             ExpandedCallArg {

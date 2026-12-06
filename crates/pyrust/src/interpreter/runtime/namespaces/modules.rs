@@ -1619,10 +1619,9 @@ impl Interpreter {
             {
                 self.load_module(parent)?;
                 // Loading the parent may have eagerly loaded `name` itself.
-                if let Some(cached) = validate_import_cache_entry(
-                    name,
-                    self.lookup_internal_import_registry(name),
-                )? {
+                if let Some(cached) =
+                    validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
+                {
                     return Ok(cached);
                 }
                 if let Some(cached) = self.lookup_sys_modules(name)? {

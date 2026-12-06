@@ -43,7 +43,12 @@ pub(crate) fn sa(interp: &mut Interpreter, obj: &Value, name: &str, value: Value
     interp.assign_attr(obj.clone(), name, value)
 }
 
-pub(crate) fn cm(interp: &mut Interpreter, obj: &Value, name: &str, args: &[Value]) -> Result<Value> {
+pub(crate) fn cm(
+    interp: &mut Interpreter,
+    obj: &Value,
+    name: &str,
+    args: &[Value],
+) -> Result<Value> {
     asyncio_rt::call_method(interp, obj, name, args)
 }
 
@@ -79,7 +84,11 @@ pub(crate) fn opt(v: OptValueRef<'_>) -> Value {
 }
 
 pub(crate) fn len_of(interp: &mut Interpreter, v: &Value) -> Result<i64> {
-    let n = call(interp, Value::builtin_function("len"), std::slice::from_ref(v))?;
+    let n = call(
+        interp,
+        Value::builtin_function("len"),
+        std::slice::from_ref(v),
+    )?;
     Ok(n.as_int().unwrap_or(0))
 }
 
@@ -121,10 +130,15 @@ pub(crate) fn log(interp: &mut Interpreter, level: &str, message: &str) -> Resul
 }
 
 /// `warnings.warn(message, ResourceWarning, source=source)`.
-pub(crate) fn resource_warning(interp: &mut Interpreter, message: String, source: &Value) -> Result<()> {
+pub(crate) fn resource_warning(
+    interp: &mut Interpreter,
+    message: String,
+    source: &Value,
+) -> Result<()> {
     let warn = module_attr(interp, "warnings", "warn")?;
     let category = Value::py_class(
-        lookup_exc_class("ResourceWarning").ok_or_else(|| PyError::runtime("ResourceWarning".to_string()))?,
+        lookup_exc_class("ResourceWarning")
+            .ok_or_else(|| PyError::runtime("ResourceWarning".to_string()))?,
     );
     asyncio_rt::call_kw(
         interp,
@@ -137,13 +151,22 @@ pub(crate) fn resource_warning(interp: &mut Interpreter, message: String, source
 
 /// `repr(value)`.
 pub(crate) fn repr_of(interp: &mut Interpreter, value: &Value) -> Result<String> {
-    let r = call(interp, Value::builtin_function("repr"), std::slice::from_ref(value))?;
+    let r = call(
+        interp,
+        Value::builtin_function("repr"),
+        std::slice::from_ref(value),
+    )?;
     Ok(r.as_str().unwrap_or_default().to_string())
 }
 
 /// The class named `name` of a loaded module.
 pub(crate) fn class_rc(module: &Rc<RefCell<PyModule>>, name: &str) -> Result<ClassRc> {
-    match module.borrow().get_attr_value(name).as_ref().map(Value::kind) {
+    match module
+        .borrow()
+        .get_attr_value(name)
+        .as_ref()
+        .map(Value::kind)
+    {
         Some(ValueKind::PyClass(class)) => Ok(Rc::clone(class)),
         _ => Err(PyError::runtime(format!("missing class {name}"))),
     }
@@ -183,7 +206,9 @@ pub(crate) fn bind_module_refs(
     for &(attr, full) in refs {
         if attr == "logger" {
             if let Ok(logger) = module_attr(interp, "asyncio.log", "logger") {
-                module.borrow_mut().insert_attr("logger".to_string(), logger);
+                module
+                    .borrow_mut()
+                    .insert_attr("logger".to_string(), logger);
             }
             continue;
         }
@@ -243,7 +268,10 @@ pub(crate) fn await_coroutine(
 ) -> Result<Value> {
     coroutine(move |interp| {
         let awaitable = start(interp)?;
-        Ok(Flow::Await(awaitable, Box::new(|_, res| res.map(Flow::Return))))
+        Ok(Flow::Await(
+            awaitable,
+            Box::new(|_, res| res.map(Flow::Return)),
+        ))
     })
 }
 
@@ -261,9 +289,11 @@ fn is_bytes_like_type(v: &Value) -> bool {
 
 fn bytes_of(interp: &mut Interpreter, v: &Value) -> Result<Vec<u8>> {
     use crate::interpreter::builtin_args::FromValue;
-    Ok(PyBytesLike::try_from_value_with_interp(interp, v, "write", "data")?
-        .as_bytes()
-        .to_vec())
+    Ok(
+        PyBytesLike::try_from_value_with_interp(interp, v, "write", "data")?
+            .as_bytes()
+            .to_vec(),
+    )
 }
 
 /// `_set_socket_extra(transport, sock)`.
@@ -294,7 +324,9 @@ fn set_nodelay(interp: &mut Interpreter, sock: &Value) -> Result<()> {
     let proto = ga(interp, sock, "proto")?.as_int().unwrap_or(-1);
     // AF_INET (2) / AF_INET6 (23 on Windows, 10 on Linux, 30 on macOS),
     // SOCK_STREAM (1), IPPROTO_TCP (6); TCP_NODELAY is 1 everywhere.
-    let af_inet6 = module_attr(interp, "socket", "AF_INET6")?.as_int().unwrap_or(-1);
+    let af_inet6 = module_attr(interp, "socket", "AF_INET6")?
+        .as_int()
+        .unwrap_or(-1);
     if (family == 2 || family == af_inet6) && ty == 1 && proto == 6 {
         cm(
             interp,
@@ -323,7 +355,12 @@ fn pipe_init(
     call(interp, init, &[this.clone(), extra, loop_val.clone()])?;
     cm(interp, this, "_set_extra", std::slice::from_ref(&sock))?;
     sa(interp, this, "_sock", sock)?;
-    cm(interp, this, "set_protocol", std::slice::from_ref(&protocol))?;
+    cm(
+        interp,
+        this,
+        "set_protocol",
+        std::slice::from_ref(&protocol),
+    )?;
     sa(interp, this, "_server", server.clone())?;
     for (name, value) in [
         ("_buffer", Value::none()),
@@ -361,7 +398,9 @@ fn write_pipe_init(
     extra: Value,
     server: Value,
 ) -> Result<()> {
-    pipe_init(interp, this, loop_val, sock, protocol, waiter, extra, server)?;
+    pipe_init(
+        interp, this, loop_val, sock, protocol, waiter, extra, server,
+    )?;
     sa(interp, this, "_empty_waiter", Value::none())
 }
 
@@ -383,9 +422,27 @@ fn read_pipe_init(
     sa(interp, this, "_pending_data_length", Value::int(-1))?;
     sa(interp, this, "_paused", Value::bool_(true))?;
     if write_side {
-        write_pipe_init(interp, this, loop_val.clone(), sock, protocol, waiter, extra, server)?;
+        write_pipe_init(
+            interp,
+            this,
+            loop_val.clone(),
+            sock,
+            protocol,
+            waiter,
+            extra,
+            server,
+        )?;
     } else {
-        pipe_init(interp, this, loop_val.clone(), sock, protocol, waiter, extra, server)?;
+        pipe_init(
+            interp,
+            this,
+            loop_val.clone(),
+            sock,
+            protocol,
+            waiter,
+            extra,
+            server,
+        )?;
     }
     let data = call(interp, Value::builtin_function("bytearray"), &[buffer_size])?;
     sa(interp, this, "_data", data)?;
@@ -401,7 +458,12 @@ fn proactor_of(interp: &mut Interpreter, this: &Value) -> Result<Value> {
 
 fn transport_repr(interp: &mut Interpreter, this: &Value) -> Result<Value> {
     let class = ga(interp, this, "__class__")?;
-    let mut info = vec![ga(interp, &class, "__name__")?.as_str().unwrap_or_default().to_string()];
+    let mut info = vec![
+        ga(interp, &class, "__name__")?
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    ];
     let sock = ga(interp, this, "_sock")?;
     if sock.is_none() {
         info.push("closed".to_string());
@@ -451,7 +513,12 @@ fn transport_close(interp: &mut Interpreter, this: &Value) -> Result<()> {
     Ok(())
 }
 
-fn transport_fatal_error(interp: &mut Interpreter, this: &Value, exc: Value, message: &str) -> Result<()> {
+fn transport_fatal_error(
+    interp: &mut Interpreter,
+    this: &Value,
+    exc: Value,
+    message: &str,
+) -> Result<()> {
     let reported = if exc_is(interp, &exc, "OSError") {
         Ok(())
     } else {
@@ -484,7 +551,9 @@ fn transport_force_close(interp: &mut Interpreter, this: &Value, exc: Value) -> 
             }
         }
     }
-    if attr_truthy(interp, this, "_closing")? && attr_truthy(interp, this, "_called_connection_lost")? {
+    if attr_truthy(interp, this, "_closing")?
+        && attr_truthy(interp, this, "_called_connection_lost")?
+    {
         return Ok(());
     }
     sa(interp, this, "_closing", Value::bool_(true))?;
@@ -504,7 +573,11 @@ fn transport_force_close(interp: &mut Interpreter, this: &Value, exc: Value) -> 
     call_soon(interp, &loop_val, cb, vec![exc])
 }
 
-fn transport_call_connection_lost(interp: &mut Interpreter, this: &Value, exc: Value) -> Result<()> {
+fn transport_call_connection_lost(
+    interp: &mut Interpreter,
+    this: &Value,
+    exc: Value,
+) -> Result<()> {
     if attr_truthy(interp, this, "_called_connection_lost")? {
         return Ok(());
     }
@@ -546,7 +619,12 @@ fn transport_write_buffer_size(interp: &mut Interpreter, this: &Value) -> Result
 fn feed_buffered_proto(interp: &mut Interpreter, proto: &Value, data: &[u8]) -> Result<()> {
     let mut data = data;
     while !data.is_empty() {
-        let buf = cm(interp, proto, "get_buffer", &[Value::int(data.len() as i64)])?;
+        let buf = cm(
+            interp,
+            proto,
+            "get_buffer",
+            &[Value::int(data.len() as i64)],
+        )?;
         let (rc, offset, len) = crate::builtin_modules::_socket::extract_writable_buffer_pub(&buf)?;
         if len == 0 {
             return Err(PyError::named(
@@ -585,7 +663,12 @@ fn read_eof_received(interp: &mut Interpreter, this: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_data_received(interp: &mut Interpreter, this: &Value, data: Value, length: i64) -> Result<()> {
+fn read_data_received(
+    interp: &mut Interpreter,
+    this: &Value,
+    data: Value,
+    length: i64,
+) -> Result<()> {
     if attr_truthy(interp, this, "_paused")? {
         return sa(interp, this, "_pending_data_length", Value::int(length));
     }
@@ -632,7 +715,8 @@ fn read_loop_reading(interp: &mut Interpreter, this: &Value, fut: Value) -> Resu
                     return Ok(Step::Early);
                 }
                 let buf = ga(interp, this, "_data")?;
-                let (rc, offset, len) = crate::builtin_modules::_socket::extract_writable_buffer_pub(&buf)?;
+                let (rc, offset, len) =
+                    crate::builtin_modules::_socket::extract_writable_buffer_pub(&buf)?;
                 let n = (length.max(0) as usize).min(len);
                 data = Value::bytes(rc.borrow()[offset..offset + n].to_vec());
             } else {
@@ -726,7 +810,12 @@ fn write_write(interp: &mut Interpreter, this: &Value, data: Value) -> Result<()
     }
     let buffer = ga(interp, this, "_buffer")?;
     if !truthy(interp, &buffer)? {
-        sa(interp, this, "_buffer", pyrust_builtins::bytearray::bytearray(bytes))?;
+        sa(
+            interp,
+            this,
+            "_buffer",
+            pyrust_builtins::bytearray::bytearray(bytes),
+        )?;
     } else {
         cm(interp, &buffer, "extend", &[Value::bytes(bytes)])?;
     }
@@ -735,7 +824,10 @@ fn write_write(interp: &mut Interpreter, this: &Value, data: Value) -> Result<()
 
 fn write_loop_writing(interp: &mut Interpreter, this: &Value, f: Value, data: Value) -> Result<()> {
     let body = (|| -> Result<()> {
-        if !f.is_none() && attr_is_none(interp, this, "_write_fut")? && attr_truthy(interp, this, "_closing")? {
+        if !f.is_none()
+            && attr_is_none(interp, this, "_write_fut")?
+            && attr_truthy(interp, this, "_closing")?
+        {
             return Ok(());
         }
         sa(interp, this, "_write_fut", Value::none())?;
@@ -801,8 +893,14 @@ fn datagram_sendto(interp: &mut Interpreter, this: &Value, data: Value, addr: Va
         let class = ga(interp, &data, "__class__")?;
         let exc = call(
             interp,
-            Value::py_class(lookup_exc_class("TypeError").ok_or_else(|| PyError::runtime("TypeError".to_string()))?),
-            &[Value::string("data argument must be bytes-like object (%r)"), class],
+            Value::py_class(
+                lookup_exc_class("TypeError")
+                    .ok_or_else(|| PyError::runtime("TypeError".to_string()))?,
+            ),
+            &[
+                Value::string("data argument must be bytes-like object (%r)"),
+                class,
+            ],
         )?;
         return Err(PyError::raised(exc));
     }
@@ -815,7 +913,11 @@ fn datagram_sendto(interp: &mut Interpreter, this: &Value, data: Value, addr: Va
         && !addr.is_none()
         && !crate::builtin_modules::mp_rt::py_eq(interp, addr.clone(), address.clone())?
     {
-        let shown = call(interp, Value::builtin_function("str"), std::slice::from_ref(&address))?;
+        let shown = call(
+            interp,
+            Value::builtin_function("str"),
+            std::slice::from_ref(&address),
+        )?;
         return Err(PyError::named(
             "ValueError",
             format!(
@@ -833,7 +935,12 @@ fn datagram_sendto(interp: &mut Interpreter, this: &Value, data: Value, addr: Va
     }
     let n = bytes.len() as i64;
     let buffer = ga(interp, this, "_buffer")?;
-    cm(interp, &buffer, "append", &[Value::tuple(vec![Value::bytes(bytes), addr])])?;
+    cm(
+        interp,
+        &buffer,
+        "append",
+        &[Value::tuple(vec![Value::bytes(bytes), addr])],
+    )?;
     let size = int_attr(interp, this, "_buffer_size")?;
     sa(interp, this, "_buffer_size", Value::int(size + n))?;
     if attr_is_none(interp, this, "_write_fut")? {
@@ -989,7 +1096,12 @@ struct AcceptLoop {
 }
 
 /// `BaseProactorEventLoop._start_serving()`'s nested `loop(f=None)`.
-fn accept_loop_step(interp: &mut Interpreter, st: &AcceptLoop, f: Value, again: &Value) -> Result<()> {
+fn accept_loop_step(
+    interp: &mut Interpreter,
+    st: &AcceptLoop,
+    f: Value,
+    again: &Value,
+) -> Result<()> {
     let AcceptLoop {
         this,
         protocol_factory,
@@ -1059,7 +1171,12 @@ fn accept_loop_step(interp: &mut Interpreter, st: &AcceptLoop, f: Value, again: 
             let fd = cm(interp, sock, "fileno", &[])?;
             let futures = ga(interp, this, "_accept_futures")?;
             crate::builtin_modules::operator::setitem_value(interp, futures, fd, fut.clone())?;
-            cm(interp, &fut, "add_done_callback", std::slice::from_ref(again))?;
+            cm(
+                interp,
+                &fut,
+                "add_done_callback",
+                std::slice::from_ref(again),
+            )?;
             Ok(())
         }
         Err(err) => {
@@ -1233,7 +1350,10 @@ fn sock_sendfile_start(
 /// Register `proactor` with the native loop engine so `run_once` polls it.
 fn attach_proactor(loop_val: &Value, proactor: &Value) {
     #[cfg(windows)]
-    crate::builtin_modules::asyncio_rt::io_engine::set_loop_proactor(loop_val, Some(proactor.clone()));
+    crate::builtin_modules::asyncio_rt::io_engine::set_loop_proactor(
+        loop_val,
+        Some(proactor.clone()),
+    );
     #[cfg(not(windows))]
     let _ = (loop_val, proactor);
 }
@@ -2187,15 +2307,26 @@ pub(crate) fn post_load_init(
             ("_start_tls_compatible", Value::bool_(true)),
         ],
     );
-    finish_class(&write, vec![Rc::clone(&base_write)], vec![("__doc__", Value::none())]);
+    finish_class(
+        &write,
+        vec![Rc::clone(&base_write)],
+        vec![("__doc__", Value::none())],
+    );
     finish_class(
         &datagram,
         vec![Rc::clone(&base), datagram_transport],
-        vec![("__doc__", Value::none()), ("max_size", Value::int(256 * 1024))],
+        vec![
+            ("__doc__", Value::none()),
+            ("max_size", Value::int(256 * 1024)),
+        ],
     );
     finish_class(
         &duplex,
-        vec![Rc::clone(&read), Rc::clone(&base_write), Rc::clone(&transport)],
+        vec![
+            Rc::clone(&read),
+            Rc::clone(&base_write),
+            Rc::clone(&transport),
+        ],
         vec![doc("Transport for duplex pipes.")],
     );
     let sendfile_mode = module_attr(interp, "asyncio.constants", "_SendfileMode")
@@ -2209,7 +2340,11 @@ pub(crate) fn post_load_init(
             ("_sendfile_compatible", sendfile_mode),
         ],
     );
-    finish_class(&event_loop, vec![base_event_loop], vec![("__doc__", Value::none())]);
+    finish_class(
+        &event_loop,
+        vec![base_event_loop],
+        vec![("__doc__", Value::none())],
+    );
 
     let closure = class_rc(module, "_NativeClosure")?;
     CLOSURE_CLASS.with(|c| *c.borrow_mut() = Some(closure));
