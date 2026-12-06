@@ -185,71 +185,168 @@ fn resolve_dotted(interp: &mut Interpreter, importer: Option<Value>, s: &str) ->
     Ok(found)
 }
 
-fn cfg_convert_impl(interp: &mut Interpreter, self_val: &Value, value: &str) -> Result<Value> {
-    let bytes = value.as_bytes();
-    let n = bytes.len();
-    // Parse leading word: `[a-zA-Z_][a-zA-Z0-9_]*`
-    let mut i = 0;
-    while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
+fn slice_chars(s: &str, char_start: usize) -> String {
+    match s.char_indices().nth(char_start) {
+        Some((byte_idx, _)) => s[byte_idx..].to_string(),
+        None => String::new(),
     }
-    if i == 0 {
+}
+
+fn is_fatal_err(err: &PyError) -> bool {
+    err.class_name_is("RecursionError")
+        || err.class_name_is("SystemExit")
+        || err.class_name_is("KeyboardInterrupt")
+}
+
+fn is_exc_instance(interp: &mut Interpreter, err: &PyError, exc_name: &str) -> bool {
+    if err.class_name_is(exc_name) {
+        return true;
+    }
+    let Ok(exc_obj) = interp.materialize_pyerror(err.clone()) else {
+        return false;
+    };
+    let Ok(builtins) = interp.load_module("builtins") else {
+        return false;
+    };
+    let Ok(exc_cls) = interp.get_attr(&builtins, exc_name) else {
+        return false;
+    };
+    is_instance(interp, &exc_obj, &exc_cls)
+}
+
+fn is_reset_oserror(interp: &mut Interpreter, err: &PyError) -> bool {
+    if !is_exc_instance(interp, err, "OSError") {
+        return false;
+    }
+    let Ok(exc_obj) = interp.materialize_pyerror(err.clone()) else {
+        return false;
+    };
+    let Ok(errno_val) = interp.get_attr(&exc_obj, "errno") else {
+        return false;
+    };
+    let Ok(reset_err) = config_attr(interp, "RESET_ERROR") else {
+        return false;
+    };
+    interp
+        .eval_binary(errno_val, crate::ast::BinaryOp::Eq, reset_err)
+        .and_then(|v| interp.truthy_value(&v))
+        .unwrap_or(false)
+}
+
+fn print_error_traceback(interp: &mut Interpreter, err: &PyError) {
+    if let Ok(exc_obj) = interp.materialize_pyerror(err.clone())
+        && let Ok(tb_mod) = interp.load_module("traceback")
+        && let Ok(print_exc) = interp.get_attr(&tb_mod, "print_exception")
+    {
+        let _ = call_pos(interp, print_exc, &[exc_obj]);
+    }
+}
+
+fn ensure_listener_classes(interp: &mut Interpreter) -> Result<()> {
+    let cfg_mod = interp.load_module("logging.config")?;
+
+    let stream_handler_val = interp.get_attr(&cfg_mod, "_ConfigStreamHandler")?;
+    let socket_receiver_val = interp.get_attr(&cfg_mod, "_ConfigSocketReceiver")?;
+    let server_val = interp.get_attr(&cfg_mod, "_ConfigServer")?;
+
+    let needs_link = matches!(
+        server_val.kind(),
+        ValueKind::PyClass(cls) if cls.borrow().base.is_none()
+    );
+    if !needs_link {
+        return Ok(());
+    }
+
+    let ss_mod = interp.load_module("socketserver")?;
+    let srh_val = interp.get_attr(&ss_mod, "StreamRequestHandler")?;
+    let tcp_val = interp.get_attr(&ss_mod, "ThreadingTCPServer")?;
+    let threading_mod = interp.load_module("threading")?;
+    let thread_val = interp.get_attr(&threading_mod, "Thread")?;
+
+    if let (ValueKind::PyClass(cls), ValueKind::PyClass(base)) =
+        (stream_handler_val.kind(), srh_val.kind())
+        && cls.borrow().base.is_none()
+    {
+        crate::builtin_modules::macros::link_class_bases(cls, vec![Rc::clone(base)]);
+    }
+    if let (ValueKind::PyClass(cls), ValueKind::PyClass(base)) =
+        (socket_receiver_val.kind(), tcp_val.kind())
+        && cls.borrow().base.is_none()
+    {
+        crate::builtin_modules::macros::link_class_bases(cls, vec![Rc::clone(base)]);
+    }
+    if let (ValueKind::PyClass(cls), ValueKind::PyClass(base)) =
+        (server_val.kind(), thread_val.kind())
+        && cls.borrow().base.is_none()
+    {
+        crate::builtin_modules::macros::link_class_bases(cls, vec![Rc::clone(base)]);
+    }
+    Ok(())
+}
+
+fn cfg_convert_impl(interp: &mut Interpreter, self_val: &Value, value: &str) -> Result<Value> {
+    let word_pat = interp.get_attr(self_val, "WORD_PATTERN")?;
+    let dot_pat = interp.get_attr(self_val, "DOT_PATTERN")?;
+    let index_pat = interp.get_attr(self_val, "INDEX_PATTERN")?;
+    let digit_pat = interp.get_attr(self_val, "DIGIT_PATTERN")?;
+
+    let mut rest = value.to_string();
+    let m = call_method(interp, &word_pat, "match", &[Value::string(&rest)])?;
+    if m.is_none() {
         return Err(PyError::named(
             "ValueError",
             format!("Unable to convert {value:?}"),
         ));
     }
-    let root_key = &value[..i];
-    let config = interp.get_attr(self_val, "config")?;
-    let mut d = interp.eval_index(&config, Value::string(root_key))?;
+    let end = call_method(interp, &m, "end", &[])?.as_int().unwrap_or(0) as usize;
+    let groups = call_method(interp, &m, "groups", &[])?;
+    let first_key = interp.eval_index(&groups, Value::int(0))?;
+    rest = slice_chars(&rest, end);
 
-    while i < n {
-        if bytes[i] == b'.' {
-            i += 1;
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+    let config = interp.get_attr(self_val, "config")?;
+    let mut d = interp.eval_index(&config, first_key)?;
+
+    while !rest.is_empty() {
+        let mut matched = call_method(interp, &dot_pat, "match", &[Value::string(&rest)])?;
+        if !matched.is_none() {
+            let groups = call_method(interp, &matched, "groups", &[])?;
+            let key = interp.eval_index(&groups, Value::int(0))?;
+            d = interp.eval_index(&d, key)?;
+        } else {
+            matched = call_method(interp, &index_pat, "match", &[Value::string(&rest)])?;
+            if !matched.is_none() {
+                let groups = call_method(interp, &matched, "groups", &[])?;
+                let idx = interp.eval_index(&groups, Value::int(0))?;
+                let is_digit =
+                    !call_method(interp, &digit_pat, "match", std::slice::from_ref(&idx))?
+                        .is_none();
+                if !is_digit {
+                    d = interp.eval_index(&d, idx)?;
+                } else {
+                    let n = call_pos(
+                        interp,
+                        Value::builtin_function("int"),
+                        std::slice::from_ref(&idx),
+                    )?;
+                    match interp.eval_index(&d, n) {
+                        Ok(v) => d = v,
+                        Err(e) if is_exc_instance(interp, &e, "TypeError") => {
+                            d = interp.eval_index(&d, idx)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
-            if i == start {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("Unable to convert {value:?} at {}", &value[start..]),
-                ));
-            }
-            let attr = &value[start..i];
-            d = match interp.eval_index(&d, Value::string(attr)) {
-                Ok(v) => v,
-                Err(_) => interp.get_attr(&d, attr)?,
-            };
-        } else if bytes[i] == b'[' {
-            i += 1;
-            let start = i;
-            while i < n && bytes[i] != b']' {
-                i += 1;
-            }
-            if i >= n {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("Unable to convert {value:?}: unclosed '['"),
-                ));
-            }
-            let raw_idx = &value[start..i];
-            i += 1; // consume ']'
-            let key_val = if !raw_idx.is_empty() && raw_idx.bytes().all(|b| b.is_ascii_digit()) {
-                let num: i64 = raw_idx.parse().unwrap_or(0);
-                Value::int(num)
-            } else if (raw_idx.starts_with('\'') && raw_idx.ends_with('\'') && raw_idx.len() >= 2)
-                || (raw_idx.starts_with('"') && raw_idx.ends_with('"') && raw_idx.len() >= 2)
-            {
-                Value::string(&raw_idx[1..raw_idx.len() - 1])
-            } else {
-                Value::string(raw_idx)
-            };
-            d = interp.eval_index(&d, key_val)?;
+        }
+        if !matched.is_none() {
+            let end = call_method(interp, &matched, "end", &[])?
+                .as_int()
+                .unwrap_or(0) as usize;
+            rest = slice_chars(&rest, end);
         } else {
             return Err(PyError::named(
                 "ValueError",
-                format!("Unable to convert {value:?} at {}", &value[i..]),
+                format!("Unable to convert {value:?} at {rest:?}"),
             ));
         }
     }
@@ -752,7 +849,7 @@ pub(crate) fn post_load_init(
     let icase = interp.get_attr(&re_mod, "I")?;
     let ident_re = call_pos(
         interp,
-        compile_fn,
+        compile_fn.clone(),
         &[Value::string(r"^[a-z_][a-z0-9_]*$"), icase],
     )?;
     module
@@ -765,6 +862,26 @@ pub(crate) fn post_load_init(
         module
             .borrow_mut()
             .insert_attr("RESET_ERROR".to_string(), econnreset);
+    }
+
+    let bc = module.borrow().attrs.get("BaseConfigurator").cloned();
+    if let Some(bc) = bc {
+        for (attr_name, pat) in [
+            ("CONVERT_PATTERN", r"^(?P<prefix>[a-z]+)://(?P<suffix>.*)$"),
+            ("WORD_PATTERN", r"^\s*(\w+)\s*"),
+            ("DOT_PATTERN", r"^\.\s*(\w+)\s*"),
+            ("INDEX_PATTERN", r"^\[\s*(\w+)\s*\]\s*"),
+            ("DIGIT_PATTERN", r"^\d+$"),
+        ] {
+            let compiled = call_pos(interp, compile_fn.clone(), &[Value::string(pat)])?;
+            interp.assign_attr(bc.clone(), attr_name, compiled)?;
+        }
+        let importer_sm = call_pos(
+            interp,
+            Value::builtin_function("staticmethod"),
+            &[Value::builtin_function("__import__")],
+        )?;
+        interp.assign_attr(bc, "importer", importer_sm)?;
     }
 
     let dc = module.borrow().attrs.get("DictConfigurator").cloned();
@@ -781,6 +898,7 @@ pyrust_module! {
         "__package__" => Value::string("logging"),
         "DEFAULT_LOGGING_CONFIG_PORT" => Value::int(DEFAULT_LOGGING_CONFIG_PORT),
         "RESET_ERROR" => Value::int(104),
+        "_listener" => Value::none(),
         "IDENTIFIER" => Value::none(),
         "dictConfigClass" => Value::none(),
     }
@@ -915,31 +1033,6 @@ pyrust_module! {
             "value_converters" => make_value_converters_dict(),
         }
 
-        #[staticmethod]
-        fn importer(
-            name: PyValue,
-            #[varargs] args: &[Value],
-            #[varkwargs] kwargs: IndexMap<String, Value>,
-        ) -> Result<Value> {
-            let mut expanded = vec![ExpandedCallArg {
-                name: None,
-                value: name.0,
-            }];
-            for a in args {
-                expanded.push(ExpandedCallArg {
-                    name: None,
-                    value: a.clone(),
-                });
-            }
-            for (k, v) in kwargs {
-                expanded.push(ExpandedCallArg {
-                    name: Some(k),
-                    value: v,
-                });
-            }
-            _interp.call_function_expanded(Value::builtin_function("__import__"), &expanded)
-        }
-
         fn __init__(#[positional_only] self_val: PyValueRef<'_>, config: PyValue) -> Result<Value> {
             let cd_cls = config_attr(_interp, "ConvertingDict")?;
             let cd = call_pos(_interp, cd_cls, &[config.0])?;
@@ -997,17 +1090,22 @@ pyrust_module! {
                 _interp.assign_attr(wrapped.clone(), "configurator", self_val.0.clone())?;
                 return Ok(wrapped);
             }
-            if let Some(s) = val.as_str()
-                && let Some((prefix, suffix)) = s.split_once("://")
-                && !prefix.is_empty()
-                && prefix.bytes().all(|b| b.is_ascii_lowercase())
-            {
-                let converters = _interp.get_attr(self_val.0, "value_converters")?;
-                if let Some(conv_name_val) = dict_get_opt(_interp, &converters, prefix)?
-                    && let Some(conv_name) = conv_name_val.as_str()
-                {
-                    let conv_name = conv_name.to_string();
-                    return call_method(_interp, self_val.0, &conv_name, &[Value::string(suffix)]);
+            if val.as_str().is_some() {
+                let conv_pat = _interp.get_attr(self_val.0, "CONVERT_PATTERN")?;
+                let m = call_method(_interp, &conv_pat, "match", std::slice::from_ref(&val))?;
+                if !m.is_none() {
+                    let gd = call_method(_interp, &m, "groupdict", &[])?;
+                    let prefix = _interp.eval_index(&gd, Value::string("prefix"))?;
+                    let converters = _interp.get_attr(self_val.0, "value_converters")?;
+                    let conv_name_val =
+                        call_method(_interp, &converters, "get", &[prefix, Value::none()])?;
+                    if !conv_name_val.is_none()
+                        && let Some(conv_name) = conv_name_val.as_str()
+                    {
+                        let conv_name = conv_name.to_string();
+                        let suffix = _interp.eval_index(&gd, Value::string("suffix"))?;
+                        return call_method(_interp, self_val.0, &conv_name, &[suffix]);
+                    }
                 }
             }
             Ok(val)
@@ -1534,6 +1632,286 @@ pyrust_module! {
         }
     }
 
+    // ── Socket Listener (`listen` / `stopListening`) ─────────────────────────
+
+    class _ConfigStreamHandler {
+        fn handle(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let run = (|| -> Result<()> {
+                let conn = _interp.get_attr(self_val.0, "connection")?;
+                let chunk = call_method(_interp, &conn, "recv", &[Value::int(4)])?;
+                let chunk_len = call_pos(
+                    _interp,
+                    Value::builtin_function("len"),
+                    std::slice::from_ref(&chunk),
+                )?
+                .as_int()
+                .unwrap_or(0);
+                if chunk_len == 4 {
+                    let struct_mod = _interp.load_module("struct")?;
+                    let unpack = _interp.get_attr(&struct_mod, "unpack")?;
+                    let unpacked = call_pos(_interp, unpack, &[Value::string(">L"), chunk])?;
+                    let slen = _interp
+                        .eval_index(&unpacked, Value::int(0))?
+                        .as_int()
+                        .unwrap_or(0);
+                    let mut data = if slen > 0 {
+                        let mut buf = call_method(_interp, &conn, "recv", &[Value::int(slen)])?;
+                        loop {
+                            let cur_len = call_pos(
+                                _interp,
+                                Value::builtin_function("len"),
+                                std::slice::from_ref(&buf),
+                            )?
+                            .as_int()
+                            .unwrap_or(0);
+                            if cur_len >= slen {
+                                break;
+                            }
+                            let more = call_method(
+                                _interp,
+                                &conn,
+                                "recv",
+                                &[Value::int(slen - cur_len)],
+                            )?;
+                            let more_len = call_pos(
+                                _interp,
+                                Value::builtin_function("len"),
+                                std::slice::from_ref(&more),
+                            )?
+                            .as_int()
+                            .unwrap_or(0);
+                            if more_len == 0 {
+                                break;
+                            }
+                            buf = _interp.eval_binary(buf, crate::ast::BinaryOp::Add, more)?;
+                        }
+                        buf
+                    } else {
+                        Value::bytes(Vec::new())
+                    };
+
+                    let server = _interp.get_attr(self_val.0, "server")?;
+                    let verify = _interp.get_attr(&server, "verify")?;
+                    if !verify.is_none() {
+                        data = call_pos(_interp, verify, &[data])?;
+                    }
+                    if !data.is_none() {
+                        let text =
+                            call_method(_interp, &data, "decode", &[Value::string("utf-8")])?;
+                        let json_res = (|| -> Result<()> {
+                            let json_mod = _interp.load_module("json")?;
+                            let loads = _interp.get_attr(&json_mod, "loads")?;
+                            let d = call_pos(_interp, loads, std::slice::from_ref(&text))?;
+                            let dict_cls = Value::py_class(
+                                crate::interpreter::primitive_class_by_name("dict")
+                                    .expect("dict class exists"),
+                            );
+                            if !is_instance(_interp, &d, &dict_cls) {
+                                return Err(PyError::named(
+                                    "AssertionError",
+                                    "JSON config must be a dict".to_string(),
+                                ));
+                            }
+                            let dict_cfg = config_attr(_interp, "dictConfig")?;
+                            call_pos(_interp, dict_cfg, &[d])?;
+                            Ok(())
+                        })();
+                        if let Err(err) = json_res {
+                            if is_fatal_err(&err) {
+                                return Err(err);
+                            }
+                            let io_mod = _interp.load_module("io")?;
+                            let string_io = _interp.get_attr(&io_mod, "StringIO")?;
+                            let file_obj = call_pos(_interp, string_io, &[text])?;
+                            let file_cfg = config_attr(_interp, "fileConfig")?;
+                            if let Err(fc_err) = call_pos(_interp, file_cfg, &[file_obj]) {
+                                if is_fatal_err(&fc_err) {
+                                    return Err(fc_err);
+                                }
+                                print_error_traceback(_interp, &fc_err);
+                            }
+                        }
+                    }
+                    let ready = _interp.get_attr(&server, "ready")?;
+                    if _interp.truthy_value(&ready)? {
+                        call_method(_interp, &ready, "set", &[])?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = run {
+                if is_reset_oserror(_interp, &err) {
+                    return Ok(Value::none());
+                }
+                return Err(err);
+            }
+            Ok(Value::none())
+        }
+    }
+
+    class _ConfigSocketReceiver {
+        constants {
+            "allow_reuse_address" => Value::int(1),
+        }
+
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] host: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] port: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] handler: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] ready: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] verify: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let host_val = host
+                .as_value()
+                .cloned()
+                .unwrap_or_else(|| Value::string("localhost"));
+            let port_val = port
+                .as_value()
+                .cloned()
+                .unwrap_or_else(|| Value::int(DEFAULT_LOGGING_CONFIG_PORT));
+            let handler_val = handler.as_value().cloned().unwrap_or_else(Value::none);
+            let ready_val = ready.as_value().cloned().unwrap_or_else(Value::none);
+            let verify_val = verify.as_value().cloned().unwrap_or_else(Value::none);
+
+            let ss_mod = _interp.load_module("socketserver")?;
+            let tcp_cls = _interp.get_attr(&ss_mod, "ThreadingTCPServer")?;
+            let tcp_init = _interp.get_attr(&tcp_cls, "__init__")?;
+            call_pos(
+                _interp,
+                tcp_init,
+                &[
+                    self_val.0.clone(),
+                    Value::tuple(vec![host_val, port_val]),
+                    handler_val,
+                ],
+            )?;
+
+            let acquire = logging_attr(_interp, "_acquireLock")?;
+            let release = logging_attr(_interp, "_releaseLock")?;
+            call_pos(_interp, acquire, &[])?;
+            let set_abort = _interp.assign_attr(self_val.0.clone(), "abort", Value::int(0));
+            let _ = call_pos(_interp, release, &[]);
+            set_abort?;
+
+            _interp.assign_attr(self_val.0.clone(), "timeout", Value::int(1))?;
+            _interp.assign_attr(self_val.0.clone(), "ready", ready_val)?;
+            _interp.assign_attr(self_val.0.clone(), "verify", verify_val)?;
+            Ok(Value::none())
+        }
+
+        fn serve_until_stopped(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let select_mod = _interp.load_module("select")?;
+            let select_fn = _interp.get_attr(&select_mod, "select")?;
+            let acquire = logging_attr(_interp, "_acquireLock")?;
+            let release = logging_attr(_interp, "_releaseLock")?;
+
+            let read_abort = |interp: &mut Interpreter| -> Result<bool> {
+                call_pos(interp, acquire.clone(), &[])?;
+                let res = interp
+                    .get_attr(self_val.0, "abort")
+                    .and_then(|v| interp.truthy_value(&v));
+                let _ = call_pos(interp, release.clone(), &[]);
+                res
+            };
+
+            let mut abort = read_abort(_interp)?;
+            while !abort {
+                let sock = _interp.get_attr(self_val.0, "socket")?;
+                let fd = call_method(_interp, &sock, "fileno", &[])?;
+                let timeout_v = _interp
+                    .get_attr(self_val.0, "timeout")
+                    .unwrap_or_else(|_| Value::int(1));
+                let poll_secs = match timeout_v.kind() {
+                    ValueKind::Float(f) => f.clamp(0.0, 0.05),
+                    ValueKind::Int(n) => (n as f64).clamp(0.0, 0.05),
+                    _ => 0.05,
+                };
+                let sel = call_pos(
+                    _interp,
+                    select_fn.clone(),
+                    &[
+                        Value::list(vec![fd]),
+                        Value::list(Vec::new()),
+                        Value::list(Vec::new()),
+                        Value::float(poll_secs),
+                    ],
+                )?;
+                let rd = _interp.eval_index(&sel, Value::int(0))?;
+                if _interp.truthy_value(&rd)? {
+                    call_method(_interp, self_val.0, "handle_request", &[])?;
+                }
+                abort = read_abort(_interp)?;
+            }
+            call_method(_interp, self_val.0, "server_close", &[])?;
+            Ok(Value::none())
+        }
+    }
+
+    class _ConfigServer {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            rcvr: PyValue,
+            hdlr: PyValue,
+            port: PyValue,
+            verify: PyValue,
+        ) -> Result<Value> {
+            let threading_mod = _interp.load_module("threading")?;
+            let thread_cls = _interp.get_attr(&threading_mod, "Thread")?;
+            let thread_init = _interp.get_attr(&thread_cls, "__init__")?;
+            call_pos(_interp, thread_init, std::slice::from_ref(self_val.0))?;
+
+            _interp.assign_attr(self_val.0.clone(), "rcvr", rcvr.0)?;
+            _interp.assign_attr(self_val.0.clone(), "hdlr", hdlr.0)?;
+            _interp.assign_attr(self_val.0.clone(), "port", port.0)?;
+            _interp.assign_attr(self_val.0.clone(), "verify", verify.0)?;
+            let event_cls = _interp.get_attr(&threading_mod, "Event")?;
+            let ready = call_pos(_interp, event_cls, &[])?;
+            _interp.assign_attr(self_val.0.clone(), "ready", ready)?;
+            Ok(Value::none())
+        }
+
+        fn run(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let rcvr = _interp.get_attr(self_val.0, "rcvr")?;
+            let hdlr = _interp.get_attr(self_val.0, "hdlr")?;
+            let port = _interp.get_attr(self_val.0, "port")?;
+            let ready = _interp.get_attr(self_val.0, "ready")?;
+            let verify = _interp.get_attr(self_val.0, "verify")?;
+
+            let server = call_kw(
+                _interp,
+                rcvr,
+                &[],
+                &[
+                    ("port", port.clone()),
+                    ("handler", hdlr),
+                    ("ready", ready.clone()),
+                    ("verify", verify),
+                ],
+            )?;
+            if port.as_int() == Some(0) {
+                let server_addr = _interp.get_attr(&server, "server_address")?;
+                let actual_port = _interp.eval_index(&server_addr, Value::int(1))?;
+                _interp.assign_attr(self_val.0.clone(), "port", actual_port)?;
+            }
+
+            let acquire = logging_attr(_interp, "_acquireLock")?;
+            let release = logging_attr(_interp, "_releaseLock")?;
+            call_pos(_interp, acquire, &[])?;
+            let set_res = (|| -> Result<()> {
+                let cfg_mod = _interp.load_module("logging.config")?;
+                _interp.assign_attr(cfg_mod, "_listener", server.clone())?;
+                Ok(())
+            })();
+            let _ = call_pos(_interp, release, &[]);
+            set_res?;
+
+            call_method(_interp, &ready, "set", &[])?;
+            call_method(_interp, &server, "serve_until_stopped", &[])?;
+            Ok(Value::none())
+        }
+    }
+
     // ── Public Entrypoints ───────────────────────────────────────────────────
 
     fn dictConfig(config: PyValue) -> Result<Value> {
@@ -1551,5 +1929,41 @@ pyrust_module! {
         let defs = defaults.as_value().cloned().unwrap_or_else(Value::none);
         let enc = encoding.as_value().cloned().unwrap_or_else(Value::none);
         file_config_impl(_interp, fname.0, defs, disable_existing_loggers.0, enc)
+    }
+
+    fn listen(
+        #[default(OptionalArg::Omitted)] port: OptValueRef<'_>,
+        #[default(OptionalArg::Omitted)] verify: OptValueRef<'_>,
+    ) -> Result<Value> {
+        ensure_listener_classes(_interp)?;
+        let port_val = port
+            .as_value()
+            .cloned()
+            .unwrap_or_else(|| Value::int(DEFAULT_LOGGING_CONFIG_PORT));
+        let verify_val = verify.as_value().cloned().unwrap_or_else(Value::none);
+        let rcvr = config_attr(_interp, "_ConfigSocketReceiver")?;
+        let hdlr = config_attr(_interp, "_ConfigStreamHandler")?;
+        let server_cls = config_attr(_interp, "_ConfigServer")?;
+        call_pos(_interp, server_cls, &[rcvr, hdlr, port_val, verify_val])
+    }
+
+    fn stopListening() -> Result<Value> {
+        let acquire = logging_attr(_interp, "_acquireLock")?;
+        let release = logging_attr(_interp, "_releaseLock")?;
+        call_pos(_interp, acquire, &[])?;
+        let res = (|| -> Result<()> {
+            let cfg_mod = _interp.load_module("logging.config")?;
+            let listener = _interp
+                .get_attr(&cfg_mod, "_listener")
+                .unwrap_or_else(|_| Value::none());
+            if _interp.truthy_value(&listener)? {
+                _interp.assign_attr(listener, "abort", Value::int(1))?;
+                _interp.assign_attr(cfg_mod, "_listener", Value::none())?;
+            }
+            Ok(())
+        })();
+        let _ = call_pos(_interp, release, &[]);
+        res?;
+        Ok(Value::none())
     }
 }
