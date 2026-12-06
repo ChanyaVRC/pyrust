@@ -1602,6 +1602,32 @@ impl Interpreter {
         // never has to change.
         let builtin = crate::builtin_modules::load_builtin_module(name);
         if let Some(val) = builtin {
+            // In CPython, importing a dotted submodule `pkg.sub` loads the
+            // parent package `pkg` first (unless `pkg` is already loaded or
+            // currently initializing). Doing this before putting `name` into
+            // `module_cache` prevents circular-init bugs when `pkg`'s
+            // `post_load_init` eagerly loads `pkg.sub` (e.g. `asyncio` ->
+            // `asyncio.windows_events` -> `asyncio.proactor_events`, #3898).
+            if let Some((parent, _)) = name.rsplit_once('.')
+                && crate::builtin_modules::is_builtin_module(parent)
+                && validate_import_cache_entry(
+                    parent,
+                    self.lookup_internal_import_registry(parent),
+                )?
+                .is_none()
+                && self.lookup_sys_modules(parent)?.is_none()
+            {
+                self.load_module(parent)?;
+                // Loading the parent may have eagerly loaded `name` itself.
+                if let Some(cached) =
+                    validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
+                {
+                    return Ok(cached);
+                }
+                if let Some(cached) = self.lookup_sys_modules(name)? {
+                    return Ok(cached);
+                }
+            }
             // The `ModuleSpec` is built on first observation (issue #3851):
             // see `materialize_native_module_spec`.
             if let ValueKind::PyModule(m) = val.kind() {

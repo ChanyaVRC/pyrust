@@ -44,6 +44,7 @@ import asyncio.futures
 import asyncio.locks
 import asyncio.log
 import asyncio.mixins
+import asyncio.proactor_events
 import asyncio.protocols
 import asyncio.queues
 import asyncio.runners
@@ -225,6 +226,7 @@ for name, module in [("os.path", os.path),
                      ("asyncio.locks", asyncio.locks),
                      ("asyncio.log", asyncio.log),
                      ("asyncio.mixins", asyncio.mixins),
+                     ("asyncio.proactor_events", asyncio.proactor_events),
                      ("asyncio.protocols", asyncio.protocols),
                      ("asyncio.queues", asyncio.queues),
                      ("asyncio.runners", asyncio.runners),
@@ -468,9 +470,13 @@ fn star_import_binding_order_is_identical_across_processes() {
 
 #[cfg(windows)]
 const WINDOWS_PROBE: &str = r#"
+import asyncio.windows_events
+import asyncio.windows_utils
 import multiprocessing.popen_spawn_win32
-for name in ["msvcrt", "nt", "winreg", "winsound"]:
+for name in ["_overlapped", "_winapi", "msvcrt", "nt", "winreg", "winsound"]:
     print(name, list(vars(__import__(name))))
+print("asyncio.windows_events", list(vars(asyncio.windows_events)))
+print("asyncio.windows_utils", list(vars(asyncio.windows_utils)))
 print("multiprocessing.popen_spawn_win32", list(vars(multiprocessing.popen_spawn_win32)))
 "#;
 

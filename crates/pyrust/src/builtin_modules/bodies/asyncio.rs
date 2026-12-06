@@ -154,6 +154,116 @@ fn opt_value_cloned(val: OptValueRef<'_>) -> Option<Value> {
     }
 }
 
+// ── `_FlowControlMixin` (#3898) ──────────────────────────────────────────────
+
+fn int_attr(interp: &mut Interpreter, obj: &Value, name: &str) -> Result<i64> {
+    let v = interp.get_attr(obj, name)?;
+    PyIndex::try_from_value_with_interp(interp, &v, name, name)?.expect_i64(name, name)
+}
+
+/// `_FlowControlMixin._set_write_buffer_limits(high, low)`.
+fn flow_control_set_limits(
+    interp: &mut Interpreter,
+    this: &Value,
+    high: Option<Value>,
+    low: Option<Value>,
+) -> Result<()> {
+    let to_i64 = |interp: &mut Interpreter, v: &Value| -> Result<i64> {
+        PyIndex::try_from_value_with_interp(interp, v, "_set_write_buffer_limits", "high")?
+            .expect_i64("_set_write_buffer_limits", "high")
+    };
+    let low_in = match low.filter(|v| !v.is_none()) {
+        Some(v) => Some(to_i64(interp, &v)?),
+        None => None,
+    };
+    let high = match high.filter(|v| !v.is_none()) {
+        Some(v) => to_i64(interp, &v)?,
+        None => low_in.map_or(64 * 1024, |l| 4 * l),
+    };
+    let low = low_in.unwrap_or_else(|| high.div_euclid(4));
+    if !(high >= low && low >= 0) {
+        return Err(PyError::named(
+            "ValueError",
+            format!("high ({high}) must be >= low ({low}) must be >= 0"),
+        ));
+    }
+    interp.assign_attr(this.clone(), "_high_water", Value::int(high))?;
+    interp.assign_attr(this.clone(), "_low_water", Value::int(low))?;
+    Ok(())
+}
+
+/// Report a failed `protocol.pause_writing()` / `resume_writing()`.
+fn flow_control_protocol_call(interp: &mut Interpreter, this: &Value, method: &str) -> Result<()> {
+    let protocol = interp.get_attr(this, "_protocol")?;
+    let Err(err) = asyncio_rt::call_method(interp, &protocol, method, &[]) else {
+        return Ok(());
+    };
+    let exc = asyncio_rt::pyerror_to_exc_value(interp, err)?;
+    if asyncio_rt::is_base_fatal_error_val(interp, &exc) {
+        return Err(PyError::raised(exc));
+    }
+    let loop_val = interp.get_attr(this, "_loop")?;
+    let context = asyncio_rt::make_py_dict(&[
+        (
+            "message",
+            Value::string(format!("protocol.{method}() failed")),
+        ),
+        ("exception", exc),
+        ("transport", this.clone()),
+        ("protocol", protocol),
+    ]);
+    asyncio_rt::call_method(interp, &loop_val, "call_exception_handler", &[context])?;
+    Ok(())
+}
+
+/// `_FlowControlMixin._maybe_pause_protocol()`.
+pub(crate) fn flow_control_maybe_pause(interp: &mut Interpreter, this: &Value) -> Result<()> {
+    let size = asyncio_rt::call_method(interp, this, "get_write_buffer_size", &[])?;
+    let size = PyIndex::try_from_value_with_interp(interp, &size, "size", "size")?
+        .expect_i64("size", "size")?;
+    if size <= int_attr(interp, this, "_high_water")? {
+        return Ok(());
+    }
+    let paused = interp.get_attr(this, "_protocol_paused")?;
+    if !interp.truthy_value(&paused)? {
+        interp.assign_attr(this.clone(), "_protocol_paused", Value::bool_(true))?;
+        flow_control_protocol_call(interp, this, "pause_writing")?;
+    }
+    Ok(())
+}
+
+/// `_FlowControlMixin._maybe_resume_protocol()`.
+pub(crate) fn flow_control_maybe_resume(interp: &mut Interpreter, this: &Value) -> Result<()> {
+    let paused = interp.get_attr(this, "_protocol_paused")?;
+    if !interp.truthy_value(&paused)? {
+        return Ok(());
+    }
+    let size = asyncio_rt::call_method(interp, this, "get_write_buffer_size", &[])?;
+    let size = PyIndex::try_from_value_with_interp(interp, &size, "size", "size")?
+        .expect_i64("size", "size")?;
+    if size <= int_attr(interp, this, "_low_water")? {
+        interp.assign_attr(this.clone(), "_protocol_paused", Value::bool_(false))?;
+        flow_control_protocol_call(interp, this, "resume_writing")?;
+    }
+    Ok(())
+}
+
+/// `transport._extra[key] = value` for transports built on `BaseTransport`.
+pub(crate) fn transport_extra_set(this: &Value, key: &str, value: Value) -> Result<()> {
+    with_native_state_mut::<BaseTransportExtraState, _>(this, "BaseTransport", |st| {
+        st.extra.insert(key.to_string(), value);
+        Ok(())
+    })
+}
+
+/// `key in transport._extra`.
+pub(crate) fn transport_extra_has(this: &Value, key: &str) -> bool {
+    with_native_state::<BaseTransportExtraState, _>(this, "BaseTransport", |st| {
+        Ok(st.extra.contains_key(key))
+    })
+    .unwrap_or(false)
+}
+
 /// `concurrent.futures.ThreadPoolExecutor`, the loop's default executor type.
 fn thread_pool_executor_class(interp: &mut Interpreter) -> Result<Value> {
     let module = interp.load_module("concurrent.futures.thread")?;
@@ -375,6 +485,7 @@ const CLASS_MODULES: &[(&str, &str)] = &[
     ("Transport", "asyncio.transports"),
     ("DatagramTransport", "asyncio.transports"),
     ("SubprocessTransport", "asyncio.transports"),
+    ("_FlowControlMixin", "asyncio.transports"),
     ("BaseProtocol", "asyncio.protocols"),
     ("Protocol", "asyncio.protocols"),
     ("BufferedProtocol", "asyncio.protocols"),
@@ -435,6 +546,43 @@ pub(crate) fn post_load_init(
                     .insert("__module__".to_string(), Value::string(mod_name));
             }
         }
+    }
+    // 1b. The default policy's loop class (`_UnixDefaultEventLoopPolicy.
+    //     _loop_factory`); `BaseDefaultEventLoopPolicy._loop_factory = None`.
+    {
+        let m = module.borrow();
+        let selector = m.get_attr_value("SelectorEventLoop");
+        for (cls_name, factory) in [
+            ("BaseDefaultEventLoopPolicy", Some(Value::none())),
+            ("DefaultEventLoopPolicy", selector),
+        ] {
+            if let (Some(factory), Some(val)) = (factory, m.get_attr_value(cls_name))
+                && let ValueKind::PyClass(cls_rc) = val.kind()
+            {
+                let mut cls = cls_rc.borrow_mut();
+                cls.attrs.insert("_loop_factory".to_string(), factory);
+                cls.bump_mutation_version();
+            }
+        }
+    }
+    // 1c. Windows (#3898): `from .windows_events import *` — the Windows
+    //     selector loop, the proactor loop and the policies replace the
+    //     POSIX names before `__all__` is built.
+    #[cfg(windows)]
+    {
+        let windows_events = interp.load_module("asyncio.windows_events")?;
+        for name in [
+            "SelectorEventLoop",
+            "ProactorEventLoop",
+            "IocpProactor",
+            "DefaultEventLoopPolicy",
+            "WindowsSelectorEventLoopPolicy",
+            "WindowsProactorEventLoopPolicy",
+        ] {
+            let value = interp.get_attr(&windows_events, name)?;
+            module.borrow_mut().insert_attr(name.to_string(), value);
+        }
+        crate::builtin_modules::asyncio_windows_events::bind_late_refs(interp, &windows_events);
     }
     // 2. Publish `__all__` as a Python tuple matching CPython 3.12.3,
     //    filtered to attributes actually present on `asyncio`.
@@ -2646,6 +2794,80 @@ pyrust_module! {
 
     class Transport("ReadTransport", "WriteTransport") {}
 
+    /// `asyncio.transports._FlowControlMixin`: high/low water marks that
+    /// pause and resume the protocol's writing (#3898).
+    class _FlowControlMixin("Transport") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] extra: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] r#loop: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let base = asyncio_rt::asyncio_attr(_interp, "BaseTransport")?;
+            let init = _interp.get_attr(&base, "__init__")?;
+            let extra_val = opt_value_cloned(extra).unwrap_or_else(Value::none);
+            asyncio_rt::call_pos(_interp, init, &[self_val.0.clone(), extra_val])?;
+            let loop_val = opt_value_cloned(r#loop).unwrap_or_else(Value::none);
+            _interp.assign_attr(self_val.0.clone(), "_loop", loop_val)?;
+            _interp.assign_attr(self_val.0.clone(), "_protocol_paused", Value::bool_(false))?;
+            flow_control_set_limits(_interp, self_val.0, None, None)?;
+            Ok(Value::none())
+        }
+
+        fn _maybe_pause_protocol(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            flow_control_maybe_pause(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn _maybe_resume_protocol(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            flow_control_maybe_resume(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn get_write_buffer_limits(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let low = _interp.get_attr(self_val.0, "_low_water")?;
+            let high = _interp.get_attr(self_val.0, "_high_water")?;
+            Ok(Value::tuple(vec![low, high]))
+        }
+
+        fn _set_write_buffer_limits(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] high: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] low: OptValueRef<'_>,
+        ) -> Result<Value> {
+            flow_control_set_limits(
+                _interp,
+                self_val.0,
+                opt_value_cloned(high),
+                opt_value_cloned(low),
+            )?;
+            Ok(Value::none())
+        }
+
+        fn set_write_buffer_limits(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] high: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] low: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let setter = _interp.get_attr(self_val.0, "_set_write_buffer_limits")?;
+            asyncio_rt::call_kw(
+                _interp,
+                setter,
+                &[],
+                &[
+                    ("high", opt_value_cloned(high).unwrap_or_else(Value::none)),
+                    ("low", opt_value_cloned(low).unwrap_or_else(Value::none)),
+                ],
+            )?;
+            flow_control_maybe_pause(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        fn get_write_buffer_size(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("NotImplementedError", String::new()))
+        }
+    }
+
     class DatagramTransport("BaseTransport") {
         fn sendto(
             #[positional_only] _self: PyValueRef<'_>,
@@ -4441,9 +4663,11 @@ pyrust_module! {
             Ok(Value::none())
         }
 
-        fn new_event_loop(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
-            let cls = asyncio_rt::asyncio_attr(_interp, "SelectorEventLoop")?;
-            asyncio_rt::call_pos(_interp, cls, &[])
+        fn new_event_loop(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            // `return self._loop_factory()` (#3898): `SelectorEventLoop` for
+            // the POSIX default policy, the Windows policies' loop classes.
+            let factory = _interp.get_attr(self_val.0, "_loop_factory")?;
+            asyncio_rt::call_pos(_interp, factory, &[])
         }
 
         fn get_event_loop(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -4543,9 +4767,11 @@ pyrust_module! {
             }
             let loop_val = match loop_factory {
                 Some(f) => asyncio_rt::call_pos(_interp, f, &[])?,
+                // `events.new_event_loop()`: the policy's loop class
+                // (`ProactorEventLoop` on Windows, #3898).
                 None => {
-                    let cls = asyncio_rt::asyncio_attr(_interp, "SelectorEventLoop")?;
-                    asyncio_rt::call_pos(_interp, cls, &[])?
+                    let policy = asyncio_rt::get_event_loop_policy(_interp)?;
+                    asyncio_rt::call_method(_interp, &policy, "new_event_loop", &[])?
                 }
             };
             if let Some(d) = debug {
@@ -5762,6 +5988,16 @@ pyrust_module! {
 
     fn isfuture(obj: PyValue) -> Result<Value> {
         Ok(Value::bool_(asyncio_rt::is_future_obj(_interp, &obj.0)))
+    }
+
+    /// `asyncio.futures._set_result_unless_cancelled(fut, result)` (#3898).
+    fn _set_result_unless_cancelled(fut: PyValue, result: PyValue) -> Result<Value> {
+        let cancelled = asyncio_rt::call_method(_interp, &fut.0, "cancelled", &[])?;
+        if _interp.truthy_value(&cancelled)? {
+            return Ok(Value::none());
+        }
+        asyncio_rt::call_method(_interp, &fut.0, "set_result", &[result.0])?;
+        Ok(Value::none())
     }
 
     fn iscoroutine(obj: PyValue) -> Result<Value> {

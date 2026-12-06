@@ -432,6 +432,15 @@ macro_rules! pyrust_builtin_modules {
                 }
                 "codecs" => return codecs::post_load_init(interp, module),
                 "asyncio" => return asyncio::post_load_init(interp, module),
+                "asyncio.proactor_events" => {
+                    return asyncio_proactor_events::post_load_init(interp, module);
+                }
+                "asyncio.windows_events" => {
+                    return asyncio_windows_events::post_load_init(interp, module);
+                }
+                "asyncio.windows_utils" => {
+                    return asyncio_windows_utils::post_load_init(interp, module);
+                }
                 "ftplib" => return ftplib::post_load_init(interp, module),
                 "smtplib" => return smtplib::post_load_init(interp, module),
                 "poplib" => return poplib::post_load_init(interp, module),
@@ -594,6 +603,8 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| weakref::native_doc(registry_key))
         .or_else(|| argparse::native_doc(registry_key))
         .or_else(|| codecs::native_doc(registry_key))
+        .or_else(|| asyncio_windows_events::native_doc(registry_key))
+        .or_else(|| asyncio_windows_utils::native_doc(registry_key))
         // `unittest.mock` first: `unittest`'s provider claims every
         // `unittest.*` key.
         .or_else(|| unittest_mock::native_doc(registry_key))
@@ -676,6 +687,14 @@ pyrust_builtin_modules! {
     // event loop, streams, transports/protocols, TLS, Runner, subprocesses,
     // and 26 `asyncio.*` submodules.
     asyncio,
+    // `asyncio.proactor_events` (issue #3898): the proactor transports and
+    // `BaseProactorEventLoop`; imports on every platform.
+    "asyncio.proactor_events" as asyncio_proactor_events,
+    // `asyncio.windows_events` / `asyncio.windows_utils` (issue #3898):
+    // registered everywhere so non-Windows imports raise CPython's
+    // `ImportError('win32 only')` rather than `ModuleNotFoundError`.
+    "asyncio.windows_events" as asyncio_windows_events,
+    "asyncio.windows_utils" as asyncio_windows_utils,
     // `abc` (issues #2612, #3293): native Rust `ABCMeta`, `ABC`,
     // `abstractmethod`, … — no Python source is compiled at import.
     abc,
@@ -1356,6 +1375,12 @@ pyrust_builtin_modules! {
     winreg,
     #[cfg(windows)]
     winsound,
+    // `_winapi` and `_overlapped` (issue #3898): the Win32 handle, pipe,
+    // process and overlapped-I/O primitives behind `asyncio`'s Windows loops.
+    #[cfg(windows)]
+    _winapi,
+    #[cfg(windows)]
+    _overlapped,
     // `_ctypes`, `ctypes`, `ctypes._endian`, `ctypes.util`, and `ctypes.wintypes`
     // (issue #3265): 100% native-Rust Python 3.12 FFI with zero C libffi dependency.
     _ctypes,
