@@ -50,20 +50,25 @@ fn raise_bdb_quit(interp: &mut Interpreter) -> PyError {
     }
 }
 
-fn is_bdb_quit(interp: &mut Interpreter, err: &PyError) -> bool {
-    let Ok(exc_val) = interp.materialize_pyerror(err.clone()) else {
-        return false;
-    };
-    let Ok(cls) = bdb_attr(interp, "BdbQuit") else {
-        return false;
-    };
-    call_pos(
-        interp,
-        Value::builtin_function("isinstance"),
-        &[exc_val, cls],
-    )
-    .and_then(|v| interp.truthy_value(&v))
-    .unwrap_or(false)
+fn swallow_bdb_quit(interp: &mut Interpreter, res: Result<Value>) -> Result<Value> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            let exc_val = interp.materialize_pyerror(err)?;
+            if let Ok(cls) = bdb_attr(interp, "BdbQuit")
+                && call_pos(
+                    interp,
+                    Value::builtin_function("isinstance"),
+                    &[exc_val.clone(), cls],
+                )
+                .and_then(|v| interp.truthy_value(&v))
+                .unwrap_or(false)
+            {
+                return Ok(Value::none());
+            }
+            Err(PyError::raised(exc_val))
+        }
+    }
 }
 
 fn is_instance_of_name(interp: &mut Interpreter, obj: &Value, exc_name: &str) -> bool {
@@ -1508,11 +1513,7 @@ pyrust_module! {
             );
             let _ = _interp.assign_attr(self_val.0.clone(), "quitting", Value::bool_(true));
             let _ = set_sys_trace(_interp, Value::none());
-            match exec_res {
-                Ok(_) => Ok(Value::none()),
-                Err(e) if is_bdb_quit(_interp, &e) => Ok(Value::none()),
-                Err(e) => Err(e),
-            }
+            swallow_bdb_quit(_interp, exec_res.map(|_| Value::none()))
         }
 
         fn runeval(
@@ -1539,11 +1540,7 @@ pyrust_module! {
             );
             let _ = _interp.assign_attr(self_val.0.clone(), "quitting", Value::bool_(true));
             let _ = set_sys_trace(_interp, Value::none());
-            match eval_res {
-                Ok(v) => Ok(v),
-                Err(e) if is_bdb_quit(_interp, &e) => Ok(Value::none()),
-                Err(e) => Err(e),
-            }
+            swallow_bdb_quit(_interp, eval_res)
         }
 
         fn runctx(
@@ -1579,11 +1576,7 @@ pyrust_module! {
             let call_res = _interp.call_function_expanded(func.0, &expanded);
             let _ = _interp.assign_attr(self_val.0.clone(), "quitting", Value::bool_(true));
             let _ = set_sys_trace(_interp, Value::none());
-            match call_res {
-                Ok(v) => Ok(v),
-                Err(e) if is_bdb_quit(_interp, &e) => Ok(Value::none()),
-                Err(e) => Err(e),
-            }
+            swallow_bdb_quit(_interp, call_res)
         }
     }
 

@@ -42,6 +42,10 @@ fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
         "tabnanny" => ("tabnanny.py", "import tabnanny\ntabnanny.main()\n"),
         "filecmp" => ("filecmp.py", "import filecmp\nfilecmp.demo()\n"),
         "zipapp" => ("zipapp.py", "import zipapp\nzipapp.main()\n"),
+        "cProfile" => ("cProfile.py", "import cProfile\ncProfile.main()\n"),
+        "profile" => ("profile.py", "import profile\nprofile.main()\n"),
+        "trace" => ("trace.py", "import trace\ntrace.main()\n"),
+        "pdb" => ("pdb.py", "import pdb\npdb.main()\n"),
         // `unittest/__main__.py` names its prog `<python> -m unittest` and
         // hides the frames of `__main__` from failure tracebacks.
         "unittest" | "unittest.__main__" => {
