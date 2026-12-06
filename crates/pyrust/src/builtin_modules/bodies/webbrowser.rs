@@ -255,6 +255,93 @@ fn open_impl(interp: &mut Interpreter, url: &str, new: i64, autoraise: bool) -> 
     Ok(Value::bool_(false))
 }
 
+fn webbrowser_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::call;
+    use crate::builtin_modules::cli_support::{
+        is_instance, print, print_file, str_of, sys_attr, sys_exit, text,
+    };
+    use crate::builtin_modules::threading::support::try_catch;
+
+    let argv_val = sys_attr(interp, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let prog = argv
+        .first()
+        .map(|v| str_of(interp, v))
+        .transpose()?
+        .unwrap_or_else(|| "webbrowser.py".to_string());
+    let usage = format!(
+        "Usage: {prog} [-n | -t | -h] url\n    \
+         -n: open new window\n    \
+         -t: open new tab\n    \
+         -h, --help: show help"
+    );
+
+    let getopt_mod = interp.load_module("getopt")?;
+    let getopt_fn = interp.get_attr(&getopt_mod, "getopt")?;
+    let getopt_err = interp.get_attr(&getopt_mod, "error")?;
+    let cli_args = Value::list(argv.into_iter().skip(1).collect());
+    let longopts = Value::list(vec![text("help")]);
+
+    let (opts, args) = match try_catch(interp, |interp| {
+        call(interp, getopt_fn, &[cli_args, text("ntdh"), longopts])
+    })? {
+        Ok(pair) => {
+            let items = interp.collect_iterable(&pair)?;
+            let opts = items
+                .first()
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            let rest = items
+                .get(1)
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            (opts, rest)
+        }
+        Err(caught) => {
+            if is_instance(interp, &caught.exc, &getopt_err)? {
+                return caught.handle(interp, |interp, exc| {
+                    let stderr = sys_attr(interp, "stderr")?;
+                    print_file(interp, std::slice::from_ref(exc), stderr.clone())?;
+                    print_file(interp, &[text(&usage)], stderr)?;
+                    sys_exit(interp, Value::int(1))
+                });
+            }
+            return Err(caught.reraise());
+        }
+    };
+
+    let mut new_win = 0i64;
+    for pair in opts {
+        let kv = interp.collect_iterable(&pair)?;
+        let opt = kv.first().and_then(Value::as_str).unwrap_or("");
+        match opt {
+            "-n" => new_win = 1,
+            "-t" => new_win = 2,
+            "-h" | "--help" => {
+                let stderr = sys_attr(interp, "stderr")?;
+                print_file(interp, &[text(&usage)], stderr)?;
+                return sys_exit(interp, Value::none());
+            }
+            _ => {}
+        }
+    }
+
+    if args.len() != 1 {
+        let stderr = sys_attr(interp, "stderr")?;
+        print_file(interp, &[text(&usage)], stderr)?;
+        return sys_exit(interp, Value::int(1));
+    }
+
+    let url = args.into_iter().next().unwrap();
+    let wb_mod = interp.load_module("webbrowser")?;
+    let open_fn = interp.get_attr(&wb_mod, "open")?;
+    call(interp, open_fn, &[url, Value::int(new_win)])?;
+    print(interp, &[text("\x07")])?;
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -502,5 +589,9 @@ pyrust_module! {
     /// Open url in a new page ("tab") of the default browser, if possible.
     fn open_new_tab(url: PyStr<'_>) -> Result<Value> {
         open_impl(_interp, &url, 2, true)
+    }
+
+    fn main() -> Result<Value> {
+        webbrowser_main(_interp)
     }
 }

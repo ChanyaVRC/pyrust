@@ -853,3 +853,133 @@ pub(super) fn signature_setstate(
     params::signature_setstate(interp, &this, &state)?;
     Ok(Value::none())
 }
+
+pub(super) fn main(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::call;
+    use crate::builtin_modules::cli_support::{
+        Parser, field, flag, print, print_file, str_of, sys_attr, sys_exit, text,
+    };
+    use crate::builtin_modules::threading::support::try_catch;
+    use crate::interpreter::{render_value_repr, value_type_name_str};
+
+    let _ = bound(&args::MAIN, args)?;
+
+    let parser = Parser::new(interp, &[])?;
+    parser.add(
+        interp,
+        &["object"],
+        &[(
+            "help",
+            text("The object to be analysed. It supports the 'module:qualname' syntax"),
+        )],
+    )?;
+    parser.add(
+        interp,
+        &["-d", "--details"],
+        &[
+            ("action", text("store_true")),
+            (
+                "help",
+                text("Display info about the module rather than its source code"),
+            ),
+        ],
+    )?;
+    let parsed = parser.parse(interp, None)?;
+    let target_val = field(interp, &parsed, "object")?;
+    let target = str_of(interp, &target_val)?;
+    let details = flag(interp, &parsed, "details")?;
+
+    let (mod_name, attrs) = match target.split_once(':') {
+        Some((m, a)) => (m, Some(a)),
+        None => (target.as_str(), None),
+    };
+
+    let importlib = interp.load_module("importlib")?;
+    let import_module = interp.get_attr(&importlib, "import_module")?;
+    let module = match try_catch(interp, |interp| {
+        call(interp, import_module, &[text(mod_name)])
+    })? {
+        Ok(m) => m,
+        Err(caught) => {
+            if caught.is("Exception") {
+                return caught.handle(interp, |interp, exc| {
+                    let exc_type = value_type_name_str(exc);
+                    let exc_msg = str_of(interp, exc)?;
+                    let msg = format!("Failed to import {mod_name} ({exc_type}: {exc_msg})");
+                    let stderr = sys_attr(interp, "stderr")?;
+                    print_file(interp, &[text(&msg)], stderr)?;
+                    sys_exit(interp, Value::int(2))
+                });
+            }
+            return Err(caught.reraise());
+        }
+    };
+
+    let mut obj = module.clone();
+    if let Some(attr_path) = attrs {
+        for part in attr_path.split('.') {
+            obj = interp.get_attr(&obj, part)?;
+        }
+    }
+
+    let mod_dunder_name = interp.get_attr(&module, "__name__")?;
+    let builtin_names = sys_attr(interp, "builtin_module_names")?;
+    let is_builtin = interp.eval_in(builtin_names, mod_dunder_name)?;
+    if truthy(interp, &is_builtin)? {
+        let stderr = sys_attr(interp, "stderr")?;
+        print_file(
+            interp,
+            &[text("Can't get info for builtin modules.")],
+            stderr,
+        )?;
+        return sys_exit(interp, Value::int(1));
+    }
+
+    let inspect_mod = interp.load_module("inspect")?;
+    if details {
+        print(interp, &[text(&format!("Target: {target}"))])?;
+        let getsourcefile_fn = interp.get_attr(&inspect_mod, "getsourcefile")?;
+        let origin = call(interp, getsourcefile_fn, std::slice::from_ref(&module))?;
+        let origin_s = str_of(interp, &origin)?;
+        print(interp, &[text(&format!("Origin: {origin_s}"))])?;
+        let cached = interp.get_attr(&module, "__cached__")?;
+        let cached_s = str_of(interp, &cached)?;
+        print(interp, &[text(&format!("Cached: {cached_s}"))])?;
+        if obj.is_identical_to(&module) {
+            let loader = interp.get_attr(&module, "__loader__")?;
+            let loader_r = render_value_repr(interp, &loader)?;
+            print(interp, &[text(&format!("Loader: {loader_r}"))])?;
+            if let Ok(path) = interp.get_attr(&module, "__path__") {
+                let path_s = str_of(interp, &path)?;
+                print(interp, &[text(&format!("Submodule search path: {path_s}"))])?;
+            }
+        } else {
+            let findsource_fn = interp.get_attr(&inspect_mod, "findsource")?;
+            let outcome = try_catch(interp, |interp| {
+                call(interp, findsource_fn, std::slice::from_ref(&obj))
+            })?;
+            match outcome {
+                Ok(pair) => {
+                    let items = interp.collect_iterable(&pair)?;
+                    if let Some(lineno) = items.get(1) {
+                        let lineno_s = str_of(interp, lineno)?;
+                        print(interp, &[text(&format!("Line: {lineno_s}"))])?;
+                    }
+                }
+                Err(caught) => {
+                    if caught.is("Exception") {
+                        caught.handle(interp, |_, _| Ok(()))?;
+                    } else {
+                        return Err(caught.reraise());
+                    }
+                }
+            }
+        }
+        print(interp, &[text("\n")])?;
+    } else {
+        let getsource_fn = interp.get_attr(&inspect_mod, "getsource")?;
+        let src = call(interp, getsource_fn, &[obj])?;
+        print(interp, &[src])?;
+    }
+    Ok(Value::none())
+}

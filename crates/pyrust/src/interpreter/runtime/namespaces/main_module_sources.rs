@@ -46,6 +46,41 @@ fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
         "profile" => ("profile.py", "import profile\nprofile.main()\n"),
         "trace" => ("trace.py", "import trace\ntrace.main()\n"),
         "pdb" => ("pdb.py", "import pdb\npdb.main()\n"),
+        "uuid" => ("uuid.py", "import uuid\nuuid.main()\n"),
+        "tokenize" => ("tokenize.py", "import tokenize\ntokenize.main()\n"),
+        "inspect" => ("inspect.py", "import inspect\ninspect._main()\n"),
+        "sysconfig" => ("sysconfig.py", "import sysconfig\nsysconfig._main()\n"),
+        "platform" => (
+            "platform.py",
+            "import _pyrust_cli\n_pyrust_cli.platform()\n",
+        ),
+        "mimetypes" => ("mimetypes.py", "import mimetypes\nmimetypes._main()\n"),
+        "symtable" => (
+            "symtable.py",
+            "import _pyrust_cli\n_pyrust_cli.symtable()\n",
+        ),
+        "pyclbr" => ("pyclbr.py", "import pyclbr\npyclbr._main()\n"),
+        "modulefinder" => (
+            "modulefinder.py",
+            "import _pyrust_cli\n_pyrust_cli.modulefinder()\n",
+        ),
+        "pickletools" => (
+            "pickletools.py",
+            "import _pyrust_cli\n_pyrust_cli.pickletools()\n",
+        ),
+        "http.cookies" => ("cookies.py", "import http.cookies\n"),
+        "encodings.rot_13" => (
+            "rot_13.py",
+            "import sys, encodings.rot_13\nencodings.rot_13.rot13(sys.stdin, sys.stdout)\n",
+        ),
+        "this" => ("this.py", "import _pyrust_cli\n_pyrust_cli.this()\n"),
+        "string" => ("string.py", "import string\n"),
+        "heapq" => ("heapq.py", "import _pyrust_cli\n_pyrust_cli.heapq()\n"),
+        "webbrowser" => ("webbrowser.py", "import webbrowser\nwebbrowser.main()\n"),
+        "wsgiref.simple_server" => (
+            "simple_server.py",
+            "import _pyrust_cli\n_pyrust_cli.wsgiref_simple_server()\n",
+        ),
         // `unittest/__main__.py` names its prog `<python> -m unittest` and
         // hides the frames of `__main__` from failure tracebacks.
         "unittest" | "unittest.__main__" => {

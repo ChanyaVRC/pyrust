@@ -115,6 +115,7 @@ const SIG_DETECT_ENCODING: Sig = sig("detect_encoding", &["readline"], 0);
 const SIG_OPEN: Sig = sig("open", &["filename"], 0);
 const SIG_UNTOKENIZE: Sig = sig("untokenize", &["iterable"], 0);
 const SIG_GET_NORMAL_NAME: Sig = sig("_get_normal_name", &["orig_enc"], 0);
+const SIG_MAIN: Sig = sig("main", &[], 0);
 const SIG_TOKEN_INFO_REPR: Sig = sig("TokenInfo.__repr__", &["self"], 0);
 const SIG_UT_INIT: Sig = sig("Untokenizer.__init__", &["self"], 0);
 const SIG_UT_ADD_WHITESPACE: Sig = sig("Untokenizer.add_whitespace", &["self", "start"], 0);
@@ -430,6 +431,182 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+fn tokenize_perror(interp: &mut Interpreter, message: &str) -> Result<()> {
+    let stderr = crate::builtin_modules::cli_support::sys_attr(interp, "stderr")?;
+    call_method(interp, &stderr, "write", &[Value::string(message)])?;
+    call_method(interp, &stderr, "write", &[Value::string("\n")])?;
+    Ok(())
+}
+
+fn tokenize_error(
+    interp: &mut Interpreter,
+    message: &str,
+    filename: Option<&str>,
+    location: Option<(i64, i64)>,
+) -> Result<Value> {
+    let formatted = match (filename, location) {
+        (Some(fname), Some((line, col))) => format!("{fname}:{line}:{col}: error: {message}"),
+        (Some(fname), None) => format!("{fname}: error: {message}"),
+        _ => format!("error: {message}"),
+    };
+    tokenize_perror(interp, &formatted)?;
+    crate::builtin_modules::cli_support::sys_exit(interp, Value::int(1))
+}
+
+fn tokenize_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{
+        Parser, field, flag, is_instance, print, sys_attr, text,
+    };
+    use crate::builtin_modules::threading::support::try_catch;
+
+    let parser = Parser::new(interp, &[("prog", text("python -m tokenize"))])?;
+    parser.add(
+        interp,
+        &[],
+        &[
+            ("dest", text("filename")),
+            ("nargs", text("?")),
+            ("metavar", text("filename.py")),
+            ("help", text("the file to tokenize; defaults to stdin")),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-e", "--exact"],
+        &[
+            ("dest", text("exact")),
+            ("action", text("store_true")),
+            ("help", text("display token names using the exact type")),
+        ],
+    )?;
+    let args = parser.parse(interp, None)?;
+    let filename_val = field(interp, &args, "filename")?;
+    let exact = flag(interp, &args, "exact")?;
+
+    let mut current_filename = String::from("<stdin>");
+    let outcome = try_catch(interp, |interp| {
+        let tokens = if interp.truthy_value(&filename_val)? {
+            let fname = interp.render_value_as_str(&filename_val)?;
+            current_filename = fname;
+            let file = builtin(interp, "open", &[filename_val.clone(), text("rb")])?;
+            let read_res = (|| -> Result<Vec<Value>> {
+                let readline = interp.get_attr(&file, "readline")?;
+                let tok_fn = module_global(interp, "tokenize")?;
+                let stream = call_pos(interp, tok_fn, &[readline])?;
+                interp.collect_iterable(&stream)
+            })();
+            let _ = call_method(interp, &file, "close", &[]);
+            read_res?
+        } else {
+            current_filename = "<stdin>".to_string();
+            let stdin = sys_attr(interp, "stdin")?;
+            let readline = interp.get_attr(&stdin, "readline")?;
+            let gen_fn = module_global(interp, "generate_tokens")?;
+            let stream = call_pos(interp, gen_fn, &[readline])?;
+            interp.collect_iterable(&stream)?
+        };
+
+        let tok_name = module_global(interp, "tok_name")?;
+        for token in tokens {
+            let token_type = if exact {
+                interp.get_attr(&token, "exact_type")?
+            } else {
+                interp.get_attr(&token, "type")?
+            };
+            let start_val = interp.get_attr(&token, "start")?;
+            let start = interp.collect_iterable(&start_val)?;
+            let end_val = interp.get_attr(&token, "end")?;
+            let end = interp.collect_iterable(&end_val)?;
+            let srow = start.first().and_then(Value::as_int).unwrap_or(0);
+            let scol = start.get(1).and_then(Value::as_int).unwrap_or(0);
+            let erow = end.first().and_then(Value::as_int).unwrap_or(0);
+            let ecol = end.get(1).and_then(Value::as_int).unwrap_or(0);
+            let token_range = format!("{srow},{scol}-{erow},{ecol}:");
+            let name_val = crate::builtin_modules::operator::getitem_value(
+                interp,
+                tok_name.clone(),
+                token_type,
+            )?;
+            let name_str = interp.render_value_as_str(&name_val)?;
+            let tok_str = interp.get_attr(&token, "string")?;
+            let tok_repr = render_value_repr(interp, &tok_str)?;
+            let line = format!("{token_range:<20}{name_str:<15}{tok_repr:<15}");
+            print(interp, &[Value::string(line)])?;
+        }
+        Ok(Value::none())
+    })?;
+
+    match outcome {
+        Ok(v) => Ok(v),
+        Err(caught) => {
+            if caught.is("IndentationError") {
+                return caught.handle(interp, |interp, exc| {
+                    let exc_args = interp.get_attr(exc, "args")?;
+                    let err_args = interp.collect_iterable(&exc_args)?;
+                    let msg = err_args
+                        .first()
+                        .map(|v| interp.render_value_as_str(v))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let loc = err_args
+                        .get(1)
+                        .map(|v| interp.collect_iterable(v))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let line = loc.get(1).and_then(Value::as_int).unwrap_or(0);
+                    let col = loc.get(2).and_then(Value::as_int).unwrap_or(0);
+                    tokenize_error(interp, &msg, Some(&current_filename), Some((line, col)))
+                });
+            }
+            let token_error_cls = module_global(interp, "TokenError")?;
+            if is_instance(interp, &caught.exc, &token_error_cls)? {
+                return caught.handle(interp, |interp, exc| {
+                    let exc_args = interp.get_attr(exc, "args")?;
+                    let err_args = interp.collect_iterable(&exc_args)?;
+                    let msg = err_args
+                        .first()
+                        .map(|v| interp.render_value_as_str(v))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let loc = err_args
+                        .get(1)
+                        .map(|v| interp.collect_iterable(v))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let line = loc.first().and_then(Value::as_int).unwrap_or(0);
+                    let col = loc.get(1).and_then(Value::as_int).unwrap_or(0);
+                    tokenize_error(interp, &msg, Some(&current_filename), Some((line, col)))
+                });
+            }
+            if caught.is("SyntaxError") {
+                return caught.handle(interp, |interp, exc| {
+                    let msg = interp.render_value_as_str(exc)?;
+                    tokenize_error(interp, &msg, Some(&current_filename), None)
+                });
+            }
+            if caught.is("OSError") {
+                return caught.handle(interp, |interp, exc| {
+                    let msg = interp.render_value_as_str(exc)?;
+                    tokenize_error(interp, &msg, None, None)
+                });
+            }
+            if caught.is("KeyboardInterrupt") {
+                return caught.handle(interp, |interp, _| {
+                    print(interp, &[text("interrupted\n")])?;
+                    Ok(Value::none())
+                });
+            }
+            if caught.is("Exception") {
+                return Err(caught.handle_then_reraise(interp, |interp, exc| {
+                    let msg = interp.render_value_as_str(exc)?;
+                    tokenize_perror(interp, &format!("unexpected error: {msg}"))
+                }));
+            }
+            Err(caught.reraise())
+        }
+    }
+}
+
 pyrust_module! {
     exception TokenError;
     exception StopTokenizing;
@@ -476,6 +653,11 @@ pyrust_module! {
         let mut b = args::bind(&SIG_UNTOKENIZE, args)?;
         let iterable = b.take_or_none(0);
         untokenizer::untokenize(_interp, iterable)
+    }
+
+    fn main(args) -> Result<Value> {
+        args::bind(&SIG_MAIN, args)?;
+        tokenize_main(_interp)
     }
 
     class TokenInfo {

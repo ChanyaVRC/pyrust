@@ -63,6 +63,7 @@ const SIG_ADD_TYPE_FN: Sig = sig("add_type", &["type", "ext", "strict"], 1);
 const SIG_INIT_FN: Sig = sig("init", &["files"], 1);
 const SIG_READ_MIME_TYPES: Sig = sig("read_mime_types", &["file"], 0);
 const SIG_DEFAULT_TYPES: Sig = sig("_default_mime_types", &[], 0);
+const SIG_MAIN: Sig = sig("_main", &[], 0);
 
 /// `__all__`.
 const ALL: &[&str] = &[
@@ -848,6 +849,104 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     let _ = default_mime_types(interp, module);
 }
 
+fn main_impl(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{is_instance, print, sys_attr, sys_exit, text};
+    use crate::builtin_modules::threading::support::try_catch;
+
+    const USAGE: &str = "\
+Usage: mimetypes.py [options] type
+
+Options:
+    --help / -h       -- print this message and exit
+    --lenient / -l    -- additionally search of some common, but non-standard
+                         types.
+    --extension / -e  -- guess extension instead of type
+
+More than one type argument may be given.
+";
+
+    let usage = |interp: &mut Interpreter, code: i64, msg: Option<Value>| -> Result<Value> {
+        print(interp, &[text(USAGE)])?;
+        if let Some(m) = msg
+            && truthy(interp, &m)?
+        {
+            print(interp, &[m])?;
+        }
+        sys_exit(interp, Value::int(code))
+    };
+
+    let getopt_mod = interp.load_module("getopt")?;
+    let getopt_fn = interp.get_attr(&getopt_mod, "getopt")?;
+    let getopt_err = interp.get_attr(&getopt_mod, "error")?;
+
+    let argv_val = sys_attr(interp, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let cli_args = Value::list(argv.into_iter().skip(1).collect());
+    let longopts = Value::list(vec![text("help"), text("lenient"), text("extension")]);
+
+    let (opts, args) = match try_catch(interp, |interp| {
+        call_pos(interp, getopt_fn, &[cli_args, text("hle"), longopts])
+    })? {
+        Ok(pair) => {
+            let items = interp.collect_iterable(&pair)?;
+            let opts = items
+                .first()
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            let rest = items
+                .get(1)
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            (opts, rest)
+        }
+        Err(caught) => {
+            if is_instance(interp, &caught.exc, &getopt_err)? {
+                return caught.handle(interp, |interp, exc| usage(interp, 1, Some(exc.clone())));
+            }
+            return Err(caught.reraise());
+        }
+    };
+
+    let mut strict = 1i64;
+    let mut extension = false;
+    for pair in opts {
+        let kv = interp.collect_iterable(&pair)?;
+        let opt = kv.first().and_then(Value::as_str).unwrap_or("");
+        match opt {
+            "-h" | "--help" => return usage(interp, 0, None),
+            "-l" | "--lenient" => strict = 0,
+            "-e" | "--extension" => extension = true,
+            _ => {}
+        }
+    }
+
+    for gtype in args {
+        if extension {
+            let guess_ext_fn = global(interp, "guess_extension")?;
+            let guess = call_pos(interp, guess_ext_fn, &[gtype.clone(), Value::int(strict)])?;
+            if !truthy(interp, &guess)? {
+                print(interp, &[text("I don't know anything about type"), gtype])?;
+            } else {
+                print(interp, &[guess])?;
+            }
+        } else {
+            let guess_type_fn = global(interp, "guess_type")?;
+            let pair = call_pos(interp, guess_type_fn, &[gtype.clone(), Value::int(strict)])?;
+            let items = interp.collect_iterable(&pair)?;
+            let guess = items.first().cloned().unwrap_or_else(Value::none);
+            let encoding = items.get(1).cloned().unwrap_or_else(Value::none);
+            if !truthy(interp, &guess)? {
+                print(interp, &[text("I don't know anything about type"), gtype])?;
+            } else {
+                print(interp, &[text("type:"), guess, text("encoding:"), encoding])?;
+            }
+        }
+    }
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__doc__" => Value::string(docs::MODULE_DOC),
@@ -993,5 +1092,10 @@ pyrust_module! {
         let module = this_module(_interp)?;
         default_mime_types(_interp, &module)?;
         Ok(Value::none())
+    }
+
+    fn _main(args) -> Result<Value> {
+        let _ = bind(&SIG_MAIN, args)?;
+        main_impl(_interp)
     }
 }

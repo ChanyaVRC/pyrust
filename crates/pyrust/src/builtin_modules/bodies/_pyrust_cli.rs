@@ -21,4 +21,40 @@ pyrust_module! {
     fn http_server() -> Result<Value> {
         crate::builtin_modules::http_server::run_main(_interp)
     }
+
+    /// `python -m platform [terse | --terse] [nonaliased | --nonaliased]`.
+    fn platform() -> Result<Value> {
+        crate::builtin_modules::platform::run_main(_interp)
+    }
+
+    /// `python -m symtable [filename]`.
+    fn symtable() -> Result<Value> {
+        crate::builtin_modules::symtable::run_main(_interp)
+    }
+
+    /// `python -m modulefinder [options] script`.
+    fn modulefinder() -> Result<Value> {
+        crate::builtin_modules::modulefinder::run_main(_interp)
+    }
+
+    /// `python -m pickletools [options] [pickle_file ...]`.
+    fn pickletools() -> Result<Value> {
+        crate::builtin_modules::pickletools::run_main(_interp)
+    }
+
+    /// `python -m this`.
+    fn this() -> Result<Value> {
+        crate::builtin_modules::this::prepare_module(_interp);
+        Ok(Value::none())
+    }
+
+    /// `python -m heapq`.
+    fn heapq() -> Result<Value> {
+        crate::builtin_modules::heapq::run_main(_interp)
+    }
+
+    /// `python -m wsgiref.simple_server`.
+    fn wsgiref_simple_server() -> Result<Value> {
+        crate::builtin_modules::wsgiref_simple_server::run_main(_interp)
+    }
 }

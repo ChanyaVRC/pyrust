@@ -1263,6 +1263,10 @@ pyrust_module! {
         api::signature(_interp, args)
     }
 
+    fn _main(args) -> Result<Value> {
+        api::main(_interp, args)
+    }
+
     #[py_name = "_ParameterKind.__str__"]
     fn parameter_kind_str(args) -> Result<Value> {
         api::kind_str(_interp, args)

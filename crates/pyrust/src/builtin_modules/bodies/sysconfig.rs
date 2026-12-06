@@ -80,6 +80,8 @@ const SIG_EXTEND_DICT: Sig = sig("_extend_dict", &["target_dict", "other_dict"],
 const SIG_EXPAND_VARS: Sig = sig("_expand_vars", &["scheme", "vars"], 0);
 const SIG_INIT_VARS: Sig = sig("_init_non_posix", &["vars"], 0);
 const SIG_INIT_POSIX: Sig = sig("_init_posix", &["vars"], 0);
+const SIG_PRINT_DICT: Sig = sig("_print_dict", &["title", "data"], 0);
+const SIG_MAIN: Sig = sig("_main", &[], 0);
 
 /// `__all__`.
 const ALL: &[&str] = &[
@@ -1491,6 +1493,68 @@ pyrust_module! {
     fn _init_config_vars(args) -> Result<Value> {
         bind(&SIG_NOARGS_INIT, args)?;
         init_config_vars(_interp)?;
+        Ok(Value::none())
+    }
+
+    fn _print_dict(args) -> Result<Value> {
+        use crate::builtin_modules::cli_support::print;
+
+        let mut b = bind(&SIG_PRINT_DICT, args)?;
+        let title = b.take_or_none(0);
+        let data = b.take_or_none(1);
+        let items_fn = _interp.get_attr(&data, "items")?;
+        let items = _interp.call_function_expanded(items_fn, &[])?;
+        let sorted = call_builtin(_interp, "sorted", &[items])?;
+        let pairs = _interp.collect_iterable(&sorted)?;
+        let title_str = display(_interp, &title)?;
+        for (index, pair) in pairs.into_iter().enumerate() {
+            if index == 0 {
+                print(_interp, &[Value::string(format!("{title_str}: "))])?;
+            }
+            let kv = _interp.collect_iterable(&pair)?;
+            let key = kv.first().cloned().unwrap_or_else(Value::none);
+            let value = kv.get(1).cloned().unwrap_or_else(Value::none);
+            let k_str = display(_interp, &key)?;
+            let v_str = display(_interp, &value)?;
+            print(_interp, &[Value::string(format!("\t{k_str} = \"{v_str}\""))])?;
+        }
+        Ok(Value::none())
+    }
+
+    fn _main(args) -> Result<Value> {
+        use crate::builtin_modules::cli_support::print;
+
+        bind(&SIG_MAIN, args)?;
+        let argv = sys_attr(_interp, "argv")?;
+        if contains(_interp, &argv, Value::string("--generate-posix-vars"))? {
+            if let Ok(gen_fn) = global(_interp, "_generate_posix_vars") {
+                _interp.call_function_expanded(gen_fn, &[])?;
+            }
+            return Ok(Value::none());
+        }
+        let plat_val = call_global(_interp, "get_platform", &[])?;
+        let platform = display(_interp, &plat_val)?;
+        let ver_val = call_global(_interp, "get_python_version", &[])?;
+        let py_ver = display(_interp, &ver_val)?;
+        let scheme_val = call_global(_interp, "get_default_scheme", &[])?;
+        let scheme = display(_interp, &scheme_val)?;
+        print(_interp, &[Value::string(format!("Platform: \"{platform}\""))])?;
+        print(
+            _interp,
+            &[Value::string(format!("Python version: \"{py_ver}\""))],
+        )?;
+        print(
+            _interp,
+            &[Value::string(format!(
+                "Current installation scheme: \"{scheme}\""
+            ))],
+        )?;
+        print(_interp, &[])?;
+        let paths = call_global(_interp, "get_paths", &[])?;
+        call_global(_interp, "_print_dict", &[Value::string("Paths"), paths])?;
+        print(_interp, &[])?;
+        let vars = call_global(_interp, "get_config_vars", &[])?;
+        call_global(_interp, "_print_dict", &[Value::string("Variables"), vars])?;
         Ok(Value::none())
     }
 }

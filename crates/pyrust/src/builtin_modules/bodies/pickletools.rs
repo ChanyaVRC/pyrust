@@ -1253,6 +1253,191 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     m.insert_attr("code2op".to_string(), Value::dict(code2op_dict));
 }
 
+/// `python -m pickletools [options] [pickle_file ...]`, run by the private
+/// `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::{call, call_kw, method};
+    use crate::builtin_modules::cli_support::{Parser, field, flag, str_of, sys_attr, text};
+
+    let builtins = interp.load_module("builtins")?;
+    let int_type = interp.get_attr(&builtins, "int")?;
+
+    let parser = Parser::new(
+        interp,
+        &[("description", text("disassemble one or more pickle files"))],
+    )?;
+    parser.add(
+        interp,
+        &["pickle_file"],
+        &[("nargs", text("*")), ("help", text("the pickle file"))],
+    )?;
+    parser.add(
+        interp,
+        &["-o", "--output"],
+        &[("help", text("the file where the output should be written"))],
+    )?;
+    parser.add(
+        interp,
+        &["-m", "--memo"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("preserve memo between disassemblies")),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-l", "--indentlevel"],
+        &[
+            ("default", Value::int(4)),
+            ("type", int_type),
+            (
+                "help",
+                text("the number of blanks by which to indent a new MARK level"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-a", "--annotate"],
+        &[
+            ("action", text("store_true")),
+            (
+                "help",
+                text("annotate each line with a short opcode description"),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-p", "--preamble"],
+        &[
+            ("default", text("==> {name} <==")),
+            (
+                "help",
+                text(
+                    "if more than one pickle file is specified, print this before \
+                     each disassembly",
+                ),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-t", "--test"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("run self-test suite")),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-v"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("run verbosely; only affects self-test run")),
+        ],
+    )?;
+
+    let args = parser.parse(interp, None)?;
+    let pickletools_mod = interp.load_module("pickletools")?;
+
+    if flag(interp, &args, "test")? {
+        let test_fn = interp.get_attr(&pickletools_mod, "_test")?;
+        call(interp, test_fn, &[])?;
+        return Ok(Value::none());
+    }
+
+    let pf_val = field(interp, &args, "pickle_file")?;
+    let pickle_files = interp.collect_iterable(&pf_val)?;
+    if pickle_files.is_empty() {
+        parser.print_help(interp)?;
+        return Ok(Value::none());
+    }
+
+    let annotate = if flag(interp, &args, "annotate")? {
+        Value::int(30)
+    } else {
+        Value::int(0)
+    };
+    let memo = if flag(interp, &args, "memo")? {
+        Value::dict(PyDict::default())
+    } else {
+        Value::none()
+    };
+    let indentlevel = field(interp, &args, "indentlevel")?;
+    let preamble_tpl = field(interp, &args, "preamble")?;
+    let output_arg = field(interp, &args, "output")?;
+    let stdout = sys_attr(interp, "stdout")?;
+    let (output, close_output) = if output_arg.is_none() {
+        (stdout, false)
+    } else {
+        let f = call(
+            interp,
+            Value::builtin_function("open"),
+            &[output_arg, text("w")],
+        )?;
+        (f, true)
+    };
+
+    let dis_fn = interp.get_attr(&pickletools_mod, "dis")?;
+    let multi = pickle_files.len() > 1;
+
+    let run_res: Result<()> = (|| {
+        for arg in pickle_files {
+            let arg_s = str_of(interp, &arg)?;
+            if multi {
+                let name = if arg_s == "-" {
+                    text("<stdin>")
+                } else {
+                    arg.clone()
+                };
+                let fmt_fn = interp.get_attr(&preamble_tpl, "format")?;
+                let preamble_val = call_kw(interp, fmt_fn, &[], &[("name", name)])?;
+                let mut preamble = str_of(interp, &preamble_val)?;
+                preamble.push('\n');
+                method(interp, &output, "write", &[Value::string(preamble)])?;
+            }
+            if arg_s == "-" {
+                let stdin = sys_attr(interp, "stdin")?;
+                let buffer = interp.get_attr(&stdin, "buffer")?;
+                call(
+                    interp,
+                    dis_fn.clone(),
+                    &[
+                        buffer,
+                        output.clone(),
+                        memo.clone(),
+                        indentlevel.clone(),
+                        annotate.clone(),
+                    ],
+                )?;
+            } else {
+                let f = call(interp, Value::builtin_function("open"), &[arg, text("rb")])?;
+                let dis_res = call(
+                    interp,
+                    dis_fn.clone(),
+                    &[
+                        f.clone(),
+                        output.clone(),
+                        memo.clone(),
+                        indentlevel.clone(),
+                        annotate.clone(),
+                    ],
+                );
+                let _ = method(interp, &f, "close", &[]);
+                dis_res?;
+            }
+        }
+        Ok(())
+    })();
+
+    if close_output {
+        let _ = method(interp, &output, "close", &[]);
+    }
+    run_res?;
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -1664,6 +1849,14 @@ pyrust_module! {
 
     fn genops(pickle: PyValueRef<'_>) -> Result<Value> {
         make_genops_iter(_interp, pickle.0)
+    }
+
+    fn _test() -> Result<Value> {
+        use crate::builtin_modules::bz2::support::method;
+
+        let doctest = _interp.load_module("doctest")?;
+        let pt = _interp.load_module("pickletools")?;
+        method(_interp, &doctest, "testmod", &[pt])
     }
 
     fn dis(

@@ -130,6 +130,82 @@ fn format_table_repr(raw: &RawSymTable, filename: &str) -> String {
     }
 }
 
+/// `python -m symtable [filename]`, run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::{call, method};
+    use crate::builtin_modules::cli_support::{print, str_of, sys_attr, text};
+
+    const BUILTIN_SELF_SRC: &str = "\
+import _symtable
+from _symtable import (USE, DEF_GLOBAL, DEF_NONLOCAL, DEF_LOCAL, DEF_PARAM,
+    DEF_IMPORT, DEF_BOUND, DEF_ANNOT, SCOPE_OFF, SCOPE_MASK, FREE, LOCAL,
+    GLOBAL_IMPLICIT, GLOBAL_EXPLICIT, CELL)
+def symtable(code, filename, compile_type): pass
+class SymbolTableFactory: pass
+class SymbolTable: pass
+class Function(SymbolTable): pass
+class Class(SymbolTable): pass
+class Symbol: pass
+";
+
+    let argv_val = sys_attr(interp, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let os_path = interp.load_module("os.path")?;
+
+    let (src_val, fname_val) = if argv.len() > 1 {
+        let target = argv[1].clone();
+        let file = call(
+            interp,
+            Value::builtin_function("open"),
+            std::slice::from_ref(&target),
+        )?;
+        let read_res = method(interp, &file, "read", &[]);
+        let _ = method(interp, &file, "close", &[]);
+        let src = read_res?;
+        let split_pair = method(interp, &os_path, "split", &[target])?;
+        let parts = interp.collect_iterable(&split_pair)?;
+        let fname = parts.get(1).cloned().unwrap_or_else(|| text("symtable.py"));
+        (src, fname)
+    } else {
+        let argv0 = argv.first().cloned().unwrap_or_else(|| text("symtable.py"));
+        let exists = method(interp, &os_path, "exists", std::slice::from_ref(&argv0))?;
+        if interp.truthy_value(&exists)? {
+            let file = call(
+                interp,
+                Value::builtin_function("open"),
+                std::slice::from_ref(&argv0),
+            )?;
+            let read_res = method(interp, &file, "read", &[]);
+            let _ = method(interp, &file, "close", &[]);
+            let src = read_res?;
+            let split_pair = method(interp, &os_path, "split", &[argv0])?;
+            let parts = interp.collect_iterable(&split_pair)?;
+            let fname = parts.get(1).cloned().unwrap_or_else(|| text("symtable.py"));
+            (src, fname)
+        } else {
+            let fname_s = str_of(interp, &argv0)?;
+            let leaf = std::path::Path::new(&fname_s)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "symtable.py".to_string());
+            (text(BUILTIN_SELF_SRC), Value::string(leaf))
+        }
+    };
+
+    let symtable_mod = interp.load_module("symtable")?;
+    let symtable_fn = interp.get_attr(&symtable_mod, "symtable")?;
+    let table = call(interp, symtable_fn, &[src_val, fname_val, text("exec")])?;
+    let idents_val = method(interp, &table, "get_identifiers", &[])?;
+    let idents = interp.collect_iterable(&idents_val)?;
+    for ident in idents {
+        let info = method(interp, &table, "lookup", &[ident])?;
+        let is_local = method(interp, &info, "is_local", &[])?;
+        let is_namespace = method(interp, &info, "is_namespace", &[])?;
+        print(interp, &[info, is_local, is_namespace])?;
+    }
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![

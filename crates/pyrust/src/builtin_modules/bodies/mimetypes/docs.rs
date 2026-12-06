@@ -44,6 +44,7 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
             "\n        Load the MIME types database from Windows registry.\n\n        If strict is true, information will be added to\n        list of standard types, else to the list of non-standard\n        types.\n        "
         }
         "mimetypes.MimeTypes._read_windows_registry" => return Some(None),
+        "mimetypes._main" => return Some(None),
         _ => return None,
     };
     Some(Some(doc))

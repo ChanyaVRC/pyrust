@@ -2372,6 +2372,31 @@ fn uname_fields_tuple() -> Value {
     Value::tuple(UNAME_FIELDS.iter().map(|field| s(field)).collect())
 }
 
+/// `python -m platform [terse | --terse] [nonaliased | --nonaliased]`,
+/// run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{print, sys_attr, sys_exit};
+
+    let argv = sys_attr(interp, "argv")?;
+    let has_terse = interp.eval_in(argv.clone(), s("terse"))?;
+    let has_flag_terse = interp.eval_in(argv.clone(), s("--terse"))?;
+    let terse = interp.truthy_value(&has_terse)? || interp.truthy_value(&has_flag_terse)?;
+
+    let has_nonaliased = interp.eval_in(argv.clone(), s("nonaliased"))?;
+    let has_flag_nonaliased = interp.eval_in(argv, s("--nonaliased"))?;
+    let aliased =
+        !interp.truthy_value(&has_nonaliased)? && !interp.truthy_value(&has_flag_nonaliased)?;
+
+    let plat_fn = global(interp, "platform")?;
+    let out = call(
+        interp,
+        &plat_fn,
+        &[Value::bool_(aliased), Value::bool_(terse)],
+    )?;
+    print(interp, &[out])?;
+    sys_exit(interp, Value::int(0))
+}
+
 pyrust_module! {
     constants {
         "__doc__" => s(MODULE_DOC),

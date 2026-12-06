@@ -124,6 +124,73 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+/// `python -m wsgiref.simple_server`, run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{print, text};
+    use crate::builtin_modules::threading::support::try_catch;
+
+    let ss_mod = interp.load_module("wsgiref.simple_server")?;
+    let make_server_fn = interp.get_attr(&ss_mod, "make_server")?;
+    let demo_app_fn = interp.get_attr(&ss_mod, "demo_app")?;
+    let server = call_pos(
+        interp,
+        make_server_fn,
+        &[text(""), Value::int(8000), demo_app_fn],
+    )?;
+    let exit_fn = interp.get_attr(&server, "__exit__")?;
+    let httpd = call_method(interp, &server, "__enter__", &[])?;
+
+    let outcome = try_catch(interp, |interp| {
+        let sock = interp.get_attr(&httpd, "socket")?;
+        let sa = call_method(interp, &sock, "getsockname", &[])?;
+        let parts = interp.collect_iterable(&sa)?;
+        let host = parts.first().cloned().unwrap_or_else(Value::none);
+        let port = parts.get(1).cloned().unwrap_or_else(Value::none);
+        print(
+            interp,
+            &[
+                text("Serving HTTP on"),
+                host,
+                text("port"),
+                port,
+                text("..."),
+            ],
+        )?;
+        let wb_mod = interp.load_module("webbrowser")?;
+        let wb_open = interp.get_attr(&wb_mod, "open")?;
+        call_pos(interp, wb_open, &[text("http://localhost:8000/xyz?abc")])?;
+        call_method(interp, &httpd, "handle_request", &[])?;
+        Ok(())
+    })?;
+
+    match outcome {
+        Ok(()) => {
+            call_pos(
+                interp,
+                exit_fn,
+                &[Value::none(), Value::none(), Value::none()],
+            )?;
+            Ok(Value::none())
+        }
+        Err(caught) => {
+            let exc_val = caught.exc.clone();
+            let exc_type = match exc_val.kind() {
+                ValueKind::PyInstance(inst) => Value::py_class(Rc::clone(&inst.borrow().class)),
+                _ => Value::none(),
+            };
+            let exc_tb = interp
+                .get_attr(&exc_val, "__traceback__")
+                .unwrap_or_else(|_| Value::none());
+            let suppressed = call_pos(interp, exit_fn, &[exc_type, exc_val, exc_tb])?;
+            if interp.truthy_value(&suppressed)? {
+                Ok(Value::none())
+            } else {
+                Err(caught.reraise())
+            }
+        }
+    }
+}
+
 pyrust_module! {
     constants {
         "__version__" => Value::string(WSGI_SIMPLE_VERSION),

@@ -663,6 +663,163 @@ fn compute_missing_maybe(
     Ok((missing, maybe))
 }
 
+fn modulefinder_test(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::{call, method};
+    use crate::builtin_modules::cli_support::{is_instance, print, str_of, sys_attr, text};
+    use crate::builtin_modules::threading::support::try_catch;
+    use crate::interpreter::render_value_repr;
+
+    let getopt_mod = interp.load_module("getopt")?;
+    let getopt_fn = interp.get_attr(&getopt_mod, "getopt")?;
+    let getopt_err = interp.get_attr(&getopt_mod, "error")?;
+
+    let argv_val = sys_attr(interp, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let cli_args = Value::list(argv.into_iter().skip(1).collect());
+
+    let (opts, args) = match try_catch(interp, |interp| {
+        call(interp, getopt_fn, &[cli_args, text("dmp:qx:")])
+    })? {
+        Ok(pair) => {
+            let items = interp.collect_iterable(&pair)?;
+            let opts = items
+                .first()
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            let rest = items
+                .get(1)
+                .map(|v| interp.collect_iterable(v))
+                .transpose()?
+                .unwrap_or_default();
+            (opts, rest)
+        }
+        Err(caught) => {
+            if is_instance(interp, &caught.exc, &getopt_err)? {
+                return caught.handle(interp, |interp, exc| {
+                    print(interp, std::slice::from_ref(exc))?;
+                    Ok(Value::none())
+                });
+            }
+            return Err(caught.reraise());
+        }
+    };
+
+    let os_mod = interp.load_module("os")?;
+    let pathsep_val = interp.get_attr(&os_mod, "pathsep")?;
+    let pathsep = str_of(interp, &pathsep_val)?;
+
+    let mut debug: i64 = 1;
+    let mut domods = false;
+    let mut addpath: Vec<Value> = Vec::new();
+    let mut exclude: Vec<Value> = Vec::new();
+
+    for pair in opts {
+        let kv = interp.collect_iterable(&pair)?;
+        let opt = kv.first().and_then(Value::as_str).unwrap_or("");
+        let arg = kv.get(1).cloned().unwrap_or_else(|| text(""));
+        match opt {
+            "-d" => debug += 1,
+            "-m" => domods = true,
+            "-p" => {
+                let a_str = str_of(interp, &arg)?;
+                for part in a_str.split(&pathsep) {
+                    addpath.push(Value::string(part));
+                }
+            }
+            "-q" => debug = 0,
+            "-x" => exclude.push(arg),
+            _ => {}
+        }
+    }
+
+    let script = args.first().cloned().unwrap_or_else(|| text("hello.py"));
+
+    let sys_path_val = sys_attr(interp, "path")?;
+    let mut path = interp.collect_iterable(&sys_path_val)?;
+    let os_path = interp.load_module("os.path")?;
+    let script_dir = method(interp, &os_path, "dirname", std::slice::from_ref(&script))?;
+    if path.is_empty() {
+        path.push(script_dir);
+    } else {
+        path[0] = script_dir;
+    }
+    let mut full_path = addpath;
+    full_path.extend(path);
+
+    if debug > 1 {
+        print(interp, &[text("path:")])?;
+        for item in &full_path {
+            let r = render_value_repr(interp, item)?;
+            print(interp, &[text("   "), Value::string(r)])?;
+        }
+    }
+
+    let mf_mod = interp.load_module("modulefinder")?;
+    let mf_cls = interp.get_attr(&mf_mod, "ModuleFinder")?;
+    let mf = call(
+        interp,
+        mf_cls,
+        &[
+            Value::list(full_path),
+            Value::int(debug),
+            Value::list(exclude),
+        ],
+    )?;
+
+    for arg in args.into_iter().skip(1) {
+        let arg_s = str_of(interp, &arg)?;
+        if arg_s == "-m" {
+            domods = true;
+            continue;
+        }
+        if domods {
+            if let Some(stripped) = arg_s.strip_suffix(".*") {
+                method(
+                    interp,
+                    &mf,
+                    "import_hook",
+                    &[
+                        Value::string(stripped),
+                        Value::none(),
+                        Value::list(vec![text("*")]),
+                    ],
+                )?;
+            } else {
+                method(interp, &mf, "import_hook", &[arg])?;
+            }
+        } else {
+            method(interp, &mf, "load_file", &[arg])?;
+        }
+    }
+    method(interp, &mf, "run_script", &[script])?;
+    method(interp, &mf, "report", &[])?;
+    Ok(mf)
+}
+
+/// `python -m modulefinder [options] script`, run by the private `_pyrust_cli`
+/// module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::call;
+    use crate::builtin_modules::cli_support::{print, text};
+    use crate::builtin_modules::threading::support::try_catch;
+
+    let mf_mod = interp.load_module("modulefinder")?;
+    let test_fn = interp.get_attr(&mf_mod, "test")?;
+    match try_catch(interp, |interp| call(interp, test_fn, &[]))? {
+        Ok(_) => Ok(Value::none()),
+        Err(caught) => {
+            if caught.is("KeyboardInterrupt") {
+                return caught.handle(interp, |interp, _| {
+                    print(interp, &[text("\n[interrupted]")])?;
+                    Ok(Value::none())
+                });
+            }
+            Err(caught.reraise())
+        }
+    }
+}
+
 pyrust_module! {
     constants {
         "packagePathMap" => Value::dict(PyDict::default()),
@@ -690,6 +847,10 @@ pyrust_module! {
         let map = _interp.get_attr(&m, "replacePackageMap")?;
         map.dict_insert(PyKey::str_from(&oldname.0), Value::string(&newname.0))?;
         Ok(Value::none())
+    }
+
+    fn test() -> Result<Value> {
+        modulefinder_test(_interp)
     }
 
     class Module {
