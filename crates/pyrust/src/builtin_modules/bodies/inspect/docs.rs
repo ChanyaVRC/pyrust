@@ -725,6 +725,7 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
         "_shadowed_dict_from_mro_tuple" => None,
         "_static_getmro" => None,
         "_get_dunder_dict_of_class" => None,
+        "_main" => Some(" Logic for inspecting an object given at command line "),
         _ => return None,
     })
 }
@@ -867,6 +868,7 @@ pub(super) fn text_signature(name: &str) -> Option<&'static str> {
         "signature" => {
             r#"(obj, *, follow_wrapped=True, globals=None, locals=None, eval_str=False)"#
         }
+        "_main" => r#"()"#,
         _ => return None,
     })
 }

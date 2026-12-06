@@ -423,8 +423,50 @@ fn run_native_cli_entrypoint(
             Ok(())
         }
         "gzip" | "base64" | "zipfile.__main__" | "tarfile" | "ast" | "py_compile" | "quopri"
-        | "tabnanny" | "zipapp" | "cProfile" | "profile" | "trace" | "pdb" => {
+        | "tabnanny" | "zipapp" | "cProfile" | "profile" | "trace" | "pdb" | "uuid"
+        | "tokenize" | "webbrowser" => {
             method(interp, native_mod, "main", &[])?;
+            Ok(())
+        }
+        "inspect" | "sysconfig" | "mimetypes" | "pyclbr" => {
+            method(interp, native_mod, "_main", &[])?;
+            Ok(())
+        }
+        "platform" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "platform", &[])?;
+            Ok(())
+        }
+        "symtable" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "symtable", &[])?;
+            Ok(())
+        }
+        "modulefinder" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "modulefinder", &[])?;
+            Ok(())
+        }
+        "pickletools" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "pickletools", &[])?;
+            Ok(())
+        }
+        "encodings.rot_13" => {
+            let sys = interp.load_module("sys")?;
+            let stdin = attr(interp, &sys, "stdin")?;
+            let stdout = attr(interp, &sys, "stdout")?;
+            method(interp, native_mod, "rot13", &[stdin, stdout])?;
+            Ok(())
+        }
+        "heapq" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "heapq", &[])?;
+            Ok(())
+        }
+        "wsgiref.simple_server" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "wsgiref_simple_server", &[])?;
             Ok(())
         }
         "compileall" => {
@@ -490,8 +532,12 @@ pub(crate) fn exec_native_module_code(
 
     let backing = backing_module_name(module_name);
     let guard = ModuleStateGuard::prepare(interp, backing, globals)?;
+    let already_loaded = !guard.should_restore;
     let outcome = (|| -> Result<()> {
         let native_mod = interp.load_module(backing)?;
+        if module_name == "this" && already_loaded {
+            crate::builtin_modules::this::prepare_module(interp);
+        }
         if let Some(ns) = target_ns {
             populate_namespace(interp, module_name, &native_mod, ns)?;
         }

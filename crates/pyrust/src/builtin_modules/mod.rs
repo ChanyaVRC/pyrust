@@ -540,6 +540,7 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| codeop::native_doc(registry_key))
         .or_else(|| code::native_doc(registry_key))
         .or_else(|| sysconfig::native_doc(registry_key))
+        .or_else(|| heapq::native_doc(registry_key))
         .or_else(|| pprint::native_doc(registry_key))
         .or_else(|| html_parser::native_doc(registry_key))
         .or_else(|| _markupbase::native_doc(registry_key))

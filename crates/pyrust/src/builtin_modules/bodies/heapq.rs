@@ -955,6 +955,37 @@ fn optional_or(value: &Option<Value>, default: Value) -> Value {
     value.clone().unwrap_or(default)
 }
 
+const MERGE_DOC: &str = "Merge multiple sorted inputs into a single sorted output.\n\n    \
+Similar to sorted(itertools.chain(*iterables)) but returns a generator,\n    \
+does not pull the data into memory all at once, and assumes that each of\n    \
+the input streams is already sorted (smallest to largest).\n\n    \
+>>> list(merge([1,3,5,7], [0,2,4,8], [5,10,15,20], [], [25]))\n    \
+[0, 1, 2, 3, 4, 5, 5, 7, 8, 10, 15, 20, 25]\n\n    \
+If *key* is not None, applies a key function to each element to determine\n    \
+its sort order.\n\n    \
+>>> list(merge(['dog', 'horse'], ['cat', 'fish', 'kangaroo'], key=len))\n    \
+['dog', 'cat', 'fish', 'horse', 'kangaroo']\n\n    ";
+
+/// Docstrings for `heapq` callables used by `doctest.testmod(heapq)`.
+pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    match registry_key {
+        "heapq.merge" => Some(Some(MERGE_DOC)),
+        _ => None,
+    }
+}
+
+/// `python -m heapq`, run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::method;
+    use crate::builtin_modules::cli_support::print;
+
+    let doctest = interp.load_module("doctest")?;
+    let heapq_mod = interp.load_module("heapq")?;
+    let res = method(interp, &doctest, "testmod", &[heapq_mod])?;
+    print(interp, &[res])?;
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__doc__" => Value::string(HEAPQ_DOC),

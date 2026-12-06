@@ -77,6 +77,8 @@ const PARSE_CONFIG_H_DOC: &str = r##"Parse a config.h-style file.
     used instead of a new dictionary.
     "##;
 
+const MAIN_DOC: &str = r##"Display all information sysconfig detains."##;
+
 /// The docstring of a native `sysconfig` callable, by registry name.
 pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
     let doc = match registry_key {
@@ -93,7 +95,9 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
         "sysconfig.get_platform" => GET_PLATFORM_DOC,
         "sysconfig.get_scheme_names" => GET_SCHEME_NAMES_DOC,
         "sysconfig.parse_config_h" => PARSE_CONFIG_H_DOC,
+        "sysconfig._main" => MAIN_DOC,
         // Functions the Python source leaves without a docstring.
+        "sysconfig._print_dict" => return Some(None),
         "sysconfig._expand_vars" => return Some(None),
         "sysconfig._extend_dict" => return Some(None),
         "sysconfig._get_preferred_schemes" => return Some(None),

@@ -32,6 +32,17 @@ fn lookup_codec_info(interp: &mut Interpreter, canonical_name: &str) -> Result<V
     call_positional(interp, lookup_fn, &[Value::string(canonical_name)])
 }
 
+fn rot13_filter(interp: &mut Interpreter, infile: &Value, outfile: &Value) -> Result<Value> {
+    let read_fn = interp.get_attr(infile, "read")?;
+    let data = call_positional(interp, read_fn, &[])?;
+    let codecs_mod = interp.load_module("codecs")?;
+    let encode_fn = interp.get_attr(&codecs_mod, "encode")?;
+    let encoded = call_positional(interp, encode_fn, &[data, Value::string("rot-13")])?;
+    let write_fn = interp.get_attr(outfile, "write")?;
+    call_positional(interp, write_fn, &[encoded])?;
+    Ok(Value::none())
+}
+
 fn populate_codec_submodule(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
@@ -71,7 +82,7 @@ fn populate_codec_submodule(
 macro_rules! define_encoding_codec_submodules {
     (
         $(
-            $mod_ident:ident => ($py_name:literal, $canonical:literal)
+            $mod_ident:ident => ($py_name:literal, $canonical:literal) $( with $extra_fn:ident => $extra_impl:ident )?
         ),* $(,)?
     ) => {
         $(
@@ -115,6 +126,12 @@ macro_rules! define_encoding_codec_submodules {
                     fn getregentry() -> Result<Value> {
                         lookup_codec_info(_interp, CANONICAL_NAME)
                     }
+
+                    $(
+                        fn $extra_fn(infile: PyValueRef<'_>, outfile: PyValueRef<'_>) -> Result<Value> {
+                            $extra_impl(_interp, infile.0, outfile.0)
+                        }
+                    )?
                 }
             }
         )*
@@ -255,7 +272,7 @@ define_encoding_codec_submodules! {
     encodings_utf_7 => ("encodings.utf_7", "utf-7"),
     encodings_hex_codec => ("encodings.hex_codec", "hex"),
     encodings_base64_codec => ("encodings.base64_codec", "base64"),
-    encodings_rot_13 => ("encodings.rot_13", "rot-13"),
+    encodings_rot_13 => ("encodings.rot_13", "rot-13") with rot13 => rot13_filter,
     encodings_zlib_codec => ("encodings.zlib_codec", "zlib"),
     encodings_bz2_codec => ("encodings.bz2_codec", "bz2"),
     encodings_quopri_codec => ("encodings.quopri_codec", "quopri"),

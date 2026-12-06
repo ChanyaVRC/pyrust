@@ -354,6 +354,114 @@ fn extract_extra_path(
     }
 }
 
+fn pyclbr_lineno(interp: &mut Interpreter, obj: &Value) -> i64 {
+    interp
+        .get_attr(obj, "lineno")
+        .ok()
+        .and_then(|v| v.as_int())
+        .unwrap_or(0)
+}
+
+fn pyclbr_sorted_values_desc(interp: &mut Interpreter, mapping: &Value) -> Result<Vec<Value>> {
+    use crate::builtin_modules::bz2::support::method;
+
+    let values_iter = method(interp, mapping, "values", &[])?;
+    let mut vals = interp.collect_iterable(&values_iter)?;
+    let mut keyed: Vec<(i64, usize, Value)> = vals
+        .drain(..)
+        .enumerate()
+        .map(|(idx, v)| (pyclbr_lineno(interp, &v), idx, v))
+        .collect();
+    // Reverse stable sort by lineno (matching Python's `sorted(..., key=lineno_key, reverse=True)`).
+    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(keyed.into_iter().map(|(_, _, v)| v).collect())
+}
+
+fn pyclbr_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::{call, method};
+    use crate::builtin_modules::cli_support::{is_instance, print, str_of, sys_attr, text};
+
+    let pyclbr_mod = interp.load_module("pyclbr")?;
+    let argv_val = sys_attr(interp, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let mod_val = if argv.len() > 1 {
+        argv[1].clone()
+    } else {
+        interp
+            .get_attr(&pyclbr_mod, "__file__")
+            .unwrap_or_else(|_| text("pyclbr"))
+    };
+
+    let os_path = interp.load_module("os.path")?;
+    let exists = method(interp, &os_path, "exists", std::slice::from_ref(&mod_val))?;
+    let (mod_arg, path_arg) = if interp.truthy_value(&exists)? {
+        let dir = method(interp, &os_path, "dirname", std::slice::from_ref(&mod_val))?;
+        let base_val = method(interp, &os_path, "basename", &[mod_val])?;
+        let mut base = str_of(interp, &base_val)?;
+        if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".py") {
+            base.truncate(base.len() - 3);
+        }
+        (Value::string(base), Value::list(vec![dir]))
+    } else {
+        (mod_val, Value::list(Vec::new()))
+    };
+
+    let readmodule_ex_fn = interp.get_attr(&pyclbr_mod, "readmodule_ex")?;
+    let tree = call(interp, readmodule_ex_fn, &[mod_arg, path_arg])?;
+
+    let builtins = interp.load_module("builtins")?;
+    let list_cls = interp.get_attr(&builtins, "list")?;
+    let class_cls = interp.get_attr(&pyclbr_mod, "Class")?;
+    let func_cls = interp.get_attr(&pyclbr_mod, "Function")?;
+
+    let mut objs = pyclbr_sorted_values_desc(interp, &tree)?;
+    const INDENT_LEVEL: i64 = 2;
+
+    while let Some(obj) = objs.pop() {
+        if is_instance(interp, &obj, &list_cls)? {
+            continue;
+        }
+        let indent = match interp.get_attr(&obj, "indent") {
+            Ok(v) => v.as_int().unwrap_or(0),
+            Err(_) => {
+                interp.assign_attr(obj.clone(), "indent", Value::int(0))?;
+                0
+            }
+        };
+
+        let is_cls = is_instance(interp, &obj, &class_cls)?;
+        let is_fn = is_instance(interp, &obj, &func_cls)?;
+
+        if (is_cls || is_fn)
+            && let Ok(children) = interp.get_attr(&obj, "children")
+        {
+            let new_objs = pyclbr_sorted_values_desc(interp, &children)?;
+            for ob in &new_objs {
+                interp.assign_attr(ob.clone(), "indent", Value::int(indent + INDENT_LEVEL))?;
+            }
+            objs.extend(new_objs);
+        }
+
+        let pad = " ".repeat(indent.max(0) as usize);
+        if is_cls {
+            let name_val = interp.get_attr(&obj, "name")?;
+            let name = str_of(interp, &name_val)?;
+            let sup_val = interp.get_attr(&obj, "super")?;
+            let sup = str_of(interp, &sup_val)?;
+            let lineno_val = interp.get_attr(&obj, "lineno")?;
+            let lineno = str_of(interp, &lineno_val)?;
+            print(interp, &[Value::string(format!("{pad}class {name} {sup} {lineno}"))])?;
+        } else if is_fn {
+            let name_val = interp.get_attr(&obj, "name")?;
+            let name = str_of(interp, &name_val)?;
+            let lineno_val = interp.get_attr(&obj, "lineno")?;
+            let lineno = str_of(interp, &lineno_val)?;
+            print(interp, &[Value::string(format!("{pad}def {name} {lineno}"))])?;
+        }
+    }
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -497,5 +605,10 @@ pyrust_module! {
             }
         }
         Ok(filtered)
+    }
+
+    /// Print module output (default this file) for quick visual check.
+    fn _main() -> Result<Value> {
+        pyclbr_main(_interp)
     }
 }

@@ -57,6 +57,11 @@ impl Parser {
     pub(crate) fn error(&self, interp: &mut Interpreter, message: &str) -> Result<Value> {
         method(interp, &self.0, "error", &[Value::string(message)])
     }
+
+    /// `parser.print_help()`.
+    pub(crate) fn print_help(&self, interp: &mut Interpreter) -> Result<Value> {
+        method(interp, &self.0, "print_help", &[])
+    }
 }
 
 /// `string`, as the `str` value of a keyword/positional argument.
@@ -84,6 +89,16 @@ pub(crate) fn sys_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
 /// `print(*values)`.
 pub(crate) fn print(interp: &mut Interpreter, values: &[Value]) -> Result<Value> {
     call(interp, Value::builtin_function("print"), values)
+}
+
+/// `print(*values, file=file)`.
+pub(crate) fn print_file(interp: &mut Interpreter, values: &[Value], file: Value) -> Result<Value> {
+    call_kw(
+        interp,
+        Value::builtin_function("print"),
+        values,
+        &[("file", file)],
+    )
 }
 
 /// `isinstance(obj, cls)`.

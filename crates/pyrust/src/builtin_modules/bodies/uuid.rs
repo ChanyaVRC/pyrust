@@ -23,7 +23,6 @@
 //    CPython's own fallback when no getter succeeds (RFC 4122 section 4.5).
 //  - There is no `uuid_generate_time_safe` binding, so `uuid1()` always
 //    takes the pure-Python timestamp path and `is_safe` stays `unknown`.
-//  - The `python -m uuid` command line entry point (`main`) is not ported.
 //
 // Reference: <https://docs.python.org/3/library/uuid.html>
 
@@ -504,6 +503,13 @@ const UUID5: Sig = Sig {
     kwonly: &[],
     var_kw: false,
 };
+const MAIN: Sig = Sig {
+    qualname: "main",
+    params: &[],
+    defaults: 0,
+    kwonly: &[],
+    var_kw: false,
+};
 const GETNODE: Sig = Sig {
     qualname: "getnode",
     params: &[],
@@ -668,6 +674,101 @@ fn uuid1_impl(
     make_uuid(apply_version(fields_to_int(&fields)?, 1))
 }
 
+fn main_impl(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::cli_support::{Parser, field, print, text};
+
+    let uuid_mod = interp.load_module("uuid")?;
+    let choices = Value::list(vec![
+        text("uuid1"),
+        text("uuid3"),
+        text("uuid4"),
+        text("uuid5"),
+    ]);
+
+    let parser = Parser::new(
+        interp,
+        &[(
+            "description",
+            text("Generates a uuid using the selected uuid function."),
+        )],
+    )?;
+    parser.add(
+        interp,
+        &["-u", "--uuid"],
+        &[
+            ("choices", choices),
+            ("default", text("uuid4")),
+            (
+                "help",
+                text(
+                    "The function to use to generate the uuid. \
+                     By default uuid4 function is used.",
+                ),
+            ),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-n", "--namespace"],
+        &[(
+            "help",
+            text(
+                "The namespace is a UUID, or '@ns' where 'ns' is a \
+                 well-known predefined UUID addressed by namespace name. \
+                 Such as @dns, @url, @oid, and @x500. \
+                 Only required for uuid3/uuid5 functions.",
+            ),
+        )],
+    )?;
+    parser.add(
+        interp,
+        &["-N", "--name"],
+        &[(
+            "help",
+            text(
+                "The name used as part of generating the uuid. \
+                 Only required for uuid3/uuid5 functions.",
+            ),
+        )],
+    )?;
+
+    let args = parser.parse(interp, None)?;
+    let uuid_name_val = field(interp, &args, "uuid")?;
+    let uuid_name = str_of(interp, &uuid_name_val)?;
+    let uuid_func = interp.get_attr(&uuid_mod, &uuid_name)?;
+    let namespace = field(interp, &args, "namespace")?;
+    let name = field(interp, &args, "name")?;
+
+    if matches!(uuid_name.as_str(), "uuid3" | "uuid5") {
+        if !interp.truthy_value(&namespace)? || !interp.truthy_value(&name)? {
+            return parser.error(
+                interp,
+                &format!(
+                    "Incorrect number of arguments. \
+                     {uuid_name} requires a namespace and a name. \
+                     Run 'python -m uuid -h' for more information."
+                ),
+            );
+        }
+        let ns_val = match namespace.as_str() {
+            Some("@dns") => interp.get_attr(&uuid_mod, "NAMESPACE_DNS")?,
+            Some("@url") => interp.get_attr(&uuid_mod, "NAMESPACE_URL")?,
+            Some("@oid") => interp.get_attr(&uuid_mod, "NAMESPACE_OID")?,
+            Some("@x500") => interp.get_attr(&uuid_mod, "NAMESPACE_X500")?,
+            _ => {
+                let uuid_cls = interp.get_attr(&uuid_mod, "UUID")?;
+                call(interp, uuid_cls, vec![namespace])?
+            }
+        };
+        let result = call(interp, uuid_func, vec![ns_val, name])?;
+        print(interp, &[result])?;
+    } else {
+        let result = call(interp, uuid_func, Vec::new())?;
+        print(interp, &[result])?;
+    }
+    Ok(Value::none())
+}
+
 /// Post-import hook: build `SafeUUID`, link the `UUID` class and create the
 /// `NAMESPACE_*` constants.
 pub(crate) fn post_load_init(
@@ -815,6 +916,12 @@ pyrust_module! {
         let name = bound.take_or_none(1);
         let input = namespaced_input(_interp, &namespace, name)?;
         from_digest(&sha1_digest(&input), 5)
+    }
+
+    /// Run the uuid command line interface.
+    fn main(args) -> Result<Value> {
+        bind(&MAIN, args)?;
+        main_impl(_interp)
     }
 
     class UUID {

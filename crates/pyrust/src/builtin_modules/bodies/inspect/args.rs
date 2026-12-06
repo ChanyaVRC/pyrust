@@ -410,6 +410,7 @@ pub(super) const FRAMEINFO_REPR: Sig = sig("FrameInfo.__repr__", &["self"], 0);
 pub(super) const GETOUTERFRAMES: Sig = sig("getouterframes", &["frame", "context"], 1);
 pub(super) const GETINNERFRAMES: Sig = sig("getinnerframes", &["tb", "context"], 1);
 pub(super) const CURRENTFRAME: Sig = sig("currentframe", &[], 0);
+pub(super) const MAIN: Sig = sig("_main", &[], 0);
 pub(super) const STACK: Sig = sig("stack", &["context"], 1);
 pub(super) const TRACE: Sig = sig("trace", &["context"], 1);
 pub(super) const STATIC_GETMRO: Sig = sig("_static_getmro", &["klass"], 0);
