@@ -72,7 +72,7 @@ use rustc_hash::FxBuildHasher;
 use crate::environment::{CellSlot, EnvRef};
 use crate::gc_registry::{
     GC_GENERATIONS, GcCollectingGuard, gc_enter_collecting, gc_merge_and_snapshot_candidates,
-    gc_promote_survivors, gc_registry_poisoned,
+    gc_promote_collected, gc_promote_survivors, gc_registry_poisoned,
 };
 use crate::gc_traverse::{GcEdgeSink, GcNodeKey, GcNodeRef, GcTraverse, GcVisitor};
 use crate::object_model::{
@@ -695,14 +695,18 @@ pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_
     }
     #[cfg(debug_assertions)]
     debug_assert_eq!(
-        crate::gc_registry::gc_invalid_link_count(),
+        crate::gc_registry::gc_invalid_link_count_upto(if full_collection {
+            crate::gc_registry::GC_PERMANENT_GENERATION
+        } else {
+            generation
+        }),
         0,
         "gc registry entry does not round-trip to its payload link"
     );
 
     let candidates = gc_merge_and_snapshot_candidates(generation);
     if candidates.is_empty() {
-        gc_promote_survivors(generation);
+        gc_promote_collected(generation, 0);
         return GcCollection::nothing(false);
     }
 
@@ -741,6 +745,9 @@ pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_
         });
         index.insert(key, idx);
     }
+    // The registered candidates are `nodes[..registered]`; `subtract_refs`
+    // appends the pass-through nodes it discovers after them.
+    let registered = nodes.len();
 
     // Step 2: `subtract_refs`.
     let mut edges: Vec<u32> = Vec::with_capacity(nodes.len() * 2);
@@ -759,7 +766,7 @@ pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_
     // Fail-safe underflow guard: abort the clear phase cleanly and leave every
     // object untouched rather than risking corrupting a live container.
     if aborted_underflow {
-        gc_promote_survivors(generation);
+        gc_promote_collected(generation, registered);
         return GcCollection::nothing(true);
     }
 
@@ -804,8 +811,14 @@ pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_
     // Promote surviving generations now, before any clearing, drops or Python
     // code can reuse registry slab entries. Unreachable members are promoted
     // too: CPython moves resurrected objects to the older generation, and the
-    // rest is untracked when it is freed.
-    gc_promote_survivors(generation);
+    // rest is untracked when it is freed. Only the reachable ones count as
+    // survivors for the gen-2 guard (CPython counts `young` after
+    // `move_unreachable`).
+    let survivors = nodes[..registered]
+        .iter()
+        .filter(|state| state.reachable)
+        .count();
+    gc_promote_collected(generation, survivors);
 
     let unreachable: Vec<GcNodeRef> = nodes
         .iter()

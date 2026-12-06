@@ -1,5 +1,6 @@
 // Out-of-line cold VM hook dispatchers for `sys.settrace()`, `sys.setprofile()`,
-// and `weakref` callback draining / dead-temporary scrubbing (issue #3190).
+// `weakref` callback draining / dead-temporary scrubbing (issue #3190), and
+// automatic cyclic garbage collection (U14e).
 //
 // Performance contract:
 // - The hot VM loop tests a single byte (`self.vm_hooks_flags != 0`) packed
@@ -9,12 +10,19 @@
 
 pub(crate) const VM_HOOK_TRACE: u8 = 1 << 0;
 pub(crate) const VM_HOOK_PROFILE: u8 = 1 << 1;
-pub(crate) const VM_HOOK_WEAKREF: u8 = 1 << 2;
+/// Live weakrefs, or instances with a pending `__del__`, exist: release dead
+/// temporaries and poll the weakref-callback and finalizer queues at the
+/// instructions where something may have died (issues #3190, #3341, #3380).
+/// One bit for both: the VM loop and the frame-exit gates never told
+/// `weakref` and `__del__` apart, which left bit 5 for [`VM_HOOK_GC`].
+pub(crate) const VM_HOOK_SAFEPOINT: u8 = 1 << 2;
 pub(crate) const VM_HOOK_TRACEMALLOC: u8 = 1 << 3;
 pub(crate) const VM_HOOK_THREADING: u8 = 1 << 4;
-/// Instances with a pending `__del__` exist: release dead temporaries and
-/// poll the finalizer queue before every instruction (issue #3341).
-pub(crate) const VM_HOOK_FINALIZER: u8 = 1 << 5;
+/// An automatic cyclic collection is due (U14e): the young generation passed
+/// `gc.get_threshold()[0]` while `gc.isenabled()`. Armed by the allocation
+/// instructions and the safepoints that see the core's due flag, and cleared
+/// by the one step that runs the collection.
+pub(crate) const VM_HOOK_GC: u8 = 1 << 5;
 /// Some class defines `__del__`: poll the finalizer queue at frame exit.
 /// Unlike every other bit this one does not divert the VM loop.
 pub(crate) const VM_HOOK_FINALIZER_ARMED: u8 = 1 << 6;
@@ -29,8 +37,31 @@ pub(crate) const VM_HOOK_FRAME_EVENTS: u8 = VM_HOOK_TRACE | VM_HOOK_PROFILE | VM
 pub(crate) const VM_HOOK_STEP_MASK: u8 = !VM_HOOK_FINALIZER_ARMED;
 /// The step bits that need the cold dispatcher on every instruction. `weakref` and
 /// `__del__` alone only need it at their safepoints (issue #3380).
-pub(crate) const VM_HOOK_EVERY_STEP_MASK: u8 =
-    VM_HOOK_STEP_MASK & !(VM_HOOK_WEAKREF | VM_HOOK_FINALIZER);
+pub(crate) const VM_HOOK_EVERY_STEP_MASK: u8 = VM_HOOK_STEP_MASK & !VM_HOOK_SAFEPOINT;
+
+// Every hook has its own bit, and `VM_HOOK_FINALIZER_ARMED` is the only one
+// that does not divert the VM loop.
+const _: () = {
+    let bits = [
+        VM_HOOK_TRACE,
+        VM_HOOK_PROFILE,
+        VM_HOOK_SAFEPOINT,
+        VM_HOOK_TRACEMALLOC,
+        VM_HOOK_THREADING,
+        VM_HOOK_GC,
+        VM_HOOK_FINALIZER_ARMED,
+        VM_HOOK_MONITOR,
+    ];
+    let mut seen = 0u8;
+    let mut i = 0;
+    while i < bits.len() {
+        assert!(bits[i].count_ones() == 1 && seen & bits[i] == 0);
+        seen |= bits[i];
+        i += 1;
+    }
+    assert!(VM_HOOK_STEP_MASK & VM_HOOK_GC != 0);
+    assert!(VM_HOOK_EVERY_STEP_MASK & VM_HOOK_GC != 0);
+};
 
 /// How a Python frame is entered, for the frame-entry hooks (issue #3859).
 #[derive(Clone, Copy)]
@@ -892,7 +923,7 @@ impl Interpreter {
     #[inline]
     pub(crate) fn sync_vm_hooks_flags(&mut self) {
         let mut flags = 0u8;
-        let had_safepoint = self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0;
+        let had_safepoint = self.vm_hooks_flags & VM_HOOK_SAFEPOINT != 0;
         let mut tracing_in_progress = false;
         self.features().sys_with(|state| {
             tracing_in_progress = state.tracing_in_progress;
@@ -911,7 +942,7 @@ impl Interpreter {
             flags |= VM_HOOK_MONITOR;
         }
         if pyrust_core::has_live_weakrefs() || pyrust_core::has_pending_weakref_callbacks() {
-            flags |= VM_HOOK_WEAKREF;
+            flags |= VM_HOOK_SAFEPOINT;
         }
         if self.features().tracemalloc_tracing() {
             flags |= VM_HOOK_TRACEMALLOC;
@@ -927,12 +958,44 @@ impl Interpreter {
             flags |= VM_HOOK_FINALIZER_ARMED;
         }
         if finalizers_due {
-            flags |= VM_HOOK_FINALIZER;
+            flags |= VM_HOOK_SAFEPOINT;
+        }
+        if pyrust_core::gc_collection_pending() {
+            flags |= VM_HOOK_GC;
         }
         self.vm_hooks_flags = flags;
-        if !had_safepoint && flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0 {
+        if !had_safepoint && flags & VM_HOOK_SAFEPOINT != 0 {
             self.bump_safepoint_epoch();
         }
+    }
+
+    /// An allocation made an automatic collection due (U14e): run it at the
+    /// next instruction boundary.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arm_gc_hook(&mut self) {
+        self.vm_hooks_flags |= VM_HOOK_GC;
+    }
+
+    /// Allocation-instruction poll (U14e): an allocation made inside the
+    /// instruction (by the core constructors, which cannot reach the
+    /// interpreter) may have made an automatic collection due.
+    #[inline(always)]
+    pub(crate) fn poll_gc_due(&mut self) {
+        if pyrust_core::gc_collection_pending() {
+            self.arm_gc_hook();
+        }
+    }
+
+    /// The `VM_HOOK_GC` step: run the due collection through the same path as
+    /// `gc.collect(generation)`, then re-derive every hook bit, since
+    /// callbacks and finalizers may have changed what is armed.
+    #[cold]
+    #[inline(never)]
+    fn vm_gc_step(&mut self) {
+        self.vm_hooks_flags &= !VM_HOOK_GC;
+        self.run_automatic_gc();
+        self.sync_vm_hooks_flags();
     }
 
     /// Start a new safepoint epoch: the dead-temporary safepoint was off (or may
@@ -1075,6 +1138,10 @@ impl Interpreter {
             if pyrust_core::has_pending_finalizers() {
                 self.run_pending_finalizers();
             }
+            // An allocation the VM does not poll (a dict display, a native
+            // constructor) made a collection due: the dispatcher runs it
+            // right after this safepoint (U14e).
+            self.poll_gc_due();
         }
         // Deciding that the safepoint can be switched off costs several
         // thread-local lookups, so do it only now and then: a stale bit merely
@@ -1085,34 +1152,33 @@ impl Interpreter {
         }
     }
 
-    /// Switch the `weakref` / `__del__` bits off once nothing is left that could
-    /// make a weakref callback or finalizer due.
+    /// Switch the `weakref` / `__del__` safepoint off once nothing is left that
+    /// could make a weakref callback or finalizer due.
     #[cold]
     #[inline(never)]
     fn vm_disarm_idle_safepoint(&mut self) {
-        if self.vm_hooks_flags & VM_HOOK_WEAKREF != 0
+        if self.vm_hooks_flags & VM_HOOK_SAFEPOINT == 0 {
+            return;
+        }
+        let finalizers_idle = pyrust_core::live_finalizable_instances() == 0
+            && !pyrust_core::has_pending_finalizers();
+        if finalizers_idle && !pyrust_core::finalizers_armed() {
+            // Frame-exit polling was only on for generators that may need
+            // closing (#3739); without a `__del__` class it can stop too.
+            self.vm_hooks_flags &= !VM_HOOK_FINALIZER_ARMED;
+        }
+        if finalizers_idle
             && !pyrust_core::has_live_weakrefs()
             && !pyrust_core::has_pending_weakref_callbacks()
         {
-            self.vm_hooks_flags &= !VM_HOOK_WEAKREF;
-        }
-        if self.vm_hooks_flags & VM_HOOK_FINALIZER != 0
-            && pyrust_core::live_finalizable_instances() == 0
-            && !pyrust_core::has_pending_finalizers()
-        {
             // Nothing left that could become due: stop diverting the VM loop
-            // until the next finalizable instance is constructed.
-            self.vm_hooks_flags &= !VM_HOOK_FINALIZER;
-            // Frame-exit polling was only on for generators that may need
-            // closing (#3739); without a `__del__` class it can stop too.
-            if !pyrust_core::finalizers_armed() {
-                self.vm_hooks_flags &= !VM_HOOK_FINALIZER_ARMED;
-            }
+            // until the next weakref or finalizable instance is created.
+            self.vm_hooks_flags &= !VM_HOOK_SAFEPOINT;
         }
     }
 
     /// Frame-exit safepoint: run weakref callbacks and finalizers made due by
-    /// the registers the frame just released.
+    /// the registers the frame just released, and arm a collection made due.
     #[cold]
     #[inline(never)]
     pub(crate) fn drain_frame_exit_hooks(&mut self) {
@@ -1122,12 +1188,14 @@ impl Interpreter {
         if pyrust_core::has_pending_finalizers() {
             self.run_pending_finalizers();
         }
+        self.poll_gc_due();
     }
 
     /// Drain and invoke all queued weakref death callbacks.
     ///
-    /// Exceptions raised inside a weakref callback are not propagated; they are
-    /// reported to stderr matching CPython 3.12's unraisable-exception behavior.
+    /// Exceptions raised inside a weakref callback are not propagated; they go
+    /// to `sys.unraisablehook` with the callback as the object, as CPython
+    /// 3.12's `handle_callback` reports them.
     #[cold]
     #[inline(never)]
     pub(crate) fn drain_pending_weakref_callbacks(&mut self) {
@@ -1140,13 +1208,7 @@ impl Interpreter {
                     name: None,
                     value: wrapper,
                 }];
-                if let Err(err) = self.call_function_expanded(callback, &arg) {
-                    let msg = match err.kind() {
-                        crate::error::PyErrorKind::Raised(v) => format_single_exc_line(self, v),
-                        _ => format!("{err}"),
-                    };
-                    eprintln!("Exception ignored in weakref callback: {msg}");
-                }
+                self.call_reporting_unraisable(callback, &arg);
             }
         }
         self.sync_vm_hooks_flags();
@@ -1219,8 +1281,13 @@ impl Interpreter {
         stale: bool,
         iters: &mut ItersBuf,
     ) -> Result<()> {
-        if self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER) != 0 {
+        if self.vm_hooks_flags & VM_HOOK_SAFEPOINT != 0 {
             self.vm_dead_temp_safepoint(code, pc, regs_ptr, regs_len, num_locals, stale, iters);
+        }
+        // After the dead temporaries were released, so a cycle only they
+        // still referenced is garbage by now.
+        if self.vm_hooks_flags & VM_HOOK_GC != 0 {
+            self.vm_gc_step();
         }
 
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0 && !code.is_inlined_comp {

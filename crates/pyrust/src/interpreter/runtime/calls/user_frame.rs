@@ -184,7 +184,7 @@ impl Interpreter {
         cells.clear();
         self.env = previous_env;
         self.finish_pop_vm_frame_view();
-        if self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER_ARMED) != 0
+        if self.vm_hooks_flags & (VM_HOOK_SAFEPOINT | VM_HOOK_FINALIZER_ARMED) != 0
             && pyrust_core::has_pending_hook_work()
         {
             self.drain_frame_exit_hooks();

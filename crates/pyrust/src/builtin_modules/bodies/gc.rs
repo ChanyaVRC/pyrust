@@ -559,6 +559,43 @@ pub(crate) fn collect_cycles(
     collected
 }
 
+/// An automatic collection (U14e), CPython 3.12's `_Py_RunGC` →
+/// `gc_collect_generations`: collect the oldest generation whose count
+/// exceeds its threshold, through the same path as `gc.collect(generation)`
+/// (callbacks, stats, counts). A full collection is skipped while fewer than
+/// a quarter of the long-lived objects are new since the last one; the next
+/// younger generation is then considered instead. Returns the number of
+/// objects collected.
+pub(crate) fn collect_automatic(interp: &mut Interpreter) -> i64 {
+    let (enabled, thresholds, (count1, count2)) = {
+        let state = interp.features().gc();
+        (state.enabled, state.thresholds, state.older_counts)
+    };
+    // Re-mirror this interpreter's settings: the hot registry is shared by
+    // every interpreter of the thread's group, and a trigger that disagrees
+    // with them would make each allocation re-request a collection that
+    // never runs.
+    pyrust_core::gc_set_enabled(enabled);
+    pyrust_core::gc_set_threshold0(thresholds.0);
+    if !enabled {
+        return 0;
+    }
+    let counts = [i64::from(pyrust_core::gc_young_count()), count1, count2];
+    let thresholds = [thresholds.0, thresholds.1, thresholds.2];
+    for generation in (0..pyrust_core::GC_GENERATIONS).rev() {
+        if counts[generation] <= thresholds[generation] {
+            continue;
+        }
+        if generation == pyrust_core::GC_GENERATIONS - 1
+            && !pyrust_core::gc_full_collection_allowed()
+        {
+            continue;
+        }
+        return collect_cycles(interp, generation as i64, CollectCallbacks::Gc);
+    }
+    0
+}
+
 fn invoke_gc_callbacks(
     interp: &mut Interpreter,
     callbacks: &[Value],
@@ -567,24 +604,28 @@ fn invoke_gc_callbacks(
     collected: i64,
     uncollectable: i64,
 ) {
+    if callbacks.is_empty() {
+        return;
+    }
+    // CPython's `invoke_gc_callback` hands every callback of a phase the same
+    // `phase` and `info` objects.
+    let mut info = PyDict::default();
+    info.insert(PyKey::str_from("generation"), Value::int(generation));
+    info.insert(PyKey::str_from("collected"), Value::int(collected));
+    info.insert(PyKey::str_from("uncollectable"), Value::int(uncollectable));
+    let args = [
+        ExpandedCallArg {
+            name: None,
+            value: Value::string(phase),
+        },
+        ExpandedCallArg {
+            name: None,
+            value: Value::dict(info),
+        },
+    ];
     for cb in callbacks {
-        let mut info = PyDict::default();
-        info.insert(PyKey::str_from("generation"), Value::int(generation));
-        info.insert(PyKey::str_from("collected"), Value::int(collected));
-        info.insert(PyKey::str_from("uncollectable"), Value::int(uncollectable));
-        let args = [
-            ExpandedCallArg {
-                name: None,
-                value: Value::string(phase),
-            },
-            ExpandedCallArg {
-                name: None,
-                value: Value::dict(info),
-            },
-        ];
-        if let Err(err) = interp.call_function_expanded(cb.clone(), &args) {
-            eprintln!("Exception ignored in gc callback: {err}");
-        }
+        // A failing callback is reported with `PyErr_WriteUnraisable(cb)`.
+        interp.call_reporting_unraisable(cb.clone(), &args);
     }
 }
 
@@ -602,11 +643,13 @@ pyrust_module! {
 
     fn enable() -> Result<Value> {
         _interp.features().gc_mut().enabled = true;
+        pyrust_core::gc_set_enabled(true);
         Ok(Value::none())
     }
 
     fn disable() -> Result<Value> {
         _interp.features().gc_mut().enabled = false;
+        pyrust_core::gc_set_enabled(false);
         Ok(Value::none())
     }
 

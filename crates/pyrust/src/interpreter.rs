@@ -1164,7 +1164,7 @@ pub struct Interpreter {
     /// prepend path (issue #2367's actual scope) runs for those.
     pub(crate) reraise_is_bare: bool,
     /// Compact hot-loop bitmask for active VM hooks (`VM_HOOK_TRACE`,
-    /// `VM_HOOK_PROFILE`, `VM_HOOK_WEAKREF`). Packed into existing struct
+    /// `VM_HOOK_PROFILE`, `VM_HOOK_SAFEPOINT`, ...). Packed into existing struct
     /// padding next to `reraise_is_bare` so `size_of::<Interpreter>()` stays
     /// unchanged; normal execution with all hooks disabled pays one byte test.
     pub(crate) vm_hooks_flags: u8,

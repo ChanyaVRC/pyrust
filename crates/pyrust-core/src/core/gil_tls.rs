@@ -52,10 +52,11 @@ pub struct HotTlsState {
     pub live_weakref_count: Cell<usize>,
     /// Count of live weakrefs with callbacks (`weakref_support.rs`).
     pub live_weakref_callback_count: Cell<usize>,
-    /// Fast flag for pending weakref callbacks (`weakref_support.rs`).
-    pub has_pending_weakref_callbacks: Cell<bool>,
-    /// Fast flag for pending `__del__` calls (inalizer_support.rs).
-    pub has_pending_finalizers: Cell<bool>,
+    /// Queued weakref callbacks (`weakref_support.rs`), queued `__del__` calls
+    /// (`finalizer_support.rs`) and a due automatic collection
+    /// (`gc_registry.rs`, U14e), packed so [`peek_pending_hook_work`] tests
+    /// them all with one load.
+    pub(crate) pending_hook_work: PendingHookWork,
     /// Monotonic weakref handle id generator (`weakref_support.rs`).
     pub next_weakref_handle_id: Cell<u64>,
     /// Fast gate for escaped namespace dicts (`root_namespace.rs`).
@@ -85,8 +86,7 @@ impl HotTlsState {
             class_mutation_epoch: Cell::new(0),
             live_weakref_count: Cell::new(0),
             live_weakref_callback_count: Cell::new(0),
-            has_pending_weakref_callbacks: Cell::new(false),
-            has_pending_finalizers: Cell::new(false),
+            pending_hook_work: PendingHookWork::new(),
             next_weakref_handle_id: Cell::new(1),
             has_namespace_aliases: Cell::new(false),
             next_root_namespace_id: Cell::new(1),
@@ -96,6 +96,52 @@ impl HotTlsState {
             gc_registry: GcRegistryHot::new(),
             slots: UnsafeCell::new(Vec::new()),
         }
+    }
+}
+
+/// Work the interpreter must run at its next safepoint, one bit per kind, in
+/// a single byte so the VM loop's inline gate is one load and one test.
+#[repr(transparent)]
+pub(crate) struct PendingHookWork(Cell<u8>);
+
+impl PendingHookWork {
+    /// Weakref callbacks are queued (`take_pending_weakref_callbacks`).
+    pub(crate) const WEAKREF_CALLBACKS: u8 = 1 << 0;
+    /// `__del__` calls or generator closes are queued
+    /// (`take_pending_finalizers`).
+    pub(crate) const FINALIZERS: u8 = 1 << 1;
+    /// The young generation passed its threshold while automatic collection
+    /// is enabled (U14e).
+    pub(crate) const GC: u8 = 1 << 2;
+
+    const fn new() -> Self {
+        PendingHookWork(Cell::new(0))
+    }
+
+    /// Whether any kind of work is pending.
+    #[inline(always)]
+    pub(crate) fn any(&self) -> bool {
+        self.0.get() != 0
+    }
+
+    /// Whether work of kind `flag` is pending.
+    #[inline(always)]
+    pub(crate) fn has(&self, flag: u8) -> bool {
+        self.0.get() & flag != 0
+    }
+
+    /// Mark work of kind `flag` as pending.
+    #[inline(always)]
+    pub(crate) fn raise(&self, flag: u8) {
+        self.0.set(self.0.get() | flag);
+    }
+
+    /// Clear kind `flag`, returning whether it was pending.
+    #[inline(always)]
+    pub(crate) fn take(&self, flag: u8) -> bool {
+        let bits = self.0.get();
+        self.0.set(bits & !flag);
+        bits & flag != 0
     }
 }
 
@@ -233,11 +279,12 @@ pub(crate) fn peek_active_tls() -> Option<&'static HotTlsState> {
     (!ptr.is_null()).then(|| unsafe { &*ptr })
 }
 
-/// Whether a weakref callback or a `__del__` call is queued, without the lazy
-/// initialization of [`try_active_tls`]: a thread with no active state cannot
-/// have queued anything, because queueing goes through `try_active_tls`. One
-/// TLS pointer load and two byte loads, for the VM loop's inline safepoint
-/// gate (#3380, #3639).
+/// Whether a weakref callback or a `__del__` call is queued, or an automatic
+/// collection is due (U14e), without the lazy initialization of
+/// [`try_active_tls`]: a thread with no active state cannot have queued
+/// anything, because queueing goes through `try_active_tls`. One TLS pointer
+/// load and one byte load, for the VM loop's inline safepoint gate (#3380,
+/// #3639).
 #[inline(always)]
 pub fn peek_pending_hook_work() -> bool {
     let ptr = ACTIVE_TLS.try_with(Cell::get).unwrap_or(std::ptr::null());
@@ -246,7 +293,7 @@ pub fn peek_pending_hook_work() -> bool {
     }
     // SAFETY: Same lifetime & GIL exclusivity guarantee as `active_tls`.
     let tls = unsafe { &*ptr };
-    tls.has_pending_finalizers.get() | tls.has_pending_weakref_callbacks.get()
+    tls.pending_hook_work.any()
 }
 
 /// Return the [`Arc<HotTlsOwner>`] backing the current OS thread's home TLS,

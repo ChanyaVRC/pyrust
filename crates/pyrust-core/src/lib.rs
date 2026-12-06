@@ -62,9 +62,10 @@ pub use gc_collect::{
 };
 pub use gc_registry::{
     GC_GENERATIONS, GC_PERMANENT_GENERATION, GcCollectingGuard, GcKind, GcLink, GcOwnedLink,
-    GcTracked, gc_enter_collecting, gc_freeze, gc_freeze_count, gc_generation_len,
-    gc_promote_survivors, gc_registry_poisoned, gc_set_threshold0, gc_threshold0, gc_track,
-    gc_tracked_count, gc_unfreeze, gc_young_count,
+    GcTracked, gc_collection_pending, gc_enter_collecting, gc_freeze, gc_freeze_count,
+    gc_full_collection_allowed, gc_generation_len, gc_promote_survivors, gc_registry_poisoned,
+    gc_set_enabled, gc_set_threshold0, gc_take_collection_pending, gc_threshold0, gc_track,
+    gc_track_returns_pending, gc_tracked_count, gc_unfreeze, gc_young_count,
 };
 pub use gc_traverse::{
     GcEdgeSink, GcNodeKey, GcNodeKind, GcNodeRef, GcTraverse, GcVisitor, GeneratorGcHooks,

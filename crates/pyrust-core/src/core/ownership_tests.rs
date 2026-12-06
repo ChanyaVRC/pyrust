@@ -772,3 +772,147 @@ fn gc_registries_of_different_threads_are_isolated() {
         assert_eq!(after, 0);
     }
 }
+
+#[test]
+fn gc_automatic_trigger_follows_threshold_and_enabled() {
+    on_fresh_registry(|| {
+        use crate::{
+            Value, gc_collection_pending, gc_promote_survivors, gc_set_enabled, gc_set_threshold0,
+            gc_take_collection_pending, gc_track_returns_pending,
+        };
+        let new_list = || Value::list(Vec::new());
+        assert!(!gc_collection_pending());
+
+        gc_set_threshold0(3);
+        let mut held: Vec<Value> = (0..3).map(|_| new_list()).collect();
+        assert!(!gc_collection_pending(), "a count equal to the threshold");
+        held.push(new_list());
+        assert!(gc_collection_pending(), "the fourth allocation passes 3");
+        assert!(
+            crate::has_pending_hook_work(),
+            "the safepoint gate's word carries it"
+        );
+
+        // A collection resets the young count and withdraws the request.
+        gc_promote_survivors(0);
+        assert!(!gc_collection_pending());
+        assert!(!crate::has_pending_hook_work());
+
+        // `gc.disable()` withdraws a due collection and stops new ones;
+        // re-enabling arms the next allocation past the threshold.
+        held.extend((0..4).map(|_| new_list()));
+        assert!(gc_collection_pending());
+        gc_set_enabled(false);
+        assert!(!gc_collection_pending());
+        held.push(new_list());
+        assert!(!gc_collection_pending());
+        gc_set_enabled(true);
+        assert!(
+            !gc_collection_pending(),
+            "nothing is requested retroactively"
+        );
+        held.push(new_list());
+        assert!(gc_take_collection_pending());
+        assert!(!gc_collection_pending(), "taking the request clears it");
+
+        // Threshold 0 turns automatic collection off; a negative threshold is
+        // passed by every allocation (CPython compares signed counts).
+        gc_set_threshold0(0);
+        held.push(new_list());
+        assert!(!gc_collection_pending());
+        gc_set_threshold0(-1);
+        gc_promote_survivors(0);
+        held.push(new_list());
+        assert!(gc_collection_pending());
+        gc_promote_survivors(0);
+
+        // Instance construction learns of the request from the track call.
+        gc_set_threshold0(1);
+        let class = finalizable_class();
+        let make_instance = || {
+            Rc::new(RefCell::new(crate::PyInstance {
+                class: Rc::clone(&class),
+                attrs: crate::InstanceAttrs::new(),
+            }))
+        };
+        let first = make_instance();
+        assert!(!gc_track_returns_pending(&first));
+        let second = make_instance();
+        assert!(gc_track_returns_pending(&second));
+        assert!(
+            !gc_track_returns_pending(&second),
+            "re-tracking the same payload is not an allocation"
+        );
+        drop((held, first, second));
+    });
+}
+
+#[test]
+fn gc_automatic_trigger_waits_for_a_running_collection() {
+    on_fresh_registry(|| {
+        use crate::{Value, gc_collection_pending, gc_enter_collecting, gc_set_threshold0};
+        gc_set_threshold0(1);
+        let guard = gc_enter_collecting().expect("no collection is running");
+        let held: Vec<Value> = (0..4).map(|_| Value::list(Vec::new())).collect();
+        assert!(
+            !gc_collection_pending(),
+            "CPython never schedules a collection while one runs"
+        );
+        drop(guard);
+        let next = Value::list(Vec::new());
+        assert!(
+            gc_collection_pending(),
+            "the first allocation after it does"
+        );
+        drop((held, next));
+    });
+}
+
+#[test]
+fn gc_long_lived_guard_counts_survivors_like_cpython() {
+    on_fresh_registry(|| {
+        use crate::gc_registry::gc_promote_collected;
+        use crate::{GcCollectOptions, Value, gc_collect, gc_full_collection_allowed};
+        assert!(
+            gc_full_collection_allowed(),
+            "no full collection yet: 0 >= 0 / 4"
+        );
+
+        gc_promote_collected(2, 100);
+        assert!(!gc_full_collection_allowed(), "pending 0 < 100 / 4");
+        gc_promote_collected(1, 24);
+        assert!(!gc_full_collection_allowed(), "pending 24 < 25");
+        gc_promote_collected(0, 1000);
+        assert!(
+            !gc_full_collection_allowed(),
+            "generation-0 survivors stay young"
+        );
+        gc_promote_collected(1, 1);
+        assert!(gc_full_collection_allowed(), "pending 25 >= 25");
+
+        // Through the collector: only reachable tracked objects survive.
+        let collect = |generation| {
+            gc_collect(GcCollectOptions {
+                generation,
+                ..Default::default()
+            })
+        };
+        let mut held: Vec<Value> = (0..12).map(|_| Value::list(Vec::new())).collect();
+        collect(2);
+        assert!(!gc_full_collection_allowed(), "total 12: needs 3 pending");
+        held.extend((0..2).map(|_| Value::list(Vec::new())));
+        let garbage = Value::list(Vec::new());
+        garbage.list_push(garbage.clone()).expect("push");
+        drop(garbage);
+        let report = collect(1);
+        assert_eq!(report.collected, 1);
+        assert!(
+            !gc_full_collection_allowed(),
+            "2 survivors pending; the garbage list does not count"
+        );
+        held.push(Value::list(Vec::new()));
+        collect(1);
+        assert!(gc_full_collection_allowed(), "3 survivors pending");
+        drop(held);
+    });
+}

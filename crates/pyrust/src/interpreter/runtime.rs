@@ -111,7 +111,7 @@ pub(crate) use threading_rt::{
 mod calls {
     use super::classes::{PrimitiveLayout, classify_primitive_layout, primitive_layout_for_class};
     use super::execution::{
-        VM_HOOK_FINALIZER_ARMED, VM_HOOK_FRAME_EVENTS, VM_HOOK_PROFILE, VM_HOOK_WEAKREF, vm_read,
+        VM_HOOK_FINALIZER_ARMED, VM_HOOK_FRAME_EVENTS, VM_HOOK_PROFILE, VM_HOOK_SAFEPOINT, vm_read,
     };
     use super::{
         CallDepthGuard, CellSlice, CellsBuf, ExpandedArgBuf, ExpandedCallArg, FnCode,
@@ -465,11 +465,10 @@ mod execution {
         MemoKey, PyClass, PyError, Rc, RefCell, RegSlice, Result, Value, ValueKind, VmFrameCache,
         VmFrameView, bump_global_struct_version, call_depth, callable_error_name,
         classify_generator_call_drive, duplicate_keyword_error, extract_stop_iteration_value,
-        format_single_exc_line, initialize_typevar_attr, is_generator_send_method,
-        is_plain_generator_value, is_stop_iteration_error, keyword_mapping_operand_error,
-        lookup_class_attr, make_slice_value, make_type_alias_from_syntax,
-        make_type_param_from_syntax, max_call_depth, star_operand_error, unbound_binding_error,
-        value_class_object, value_type_name_str,
+        initialize_typevar_attr, is_generator_send_method, is_plain_generator_value,
+        is_stop_iteration_error, keyword_mapping_operand_error, lookup_class_attr,
+        make_slice_value, make_type_alias_from_syntax, make_type_param_from_syntax, max_call_depth,
+        star_operand_error, unbound_binding_error, value_class_object, value_type_name_str,
     };
     include!("runtime/vm.rs");
     include!("runtime/vm/tests.rs");

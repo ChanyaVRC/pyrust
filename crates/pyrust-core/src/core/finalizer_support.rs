@@ -62,7 +62,8 @@ pub fn queue_object_finalizer(object: Value) {
         if let Ok(mut q) = q.try_borrow_mut() {
             q.push(object);
             if let Some(tls) = crate::gil_tls::try_active_tls() {
-                tls.has_pending_finalizers.set(true);
+                tls.pending_hook_work
+                    .raise(crate::gil_tls::PendingHookWork::FINALIZERS);
             }
         }
     });
@@ -77,12 +78,15 @@ pub fn live_finalizable_instances() -> usize {
 /// Fast check: whether instances are waiting for their `__del__` call.
 #[inline(always)]
 pub fn has_pending_finalizers() -> bool {
-    crate::gil_tls::try_active_tls().is_some_and(|tls| tls.has_pending_finalizers.get())
+    crate::gil_tls::try_active_tls().is_some_and(|tls| {
+        tls.pending_hook_work
+            .has(crate::gil_tls::PendingHookWork::FINALIZERS)
+    })
 }
 
-/// Fast check: whether a weakref callback or a __del__ call is waiting to run.
-/// One TLS pointer load and two byte loads: cheap enough for the VM loop's inline
-/// safepoint gate (#3380).
+/// Fast check: whether a weakref callback or a __del__ call is waiting to run,
+/// or an automatic cyclic collection is due (U14e). One TLS pointer load and
+/// one byte load: cheap enough for the VM loop's inline safepoint gate (#3380).
 #[inline(always)]
 pub fn has_pending_hook_work() -> bool {
     crate::gil_tls::peek_pending_hook_work()
@@ -93,8 +97,8 @@ pub fn has_pending_hook_work() -> bool {
 #[inline(never)]
 pub fn take_pending_finalizers() -> Vec<Value> {
     crate::gil_tls::active_tls()
-        .has_pending_finalizers
-        .set(false);
+        .pending_hook_work
+        .take(crate::gil_tls::PendingHookWork::FINALIZERS);
     PENDING_FINALIZERS.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
@@ -140,7 +144,8 @@ fn push_pending_finalizer(instance: Value) {
         if let Ok(mut q) = q.try_borrow_mut() {
             q.push(instance);
             if let Some(tls) = crate::gil_tls::try_active_tls() {
-                tls.has_pending_finalizers.set(true);
+                tls.pending_hook_work
+                    .raise(crate::gil_tls::PendingHookWork::FINALIZERS);
             }
         }
     });
