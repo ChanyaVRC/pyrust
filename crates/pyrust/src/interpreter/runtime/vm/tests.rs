@@ -512,11 +512,74 @@ mod vm_tests {
     }
 
     #[test]
+    fn stop_iteration_call_records_construction_plan_for_every_arity() {
+        use std::rc::Rc;
+
+        let class = crate::interpreter::lookup_exc_class("StopIteration").unwrap();
+        let function = Value::py_class(Rc::clone(&class));
+        let payload = Value::list(vec![Value::int(7)]);
+
+        for argc in 0..6u8 {
+            let code = call_code(argc);
+            let arguments: Vec<Value> = (0..argc)
+                .map(|index| {
+                    if index == 0 {
+                        payload.clone()
+                    } else {
+                        Value::int(i64::from(index))
+                    }
+                })
+                .collect();
+
+            let first = execute_call(&code, function.clone(), arguments.clone())
+                .expect("StopIteration must construct");
+            assert_instance_of(&first, &class);
+            let plan = cached_plain_class_plan(&code);
+            assert!(plan.is_for_class(&class));
+            assert!(plan.is_current(&class));
+            assert!(plan.is_stop_iteration_layout());
+            assert!(!plan.is_base_layout_exception());
+            assert!(plan.is_exception_layout());
+            assert!(plan.is_allocation_only());
+            assert!(!plan.has_finalizer());
+
+            let warm_probe = Interpreter::probe_builtin_vectorcall(&code, 0, &function, &arguments);
+            assert!(matches!(
+                &warm_probe,
+                BuiltinCallProbe::PlainClass(token) if Rc::ptr_eq(token, &plan)
+            ));
+            let exclusive_cache_borrow = code.call_builtin_cache.borrow_mut();
+            let warm =
+                execute_call_with_probe(&code, function.clone(), arguments.clone(), warm_probe)
+                    .expect("a StopIteration plan token must not read the cache again");
+            drop(exclusive_cache_borrow);
+
+            for exception in [&first, &warm] {
+                assert_instance_of(exception, &class);
+                assert_eq!(exception_args(exception), arguments);
+                let pyrust_core::ValueKind::PyInstance(instance) = exception.kind() else {
+                    panic!("StopIteration must construct an instance");
+                };
+                let value = instance
+                    .borrow()
+                    .attrs
+                    .get_slot("value")
+                    .cloned()
+                    .expect("StopIteration must initialise the value slot");
+                if argc == 0 {
+                    assert!(value.is_none());
+                } else {
+                    assert!(value.is_identical_to(&payload));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn exception_families_with_their_own_state_are_never_planned() {
         use std::rc::Rc;
 
         for name in [
-            "StopIteration",
             "SystemExit",
             "OSError",
             "FileNotFoundError",

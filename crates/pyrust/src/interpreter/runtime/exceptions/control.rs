@@ -419,10 +419,12 @@ impl Interpreter {
         if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0 {
             self.note_possible_finalizable_instance(class);
         }
-        Some(instantiate_base_layout_exception(
-            Rc::clone(class),
-            Value::tuple_from_slice(&[]),
-        ))
+        let (exception, pending) =
+            instantiate_base_layout_exception_returning_pending(Rc::clone(class), &[]);
+        if pending {
+            self.arm_gc_hook();
+        }
+        Some(exception)
     }
 
     /// Validate and coerce a `raise X from Y` cause value.

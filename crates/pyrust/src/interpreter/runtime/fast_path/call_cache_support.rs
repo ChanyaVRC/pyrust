@@ -630,15 +630,28 @@ impl Interpreter {
         probe: PositionalCallCacheProbe,
     ) -> Result<Value> {
         // `C()` on a plain class whose `__init__` is `object.__init__` only
-        // allocates: no Python code runs, so the argument buffer and the
-        // caller-line bookkeeping below are skipped entirely (issue #3383).
-        if argument_count == 0
-            && let PositionalCallCacheProbe::Probed(BuiltinCallProbe::PlainClass(plan)) = &probe
+        // allocates, and a planned base-layout or `StopIteration`-layout
+        // exception only packs its positional arguments into native slots:
+        // no Python code runs, so the argument buffer and the caller-line
+        // bookkeeping below are skipped entirely (issues #3383, #3918).
+        if let PositionalCallCacheProbe::Probed(BuiltinCallProbe::PlainClass(plan)) = &probe
             && plan.is_allocation_only()
             && let ValueKind::PyClass(class) = function.kind()
             && plan.is_current(class)
         {
-            return self.construct_plain_class(class, plan, &[]);
+            if plan.is_exception_layout() {
+                return self.construct_planned_exception_from_regs(
+                    registers,
+                    number_of_locals,
+                    function_register,
+                    argument_count,
+                    class,
+                    plan,
+                );
+            }
+            if argument_count == 0 {
+                return Ok(self.allocate_plain_instance(class, plan));
+            }
         }
 
         let argument_base = (function_register + 1) as usize;

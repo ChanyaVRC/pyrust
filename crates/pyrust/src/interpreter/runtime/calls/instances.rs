@@ -96,23 +96,83 @@ impl Interpreter {
     ///
     /// Anything the plan does not cover is handed back to the generic path,
     /// which stays the single owner of every diagnostic.
+    /// Construct a planned base-layout or `StopIteration`-layout exception
+    /// straight from the caller's positional register window (issue #3918),
+    /// validating unset registers, preserving U14d GC tracking, and arming the
+    /// U14e GC hook when the allocation makes an automatic collection due.
+    #[inline(never)]
+    pub(crate) fn construct_planned_exception_from_regs(
+        &mut self,
+        registers: &RegSlice,
+        number_of_locals: crate::bytecode::Reg,
+        function_register: crate::bytecode::Reg,
+        argument_count: u8,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+    ) -> Result<Value> {
+        let argument_base = (function_register + 1) as usize;
+        let argument_end = argument_base + argument_count as usize;
+        let args = &(**registers)[argument_base..argument_end];
+        if args.iter().any(Value::is_unset) {
+            for offset in 0..crate::bytecode::Reg::from(argument_count) {
+                let register = function_register + 1 + offset;
+                if registers[register as usize].is_unset() {
+                    vm_read(registers, register, number_of_locals)?;
+                }
+            }
+        }
+        let (exception, pending) = match plan.shape {
+            PlainClassShape::BaseLayoutException => {
+                instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
+            }
+            PlainClassShape::StopIterationLayout => {
+                instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
+            }
+            PlainClassShape::Instance => {
+                unreachable!("construct_planned_exception_from_regs requires an exception plan")
+            }
+        };
+        if pending {
+            self.arm_gc_hook();
+        }
+        Ok(exception)
+    }
+
+    fn construct_planned_exception_expanded(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+        args: &[ExpandedCallArg],
+    ) -> Value {
+        let (exception, pending) = match plan.shape {
+            PlainClassShape::BaseLayoutException => {
+                instantiate_base_layout_exception_expanded(Rc::clone(class), args)
+            }
+            PlainClassShape::StopIterationLayout => {
+                instantiate_stop_iteration_exception_expanded(Rc::clone(class), args)
+            }
+            PlainClassShape::Instance => {
+                unreachable!("construct_planned_exception_expanded requires an exception plan")
+            }
+        };
+        if pending {
+            self.arm_gc_hook();
+        }
+        exception
+    }
+
     pub(crate) fn construct_plain_class(
         &mut self,
         class: &Rc<RefCell<PyClass>>,
         plan: &PlainClassPlan,
         args: &[ExpandedCallArg],
     ) -> Result<Value> {
-        if plan.is_base_layout_exception() {
+        if plan.is_exception_layout() {
             // The generic path owns the keyword-argument diagnostic.
             if args.iter().any(|arg| arg.name.is_some()) {
                 return self.call_class_expanded(Rc::clone(class), args);
             }
-            let values: smallvec::SmallVec<[Value; 4]> =
-                args.iter().map(|arg| arg.value.clone()).collect();
-            return Ok(instantiate_base_layout_exception(
-                Rc::clone(class),
-                Value::tuple_from_slice(&values),
-            ));
+            return Ok(self.construct_planned_exception_expanded(class, plan, args));
         }
         let Some(init) = &plan.init else {
             if !args.is_empty() {
