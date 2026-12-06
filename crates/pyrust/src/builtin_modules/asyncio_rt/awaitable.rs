@@ -5,8 +5,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use pyrust_core::{GcTraverse, GcVisitor};
+
 use crate::builtin_modules::macros::native_state::{
-    has_native_state, set_native_state, with_native_state, with_native_state_mut,
+    NativeGcTraverse, has_native_state, set_native_state, set_native_state_traced,
+    with_native_state, with_native_state_mut,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{
@@ -31,6 +34,28 @@ use super::{
 pub(crate) struct NativeCoroState {
     pub(crate) body: Option<CoroBody>,
     pub(crate) done: bool,
+}
+
+impl NativeGcTraverse for NativeCoroState {
+    fn gc_traverse(&self, v: &mut GcVisitor<'_>) -> GcTraverse {
+        match &self.body {
+            None => GcTraverse::Complete,
+            Some(CoroBody::AwaitFuture { fut, .. }) => {
+                v.value(fut);
+                GcTraverse::Complete
+            }
+            Some(CoroBody::YieldOnce { result, .. }) | Some(CoroBody::ReadyValue { result }) => {
+                v.value(result);
+                GcTraverse::Complete
+            }
+            Some(_) => GcTraverse::Opaque,
+        }
+    }
+
+    fn gc_clear(&mut self) {
+        self.body = None;
+        self.done = true;
+    }
 }
 
 /// Coroutine body supplied by another native module (for example `contextlib`).
@@ -483,7 +508,7 @@ pub(crate) enum StaggeredPhase {
 
 pub(crate) fn make_native_coro(interp: &mut Interpreter, body: CoroBody) -> Result<Value> {
     let inst = alloc_asyncio_instance(interp, "_NativeCoro")?;
-    set_native_state(
+    set_native_state_traced(
         &inst,
         NativeCoroState {
             body: Some(body),

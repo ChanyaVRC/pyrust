@@ -11,12 +11,15 @@ pub(crate) mod loop_apis_unix;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use pyrust_core::{GcTraverse, GcVisitor};
+
 use crate::builtin_modules::macros::native_state::{
-    has_native_state, set_native_state, with_native_state, with_native_state_mut,
+    NativeGcTraverse, has_native_state, set_native_state_traced, try_with_native_state,
+    with_native_state, with_native_state_mut,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{
@@ -53,8 +56,9 @@ pyrust_core::gil_local! {
     static EVENT_LOOP_POLICY: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Monotonic counter for default `Task-N` names.
     static TASK_NAME_COUNTER: Cell<u64> = const { Cell::new(0) };
-    /// Active (not-yet-finished) Tasks across loops (insertion order).
-    static SCHEDULED_TASKS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Active (not-yet-finished) Tasks across loops (weak refs, matching
+    /// CPython's `weakref.WeakSet` so orphaned pending tasks can be finalized).
+    static SCHEDULED_TASKS: RefCell<Vec<Weak<RefCell<PyInstance>>>> = const { RefCell::new(Vec::new()) };
     /// Currently executing Task per loop identity (`loop_id -> Task`).
     static CURRENT_TASKS: RefCell<Vec<(usize, Value)>> = const { RefCell::new(Vec::new()) };
     /// Unique sentinel object for `asyncio.coroutines._is_coroutine`.
@@ -142,11 +146,16 @@ pub(crate) fn next_task_name() -> String {
 }
 
 pub(crate) fn register_task(task: Value) {
-    let tid = value_id(&task);
+    let ValueKind::PyInstance(rc) = task.kind() else {
+        return;
+    };
+    let ptr = Rc::as_ptr(rc);
+    let weak = Rc::downgrade(rc);
     SCHEDULED_TASKS.with(|c| {
         let mut list = c.borrow_mut();
-        if !list.iter().any(|t| value_id(t) == tid) {
-            list.push(task);
+        list.retain(|w| w.strong_count() > 0);
+        if !list.iter().any(|w| w.as_ptr() == ptr) {
+            list.push(weak);
         }
     });
 }
@@ -154,7 +163,8 @@ pub(crate) fn register_task(task: Value) {
 pub(crate) fn unregister_task(task: &Value) {
     let tid = value_id(task);
     SCHEDULED_TASKS.with(|c| {
-        c.borrow_mut().retain(|t| value_id(t) != tid);
+        c.borrow_mut()
+            .retain(|w| w.strong_count() > 0 && w.as_ptr() as usize != tid);
     });
 }
 
@@ -164,8 +174,12 @@ pub(crate) fn clear_loop_tasks(loop_val: &Value) {
         c.borrow_mut().retain(|(id, _)| *id != lid);
     });
     SCHEDULED_TASKS.with(|c| {
-        c.borrow_mut().retain(|t| {
-            let belongs = with_native_state::<FutureState, _>(t, "Task", |st| {
+        c.borrow_mut().retain(|w| {
+            let Some(rc) = w.upgrade() else {
+                return false;
+            };
+            let t = Value::py_instance(rc);
+            let belongs = with_native_state::<FutureState, _>(&t, "Task", |st| {
                 Ok(same_object(&st.loop_val, loop_val))
             })
             .unwrap_or(false);
@@ -252,15 +266,16 @@ pub(crate) fn current_task_for_loop(loop_val: &Value) -> Option<Value> {
 
 pub(crate) fn all_tasks_for_loop(loop_val: &Value) -> Vec<Value> {
     SCHEDULED_TASKS.with(|c| {
-        c.borrow()
-            .iter()
+        let mut list = c.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade().map(Value::py_instance))
             .filter(|t| {
                 with_native_state::<FutureState, _>(t, "Task", |st| {
                     Ok(same_object(&st.loop_val, loop_val) && !st.is_done())
                 })
                 .unwrap_or(false)
             })
-            .cloned()
             .collect()
     })
 }
@@ -345,10 +360,14 @@ pub(crate) fn alloc_asyncio_instance(interp: &mut Interpreter, class_name: &str)
             "asyncio.{class_name} is not a class"
         )));
     };
-    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
+    let inst = Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(cls_rc),
         attrs: InstanceAttrs::new(),
-    }))))
+    }));
+    if pyrust_core::gc_track_returns_pending(&inst) {
+        interp.arm_gc_hook();
+    }
+    Ok(Value::py_instance(inst))
 }
 
 // ── Contextvars integration ──────────────────────────────────────────────────
@@ -626,6 +645,7 @@ pub(crate) struct TaskInner {
     pub(crate) num_cancels_requested: usize,
     pub(crate) fut_waiter: Option<Value>,
     pub(crate) must_cancel: bool,
+    pub(crate) log_destroy_pending: bool,
 }
 
 pub(crate) struct FutureState {
@@ -637,13 +657,15 @@ pub(crate) struct FutureState {
     pub(crate) cancel_message: Option<Value>,
     pub(crate) cancelled_exc: Option<Value>,
     pub(crate) future_blocking: bool,
+    pub(crate) log_traceback: bool,
+    pub(crate) source_traceback: Option<Value>,
     pub(crate) task: Option<TaskInner>,
     pub(crate) gathering_children: Option<Vec<Value>>,
     pub(crate) gathering_cancel_requested: bool,
 }
 
 impl FutureState {
-    pub(crate) fn new_future(loop_val: Value) -> Self {
+    pub(crate) fn new_future(loop_val: Value, source_traceback: Option<Value>) -> Self {
         Self {
             loop_val,
             status: FutureStatus::Pending,
@@ -653,6 +675,8 @@ impl FutureState {
             cancel_message: None,
             cancelled_exc: None,
             future_blocking: false,
+            log_traceback: false,
+            source_traceback,
             task: None,
             gathering_children: None,
             gathering_cancel_requested: false,
@@ -668,10 +692,116 @@ impl FutureState {
     }
 }
 
+impl NativeGcTraverse for FutureState {
+    fn gc_traverse(&self, v: &mut GcVisitor<'_>) -> GcTraverse {
+        v.value(&self.loop_val);
+        if let Some(val) = &self.result {
+            v.value(val);
+        }
+        if let Some(val) = &self.exception {
+            v.value(val);
+        }
+        for (cb, ctx) in &self.callbacks {
+            v.value(cb);
+            v.value(ctx);
+        }
+        if let Some(val) = &self.cancel_message {
+            v.value(val);
+        }
+        if let Some(val) = &self.cancelled_exc {
+            v.value(val);
+        }
+        if let Some(val) = &self.source_traceback {
+            v.value(val);
+        }
+        if let Some(task) = &self.task {
+            v.value(&task.coro);
+            v.value(&task.context);
+            if let Some(waiter) = &task.fut_waiter {
+                v.value(waiter);
+            }
+        }
+        if let Some(children) = &self.gathering_children {
+            for child in children {
+                v.value(child);
+            }
+        }
+        GcTraverse::Complete
+    }
+
+    fn gc_clear(&mut self) {
+        let _loop_val = std::mem::replace(&mut self.loop_val, Value::none());
+        let _result = self.result.take();
+        let _exception = self.exception.take();
+        let _callbacks = std::mem::take(&mut self.callbacks);
+        let _cancel_message = self.cancel_message.take();
+        let _cancelled_exc = self.cancelled_exc.take();
+        let _source_traceback = self.source_traceback.take();
+        let _task = self.task.take();
+        let _children = self.gathering_children.take();
+        self.log_traceback = false;
+    }
+}
+
+/// CPython `asyncio.constants.DEBUG_STACK_DEPTH`.
+const DEBUG_STACK_DEPTH: i64 = 10;
+
+/// Capture creation stack when `loop.get_debug()` is enabled.
+fn capture_source_traceback(interp: &mut Interpreter, loop_val: &Value) -> Option<Value> {
+    let debug = if has_native_state::<io_engine::LoopState>(loop_val) {
+        with_native_state::<io_engine::LoopState, _>(loop_val, "EventLoop", |st| Ok(st.debug))
+            .unwrap_or(false)
+    } else {
+        call_method(interp, loop_val, "get_debug", &[])
+            .and_then(|v| interp.truthy_value(&v))
+            .unwrap_or(false)
+    };
+    if !debug {
+        return None;
+    }
+    let tb_mod = interp.load_module("traceback").ok()?;
+    let extract_stack = interp.get_attr(&tb_mod, "extract_stack").ok()?;
+    call_pos(
+        interp,
+        extract_stack,
+        &[Value::none(), Value::int(DEBUG_STACK_DEPTH)],
+    )
+    .ok()
+}
+
+/// Arm `__del__` finalization bookkeeping for a `Future` or `Task`.
+fn arm_future_finalizer(interp: &mut Interpreter, inst: &Value, from_native_alloc: bool) {
+    if from_native_alloc {
+        interp.arm_finalizers();
+        if let ValueKind::PyInstance(rc) = inst.kind() {
+            let cls = Rc::clone(&rc.borrow().class);
+            interp.note_possible_finalizable_instance(&cls);
+        }
+    } else if !pyrust_core::finalizers_armed() {
+        interp.arm_finalizers();
+        // `allocate_plain_instance` ran before finalizers were armed, so it
+        // skipped counting this instance; count it now.
+        pyrust_core::note_finalizable_instance();
+    }
+}
+
+/// Initialize a `Future` instance with GC-traced state and finalizer bookkeeping.
+pub(crate) fn init_future_instance(
+    interp: &mut Interpreter,
+    inst: &Value,
+    loop_val: Value,
+    from_native_alloc: bool,
+) -> Result<()> {
+    let source_traceback = capture_source_traceback(interp, &loop_val);
+    set_native_state_traced(inst, FutureState::new_future(loop_val, source_traceback))?;
+    arm_future_finalizer(interp, inst, from_native_alloc);
+    Ok(())
+}
+
 /// Create a fresh `asyncio.Future` bound to `loop_val`.
 pub(crate) fn create_future_on_loop(interp: &mut Interpreter, loop_val: Value) -> Result<Value> {
     let inst = alloc_asyncio_instance(interp, "Future")?;
-    set_native_state(&inst, FutureState::new_future(loop_val))?;
+    init_future_instance(interp, &inst, loop_val, true)?;
     Ok(inst)
 }
 
@@ -773,6 +903,7 @@ pub(crate) fn future_set_exception(
         }
         st.exception = Some(exception);
         st.status = FutureStatus::Finished;
+        st.log_traceback = true;
         Ok(())
     })
     .map_err(|e| {
@@ -798,7 +929,10 @@ pub(crate) fn future_make_cancelled_error(interp: &mut Interpreter, fut: &Value)
 }
 
 pub(crate) fn future_result(interp: &mut Interpreter, fut: &Value) -> Result<Value> {
-    let (status, exc, res) = with_native_state::<FutureState, _>(fut, "Future", |st| {
+    let (status, exc, res) = with_native_state_mut::<FutureState, _>(fut, "Future", |st| {
+        if st.status == FutureStatus::Finished {
+            st.log_traceback = false;
+        }
         Ok((st.status, st.exception.clone(), st.result.clone()))
     })?;
     match status {
@@ -813,6 +947,7 @@ pub(crate) fn future_result(interp: &mut Interpreter, fut: &Value) -> Result<Val
         )),
         FutureStatus::Finished => {
             if let Some(e) = exc {
+                interp.reset_captured_frames_if_reraise(&e);
                 Err(PyError::raised(e))
             } else {
                 Ok(res.unwrap_or_else(Value::none))
@@ -822,7 +957,10 @@ pub(crate) fn future_result(interp: &mut Interpreter, fut: &Value) -> Result<Val
 }
 
 pub(crate) fn future_exception(interp: &mut Interpreter, fut: &Value) -> Result<Value> {
-    let (status, exc) = with_native_state::<FutureState, _>(fut, "Future", |st| {
+    let (status, exc) = with_native_state_mut::<FutureState, _>(fut, "Future", |st| {
+        if st.status == FutureStatus::Finished {
+            st.log_traceback = false;
+        }
         Ok((st.status, st.exception.clone()))
     })?;
     match status {
@@ -839,13 +977,88 @@ pub(crate) fn future_exception(interp: &mut Interpreter, fut: &Value) -> Result<
     }
 }
 
+pub(crate) fn future_del(interp: &mut Interpreter, fut: &Value) -> Result<()> {
+    let Some((log_tb, exc_opt, loop_val, src_tb)) =
+        try_with_native_state::<FutureState, _>(fut, |st| {
+            (
+                st.log_traceback,
+                st.exception.clone(),
+                st.loop_val.clone(),
+                st.source_traceback.clone(),
+            )
+        })
+    else {
+        return Ok(());
+    };
+    if !log_tb {
+        return Ok(());
+    }
+    let Some(exc) = exc_opt else {
+        return Ok(());
+    };
+    let _ = with_native_state_mut::<FutureState, _>(fut, "Future", |st| {
+        st.log_traceback = false;
+        Ok(())
+    });
+    if loop_val.is_none() {
+        return Ok(());
+    }
+    let cls_name = value_type_name_str(fut);
+    let mut entries = vec![
+        (
+            "message",
+            Value::string(format!("{cls_name} exception was never retrieved")),
+        ),
+        ("exception", exc),
+        ("future", fut.clone()),
+    ];
+    if let Some(tb) = src_tb {
+        entries.push(("source_traceback", tb));
+    }
+    let context = make_py_dict(&entries);
+    call_method(interp, &loop_val, "call_exception_handler", &[context])?;
+    Ok(())
+}
+
+pub(crate) fn task_del(interp: &mut Interpreter, task: &Value) -> Result<()> {
+    if let Some((is_pending_logged, loop_val, src_tb)) =
+        try_with_native_state::<FutureState, _>(task, |st| {
+            let log_pending = st.status == FutureStatus::Pending
+                && st.task.as_ref().is_some_and(|t| t.log_destroy_pending);
+            (
+                log_pending,
+                st.loop_val.clone(),
+                st.source_traceback.clone(),
+            )
+        })
+        && is_pending_logged
+        && !loop_val.is_none()
+    {
+        let mut entries = vec![
+            (
+                "message",
+                Value::string("Task was destroyed but it is pending!"),
+            ),
+            ("task", task.clone()),
+        ];
+        if let Some(tb) = src_tb {
+            entries.push(("source_traceback", tb));
+        }
+        let context = make_py_dict(&entries);
+        call_method(interp, &loop_val, "call_exception_handler", &[context])?;
+    }
+    future_del(interp, task)
+}
+
 pub(crate) fn future_cancel(
     interp: &mut Interpreter,
     fut: &Value,
     msg: Option<Value>,
 ) -> Result<bool> {
-    // Check if this is a `_GatheringFuture`.
-    let gathering = with_native_state::<FutureState, _>(fut, "Future", |st| {
+    // Check if this is a `_GatheringFuture` and clear `_log_traceback` unconditionally
+    // (CPython clears `_log_traceback = False` at the start of both Future.cancel and Task.cancel).
+    let gathering = with_native_state_mut::<FutureState, _>(fut, "Future", |st| {
+        st.log_traceback = false;
         Ok((st.is_done(), st.gathering_children.clone()))
     })?;
     if gathering.0 {
@@ -952,6 +1165,7 @@ pub(crate) fn task_cancel(
     msg: Option<Value>,
 ) -> Result<bool> {
     let waiter = with_native_state_mut::<FutureState, _>(task, "Task", |st| {
+        st.log_traceback = false;
         if st.is_done() {
             return Ok(None);
         }
@@ -1002,6 +1216,7 @@ fn task_finish_cancel(interp: &mut Interpreter, task: &Value, msg: Option<Value>
 }
 
 /// Initialize a `Task` instance (either regular or eager start).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn init_task_instance(
     interp: &mut Interpreter,
     task: &Value,
@@ -1010,6 +1225,7 @@ pub(crate) fn init_task_instance(
     name: Option<String>,
     context: Option<Value>,
     eager_start: bool,
+    from_native_alloc: bool,
 ) -> Result<()> {
     if !is_coroutine_obj(&coro) {
         let r = render_value_repr(interp, &coro)?;
@@ -1024,7 +1240,8 @@ pub(crate) fn init_task_instance(
     };
     let default_name = next_task_name();
     let task_name = name.unwrap_or(default_name);
-    let mut state = FutureState::new_future(loop_val.clone());
+    let source_traceback = capture_source_traceback(interp, &loop_val);
+    let mut state = FutureState::new_future(loop_val.clone(), source_traceback);
     state.task = Some(TaskInner {
         coro,
         name: task_name,
@@ -1032,8 +1249,10 @@ pub(crate) fn init_task_instance(
         num_cancels_requested: 0,
         fut_waiter: None,
         must_cancel: false,
+        log_destroy_pending: true,
     });
-    set_native_state(task, state)?;
+    set_native_state_traced(task, state)?;
+    arm_future_finalizer(interp, task, from_native_alloc);
 
     if eager_start {
         // CPython 3.12 eager_start=True: swap current_task, execute first step
@@ -1107,6 +1326,50 @@ pub(crate) fn task_step_run_inner(
     task_step_run_and_handle_result(interp, task, exc)
 }
 
+/// GC-traced callable used for `Task`'s done callback on its awaited future so
+/// a pending task waiting on an otherwise unreachable future participates in
+/// cyclic GC without pinning through an opaque bound native method.
+pub(crate) struct TaskWakeupCbState {
+    pub(crate) task: Value,
+}
+
+impl NativeGcTraverse for TaskWakeupCbState {
+    fn gc_traverse(&self, v: &mut GcVisitor<'_>) -> GcTraverse {
+        v.value(&self.task);
+        GcTraverse::Complete
+    }
+
+    fn gc_clear(&mut self) {
+        let _task = std::mem::replace(&mut self.task, Value::none());
+    }
+}
+
+pub(crate) fn make_task_wakeup_cb(interp: &mut Interpreter, task: &Value) -> Result<Value> {
+    let inst = alloc_asyncio_instance(interp, "_TaskWakeupCb")?;
+    set_native_state_traced(&inst, TaskWakeupCbState { task: task.clone() })?;
+    Ok(inst)
+}
+
+/// Move any frames captured in TLS during a native coroutine/callback step onto
+/// `exc_val.__traceback__` so (1) the stored exception carries its real Python
+/// traceback immediately (e.g. for `default_exception_handler` and later
+/// `future.result()`), and (2) unwound frame locals are not pinned in TLS
+/// across subsequent GC passes.
+pub(crate) fn attach_captured_traceback(interp: &mut Interpreter, exc_val: &Value) {
+    let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+    if frames.is_empty() {
+        return;
+    }
+    let existing_tb = interp
+        .get_attr(exc_val, "__traceback__")
+        .unwrap_or_else(|_| Value::none());
+    let tail = interp
+        .materialize_deferred_traceback(&existing_tb)
+        .unwrap_or(existing_tb);
+    let tb = interp.build_traceback_nodes_from_frames(&frames, tail);
+    let _ = interp.assign_attr(exc_val.clone(), "__traceback__", tb);
+}
+
 fn task_step_run_and_handle_result(
     interp: &mut Interpreter,
     task: &Value,
@@ -1120,6 +1383,7 @@ fn task_step_run_and_handle_result(
         Ok((t.coro.clone(), st.loop_val.clone(), t.context.clone()))
     })?;
 
+    let outer_frames = pyrust_core::take_captured_error_frames();
     let step_res = match exc {
         None => step_coro_once(interp, &coro, Value::none(), None),
         Some(e) => step_coro_once(interp, &coro, Value::none(), Some(PyError::raised(e))),
@@ -1128,6 +1392,15 @@ fn task_step_run_and_handle_result(
     match step_res {
         Err(err) => {
             let exc_val = pyerror_to_exc_value(interp, err)?;
+            if is_base_fatal_error_val(interp, &exc_val) {
+                task_finish_exception(interp, task, exc_val.clone())?;
+                return Err(PyError::raised(exc_val));
+            }
+            // Attach captured coroutine frames onto `exc_val.__traceback__` and
+            // restore outer frames so unwound locals are GC-traceable instead
+            // of staying pinned in TLS.
+            attach_captured_traceback(interp, &exc_val);
+            pyrust_core::restore_captured_error_frames(outer_frames);
             if is_cancelled_error_val(interp, &exc_val) {
                 let msg = with_native_state_mut::<FutureState, _>(task, "Task", |st| {
                     st.cancelled_exc = Some(exc_val);
@@ -1136,14 +1409,11 @@ fn task_step_run_and_handle_result(
                 task_finish_cancel(interp, task, msg)?;
                 return Ok(());
             }
-            if is_base_fatal_error_val(interp, &exc_val) {
-                task_finish_exception(interp, task, exc_val.clone())?;
-                return Err(PyError::raised(exc_val));
-            }
             task_finish_exception(interp, task, exc_val)?;
             Ok(())
         }
         Ok(CoroStep::Returned(val)) => {
+            pyrust_core::restore_captured_error_frames(outer_frames);
             let (must_cancel, msg) = with_native_state_mut::<FutureState, _>(task, "Task", |st| {
                 let mc = st
                     .task
@@ -1164,6 +1434,7 @@ fn task_step_run_and_handle_result(
             Ok(())
         }
         Ok(CoroStep::Yielded(yielded)) => {
+            pyrust_core::restore_captured_error_frames(outer_frames);
             if yielded.is_none() {
                 // `yield None` (sleep(0) fairness): reschedule on next turn.
                 let step_cb = interp.get_attr(task, "_step_run")?;
@@ -1237,7 +1508,7 @@ fn task_step_run_and_handle_result(
                                 }
                                 Ok((mc, st.cancel_message.clone()))
                             })?;
-                        let wakeup_cb = interp.get_attr(task, "_wakeup")?;
+                        let wakeup_cb = make_task_wakeup_cb(interp, task)?;
                         if has_native_state::<FutureState>(&yielded) {
                             future_add_done_callback(interp, &yielded, wakeup_cb, Some(ctx))?;
                         } else {

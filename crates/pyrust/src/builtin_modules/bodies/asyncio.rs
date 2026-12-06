@@ -18,7 +18,8 @@ use crate::builtin_modules::asyncio_rt::{
     DEVNULL_SENTINEL, EventState, FIRST_COMPLETED, FIRST_EXCEPTION, FutureState, FutureStatus,
     LockState, PIPE_SENTINEL, ProcessState, QueueKind, QueueState, RunnerLifecycle, RunnerState,
     STDOUT_SENTINEL, SemaphoreState, StreamReaderProtocolState, StreamReaderState,
-    StreamWriterState, SubprocessStreamProtocolState, TaskGroupState, TimeoutState, TimeoutStatus,
+    StreamWriterState, SubprocessStreamProtocolState, TaskGroupState, TaskWakeupCbState,
+    TimeoutState, TimeoutStatus,
     awaitable::{
         self, AsCompletedState, BarrierWaitPhase, ChainCheckCancelCbState,
         ChainSetConcurrentStateCbState, ChainSetStateCbState, CondWaitPhase, ConstFactoryState,
@@ -215,6 +216,191 @@ fn flow_control_protocol_call(interp: &mut Interpreter, this: &Value, method: &s
         ("protocol", protocol),
     ]);
     asyncio_rt::call_method(interp, &loop_val, "call_exception_handler", &[context])?;
+    Ok(())
+}
+
+/// Build CPython's `(type(exc), exc, exc.__traceback__)` tuple for `logging`.
+fn exc_info_tuple(interp: &mut Interpreter, exc: &Value) -> Result<Value> {
+    let exc_type = asyncio_rt::call_pos(
+        interp,
+        Value::builtin_function("type"),
+        std::slice::from_ref(exc),
+    )?;
+    let exc_tb = interp
+        .get_attr(exc, "__traceback__")
+        .unwrap_or_else(|_| Value::none());
+    Ok(Value::tuple(vec![exc_type, exc.clone(), exc_tb]))
+}
+
+/// Emit an error message through `asyncio.log.logger.error(msg, exc_info=...)`.
+fn log_asyncio_error(interp: &mut Interpreter, msg: String, exc_info: Value) -> Result<()> {
+    let log_mod = interp.load_module("asyncio.log")?;
+    let logger = interp.get_attr(&log_mod, "logger")?;
+    let _ = asyncio_rt::call_method_kw(
+        interp,
+        &logger,
+        "error",
+        &[Value::string(msg)],
+        &[("exc_info", exc_info)],
+    )?;
+    Ok(())
+}
+
+/// `BaseEventLoop.default_exception_handler(context)` matching CPython 3.12.3.
+fn default_exception_handler_impl(interp: &mut Interpreter, context: &Value) -> Result<()> {
+    let msg_val = asyncio_rt::call_method(interp, context, "get", &[Value::string("message")])?;
+    let message = if interp.truthy_value(&msg_val)? {
+        let s = asyncio_rt::call_pos(interp, Value::builtin_function("str"), &[msg_val])?;
+        s.as_str().unwrap_or("").to_owned()
+    } else {
+        "Unhandled exception in event loop".to_string()
+    };
+
+    let exc_val = asyncio_rt::call_method(interp, context, "get", &[Value::string("exception")])?;
+    let exc_info = if !exc_val.is_none() {
+        exc_info_tuple(interp, &exc_val)?
+    } else {
+        Value::bool_(false)
+    };
+
+    let mut log_lines = vec![message];
+    let sorted_keys = asyncio_rt::call_pos(
+        interp,
+        Value::builtin_function("sorted"),
+        std::slice::from_ref(context),
+    )?;
+    let keys: Vec<Value> = sorted_keys.as_list().map(|l| l.to_vec()).unwrap_or_default();
+    for key in keys {
+        let key_str = if let Some(s) = key.as_str() {
+            s.to_owned()
+        } else {
+            let s = asyncio_rt::call_pos(
+                interp,
+                Value::builtin_function("str"),
+                std::slice::from_ref(&key),
+            )?;
+            s.as_str().unwrap_or("").to_owned()
+        };
+        if key_str == "message" || key_str == "exception" {
+            continue;
+        }
+        let val = interp.eval_index(context, key)?;
+        let rendered = if key_str == "source_traceback" || key_str == "handle_traceback" {
+            let tb_mod = interp.load_module("traceback")?;
+            let format_list = interp.get_attr(&tb_mod, "format_list")?;
+            let formatted = asyncio_rt::call_pos(interp, format_list, &[val])?;
+            let mut joined = String::new();
+            if let Some(items) = formatted.as_list() {
+                for item in items.iter() {
+                    if let Some(s) = item.as_str() {
+                        joined.push_str(s);
+                    }
+                }
+            }
+            let header = if key_str == "source_traceback" {
+                "Object created at (most recent call last):\n"
+            } else {
+                "Handle created at (most recent call last):\n"
+            };
+            format!("{header}{}", joined.trim_end())
+        } else {
+            render_value_repr(interp, &val)?
+        };
+        log_lines.push(format!("{key_str}: {rendered}"));
+    }
+
+    log_asyncio_error(interp, log_lines.join("\n"), exc_info)
+}
+
+/// `BaseEventLoop.call_exception_handler(context)` matching CPython 3.12.3.
+fn call_exception_handler_impl(
+    interp: &mut Interpreter,
+    loop_val: &Value,
+    context: &Value,
+) -> Result<()> {
+    let handler = with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| {
+        Ok(st.exception_handler.clone())
+    })?;
+    if let Some(h) = handler {
+        let run_custom = (|| -> Result<()> {
+            let mut thing =
+                asyncio_rt::call_method(interp, context, "get", &[Value::string("task")])
+                    .unwrap_or_else(|_| Value::none());
+            if thing.is_none() {
+                thing = asyncio_rt::call_method(interp, context, "get", &[Value::string("future")])
+                    .unwrap_or_else(|_| Value::none());
+            }
+            if thing.is_none() {
+                thing = asyncio_rt::call_method(interp, context, "get", &[Value::string("handle")])
+                    .unwrap_or_else(|_| Value::none());
+            }
+            let ctx = if !thing.is_none()
+                && let Ok(get_ctx) = interp.get_attr(&thing, "get_context")
+            {
+                Some(asyncio_rt::call_pos(interp, get_ctx, &[])?)
+            } else {
+                None
+            };
+            if let Some(ref c) = ctx
+                && !c.is_none()
+                && let Ok(run_m) = interp.get_attr(c, "run")
+            {
+                asyncio_rt::call_pos(interp, run_m, &[h, loop_val.clone(), context.clone()])?;
+            } else {
+                asyncio_rt::call_pos(interp, h, &[loop_val.clone(), context.clone()])?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = run_custom {
+            let exc = asyncio_rt::pyerror_to_exc_value(interp, err)?;
+            if asyncio_rt::is_base_fatal_error_val(interp, &exc) {
+                return Err(PyError::raised(exc));
+            }
+            let err_ctx = asyncio_rt::make_py_dict(&[
+                (
+                    "message",
+                    Value::string("Unhandled error in exception handler"),
+                ),
+                ("exception", exc),
+                ("context", context.clone()),
+            ]);
+            if let Err(err2) = asyncio_rt::call_method(
+                interp,
+                loop_val,
+                "default_exception_handler",
+                &[err_ctx],
+            ) {
+                let exc2 = asyncio_rt::pyerror_to_exc_value(interp, err2)?;
+                if asyncio_rt::is_base_fatal_error_val(interp, &exc2) {
+                    return Err(PyError::raised(exc2));
+                }
+                let ei = exc_info_tuple(interp, &exc2).unwrap_or_else(|_| Value::bool_(false));
+                let _ = log_asyncio_error(
+                    interp,
+                    "Exception in default exception handler while handling an unexpected error in custom exception handler"
+                        .to_string(),
+                    ei,
+                );
+            }
+        }
+    } else if let Err(err) = asyncio_rt::call_method(
+        interp,
+        loop_val,
+        "default_exception_handler",
+        std::slice::from_ref(context),
+    ) {
+        let exc = asyncio_rt::pyerror_to_exc_value(interp, err)?;
+        if asyncio_rt::is_base_fatal_error_val(interp, &exc) {
+            return Err(PyError::raised(exc));
+        }
+        let ei = exc_info_tuple(interp, &exc).unwrap_or_else(|_| Value::bool_(false));
+        let _ = log_asyncio_error(
+            interp,
+            "Exception in default exception handler".to_string(),
+            ei,
+        );
+    }
     Ok(())
 }
 
@@ -871,6 +1057,12 @@ pyrust_module! {
                 Ok(fs.is_done())
             })?;
             if outer_done {
+                let is_canc = with_native_state::<FutureState, _>(&fut.0, "Future", |fs| {
+                    Ok(fs.is_cancelled())
+                })?;
+                if !is_canc {
+                    let _ = asyncio_rt::future_exception(_interp, &fut.0)?;
+                }
                 return Ok(Value::none());
             }
             if !st.return_exceptions {
@@ -997,6 +1189,12 @@ pyrust_module! {
                 Ok(fs.is_cancelled())
             })?;
             if outer_canc {
+                let inner_canc = with_native_state::<FutureState, _>(&inner.0, "Future", |fs| {
+                    Ok(fs.is_cancelled())
+                })?;
+                if !inner_canc {
+                    let _ = asyncio_rt::future_exception(_interp, &inner.0)?;
+                }
                 return Ok(Value::none());
             }
             let inner_canc = with_native_state::<FutureState, _>(&inner.0, "Future", |fs| {
@@ -1146,6 +1344,17 @@ pyrust_module! {
         }
     }
 
+    #[native_state(TaskWakeupCbState)]
+    class _TaskWakeupCb {
+        fn __call__(#[positional_only] self_val: PyValueRef<'_>, future: PyValue) -> Result<Value> {
+            let task = with_state(self_val.0, |st| Ok(st.task.clone()))?;
+            if !task.is_none() {
+                asyncio_rt::task_wakeup(_interp, &task, &future.0)?;
+            }
+            Ok(Value::none())
+        }
+    }
+
     #[native_state(EagerTaskFactoryState)]
     class _EagerTaskFactory {
         fn __call__(
@@ -1208,6 +1417,36 @@ pyrust_module! {
             Ok(Value::string(st.status.as_str()))
         }
 
+        #[getter]
+        fn _log_traceback(#[state] st: &FutureState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(st.log_traceback))
+        }
+
+        #[setter("_log_traceback")]
+        fn set_log_traceback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            if _interp.truthy_value(&val.0)? {
+                return Err(PyError::named(
+                    "ValueError",
+                    "_log_traceback can only be set to False",
+                ));
+            }
+            with_state_mut(self_val.0, |st| {
+                st.log_traceback = false;
+                Ok(())
+            })?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn _source_traceback(#[state] st: &FutureState) -> Result<Value> {
+            let _ = _interp;
+            Ok(st.source_traceback.clone().unwrap_or_else(Value::none))
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[keyword_only] #[default(OptionalArg::Omitted)] r#loop: OptValueRef<'_>,
@@ -1216,7 +1455,12 @@ pyrust_module! {
                 Some(l) => l,
                 None => asyncio_rt::get_running_loop_or_err()?,
             };
-            set_state(self_val.0, FutureState::new_future(lv))?;
+            asyncio_rt::init_future_instance(_interp, self_val.0, lv, false)?;
+            Ok(Value::none())
+        }
+
+        fn __del__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            asyncio_rt::future_del(_interp, self_val.0)?;
             Ok(Value::none())
         }
 
@@ -1363,7 +1607,36 @@ pyrust_module! {
                 task_name,
                 opt_value_cloned(context),
                 eager_start.0,
+                false,
             )?;
+            Ok(Value::none())
+        }
+
+        fn __del__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            asyncio_rt::task_del(_interp, self_val.0)?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn _log_destroy_pending(#[state] st: &FutureState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(
+                st.task.as_ref().is_some_and(|t| t.log_destroy_pending),
+            ))
+        }
+
+        #[setter("_log_destroy_pending")]
+        fn set_log_destroy_pending(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            let b = _interp.truthy_value(&val.0)?;
+            with_state_mut(self_val.0, |st| {
+                if let Some(ref mut t) = st.task {
+                    t.log_destroy_pending = b;
+                }
+                Ok(())
+            })?;
             Ok(Value::none())
         }
 
@@ -4425,6 +4698,9 @@ pyrust_module! {
             }
             drop(cleared);
             asyncio_rt::clear_loop_tasks(self_val.0);
+            if pyrust_core::has_pending_finalizers() {
+                _interp.run_pending_finalizers();
+            }
             if let Some(executor) = executor {
                 let shutdown = _interp.get_attr(&executor, "shutdown")?;
                 asyncio_rt::call_kw(_interp, shutdown, &[], &[("wait", Value::bool_(false))])?;
@@ -4500,9 +4776,9 @@ pyrust_module! {
 
         fn default_exception_handler(
             #[positional_only] _self: PyValueRef<'_>,
-            _context: PyValue,
+            context: PyValue,
         ) -> Result<Value> {
-            let _ = _interp;
+            default_exception_handler_impl(_interp, &context.0)?;
             Ok(Value::none())
         }
 
@@ -4510,17 +4786,7 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             context: PyValue,
         ) -> Result<Value> {
-            let handler = with_state(self_val.0, |st| Ok(st.exception_handler.clone()))?;
-            if let Some(h) = handler {
-                let _ = asyncio_rt::call_pos(_interp, h, &[self_val.0.clone(), context.0]);
-            } else {
-                let _ = asyncio_rt::call_method(
-                    _interp,
-                    self_val.0,
-                    "default_exception_handler",
-                    &[context.0],
-                );
-            }
+            call_exception_handler_impl(_interp, self_val.0, &context.0)?;
             Ok(Value::none())
         }
 
@@ -6963,6 +7229,22 @@ pyrust_module! {
                 children.push(existing_fut.clone());
             } else {
                 let fut = asyncio_rt::ensure_future_impl(_interp, arg.clone(), loop_val.clone())?;
+                if !asyncio_rt::same_object(&fut, arg) {
+                    if has_native_state::<FutureState>(&fut) {
+                        let _ = with_native_state_mut::<FutureState, _>(&fut, "Future", |fs| {
+                            if let Some(ref mut t) = fs.task {
+                                t.log_destroy_pending = false;
+                            }
+                            Ok(())
+                        });
+                    } else {
+                        let _ = _interp.assign_attr(
+                            fut.clone(),
+                            "_log_destroy_pending",
+                            Value::bool_(false),
+                        );
+                    }
+                }
                 if loop_val.is_none() {
                     let fl = with_native_state::<FutureState, _>(&fut, "Future", |fs| {
                         Ok(fs.loop_val.clone())
