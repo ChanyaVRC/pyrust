@@ -142,32 +142,21 @@ impl Interpreter {
                 return Err(pyrust_core::value_err!("generator already executing"));
             }
 
-            // GeneratorFrame path: drive the generator to exhaustion.
+            // GeneratorFrame path: drain the generator to exhaustion in one
+            // VM entry (#3914). The cell stays mutably borrowed throughout,
+            // so a re-entrant `list(g)` from inside `g` still raises the
+            // already-executing error above.
             if tid == TypeId::of::<GeneratorFrame>() {
                 let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
-                loop {
-                    let mut borrow = state_rc
-                        .try_borrow_mut()
-                        .map_err(|_| pyrust_core::value_err!("generator already executing"))?;
-                    if borrow.is::<GenDriving>() {
-                        return Err(pyrust_core::value_err!("generator already executing"));
-                    }
-                    let frame = borrow
-                        .downcast_mut::<GeneratorFrame>()
-                        .ok_or_else(|| PyError::runtime("invalid generator state".to_string()))?;
-                    if frame.done {
-                        break;
-                    }
-                    match self.resume_generator(frame) {
-                        Ok(yielded) => {
-                            drop(borrow);
-                            items.push(yielded);
-                        }
-                        Err(ref error) if is_stop_iteration_error(error) => break,
-                        Err(error) => return Err(error),
-                    }
-                }
+                let mut borrow = state_rc
+                    .try_borrow_mut()
+                    .map_err(|_| pyrust_core::value_err!("generator already executing"))?;
+                let frame = borrow
+                    .downcast_mut::<GeneratorFrame>()
+                    .ok_or_else(|| PyError::runtime("invalid generator state".to_string()))?;
+                self.resume_generator_collect(frame, &mut items)?;
+                drop(borrow);
                 pyrust_core::restore_captured_error_frames(saved);
                 return Ok(items);
             }

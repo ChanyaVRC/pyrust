@@ -1382,6 +1382,98 @@ assert exc_first == 42
     }
 
     #[test]
+    fn collect_sink_scope_restores_the_previous_sink_on_every_exit() {
+        use super::CollectSinkScope;
+        use crate::interpreter::CollectSink;
+        use std::ptr::NonNull;
+
+        let mut interp = Interpreter::default();
+        let mut outer_regs = [Value::none()];
+        let mut inner_regs = [Value::none()];
+        let mut outer_items: Vec<Value> = Vec::new();
+        let mut inner_items: Vec<Value> = Vec::new();
+        let outer = CollectSink {
+            frame_regs: NonNull::from(&mut outer_regs[0]),
+            items: NonNull::from(&mut outer_items),
+        };
+        let inner = CollectSink {
+            frame_regs: NonNull::from(&mut inner_regs[0]),
+            items: NonNull::from(&mut inner_items),
+        };
+        assert!(interp.cold.collect_sink.is_none());
+
+        // A drain nested inside a drained body hands the outer sink back.
+        {
+            let mut scope = CollectSinkScope::enter(&mut interp, outer);
+            {
+                let nested = CollectSinkScope::enter(&mut scope, inner);
+                assert_eq!(
+                    nested.cold.collect_sink.map(|sink| sink.frame_regs),
+                    Some(inner.frame_regs)
+                );
+            }
+            assert_eq!(
+                scope.cold.collect_sink.map(|sink| sink.frame_regs),
+                Some(outer.frame_regs)
+            );
+        }
+        assert!(interp.cold.collect_sink.is_none());
+
+        // A panic unwinding out of the VM entry clears it as well, so the sink
+        // never outlives the item buffer it points at.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = CollectSinkScope::enter(&mut interp, outer);
+            std::panic::resume_unwind(Box::new("unwinding through a drain"));
+        }));
+        assert!(unwound.is_err());
+        assert!(interp.cold.collect_sink.is_none());
+    }
+
+    #[test]
+    fn collect_sink_is_cleared_when_a_drained_generator_raises() {
+        let mut interp = Interpreter::default();
+        let result = interp.exec_source(
+            r#"
+def inner():
+    yield 1
+    raise ValueError("inner boom")
+
+def outer():
+    yield "a"
+    try:
+        list(inner())
+    except ValueError:
+        yield "caught"
+    yield "b"
+
+assert list(outer()) == ["a", "caught", "b"]
+
+def boom():
+    yield 1
+    yield 2
+    raise KeyError("boom")
+
+list(boom())
+"#,
+            None,
+            None,
+        );
+        assert!(result.is_err(), "the KeyError must escape list(boom())");
+        assert!(
+            interp.cold.collect_sink.is_none(),
+            "an error escaping a drain must clear the sink"
+        );
+        interp
+            .exec_source(
+                "def g():\n    yield 1\n    yield 2\nassert list(g()) == [1, 2]\n",
+                None,
+                None,
+            )
+            .expect("later drains must still work");
+        assert!(interp.cold.collect_sink.is_none());
+    }
+
+    #[test]
     fn fncode_heap_bytes_per_insn_budget_and_report() {
         use std::collections::HashSet;
         use std::mem::size_of;

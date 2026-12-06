@@ -676,6 +676,18 @@ impl SharedFeatureStates {
     }
 }
 
+/// Where a generator frame drained in one VM entry sends its plain `yield`
+/// values (#3914; see `InterpreterColdState::collect_sink`).
+#[derive(Clone, Copy)]
+pub(crate) struct CollectSink {
+    /// The drained frame's register file. It identifies the frame, so a yield
+    /// from any other generator resumed natively inside the body still leaves
+    /// the VM as usual.
+    pub(crate) frame_regs: std::ptr::NonNull<Value>,
+    /// The consumer's item buffer, which each yielded value is pushed onto.
+    pub(crate) items: std::ptr::NonNull<Vec<Value>>,
+}
+
 /// Cold, rarely-used interpreter metadata, caches, and diagnostic/guard tables
 /// extracted behind a single `Box<InterpreterColdState>` (issue #3162).
 ///
@@ -876,6 +888,11 @@ pub(crate) struct InterpreterColdState {
     /// (#3572) returned `NotImplemented`; picked up by the dispatch loop's
     /// out-of-range-`pc` branch (`VM_PC_PENDING_BINARY_RESUME`).
     pub(crate) pending_binary_resume: Option<usize>,
+    /// The native consumer (`list()`, `tuple()`, unpacking, ...) draining a
+    /// generator frame in one VM entry (#3914). Installed only by
+    /// `resume_generator_collect`'s `CollectSinkScope`, which restores the
+    /// previous value on every exit, unwind included.
+    pub(crate) collect_sink: Option<CollectSink>,
     /// Side-stack of `(caller_regs_ptr, line)` for non-trampolined calls so
     /// cold frame inspection (`warnings.warn(stacklevel=...)`) can recover the
     /// exact caller line without changing `VmFrameView` or `Interpreter` size.
@@ -1048,6 +1065,7 @@ impl InterpreterColdState {
             inlined_comp_escaped_span: None,
             pending_caller_raise: None,
             pending_binary_resume: None,
+            collect_sink: None,
             call_site_lines: Vec::new(),
             feature_states,
             runtime_config: Rc::new(RuntimeConfig::default()),

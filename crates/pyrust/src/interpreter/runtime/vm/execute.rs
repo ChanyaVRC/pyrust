@@ -984,6 +984,22 @@ impl Interpreter {
                 Insn::Yield { src, dst } => {
                     let yielded = vm_try!(vm_read(&regs, *src, num_locals));
                     regs[*dst as usize] = Value::none();
+                    // A native consumer draining this very frame in one VM
+                    // entry (#3914) takes the value, and the body resumes at
+                    // once with the `None` a `next()` sends (already in
+                    // `dst`). Only on the leave-the-VM path: a gen-drive
+                    // yield is never the drained frame's.
+                    if self.gen_drive_stack.len() == gen_base
+                        && let Some(sink) = self.cold.collect_sink
+                        && sink.frame_regs == regs.non_null_ptr()
+                        && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+                    {
+                        // SAFETY: `CollectSinkScope` keeps the sink installed
+                        // only while its item buffer is alive and untouched
+                        // by anything but this frame's yields.
+                        unsafe { (*sink.items.as_ptr()).push(yielded) };
+                        continue 'vm;
+                    }
                     vm_yield!(yielded, pc, *dst);
                 }
                 Insn::GetIter(slot, src) => {
