@@ -1068,6 +1068,109 @@ fn instance_attrs_hinted_access_survives_index_build_and_dict_replacement() {
 }
 
 #[test]
+fn instance_attrs_insert_hinted_keyed_fresh_append_and_edge_cases() {
+    let key_x = crate::intern_attr_key("x");
+    let key_y = crate::intern_attr_key("y");
+    let key_z = crate::intern_attr_key("z");
+    assert!(Rc::ptr_eq(&key_x, &crate::intern_attr_key("x")));
+
+    let hint_x = std::cell::Cell::new(0u16);
+    let hint_y = std::cell::Cell::new(1u16);
+    let hint_z = std::cell::Cell::new(2u16);
+    let reserve_9 = std::cell::Cell::new(9u16);
+
+    // Fresh empty instance: first store appends at 0, subsequent stores append
+    // at hint without duplicate keys, preserving insertion order.
+    let mut attrs = InstanceAttrs::new();
+    assert!(
+        attrs
+            .insert_hinted_keyed(&key_x, true, Value::int(1), &hint_x, &reserve_9)
+            .is_none()
+    );
+    assert!(
+        attrs
+            .insert_hinted_keyed(&key_y, true, Value::int(2), &hint_y, &reserve_9)
+            .is_none()
+    );
+    assert!(
+        attrs
+            .insert_hinted_keyed(&key_z, true, Value::int(3), &hint_z, &reserve_9)
+            .is_none()
+    );
+    let order: Vec<&str> = attrs.keys().map(|k| k.as_ref()).collect();
+    assert_eq!(order, vec!["x", "y", "z"]);
+
+    // Overwrite hit at hint returns previous value and keeps order.
+    let old = attrs.insert_hinted_keyed(&key_y, true, Value::int(20), &hint_y, &reserve_9);
+    assert_eq!(old.and_then(|v| v.as_int()), Some(2));
+    assert_eq!(attrs.get("y").and_then(Value::as_int), Some(20));
+
+    // Critical soundness check: `len == hint` when `key_y` ALREADY exists at an
+    // earlier index (different insertion order on another instance) must
+    // overwrite in place instead of appending a duplicate key!
+    let mut alt = InstanceAttrs::new();
+    alt.insert("y", Value::int(10));
+    assert_eq!(alt.len(), 1);
+    hint_y.set(1);
+    let prev = alt.insert_hinted_keyed(&key_y, true, Value::int(99), &hint_y, &reserve_9);
+    assert_eq!(prev.and_then(|v| v.as_int()), Some(10));
+    assert_eq!(alt.len(), 1);
+    assert_eq!(alt.get("y").and_then(Value::as_int), Some(99));
+    assert_eq!(hint_y.get(), 0);
+
+    // Non-interned key (> 40 bytes) works for first store, append, and overwrite.
+    let long_name = "a_very_long_attribute_name_exceeding_forty_bytes_limit";
+    let long_key = crate::intern_attr_key(long_name);
+    assert!(!Rc::ptr_eq(&long_key, &crate::intern_attr_key(long_name)));
+    let long_hint = std::cell::Cell::new(0u16);
+    let mut long_attrs = InstanceAttrs::new();
+    assert!(
+        long_attrs
+            .insert_hinted_keyed(&long_key, false, Value::int(7), &long_hint, &reserve_9)
+            .is_none()
+    );
+    // Overwrite via a distinct Rc<str> allocation with identical bytes.
+    let long_key2 = crate::intern_attr_key(long_name);
+    let prev_long =
+        long_attrs.insert_hinted_keyed(&long_key2, false, Value::int(8), &long_hint, &reserve_9);
+    assert_eq!(prev_long.and_then(|v| v.as_int()), Some(7));
+    assert_eq!(long_attrs.len(), 1);
+    assert_eq!(long_attrs.get(long_name).and_then(Value::as_int), Some(8));
+
+    // Crossing INDEX_THRESHOLD (>16 attrs) builds and updates the side index.
+    let mut wide = InstanceAttrs::new();
+    for i in 0..24 {
+        let k = crate::intern_attr_key(&format!("attr_{i}"));
+        let h = std::cell::Cell::new(i as u16);
+        let r = std::cell::Cell::new(4u16);
+        assert!(
+            wide.insert_hinted_keyed(&k, true, Value::int(i), &h, &r)
+                .is_none()
+        );
+    }
+    assert_eq!(wide.len(), 24);
+    for i in 0..24 {
+        assert_eq!(
+            wide.get(&format!("attr_{i}")).and_then(Value::as_int),
+            Some(i)
+        );
+    }
+
+    // Dict-backed instance (`obj.__dict__ = d`) routes through the replacement dict.
+    let mut dict_backed = InstanceAttrs::new();
+    dict_backed.insert("x", Value::int(1));
+    let live = Value::dict(PyDict::default());
+    dict_backed.set_dict_ref(live);
+    hint_x.set(0);
+    dict_backed.insert_hinted_keyed(&key_x, true, Value::int(42), &hint_x, &reserve_9);
+    assert_eq!(dict_backed.inline_get("x").and_then(Value::as_int), Some(1));
+    assert_eq!(
+        dict_backed.get_cloned("x").and_then(|v| v.as_int()),
+        Some(42)
+    );
+}
+
+#[test]
 fn store_tuple_pair_reuses_unique_slot_and_preserves_aliases() {
     let payload_a = Value::list(vec![Value::int(1)]);
     let payload_b = Value::list(vec![Value::int(2)]);

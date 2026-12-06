@@ -43,8 +43,7 @@ use crate::value::Value;
 /// look like the cached class (the ABA problem), without creating a
 /// `FnCode -> class -> function -> FnCode` strong-reference cycle.
 /// Boxed payload for [`AttrCacheEntry::ClassAttr`] so the enum stays at 32 bytes
-/// while keeping hot [`AttrCacheEntry::InstanceAttr`] and
-/// [`AttrCacheEntry::SetInstanceAttr`] entries unboxed inline.
+/// while keeping hot [`AttrCacheEntry::InstanceAttr`] entries unboxed inline.
 #[derive(Clone)]
 pub struct ClassAttrCacheEntry {
     /// Weak allocation identity of the class observed at cache fill.
@@ -64,6 +63,30 @@ pub struct NativeClassMethodCacheEntry {
     pub class_version: u64,
     pub epoch: u64,
     pub plan: pyrust_builtins::classmethod::NativeClassMethodCachePlan,
+}
+
+/// Boxed payload for [`AttrCacheEntry::SetInstanceAttr`] (#3924).
+///
+/// Keeps the site's pre-interned attribute key, verified slot hint, and
+/// observed initial attribute reservation count off the inline
+/// [`AttrCacheEntry`] enum so the enum stays within its 32-byte budget.
+#[derive(Clone)]
+pub struct SetInstanceAttrCacheEntry {
+    pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    pub class_version: u64,
+    pub epoch: u64,
+    /// Pre-interned attribute key (`pyrust_core::intern_attr_key`) for this site.
+    pub key: std::rc::Rc<str>,
+    /// Entry index where this site last found or appended `key` in
+    /// `InstanceAttrs` (#3565); a verified guess, never trusted.
+    pub index_hint: std::cell::Cell<u16>,
+    /// Observed inline `InstanceAttrs` capacity reserved on a first push into
+    /// an empty instance (`max(4, observed_attr_count)`).
+    pub reserve_hint: std::cell::Cell<u16>,
+    /// True when `key` is guaranteed to be the canonical thread-interned
+    /// allocation from `pyrust_core::intern_attr_key`, allowing pointer-only
+    /// comparisons against `InstanceAttrs::entries` keys.
+    pub key_interned: bool,
 }
 
 /// Boxed payload for [`AttrCacheEntry::SlotAttr`] and
@@ -333,12 +356,7 @@ pub enum AttrCacheEntry {
     /// `lookup_class_attr` MRO walk in `assign_attr_instance`.  Same invalidation
     /// as `InstanceAttr`.
     SetInstanceAttr {
-        class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
-        class_version: u64,
-        epoch: u64,
-        /// Entry index where this site last found the name in
-        /// `InstanceAttrs` (#3565); a verified guess, never trusted.
-        index_hint: std::cell::Cell<u16>,
+        entry: Box<SetInstanceAttrCacheEntry>,
     },
     /// Monomorphic `__slots__` slot write cache (issue #3378).  Filled when a
     /// `SetAttr` site resolves to the class's own `member_descriptor` with the
@@ -472,9 +490,8 @@ impl AttrCacheEntry {
         use AttrCacheReceiver::{Class, Instance};
         Some(match self {
             Self::ClassAttr(entry) => (&entry.class_ptr, Instance),
-            Self::InstanceAttr { class_ptr, .. } | Self::SetInstanceAttr { class_ptr, .. } => {
-                (class_ptr, Instance)
-            }
+            Self::InstanceAttr { class_ptr, .. } => (class_ptr, Instance),
+            Self::SetInstanceAttr { entry } => (&entry.class_ptr, Instance),
             Self::SlotAttr(entry) | Self::SetSlotAttr(entry) => (&entry.class_ptr, Instance),
             Self::PropertyGet(entry) => (&entry.class_ptr, Instance),
             Self::TupleItem(entry) => (&entry.class_ptr, Instance),
@@ -501,20 +518,17 @@ impl AttrCacheEntry {
                     index_hint,
                 },
                 false,
-            )
-            | (
-                Self::SetInstanceAttr {
-                    class_ptr,
-                    class_version,
-                    epoch,
-                    index_hint,
-                },
-                true,
             ) => (
                 class_ptr,
                 *class_version,
                 *epoch,
                 PolyAttrStorage::Dict(index_hint.clone()),
+            ),
+            (Self::SetInstanceAttr { entry }, true) => (
+                &entry.class_ptr,
+                entry.class_version,
+                entry.epoch,
+                PolyAttrStorage::Dict(entry.index_hint.clone()),
             ),
             (Self::SlotAttr(entry), false) | (Self::SetSlotAttr(entry), true) => (
                 &entry.class_ptr,
@@ -638,16 +652,13 @@ impl std::fmt::Debug for AttrCacheEntry {
                     entry.epoch
                 )
             }
-            AttrCacheEntry::SetInstanceAttr {
-                class_ptr,
-                class_version,
-                epoch,
-                ..
-            } => {
+            AttrCacheEntry::SetInstanceAttr { entry } => {
                 write!(
                     f,
-                    "SetInstanceAttr({:?}, v{class_version}, e{epoch})",
-                    class_ptr.as_ptr()
+                    "SetInstanceAttr({:?}, v{}, e{})",
+                    entry.class_ptr.as_ptr(),
+                    entry.class_version,
+                    entry.epoch
                 )
             }
             AttrCacheEntry::SetSlotAttr(entry) => {

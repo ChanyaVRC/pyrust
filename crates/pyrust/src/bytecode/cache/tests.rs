@@ -1449,3 +1449,33 @@ fn poly_attr_entry_is_boxed_and_holds_classes_weakly() {
     assert_eq!(poly.shapes[1].class_ptr.as_ptr(), second_ptr);
     assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
 }
+
+/// Issue #3924: `SetInstanceAttr` carries a boxed payload with its pre-interned
+/// key and reservation hint so `AttrCacheEntry` remains <= 32 bytes.
+#[test]
+fn set_instance_attr_entry_is_boxed_and_preserves_size_budget() {
+    let class = Rc::new(RefCell::new(PyClass::new(
+        "Point",
+        "Point",
+        None,
+        IndexMap::new(),
+    )));
+    let key = pyrust_core::intern_attr_key("x");
+    let entry = AttrCacheEntry::SetInstanceAttr {
+        entry: Box::new(super::SetInstanceAttrCacheEntry {
+            class_ptr: Rc::downgrade(&class),
+            class_version: 3,
+            epoch: 5,
+            key: Rc::clone(&key),
+            index_hint: std::cell::Cell::new(1),
+            reserve_hint: std::cell::Cell::new(4),
+            key_interned: true,
+        }),
+    };
+    assert!(entry.poly_shape(false).is_none());
+    let shape = entry.poly_shape(true).expect("SetInstanceAttr poly_shape");
+    assert_eq!(shape.class_version, 3);
+    assert_eq!(shape.epoch, 5);
+    assert_eq!(Rc::strong_count(&class), 1);
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+}

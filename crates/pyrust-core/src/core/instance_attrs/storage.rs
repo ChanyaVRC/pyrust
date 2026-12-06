@@ -639,7 +639,12 @@ impl InstanceAttrs {
     /// Append a key known to be absent from `entries` (interning its name and
     /// keeping the wide-instance index in sync).
     fn append_new_inline(&mut self, name: &str, value: Value) {
-        let key = intern_attr_key(name);
+        self.append_new_inline_keyed(intern_attr_key(name), value);
+    }
+
+    /// Append a key known to be absent from `entries`, using a caller-supplied
+    /// interned `Rc<str>` key and keeping the wide-instance index in sync.
+    fn append_new_inline_keyed(&mut self, key: Rc<str>, value: Value) {
         let slot = self.entries.len();
         if let Some(index) = self.aux.as_mut().and_then(|aux| aux.index.as_mut()) {
             index.insert(Rc::clone(&key), slot);
@@ -652,6 +657,50 @@ impl InstanceAttrs {
         {
             self.build_index();
         }
+    }
+
+    /// Inline fast path for the first attribute store on an empty inline
+    /// `InstanceAttrs`: reserves `max(4, reserve_cap)` once and appends the
+    /// pre-interned key with zero lookup or TLS interning (#3924).
+    #[inline(always)]
+    fn append_first_inline_keyed(&mut self, key: &Rc<str>, value: Value, reserve_cap: usize) {
+        debug_assert!(!self.is_dict_backed());
+        debug_assert!(self.entries.is_empty());
+        debug_assert!(self.aux.as_ref().is_none_or(|aux| aux.index.is_none()));
+        let cap = reserve_cap.max(4);
+        if self.entries.capacity() < cap {
+            self.entries.reserve(cap);
+        }
+        self.entries.push((Rc::clone(key), value));
+    }
+
+    /// Inline fast path for appending a pre-interned key at the predicted
+    /// trailing index `hint == self.entries.len()` on a compact instance
+    /// (`len < INDEX_THRESHOLD`, #3924).
+    ///
+    /// Because `key` is guaranteed to be the canonical thread-interned
+    /// allocation, checking `Rc::ptr_eq` across `entries[..len]` is exact and
+    /// avoids dereferencing key string bytes. If `key` already exists at an
+    /// earlier index (e.g. a different insertion order on another instance), it
+    /// overwrites in place and refreshes `hint`.
+    #[inline(always)]
+    fn append_at_hint_interned(
+        &mut self,
+        key: &Rc<str>,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<Value> {
+        debug_assert!(!self.is_dict_backed());
+        debug_assert!(self.entries.len() < INDEX_THRESHOLD);
+        debug_assert!(self.aux.as_ref().is_none_or(|aux| aux.index.is_none()));
+        for (pos, (k, slot)) in self.entries.iter_mut().enumerate() {
+            if Rc::ptr_eq(k, key) {
+                hint.set(pos as u16);
+                return Some(std::mem::replace(slot, value));
+            }
+        }
+        self.entries.push((Rc::clone(key), value));
+        None
     }
 
     /// Hinted variant of [`Self::get`] for inline-cache hits (#3565).
@@ -721,6 +770,93 @@ impl InstanceAttrs {
         }
         hint.set(u16::try_from(self.entries.len()).unwrap_or(u16::MAX));
         self.append_new_inline(name, value);
+        None
+    }
+
+    /// Hinted variant of [`Self::insert`] for monomorphic `SetInstanceAttr`
+    /// cache hits (#3924) carrying the site's pre-interned `Rc<str>` key and
+    /// initial capacity reservation hint.
+    ///
+    /// Fast paths (when not dict-backed):
+    /// 1. **Overwrite at `hint`**: `entries[hint]` matches `key` -> in-place
+    ///    replace.
+    /// 2. **First store on empty inline storage**: `entries.is_empty()` ->
+    ///    reserves `max(4, reserve_hint)` once and pushes `(Rc::clone(key),
+    ///    value)` with zero scan and no TLS `intern_attr_key` lookup.
+    /// 3. **Fresh-instance append at `hint`**: `entries.len() == hint` and
+    ///    `hint < INDEX_THRESHOLD` and `key_interned` -> pointer-only scan for
+    ///    duplicate prevention followed by an inline push with no TLS lookup.
+    ///
+    /// Dict-backed instances (`obj.__dict__ = d`), alternating-order misses,
+    /// non-interned keys, and wide instances (`len >= INDEX_THRESHOLD`) fall
+    /// through to [`Self::insert_hinted_keyed_slow`].
+    #[inline]
+    pub fn insert_hinted_keyed(
+        &mut self,
+        key: &Rc<str>,
+        key_interned: bool,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+        reserve_hint: &std::cell::Cell<u16>,
+    ) -> Option<Value> {
+        if !self.is_dict_backed() {
+            let hint_idx = usize::from(hint.get());
+            let len = self.entries.len();
+            if hint_idx < len {
+                let (k, slot) = &mut self.entries[hint_idx];
+                if Rc::ptr_eq(k, key) || (!key_interned && k.as_ref() == key.as_ref()) {
+                    return Some(std::mem::replace(slot, value));
+                }
+            } else if len == 0 {
+                if hint_idx != 0 {
+                    hint.set(0);
+                }
+                self.append_first_inline_keyed(key, value, usize::from(reserve_hint.get()));
+                return None;
+            } else if hint_idx == len && len < INDEX_THRESHOLD && key_interned {
+                return self.append_at_hint_interned(key, value, hint);
+            }
+        }
+        self.insert_hinted_keyed_slow(key, key_interned, value, hint, reserve_hint)
+    }
+
+    #[inline(never)]
+    fn insert_hinted_keyed_slow(
+        &mut self,
+        key: &Rc<str>,
+        key_interned: bool,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+        reserve_hint: &std::cell::Cell<u16>,
+    ) -> Option<Value> {
+        if self.is_dict_backed() {
+            return self.insert(key.as_ref(), value);
+        }
+        let existing_pos = if let Some(index) = self.aux.as_ref().and_then(|aux| aux.index.as_ref())
+        {
+            index.get(key.as_ref()).copied()
+        } else if key_interned {
+            self.entries.iter().position(|(k, _)| Rc::ptr_eq(k, key))
+        } else {
+            self.entries
+                .iter()
+                .position(|(k, _)| Rc::ptr_eq(k, key) || k.as_ref() == key.as_ref())
+        };
+        if let Some(pos) = existing_pos {
+            hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
+            let observed = self.entries.len().clamp(4, 64) as u16;
+            if observed > reserve_hint.get() {
+                reserve_hint.set(observed);
+            }
+            return Some(std::mem::replace(&mut self.entries[pos].1, value));
+        }
+        let slot = self.entries.len();
+        hint.set(u16::try_from(slot).unwrap_or(u16::MAX));
+        self.append_new_inline_keyed(Rc::clone(key), value);
+        let observed = self.entries.len().clamp(4, 64) as u16;
+        if observed > reserve_hint.get() {
+            reserve_hint.set(observed);
+        }
         None
     }
 
