@@ -134,10 +134,9 @@ pyrust_core::gil_local! {
 
 fn with_state<R>(f: impl FnOnce(&State) -> R) -> Result<R> {
     STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(f)
-            .ok_or_else(|| PyError::runtime("http.cookiejar: module state is not initialised".into()))
+        slot.borrow().as_ref().map(f).ok_or_else(|| {
+            PyError::runtime("http.cookiejar: module state is not initialised".into())
+        })
     })
 }
 
@@ -275,7 +274,11 @@ fn compile_re(
     flags: Option<&Value>,
 ) -> Result<Value> {
     match flags {
-        Some(f) => call_pos(interp, compile_fn.clone(), &[Value::string(pattern), f.clone()]),
+        Some(f) => call_pos(
+            interp,
+            compile_fn.clone(),
+            &[Value::string(pattern), f.clone()],
+        ),
         None => call_pos(interp, compile_fn.clone(), &[Value::string(pattern)]),
     }
 }
@@ -322,12 +325,8 @@ fn extract_timestamp(t: OptValueRef<'_>) -> Result<f64> {
     match t.as_value() {
         None => Ok(now_unix_secs()),
         Some(v) if v.is_none() => Ok(now_unix_secs()),
-        Some(v) => value_as_f64(v).ok_or_else(|| {
-            PyError::named(
-                "TypeError",
-                "an integer or float is required",
-            )
-        }),
+        Some(v) => value_as_f64(v)
+            .ok_or_else(|| PyError::named("TypeError", "an integer or float is required")),
     }
 }
 
@@ -347,7 +346,8 @@ fn format_time2netscape(ts: f64) -> String {
 
 fn raise_load_error(interp: &mut Interpreter, msg: impl Into<String>) -> PyError {
     let msg = msg.into();
-    match mod_attr(interp, "LoadError").and_then(|cls| call_pos(interp, cls, &[Value::string(&msg)]))
+    match mod_attr(interp, "LoadError")
+        .and_then(|cls| call_pos(interp, cls, &[Value::string(&msg)]))
     {
         Ok(exc) => PyError::raised(exc),
         Err(e) => e,
@@ -396,14 +396,27 @@ fn timegm_impl(interp: &mut Interpreter, tt: &Value) -> Result<Value> {
     if items.len() < 6 {
         return Err(PyError::named(
             "ValueError",
-            format!("not enough values to unpack (expected 6, got {})", items.len()),
+            format!(
+                "not enough values to unpack (expected 6, got {})",
+                items.len()
+            ),
         ));
     }
-    let year = items[0].as_int().or_else(|| value_as_f64(&items[0]).map(|f| f as i64));
-    let month = items[1].as_int().or_else(|| value_as_f64(&items[1]).map(|f| f as i64));
-    let mday = items[2].as_int().or_else(|| value_as_f64(&items[2]).map(|f| f as i64));
-    let hour = items[3].as_int().or_else(|| value_as_f64(&items[3]).map(|f| f as i64));
-    let min = items[4].as_int().or_else(|| value_as_f64(&items[4]).map(|f| f as i64));
+    let year = items[0]
+        .as_int()
+        .or_else(|| value_as_f64(&items[0]).map(|f| f as i64));
+    let month = items[1]
+        .as_int()
+        .or_else(|| value_as_f64(&items[1]).map(|f| f as i64));
+    let mday = items[2]
+        .as_int()
+        .or_else(|| value_as_f64(&items[2]).map(|f| f as i64));
+    let hour = items[3]
+        .as_int()
+        .or_else(|| value_as_f64(&items[3]).map(|f| f as i64));
+    let min = items[4]
+        .as_int()
+        .or_else(|| value_as_f64(&items[4]).map(|f| f as i64));
     let sec = value_as_f64(&items[5]);
 
     let epoch_year = mod_attr(interp, "EPOCH_YEAR")
@@ -622,9 +635,9 @@ fn unmatched_impl(interp: &mut Interpreter, match_obj: &Value) -> Result<Value> 
     let start = bounds.first().and_then(Value::as_int).unwrap_or(0) as usize;
     let end = bounds.get(1).and_then(Value::as_int).unwrap_or(0) as usize;
     let string_val = interp.get_attr(match_obj, "string")?;
-    let s = string_val.as_str().ok_or_else(|| {
-        PyError::named("TypeError", "match.string must be a str")
-    })?;
+    let s = string_val
+        .as_str()
+        .ok_or_else(|| PyError::named("TypeError", "match.string must be a str"))?;
     let mut out = String::with_capacity(s.len());
     for (idx, ch) in s.chars().enumerate() {
         if idx < start || idx >= end {
@@ -720,10 +733,14 @@ fn join_header_words_impl(interp: &mut Interpreter, lists: &Value) -> Result<Val
             let k_val = &items[0];
             let v_val = &items[1];
             let k_str = k_val.as_str().map(str::to_string).unwrap_or_else(|| {
-                call_pos(interp, Value::builtin_function("str"), std::slice::from_ref(k_val))
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
+                call_pos(
+                    interp,
+                    Value::builtin_function("str"),
+                    std::slice::from_ref(k_val),
+                )
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
             });
             if !v_val.is_none() {
                 let m = call_method(interp, &word_only_re, "search", std::slice::from_ref(v_val))?;
@@ -763,9 +780,9 @@ fn parse_ns_headers_impl(interp: &mut Interpreter, ns_headers: &Value) -> Result
     ];
     let mut result: Vec<Value> = Vec::new();
     for ns_header_val in interp.collect_iterable(ns_headers)? {
-        let ns_header = ns_header_val.as_str().ok_or_else(|| {
-            PyError::named("TypeError", "header must be a str")
-        })?;
+        let ns_header = ns_header_val
+            .as_str()
+            .ok_or_else(|| PyError::named("TypeError", "header must be a str"))?;
         let mut pairs: Vec<Value> = Vec::new();
         let mut version_set = false;
         for (ii, raw_param) in ns_header.split(';').enumerate() {
@@ -910,7 +927,12 @@ fn request_host_impl(interp: &mut Interpreter, request: &Value) -> Result<String
         )?;
     }
     let cut_re = mod_attr(interp, "cut_port_re")?;
-    let cut = call_method(interp, &cut_re, "sub", &[Value::string(""), host, Value::int(1)])?;
+    let cut = call_method(
+        interp,
+        &cut_re,
+        "sub",
+        &[Value::string(""), host, Value::int(1)],
+    )?;
     let low = call_method(interp, &cut, "lower", &[])?;
     Ok(low.as_str().unwrap_or_default().to_string())
 }
@@ -961,13 +983,14 @@ fn request_port_impl(interp: &mut Interpreter, request: &Value) -> Result<Value>
     if let Some(i) = host.find(':') {
         let port = &host[i + 1..];
         let port_val = Value::string(port);
-        match call_pos(interp, Value::builtin_function("int"), std::slice::from_ref(&port_val)) {
+        match call_pos(
+            interp,
+            Value::builtin_function("int"),
+            std::slice::from_ref(&port_val),
+        ) {
             Ok(_) => Ok(port_val),
             Err(err) if is_exception(interp, &err, "ValueError") => {
-                let _ = debug_log(
-                    interp,
-                    &[Value::string("nonnumeric port: '%s'"), port_val],
-                );
+                let _ = debug_log(interp, &[Value::string("nonnumeric port: '%s'"), port_val]);
                 Ok(Value::none())
             }
             Err(err) => Err(err),
@@ -1017,13 +1040,22 @@ fn lwp_cookie_str_impl(interp: &mut Interpreter, cookie: &Value) -> Result<Value
         h.push(Value::tuple(vec![Value::string("port"), port]));
     }
     if path_spec {
-        h.push(Value::tuple(vec![Value::string("path_spec"), Value::none()]));
+        h.push(Value::tuple(vec![
+            Value::string("path_spec"),
+            Value::none(),
+        ]));
     }
     if port_spec {
-        h.push(Value::tuple(vec![Value::string("port_spec"), Value::none()]));
+        h.push(Value::tuple(vec![
+            Value::string("port_spec"),
+            Value::none(),
+        ]));
     }
     if domain_dot {
-        h.push(Value::tuple(vec![Value::string("domain_dot"), Value::none()]));
+        h.push(Value::tuple(vec![
+            Value::string("domain_dot"),
+            Value::none(),
+        ]));
     }
     if secure {
         h.push(Value::tuple(vec![Value::string("secure"), Value::none()]));
@@ -1043,10 +1075,7 @@ fn lwp_cookie_str_impl(interp: &mut Interpreter, cookie: &Value) -> Result<Value
         h.push(Value::tuple(vec![Value::string("comment"), comment]));
     }
     if interp.truthy_value(&comment_url)? {
-        h.push(Value::tuple(vec![
-            Value::string("commenturl"),
-            comment_url,
-        ]));
+        h.push(Value::tuple(vec![Value::string("commenturl"), comment_url]));
     }
 
     let rest = interp.get_attr(cookie, "_rest")?;
@@ -1251,7 +1280,8 @@ pub(crate) fn post_load_init(
     let timezone_re = compile_re(interp, &compile_fn, TIMEZONE_PAT, Some(&re_ascii))?;
     let strict_date_re = compile_re(interp, &compile_fn, STRICT_DATE_PAT, Some(&re_ascii))?;
     let weekday_re = compile_re(interp, &compile_fn, WEEKDAY_PAT, Some(&re_i_ascii))?;
-    let loose_http_date_re = compile_re(interp, &compile_fn, LOOSE_HTTP_DATE_PAT, Some(&re_x_ascii))?;
+    let loose_http_date_re =
+        compile_re(interp, &compile_fn, LOOSE_HTTP_DATE_PAT, Some(&re_x_ascii))?;
     let iso_date_re = compile_re(interp, &compile_fn, ISO_DATE_PAT_EXACT, Some(&re_x_ascii))?;
     let header_token_re = compile_re(interp, &compile_fn, HEADER_TOKEN_PAT, None)?;
     let header_quoted_value_re = compile_re(interp, &compile_fn, HEADER_QUOTED_VALUE_PAT, None)?;
@@ -1298,7 +1328,10 @@ pub(crate) fn post_load_init(
         .ok_or_else(|| PyError::runtime("http.cookiejar: missing _DeepValuesIter".into()))?;
     // Create empty sentinel class `Absent` (`class Absent: pass`).
     let mut absent_ns = PyDict::default();
-    absent_ns.insert(PyKey::str_from("__module__"), Value::string("http.cookiejar"));
+    absent_ns.insert(
+        PyKey::str_from("__module__"),
+        Value::string("http.cookiejar"),
+    );
     let absent_cls = call_pos(
         interp,
         Value::builtin_function("type"),
