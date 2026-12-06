@@ -54,7 +54,8 @@ impl Interpreter {
                 // hit is exactly `member_descriptor.__set__`.  The displaced
                 // value is dropped after the instance borrow is released.
                 Some(AttrCacheEntry::SetSlotAttr(entry)) => {
-                    if let Some(inst_rc) = obj_val.as_py_instance_rc()
+                    if let crate::bytecode::SlotAttrStorage::Member(slot_id) = entry.storage
+                        && let Some(inst_rc) = obj_val.as_py_instance_rc()
                         && set_cache_guards_hold(
                             inst_rc,
                             &entry.class_ptr,
@@ -65,7 +66,7 @@ impl Interpreter {
                         let old = inst_rc
                             .borrow_mut()
                             .attrs
-                            .insert_member_slot(entry.slot_id, val_val.clone());
+                            .insert_member_slot(slot_id, val_val.clone());
                         drop(old);
                         handled = true;
                     }
@@ -101,7 +102,8 @@ impl Interpreter {
                                 drop(old);
                                 handled = true;
                             }
-                            None => {}
+                            // Native exception slots are read shapes only.
+                            Some(crate::bytecode::PolyAttrStorage::Native(_)) | None => {}
                         }
                     }
                 }
@@ -136,7 +138,7 @@ impl Interpreter {
                             class_ptr,
                             class_version,
                             epoch,
-                            slot_id,
+                            storage: crate::bytecode::SlotAttrStorage::Member(slot_id),
                         }))
                     }
                     None => AttrCacheEntry::SetInstanceAttr {

@@ -66,13 +66,68 @@ pub struct NativeClassMethodCacheEntry {
     pub plan: pyrust_builtins::classmethod::NativeClassMethodCachePlan,
 }
 
-/// Boxed payload for [`AttrCacheEntry::SlotAttr`].
+/// Boxed payload for [`AttrCacheEntry::SlotAttr`] and
+/// [`AttrCacheEntry::SetSlotAttr`].
 #[derive(Clone)]
 pub struct SlotAttrCacheEntry {
     pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
     pub class_version: u64,
     pub epoch: u64,
-    pub slot_id: pyrust_core::MemberSlotId,
+    pub storage: SlotAttrStorage,
+}
+
+/// The physical slot storage a [`SlotAttrCacheEntry`] reads or writes.
+#[derive(Clone)]
+pub enum SlotAttrStorage {
+    /// `__slots__` member cell, selected by its `member_descriptor`'s
+    /// immutable identity (#2207, #3378).
+    Member(pyrust_core::MemberSlotId),
+    /// Built-in exception native field such as `BaseException.args`,
+    /// `__traceback__` or `OSError.errno` (#3915).  Read entries only:
+    /// `SetSlotAttr` never carries it.
+    Native(NativeSlotRead),
+}
+
+/// What a cached native exception slot read returns while the instance has
+/// no value stored for the slot (`ExceptionSlotPolicy::lookup_default`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSlotUnset {
+    /// No constant default (`args`, `characters_written`): take the slow path.
+    Miss,
+    /// The getter reports `None`.
+    None,
+    /// The getter reports `False` (`__suppress_context__`).
+    False,
+}
+
+/// A cached read of one built-in exception native slot (#3915).
+///
+/// Exception fields live in the instance's name-keyed native slot storage,
+/// physically separate from `__dict__`, and act as data descriptors.  A hit
+/// reads the slot at `index_hint` when its key is the same interned
+/// allocation as `key`, otherwise scans the slots by name and refreshes the
+/// hint, exactly the value `get_attr_instance_raw` returns.
+#[derive(Clone)]
+pub struct NativeSlotRead {
+    /// Interned attribute key (`pyrust_core::intern_attr_key`).
+    pub key: std::rc::Rc<str>,
+    /// Slot position where this site last found `key`; a verified guess,
+    /// never trusted.
+    pub index_hint: std::cell::Cell<u16>,
+    /// Result when the slot is unset.
+    pub unset: NativeSlotUnset,
+    /// The slot can hold a deferred traceback placeholder (`__traceback__`),
+    /// which only the slow path may materialise; such a value misses.
+    pub may_defer_traceback: bool,
+}
+
+impl NativeSlotRead {
+    /// `true` when `other` reads the same slot with the same unset result.
+    pub(crate) fn same_slot(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.key, &other.key)
+            && self.unset == other.unset
+            && self.may_defer_traceback == other.may_defer_traceback
+    }
 }
 
 /// Boxed payload for [`AttrCacheEntry::PropertyGet`].
@@ -138,6 +193,9 @@ pub enum PolyAttrStorage {
     Dict(std::cell::Cell<u16>),
     /// `__slots__` member cell, like `SlotAttr` / `SetSlotAttr`.
     Slot(pyrust_core::MemberSlotId),
+    /// Built-in exception native slot read, like a native `SlotAttr` (#3915).
+    /// Read shapes only.
+    Native(NativeSlotRead),
 }
 
 /// One receiver class of a polymorphic attribute site, guarded exactly like
@@ -161,6 +219,7 @@ impl PolyAttrShape {
             && match (&self.storage, &other.storage) {
                 (PolyAttrStorage::Dict(_), PolyAttrStorage::Dict(_)) => true,
                 (PolyAttrStorage::Slot(a), PolyAttrStorage::Slot(b)) => a == b,
+                (PolyAttrStorage::Native(a), PolyAttrStorage::Native(b)) => a.same_slot(b),
                 _ => false,
             }
     }
@@ -258,6 +317,12 @@ pub enum AttrCacheEntry {
     /// `AttributeError: '<cls>' object has no attribute '<name>'` (and honours
     /// `__getattr__`), preserving the descriptor path's unset-slot semantics
     /// byte-for-byte.
+    ///
+    /// The same entry also caches built-in exception native slot reads
+    /// (`e.args`, `e.__traceback__`, `e.errno`, #3915) through
+    /// [`SlotAttrStorage::Native`]: the cached fact is "no class attribute in
+    /// the MRO shadows the native field `name` and there is no custom
+    /// `__getattribute__`", under the same guards.
     SlotAttr(Box<SlotAttrCacheEntry>),
     /// Monomorphic instance-attribute write cache (mirrors CPython's
     /// `STORE_ATTR_INSTANCE_VALUE`).  Filled when a `SetAttr` site resolves to a
@@ -455,7 +520,11 @@ impl AttrCacheEntry {
                 &entry.class_ptr,
                 entry.class_version,
                 entry.epoch,
-                PolyAttrStorage::Slot(entry.slot_id),
+                match (&entry.storage, write) {
+                    (SlotAttrStorage::Member(slot_id), _) => PolyAttrStorage::Slot(*slot_id),
+                    (SlotAttrStorage::Native(slot), false) => PolyAttrStorage::Native(slot.clone()),
+                    (SlotAttrStorage::Native(_), true) => return None,
+                },
             ),
             _ => return None,
         };

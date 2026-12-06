@@ -14,8 +14,9 @@ mod instruction;
 
 pub use cache::{
     AttrCacheEntry, KW_SLOT_VARKW, KwCallCacheEntry, KwCallExArgsCache, KwCallExSimpleCache,
-    KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry, PolyAttrStorage,
-    PropertyGetCacheEntry, SlotAttrCacheEntry, TupleItemCacheEntry,
+    KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry, NativeSlotRead,
+    NativeSlotUnset, PolyAttrStorage, PropertyGetCacheEntry, SlotAttrCacheEntry, SlotAttrStorage,
+    TupleItemCacheEntry,
 };
 pub(crate) use cache::{
     AttrCacheReceiver, BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag,

@@ -276,6 +276,37 @@ impl InstanceAttrs {
             .map(|(_, value)| value)
     }
 
+    /// Hinted variant of [`Self::get_slot`] for native exception slot read
+    /// caches (#3915).  `key` is the interned attribute key
+    /// ([`crate::intern_attr_key`]); the slot at `hint` is accepted only when
+    /// its key is that same allocation.  Otherwise the slots are scanned by
+    /// name, which also accepts non-interned keys, and `hint` is refreshed.
+    /// Same result as `get_slot(key)`; the hint is a verified guess, never
+    /// trusted.
+    #[inline]
+    pub fn get_slot_hinted(&self, key: &Rc<str>, hint: &std::cell::Cell<u16>) -> Option<&Value> {
+        let slots = &self.aux.as_ref()?.native_slots;
+        if let Some((k, v)) = slots.get(usize::from(hint.get()))
+            && Rc::ptr_eq(k, key)
+        {
+            return Some(v);
+        }
+        Self::get_slot_hinted_slow(slots, key, hint)
+    }
+
+    #[inline(never)]
+    fn get_slot_hinted_slow<'a>(
+        slots: &'a [(Rc<str>, Value)],
+        key: &Rc<str>,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<&'a Value> {
+        let pos = slots
+            .iter()
+            .position(|(k, _)| Rc::ptr_eq(k, key) || k.as_ref() == key.as_ref())?;
+        hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
+        Some(&slots[pos].1)
+    }
+
     /// Mutable C-style slot lookup.
     #[inline]
     pub fn get_slot_mut(&mut self, name: &str) -> Option<&mut Value> {

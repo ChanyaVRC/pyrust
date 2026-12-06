@@ -58,6 +58,19 @@ pub(crate) enum ReadAttributeCachePlan {
     /// `Regular` Python function, returned by `get_attr_class` unchanged
     /// (#3568).
     ClassObj(Value),
+    /// Built-in exception native field (`e.args`, `e.__traceback__`,
+    /// `e.errno`, …) that no class attribute shadows (#3915).
+    NativeSlot {
+        /// Interned native slot key (`info.attr_name` for a materialized
+        /// `NativeFieldDomain::Exception` descriptor, or `name` for an
+        /// unmaterialized fallback policy).
+        key: Rc<str>,
+        /// Result while the instance stores no value for the slot.
+        unset: crate::bytecode::NativeSlotUnset,
+        /// The slot can hold a deferred traceback placeholder, which a hit
+        /// must leave to the slow path to materialise.
+        may_defer_traceback: bool,
+    },
 }
 
 /// Resolution shape that a `CallMethod` inline cache may safely retain.
@@ -208,16 +221,45 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
         return ReadAttributeCachePlan::Uncacheable;
     }
 
-    // Native exception slots have data-descriptor precedence over a
-    // same-named visible dict key, but do not have materialised class
-    // descriptors in pyrust. Never cache that dict key as an Instance hit.
-    if active_exception_slot_policy(&instance.class, name).is_some() {
-        return ReadAttributeCachePlan::Uncacheable;
-    }
-
     // The class attribute is resolved once for every check below; computing a
     // plan runs no Python code.
     let class_attr = lookup_class_attr(&instance.class, name);
+
+    // Built-in exception native fields (`e.args`, `e.__traceback__`, `e.errno`,
+    // …) are exposed either through a class-level `NativeFieldDomain::Exception`
+    // descriptor (installed on `BaseException`, `OSError`, `SyntaxError`, …) or
+    // through `active_exception_slot_policy` when no class attribute shadows the
+    // name (#3915).  In both cases they have data-descriptor precedence over a
+    // same-named `__dict__` key, read the instance's name-keyed native slot
+    // storage, and fall back to `policy.lookup_default`.  Adding or removing a
+    // shadowing attribute on the class or any ancestor bumps `class_version` /
+    // `epoch` and invalidates the entry.
+    let exception_slot = match class_attr.as_ref() {
+        Some(desc) => pyrust_builtins::native_field_descriptor::as_native_field_descriptor(desc)
+            .filter(|info| {
+                info.domain
+                    == pyrust_builtins::native_field_descriptor::NativeFieldDomain::Exception
+                    && class_is_builtin_exception_subclass(&instance.class, info.owner_name)
+            })
+            .and_then(|info| {
+                exception_slot_policy(&instance.class, info.attr_name)
+                    .map(|policy| (info.attr_name, policy))
+            }),
+        None => exception_slot_policy(&instance.class, name).map(|policy| (name, policy)),
+    };
+    if let Some((slot_name, policy)) = exception_slot {
+        use crate::bytecode::NativeSlotUnset;
+        let unset = match policy.lookup_default(slot_name) {
+            Ok(value) if value.is_none() => NativeSlotUnset::None,
+            Ok(value) if matches!(value.kind(), ValueKind::Bool(false)) => NativeSlotUnset::False,
+            _ => NativeSlotUnset::Miss,
+        };
+        return ReadAttributeCachePlan::NativeSlot {
+            key: pyrust_core::intern_attr_key(slot_name),
+            unset,
+            may_defer_traceback: policy.materializes_deferred_traceback(),
+        };
+    }
 
     // Member cells are not reported by `contains_key()` (which intentionally
     // describes only `__dict__`). Resolve the descriptor first because a
@@ -345,7 +387,7 @@ pub(crate) enum WriteAttributeCachePlan {
 /// was satisfied by the slow path that preceded the fill; the class pointer,
 /// mutation version, and epoch guards keep it true).  `__class__`,
 /// `__dict__` and `__weakref__` keep their dedicated validation and are never
-/// cached.
+/// cached, nor are built-in exception native fields.
 pub(crate) fn write_attribute_cache_plan(target: &Value, name: &str) -> WriteAttributeCachePlan {
     if matches!(name, "__class__" | "__dict__" | "__weakref__") {
         return WriteAttributeCachePlan::Uncacheable;
@@ -403,9 +445,13 @@ pub(crate) fn instance_write_attribute_plan(
     let has_data_descriptor = class_attr.is_some_and(|value| is_data_descriptor(&value));
     let has_slots = class.borrow().slots.is_some();
     let is_object_singleton = Rc::ptr_eq(&class, &object_class_singleton());
-    let is_exception = is_exception_class(&class);
+    // A built-in exception native field (`args`, `__traceback__`, `errno`,
+    // …) is written through its slot policy (tuple coercion, type checks,
+    // `__cause__` side effects), so it always takes the slow path.  Any other
+    // name on an exception instance is a plain `__dict__` write (#3915).
+    let is_exception_slot = active_exception_slot_policy(&class, name).is_some();
 
-    if !has_data_descriptor && !has_slots && !is_object_singleton && !is_exception {
+    if !has_data_descriptor && !has_slots && !is_object_singleton && !is_exception_slot {
         WriteAttributeCachePlan::Instance(class)
     } else {
         WriteAttributeCachePlan::Uncacheable

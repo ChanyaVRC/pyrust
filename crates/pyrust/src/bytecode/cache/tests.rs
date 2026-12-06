@@ -412,7 +412,7 @@ fn set_slot_attr_entry_keeps_weak_class_identity_and_stays_compact() {
         class_ptr: Rc::downgrade(&class),
         class_version: 3,
         epoch: 7,
-        slot_id,
+        storage: super::SlotAttrStorage::Member(slot_id),
     }));
     assert!(format!("{entry:?}").starts_with("SetSlotAttr("));
     let AttrCacheEntry::SetSlotAttr(payload) = &entry else {
@@ -423,8 +423,198 @@ fn set_slot_attr_entry_keeps_weak_class_identity_and_stays_compact() {
     // The weak allocation identity stays reserved after the class dies (ABA).
     assert!(payload.class_ptr.upgrade().is_none());
     assert_eq!(payload.class_ptr.as_ptr(), old_ptr);
-    assert_eq!(payload.slot_id, slot_id);
+    assert!(matches!(payload.storage, super::SlotAttrStorage::Member(id) if id == slot_id));
     assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+}
+
+/// #3915: native exception slot reads share the boxed `SlotAttr` payload
+/// instead of adding an `AttrCacheEntry` variant, so the enum stays compact.
+/// The read shape converts to a 2-class read shape, never to a write shape.
+#[test]
+fn native_slot_attr_entry_stays_compact_and_is_read_only() {
+    let class = Rc::new(RefCell::new(PyClass::new("E", "E", None, IndexMap::new())));
+    let native = super::NativeSlotRead {
+        key: pyrust_core::intern_attr_key("args"),
+        index_hint: std::cell::Cell::new(0),
+        unset: super::NativeSlotUnset::Miss,
+        may_defer_traceback: false,
+    };
+    let entry = AttrCacheEntry::SlotAttr(Box::new(super::SlotAttrCacheEntry {
+        class_ptr: Rc::downgrade(&class),
+        class_version: 1,
+        epoch: 2,
+        storage: super::SlotAttrStorage::Native(native.clone()),
+    }));
+    assert!(format!("{entry:?}").starts_with("SlotAttr("));
+    let shape = entry
+        .poly_shape(false)
+        .expect("native read has a poly shape");
+    assert!(
+        matches!(&shape.storage, super::PolyAttrStorage::Native(slot) if slot.same_slot(&native))
+    );
+    assert!(shape.same_resolution(&entry.poly_shape(false).unwrap()));
+    assert!(entry.poly_shape(true).is_none());
+    // A different field or unset default is a different resolution.
+    let other = super::NativeSlotRead {
+        key: pyrust_core::intern_attr_key("__traceback__"),
+        index_hint: std::cell::Cell::new(1),
+        unset: super::NativeSlotUnset::None,
+        may_defer_traceback: true,
+    };
+    assert!(!native.same_slot(&other));
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+}
+
+/// #3915: real built-in exception instances carry materialized
+/// `NativeFieldDomain::Exception` class descriptors; `read_attribute_cache_plan`
+/// must classify those reads as `ReadAttributeCachePlan::NativeSlot` while
+/// rejecting shadowed/non-exception receivers, and `write_attribute_cache_plan`
+/// must admit plain instance attributes while keeping native fields uncached.
+#[test]
+fn native_exception_slot_read_and_write_plans_classify_real_instances() {
+    use crate::interpreter::{
+        Interpreter, ReadAttributeCachePlan, WriteAttributeCachePlan, read_attribute_cache_plan,
+        write_attribute_cache_plan,
+    };
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    let src = "
+class PropArgs(Exception):
+    @property
+    def args(self):
+        return ('prop',)
+
+class PlainArgs(Exception):
+    args = 'plain'
+
+class Aliased(Exception):
+    alias = BaseException.args
+
+class NonExc:
+    bad = BaseException.args
+
+ve = ValueError(1)
+os_err = OSError(2, 'missing')
+name_err = NameError('x', name='nm')
+prop_err = PropArgs(1)
+plain_err = PlainArgs(1)
+aliased_err = Aliased(1)
+non_exc = NonExc()
+";
+    let tokens = Lexer::new(src).unwrap().into_tokens();
+    let mut parser = Parser::new(tokens);
+    let program = parser.parse_program().unwrap();
+    let mut interp = Interpreter::default();
+    interp.exec_program(&program, false).unwrap();
+
+    let get = |name: &str| {
+        interp
+            .lookup_name(name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing global {name}"))
+    };
+    let ve = get("ve");
+    let os_err = get("os_err");
+    let name_err = get("name_err");
+    let prop_err = get("prop_err");
+    let plain_err = get("plain_err");
+    let aliased_err = get("aliased_err");
+    let non_exc = get("non_exc");
+
+    assert!(matches!(
+        read_attribute_cache_plan(&ve, "args"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::Miss,
+            may_defer_traceback: false,
+        } if key.as_ref() == "args"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&ve, "__traceback__"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::None,
+            may_defer_traceback: true,
+        } if key.as_ref() == "__traceback__"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&ve, "__cause__"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::None,
+            may_defer_traceback: false,
+        } if key.as_ref() == "__cause__"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&ve, "__suppress_context__"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::False,
+            may_defer_traceback: false,
+        } if key.as_ref() == "__suppress_context__"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&os_err, "errno"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::None,
+            may_defer_traceback: false,
+        } if key.as_ref() == "errno"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&os_err, "characters_written"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::Miss,
+            may_defer_traceback: false,
+        } if key.as_ref() == "characters_written"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&name_err, "name"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::None,
+            may_defer_traceback: false,
+        } if key.as_ref() == "name"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&aliased_err, "alias"),
+        ReadAttributeCachePlan::NativeSlot {
+            ref key,
+            unset: super::NativeSlotUnset::Miss,
+            may_defer_traceback: false,
+        } if key.as_ref() == "args"
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&prop_err, "args"),
+        ReadAttributeCachePlan::Property(_)
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&plain_err, "args"),
+        ReadAttributeCachePlan::Class(_)
+    ));
+    assert!(matches!(
+        read_attribute_cache_plan(&non_exc, "bad"),
+        ReadAttributeCachePlan::Uncacheable
+    ));
+
+    assert!(matches!(
+        write_attribute_cache_plan(&ve, "code"),
+        WriteAttributeCachePlan::Instance(_)
+    ));
+    assert!(matches!(
+        write_attribute_cache_plan(&ve, "args"),
+        WriteAttributeCachePlan::Uncacheable
+    ));
+    assert!(matches!(
+        write_attribute_cache_plan(&ve, "__traceback__"),
+        WriteAttributeCachePlan::Uncacheable
+    ));
+    assert!(matches!(
+        write_attribute_cache_plan(&os_err, "errno"),
+        WriteAttributeCachePlan::Uncacheable
+    ));
 }
 
 #[test]
