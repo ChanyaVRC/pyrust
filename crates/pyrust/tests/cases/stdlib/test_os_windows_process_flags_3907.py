@@ -236,16 +236,17 @@ try:
         rc_lpe = os.spawnlpe(os.P_WAIT, exe_name, exe_name, marker, vp_env)
         print("posix spawnvpe/spawnlpe:", rc_vpe, rc_lpe)
 
-    # Error validation for spawnv / spawnve
+    # Error validation for spawnv / spawnve / execve
     for label, fn in [
         ("empty_args", lambda: os.spawnv(os.P_WAIT, sys.executable, [])),
         ("empty_argv0", lambda: os.spawnv(os.P_WAIT, sys.executable, [""])),
         ("nonseq_args", lambda: os.spawnv(os.P_WAIT, sys.executable, "abc")),
-        ("bad_env_key", lambda: os.spawnve(os.P_WAIT, sys.executable, [sys.executable], {"A=B": "1"})),
+        ("bad_env_key_spawnve", lambda: os.spawnve(os.P_WAIT, sys.executable, [sys.executable], {"A=B": "1"})),
+        ("bad_env_key_execve", lambda: os.execve(sys.executable, [sys.executable], {"A=B": "1"})),
     ]:
         try:
-            fn()
-            print("spawn_err", label, "NO_ERROR")
+            res = fn()
+            print("spawn_err", label, "RET", res)
         except Exception as exc:
             print("spawn_err", label, type(exc).__name__)
 

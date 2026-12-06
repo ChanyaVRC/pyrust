@@ -755,10 +755,7 @@ fn extract_argv_slice(
 
 /// Extract an environment mapping (`dict`, `os.environ`, or any mapping with
 /// `.keys()` and `__getitem__`) into `(key, value)` `OsString` pairs.
-fn extract_env_pairs(
-    interp: &mut Interpreter,
-    env: &Value,
-) -> Result<Vec<(OsString, OsString)>> {
+fn extract_env_pairs(interp: &mut Interpreter, env: &Value) -> Result<Vec<(OsString, OsString)>> {
     let keys_fn = interp.get_attr(env, "keys")?;
     let keys_obj = interp.call_function_expanded(keys_fn, &[])?;
     let keys = interp.collect_iterable(&keys_obj)?;
@@ -1107,8 +1104,8 @@ fn execvpe_impl(
         match exec_raw(&candidate, argv, env_pairs.as_deref()) {
             Ok(v) => return Ok(v),
             Err(err) => {
-                let is_not_found =
-                    err.class_name_is("FileNotFoundError") || err.class_name_is("NotADirectoryError");
+                let is_not_found = err.class_name_is("FileNotFoundError")
+                    || err.class_name_is("NotADirectoryError");
                 if is_not_found {
                     last_exc = Some(err);
                 } else if err.class_name_is("OSError") {
@@ -1230,8 +1227,7 @@ fn spawn_unix_raw(
         .map(|p| os_str_to_cstring(p.as_os_str()))
         .collect::<Result<Vec<_>>>()?;
     let c_argv = build_c_argv(argv)?;
-    let mut argv_ptrs: Vec<*const std::ffi::c_char> =
-        c_argv.iter().map(|s| s.as_ptr()).collect();
+    let mut argv_ptrs: Vec<*const std::ffi::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
     let c_envp = match env {
         Some(pairs) => Some(build_c_envp(pairs)?),
@@ -1284,26 +1280,113 @@ fn spawn_unix_raw(
     }
 }
 
+#[cfg(unix)]
+fn spawn_unix_child_exit_127(mode: i64) -> Result<Value> {
+    if mode == P_NOWAIT {
+        flush_std_streams();
+        // SAFETY: `fork()` creates a child that immediately calls `_exit(127)`.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(PyError::from_io_error(
+                &std::io::Error::last_os_error(),
+                None,
+            ));
+        }
+        if pid == 0 {
+            unsafe { libc::_exit(127) };
+        }
+        return Ok(Value::int(pid as i64));
+    }
+    Ok(Value::int(127))
+}
+
+#[cfg(unix)]
+fn validate_unix_spawn_args(interp: &mut Interpreter, argv: &Value) -> Result<Vec<Value>> {
+    let items: Vec<Value> = match argv.kind() {
+        ValueKind::List(l) => l.clone(),
+        ValueKind::Tuple(t) => t.to_vec(),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                "argv must be a tuple or a list".to_string(),
+            ));
+        }
+    };
+    validate_unix_spawn_slice(interp, &items)?;
+    Ok(items)
+}
+
+#[cfg(unix)]
+fn validate_unix_spawn_slice(interp: &mut Interpreter, items: &[Value]) -> Result<()> {
+    if items.is_empty() || !interp.truthy_value(&items[0])? {
+        return Err(PyError::named(
+            "ValueError",
+            "argv first element cannot be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn spawn_unix_exec(
+    interp: &mut Interpreter,
+    mode: i64,
+    file: &Value,
+    items: &[Value],
+    env: Option<&Value>,
+    search_path: bool,
+) -> Result<Value> {
+    // Match CPython's `Lib/os.py::_spawnvef`: after validating `args` is a
+    // non-empty tuple/list with a truthy first element, any subsequent error
+    // occurs inside the forked child and exits with code 127.
+    let Ok(pv) = gp::fspath_resolve(interp, file) else {
+        return spawn_unix_child_exit_127(mode);
+    };
+    let Ok(pb) = pv.to_path_buf() else {
+        return spawn_unix_child_exit_127(mode);
+    };
+    let Ok(argv) = extract_argv_slice(interp, items, "spawnv") else {
+        return spawn_unix_child_exit_127(mode);
+    };
+    let pairs = match env {
+        Some(e) => match extract_env_pairs(interp, e) {
+            Ok(p) => Some(p),
+            Err(_) => return spawn_unix_child_exit_127(mode),
+        },
+        None => None,
+    };
+    let candidates = if search_path {
+        match resolve_exec_candidates(interp, pb, env) {
+            Ok(c) => c,
+            Err(_) => return spawn_unix_child_exit_127(mode),
+        }
+    } else {
+        vec![pb]
+    };
+    spawn_unix_raw(mode, &candidates, &argv, pairs.as_deref())
+}
+
 pub(super) fn spawnv(
     interp: &mut Interpreter,
     mode: i64,
     path: &Value,
     argv: &Value,
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, path)?;
-    let pb = pv.to_path_buf()?;
-    let args = extract_argv_list(interp, argv, "spawnv")?;
     #[cfg(windows)]
     {
+        let pv = gp::fspath_resolve(interp, path)?;
+        let pb = pv.to_path_buf()?;
+        let args = extract_argv_list(interp, argv, "spawnv")?;
         spawn_windows_raw(mode, &pb, &args, None)
     }
     #[cfg(unix)]
     {
-        spawn_unix_raw(mode, &[pb], &args, None)
+        let items = validate_unix_spawn_args(interp, argv)?;
+        spawn_unix_exec(interp, mode, path, &items, None, false)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (mode, pb, args);
+        let _ = (interp, mode, path, argv);
         Err(PyError::named(
             "NotImplementedError",
             "os.spawnv is not supported on this platform".to_string(),
@@ -1318,21 +1401,22 @@ pub(super) fn spawnve(
     argv: &Value,
     env: &Value,
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, path)?;
-    let pb = pv.to_path_buf()?;
-    let args = extract_argv_list(interp, argv, "spawnve")?;
-    let pairs = extract_env_pairs(interp, env)?;
     #[cfg(windows)]
     {
+        let pv = gp::fspath_resolve(interp, path)?;
+        let pb = pv.to_path_buf()?;
+        let args = extract_argv_list(interp, argv, "spawnve")?;
+        let pairs = extract_env_pairs(interp, env)?;
         spawn_windows_raw(mode, &pb, &args, Some(&pairs))
     }
     #[cfg(unix)]
     {
-        spawn_unix_raw(mode, &[pb], &args, Some(&pairs))
+        let items = validate_unix_spawn_args(interp, argv)?;
+        spawn_unix_exec(interp, mode, path, &items, Some(env), false)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (mode, pb, args, pairs);
+        let _ = (interp, mode, path, argv, env);
         Err(PyError::named(
             "NotImplementedError",
             "os.spawnve is not supported on this platform".to_string(),
@@ -1346,20 +1430,21 @@ pub(super) fn spawnl(
     file: &Value,
     args: &[Value],
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_slice(interp, args, "spawnv")?;
     #[cfg(windows)]
     {
+        let pv = gp::fspath_resolve(interp, file)?;
+        let pb = pv.to_path_buf()?;
+        let argv = extract_argv_slice(interp, args, "spawnv")?;
         spawn_windows_raw(mode, &pb, &argv, None)
     }
     #[cfg(unix)]
     {
-        spawn_unix_raw(mode, &[pb], &argv, None)
+        validate_unix_spawn_slice(interp, args)?;
+        spawn_unix_exec(interp, mode, file, args, None, false)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (mode, pb, argv);
+        let _ = (interp, mode, file, args);
         Err(PyError::named(
             "NotImplementedError",
             "os.spawnl is not supported on this platform".to_string(),
@@ -1379,21 +1464,22 @@ pub(super) fn spawnle(
             "tuple index out of range".to_string(),
         ));
     };
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_slice(interp, rest, "spawnve")?;
-    let pairs = extract_env_pairs(interp, env)?;
     #[cfg(windows)]
     {
+        let pv = gp::fspath_resolve(interp, file)?;
+        let pb = pv.to_path_buf()?;
+        let argv = extract_argv_slice(interp, rest, "spawnve")?;
+        let pairs = extract_env_pairs(interp, env)?;
         spawn_windows_raw(mode, &pb, &argv, Some(&pairs))
     }
     #[cfg(unix)]
     {
-        spawn_unix_raw(mode, &[pb], &argv, Some(&pairs))
+        validate_unix_spawn_slice(interp, rest)?;
+        spawn_unix_exec(interp, mode, file, rest, Some(env), false)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (mode, pb, argv, pairs);
+        let _ = (interp, mode, file, env, rest);
         Err(PyError::named(
             "NotImplementedError",
             "os.spawnle is not supported on this platform".to_string(),
@@ -1408,11 +1494,8 @@ pub(super) fn spawnvp(
     file: &Value,
     args: &Value,
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_list(interp, args, "spawnvp")?;
-    let candidates = resolve_exec_candidates(interp, pb, None)?;
-    spawn_unix_raw(mode, &candidates, &argv, None)
+    let items = validate_unix_spawn_args(interp, args)?;
+    spawn_unix_exec(interp, mode, file, &items, None, true)
 }
 
 #[cfg(unix)]
@@ -1423,12 +1506,8 @@ pub(super) fn spawnvpe(
     args: &Value,
     env: &Value,
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_list(interp, args, "spawnvpe")?;
-    let pairs = extract_env_pairs(interp, env)?;
-    let candidates = resolve_exec_candidates(interp, pb, Some(env))?;
-    spawn_unix_raw(mode, &candidates, &argv, Some(&pairs))
+    let items = validate_unix_spawn_args(interp, args)?;
+    spawn_unix_exec(interp, mode, file, &items, Some(env), true)
 }
 
 #[cfg(unix)]
@@ -1438,11 +1517,8 @@ pub(super) fn spawnlp(
     file: &Value,
     args: &[Value],
 ) -> Result<Value> {
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_slice(interp, args, "spawnvp")?;
-    let candidates = resolve_exec_candidates(interp, pb, None)?;
-    spawn_unix_raw(mode, &candidates, &argv, None)
+    validate_unix_spawn_slice(interp, args)?;
+    spawn_unix_exec(interp, mode, file, args, None, true)
 }
 
 #[cfg(unix)]
@@ -1458,10 +1534,6 @@ pub(super) fn spawnlpe(
             "tuple index out of range".to_string(),
         ));
     };
-    let pv = gp::fspath_resolve(interp, file)?;
-    let pb = pv.to_path_buf()?;
-    let argv = extract_argv_slice(interp, rest, "spawnvpe")?;
-    let pairs = extract_env_pairs(interp, env)?;
-    let candidates = resolve_exec_candidates(interp, pb, Some(env))?;
-    spawn_unix_raw(mode, &candidates, &argv, Some(&pairs))
+    validate_unix_spawn_slice(interp, rest)?;
+    spawn_unix_exec(interp, mode, file, rest, Some(env), true)
 }

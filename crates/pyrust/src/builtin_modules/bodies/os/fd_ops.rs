@@ -1111,9 +1111,7 @@ pub(super) fn set_blocking(fd: i64, blocking: bool) -> Result<Value> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::Pipes::{
-            PIPE_NOWAIT, PIPE_WAIT, SetNamedPipeHandleState,
-        };
+        use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PIPE_WAIT, SetNamedPipeHandleState};
         let Some(raw) = lookup_win_handle(fd) else {
             return Err(PyError::new(crate::error::PyErrorKind::OsError {
                 class_name: "OSError",
@@ -1126,12 +1124,7 @@ pub(super) fn set_blocking(fd: i64, blocking: bool) -> Result<Value> {
         let mode: u32 = if blocking { PIPE_WAIT } else { PIPE_NOWAIT };
         // SAFETY: `raw` is a valid Win32 handle and `mode` is a valid in-pointer.
         let ok = unsafe {
-            SetNamedPipeHandleState(
-                raw as HANDLE,
-                &mode,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
+            SetNamedPipeHandleState(raw as HANDLE, &mode, std::ptr::null(), std::ptr::null())
         };
         if ok == 0 {
             return Err(PyError::from_io_error(
