@@ -16,9 +16,9 @@ use crate::interpreter::{Interpreter, ProviderGenOp, ProviderIterator, value_typ
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
 use super::support::{
-    CjkSupport, ClassRc, SingleByteSupport, StatelessCodecKind, as_pair, as_quad, call_method,
-    call_pos, call_with_kw, extract_str, is_callable, lookup_error_exc, normalize_encoding,
-    set_attr, staticmethod_wrap, type_error, with_state, with_state_mut,
+    ClassRc, SingleByteSupport, StatelessCodecKind, as_pair, as_quad, call_method, call_pos,
+    call_with_kw, extract_str, is_callable, lookup_error_exc, normalize_encoding, set_attr,
+    staticmethod_wrap, type_error, with_state, with_state_mut,
 };
 
 // ── Registry API ─────────────────────────────────────────────────────────────
@@ -650,20 +650,6 @@ pub(crate) fn post_load_init(
         stateless_enc_base: Rc::clone(&stateless_enc_base),
         stateless_dec_base: Rc::clone(&stateless_dec_base),
         sr_base: Rc::clone(&sr_base),
-        sw_base: Rc::clone(&sw_base),
-    };
-
-    let hidden_class = |module: &Rc<RefCell<PyModule>>, name: &str| -> Result<ClassRc> {
-        match take_hidden(module, name)?.kind() {
-            ValueKind::PyClass(rc) => Ok(Rc::clone(rc)),
-            _ => Err(PyError::runtime(format!("codecs: {name} not a class"))),
-        }
-    };
-    let cjk_support = CjkSupport {
-        codec_class: hidden_class(module, "_CjkCodec")?,
-        stateless_enc_base: Rc::clone(&stateless_enc_base),
-        inc_dec_base: hidden_class(module, "_CjkIncDecoder")?,
-        sr_base: hidden_class(module, "_CjkStreamReader")?,
         sw_base: Rc::clone(&sw_base),
     };
 
@@ -1351,7 +1337,6 @@ pub(crate) fn post_load_init(
         st.utf_32_be_decode_fn = Some(utf_32_be_decode);
         st.builtin_codecs = builtins_map;
         st.single_byte = Some(single_byte_support);
-        st.cjk = Some(cjk_support);
         if st.search_path.is_empty() {
             st.search_path.push(builtin_search_fn);
         }
