@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::asyncio_rt::{
-    self, loop_apis, loop_apis_unix, ALL_COMPLETED, BarrierState, BarrierStatus, ConditionState, DEFAULT_STREAM_LIMIT,
+    self, ALL_COMPLETED, BarrierState, BarrierStatus, ConditionState, DEFAULT_STREAM_LIMIT,
     DEVNULL_SENTINEL, EventState, FIRST_COMPLETED, FIRST_EXCEPTION, FutureState, FutureStatus,
     LockState, PIPE_SENTINEL, ProcessState, QueueKind, QueueState, RunnerLifecycle, RunnerState,
     STDOUT_SENTINEL, SemaphoreState, StreamReaderProtocolState, StreamReaderState,
@@ -32,7 +32,9 @@ use crate::builtin_modules::asyncio_rt::{
         self, DatagramTransportState, HandleState, LoopState, PipeReadTransportState,
         PipeWriteTransportState, ServerState, SocketTransportState, SubprocessTransportState,
     },
+    loop_apis, loop_apis_unix,
 };
+use crate::builtin_modules::contextlib::coroutine::coroutine;
 use crate::builtin_modules::macros::native_state::{
     has_native_state, set_native_state, with_native_state, with_native_state_mut,
 };
@@ -44,7 +46,6 @@ use crate::interpreter::builtin_args::{
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, lookup_exc_class, render_value_repr, value_type_name_str,
 };
-use crate::builtin_modules::contextlib::coroutine::coroutine;
 use crate::value::{PyKey, PyModule, Value, ValueKind};
 
 // ── Helper state for EventLoopPolicy & TransportSocket ───────────────────────

@@ -330,6 +330,24 @@ pub(crate) fn parse_timeout(interp: &mut Interpreter, value: &Value) -> Result<O
 /// A fresh (not yet bound) socket of `family` / `sock_type` / `proto`.
 fn new_state(family: i64, sock_type: i64, proto: i64) -> Result<SocketHandleState> {
     super::resolver::ensure_winsock();
+    #[cfg(unix)]
+    if family == plat::AF_UNIX {
+        if sock_type != plat::SOCK_STREAM {
+            return Err(os_error_code(plat::ESOCKTNOSUPPORT));
+        }
+        if proto != 0 {
+            return Err(os_error_code(plat::EPROTONOSUPPORT));
+        }
+        return Ok(SocketHandleState {
+            family,
+            sock_type,
+            proto,
+            synthetic_fd: NEXT_SYNTHETIC_FD.fetch_add(1, Ordering::Relaxed),
+            timeout: default_timeout(),
+            opts: SocketOptions::default(),
+            backend: SocketBackend::UnboundUnix,
+        });
+    }
     if family != plat::AF_INET && family != plat::AF_INET6 {
         return Err(os_error_code(plat::EAFNOSUPPORT));
     }
@@ -417,6 +435,58 @@ fn state_from_fd(fd: i64, family: i64, sock_type: i64, proto: i64) -> Result<Soc
         && raw_getsockopt_int(fd, plat::SOL_SOCKET as i32, plat::SO_ACCEPTCONN as i32)
             .map(|v| v != 0)
             .unwrap_or(false);
+    #[cfg(unix)]
+    {
+        let is_unix = if family == plat::AF_UNIX {
+            true
+        } else if family == -1 {
+            // SAFETY: `sockaddr_storage` is zero-initialised and passed to `getsockname`.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockname(
+                    fd as libc::c_int,
+                    (&mut storage as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            };
+            rc == 0 && i64::from(storage.ss_family) == plat::AF_UNIX
+        } else {
+            false
+        };
+        if is_unix {
+            use std::os::fd::FromRawFd;
+            let backend = if listening {
+                // SAFETY: caller transfers ownership of the open AF_UNIX listener fd.
+                let listener = unsafe { super::UnixListener::from_raw_fd(raw_sock(fd)) };
+                SocketBackend::BoundUnix {
+                    listener: Arc::new(listener),
+                    listening: true,
+                }
+            } else {
+                // SAFETY: caller transfers ownership of the open AF_UNIX stream fd.
+                let stream = unsafe { super::UnixStream::from_raw_fd(raw_sock(fd)) };
+                SocketBackend::ConnectedUnix {
+                    stream: Arc::new(stream),
+                }
+            };
+            let state = SocketHandleState {
+                family: if family == -1 { plat::AF_UNIX } else { family },
+                sock_type: if sock_type == -1 {
+                    actual_type
+                } else {
+                    sock_type
+                },
+                proto: if proto == -1 { 0 } else { proto },
+                synthetic_fd: NEXT_SYNTHETIC_FD.fetch_add(1, Ordering::Relaxed),
+                timeout: default_timeout(),
+                opts: SocketOptions::default(),
+                backend,
+            };
+            state.apply_timeout_to_backend()?;
+            return Ok(state);
+        }
+    }
     // Every kind is first adopted as a `TcpStream` (a plain owned socket),
     // then re-typed by moving the descriptor.
     let stream = stream_from_raw(fd);
@@ -817,11 +887,15 @@ pub(crate) fn repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
 pub(crate) fn accept(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let this = meth_noargs("_accept", args)?;
     let handle = handle_of(interp, &this)?;
-    let (stream, peer, ..) = accept_stream(interp, &handle)?;
-    Ok(Value::tuple(vec![
-        Value::int(into_raw(stream)),
-        sockaddr_to_py(peer),
-    ]))
+    let (accepted, ..) = accept_stream(interp, &handle)?;
+    let (fd, peer_py) = match accepted {
+        super::AcceptedStream::Tcp(stream, peer) => (into_raw(stream), sockaddr_to_py(peer)),
+        #[cfg(unix)]
+        super::AcceptedStream::Unix(stream, peer) => {
+            (into_raw(stream), super::unix_sockaddr_to_py(&peer))
+        }
+    };
+    Ok(Value::tuple(vec![Value::int(fd), peer_py]))
 }
 
 /// `bind(address)`.
@@ -834,6 +908,28 @@ pub(crate) fn bind(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
         }
         Ok(sock.family)
     })?;
+    #[cfg(unix)]
+    if family == plat::AF_UNIX {
+        let path = super::parse_unix_addr(interp, &address, "bind")?;
+        return with_socket_mut(&handle, |sock| match &sock.backend {
+            SocketBackend::UnboundUnix => {
+                let listener = super::UnixListener::bind(std::path::Path::new(&path))
+                    .map_err(|e| io_error_to_socket_py(&e, sock.timeout))?;
+                sock.backend = SocketBackend::BoundUnix {
+                    listener: Arc::new(listener),
+                    listening: false,
+                };
+                sock.apply_saved_options_to_backend();
+                sock.apply_timeout_to_backend()?;
+                Ok(Value::none())
+            }
+            SocketBackend::Closed => Err(closed_socket_error()),
+            _ => Err(PyError::from_io_error(
+                &std::io::Error::from_raw_os_error(plat::SOCK_EINVAL as i32),
+                None,
+            )),
+        });
+    }
     let addr = resolve_socket_addr(interp, family, &address, "bind")?;
     with_socket_mut(&handle, |sock| match &sock.backend {
         SocketBackend::UnboundTcp => {
@@ -897,6 +993,16 @@ pub(crate) fn listen(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resu
                 listening,
             } => {
                 raw_listen(super::tcp_listener_raw(listener), backlog)
+                    .map_err(|e| io_error_to_socket_py(&e, sock.timeout))?;
+                *listening = true;
+                Ok(Value::none())
+            }
+            #[cfg(unix)]
+            SocketBackend::BoundUnix {
+                listener,
+                listening,
+            } => {
+                raw_listen(super::unix_listener_raw(listener), backlog)
                     .map_err(|e| io_error_to_socket_py(&e, sock.timeout))?;
                 *listening = true;
                 Ok(Value::none())
@@ -967,6 +1073,16 @@ fn backend_into_raw(backend: SocketBackend, synthetic_fd: i64) -> i64 {
         SocketBackend::BoundUdp { sock, .. } => {
             take(sock, UdpSocket::try_clone).map_or(-1, into_raw)
         }
+        #[cfg(unix)]
+        SocketBackend::BoundUnix { listener, .. } => {
+            take(listener, super::UnixListener::try_clone).map_or(-1, into_raw)
+        }
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => {
+            take(stream, super::UnixStream::try_clone).map_or(-1, into_raw)
+        }
+        #[cfg(unix)]
+        SocketBackend::UnboundUnix => synthetic_fd,
         SocketBackend::UnboundTcp | SocketBackend::UnboundUdp => synthetic_fd,
         SocketBackend::Closed => -1,
     }
@@ -1014,6 +1130,13 @@ pub(crate) fn shutdown(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Re
                 .map_err(|e| io_error_to_socket_py(&e, sock.timeout))?;
             Ok(Value::none())
         }
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => {
+            stream
+                .shutdown(mode)
+                .map_err(|e| io_error_to_socket_py(&e, sock.timeout))?;
+            Ok(Value::none())
+        }
         _ => Err(PyError::from_io_error(
             &std::io::Error::from_raw_os_error(plat::ENOTCONN as i32),
             None,
@@ -1028,6 +1151,23 @@ pub(crate) fn getsockname(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
     let this = meth_noargs("getsockname", args)?;
     let handle = handle_of(interp, &this)?;
     with_socket(&handle, |sock| {
+        #[cfg(unix)]
+        match &sock.backend {
+            SocketBackend::BoundUnix { listener, .. } => {
+                return listener
+                    .local_addr()
+                    .map(|a| super::unix_sockaddr_to_py(&a))
+                    .map_err(|e| io_error_to_socket_py(&e, sock.timeout));
+            }
+            SocketBackend::ConnectedUnix { stream } => {
+                return stream
+                    .local_addr()
+                    .map(|a| super::unix_sockaddr_to_py(&a))
+                    .map_err(|e| io_error_to_socket_py(&e, sock.timeout));
+            }
+            SocketBackend::UnboundUnix => return Ok(Value::string("")),
+            _ => {}
+        }
         let local = match &sock.backend {
             SocketBackend::Closed => return Err(closed_socket_error()),
             SocketBackend::BoundTcp { listener, .. } => listener.local_addr(),
@@ -1045,6 +1185,10 @@ pub(crate) fn getsockname(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                 })
             }
+            #[cfg(unix)]
+            SocketBackend::UnboundUnix
+            | SocketBackend::BoundUnix { .. }
+            | SocketBackend::ConnectedUnix { .. } => unreachable!(),
         };
         local
             .map(sockaddr_to_py)
@@ -1061,6 +1205,11 @@ pub(crate) fn getpeername(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
         SocketBackend::ConnectedTcp { stream } => stream
             .peer_addr()
             .map(sockaddr_to_py)
+            .map_err(|e| io_error_to_socket_py(&e, sock.timeout)),
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => stream
+            .peer_addr()
+            .map(|a| super::unix_sockaddr_to_py(&a))
             .map_err(|e| io_error_to_socket_py(&e, sock.timeout)),
         SocketBackend::BoundUdp {
             connected_peer: Some(peer),
@@ -1392,7 +1541,7 @@ pub(crate) fn recvfrom(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Re
         io.recv_from(&mut buf, peek)
     })?;
     buf.truncate(n);
-    let peer_val = peer.map_or_else(Value::none, sockaddr_to_py);
+    let peer_val = peer.map_or_else(Value::none, super::peer_addr_to_py);
     Ok(Value::tuple(vec![Value::bytes(buf), peer_val]))
 }
 
@@ -1404,7 +1553,7 @@ fn recv_into_buffer(
     slots: Vec<Option<Value>>,
     fname: &str,
     too_small: &str,
-) -> Result<(usize, Option<SocketAddr>)> {
+) -> Result<(usize, Option<super::PeerAddr>)> {
     let mut slots = slots.into_iter();
     let buffer = slots.next().flatten().unwrap_or_else(Value::none);
     let (data_rc, offset, capacity) = extract_writable_buffer(&buffer).map_err(|_| {
@@ -1482,7 +1631,7 @@ pub(crate) fn recvfrom_into(interp: &mut Interpreter, args: &[ExpandedCallArg]) 
     )?;
     Ok(Value::tuple(vec![
         Value::int(n as i64),
-        peer.map_or_else(Value::none, sockaddr_to_py),
+        peer.map_or_else(Value::none, super::peer_addr_to_py),
     ]))
 }
 

@@ -4,8 +4,6 @@
 //! Windows: the exact table of CPython 3.12.3's `_socket` (generated from
 //! `dir(_socket)`).  Linux: the values of the glibc / kernel headers CPython
 //! is built against.  Other Unix: the `libc` values of the POSIX core.
-//! `AF_UNIX` is not exported: the `std::net` backend has no Unix-domain
-//! sockets.
 
 /// One constant's value.
 #[derive(Clone, Copy)]
@@ -242,6 +240,7 @@ pub(crate) const CONSTANTS: &[(&str, C)] = &[
     ("AF_SECURITY", C::Int(14)),
     ("AF_SNA", C::Int(22)),
     ("AF_TIPC", C::Int(30)),
+    ("AF_UNIX", C::Int(1)),
     ("AF_UNSPEC", C::Int(0)),
     ("AF_VSOCK", C::Int(40)),
     ("AF_WANPIPE", C::Int(25)),
@@ -439,6 +438,7 @@ pub(crate) const CONSTANTS: &[(&str, C)] = &[
 pub(crate) const CONSTANTS: &[(&str, C)] = &[
     ("AF_INET", C::Int(libc::AF_INET as i64)),
     ("AF_INET6", C::Int(libc::AF_INET6 as i64)),
+    ("AF_UNIX", C::Int(libc::AF_UNIX as i64)),
     ("AF_UNSPEC", C::Int(libc::AF_UNSPEC as i64)),
     ("AI_CANONNAME", C::Int(libc::AI_CANONNAME as i64)),
     ("AI_NUMERICHOST", C::Int(libc::AI_NUMERICHOST as i64)),

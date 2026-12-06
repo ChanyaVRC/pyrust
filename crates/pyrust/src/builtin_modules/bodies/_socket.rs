@@ -30,6 +30,8 @@ use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener, UnixStream};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -53,6 +55,7 @@ pub(crate) use self::methods::{
 
 #[cfg(unix)]
 mod plat {
+    pub const AF_UNIX: i64 = libc::AF_UNIX as i64;
     pub const AF_INET: i64 = libc::AF_INET as i64;
     pub const AF_INET6: i64 = libc::AF_INET6 as i64;
     pub const SOCK_STREAM: i64 = libc::SOCK_STREAM as i64;
@@ -1025,7 +1028,75 @@ enum SocketBackend {
         sock: Arc<UdpSocket>,
         connected_peer: Option<SocketAddr>,
     },
+    #[cfg(unix)]
+    UnboundUnix,
+    #[cfg(unix)]
+    BoundUnix {
+        listener: Arc<UnixListener>,
+        listening: bool,
+    },
+    #[cfg(unix)]
+    ConnectedUnix {
+        stream: Arc<UnixStream>,
+    },
     Closed,
+}
+
+enum PeerAddr {
+    Ip(SocketAddr),
+    #[cfg(unix)]
+    Unix(String),
+}
+
+fn peer_addr_to_py(peer: PeerAddr) -> Value {
+    match peer {
+        PeerAddr::Ip(addr) => sockaddr_to_py(addr),
+        #[cfg(unix)]
+        PeerAddr::Unix(path) => Value::string(path),
+    }
+}
+
+#[cfg(unix)]
+fn unix_listener_raw(l: &UnixListener) -> i64 {
+    use std::os::fd::AsRawFd;
+    i64::from(l.as_raw_fd())
+}
+
+#[cfg(unix)]
+fn unix_stream_raw(s: &UnixStream) -> i64 {
+    use std::os::fd::AsRawFd;
+    i64::from(s.as_raw_fd())
+}
+
+#[cfg(unix)]
+fn unix_sockaddr_to_string(addr: &UnixSocketAddr) -> String {
+    addr.as_pathname()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn unix_sockaddr_to_py(addr: &UnixSocketAddr) -> Value {
+    Value::string(unix_sockaddr_to_string(addr))
+}
+
+#[cfg(unix)]
+fn unix_peek(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `buf` is writable for `buf.len()` bytes and `stream` holds an open fd.
+    let rc = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_PEEK,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(rc as usize)
+    }
 }
 
 /// Data-carrying OS socket shared out of a `_socket_handle` for one blocking
@@ -1036,6 +1107,8 @@ enum SocketBackend {
 enum DataIo {
     Tcp(Arc<TcpStream>),
     Udp(Arc<UdpSocket>),
+    #[cfg(unix)]
+    Unix(Arc<UnixStream>),
 }
 
 fn retry_eintr<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -1054,16 +1127,16 @@ impl DataIo {
             (Self::Tcp(stream), false) => (&**stream).read(buf),
             (Self::Udp(udp), true) => udp.peek(buf),
             (Self::Udp(udp), false) => udp.recv(buf),
+            #[cfg(unix)]
+            (Self::Unix(stream), true) => unix_peek(stream, buf),
+            #[cfg(unix)]
+            (Self::Unix(stream), false) => (&**stream).read(buf),
         })
     }
 
     /// `recvfrom`: the peer is the datagram source for UDP and the connected
-    /// peer (when still known) for TCP.
-    fn recv_from(
-        &self,
-        buf: &mut [u8],
-        peek: bool,
-    ) -> std::io::Result<(usize, Option<SocketAddr>)> {
+    /// peer (when still known) for TCP/UNIX streams.
+    fn recv_from(&self, buf: &mut [u8], peek: bool) -> std::io::Result<(usize, Option<PeerAddr>)> {
         match self {
             Self::Udp(udp) => retry_eintr(|| {
                 if peek {
@@ -1072,10 +1145,21 @@ impl DataIo {
                     udp.recv_from(buf)
                 }
             })
-            .map(|(n, peer)| (n, Some(peer))),
+            .map(|(n, peer)| (n, Some(PeerAddr::Ip(peer)))),
             Self::Tcp(stream) => {
                 let n = self.recv(buf, peek)?;
-                Ok((n, stream.peer_addr().ok()))
+                Ok((n, stream.peer_addr().ok().map(PeerAddr::Ip)))
+            }
+            #[cfg(unix)]
+            Self::Unix(stream) => {
+                let n = self.recv(buf, peek)?;
+                Ok((
+                    n,
+                    stream
+                        .peer_addr()
+                        .ok()
+                        .map(|a| PeerAddr::Unix(unix_sockaddr_to_string(&a))),
+                ))
             }
         }
     }
@@ -1084,6 +1168,8 @@ impl DataIo {
         retry_eintr(|| match self {
             Self::Tcp(stream) => (&**stream).write(buf),
             Self::Udp(udp) => udp.send(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => (&**stream).write(buf),
         })
     }
 
@@ -1091,16 +1177,19 @@ impl DataIo {
         retry_eintr(|| match self {
             Self::Tcp(stream) => (&**stream).write(buf),
             Self::Udp(udp) => udp.send_to(buf, target),
+            #[cfg(unix)]
+            Self::Unix(stream) => (&**stream).write(buf),
         })
     }
 
     /// `sendall`: a stream that accepts zero bytes is a broken pipe; a
     /// datagram is sent whole or not at all.
     fn send_all(&self, buf: &[u8]) -> std::io::Result<()> {
+        let is_stream = !matches!(self, Self::Udp(_));
         let mut written = 0;
         while written < buf.len() {
             match self.send(&buf[written..])? {
-                0 if matches!(self, Self::Tcp(_)) => {
+                0 if is_stream => {
                     return Err(std::io::Error::from(ErrorKind::BrokenPipe));
                 }
                 0 => break,
@@ -1128,6 +1217,12 @@ impl SocketHandleState {
             SocketBackend::BoundTcp { listener, .. } => Some(tcp_listener_raw(listener)),
             SocketBackend::ConnectedTcp { stream } => Some(tcp_stream_raw(stream)),
             SocketBackend::BoundUdp { sock, .. } => Some(udp_socket_raw(sock)),
+            #[cfg(unix)]
+            SocketBackend::BoundUnix { listener, .. } => Some(unix_listener_raw(listener)),
+            #[cfg(unix)]
+            SocketBackend::ConnectedUnix { stream } => Some(unix_stream_raw(stream)),
+            #[cfg(unix)]
+            SocketBackend::UnboundUnix => None,
             SocketBackend::UnboundTcp | SocketBackend::UnboundUdp | SocketBackend::Closed => None,
         }
     }
@@ -1175,6 +1270,28 @@ impl SocketHandleState {
                         .map_err(|e| io_error_to_socket_py(&e, self.timeout))?;
                 }
             }
+            #[cfg(unix)]
+            SocketBackend::BoundUnix { listener, .. } => {
+                listener
+                    .set_nonblocking(nonblocking)
+                    .map_err(|e| io_error_to_socket_py(&e, self.timeout))?;
+            }
+            #[cfg(unix)]
+            SocketBackend::ConnectedUnix { stream } => {
+                stream
+                    .set_nonblocking(nonblocking)
+                    .map_err(|e| io_error_to_socket_py(&e, self.timeout))?;
+                if !nonblocking {
+                    stream
+                        .set_read_timeout(io_timeout)
+                        .map_err(|e| io_error_to_socket_py(&e, self.timeout))?;
+                    stream
+                        .set_write_timeout(io_timeout)
+                        .map_err(|e| io_error_to_socket_py(&e, self.timeout))?;
+                }
+            }
+            #[cfg(unix)]
+            SocketBackend::UnboundUnix => {}
             SocketBackend::UnboundTcp | SocketBackend::UnboundUdp | SocketBackend::Closed => {}
         }
         Ok(())
@@ -1257,6 +1374,8 @@ impl SocketHandleState {
             SocketBackend::Closed => Err(closed_socket_error()),
             SocketBackend::ConnectedTcp { stream } => Ok(DataIo::Tcp(Arc::clone(stream))),
             SocketBackend::BoundUdp { sock, .. } => Ok(DataIo::Udp(Arc::clone(sock))),
+            #[cfg(unix)]
+            SocketBackend::ConnectedUnix { stream } => Ok(DataIo::Unix(Arc::clone(stream))),
             _ => Err(os_error(
                 plat::ENOTCONN,
                 "Transport endpoint is not connected",
@@ -1270,6 +1389,8 @@ impl SocketHandleState {
         match &self.backend {
             SocketBackend::Closed => Err(closed_socket_error()),
             SocketBackend::ConnectedTcp { stream } => Ok(DataIo::Tcp(Arc::clone(stream))),
+            #[cfg(unix)]
+            SocketBackend::ConnectedUnix { stream } => Ok(DataIo::Unix(Arc::clone(stream))),
             SocketBackend::BoundUdp {
                 sock,
                 connected_peer: Some(_),
@@ -1281,6 +1402,11 @@ impl SocketHandleState {
             | SocketBackend::UnboundUdp => {
                 Err(os_error(plat::EDESTADDRREQ, "Destination address required"))
             }
+            #[cfg(unix)]
+            SocketBackend::UnboundUnix | SocketBackend::BoundUnix { .. } => Err(os_error(
+                plat::ENOTCONN,
+                "Transport endpoint is not connected",
+            )),
             SocketBackend::UnboundTcp | SocketBackend::BoundTcp { .. } => Err(os_error(
                 plat::ENOTCONN,
                 "Transport endpoint is not connected",
@@ -1374,6 +1500,10 @@ pub(crate) fn detach_socket_handle(handle_val: &Value) -> Result<Value> {
 
 pub(crate) fn is_tcp_connected(handle_val: &Value) -> Result<bool> {
     with_socket(handle_val, |sock| {
+        #[cfg(unix)]
+        if matches!(sock.backend, SocketBackend::ConnectedUnix { .. }) {
+            return Ok(true);
+        }
         Ok(matches!(sock.backend, SocketBackend::ConnectedTcp { .. }))
     })
 }
@@ -1411,6 +1541,17 @@ pub(crate) fn handle_read_raw(
                 }
             }
         },
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => loop {
+            match (&**stream).read(buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    out_err = Some(e);
+                    return Ok(None);
+                }
+            }
+        },
         SocketBackend::Closed => {
             out_err = Some(std::io::Error::from_raw_os_error(plat::EBADF as i32));
             Ok(None)
@@ -1434,6 +1575,17 @@ pub(crate) fn handle_write_raw(
     let mut out_err: Option<std::io::Error> = None;
     let res = with_socket_mut(handle_val, |sock| match &mut sock.backend {
         SocketBackend::ConnectedTcp { stream } => loop {
+            match (&**stream).write(buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    out_err = Some(e);
+                    return Ok(None);
+                }
+            }
+        },
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => loop {
             match (&**stream).write(buf) {
                 Ok(n) => return Ok(Some(n)),
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1499,6 +1651,10 @@ pub(crate) fn handle_shutdown_raw(handle_val: &Value, how: i64) -> Result<()> {
     with_socket(handle_val, |sock| match &sock.backend {
         SocketBackend::Closed => Err(closed_socket_error()),
         SocketBackend::ConnectedTcp { stream } => stream
+            .shutdown(mode)
+            .map_err(|e| io_error_to_socket_py(&e, sock.timeout)),
+        #[cfg(unix)]
+        SocketBackend::ConnectedUnix { stream } => stream
             .shutdown(mode)
             .map_err(|e| io_error_to_socket_py(&e, sock.timeout)),
         _ => Err(os_error(
@@ -1810,48 +1966,106 @@ fn native_gethostname_impl() -> Result<Value> {
 
 // ── Blocking operations shared with `ssl` ────────────────────────────────────
 
+enum AcceptedStream {
+    Tcp(TcpStream, SocketAddr),
+    #[cfg(unix)]
+    Unix(UnixStream, UnixSocketAddr),
+}
+
+#[cfg(unix)]
+fn parse_unix_addr(
+    interp: &mut Interpreter,
+    val: &Value,
+    caller: &str,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    let path_val = match val.kind() {
+        ValueKind::Str(_) | ValueKind::Bytes(_) => val.clone(),
+        _ => {
+            let os_mod = interp.load_module("os")?;
+            let fspath = interp.get_attr(&os_mod, "fspath")?;
+            let expanded = [ExpandedCallArg {
+                name: None,
+                value: val.clone(),
+            }];
+            interp
+                .call_function_expanded(fspath, &expanded)
+                .map_err(|_| {
+                    PyError::named(
+                        "TypeError",
+                        format!(
+                            "{caller}(): AF_UNIX path must be str, bytes, or path-like, not {}",
+                            value_type_name_str(val)
+                        ),
+                    )
+                })?
+        }
+    };
+    match path_val.kind() {
+        ValueKind::Str(s) => Ok(std::ffi::OsString::from(s)),
+        ValueKind::Bytes(b) => Ok(std::ffi::OsStr::from_bytes(b.as_slice()).to_os_string()),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "{caller}(): AF_UNIX path must be str, bytes, or path-like, not {}",
+                value_type_name_str(&path_val)
+            ),
+        )),
+    }
+}
+
 /// Wait for a connection on the listening socket `handle_val` (honouring its
 /// timeout) and accept it with the GIL released.
 fn accept_stream(
     interp: &mut Interpreter,
     handle_val: &Value,
-) -> Result<(TcpStream, SocketAddr, i64, i64, i64)> {
+) -> Result<(AcceptedStream, i64, i64, i64)> {
+    enum ListenerKind {
+        Tcp(Arc<TcpListener>),
+        #[cfg(unix)]
+        Unix(Arc<UnixListener>),
+    }
     let (listener, family, sock_type, proto, timeout) = with_socket(handle_val, |sock| {
-        let SocketBackend::BoundTcp {
-            listener,
-            listening,
-        } = &sock.backend
-        else {
-            return if matches!(sock.backend, SocketBackend::Closed) {
-                Err(closed_socket_error())
-            } else {
-                Err(os_error(plat::EINVAL, "Invalid argument"))
-            };
+        let kind = match &sock.backend {
+            SocketBackend::BoundTcp {
+                listener,
+                listening: true,
+            } => ListenerKind::Tcp(Arc::clone(listener)),
+            #[cfg(unix)]
+            SocketBackend::BoundUnix {
+                listener,
+                listening: true,
+            } => ListenerKind::Unix(Arc::clone(listener)),
+            SocketBackend::Closed => return Err(closed_socket_error()),
+            _ => return Err(os_error(plat::EINVAL, "Invalid argument")),
         };
-        if !*listening {
-            return Err(os_error(plat::EINVAL, "Invalid argument"));
-        }
-        Ok((
-            Arc::clone(listener),
-            sock.family,
-            sock.sock_type,
-            sock.proto,
-            sock.timeout,
-        ))
+        Ok((kind, sock.family, sock.sock_type, sock.proto, sock.timeout))
     })?;
-    let (stream, peer_addr) = interp.release_gil_during(|| {
+    let accepted = interp.release_gil_during(|| {
         if let Some(dur) = timeout
             && !dur.is_zero()
         {
-            let raw = tcp_listener_raw(&listener);
+            let raw = match &listener {
+                ListenerKind::Tcp(l) => tcp_listener_raw(l),
+                #[cfg(unix)]
+                ListenerKind::Unix(l) => unix_listener_raw(l),
+            };
             let (ready_r, _) = select_raw_handles(&[raw], &[], Some(dur))?;
             if ready_r.is_empty() {
                 return Err(PyError::named("TimeoutError", "timed out".to_string()));
             }
         }
-        retry_eintr(|| listener.accept()).map_err(|e| io_error_to_socket_py(&e, timeout))
+        match listener {
+            ListenerKind::Tcp(l) => retry_eintr(|| l.accept())
+                .map(|(s, a)| AcceptedStream::Tcp(s, a))
+                .map_err(|e| io_error_to_socket_py(&e, timeout)),
+            #[cfg(unix)]
+            ListenerKind::Unix(l) => retry_eintr(|| l.accept())
+                .map(|(s, a)| AcceptedStream::Unix(s, a))
+                .map_err(|e| io_error_to_socket_py(&e, timeout)),
+        }
     })?;
-    Ok((stream, peer_addr, family, sock_type, proto))
+    Ok((accepted, family, sock_type, proto))
 }
 
 /// `accept()` for `ssl.SSLSocket`: the accepted connection as a fresh
@@ -1866,7 +2080,22 @@ fn accept_handle(
     } else {
         methods::parse_timeout(interp, default_timeout_val)?
     };
-    let (stream, peer_addr, family, sock_type, proto) = accept_stream(interp, handle_val)?;
+    let (accepted, family, sock_type, proto) = accept_stream(interp, handle_val)?;
+    let (backend, peer_py) = match accepted {
+        AcceptedStream::Tcp(stream, peer_addr) => (
+            SocketBackend::ConnectedTcp {
+                stream: Arc::new(stream),
+            },
+            sockaddr_to_py(peer_addr),
+        ),
+        #[cfg(unix)]
+        AcceptedStream::Unix(stream, peer_addr) => (
+            SocketBackend::ConnectedUnix {
+                stream: Arc::new(stream),
+            },
+            unix_sockaddr_to_py(&peer_addr),
+        ),
+    };
     let new_state = SocketHandleState {
         family,
         sock_type,
@@ -1874,19 +2103,17 @@ fn accept_handle(
         synthetic_fd: NEXT_SYNTHETIC_FD.fetch_add(1, Ordering::Relaxed),
         timeout: default_timeout,
         opts: SocketOptions::default(),
-        backend: SocketBackend::ConnectedTcp {
-            stream: Arc::new(stream),
-        },
+        backend,
     };
     new_state.apply_timeout_to_backend()?;
-    Ok((wrap_socket_handle(new_state), sockaddr_to_py(peer_addr)))
+    Ok((wrap_socket_handle(new_state), peer_py))
 }
 
 /// `connect()` / `connect_ex()`.
 ///
 /// Python-level failures (closed socket, malformed address, `gaierror`) are
 /// the outer `Err`; the OS connect result is the inner one, so `connect_ex`
-/// can report it as an errno.  The TCP handshake, the only step that waits on
+/// can report it as an errno.  The handshake, the only step that waits on
 /// the network, runs with the GIL released.
 fn connect_handle(
     interp: &mut Interpreter,
@@ -1900,6 +2127,43 @@ fn connect_handle(
         }
         Ok(sock.family)
     })?;
+    #[cfg(unix)]
+    if family == plat::AF_UNIX {
+        let path = parse_unix_addr(interp, addr_val, caller)?;
+        let can_connect = with_socket(handle_val, |sock| match &sock.backend {
+            SocketBackend::Closed => Err(closed_socket_error()),
+            SocketBackend::UnboundUnix => Ok(Ok(())),
+            SocketBackend::ConnectedUnix { .. } => {
+                Ok(Err(std::io::Error::from_raw_os_error(plat::EISCONN as i32)))
+            }
+            _ => Ok(Err(std::io::Error::from_raw_os_error(
+                plat::SOCK_EINVAL as i32,
+            ))),
+        })?;
+        if let Err(e) = can_connect {
+            return Ok(Err(e));
+        }
+        let connected =
+            interp.release_gil_during(|| UnixStream::connect(std::path::Path::new(&path)));
+        let stream = match connected {
+            Ok(stream) => stream,
+            Err(e) => return Ok(Err(e)),
+        };
+        return with_socket_mut(handle_val, |sock| match sock.backend {
+            SocketBackend::UnboundUnix => {
+                sock.backend = SocketBackend::ConnectedUnix {
+                    stream: Arc::new(stream),
+                };
+                sock.apply_saved_options_to_backend();
+                let _ = sock.apply_timeout_to_backend();
+                Ok(Ok(()))
+            }
+            SocketBackend::Closed => Err(closed_socket_error()),
+            _ => Ok(Err(std::io::Error::from_raw_os_error(
+                plat::SOCK_EINVAL as i32,
+            ))),
+        });
+    }
     let addr = resolve_socket_addr(interp, family, addr_val, caller)?;
     // `Some((addr, timeout))` = TCP handshake still to run; `None` = done.
     let pending_tcp = with_socket_mut(handle_val, |sock| {
