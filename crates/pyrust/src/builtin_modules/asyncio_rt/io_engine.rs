@@ -120,6 +120,10 @@ const CROSS_THREAD_IDLE_SLICE: Duration = Duration::from_millis(100);
 /// Longest socket `select()` of a multi-threaded loop without a self-pipe
 /// (its creation failed): `call_soon_threadsafe` cannot interrupt it.
 const CROSS_THREAD_SELECT_SLICE: Duration = Duration::from_millis(5);
+/// Longest socket `select()` of a proactor loop with overlapped operations
+/// in flight: their completions are polled after it (#3898).
+#[cfg(windows)]
+const PROACTOR_SELECT_SLICE: Duration = Duration::from_millis(1);
 /// Longest single wait of a loop running on a daemon thread, so interpreter
 /// shutdown stops it as it stops `time.sleep()`.
 const DAEMON_SHUTDOWN_SLICE: Duration = Duration::from_millis(100);
@@ -216,6 +220,10 @@ pub(crate) struct LoopWaker {
     /// the self-pipe, cleared when `select()` returns: only then does a
     /// wake-up need the socket write.
     in_select: AtomicBool,
+    /// The I/O completion port a proactor loop is blocked on (#3898), or 0:
+    /// a wake-up then posts an empty completion packet to it.
+    #[cfg(windows)]
+    iocp_port: std::sync::atomic::AtomicIsize,
 }
 
 impl LoopWaker {
@@ -225,7 +233,35 @@ impl LoopWaker {
             cvar: Condvar::new(),
             self_pipe: Mutex::new(SelfPipeSlot::Unopened),
             in_select: AtomicBool::new(false),
+            #[cfg(windows)]
+            iocp_port: std::sync::atomic::AtomicIsize::new(0),
         }
+    }
+
+    /// Announce that the loop is about to block on the completion port
+    /// `port` (GIL held).  Returns `false` when a wake-up is already pending,
+    /// so the loop must not block.
+    #[cfg(windows)]
+    pub(crate) fn begin_iocp_wait(&self, port: isize) -> bool {
+        self.iocp_port.store(port, Ordering::SeqCst);
+        let woken = *self
+            .woken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if woken {
+            self.iocp_port.store(0, Ordering::SeqCst);
+        }
+        !woken
+    }
+
+    /// The completion-port wait ended: every wake-up so far is covered.
+    #[cfg(windows)]
+    pub(crate) fn end_iocp_wait(&self) {
+        self.iocp_port.store(0, Ordering::SeqCst);
+        *self
+            .woken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
     fn lock_self_pipe(&self) -> std::sync::MutexGuard<'_, SelfPipeSlot> {
@@ -243,6 +279,13 @@ impl LoopWaker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *woken = true;
             self.cvar.notify_all();
+        }
+        #[cfg(windows)]
+        {
+            let port = self.iocp_port.load(Ordering::SeqCst);
+            if port != 0 {
+                crate::builtin_modules::_overlapped::post_wakeup(port);
+            }
         }
         if self.in_select.load(Ordering::SeqCst)
             && let SelfPipeSlot::Open(pipe) = &*self.lock_self_pipe()
@@ -362,6 +405,22 @@ pub(crate) struct LoopState {
     pub(crate) asyncgens: Vec<std::rc::Weak<pyrust_core::GeneratorCell>>,
     /// CPython's `_asyncgens_shutdown_called`.
     pub(crate) asyncgens_shutdown_called: bool,
+    /// The `IocpProactor` of a `ProactorEventLoop` (#3898): each iteration
+    /// also waits for (or polls) its completion port.
+    #[cfg(windows)]
+    pub(crate) proactor: Option<Value>,
+}
+
+/// Attach (or detach, with `None`) the proactor polled by `loop_val`'s
+/// iterations (`BaseProactorEventLoop.__init__` / `close()`).
+#[cfg(windows)]
+pub(crate) fn set_loop_proactor(loop_val: &Value, proactor: Option<Value>) {
+    if has_native_state::<LoopState>(loop_val) {
+        let _ = with_native_state_mut::<LoopState, _>(loop_val, "EventLoop", |st| {
+            st.proactor = proactor;
+            Ok(())
+        });
+    }
 }
 
 impl LoopState {
@@ -385,6 +444,8 @@ impl LoopState {
             slow_callback_duration: 0.1,
             asyncgens: Vec::new(),
             asyncgens_shutdown_called: false,
+            #[cfg(windows)]
+            proactor: None,
         }
     }
 }
@@ -806,6 +867,9 @@ fn loop_run_once(
             ))
         })?;
     let has_fds = !read_fds.is_empty() || !write_fds.is_empty();
+    #[cfg(windows)]
+    let proactor =
+        with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.proactor.clone()))?;
 
     let mut timeout = if has_ready || stopping {
         Some(Duration::ZERO)
@@ -838,9 +902,31 @@ fn loop_run_once(
         timeout = Some(cap_timeout(timeout, DAEMON_SHUTDOWN_SLICE));
     }
 
+    // A proactor loop with native socket watchers too selects briefly, then
+    // polls the completion port.
+    #[cfg(windows)]
+    if let Some(proactor) = &proactor
+        && has_fds
+        && crate::builtin_modules::asyncio_windows_events::proactor_has_pending(interp, proactor)
+    {
+        timeout = Some(cap_timeout(timeout, PROACTOR_SELECT_SLICE));
+    }
+
     // Perform OS readiness poll (or sleep if no sockets are registered), with
     // the GIL released so worker threads run meanwhile.
-    if has_fds {
+    #[cfg(windows)]
+    let waited_on_iocp = match &proactor {
+        Some(proactor) if !has_fds => {
+            crate::builtin_modules::asyncio_windows_events::proactor_select(
+                interp, proactor, timeout, &waker,
+            )?;
+            true
+        }
+        _ => false,
+    };
+    #[cfg(not(windows))]
+    let waited_on_iocp = false;
+    if has_fds && !waited_on_iocp {
         // Only another thread can call `call_soon_threadsafe()` while this
         // one is blocked, and spawning one needs the GIL this loop holds.
         let pipe_fd =
@@ -902,8 +988,19 @@ fn loop_run_once(
                 }
             }
         }
-    } else if timeout != Some(Duration::ZERO) {
+    } else if !waited_on_iocp && timeout != Some(Duration::ZERO) {
         interp.release_gil_during(|| waker.wait(timeout));
+    }
+    #[cfg(windows)]
+    if let Some(proactor) = &proactor
+        && has_fds
+    {
+        crate::builtin_modules::asyncio_windows_events::proactor_select(
+            interp,
+            proactor,
+            Some(Duration::ZERO),
+            &waker,
+        )?;
     }
     if daemon && interp.cold.gil_state.is_shutting_down() {
         return Err(PyError::named("SystemExit", ""));
@@ -987,6 +1084,16 @@ pub(crate) fn loop_run_forever(interp: &mut Interpreter, loop_val: &Value) -> Re
     result
 }
 
+/// Whether `loop_val`'s proactor has overlapped operations in flight.
+#[cfg(windows)]
+fn loop_proactor_pending(interp: &mut Interpreter, loop_val: &Value) -> Result<bool> {
+    let proactor =
+        with_native_state::<LoopState, _>(loop_val, "EventLoop", |st| Ok(st.proactor.clone()))?;
+    Ok(proactor.is_some_and(|proactor| {
+        crate::builtin_modules::asyncio_windows_events::proactor_has_pending(interp, &proactor)
+    }))
+}
+
 /// `BaseEventLoop.run_until_complete()`: `run_forever()` until the future
 /// is done.  Where CPython would block forever, an idle loop stops early
 /// ("Event loop stopped before Future completed."): when nothing is
@@ -1019,6 +1126,10 @@ pub(crate) fn loop_run_until_complete(
                     && st.writers.is_empty()
                     && st.active_subprocesses.is_empty())
             })?;
+            // A proactor loop also waits for its in-flight overlapped
+            // operations (#3898).
+            #[cfg(windows)]
+            let idle = idle && !loop_proactor_pending(interp, loop_val)?;
             // Any live thread may still post the result (#3853); the idle
             // wait is sliced so the loop notices when the last one exits.
             if idle && !interp.cold.gil_state.has_active_workers() {

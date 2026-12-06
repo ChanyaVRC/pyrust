@@ -476,7 +476,7 @@ define_asyncio_reexport_submodules! {
     asyncio_futures => (
         "asyncio.futures",
         all: ["Future", "wrap_future", "isfuture"],
-        extra: [],
+        extra: ["_set_result_unless_cancelled"],
         init(_interp, _module) { Ok(()) }
     ),
     asyncio_locks => (
@@ -541,7 +541,7 @@ define_asyncio_reexport_submodules! {
             "DatagramTransport",
             "SubprocessTransport",
         ],
-        extra: [],
+        extra: ["_FlowControlMixin"],
         init(_interp, _module) { Ok(()) }
     ),
     asyncio_subprocess => (
