@@ -25,6 +25,14 @@ impl Compiler {
                 self.emit(Insn::DeleteCell(cell_idx, false));
             }
             Some(ExceptAsVarDel::Name(name_index)) => {
+                // CPython's `name = None; del name`: the store makes the
+                // delete succeed even when the handler body already deleted
+                // the name, and a non-dict exec locals mapping observes both
+                // `__setitem__` and `__delitem__` (#3897).
+                let none = self.alloc_temp();
+                self.emit(Insn::LoadNone(none));
+                self.emit(Insn::StoreGlobal(name_index, none));
+                self.free_temp(none);
                 self.emit(Insn::DeleteName(name_index));
             }
             None => {}

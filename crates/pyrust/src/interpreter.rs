@@ -1881,6 +1881,9 @@ pub(crate) struct CodeState {
     pub(crate) mode: CodeMode,
     /// Local-index table used when compiling/running the code.
     pub(crate) local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
+    /// The parsed program `compile()` built `code` from, for the name-mode
+    /// rebuild a non-dict `locals` mapping needs (issue #3897).
+    pub(crate) name_mode: Option<Rc<NameModeProgram>>,
 }
 
 /// Construct a unified `code` object (`pyrust_builtins::code::CODE_OPS`)
@@ -1893,6 +1896,7 @@ pub(crate) fn value_code_object_with_flags(
     mode: CodeMode,
     local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
     extra_flags: i64,
+    name_mode: Option<Rc<NameModeProgram>>,
 ) -> Value {
     let firstlineno = if code.first_lineno != 0 {
         code.first_lineno as i64
@@ -1924,6 +1928,7 @@ pub(crate) fn value_code_object_with_flags(
         code: Rc::clone(&code),
         mode,
         local_index,
+        name_mode,
     });
     pyrust_builtins::code::install_raw_code_body_eq(fncode_body_eq);
     pyrust_builtins::code::CodeBuild {

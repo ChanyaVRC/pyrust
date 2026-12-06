@@ -60,6 +60,14 @@ impl Interpreter {
                 code.names.len()
             ))
         })?;
+        // `STORE_NAME` of exec/eval module code whose locals is not a dict
+        // (#3897). Only explicit roots disable namespace caches, so ordinary
+        // modules pay one flag test; the mapping store never fills the cache.
+        if self.env.borrow().namespace_cache_disabled()
+            && let Some(mapping) = self.mapping_locals_for_name(name)
+        {
+            return self.store_name_to_mapping_locals(&mapping, name, value);
+        }
         self.assign_name(name, value);
         let entry = match self.global_store_cache_slot(name) {
             Some((slot, declared_in)) => GlobalStoreCacheEntry::RootSlot { slot, declared_in },

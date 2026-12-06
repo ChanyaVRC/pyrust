@@ -78,6 +78,15 @@ fn mapping_proxy_class(value: &Value) -> Option<Rc<RefCell<PyClass>>> {
     }
 }
 
+/// CPython's `PyMapping_Check`: the object's type has a mapping subscript
+/// slot. Unlike `MappingProxyType`, which then refuses lists and tuples,
+/// `exec()` / `eval()` accept any such object as `locals` (#3897).
+pub(crate) fn py_mapping_check(value: &Value) -> bool {
+    value.get_dict_rc().is_some()
+        || mapping_proxy_rejects_sequence(value)
+        || mapping_proxy_has_subscript(value)
+}
+
 fn mapping_proxy_rejects_sequence(value: &Value) -> bool {
     let Some(class) = mapping_proxy_class(value) else {
         return false;

@@ -9,3 +9,4 @@ include!("namespaces/names.rs");
 include!("namespaces/namespace_ops.rs");
 include!("namespaces/global_namespace.rs");
 include!("namespaces/global_resolution.rs");
+include!("namespaces/mapping_locals.rs");

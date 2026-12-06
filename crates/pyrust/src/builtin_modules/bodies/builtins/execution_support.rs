@@ -14,6 +14,81 @@ fn inject_builtins_into_globals(globals: &Value) {
     }
 }
 
+/// `PyDict_Check`: an exact dict or an instance of a dict subclass.
+fn is_dict_or_subclass(value: &Value) -> bool {
+    value.get_dict_rc().is_some()
+        || crate::interpreter::builtin_data_backing(value)
+            .is_some_and(|backing| backing.get_dict_rc().is_some())
+}
+
+/// CPython 3.12 `builtin_eval_impl` namespace validation: `locals` is checked
+/// before `globals`, and a mapping passed as `globals` gets a hint (#3897).
+fn check_eval_namespaces(globals: Option<&Value>, locals: Option<&Value>) -> Result<()> {
+    if let Some(locals) = locals
+        && !crate::interpreter::py_mapping_check(locals)
+    {
+        return Err(PyError::named("TypeError", "locals must be a mapping"));
+    }
+    if let Some(globals) = globals
+        && !is_dict_or_subclass(globals)
+    {
+        let message = if crate::interpreter::py_mapping_check(globals) {
+            "globals must be a real dict; try eval(expr, {}, mapping)"
+        } else {
+            "globals must be a dict"
+        };
+        return Err(PyError::named("TypeError", message));
+    }
+    Ok(())
+}
+
+/// CPython 3.12 `builtin_exec_impl` namespace validation (#3897).
+fn check_exec_namespaces(globals: Option<&Value>, locals: Option<&Value>) -> Result<()> {
+    if let Some(globals) = globals
+        && !is_dict_or_subclass(globals)
+    {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "exec() globals must be a dict, not {}",
+                value_type_name_str(globals)
+            ),
+        ));
+    }
+    if let Some(locals) = locals
+        && !crate::interpreter::py_mapping_check(locals)
+    {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "locals must be a mapping or None, not {}",
+                value_type_name_str(locals)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind a dict-subclass `globals` the way CPython's name opcodes see it:
+/// `LOAD_NAME`'s globals fallback reads the dict storage directly
+/// (`PyDict_GetItem`), while `locals`, when omitted, is the instance itself,
+/// so module-level names go through its `__getitem__` / `__missing__` /
+/// `__setitem__` / `__delitem__` overrides (#3897).
+fn bind_dict_subclass_globals(globals: &mut Option<Value>, locals: &mut Option<Value>) {
+    let Some(instance) = globals.as_ref().filter(|g| g.get_dict_rc().is_none()) else {
+        return;
+    };
+    let Some(storage) = crate::interpreter::builtin_data_backing(instance)
+        .filter(|backing| backing.get_dict_rc().is_some())
+    else {
+        return;
+    };
+    if locals.is_none() {
+        *locals = Some(instance.clone());
+    }
+    *globals = Some(storage);
+}
+
 /// Resolve the namespaces an `eval()` / `exec()` call uses when `globals` is
 /// omitted or `None` (CPython 3.12 `builtin_eval_impl` / `builtin_exec_impl`):
 ///
@@ -42,6 +117,16 @@ fn resolve_default_exec_namespaces(
         .last()
         .is_none_or(|view| view.kind() == FrameKind::Script);
     if at_module_scope {
+        // Module code of an exec/eval whose locals is a non-dict mapping:
+        // an argument-less nested exec/eval runs against that frame's
+        // globals and the same mapping (`PyEval_GetLocals()`, #3897).
+        if locals.is_none()
+            && let Some(mapping) = interp.active_script_mapping_locals()
+        {
+            *globals = interp.explicit_globals_for_environment(&interp.env);
+            *locals = Some(mapping);
+            return;
+        }
         if locals.is_some() {
             // `exec(src, None, mapping)` at module scope: the caller's module
             // globals plus the explicit locals (same dict `globals()` returns).
