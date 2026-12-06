@@ -539,15 +539,8 @@ mod win_cert_store {
         wide.push(0);
         // SAFETY: `wide` is a NUL-terminated UTF-16 store name; flags open
         // the requested system store read-only without mutating the registry.
-        let handle = unsafe {
-            CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
-                0,
-                0,
-                flags,
-                wide.as_ptr().cast(),
-            )
-        };
+        let handle =
+            unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, wide.as_ptr().cast()) };
         if handle.is_null() {
             // SAFETY: `GetLastError` is thread-local and always safe to call.
             let err = unsafe { GetLastError() };
@@ -656,7 +649,10 @@ mod win_cert_store {
                     let slice = if ctx.pb_cert_encoded.is_null() || ctx.cb_cert_encoded == 0 {
                         &[]
                     } else {
-                        std::slice::from_raw_parts(ctx.pb_cert_encoded, ctx.cb_cert_encoded as usize)
+                        std::slice::from_raw_parts(
+                            ctx.pb_cert_encoded,
+                            ctx.cb_cert_encoded as usize,
+                        )
                     };
                     (slice.to_vec(), ctx.dw_cert_encoding_type)
                 };
