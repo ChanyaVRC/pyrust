@@ -194,7 +194,9 @@ pub(super) fn surrogateescape_errors_impl(interp: &mut Interpreter, exc: Value) 
 pub(super) fn surrogatepass_errors_impl(interp: &mut Interpreter, exc: Value) -> Result<Value> {
     if isinstance_exc(interp, &exc, "UnicodeEncodeError")? {
         let enc_val = interp.get_attr(&exc, "encoding")?;
-        let enc = normalize_encoding(&extract_str(&enc_val).unwrap_or_default());
+        let enc_raw = extract_str(&enc_val).unwrap_or_default();
+        let enc = normalize_encoding(&enc_raw);
+        let is_cp_utf8 = cfg!(windows) && enc_raw == "CP_UTF8";
         let (start, end) = extract_exc_span(interp, &exc)?;
         let cps = extract_exc_str_codepoints(interp, &exc)?;
         let s = start.min(cps.len());
@@ -207,6 +209,9 @@ pub(super) fn surrogatepass_errors_impl(interp: &mut Interpreter, exc: Value) ->
             }
             match enc.as_str() {
                 "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" => {
+                    out.extend_from_slice(cesu8_encode_codepoint(cp).as_bytes());
+                }
+                _ if is_cp_utf8 => {
                     out.extend_from_slice(cesu8_encode_codepoint(cp).as_bytes());
                 }
                 "utf_16_le" | "utf16le" => {
@@ -249,13 +254,30 @@ pub(super) fn surrogatepass_errors_impl(interp: &mut Interpreter, exc: Value) ->
     }
     if isinstance_exc(interp, &exc, "UnicodeDecodeError")? {
         let enc_val = interp.get_attr(&exc, "encoding")?;
-        let enc = normalize_encoding(&extract_str(&enc_val).unwrap_or_default());
+        let enc_raw = extract_str(&enc_val).unwrap_or_default();
+        let enc = normalize_encoding(&enc_raw);
+        let is_cp_utf8 = cfg!(windows) && enc_raw == "CP_UTF8";
         let obj = interp.get_attr(&exc, "object")?;
         let raw = extract_bytes_like(interp, &obj)?;
         let (start, _) = extract_exc_span(interp, &exc)?;
         let host_be = is_big_endian_host();
         match enc.as_str() {
             "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" => {
+                if start + 3 <= raw.len() && raw[start] == 0xED {
+                    let b1 = raw[start + 1];
+                    let b2 = raw[start + 2];
+                    if (0xA0..=0xBF).contains(&b1) && (0x80..=0xBF).contains(&b2) {
+                        let cp = ((0xEDu32 & 0x0F) << 12)
+                            | ((u32::from(b1) & 0x3F) << 6)
+                            | (u32::from(b2) & 0x3F);
+                        return Ok(Value::tuple(vec![
+                            Value::string(codepoints_to_string(&[cp])),
+                            Value::int((start + 3) as i64),
+                        ]));
+                    }
+                }
+            }
+            _ if is_cp_utf8 => {
                 if start + 3 <= raw.len() && raw[start] == 0xED {
                     let b1 = raw[start + 1];
                     let b2 = raw[start + 2];

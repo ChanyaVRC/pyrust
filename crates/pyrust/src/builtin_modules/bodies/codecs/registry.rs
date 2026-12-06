@@ -599,6 +599,14 @@ pub(crate) fn post_load_init(
     let raw_unicode_escape_decode = get_public(module, "raw_unicode_escape_decode")?;
     let utf_7_encode = get_public(module, "utf_7_encode")?;
     let utf_7_decode = get_public(module, "utf_7_decode")?;
+    #[cfg(windows)]
+    let mbcs_encode = get_public(module, "mbcs_encode")?;
+    #[cfg(windows)]
+    let mbcs_decode = get_public(module, "mbcs_decode")?;
+    #[cfg(windows)]
+    let oem_encode = get_public(module, "oem_encode")?;
+    #[cfg(windows)]
+    let oem_decode = get_public(module, "oem_decode")?;
 
     // Public error handlers
     let strict_err = get_public(module, "strict_errors")?;
@@ -669,6 +677,10 @@ pub(crate) fn post_load_init(
     let utf_32_le_decode_final = take_hidden(module, "_utf_32_le_decode_final")?;
     let utf_32_be_decode_final = take_hidden(module, "_utf_32_be_decode_final")?;
     let utf_7_decode_final = take_hidden(module, "_utf_7_decode_final")?;
+    #[cfg(windows)]
+    let mbcs_decode_final = take_hidden(module, "_mbcs_decode_final")?;
+    #[cfg(windows)]
+    let oem_decode_final = take_hidden(module, "_oem_decode_final")?;
     let cp1252_encode = take_hidden(module, "_cp1252_encode")?;
     let cp1252_decode = take_hidden(module, "_cp1252_decode")?;
     let rot13_encode = take_hidden(module, "_rot13_encode")?;
@@ -1261,6 +1273,48 @@ pub(crate) fn post_load_init(
             interp, &ci_cls, "uu", uu_encode, uu_decode, ie, id, sr, sw, false,
         )?;
         register_builtin_aliases(&mut builtins_map, info, &["uu", "uu-codec", "uu_codec"]);
+    }
+
+    // Windows MBCS (CP_ACP) and OEM (CP_OEMCP)
+    #[cfg(windows)]
+    {
+        let ie = mk_stateless_enc("IncrementalEncoder", StatelessCodecKind::Mbcs);
+        let id = mk_buf_dec(interp, "IncrementalDecoder", mbcs_decode.clone())?;
+        let sr = mk_sr(interp, "StreamReader", mbcs_decode, false)?;
+        let sw = mk_sw(interp, "StreamWriter", mbcs_encode.clone(), false)?;
+        let info = build_codec_info(
+            interp,
+            &ci_cls,
+            "mbcs",
+            mbcs_encode,
+            mbcs_decode_final,
+            ie,
+            id,
+            sr,
+            sw,
+            true,
+        )?;
+        register_builtin_aliases(&mut builtins_map, info, &["mbcs", "ansi", "dbcs"]);
+    }
+    #[cfg(windows)]
+    {
+        let ie = mk_stateless_enc("IncrementalEncoder", StatelessCodecKind::Oem);
+        let id = mk_buf_dec(interp, "IncrementalDecoder", oem_decode.clone())?;
+        let sr = mk_sr(interp, "StreamReader", oem_decode, false)?;
+        let sw = mk_sw(interp, "StreamWriter", oem_encode.clone(), false)?;
+        let info = build_codec_info(
+            interp,
+            &ci_cls,
+            "oem",
+            oem_encode,
+            oem_decode_final,
+            ie,
+            id,
+            sr,
+            sw,
+            true,
+        )?;
+        register_builtin_aliases(&mut builtins_map, info, &["oem"]);
     }
 
     // Populate per-interpreter `gil_local!` state
