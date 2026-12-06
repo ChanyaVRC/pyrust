@@ -515,7 +515,12 @@ fn unmarshaller_lookup_dispatch(
 ) -> Result<Option<Value>> {
     let dispatch = interp.get_attr(self_val, "dispatch")?;
     let sentinel = Value::none();
-    let f = call_method(interp, &dispatch, "get", &[Value::string(tag), sentinel.clone()])?;
+    let f = call_method(
+        interp,
+        &dispatch,
+        "get",
+        &[Value::string(tag), sentinel.clone()],
+    )?;
     if !f.is_none() {
         return Ok(Some(f));
     }

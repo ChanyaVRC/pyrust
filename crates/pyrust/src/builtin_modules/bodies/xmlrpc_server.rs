@@ -29,7 +29,8 @@ const AEPATTERN_SRC: &str = r"
                             (;\s* q \s*=\s* ([0-9\.]+))? #q
                             ";
 
-const MARKUP_PATTERN_SRC: &str = r"\b((http|https|ftp)://\S+[\w/]|RFC[- ]?(\d+)|PEP[- ]?(\d+)|(self\.)?((?:\w|\.)+))\b";
+const MARKUP_PATTERN_SRC: &str =
+    r"\b((http|https|ftp)://\S+[\w/]|RFC[- ]?(\d+)|PEP[- ]?(\d+)|(self\.)?((?:\w|\.)+))\b";
 
 const PYDOC_CSS: &[u8] = br#"/*
     CSS file for pydoc.
@@ -223,15 +224,16 @@ fn format_exc_fault_string(interp: &mut Interpreter, exc: &Value) -> Result<Stri
         std::slice::from_ref(exc),
     )?;
     let ty_s = call_pos(interp, Value::builtin_function("str"), &[ty])?;
-    let exc_s = call_pos(interp, Value::builtin_function("str"), std::slice::from_ref(exc))?;
+    let exc_s = call_pos(
+        interp,
+        Value::builtin_function("str"),
+        std::slice::from_ref(exc),
+    )?;
     let ty_str = ty_s
         .as_str()
         .map(str::to_string)
         .unwrap_or_else(|| value_type_name_str(exc).into_owned());
-    Ok(format!(
-        "{ty_str}:{}",
-        exc_s.as_str().unwrap_or_default()
-    ))
+    Ok(format!("{ty_str}:{}", exc_s.as_str().unwrap_or_default()))
 }
 
 fn slice_py_str(s: &str, start_char: usize, end_char: Option<usize>) -> &str {
@@ -242,11 +244,7 @@ fn slice_py_str(s: &str, start_char: usize, end_char: Option<usize>) -> &str {
         .unwrap_or(s.len());
     match end_char {
         Some(ec) => {
-            let end_byte = s
-                .char_indices()
-                .nth(ec)
-                .map(|(i, _)| i)
-                .unwrap_or(s.len());
+            let end_byte = s.char_indices().nth(ec).map(|(i, _)| i).unwrap_or(s.len());
             if start_byte <= end_byte {
                 &s[start_byte..end_byte]
             } else {
@@ -347,7 +345,9 @@ pub(crate) fn post_load_init(
     let sys_mod = interp.load_module("sys")?;
     let os_mod = interp.load_module("os")?;
     let tb_mod = interp.load_module("traceback")?;
-    let fcntl_val = interp.load_module("fcntl").unwrap_or_else(|_| Value::none());
+    let fcntl_val = interp
+        .load_module("fcntl")
+        .unwrap_or_else(|_| Value::none());
 
     let base_req_h = interp.get_attr(&http_srv_mod, "BaseHTTPRequestHandler")?;
     let tcp_srv = interp.get_attr(&ss_mod, "TCPServer")?;
@@ -443,10 +443,12 @@ pub(crate) fn post_load_init(
     }
 
     // DocCGIXMLRPCRequestHandler -> (CGIXMLRPCRequestHandler, XMLRPCDocGenerator)
-    if let (Some(dcgi), Some(cgi), Some(dg)) =
-        (doc_cgi_val.as_ref(), cgi_h_val.as_ref(), doc_gen_val.as_ref())
-        && let (ValueKind::PyClass(dcgi_rc), ValueKind::PyClass(cgi_rc), ValueKind::PyClass(dg_rc)) =
-            (dcgi.kind(), cgi.kind(), dg.kind())
+    if let (Some(dcgi), Some(cgi), Some(dg)) = (
+        doc_cgi_val.as_ref(),
+        cgi_h_val.as_ref(),
+        doc_gen_val.as_ref(),
+    ) && let (ValueKind::PyClass(dcgi_rc), ValueKind::PyClass(cgi_rc), ValueKind::PyClass(dg_rc)) =
+        (dcgi.kind(), cgi.kind(), dg.kind())
     {
         link_class_bases(dcgi_rc, vec![Rc::clone(cgi_rc), Rc::clone(dg_rc)]);
     }
