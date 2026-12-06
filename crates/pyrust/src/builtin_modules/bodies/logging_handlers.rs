@@ -139,6 +139,28 @@ fn is_system_exit_or_kb(err: &PyError) -> bool {
     err.class_name_is("SystemExit") || err.class_name_is("KeyboardInterrupt")
 }
 
+fn is_exc_instance(interp: &mut Interpreter, err: &PyError, exc_name: &str) -> bool {
+    if err.class_name_is(exc_name) {
+        return true;
+    }
+    let Ok(exc_obj) = interp.materialize_pyerror(err.clone()) else {
+        return false;
+    };
+    let Ok(builtins) = interp.load_module("builtins") else {
+        return false;
+    };
+    let Ok(exc_cls) = interp.get_attr(&builtins, exc_name) else {
+        return false;
+    };
+    call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[exc_obj, exc_cls],
+    )
+    .and_then(|v| interp.truthy_value(&v))
+    .unwrap_or(false)
+}
+
 fn make_syslog_priority_names() -> Value {
     let mut d = PyDict::default();
     for (k, v) in [
@@ -165,6 +187,7 @@ fn make_syslog_facility_names() -> Value {
     for (k, v) in [
         ("auth", 4i64),
         ("authpriv", 10),
+        ("console", 14),
         ("cron", 9),
         ("daemon", 3),
         ("ftp", 11),
@@ -172,7 +195,9 @@ fn make_syslog_facility_names() -> Value {
         ("lpr", 6),
         ("mail", 2),
         ("news", 7),
-        ("security", 4),
+        ("ntp", 12),
+        ("security", 13),
+        ("solaris-cron", 15),
         ("syslog", 5),
         ("user", 1),
         ("uucp", 8),
@@ -229,8 +254,6 @@ fn base_rotating_init(
     interp.assign_attr(self_val.clone(), "mode", Value::string(mode))?;
     interp.assign_attr(self_val.clone(), "encoding", encoding)?;
     interp.assign_attr(self_val.clone(), "errors", errors)?;
-    interp.assign_attr(self_val.clone(), "namer", Value::none())?;
-    interp.assign_attr(self_val.clone(), "rotator", Value::none())?;
     Ok(())
 }
 
@@ -273,6 +296,7 @@ pub(crate) fn post_load_init(
         "QueueHandler",
         "SocketHandler",
         "SysLogHandler",
+        "NTEventLogHandler",
         "HTTPHandler",
         "SMTPHandler",
     ] {
@@ -299,6 +323,11 @@ pyrust_module! {
     // ── BaseRotatingHandler ──────────────────────────────────────────────────
 
     class BaseRotatingHandler {
+        constants {
+            "namer" => Value::none(),
+            "rotator" => Value::none(),
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             filename: PyValue,
@@ -534,10 +563,10 @@ pyrust_module! {
 
             let (base_interval, suffix, ext_pat, day_of_week): (i64, &str, &str, Option<i64>) =
                 match when_upper.as_str() {
-                    "S" => (1, "%Y-%m-%d_%H-%M-%S", r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(\.\w+)?$", None),
-                    "M" => (60, "%Y-%m-%d_%H-%M", r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(\.\w+)?$", None),
-                    "H" => (3600, "%Y-%m-%d_%H", r"^\d{4}-\d{2}-\d{2}_\d{2}(\.\w+)?$", None),
-                    "D" | "MIDNIGHT" => (86400, "%Y-%m-%d", r"^\d{4}-\d{2}-\d{2}(\.\w+)?$", None),
+                    "S" => (1, "%Y-%m-%d_%H-%M-%S", r"(?<!\d)\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?!\d)", None),
+                    "M" => (60, "%Y-%m-%d_%H-%M", r"(?<!\d)\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?!\d)", None),
+                    "H" => (3600, "%Y-%m-%d_%H", r"(?<!\d)\d{4}-\d{2}-\d{2}_\d{2}(?!\d)", None),
+                    "D" | "MIDNIGHT" => (86400, "%Y-%m-%d", r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)", None),
                     w if w.starts_with('W') => {
                         if w.len() != 2 {
                             return Err(PyError::named(
@@ -555,7 +584,7 @@ pyrust_module! {
                         (
                             86400 * 7,
                             "%Y-%m-%d",
-                            r"^\d{4}-\d{2}-\d{2}(\.\w+)?$",
+                            r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)",
                             Some((ch - b'0') as i64),
                         )
                     }
@@ -685,8 +714,10 @@ pyrust_module! {
             let p = Path::new(&base_filename);
             let dir = p.parent().unwrap_or_else(|| Path::new("."));
             let base_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let prefix = format!("{base_name}.");
             let ext_match = _interp.get_attr(self_val.0, "extMatch")?;
+            let namer = _interp
+                .get_attr(self_val.0, "namer")
+                .unwrap_or_else(|_| Value::none());
             let backup_count = _interp
                 .get_attr(self_val.0, "backupCount")?
                 .as_int()
@@ -695,20 +726,64 @@ pyrust_module! {
 
             let mut result = Vec::new();
             if let Ok(rd) = std::fs::read_dir(dir) {
+                let prefix = format!("{base_name}.");
                 for entry in rd.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
-                    if let Some(suffix) = fname.strip_prefix(&prefix) {
-                        let m = call_method(_interp, &ext_match, "match", &[Value::string(suffix)])?;
-                        if !m.is_none() {
-                            result.push(dir.join(&fname).to_string_lossy().into_owned());
+                    if namer.is_none() {
+                        if let Some(suffix) = fname.strip_prefix(&prefix) {
+                            let m = call_method(
+                                _interp,
+                                &ext_match,
+                                "fullmatch",
+                                &[Value::string(suffix)],
+                            )?;
+                            if !m.is_none() {
+                                result.push(dir.join(&fname).to_string_lossy().into_owned());
+                            }
+                        }
+                    } else {
+                        let mut m = call_method(
+                            _interp,
+                            &ext_match,
+                            "search",
+                            &[Value::string(&fname)],
+                        )?;
+                        while !m.is_none() {
+                            let matched_str = _interp.eval_index(&m, Value::int(0))?;
+                            let candidate = format!(
+                                "{base_filename}.{}",
+                                matched_str.as_str().unwrap_or("")
+                            );
+                            let dfn = call_pos(
+                                _interp,
+                                namer.clone(),
+                                &[Value::string(candidate)],
+                            )?;
+                            let dfn_base = Path::new(dfn.as_str().unwrap_or(""))
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            if dfn_base == fname {
+                                result.push(dir.join(&fname).to_string_lossy().into_owned());
+                                break;
+                            }
+                            let start_pos = call_method(_interp, &m, "start", &[])?
+                                .as_int()
+                                .unwrap_or(0);
+                            m = call_method(
+                                _interp,
+                                &ext_match,
+                                "search",
+                                &[Value::string(&fname), Value::int(start_pos + 1)],
+                            )?;
                         }
                     }
                 }
             }
-            result.sort();
-            if result.len() <= backup_count {
+            if result.len() < backup_count {
                 Ok(Value::list(Vec::new()))
             } else {
+                result.sort();
                 let to_del = result.len() - backup_count;
                 Ok(Value::list(
                     result.into_iter().take(to_del).map(Value::string).collect(),
@@ -1544,50 +1619,175 @@ pyrust_module! {
             #[default(OptionalArg::Omitted)] address: OptValueRef<'_>,
             #[default(OptionalArg::Omitted)] facility: OptValueRef<'_>,
             #[default(OptionalArg::Omitted)] socktype: OptValueRef<'_>,
-            #[default(OptionalArg::Omitted)] timeout: OptValueRef<'_>,
         ) -> Result<Value> {
-            call_class_method(_interp, "logging", "Handler", "__init__", std::slice::from_ref(self_val.0), &[])?;
+            call_class_method(
+                _interp,
+                "logging",
+                "Handler",
+                "__init__",
+                std::slice::from_ref(self_val.0),
+                &[],
+            )?;
             let addr_val = address.as_value().cloned().unwrap_or_else(|| {
-                Value::tuple(vec![Value::string("localhost"), Value::int(SYSLOG_UDP_PORT)])
+                Value::tuple(vec![
+                    Value::string("localhost"),
+                    Value::int(SYSLOG_UDP_PORT),
+                ])
             });
             let fac_val = facility.as_value().cloned().unwrap_or_else(|| Value::int(1));
-            let timeout_val = timeout.as_value().cloned().unwrap_or_else(Value::none);
-            let socket_mod = _interp.load_module("socket")?;
-            let st_val = socktype
-                .as_value()
-                .filter(|v| !v.is_none())
-                .cloned()
-                .unwrap_or_else(|| {
-                    _interp
-                        .get_attr(&socket_mod, "SOCK_DGRAM")
-                        .unwrap_or_else(|_| Value::int(2))
-                });
+            let st_val = socktype.as_value().cloned().unwrap_or_else(Value::none);
 
-            _interp.assign_attr(self_val.0.clone(), "address", addr_val.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "address", addr_val)?;
             _interp.assign_attr(self_val.0.clone(), "facility", fac_val)?;
-            _interp.assign_attr(self_val.0.clone(), "socktype", st_val.clone())?;
-            _interp.assign_attr(self_val.0.clone(), "timeout", timeout_val.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "socktype", st_val)?;
             _interp.assign_attr(self_val.0.clone(), "socket", Value::none())?;
-            let is_unix = addr_val.as_str().is_some();
-            _interp.assign_attr(self_val.0.clone(), "unixsocket", Value::bool_(is_unix))?;
+            call_method(_interp, self_val.0, "createSocket", &[])?;
+            Ok(Value::none())
+        }
 
-            if !is_unix {
-                let af_inet = _interp.get_attr(&socket_mod, "AF_INET")?;
-                let sock_cls = _interp.get_attr(&socket_mod, "socket")?;
-                if let Ok(sock) = call_pos(_interp, sock_cls, &[af_inet, st_val.clone()]) {
-                    if !timeout_val.is_none() {
-                        let _ = call_method(_interp, &sock, "settimeout", &[timeout_val]);
+        fn _connect_unixsocket(
+            #[positional_only] self_val: PyValueRef<'_>,
+            address: PyValue,
+        ) -> Result<Value> {
+            let socket_mod = _interp.load_module("socket")?;
+            let af_unix = _interp.get_attr(&socket_mod, "AF_UNIX")?;
+            let sock_cls = _interp.get_attr(&socket_mod, "socket")?;
+            let orig_socktype = _interp.get_attr(self_val.0, "socktype")?;
+            let use_socktype = if orig_socktype.is_none() {
+                _interp.get_attr(&socket_mod, "SOCK_DGRAM")?
+            } else {
+                orig_socktype.clone()
+            };
+            let sock = call_pos(
+                _interp,
+                sock_cls.clone(),
+                &[af_unix.clone(), use_socktype.clone()],
+            )?;
+            _interp.assign_attr(self_val.0.clone(), "socket", sock.clone())?;
+            match call_method(_interp, &sock, "connect", std::slice::from_ref(&address.0)) {
+                Ok(_) => {
+                    _interp.assign_attr(self_val.0.clone(), "socktype", use_socktype)?;
+                    Ok(Value::none())
+                }
+                Err(err) if is_exc_instance(_interp, &err, "OSError") => {
+                    let _ = call_method(_interp, &sock, "close", &[]);
+                    if !orig_socktype.is_none() {
+                        return Err(err);
                     }
-                    let sock_stream = _interp
-                        .get_attr(&socket_mod, "SOCK_STREAM")
-                        .ok()
-                        .and_then(|v| v.as_int());
-                    if st_val.as_int() == sock_stream {
-                        call_method(_interp, &sock, "connect", &[addr_val])?;
+                    let stream_type = _interp.get_attr(&socket_mod, "SOCK_STREAM")?;
+                    let sock2 = call_pos(_interp, sock_cls, &[af_unix, stream_type.clone()])?;
+                    _interp.assign_attr(self_val.0.clone(), "socket", sock2.clone())?;
+                    match call_method(_interp, &sock2, "connect", &[address.0]) {
+                        Ok(_) => {
+                            _interp.assign_attr(self_val.0.clone(), "socktype", stream_type)?;
+                            Ok(Value::none())
+                        }
+                        Err(err2) if is_exc_instance(_interp, &err2, "OSError") => {
+                            let _ = call_method(_interp, &sock2, "close", &[]);
+                            Err(err2)
+                        }
+                        Err(err2) => Err(err2),
                     }
-                    _interp.assign_attr(self_val.0.clone(), "socket", sock)?;
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn createSocket(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let address = _interp.get_attr(self_val.0, "address")?;
+            let mut socktype = _interp.get_attr(self_val.0, "socktype")?;
+
+            if address.as_str().is_some() {
+                _interp.assign_attr(self_val.0.clone(), "unixsocket", Value::bool_(true))?;
+                match call_method(_interp, self_val.0, "_connect_unixsocket", &[address]) {
+                    Ok(_) => {}
+                    Err(err) if is_exc_instance(_interp, &err, "OSError") => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(Value::none());
+            }
+
+            _interp.assign_attr(self_val.0.clone(), "unixsocket", Value::bool_(false))?;
+            let socket_mod = _interp.load_module("socket")?;
+            let sock_dgram = _interp.get_attr(&socket_mod, "SOCK_DGRAM")?;
+            let sock_stream = _interp.get_attr(&socket_mod, "SOCK_STREAM")?;
+            if socktype.is_none() {
+                socktype = sock_dgram;
+            }
+
+            let addr_parts = _interp.collect_iterable(&address)?;
+            if addr_parts.len() != 2 {
+                return Err(PyError::named(
+                    "ValueError",
+                    format!("expected a 2-tuple (host, port), got {} items", addr_parts.len()),
+                ));
+            }
+            let getaddrinfo = _interp.get_attr(&socket_mod, "getaddrinfo")?;
+            let ress_val = call_pos(
+                _interp,
+                getaddrinfo,
+                &[
+                    addr_parts[0].clone(),
+                    addr_parts[1].clone(),
+                    Value::int(0),
+                    socktype.clone(),
+                ],
+            )?;
+            let ress = _interp.collect_iterable(&ress_val)?;
+            if ress.is_empty() {
+                return Err(PyError::named(
+                    "OSError",
+                    "getaddrinfo returns an empty list".to_string(),
+                ));
+            }
+
+            let sock_cls = _interp.get_attr(&socket_mod, "socket")?;
+            let mut last_err: Option<PyError> = None;
+            let mut created_sock: Option<Value> = None;
+            let mut final_socktype = socktype;
+
+            for res in ress {
+                let items = _interp.collect_iterable(&res)?;
+                if items.len() < 5 {
+                    continue;
+                }
+                let af = items[0].clone();
+                let st = items[1].clone();
+                let proto = items[2].clone();
+                let sa = items[4].clone();
+                last_err = None;
+                let attempt = (|| -> Result<Value> {
+                    let s = call_pos(_interp, sock_cls.clone(), &[af, st.clone(), proto])?;
+                    let is_stream = _interp
+                        .eval_binary(st.clone(), crate::ast::BinaryOp::Eq, sock_stream.clone())
+                        .and_then(|v| _interp.truthy_value(&v))?;
+                    if is_stream
+                        && let Err(conn_err) = call_method(_interp, &s, "connect", &[sa])
+                    {
+                        let _ = call_method(_interp, &s, "close", &[]);
+                        return Err(conn_err);
+                    }
+                    Ok(s)
+                })();
+                match attempt {
+                    Ok(s) => {
+                        created_sock = Some(s);
+                        final_socktype = st;
+                        break;
+                    }
+                    Err(e) if is_exc_instance(_interp, &e, "OSError") => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            if let Some(s) = created_sock {
+                _interp.assign_attr(self_val.0.clone(), "socket", s)?;
+            }
+            _interp.assign_attr(self_val.0.clone(), "socktype", final_socktype)?;
             Ok(Value::none())
         }
 
@@ -1648,12 +1848,39 @@ pyrust_module! {
                 let prio_val = call_method(_interp, self_val.0, "encodePriority", &[facility, mapped])?;
                 let prio = prio_val.as_int().unwrap_or(0);
                 let payload = format!("<{prio}>{msg}").into_bytes();
-                let sock = _interp.get_attr(self_val.0, "socket")?;
-                if !sock.is_none() {
+                let mut sock = _interp.get_attr(self_val.0, "socket")?;
+                if !_interp.truthy_value(&sock)? {
+                    call_method(_interp, self_val.0, "createSocket", &[])?;
+                    sock = _interp.get_attr(self_val.0, "socket")?;
+                }
+                let unixsocket = _interp
+                    .get_attr(self_val.0, "unixsocket")
+                    .ok()
+                    .and_then(|v| _interp.truthy_value(&v).ok())
+                    .unwrap_or(false);
+                if unixsocket {
+                    let bytes_val = Value::bytes(payload);
+                    if let Err(err) =
+                        call_method(_interp, &sock, "send", std::slice::from_ref(&bytes_val))
+                    {
+                        if is_exc_instance(_interp, &err, "OSError") {
+                            let _ = call_method(_interp, &sock, "close", &[]);
+                            let addr = _interp.get_attr(self_val.0, "address")?;
+                            call_method(_interp, self_val.0, "_connect_unixsocket", &[addr])?;
+                            let new_sock = _interp.get_attr(self_val.0, "socket")?;
+                            call_method(_interp, &new_sock, "send", &[bytes_val])?;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                } else {
                     let socket_mod = _interp.load_module("socket")?;
-                    let sock_dgram = _interp.get_attr(&socket_mod, "SOCK_DGRAM")?.as_int();
-                    let st = _interp.get_attr(self_val.0, "socktype")?.as_int();
-                    if st == sock_dgram {
+                    let sock_dgram = _interp.get_attr(&socket_mod, "SOCK_DGRAM")?;
+                    let st = _interp.get_attr(self_val.0, "socktype")?;
+                    let is_dgram = _interp
+                        .eval_binary(st, crate::ast::BinaryOp::Eq, sock_dgram)
+                        .and_then(|v| _interp.truthy_value(&v))?;
+                    if is_dgram {
                         let addr = _interp.get_attr(self_val.0, "address")?;
                         call_method(_interp, &sock, "sendto", &[Value::bytes(payload), addr])?;
                     } else {
@@ -1692,6 +1919,202 @@ pyrust_module! {
             let _ = call_method(_interp, self_val.0, "release", &[]);
             res?;
             Ok(Value::none())
+        }
+    }
+
+    // ── NTEventLogHandler ────────────────────────────────────────────────────
+
+    class NTEventLogHandler {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            appname: PyValue,
+            #[default(OptionalArg::Omitted)] dllname: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] logtype: OptValueRef<'_>,
+        ) -> Result<Value> {
+            call_class_method(
+                _interp,
+                "logging",
+                "Handler",
+                "__init__",
+                std::slice::from_ref(self_val.0),
+                &[],
+            )?;
+            let dll_val = dllname.as_value().cloned().unwrap_or_else(Value::none);
+            let logtype_val = logtype
+                .as_value()
+                .cloned()
+                .unwrap_or_else(|| Value::string("Application"));
+
+            let import_res = (|| -> Result<(Value, Value)> {
+                let welu = call_pos(
+                    _interp,
+                    Value::builtin_function("__import__"),
+                    &[Value::string("win32evtlogutil")],
+                )?;
+                let wel = call_pos(
+                    _interp,
+                    Value::builtin_function("__import__"),
+                    &[Value::string("win32evtlog")],
+                )?;
+                Ok((welu, wel))
+            })();
+
+            match import_res {
+                Err(err) if is_exc_instance(_interp, &err, "ImportError") => {
+                    call_pos(
+                        _interp,
+                        Value::builtin_function("print"),
+                        &[Value::string(
+                            "The Python Win32 extensions for NT (service, event logging) appear not to be available.",
+                        )],
+                    )?;
+                    _interp.assign_attr(self_val.0.clone(), "_welu", Value::none())?;
+                    Ok(Value::none())
+                }
+                Err(err) => Err(err),
+                Ok((welu, wel)) => {
+                    _interp.assign_attr(self_val.0.clone(), "appname", appname.0.clone())?;
+                    _interp.assign_attr(self_val.0.clone(), "_welu", welu.clone())?;
+                    let final_dll = if !_interp.truthy_value(&dll_val)? {
+                        let os_mod = _interp.load_module("os")?;
+                        let os_path = _interp.get_attr(&os_mod, "path")?;
+                        let welu_file = _interp.get_attr(&welu, "__file__")?;
+                        let p1 = call_method(_interp, &os_path, "split", &[welu_file])?;
+                        let d1 = _interp.eval_index(&p1, Value::int(0))?;
+                        let p2 = call_method(_interp, &os_path, "split", &[d1])?;
+                        let d2 = _interp.eval_index(&p2, Value::int(0))?;
+                        call_method(
+                            _interp,
+                            &os_path,
+                            "join",
+                            &[d2, Value::string("win32service.pyd")],
+                        )?
+                    } else {
+                        dll_val
+                    };
+                    _interp.assign_attr(self_val.0.clone(), "dllname", final_dll.clone())?;
+                    _interp.assign_attr(self_val.0.clone(), "logtype", logtype_val.clone())?;
+                    if let Err(reg_err) = call_method(
+                        _interp,
+                        &welu,
+                        "AddSourceToRegistry",
+                        &[appname.0, final_dll, logtype_val],
+                    ) {
+                        if is_recursion_error(&reg_err) || is_system_exit_or_kb(&reg_err) {
+                            return Err(reg_err);
+                        }
+                        let is_access_denied = _interp
+                            .materialize_pyerror(reg_err.clone())
+                            .ok()
+                            .and_then(|exc| _interp.get_attr(&exc, "winerror").ok())
+                            .and_then(|v| v.as_int())
+                            == Some(5);
+                        if !is_access_denied {
+                            return Err(reg_err);
+                        }
+                    }
+                    let info_t = _interp.get_attr(&wel, "EVENTLOG_INFORMATION_TYPE")?;
+                    let warn_t = _interp.get_attr(&wel, "EVENTLOG_WARNING_TYPE")?;
+                    let err_t = _interp.get_attr(&wel, "EVENTLOG_ERROR_TYPE")?;
+                    _interp.assign_attr(self_val.0.clone(), "deftype", err_t.clone())?;
+                    let mut typemap = PyDict::default();
+                    for (lvl_name, ev_t) in [
+                        ("DEBUG", info_t.clone()),
+                        ("INFO", info_t),
+                        ("WARNING", warn_t),
+                        ("ERROR", err_t.clone()),
+                        ("CRITICAL", err_t),
+                    ] {
+                        let lvl = logging_attr(_interp, lvl_name)?;
+                        let lvl_int = lvl.as_int().unwrap_or(0);
+                        typemap.insert(PyKey::Int(lvl_int), ev_t);
+                    }
+                    _interp.assign_attr(self_val.0.clone(), "typemap", Value::dict(typemap))?;
+                    Ok(Value::none())
+                }
+            }
+        }
+
+        fn getMessageID(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            _record: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::int(1))
+        }
+
+        fn getEventCategory(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            _record: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::int(0))
+        }
+
+        fn getEventType(
+            #[positional_only] self_val: PyValueRef<'_>,
+            record: PyValue,
+        ) -> Result<Value> {
+            let typemap = _interp.get_attr(self_val.0, "typemap")?;
+            let deftype = _interp.get_attr(self_val.0, "deftype")?;
+            let levelno = _interp.get_attr(&record.0, "levelno")?;
+            call_method(_interp, &typemap, "get", &[levelno, deftype])
+        }
+
+        fn emit(#[positional_only] self_val: PyValueRef<'_>, record: PyValue) -> Result<Value> {
+            let welu = _interp.get_attr(self_val.0, "_welu")?;
+            if _interp.truthy_value(&welu)? {
+                let run = (|| -> Result<()> {
+                    let msg_id = call_method(
+                        _interp,
+                        self_val.0,
+                        "getMessageID",
+                        std::slice::from_ref(&record.0),
+                    )?;
+                    let cat = call_method(
+                        _interp,
+                        self_val.0,
+                        "getEventCategory",
+                        std::slice::from_ref(&record.0),
+                    )?;
+                    let ev_type = call_method(
+                        _interp,
+                        self_val.0,
+                        "getEventType",
+                        std::slice::from_ref(&record.0),
+                    )?;
+                    let msg = call_method(
+                        _interp,
+                        self_val.0,
+                        "format",
+                        std::slice::from_ref(&record.0),
+                    )?;
+                    let appname = _interp.get_attr(self_val.0, "appname")?;
+                    call_method(
+                        _interp,
+                        &welu,
+                        "ReportEvent",
+                        &[appname, msg_id, cat, ev_type, Value::list(vec![msg])],
+                    )?;
+                    Ok(())
+                })();
+                if let Err(err) = run {
+                    if is_recursion_error(&err) || is_system_exit_or_kb(&err) {
+                        return Err(err);
+                    }
+                    call_method(_interp, self_val.0, "handleError", &[record.0])?;
+                }
+            }
+            Ok(Value::none())
+        }
+
+        fn close(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            call_class_method(
+                _interp,
+                "logging",
+                "Handler",
+                "close",
+                std::slice::from_ref(self_val.0),
+                &[],
+            )
         }
     }
 
