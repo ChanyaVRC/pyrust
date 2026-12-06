@@ -19,8 +19,6 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
 
-#[cfg(windows)]
-use super::{raw_wsaioctl_keepalive, raw_wsaioctl_u32};
 use super::{
     DataIo, NEXT_SYNTHETIC_FD, SocketBackend, SocketHandleState, SocketOptions, accept_stream,
     blocking_io, closed_socket_error, connect_handle, default_timeout, extract_bytes_like,
@@ -29,6 +27,8 @@ use super::{
     resolve_socket_addr, sockaddr_to_py, timeout_to_py, udp_socket_raw, with_socket,
     with_socket_mut, wrap_socket_handle,
 };
+#[cfg(windows)]
+use super::{raw_wsaioctl_keepalive, raw_wsaioctl_u32};
 
 // ── Argument parsing ─────────────────────────────────────────────────────────
 
@@ -647,11 +647,7 @@ fn ioctl_seq3(interp: &mut Interpreter, value: &Value) -> Result<[Value; 3]> {
         )));
     }
     let mut it = items.into_iter();
-    Ok([
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-    ])
+    Ok([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()])
 }
 
 /// `ioctl(cmd, option)` (Windows): control the socket with `WSAIoctl`.

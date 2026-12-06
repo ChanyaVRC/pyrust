@@ -650,7 +650,10 @@ fn set_wakeup_fd_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Res
     }
     let fd_val = pos[0];
     let fd: i64 = {
+        #[cfg(windows)]
         const OVERFLOW: &str = "int too big to convert";
+        #[cfg(not(windows))]
+        const OVERFLOW: &str = "Python int too large to convert to C long";
         let n = interp.value_to_isize(fd_val, OVERFLOW)?;
         #[cfg(unix)]
         if n > i64::from(i32::MAX) || n < i64::from(i32::MIN) {
@@ -674,7 +677,10 @@ fn set_wakeup_fd_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Res
             // SAFETY: `fcntl(F_GETFL)` has no memory-safety preconditions.
             let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL, 0) };
             if flags == -1 {
-                return Err(value_error("invalid fd"));
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
             }
             if (flags & libc::O_NONBLOCK) == 0 {
                 return Err(value_error(&format!(
