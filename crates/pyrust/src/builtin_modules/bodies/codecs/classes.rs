@@ -1462,6 +1462,10 @@ pub(super) fn stateless_inc_encode(
         StatelessCodecKind::Base64 => base64_encode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Quopri => quopri_encode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Uu => uu_encode_impl(interp, &input, &errors, "<data>", 0o666)?,
+        #[cfg(windows)]
+        StatelessCodecKind::Mbcs => super::win_codepage::mbcs_encode_impl(interp, &input, &errors)?,
+        #[cfg(windows)]
+        StatelessCodecKind::Oem => super::win_codepage::oem_encode_impl(interp, &input, &errors)?,
     };
     let (out, _) = unpack_pair(interp, &pair)?;
     Ok(out)
@@ -1507,6 +1511,10 @@ pub(super) fn stateless_inc_decode(
         | StatelessCodecKind::Utf32Le
         | StatelessCodecKind::Utf32Be
         | StatelessCodecKind::Utf7 => {
+            return Err(PyError::named("NotImplementedError", String::new()));
+        }
+        #[cfg(windows)]
+        StatelessCodecKind::Mbcs | StatelessCodecKind::Oem => {
             return Err(PyError::named("NotImplementedError", String::new()));
         }
     };
