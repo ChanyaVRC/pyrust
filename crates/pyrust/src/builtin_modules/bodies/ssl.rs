@@ -894,7 +894,9 @@ fn is_py_callable(interp: &mut Interpreter, val: &Value) -> Result<bool> {
 fn make_ssl_session(interp: &mut Interpreter, slot: Arc<SessionSlot>) -> Result<Value> {
     let cls_val = ssl_mod_attr(interp, "SSLSession")?;
     let ValueKind::PyClass(cls_rc) = cls_val.kind() else {
-        return Err(PyError::runtime("ssl.SSLSession is not a class".to_string()));
+        return Err(PyError::runtime(
+            "ssl.SSLSession is not a class".to_string(),
+        ));
     };
     let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(cls_rc),
@@ -946,9 +948,7 @@ fn current_session_value(
     fallback_session: Option<&Arc<SessionSlot>>,
 ) -> Result<Value> {
     if server_side {
-        if handshake_done
-            && let Some(slot) = fallback_session
-        {
+        if handshake_done && let Some(slot) = fallback_session {
             return make_ssl_session(interp, Arc::clone(slot));
         }
         return Ok(Value::none());
@@ -1069,7 +1069,8 @@ fn run_sni_callback(
         Err(_) => Err(80), // ALERT_DESCRIPTION_INTERNAL_ERROR
         Ok(ret) if ret.is_none() => Ok(()),
         Ok(ret) => {
-            if let Ok(idx) = PyIndex::try_from_value_with_interp(interp, &ret, "sni_callback", "alert")
+            if let Ok(idx) =
+                PyIndex::try_from_value_with_interp(interp, &ret, "sni_callback", "alert")
                 && let Ok(code) = idx.expect_i64("sni_callback", "alert")
                 && (0..=255).contains(&code)
             {
@@ -1153,14 +1154,11 @@ fn ssl_object_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             Ok(a) => a,
             Err(acc_err) => {
                 if !acc_err.fatal {
-                    let _ = with_native_state_mut::<SslObjectState, _>(
-                        self_val,
-                        "SSLObject",
-                        |st| {
+                    let _ =
+                        with_native_state_mut::<SslObjectState, _>(self_val, "SSLObject", |st| {
                             st.tls = TlsConnState::ServerAccepting(acceptor);
                             Ok(())
-                        },
-                    );
+                        });
                 }
                 return Err(acc_err.error);
             }
@@ -1222,11 +1220,10 @@ fn ssl_object_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             ssl_engine::bio_do_handshake(interp, conn, &st.incoming, &st.outgoing)?;
             let reused = ssl_engine::session_reused(conn);
             st.handshake_done = true;
-            let ctx_id =
-                with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
-                    Ok(c.context_id)
-                })
-                .unwrap_or(0);
+            let ctx_id = with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
+                Ok(c.context_id)
+            })
+            .unwrap_or(0);
             if st.fallback_session.is_none() {
                 let id = if st.server_side {
                     ssl_engine::random_session_id()
@@ -1385,11 +1382,8 @@ fn ssl_socket_ensure_conn(interp: &mut Interpreter, self_val: &Value) -> Result<
             None => None,
         };
         let store = Arc::new(ConnSessionStore::new(ctx_snap.context_id, seed.as_deref()));
-        let conn = ctx_snap.build_client_connection(
-            interp,
-            hostname.as_deref(),
-            Arc::clone(&store),
-        )?;
+        let conn =
+            ctx_snap.build_client_connection(interp, hostname.as_deref(), Arc::clone(&store))?;
         (TlsConnState::Client { conn, store }, seed)
     };
     with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
@@ -1440,14 +1434,11 @@ fn ssl_socket_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             Ok(a) => a,
             Err(acc_err) => {
                 if !acc_err.fatal {
-                    let _ = with_native_state_mut::<SslSocketState, _>(
-                        self_val,
-                        "SSLSocket",
-                        |st| {
+                    let _ =
+                        with_native_state_mut::<SslSocketState, _>(self_val, "SSLSocket", |st| {
                             st.tls = Some(TlsConnState::ServerAccepting(acceptor));
                             Ok(())
-                        },
-                    );
+                        });
                 }
                 return Err(acc_err.error);
             }
@@ -1500,11 +1491,10 @@ fn ssl_socket_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             let reused = ssl_engine::session_reused(conn);
             st.handshake_done = true;
             st.connected = true;
-            let ctx_id =
-                with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
-                    Ok(c.context_id)
-                })
-                .unwrap_or(0);
+            let ctx_id = with_native_state::<SslContextState, _>(&st.context, "SSLContext", |c| {
+                Ok(c.context_id)
+            })
+            .unwrap_or(0);
             if st.fallback_session.is_none() {
                 let id = if st.server_side {
                     ssl_engine::random_session_id()
