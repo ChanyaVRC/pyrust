@@ -58,6 +58,46 @@ fn call_method(
     call_pos(interp, f, args)
 }
 
+fn call_method_kw(
+    interp: &mut Interpreter,
+    obj: &Value,
+    method: &str,
+    pos: &[Value],
+    kw: &[(&str, Value)],
+) -> Result<Value> {
+    let f = interp.get_attr(obj, method)?;
+    call_kw(interp, f, pos, kw)
+}
+
+fn is_exc_type(interp: &mut Interpreter, err: &PyError, name: &str) -> bool {
+    let Ok(exc) = interp.materialize_pyerror(err.clone()) else {
+        return false;
+    };
+    let Some(cls) = crate::interpreter::lookup_exc_class(name) else {
+        return false;
+    };
+    call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[exc, Value::py_class(cls)],
+    )
+    .and_then(|v| interp.truthy_value(&v))
+    .unwrap_or(false)
+}
+
+fn dict_from_entries(interp: &mut Interpreter, entries: &[(&str, Value)]) -> Result<Value> {
+    let dict = Value::dict(PyDict::default());
+    for (k, v) in entries {
+        call_method(
+            interp,
+            &dict,
+            "__setitem__",
+            &[Value::string(*k), v.clone()],
+        )?;
+    }
+    Ok(dict)
+}
+
 fn trace_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
     let m = interp.load_module("trace")?;
     interp.get_attr(&m, name)
@@ -199,6 +239,71 @@ fn find_executable_linenos_rs(interp: &mut Interpreter, filename: &str) -> Resul
                 {
                     stack.push(c);
                 }
+            }
+        }
+    }
+
+    // PyRust code objects don't embed nested function/class code objects in
+    // `co_consts`, so also collect executable statement line numbers via `ast`.
+    if let Ok(ast_mod) = interp.load_module("ast")
+        && let Ok(parse_fn) = interp.get_attr(&ast_mod, "parse")
+        && let Ok(walk_fn) = interp.get_attr(&ast_mod, "walk")
+        && let Ok(stmt_cls) = interp.get_attr(&ast_mod, "stmt")
+        && let Ok(expr_cls) = interp.get_attr(&ast_mod, "Expr")
+        && let Ok(const_cls) = interp.get_attr(&ast_mod, "Constant")
+        && let Ok(tree) = call_pos(
+            interp,
+            parse_fn,
+            &[Value::string(&source), Value::string(filename)],
+        )
+        && let Ok(nodes_iter) = call_pos(interp, walk_fn, &[tree])
+        && let Ok(nodes) = interp.collect_iterable(&nodes_iter)
+    {
+        let isinstance = Value::builtin_function("isinstance");
+        for node in nodes {
+            let is_stmt = call_pos(
+                interp,
+                isinstance.clone(),
+                &[node.clone(), stmt_cls.clone()],
+            )
+            .and_then(|v| interp.truthy_value(&v))
+            .unwrap_or(false);
+            if !is_stmt {
+                continue;
+            }
+            let is_docstring_expr = call_pos(
+                interp,
+                isinstance.clone(),
+                &[node.clone(), expr_cls.clone()],
+            )
+            .and_then(|v| interp.truthy_value(&v))
+            .unwrap_or(false)
+                && interp.get_attr(&node, "value").ok().is_some_and(|val| {
+                    call_pos(
+                        interp,
+                        isinstance.clone(),
+                        &[val.clone(), const_cls.clone()],
+                    )
+                    .and_then(|v| interp.truthy_value(&v))
+                    .unwrap_or(false)
+                        && interp
+                            .get_attr(&val, "value")
+                            .ok()
+                            .is_some_and(|inner| inner.as_str().is_some())
+                });
+            if is_docstring_expr {
+                continue;
+            }
+            if let Ok(lineno) = interp.get_attr(&node, "lineno")
+                && let Some(ln) = lineno.as_int()
+                && ln > 0
+            {
+                let _ = call_method(
+                    interp,
+                    &linenos,
+                    "__setitem__",
+                    &[Value::int(ln), Value::int(1)],
+                );
             }
         }
     }
@@ -1146,5 +1251,521 @@ pyrust_module! {
                 ],
             )
         }
+    }
+
+    fn main() -> Result<Value> {
+        use crate::builtin_modules::cli_support::{field, flag, str_of, sys_attr, sys_exit, text};
+
+        let argparse = _interp.load_module("argparse")?;
+        let parser_cls = _interp.get_attr(&argparse, "ArgumentParser")?;
+        let remainder = _interp.get_attr(&argparse, "REMAINDER")?;
+        let parser = call_pos(_interp, parser_cls, &[])?;
+
+        call_method_kw(
+            _interp,
+            &parser,
+            "add_argument",
+            &[text("--version")],
+            &[("action", text("version")), ("version", text("trace 2.0"))],
+        )?;
+
+        let main_grp = call_method(
+            _interp,
+            &parser,
+            "add_argument_group",
+            &[
+                text("Main options"),
+                text("One of these (or --report) must be given"),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &main_grp,
+            "add_argument",
+            &[text("-c"), text("--count")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Count the number of times each line is executed and write \
+                         the counts to <module>.cover for each module executed, in \
+                         the module's directory. See also --coverdir, --file, \
+                         --no-report below.",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &main_grp,
+            "add_argument",
+            &[text("-t"), text("--trace")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text("Print each line to sys.stdout before it is executed"),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &main_grp,
+            "add_argument",
+            &[text("-l"), text("--listfuncs")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Keep track of which functions are executed at least once \
+                         and write the results to sys.stdout after the program exits. \
+                         Cannot be specified alongside --trace or --count.",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &main_grp,
+            "add_argument",
+            &[text("-T"), text("--trackcalls")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Keep track of caller/called pairs and write the results to \
+                         sys.stdout after the program exits.",
+                    ),
+                ),
+            ],
+        )?;
+
+        let mod_grp = call_method(_interp, &parser, "add_argument_group", &[text("Modifiers")])?;
+        let report_grp = call_method(_interp, &mod_grp, "add_mutually_exclusive_group", &[])?;
+        call_method_kw(
+            _interp,
+            &report_grp,
+            "add_argument",
+            &[text("-r"), text("--report")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Generate a report from a counts file; does not execute any \
+                         code. --file must specify the results file to read, which \
+                         must have been created in a previous run with --count \
+                         --file=FILE",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &report_grp,
+            "add_argument",
+            &[text("-R"), text("--no-report")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Do not generate the coverage report files. \
+                         Useful if you want to accumulate over several runs.",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &mod_grp,
+            "add_argument",
+            &[text("-f"), text("--file")],
+            &[("help", text("File to accumulate counts over several runs"))],
+        )?;
+        call_method_kw(
+            _interp,
+            &mod_grp,
+            "add_argument",
+            &[text("-C"), text("--coverdir")],
+            &[(
+                "help",
+                text(
+                    "Directory where the report files go. The coverage report \
+                     for <package>.<module> will be written to file \
+                     <dir>/<package>/<module>.cover",
+                ),
+            )],
+        )?;
+        call_method_kw(
+            _interp,
+            &mod_grp,
+            "add_argument",
+            &[text("-m"), text("--missing")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text("Annotate executable lines that were not executed with \">>>>>> \""),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &mod_grp,
+            "add_argument",
+            &[text("-s"), text("--summary")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Write a brief summary for each file to sys.stdout. \
+                         Can only be used with --count or --report",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &mod_grp,
+            "add_argument",
+            &[text("-g"), text("--timing")],
+            &[
+                ("action", text("store_true")),
+                (
+                    "help",
+                    text(
+                        "Prefix each line with the time since the program started. \
+                         Only used while tracing",
+                    ),
+                ),
+            ],
+        )?;
+
+        let filter_grp = call_method(
+            _interp,
+            &parser,
+            "add_argument_group",
+            &[text("Filters"), text("Can be specified multiple times")],
+        )?;
+        call_method_kw(
+            _interp,
+            &filter_grp,
+            "add_argument",
+            &[text("--ignore-module")],
+            &[
+                ("action", text("append")),
+                ("default", Value::list(Vec::new())),
+                (
+                    "help",
+                    text(
+                        "Ignore the given module(s) and its submodules \
+                         (if it is a package). Accepts comma separated list of \
+                         module names.",
+                    ),
+                ),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &filter_grp,
+            "add_argument",
+            &[text("--ignore-dir")],
+            &[
+                ("action", text("append")),
+                ("default", Value::list(Vec::new())),
+                (
+                    "help",
+                    text(
+                        "Ignore files in the given directory \
+                         (multiple directories can be joined by os.pathsep).",
+                    ),
+                ),
+            ],
+        )?;
+
+        call_method_kw(
+            _interp,
+            &parser,
+            "add_argument",
+            &[text("--module")],
+            &[
+                ("action", text("store_true")),
+                ("default", Value::bool_(false)),
+                ("help", text("Trace a module. ")),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &parser,
+            "add_argument",
+            &[text("progname")],
+            &[
+                ("nargs", text("?")),
+                ("help", text("file to run as main program")),
+            ],
+        )?;
+        call_method_kw(
+            _interp,
+            &parser,
+            "add_argument",
+            &[text("arguments")],
+            &[
+                ("nargs", remainder),
+                ("help", text("arguments to the program")),
+            ],
+        )?;
+
+        let opts = call_method(_interp, &parser, "parse_args", &[])?;
+
+        let raw_ignore_mods = field(_interp, &opts, "ignore_module")?;
+        let mut ignore_mods = Vec::new();
+        for item in _interp.collect_iterable(&raw_ignore_mods)? {
+            let s = str_of(_interp, &item)?;
+            for part in s.split(',') {
+                ignore_mods.push(Value::string(part.trim()));
+            }
+        }
+        let ignore_mods_val = Value::list(ignore_mods);
+
+        let raw_ignore_dirs = field(_interp, &opts, "ignore_dir")?;
+        let raw_dir_items = _interp.collect_iterable(&raw_ignore_dirs)?;
+        let mut ignore_dirs = Vec::new();
+        if !raw_dir_items.is_empty() {
+            let sysconfig = _interp.load_module("sysconfig")?;
+            let get_path = _interp.get_attr(&sysconfig, "get_path")?;
+            let prefix_val = call_pos(_interp, get_path.clone(), &[text("stdlib")])?;
+            let prefix = str_of(_interp, &prefix_val)?;
+            let exec_prefix_val = call_pos(_interp, get_path, &[text("platstdlib")])?;
+            let exec_prefix = str_of(_interp, &exec_prefix_val)?;
+            let os_mod = _interp.load_module("os")?;
+            let pathsep_val = _interp.get_attr(&os_mod, "pathsep")?;
+            let pathsep = str_of(_interp, &pathsep_val)?;
+            let os_path = _interp.load_module("os.path")?;
+            let expanduser = _interp.get_attr(&os_path, "expanduser")?;
+            let expandvars = _interp.get_attr(&os_path, "expandvars")?;
+            let normpath = _interp.get_attr(&os_path, "normpath")?;
+            for item in raw_dir_items {
+                let s = str_of(_interp, &item)?;
+                for part in s.split(&pathsep) {
+                    let v1 = call_pos(_interp, expandvars.clone(), &[text(part)])?;
+                    let v2 = call_pos(_interp, expanduser.clone(), &[v1])?;
+                    let expanded = str_of(_interp, &v2)?
+                        .replace("$prefix", &prefix)
+                        .replace("$exec_prefix", &exec_prefix);
+                    let normed = call_pos(_interp, normpath.clone(), &[Value::string(expanded)])?;
+                    ignore_dirs.push(normed);
+                }
+            }
+        }
+        let ignore_dirs_val = Value::list(ignore_dirs);
+
+        let opt_report = flag(_interp, &opts, "report")?;
+        let opt_no_report = flag(_interp, &opts, "no_report")?;
+        let opt_file = field(_interp, &opts, "file")?;
+        let opt_coverdir = field(_interp, &opts, "coverdir")?;
+        let opt_missing = field(_interp, &opts, "missing")?;
+        let opt_summary = field(_interp, &opts, "summary")?;
+        let opt_timing = field(_interp, &opts, "timing")?;
+        let opt_count = flag(_interp, &opts, "count")?;
+        let opt_trace = flag(_interp, &opts, "trace")?;
+        let opt_listfuncs = flag(_interp, &opts, "listfuncs")?;
+        let opt_trackcalls = flag(_interp, &opts, "trackcalls")?;
+        let opt_module = flag(_interp, &opts, "module")?;
+        let opt_progname = field(_interp, &opts, "progname")?;
+        let opt_arguments = field(_interp, &opts, "arguments")?;
+
+        if opt_report {
+            if !_interp.truthy_value(&opt_file)? {
+                return call_method(
+                    _interp,
+                    &parser,
+                    "error",
+                    &[text("-r/--report requires -f/--file")],
+                );
+            }
+            let cr_cls = trace_attr(_interp, "CoverageResults")?;
+            let results = call_kw(
+                _interp,
+                cr_cls,
+                &[],
+                &[("infile", opt_file.clone()), ("outfile", opt_file)],
+            )?;
+            return call_method(
+                _interp,
+                &results,
+                "write_results",
+                &[opt_missing, opt_summary, opt_coverdir],
+            );
+        }
+
+        if !(opt_trace || opt_count || opt_listfuncs || opt_trackcalls) {
+            return call_method(
+                _interp,
+                &parser,
+                "error",
+                &[text(
+                    "must specify one of --trace, --count, --report, \
+                     --listfuncs, or --trackcalls",
+                )],
+            );
+        }
+
+        if opt_listfuncs && (opt_count || opt_trace) {
+            return call_method(
+                _interp,
+                &parser,
+                "error",
+                &[text(
+                    "cannot specify both --listfuncs and (--trace or --count)",
+                )],
+            );
+        }
+
+        if _interp.truthy_value(&opt_summary)? && !opt_count {
+            return call_method(
+                _interp,
+                &parser,
+                "error",
+                &[text("--summary can only be used with --count or --report")],
+            );
+        }
+
+        if opt_progname.is_none() {
+            return call_method(
+                _interp,
+                &parser,
+                "error",
+                &[text("progname is missing: required with the main options")],
+            );
+        }
+
+        let trace_cls = trace_attr(_interp, "Trace")?;
+        let tracer = call_kw(
+            _interp,
+            trace_cls,
+            &[Value::bool_(opt_count), Value::bool_(opt_trace)],
+            &[
+                ("countfuncs", Value::bool_(opt_listfuncs)),
+                ("countcallers", Value::bool_(opt_trackcalls)),
+                ("ignoremods", ignore_mods_val),
+                ("ignoredirs", ignore_dirs_val),
+                ("infile", opt_file.clone()),
+                ("outfile", opt_file),
+                ("timing", opt_timing),
+            ],
+        )?;
+
+        let sys_mod = _interp.load_module("sys")?;
+        let extra_args = _interp.collect_iterable(&opt_arguments)?;
+        let run_result: Result<()> = (|| {
+            let (code, globs) = if opt_module {
+                let runpy_mod = _interp.load_module("runpy")?;
+                let get_details = _interp.get_attr(&runpy_mod, "_get_module_details")?;
+                let details = call_pos(_interp, get_details, std::slice::from_ref(&opt_progname))?;
+                let parts = _interp.collect_iterable(&details)?;
+                let mod_spec = parts.get(1).cloned().unwrap_or_else(Value::none);
+                let code = parts.get(2).cloned().unwrap_or_else(Value::none);
+                let co_filename = _interp.get_attr(&code, "co_filename")?;
+
+                let mut new_argv = vec![co_filename.clone()];
+                new_argv.extend(extra_args.clone());
+                _interp.assign_attr(sys_mod.clone(), "argv", Value::list(new_argv))?;
+
+                let parent = _interp.get_attr(&mod_spec, "parent")?;
+                let loader = _interp.get_attr(&mod_spec, "loader")?;
+                let globs = dict_from_entries(
+                    _interp,
+                    &[
+                        ("__name__", text("__main__")),
+                        ("__file__", co_filename),
+                        ("__package__", parent),
+                        ("__loader__", loader),
+                        ("__spec__", mod_spec),
+                        ("__cached__", Value::none()),
+                    ],
+                )?;
+                (code, globs)
+            } else {
+                let mut new_argv = vec![opt_progname.clone()];
+                new_argv.extend(extra_args.clone());
+                _interp.assign_attr(sys_mod.clone(), "argv", Value::list(new_argv))?;
+
+                let os_path = _interp.load_module("os.path")?;
+                let dirname_fn = _interp.get_attr(&os_path, "dirname")?;
+                let prog_dir =
+                    call_pos(_interp, dirname_fn, std::slice::from_ref(&opt_progname))?;
+                let sys_path = sys_attr(_interp, "path")?;
+                let path_items = _interp.collect_iterable(&sys_path)?;
+                if path_items.is_empty() {
+                    call_method(_interp, &sys_path, "insert", &[Value::int(0), prog_dir])?;
+                } else {
+                    call_method(_interp, &sys_path, "__setitem__", &[Value::int(0), prog_dir])?;
+                }
+
+                let io_mod = _interp.load_module("io")?;
+                let open_code = _interp.get_attr(&io_mod, "open_code")?;
+                let fp = call_pos(_interp, open_code, std::slice::from_ref(&opt_progname))?;
+                let read_res = call_method(_interp, &fp, "read", &[]);
+                let close_res = call_method(_interp, &fp, "close", &[]);
+                let source = read_res?;
+                close_res?;
+                let code = call_pos(
+                    _interp,
+                    Value::builtin_function("compile"),
+                    &[source, opt_progname.clone(), text("exec")],
+                )?;
+                let globs = dict_from_entries(
+                    _interp,
+                    &[
+                        ("__file__", opt_progname.clone()),
+                        ("__name__", text("__main__")),
+                        ("__package__", Value::none()),
+                        ("__cached__", Value::none()),
+                    ],
+                )?;
+                (code, globs)
+            };
+            call_method(_interp, &tracer, "runctx", &[code, globs.clone(), globs])?;
+            Ok(())
+        })();
+
+        match run_result {
+            Ok(()) => {}
+            Err(err) if is_exc_type(_interp, &err, "OSError") => {
+                let argv = sys_attr(_interp, "argv")?;
+                let argv_items = _interp.collect_iterable(&argv)?;
+                let argv0 = argv_items
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| opt_progname.clone());
+                let argv0_repr = render_value_repr(_interp, &argv0)?;
+                let err_str = match _interp.materialize_pyerror(err) {
+                    Ok(exc) => str_of(_interp, &exc)?,
+                    Err(e) => format!("{e}"),
+                };
+                return sys_exit(
+                    _interp,
+                    Value::string(format!("Cannot run file {argv0_repr} because: {err_str}")),
+                );
+            }
+            Err(err) if is_exc_type(_interp, &err, "SystemExit") => {}
+            Err(err) => return Err(err),
+        }
+
+        let results = call_method(_interp, &tracer, "results", &[])?;
+        if !opt_no_report {
+            call_method(
+                _interp,
+                &results,
+                "write_results",
+                &[opt_missing, opt_summary, opt_coverdir],
+            )?;
+        }
+        Ok(Value::none())
     }
 }

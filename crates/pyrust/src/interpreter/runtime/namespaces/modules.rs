@@ -1824,8 +1824,11 @@ impl Interpreter {
                 script_filename: Some(std::sync::Arc::from(module_filename.as_str())),
                 // Imported modules run in the top-level script's process
                 // context, so a later `import sys` must see the original
-                // command-line arguments rather than an empty vector.
+                // command-line arguments rather than an empty vector. Preserve
+                // `script_argv_initialized` so importing a module never
+                // overwrites mutations to `sys.argv` made by the caller.
                 script_argv: self.cold.script_argv.clone(),
+                script_argv_initialized: self.cold.script_argv_initialized,
                 module_cache: Rc::clone(&self.cold.module_cache),
                 bootstrap_module_registry: self.cold.bootstrap_module_registry.clone(),
                 runtime_config: Rc::clone(&self.cold.runtime_config),

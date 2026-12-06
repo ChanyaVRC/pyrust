@@ -23,6 +23,20 @@ use crate::value::{PyDict, Value, ValueKind};
 const CO_VARARGS: i64 = 0x04;
 const CO_VARKEYWORDS: i64 = 0x08;
 const DEFAULT_LINE_PREFIX: &str = "\n-> ";
+const PDB_USAGE: &str = "\
+usage: pdb.py [-c command] ... [-m module | pyfile] [arg] ...
+
+Debug the Python program given by pyfile. Alternatively,
+an executable module or package to debug can be specified using
+the -m switch.
+
+Initial commands are read from .pdbrc files in your home directory
+and in the current directory, if they exist.  Commands supplied with
+-c are executed after commands from .pdbrc files.
+
+To let the script run until an exception occurs, use \"-c continue\".
+To let the script run up to a given line X in the debugged file, use
+\"-c 'until X'\".";
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
     let expanded: Vec<ExpandedCallArg> = args
@@ -118,6 +132,66 @@ fn is_exc_type(interp: &mut Interpreter, err: &PyError, exc_name: &str) -> bool 
     )
     .and_then(|v| interp.truthy_value(&v))
     .unwrap_or(false)
+}
+
+fn is_instance_of_class_name(interp: &mut Interpreter, exc: &Value, name: &str) -> bool {
+    let Some(cls) = crate::interpreter::lookup_exc_class(name) else {
+        return false;
+    };
+    call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[exc.clone(), Value::py_class(cls)],
+    )
+    .and_then(|v| interp.truthy_value(&v))
+    .unwrap_or(false)
+}
+
+fn is_instance_of_pdb_restart(interp: &mut Interpreter, exc: &Value) -> bool {
+    let Ok(cls) = pdb_attr(interp, "Restart") else {
+        return false;
+    };
+    call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[exc.clone(), cls],
+    )
+    .and_then(|v| interp.truthy_value(&v))
+    .unwrap_or(false)
+}
+
+fn materialize_with_traceback(interp: &mut Interpreter, err: PyError) -> Result<Value> {
+    let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+    let exc = interp.materialize_pyerror(err)?;
+    let has_tb = interp
+        .get_attr(&exc, "__traceback__")
+        .is_ok_and(|tb| !tb.is_none());
+    if !has_tb && !frames.is_empty() {
+        let tb = interp.build_traceback_nodes_from_frames(&frames, Value::none());
+        let _ = interp.assign_attr(exc.clone(), "__traceback__", tb);
+    }
+    Ok(exc)
+}
+
+fn print_exception_value(interp: &mut Interpreter, exc: &Value) {
+    if let Ok(tb_mod) = interp.load_module("traceback")
+        && let Ok(print_exc) = interp.get_attr(&tb_mod, "print_exception")
+    {
+        let _ = call_pos(interp, print_exc, std::slice::from_ref(exc));
+    }
+}
+
+fn dict_from_entries(interp: &mut Interpreter, entries: &[(&str, Value)]) -> Result<Value> {
+    let dict = Value::dict(PyDict::default());
+    for (k, v) in entries {
+        call_method(
+            interp,
+            &dict,
+            "__setitem__",
+            &[Value::string(*k), v.clone()],
+        )?;
+    }
+    Ok(dict)
 }
 
 fn pdb_message(interp: &mut Interpreter, self_val: &Value, msg: &str) -> Result<()> {
@@ -629,10 +703,251 @@ pyrust_module! {
         ]),
         "line_prefix" => Value::string(DEFAULT_LINE_PREFIX),
         "TESTCMD" => Value::string("import x; x.main()"),
+        "_usage" => Value::string(PDB_USAGE),
     }
 
     /// Causes a debugger to be restarted for the debugged python program.
     exception Restart;
+
+    class _ScriptTarget {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            let os_path = _interp.load_module("os.path")?;
+            let realpath = _interp.get_attr(&os_path, "realpath")?;
+            let resolved = call_pos(_interp, realpath, std::slice::from_ref(&val.0))?;
+            _interp.assign_attr(self_val.0.clone(), "_value", resolved)?;
+            _interp.assign_attr(self_val.0.clone(), "orig", val.0)?;
+            Ok(Value::none())
+        }
+
+        fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_value")
+        }
+
+        fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            Ok(Value::string(render_value_repr(_interp, &v)?))
+        }
+
+        fn __add__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            other: PyValue,
+        ) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            let lhs = _interp.render_value_as_str(&v)?;
+            let rhs = other.0.as_str().ok_or_else(|| {
+                PyError::named("TypeError", "can only concatenate str to _ScriptTarget")
+            })?;
+            Ok(Value::string(format!("{lhs}{rhs}")))
+        }
+
+        fn __radd__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            other: PyValue,
+        ) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            let rhs = _interp.render_value_as_str(&v)?;
+            let lhs = other.0.as_str().ok_or_else(|| {
+                PyError::named("TypeError", "can only concatenate str to _ScriptTarget")
+            })?;
+            Ok(Value::string(format!("{lhs}{rhs}")))
+        }
+
+        fn check(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            use crate::builtin_modules::cli_support::{print, sys_attr, sys_exit, text};
+
+            let val = _interp.get_attr(self_val.0, "_value")?;
+            let orig = _interp.get_attr(self_val.0, "orig")?;
+            let os_path = _interp.load_module("os.path")?;
+            let exists_fn = _interp.get_attr(&os_path, "exists")?;
+            let exists = call_pos(_interp, exists_fn, std::slice::from_ref(&val))?;
+            if !_interp.truthy_value(&exists)? {
+                print(_interp, &[text("Error:"), orig, text("does not exist")])?;
+                return sys_exit(_interp, Value::int(1));
+            }
+            let isdir_fn = _interp.get_attr(&os_path, "isdir")?;
+            let isdir = call_pos(_interp, isdir_fn, std::slice::from_ref(&val))?;
+            if _interp.truthy_value(&isdir)? {
+                print(_interp, &[text("Error:"), orig, text("is a directory")])?;
+                return sys_exit(_interp, Value::int(1));
+            }
+            let dirname_fn = _interp.get_attr(&os_path, "dirname")?;
+            let dir = call_pos(_interp, dirname_fn, &[val])?;
+            let sys_path = sys_attr(_interp, "path")?;
+            let path_items = _interp.collect_iterable(&sys_path)?;
+            if path_items.is_empty() {
+                call_method(_interp, &sys_path, "insert", &[Value::int(0), dir])?;
+            } else {
+                call_method(_interp, &sys_path, "__setitem__", &[Value::int(0), dir])?;
+            }
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn filename(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_value")
+        }
+
+        #[getter]
+        fn namespace(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let val = _interp.get_attr(self_val.0, "_value")?;
+            let builtins = _interp.load_module("builtins")?;
+            let builtins_dict = _interp.get_attr(&builtins, "__dict__")?;
+            dict_from_entries(
+                _interp,
+                &[
+                    ("__name__", Value::string("__main__")),
+                    ("__file__", val),
+                    ("__builtins__", builtins_dict),
+                    ("__spec__", Value::none()),
+                ],
+            )
+        }
+
+        #[getter]
+        fn code(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let val = _interp.get_attr(self_val.0, "_value")?;
+            let io_mod = _interp.load_module("io")?;
+            let open_code = _interp.get_attr(&io_mod, "open_code")?;
+            let fp = call_pos(_interp, open_code, std::slice::from_ref(&val))?;
+            let read_res = call_method(_interp, &fp, "read", &[]);
+            let close_res = call_method(_interp, &fp, "close", &[]);
+            let data = read_res?;
+            close_res?;
+            let data_repr = render_value_repr(_interp, &data)?;
+            let path_repr = render_value_repr(_interp, &val)?;
+            Ok(Value::string(format!(
+                "exec(compile({data_repr}, {path_repr}, 'exec'))"
+            )))
+        }
+    }
+
+    class _ModuleTarget {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "_value", val.0)?;
+            _interp.assign_attr(self_val.0.clone(), "_cached_details", Value::none())?;
+            Ok(Value::none())
+        }
+
+        fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "_value")
+        }
+
+        fn __repr__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            Ok(Value::string(render_value_repr(_interp, &v)?))
+        }
+
+        fn __add__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            other: PyValue,
+        ) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            let lhs = _interp.render_value_as_str(&v)?;
+            let rhs = other.0.as_str().ok_or_else(|| {
+                PyError::named("TypeError", "can only concatenate str to _ModuleTarget")
+            })?;
+            Ok(Value::string(format!("{lhs}{rhs}")))
+        }
+
+        fn __radd__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            other: PyValue,
+        ) -> Result<Value> {
+            let v = _interp.get_attr(self_val.0, "_value")?;
+            let rhs = _interp.render_value_as_str(&v)?;
+            let lhs = other.0.as_str().ok_or_else(|| {
+                PyError::named("TypeError", "can only concatenate str to _ModuleTarget")
+            })?;
+            Ok(Value::string(format!("{lhs}{rhs}")))
+        }
+
+        #[getter]
+        fn _details(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let cached = _interp.get_attr(self_val.0, "_cached_details")?;
+            if !cached.is_none() {
+                return Ok(cached);
+            }
+            let val = _interp.get_attr(self_val.0, "_value")?;
+            let runpy_mod = _interp.load_module("runpy")?;
+            let get_details = _interp.get_attr(&runpy_mod, "_get_module_details")?;
+            let details = call_pos(_interp, get_details, &[val])?;
+            _interp.assign_attr(self_val.0.clone(), "_cached_details", details.clone())?;
+            Ok(details)
+        }
+
+        fn check(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            use crate::builtin_modules::cli_support::{print, str_of, sys_exit};
+
+            match _interp.get_attr(self_val.0, "_details") {
+                Ok(_) => Ok(Value::none()),
+                Err(err) => {
+                    let exc = materialize_with_traceback(_interp, err.clone())?;
+                    if is_instance_of_class_name(_interp, &exc, "ImportError") {
+                        let msg = str_of(_interp, &exc)?;
+                        print(_interp, &[Value::string(format!("ImportError: {msg}"))])?;
+                        return sys_exit(_interp, Value::int(1));
+                    }
+                    if is_instance_of_class_name(_interp, &exc, "Exception") {
+                        print_exception_value(_interp, &exc);
+                        return sys_exit(_interp, Value::int(1));
+                    }
+                    Err(PyError::raised(exc))
+                }
+            }
+        }
+
+        #[getter]
+        fn code(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let details = _interp.get_attr(self_val.0, "_details")?;
+            let parts = _interp.collect_iterable(&details)?;
+            Ok(parts.get(2).cloned().unwrap_or_else(Value::none))
+        }
+
+        #[getter]
+        fn _spec(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let details = _interp.get_attr(self_val.0, "_details")?;
+            let parts = _interp.collect_iterable(&details)?;
+            Ok(parts.get(1).cloned().unwrap_or_else(Value::none))
+        }
+
+        #[getter]
+        fn filename(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let code = _interp.get_attr(self_val.0, "code")?;
+            _interp.get_attr(&code, "co_filename")
+        }
+
+        #[getter]
+        fn namespace(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let fname = _interp.get_attr(self_val.0, "filename")?;
+            let spec = _interp.get_attr(self_val.0, "_spec")?;
+            let os_path = _interp.load_module("os.path")?;
+            let abspath = _interp.get_attr(&os_path, "abspath")?;
+            let normcase = _interp.get_attr(&os_path, "normcase")?;
+            let abs = call_pos(_interp, abspath, &[fname])?;
+            let file_val = call_pos(_interp, normcase, &[abs])?;
+            let parent = _interp.get_attr(&spec, "parent")?;
+            let loader = _interp.get_attr(&spec, "loader")?;
+            let builtins = _interp.load_module("builtins")?;
+            let builtins_dict = _interp.get_attr(&builtins, "__dict__")?;
+            dict_from_entries(
+                _interp,
+                &[
+                    ("__name__", Value::string("__main__")),
+                    ("__file__", file_val),
+                    ("__package__", parent),
+                    ("__loader__", loader),
+                    ("__spec__", spec),
+                    ("__builtins__", builtins_dict),
+                ],
+            )
+        }
+    }
 
     class Pdb {
         constants {
@@ -908,7 +1223,12 @@ pyrust_module! {
                 let code = _interp.get_attr(&frame.0, "f_code")?;
                 let fname = _interp.get_attr(&code, "co_filename")?;
                 let canon = call_method(_interp, self_val.0, "canonic", &[fname])?;
-                if mainpy.as_str() != canon.as_str() {
+                let lineno = _interp
+                    .get_attr(&frame.0, "f_lineno")
+                    .ok()
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(1);
+                if mainpy.as_str() != canon.as_str() || lineno <= 0 {
                     return Ok(Value::none());
                 }
                 _interp.assign_attr(
@@ -2628,6 +2948,34 @@ pyrust_module! {
             let help_fn = pdb_attr(_interp, "help")?;
             call_pos(_interp, help_fn, &[])
         }
+
+        fn _run(
+            #[positional_only] self_val: PyValueRef<'_>,
+            target: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "_wait_for_mainpyfile",
+                Value::bool_(true),
+            )?;
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "_user_requested_quit",
+                Value::bool_(false),
+            )?;
+            let target_filename = _interp.get_attr(&target.0, "filename")?;
+            let canonic_file = call_method(_interp, self_val.0, "canonic", &[target_filename])?;
+            _interp.assign_attr(self_val.0.clone(), "mainpyfile", canonic_file)?;
+
+            let main_mod = _interp.load_module("__main__")?;
+            let main_dict = _interp.get_attr(&main_mod, "__dict__")?;
+            let target_ns = _interp.get_attr(&target.0, "namespace")?;
+            call_method(_interp, &main_dict, "clear", &[])?;
+            call_method(_interp, &main_dict, "update", &[target_ns])?;
+
+            let target_code = _interp.get_attr(&target.0, "code")?;
+            call_method(_interp, self_val.0, "run", &[target_code])
+        }
     }
 
     // ── Top-level convenience API ────────────────────────────────────────────
@@ -2760,6 +3108,143 @@ pyrust_module! {
         let stdout = _interp.get_attr(&sys_mod, "stdout")?;
         let doc = "The Python Debugger (pdb) — use 'help <command>' inside (Pdb) for command details.\n";
         call_method(_interp, &stdout, "write", &[Value::string(doc)])?;
+        Ok(Value::none())
+    }
+
+    fn test() -> Result<Value> {
+        let cmd = pdb_attr(_interp, "TESTCMD")?;
+        let run_fn = pdb_attr(_interp, "run")?;
+        call_pos(_interp, run_fn, &[cmd])
+    }
+
+    fn main() -> Result<Value> {
+        use crate::builtin_modules::cli_support::{print, str_of, sys_attr, sys_exit, text};
+
+        let getopt_mod = _interp.load_module("getopt")?;
+        let getopt_fn = _interp.get_attr(&getopt_mod, "getopt")?;
+        let argv = sys_attr(_interp, "argv")?;
+        let argv_items = _interp.collect_iterable(&argv)?;
+        let tail = Value::list(argv_items.iter().skip(1).cloned().collect());
+        let longopts = Value::list(vec![text("help"), text("command=")]);
+        let parsed = call_pos(_interp, getopt_fn, &[tail, text("mhc:"), longopts])?;
+        let parsed_items = _interp.collect_iterable(&parsed)?;
+        let opts_val = parsed_items
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Value::list(Vec::new()));
+        let args_val = parsed_items
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| Value::list(Vec::new()));
+        let opts = _interp.collect_iterable(&opts_val)?;
+        let args = _interp.collect_iterable(&args_val)?;
+
+        let usage = pdb_attr(_interp, "_usage")?;
+        if args.is_empty() {
+            print(_interp, &[usage])?;
+            return sys_exit(_interp, Value::int(2));
+        }
+
+        let mut want_help = false;
+        let mut module_indicated = false;
+        let mut commands: Vec<Value> = Vec::new();
+        for pair in opts {
+            let kv = _interp.collect_iterable(&pair)?;
+            if kv.len() < 2 {
+                continue;
+            }
+            match kv[0].as_str() {
+                Some("-h" | "--help") => want_help = true,
+                Some("-c" | "--command") => commands.push(kv[1].clone()),
+                Some("-m") => module_indicated = true,
+                _ => {}
+            }
+        }
+
+        if want_help {
+            print(_interp, &[usage])?;
+            return sys_exit(_interp, Value::none());
+        }
+
+        let target_cls = pdb_attr(
+            _interp,
+            if module_indicated {
+                "_ModuleTarget"
+            } else {
+                "_ScriptTarget"
+            },
+        )?;
+        let target = call_pos(_interp, target_cls, &[args[0].clone()])?;
+        call_method(_interp, &target, "check", &[])?;
+
+        // sys.argv[:] = args
+        call_method(_interp, &argv, "clear", &[])?;
+        call_method(_interp, &argv, "extend", std::slice::from_ref(&args_val))?;
+
+        let pdb_cls = pdb_attr(_interp, "Pdb")?;
+        let pdb_inst = call_pos(_interp, pdb_cls, &[])?;
+        let rc_lines = _interp.get_attr(&pdb_inst, "rcLines")?;
+        call_method(_interp, &rc_lines, "extend", &[Value::list(commands)])?;
+
+        loop {
+            match call_method(_interp, &pdb_inst, "_run", std::slice::from_ref(&target)) {
+                Ok(_) => {
+                    let quit = _interp.get_attr(&pdb_inst, "_user_requested_quit")?;
+                    if _interp.truthy_value(&quit)? {
+                        break;
+                    }
+                    print(_interp, &[text("The program finished and will be restarted")])?;
+                }
+                Err(err) => {
+                    let exc = materialize_with_traceback(_interp, err)?;
+                    if is_instance_of_pdb_restart(_interp, &exc) {
+                        print(
+                            _interp,
+                            &[text("Restarting"), target.clone(), text("with arguments:")],
+                        )?;
+                        let cur_argv = sys_attr(_interp, "argv")?;
+                        let cur_items = _interp.collect_iterable(&cur_argv)?;
+                        let mut rest = Vec::new();
+                        for item in cur_items.iter().skip(1) {
+                            rest.push(str_of(_interp, item)?);
+                        }
+                        print(_interp, &[Value::string(format!("\t{}", rest.join(" ")))])?;
+                    } else if is_instance_of_class_name(_interp, &exc, "SystemExit") {
+                        call_kw(
+                            _interp,
+                            Value::builtin_function("print"),
+                            &[text("The program exited via sys.exit(). Exit status:")],
+                            &[("end", text(" "))],
+                        )?;
+                        print(_interp, &[exc])?;
+                    } else if is_instance_of_class_name(_interp, &exc, "SyntaxError") {
+                        print_exception_value(_interp, &exc);
+                        return sys_exit(_interp, Value::int(1));
+                    } else {
+                        print_exception_value(_interp, &exc);
+                        print(
+                            _interp,
+                            &[text("Uncaught exception. Entering post mortem debugging")],
+                        )?;
+                        print(
+                            _interp,
+                            &[text("Running 'cont' or 'step' will restart the program")],
+                        )?;
+                        let tb = _interp
+                            .get_attr(&exc, "__traceback__")
+                            .unwrap_or_else(|_| Value::none());
+                        call_method(_interp, &pdb_inst, "interaction", &[Value::none(), tb])?;
+                        let target_str = str_of(_interp, &target)?;
+                        print(
+                            _interp,
+                            &[Value::string(format!(
+                                "Post mortem debugger finished. The {target_str} will be restarted"
+                            ))],
+                        )?;
+                    }
+                }
+            }
+        }
         Ok(Value::none())
     }
 }
