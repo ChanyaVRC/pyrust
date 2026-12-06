@@ -2388,7 +2388,11 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
         !interp.truthy_value(&has_nonaliased)? && !interp.truthy_value(&has_flag_nonaliased)?;
 
     let plat_fn = global(interp, "platform")?;
-    let out = call(interp, &plat_fn, &[Value::bool_(aliased), Value::bool_(terse)])?;
+    let out = call(
+        interp,
+        &plat_fn,
+        &[Value::bool_(aliased), Value::bool_(terse)],
+    )?;
     print(interp, &[out])?;
     sys_exit(interp, Value::int(0))
 }

@@ -450,13 +450,19 @@ fn pyclbr_main(interp: &mut Interpreter) -> Result<Value> {
             let sup = str_of(interp, &sup_val)?;
             let lineno_val = interp.get_attr(&obj, "lineno")?;
             let lineno = str_of(interp, &lineno_val)?;
-            print(interp, &[Value::string(format!("{pad}class {name} {sup} {lineno}"))])?;
+            print(
+                interp,
+                &[Value::string(format!("{pad}class {name} {sup} {lineno}"))],
+            )?;
         } else if is_fn {
             let name_val = interp.get_attr(&obj, "name")?;
             let name = str_of(interp, &name_val)?;
             let lineno_val = interp.get_attr(&obj, "lineno")?;
             let lineno = str_of(interp, &lineno_val)?;
-            print(interp, &[Value::string(format!("{pad}def {name} {lineno}"))])?;
+            print(
+                interp,
+                &[Value::string(format!("{pad}def {name} {lineno}"))],
+            )?;
         }
     }
     Ok(Value::none())

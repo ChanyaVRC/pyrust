@@ -132,7 +132,11 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
     let ss_mod = interp.load_module("wsgiref.simple_server")?;
     let make_server_fn = interp.get_attr(&ss_mod, "make_server")?;
     let demo_app_fn = interp.get_attr(&ss_mod, "demo_app")?;
-    let server = call_pos(interp, make_server_fn, &[text(""), Value::int(8000), demo_app_fn])?;
+    let server = call_pos(
+        interp,
+        make_server_fn,
+        &[text(""), Value::int(8000), demo_app_fn],
+    )?;
     let exit_fn = interp.get_attr(&server, "__exit__")?;
     let httpd = call_method(interp, &server, "__enter__", &[])?;
 
@@ -161,7 +165,11 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
 
     match outcome {
         Ok(()) => {
-            call_pos(interp, exit_fn, &[Value::none(), Value::none(), Value::none()])?;
+            call_pos(
+                interp,
+                exit_fn,
+                &[Value::none(), Value::none(), Value::none()],
+            )?;
             Ok(Value::none())
         }
         Err(caught) => {

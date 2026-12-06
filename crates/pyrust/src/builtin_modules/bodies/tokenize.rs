@@ -454,7 +454,9 @@ fn tokenize_error(
 }
 
 fn tokenize_main(interp: &mut Interpreter) -> Result<Value> {
-    use crate::builtin_modules::cli_support::{Parser, field, flag, is_instance, print, sys_attr, text};
+    use crate::builtin_modules::cli_support::{
+        Parser, field, flag, is_instance, print, sys_attr, text,
+    };
     use crate::builtin_modules::threading::support::try_catch;
 
     let parser = Parser::new(interp, &[("prog", text("python -m tokenize"))])?;
@@ -520,8 +522,11 @@ fn tokenize_main(interp: &mut Interpreter) -> Result<Value> {
             let erow = end.first().and_then(Value::as_int).unwrap_or(0);
             let ecol = end.get(1).and_then(Value::as_int).unwrap_or(0);
             let token_range = format!("{srow},{scol}-{erow},{ecol}:");
-            let name_val =
-                crate::builtin_modules::operator::getitem_value(interp, tok_name.clone(), token_type)?;
+            let name_val = crate::builtin_modules::operator::getitem_value(
+                interp,
+                tok_name.clone(),
+                token_type,
+            )?;
             let name_str = interp.render_value_as_str(&name_val)?;
             let tok_str = interp.get_attr(&token, "string")?;
             let tok_repr = render_value_repr(interp, &tok_str)?;

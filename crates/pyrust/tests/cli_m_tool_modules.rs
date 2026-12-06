@@ -430,17 +430,28 @@ fn cli_mimetypes_options_and_help() {
         out.stdout
     );
 
-    // -l / --lenient enables common_types (non-standard types like .xul).
-    let out_strict = m(dir.path(), &["mimetypes", "sample.xul"]);
-    assert_eq!(out_strict.code, Some(0), "stderr: {}", out_strict.stderr);
-    assert_eq!(
-        out_strict.stdout,
-        "I don't know anything about type sample.xul\n"
+    // -l / --lenient enables common_types (verified with init([]) so host
+    // /etc/mime.types or Windows Registry entries cannot mask common_types).
+    let out_lenient = c(
+        dir.path(),
+        concat!(
+            "import sys, mimetypes\n",
+            "mimetypes.init([])\n",
+            "sys.argv = ['mimetypes.py', 'sample.xul']\n",
+            "mimetypes._main()\n",
+            "sys.argv = ['mimetypes.py', '-l', 'sample.xul']\n",
+            "mimetypes._main()\n",
+            "sys.argv = ['mimetypes.py', '-l', '-e', 'text/xul']\n",
+            "mimetypes._main()\n",
+        ),
     );
-
-    let out = m(dir.path(), &["mimetypes", "-l", "sample.xul"]);
-    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
-    assert_eq!(out.stdout, "type: text/xul encoding: None\n");
+    assert_eq!(out_lenient.code, Some(0), "stderr: {}", out_lenient.stderr);
+    assert_eq!(
+        out_lenient.stdout,
+        "I don't know anything about type sample.xul\n\
+         type: text/xul encoding: None\n\
+         .xul\n"
+    );
 
     let out = m(dir.path(), &["mimetypes", "file.unknownext_xyz"]);
     assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);

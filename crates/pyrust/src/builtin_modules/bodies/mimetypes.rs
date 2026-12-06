@@ -927,10 +927,7 @@ More than one type argument may be given.
             let guess_ext_fn = global(interp, "guess_extension")?;
             let guess = call_pos(interp, guess_ext_fn, &[gtype.clone(), Value::int(strict)])?;
             if !truthy(interp, &guess)? {
-                print(
-                    interp,
-                    &[text("I don't know anything about type"), gtype],
-                )?;
+                print(interp, &[text("I don't know anything about type"), gtype])?;
             } else {
                 print(interp, &[guess])?;
             }
@@ -941,15 +938,9 @@ More than one type argument may be given.
             let guess = items.first().cloned().unwrap_or_else(Value::none);
             let encoding = items.get(1).cloned().unwrap_or_else(Value::none);
             if !truthy(interp, &guess)? {
-                print(
-                    interp,
-                    &[text("I don't know anything about type"), gtype],
-                )?;
+                print(interp, &[text("I don't know anything about type"), gtype])?;
             } else {
-                print(
-                    interp,
-                    &[text("type:"), guess, text("encoding:"), encoding],
-                )?;
+                print(interp, &[text("type:"), guess, text("encoding:"), encoding])?;
             }
         }
     }

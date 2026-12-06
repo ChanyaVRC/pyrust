@@ -154,7 +154,11 @@ class Symbol: pass
 
     let (src_val, fname_val) = if argv.len() > 1 {
         let target = argv[1].clone();
-        let file = call(interp, Value::builtin_function("open"), std::slice::from_ref(&target))?;
+        let file = call(
+            interp,
+            Value::builtin_function("open"),
+            std::slice::from_ref(&target),
+        )?;
         let read_res = method(interp, &file, "read", &[]);
         let _ = method(interp, &file, "close", &[]);
         let src = read_res?;
@@ -166,7 +170,11 @@ class Symbol: pass
         let argv0 = argv.first().cloned().unwrap_or_else(|| text("symtable.py"));
         let exists = method(interp, &os_path, "exists", std::slice::from_ref(&argv0))?;
         if interp.truthy_value(&exists)? {
-            let file = call(interp, Value::builtin_function("open"), std::slice::from_ref(&argv0))?;
+            let file = call(
+                interp,
+                Value::builtin_function("open"),
+                std::slice::from_ref(&argv0),
+            )?;
             let read_res = method(interp, &file, "read", &[]);
             let _ = method(interp, &file, "close", &[]);
             let src = read_res?;

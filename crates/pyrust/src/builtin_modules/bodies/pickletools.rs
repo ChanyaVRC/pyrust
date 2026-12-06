@@ -1274,10 +1274,7 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
     parser.add(
         interp,
         &["-o", "--output"],
-        &[(
-            "help",
-            text("the file where the output should be written"),
-        )],
+        &[("help", text("the file where the output should be written"))],
     )?;
     parser.add(
         interp,
@@ -1374,7 +1371,11 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
     let (output, close_output) = if output_arg.is_none() {
         (stdout, false)
     } else {
-        let f = call(interp, Value::builtin_function("open"), &[output_arg, text("w")])?;
+        let f = call(
+            interp,
+            Value::builtin_function("open"),
+            &[output_arg, text("w")],
+        )?;
         (f, true)
     };
 

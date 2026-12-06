@@ -951,10 +951,7 @@ pub(super) fn main(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
             print(interp, &[text(&format!("Loader: {loader_r}"))])?;
             if let Ok(path) = interp.get_attr(&module, "__path__") {
                 let path_s = str_of(interp, &path)?;
-                print(
-                    interp,
-                    &[text(&format!("Submodule search path: {path_s}"))],
-                )?;
+                print(interp, &[text(&format!("Submodule search path: {path_s}"))])?;
             }
         } else {
             let findsource_fn = interp.get_attr(&inspect_mod, "findsource")?;
