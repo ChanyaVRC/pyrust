@@ -269,7 +269,10 @@ fn default_exception_handler_impl(interp: &mut Interpreter, context: &Value) -> 
         Value::builtin_function("sorted"),
         std::slice::from_ref(context),
     )?;
-    let keys: Vec<Value> = sorted_keys.as_list().map(|l| l.to_vec()).unwrap_or_default();
+    let keys: Vec<Value> = sorted_keys
+        .as_list()
+        .map(|l| l.to_vec())
+        .unwrap_or_default();
     for key in keys {
         let key_str = if let Some(s) = key.as_str() {
             s.to_owned()
@@ -365,12 +368,9 @@ fn call_exception_handler_impl(
                 ("exception", exc),
                 ("context", context.clone()),
             ]);
-            if let Err(err2) = asyncio_rt::call_method(
-                interp,
-                loop_val,
-                "default_exception_handler",
-                &[err_ctx],
-            ) {
+            if let Err(err2) =
+                asyncio_rt::call_method(interp, loop_val, "default_exception_handler", &[err_ctx])
+            {
                 let exc2 = asyncio_rt::pyerror_to_exc_value(interp, err2)?;
                 if asyncio_rt::is_base_fatal_error_val(interp, &exc2) {
                     return Err(PyError::raised(exc2));
