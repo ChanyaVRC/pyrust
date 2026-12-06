@@ -3,7 +3,10 @@
 /// This is the shared source of truth for `type(obj)` and `obj.__class__`;
 /// builtin functions consume it but do not own the object-model mapping.
 pub(crate) fn value_class(value: &Value) -> Value {
-    if let ValueKind::PyInstance(instance) = value.kind() {
+    if let Some(class) = crate::interpreter::primitive_class_value_for(value) {
+        return class;
+    }
+    if let Some(instance) = value.as_py_instance_rc() {
         return Value::py_class(Rc::clone(&instance.borrow().class));
     }
     if let Some(class) = primitive_class_for_value(value) {

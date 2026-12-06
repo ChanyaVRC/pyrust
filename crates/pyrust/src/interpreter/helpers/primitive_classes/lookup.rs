@@ -162,6 +162,192 @@ pub(crate) fn canonical_class_by_tag(tag: pyrust_core::CanonicalClassTag) -> Rc<
     })
 }
 
+/// Slot index into [`PRIMITIVE_CLASS_VALUES`] matching the 16 eager
+/// [`PRIMITIVE_CLASSES`] singletons.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum PrimitiveClassValueSlot {
+    Bool = 0,
+    Bytearray = 1,
+    Bytes = 2,
+    Complex = 3,
+    Dict = 4,
+    Ellipsis = 5,
+    Float = 6,
+    Frozenset = 7,
+    Int = 8,
+    List = 9,
+    MappingProxy = 10,
+    NoneType = 11,
+    NotImplementedType = 12,
+    Set = 13,
+    Str = 14,
+    Tuple = 15,
+}
+
+const PRIMITIVE_CLASS_VALUE_COUNT: usize = 16;
+
+// Thread-local justification:
+// (a) Why `gil_local!`: Holds `!Send` NaN-boxed `Value` wrappers for the
+//     per-GIL-group primitive class singletons so `type(x)` returns a cheap
+//     refcount clone without allocating or freeing an `OpaqueSlot` per call
+//     (issue #3923).
+// (b) Multi-interpreter / multi-threaded impact: `gil_local!` shares the exact
+//     same cached class `Value`s across Python threads under one GIL (matching
+//     `PRIMITIVE_CLASSES`), while isolating independent interpreters on
+//     separate OS threads.
+pyrust_core::gil_local! {
+    /// Cached `Value` wrappers for the 16 eager [`PRIMITIVE_CLASSES`]
+    /// singletons, built once per GIL group from the same `Rc<RefCell<PyClass>>`
+    /// instances bound in `builtins`.
+    static PRIMITIVE_CLASS_VALUES: [Value; PRIMITIVE_CLASS_VALUE_COUNT] =
+        build_primitive_class_values();
+
+    /// Cached `Value` wrapper for `RANGE_CLASS`, initialized lazily on the
+    /// first `type(range(...))` lookup so `range` stays untouched when unused.
+    static RANGE_CLASS_VALUE: Value = RANGE_CLASS.with(|c| Value::py_class(Rc::clone(c)));
+
+    /// Cached `Value` wrapper for `BuiltinTypeClass::Slice`, initialized lazily
+    /// on the first `type(slice(...))` lookup.
+    static SLICE_CLASS_VALUE: Value = Value::py_class(BuiltinTypeClass::Slice.singleton());
+
+    /// Cached `Value` wrappers for plain dictionary views (`dict_keys`,
+    /// `dict_items`, `dict_values`), initialized lazily on first lookup.
+    static DICT_VIEW_CLASS_VALUES: [Value; 3] = [
+        Value::py_class(DictViewClass::Keys.singleton()),
+        Value::py_class(DictViewClass::Items.singleton()),
+        Value::py_class(DictViewClass::Values.singleton()),
+    ];
+}
+
+#[cold]
+#[inline(never)]
+fn build_primitive_class_values() -> [Value; PRIMITIVE_CLASS_VALUE_COUNT] {
+    PRIMITIVE_CLASSES.with(|c| {
+        [
+            Value::py_class(Rc::clone(&c.bool_class)),
+            Value::py_class(Rc::clone(&c.bytearray_class)),
+            Value::py_class(Rc::clone(&c.bytes_class)),
+            Value::py_class(Rc::clone(&c.complex_class)),
+            Value::py_class(Rc::clone(&c.dict_class)),
+            Value::py_class(Rc::clone(&c.ellipsis_class)),
+            Value::py_class(Rc::clone(&c.float_class)),
+            Value::py_class(Rc::clone(&c.frozenset_class)),
+            Value::py_class(Rc::clone(&c.int_class)),
+            Value::py_class(Rc::clone(&c.list_class)),
+            Value::py_class(Rc::clone(&c.mappingproxy_class)),
+            Value::py_class(Rc::clone(&c.none_class)),
+            Value::py_class(Rc::clone(&c.notimplemented_class)),
+            Value::py_class(Rc::clone(&c.set_class)),
+            Value::py_class(Rc::clone(&c.str_class)),
+            Value::py_class(Rc::clone(&c.tuple_class)),
+        ]
+    })
+}
+
+fn primitive_class_value_slot(
+    tag: pyrust_core::CanonicalClassTag,
+) -> Option<PrimitiveClassValueSlot> {
+    Some(match tag {
+        pyrust_core::CanonicalClassTag::Bool => PrimitiveClassValueSlot::Bool,
+        pyrust_core::CanonicalClassTag::Bytearray => PrimitiveClassValueSlot::Bytearray,
+        pyrust_core::CanonicalClassTag::Bytes => PrimitiveClassValueSlot::Bytes,
+        pyrust_core::CanonicalClassTag::Complex => PrimitiveClassValueSlot::Complex,
+        pyrust_core::CanonicalClassTag::Dict => PrimitiveClassValueSlot::Dict,
+        pyrust_core::CanonicalClassTag::Ellipsis => PrimitiveClassValueSlot::Ellipsis,
+        pyrust_core::CanonicalClassTag::Float => PrimitiveClassValueSlot::Float,
+        pyrust_core::CanonicalClassTag::Frozenset => PrimitiveClassValueSlot::Frozenset,
+        pyrust_core::CanonicalClassTag::Int => PrimitiveClassValueSlot::Int,
+        pyrust_core::CanonicalClassTag::List => PrimitiveClassValueSlot::List,
+        pyrust_core::CanonicalClassTag::MappingProxy => PrimitiveClassValueSlot::MappingProxy,
+        pyrust_core::CanonicalClassTag::NoneType => PrimitiveClassValueSlot::NoneType,
+        pyrust_core::CanonicalClassTag::NotImplementedType => {
+            PrimitiveClassValueSlot::NotImplementedType
+        }
+        pyrust_core::CanonicalClassTag::Set => PrimitiveClassValueSlot::Set,
+        pyrust_core::CanonicalClassTag::Str => PrimitiveClassValueSlot::Str,
+        pyrust_core::CanonicalClassTag::Tuple => PrimitiveClassValueSlot::Tuple,
+        _ => return None,
+    })
+}
+
+fn primitive_class_value_for_opaque(v: &Value) -> Option<Value> {
+    // Reject user/subclass instances before consulting any primitive table so
+    // `value_class` handles them via `instance.borrow().class` (respecting
+    // subclasses and `__class__` reassignment) without caching a self-`Value`
+    // on `PyClass`.
+    if v.as_py_instance_rc().is_some() {
+        return None;
+    }
+    let slot = if v.is_dict() {
+        PrimitiveClassValueSlot::Dict
+    } else if v.is_set() {
+        PrimitiveClassValueSlot::Set
+    } else if v.is_tuple() {
+        PrimitiveClassValueSlot::Tuple
+    } else if v.is_int() {
+        PrimitiveClassValueSlot::Int
+    } else {
+        match v.kind() {
+            ValueKind::Bytes(_) => PrimitiveClassValueSlot::Bytes,
+            ValueKind::Complex(_, _) => PrimitiveClassValueSlot::Complex,
+            ValueKind::NotImplemented => PrimitiveClassValueSlot::NotImplementedType,
+            ValueKind::Ellipsis => PrimitiveClassValueSlot::Ellipsis,
+            ValueKind::Range { .. } | ValueKind::BigRange { .. } => {
+                return Some(RANGE_CLASS_VALUE.with(Value::clone));
+            }
+            ValueKind::BuiltinObject { ops, .. } => {
+                if let Some(kind) = pyrust_builtins::dict_views::view_kind(v) {
+                    if !pyrust_builtins::dict_views::is_ordered_view(v) {
+                        let idx = match kind {
+                            pyrust_builtins::dict_views::DictViewKind::Keys => 0,
+                            pyrust_builtins::dict_views::DictViewKind::Items => 1,
+                            pyrust_builtins::dict_views::DictViewKind::Values => 2,
+                        };
+                        return Some(DICT_VIEW_CLASS_VALUES.with(|vals| vals[idx].clone()));
+                    }
+                    // Keep `OrderedDict` view classes lazy (`ODICT_VIEW_CLASSES`).
+                    return None;
+                }
+                if pyrust_builtins::slice::is_slice_ops(ops) {
+                    return Some(SLICE_CLASS_VALUE.with(Value::clone));
+                }
+                primitive_class_value_slot(ops.canonical_class_tag()?)?
+            }
+            _ => return None,
+        }
+    };
+    Some(PRIMITIVE_CLASS_VALUES.with(|values| values[slot as usize].clone()))
+}
+
+/// Return a refcount-cloned TLS-cached class `Value` for primitive values,
+/// avoiding per-call `OpaqueSlot` allocation on `type(x)` (issue #3923).
+///
+/// Returns `None` for user instances, classes, functions, lazy extension
+/// types (such as `OrderedDict` views), and other non-primitive variants so
+/// [`value_class`] falls back to its existing paths.
+#[inline]
+pub(crate) fn primitive_class_value_for(v: &Value) -> Option<Value> {
+    let slot = if v.as_inline_int().is_some() {
+        PrimitiveClassValueSlot::Int
+    } else if v.is_str() {
+        PrimitiveClassValueSlot::Str
+    } else if v.is_bool() {
+        PrimitiveClassValueSlot::Bool
+    } else if v.is_none() {
+        PrimitiveClassValueSlot::NoneType
+    } else if v.is_float() {
+        PrimitiveClassValueSlot::Float
+    } else if v.is_list() {
+        PrimitiveClassValueSlot::List
+    } else if v.is_heap_tuple() {
+        PrimitiveClassValueSlot::Tuple
+    } else {
+        return primitive_class_value_for_opaque(v);
+    };
+    Some(PRIMITIVE_CLASS_VALUES.with(|values| values[slot as usize].clone()))
+}
+
 /// Return the `PyClass` that `type(v)` should yield for primitive types.
 /// Returns `None` for variants that aren't part of this migration (functions,
 /// modules, instances, …) — the caller falls back to its existing per-variant
@@ -206,4 +392,128 @@ pub(crate) fn primitive_class_for_value(v: &Value) -> Option<Rc<RefCell<PyClass>
 /// O(1) via the [`PRIMITIVE_CLASS_DISPATCH`] table.
 pub(crate) fn is_primitive_class(class: &Rc<RefCell<PyClass>>) -> bool {
     primitive_class_dispatch(class).is_some()
+}
+
+#[cfg(test)]
+mod primitive_class_value_tests {
+    use super::{
+        IndexMap, PyClass, PyInstance, Rc, RefCell, Value, ValueKind,
+        lazy_class_singletons_initialized, primitive_class_for_value, primitive_class_value_for,
+        value_class,
+    };
+
+    fn assert_cached_primitive_class(sample: &Value) {
+        let expected = primitive_class_for_value(sample)
+            .expect("primitive sample must have a primitive_class_for_value");
+        let first = primitive_class_value_for(sample)
+            .expect("primitive sample must hit primitive_class_value_for");
+        let ValueKind::PyClass(first_rc) = first.kind() else {
+            panic!("primitive_class_value_for must return ValueKind::PyClass");
+        };
+        assert!(
+            Rc::ptr_eq(first_rc, &expected),
+            "cached class Value must point to the exact primitive singleton"
+        );
+
+        let inner_rc_before = Rc::strong_count(first_rc);
+        let total_rc_before = first.refcount();
+        let second = value_class(sample);
+        assert!(
+            first.is_identical_to(&second),
+            "value_class must preserve class identity"
+        );
+        // Reusing the cached OpaqueSlot increments `slot.strong` (observed via
+        // `first.refcount()`) without creating a new `OpaqueSlot` (so the inner
+        // `Rc<RefCell<PyClass>>` strong count stays flat).
+        assert_eq!(
+            Rc::strong_count(first_rc),
+            inner_rc_before,
+            "repeated type(x) on primitive must not allocate a fresh OpaqueSlot"
+        );
+        assert_eq!(
+            first.refcount(),
+            total_rc_before + 1,
+            "repeated type(x) must clone the cached OpaqueSlot"
+        );
+        drop(second);
+        assert_eq!(first.refcount(), total_rc_before);
+    }
+
+    #[test]
+    fn primitive_class_value_for_caches_all_primitive_kinds_without_slot_alloc() {
+        let mut dict = pyrust_core::PyDict::default();
+        dict.insert(pyrust_core::PyKey::Int(1), Value::int(2));
+        let dict_val = Value::dict(dict);
+        let mut set_items = pyrust_core::PySet::default();
+        set_items.insert(pyrust_core::PyKey::Int(1));
+        let mut frozenset_items = pyrust_core::PySet::default();
+        frozenset_items.insert(pyrust_core::PyKey::Int(1));
+        let samples = [
+            Value::bool_(true),
+            Value::bool_(false),
+            Value::int(42),
+            Value::int(i64::MAX),
+            Value::bigint(num_bigint::BigInt::from(1u8) << 128),
+            Value::float(3.5),
+            Value::string("hi"),
+            Value::string("a longer heap-allocated string value for testing"),
+            Value::list(vec![Value::int(1)]),
+            Value::tuple(vec![]),
+            Value::tuple(vec![Value::int(1), Value::int(2)]),
+            Value::tuple(vec![
+                Value::int(1),
+                Value::int(2),
+                Value::int(3),
+                Value::int(4),
+            ]),
+            dict_val,
+            Value::set(set_items),
+            Value::bytes(b"abc".to_vec()),
+            Value::complex(1.0, 2.0),
+            Value::none(),
+            Value::not_implemented(),
+            Value::ellipsis(),
+            Value::range(0, 10, 1),
+            Value::range_big(
+                num_bigint::BigInt::from(0),
+                num_bigint::BigInt::from(1u8) << 80,
+                num_bigint::BigInt::from(1),
+            ),
+            pyrust_builtins::bytearray::bytearray(b"xy".to_vec()),
+            pyrust_builtins::frozenset::frozenset(frozenset_items),
+            pyrust_builtins::slice::make_slice(Some(Value::int(0)), Some(Value::int(5)), None),
+        ];
+
+        for sample in &samples {
+            assert_cached_primitive_class(sample);
+        }
+
+        // User instances and classes must not hit the primitive cache.
+        let user_cls = Rc::new(RefCell::new(PyClass::new(
+            "User",
+            "User",
+            None,
+            IndexMap::new(),
+        )));
+        let user_inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+            class: Rc::clone(&user_cls),
+            attrs: pyrust_core::InstanceAttrs::new(),
+        })));
+        assert!(primitive_class_value_for(&user_inst).is_none());
+        assert!(primitive_class_value_for(&Value::py_class(Rc::clone(&user_cls))).is_none());
+        let inst_cls = value_class(&user_inst);
+        assert!(inst_cls.is_identical_to(&Value::py_class(user_cls)));
+    }
+
+    #[test]
+    fn primitive_class_value_for_keeps_lazy_singletons_uninitialized() {
+        std::thread::spawn(|| {
+            assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
+            let cls = value_class(&Value::int(7));
+            assert!(matches!(cls.kind(), ValueKind::PyClass(_)));
+            assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
+        })
+        .join()
+        .expect("fresh thread must not panic");
+    }
 }
