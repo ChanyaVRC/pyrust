@@ -266,6 +266,27 @@ impl Interpreter {
         let source = source.trim_start_matches([' ', '\t']);
         let (program, linenos) =
             self.parse_eval_source_to_stmts_with_warnings(source, "<string>")?;
+        if let Some(gdict) = &globals_dict
+            && let Some(mapping) = locals_dict
+                .as_ref()
+                .filter(|locals| locals.get_dict_rc().is_none())
+        {
+            // A non-dict locals mapping (#3897): `LOAD_NAME` (and a walrus
+            // `STORE_NAME`) must index it live, so compile without fast locals.
+            let options = crate::compiler::CompileOptions {
+                optimize: self.compile_optimize_level(),
+                allow_top_level_await: false,
+            };
+            let code = NameModeCode::compile(
+                &program,
+                &linenos,
+                "<string>",
+                crate::interpreter::CodeMode::Eval,
+                options,
+            )
+            .map_err(|e| resolve_compile_error(e, source))?;
+            return self.run_code_in_mapping_env(&code, gdict.clone(), mapping.clone());
+        }
         let local_index = Self::eval_expression_local_index(&program);
         let code = {
             let c = crate::compiler::compile_eval_expr_with_options(

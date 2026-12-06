@@ -588,6 +588,9 @@ impl Interpreter {
                             code: Rc::clone(&new_fc),
                             mode: cs.mode,
                             local_index: Rc::clone(&cs.local_index),
+                            // The retained program no longer describes the
+                            // replaced code (#3897).
+                            name_mode: None,
                         });
                         meta
                     })

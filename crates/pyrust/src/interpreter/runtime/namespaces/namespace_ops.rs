@@ -435,7 +435,13 @@ impl Interpreter {
             }
         };
         for (name, val) in pairs {
-            self.assign_name(&name, val);
+            // `import_all_from` stores through a non-dict locals mapping's
+            // `__setitem__` (#3897).
+            if let Some(mapping) = self.mapping_locals_for_name(&name) {
+                self.store_name_to_mapping_locals(&mapping, &name, val)?;
+            } else {
+                self.assign_name(&name, val);
+            }
         }
         Ok(())
     }
@@ -457,6 +463,9 @@ impl Interpreter {
                 code.names.len()
             ))
         })?;
+        if let Some(mapping) = self.mapping_locals_for_name(name.as_str()) {
+            return self.delete_name_from_mapping_locals(&mapping, name.as_str());
+        }
         let is_global = self.active_frame_declares_global(name.as_str());
         if is_global {
             let me = module_env(&self.env);

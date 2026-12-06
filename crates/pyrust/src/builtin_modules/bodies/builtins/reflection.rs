@@ -325,12 +325,21 @@ pyrust_module! {
             .cloned();
         let closure_opt = closure_val.filter(|v| !matches!(v.kind(), ValueKind::None));
 
+        check_exec_namespaces(globals_opt.as_ref(), locals_opt.as_ref())?;
         resolve_default_exec_namespaces(_interp, &mut globals_opt, &mut locals_opt);
+        bind_dict_subclass_globals(&mut globals_opt, &mut locals_opt);
         // Inject `__builtins__` into a caller-supplied globals dict, matching
         // CPython's PyEval_EvalCode behaviour.
         if let Some(g) = &globals_opt {
             inject_builtins_into_globals(g);
         }
+        // A non-dict `locals` mapping (#3897); `globals` is always resolved
+        // alongside an explicit `locals`.
+        let mapping_locals = locals_opt
+            .as_ref()
+            .filter(|locals| locals.get_dict_rc().is_none())
+            .cloned()
+            .zip(globals_opt.clone());
 
         // Code object path (both `compile()` objects and `func.__code__`).
         if pyrust_builtins::code::is_code(source_val) {
@@ -355,7 +364,12 @@ pyrust_module! {
                 return Ok(Value::none());
             }
             let compiled = crate::interpreter::with_code_state(source_val, |cs| {
-                (Rc::clone(&cs.code), cs.mode, Rc::clone(&cs.local_index))
+                (
+                    Rc::clone(&cs.code),
+                    cs.mode,
+                    Rc::clone(&cs.local_index),
+                    cs.name_mode.clone(),
+                )
             })
             .or_else(|| {
                 pyrust_builtins::code::with_raw_code(source_val, |raw| {
@@ -364,12 +378,13 @@ pyrust_module! {
                             Rc::new(fc.clone()),
                             crate::interpreter::CodeMode::Exec,
                             Rc::new(std::collections::HashMap::new()),
+                            None,
                         )
                     })
                 })
                 .flatten()
             });
-            let (fn_code, mode, local_index) = compiled.ok_or_else(|| {
+            let (fn_code, mode, local_index, name_mode) = compiled.ok_or_else(|| {
                 PyError::named("TypeError", "exec() code object has no executable bytecode")
             })?;
 
@@ -408,6 +423,24 @@ pyrust_module! {
                 Some(slots)
             };
 
+            if let Some((mapping, globals)) = mapping_locals {
+                _interp.run_code_with_mapping_locals(
+                    fn_code,
+                    local_index,
+                    name_mode,
+                    globals,
+                    mapping,
+                    closure_slots,
+                )?;
+                return Ok(Value::none());
+            }
+            if let Some(globals) = &globals_opt {
+                _interp.setup_exec_code_annotations(
+                    name_mode.as_deref(),
+                    globals,
+                    locals_opt.as_ref(),
+                )?;
+            }
             use crate::interpreter::CodeMode;
             match mode {
                 CodeMode::Exec | CodeMode::Single => {
@@ -457,7 +490,9 @@ pyrust_module! {
             .as_value()
             .filter(|v| !matches!(v.kind(), ValueKind::None))
             .cloned();
+        check_eval_namespaces(globals_opt.as_ref(), locals_opt.as_ref())?;
         resolve_default_exec_namespaces(_interp, &mut globals_opt, &mut locals_opt);
+        bind_dict_subclass_globals(&mut globals_opt, &mut locals_opt);
         // Inject `__builtins__` into a caller-supplied globals dict, matching
         // CPython's PyEval_EvalCode behaviour.
         if let Some(g) = &globals_opt {
@@ -478,6 +513,42 @@ pyrust_module! {
                     locals_opt.as_ref(),
                 )?;
                 return Ok(Value::none());
+            }
+            // A non-dict `locals` mapping (#3897).
+            if let Some(mapping) = locals_opt
+                .as_ref()
+                .filter(|locals| locals.get_dict_rc().is_none())
+                && let Some(globals) = &globals_opt
+            {
+                let compiled = crate::interpreter::with_code_state(source_val, |cs| {
+                    (
+                        Rc::clone(&cs.code),
+                        Rc::clone(&cs.local_index),
+                        cs.name_mode.clone(),
+                    )
+                })
+                .or_else(|| {
+                    pyrust_builtins::code::with_raw_code(source_val, |raw| {
+                        raw.downcast_ref::<crate::bytecode::FnCode>().map(|fc| {
+                            (
+                                Rc::new(fc.clone()),
+                                Rc::new(std::collections::HashMap::new()),
+                                None,
+                            )
+                        })
+                    })
+                    .flatten()
+                });
+                if let Some((code, local_index, name_mode)) = compiled {
+                    return _interp.run_code_with_mapping_locals(
+                        code,
+                        local_index,
+                        name_mode,
+                        globals.clone(),
+                        mapping.clone(),
+                        None,
+                    );
+                }
             }
             if let Some(result) = crate::interpreter::with_code_state(source_val, |cs| {
                 use crate::interpreter::CodeMode;
@@ -864,11 +935,19 @@ pyrust_module! {
                 )
                 .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+                let name_mode = crate::interpreter::NameModeProgram::new(
+                    program,
+                    linenos,
+                    &compile_filename,
+                    crate::interpreter::CodeMode::Exec,
+                    compile_opts,
+                );
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,
                     crate::interpreter::CodeMode::Exec,
                     local_index,
                     extra_co_flags,
+                    Some(name_mode),
                 ))
             }
             "eval" => {
@@ -892,11 +971,19 @@ pyrust_module! {
                 )
                 .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+                let name_mode = crate::interpreter::NameModeProgram::new(
+                    program,
+                    linenos,
+                    &compile_filename,
+                    crate::interpreter::CodeMode::Eval,
+                    compile_opts,
+                );
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,
                     crate::interpreter::CodeMode::Eval,
                     local_index,
                     base_co_flags,
+                    Some(name_mode),
                 ))
             }
             "single" => {
@@ -937,11 +1024,19 @@ pyrust_module! {
                 )
                 .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
                 .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+                let name_mode = crate::interpreter::NameModeProgram::new(
+                    program,
+                    linenos,
+                    &compile_filename,
+                    crate::interpreter::CodeMode::Single,
+                    compile_opts,
+                );
                 Ok(crate::interpreter::value_code_object_with_flags(
                     code,
                     crate::interpreter::CodeMode::Single,
                     local_index,
                     extra_co_flags,
+                    Some(name_mode),
                 ))
             }
             _ => unreachable!(),
@@ -955,6 +1050,28 @@ pyrust_module! {
         #[positional_only] #[default(OptionalArg::Omitted)] object: OptValueRef,
     ) -> Result<Value> {
         let Some(target) = object.as_value() else {
+            // Module code of an explicit exec/eval: `_dir_locals` sorts
+            // `PyMapping_Keys(locals)`, the caller's locals mapping (#3897).
+            let at_script_scope = _interp
+                .vm_frame_views
+                .last()
+                .is_some_and(|view| view.kind() == crate::interpreter::FrameKind::Script);
+            let explicit_locals = at_script_scope
+                .then(|| _interp.explicit_locals_for_environment(&_interp.env))
+                .flatten();
+            if let Some(locals) = explicit_locals {
+                // A dict still holds module fast locals in registers.
+                sync_module_env_to_globals_dict(_interp);
+                let keys_method = _interp.get_attr(&locals, "keys")?;
+                let keys = _interp.call_function_expanded(keys_method, &[])?;
+                return _interp.call_function_expanded(
+                    Value::builtin_function("sorted"),
+                    &[ExpandedCallArg {
+                        name: None,
+                        value: keys,
+                    }],
+                );
+            }
             let mut names: Vec<String> = _interp
                 .env
                 .borrow()

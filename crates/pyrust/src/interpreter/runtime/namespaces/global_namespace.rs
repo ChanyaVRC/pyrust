@@ -2,6 +2,9 @@ pub(crate) struct GlobalNamespace {
     root: EnvRef,
     globals: Value,
     lookup_locals: Option<Value>,
+    /// The non-dict locals mapping a module-level `LOAD_NAME` of an explicit
+    /// exec/eval frame indexes before globals and builtins (#3897).
+    mapping_locals: Option<Value>,
     explicit: bool,
     sync_backing: bool,
 }
@@ -10,6 +13,11 @@ impl GlobalNamespace {
     #[inline]
     pub(crate) fn globals(&self) -> &Value {
         &self.globals
+    }
+
+    #[inline]
+    pub(crate) fn mapping_locals(&self) -> Option<&Value> {
+        self.mapping_locals.as_ref()
     }
 
     #[inline]
@@ -81,10 +89,23 @@ impl Interpreter {
         // (`eval("[x for _ in range(2)]", {}, {"x": 5})`, issue #3317).
         let at_explicit_script_scope =
             is_explicit && self.innermost_visible_frame_kind() == Some(FrameKind::Script);
+        let mut lookup_locals = at_explicit_script_scope.then_some(locals).flatten();
+        // A non-dict mapping is read through its own protocol by the caller,
+        // never synchronized into the root like a dict (#3897).
+        let mapping_locals = if lookup_locals
+            .as_ref()
+            .is_some_and(|locals| locals.get_dict_rc().is_none())
+        {
+            lookup_locals = None;
+            self.mapping_locals_for_name(name)
+        } else {
+            None
+        };
         let namespace = GlobalNamespace {
             root,
             globals,
-            lookup_locals: at_explicit_script_scope.then_some(locals).flatten(),
+            lookup_locals,
+            mapping_locals,
             explicit: is_explicit,
             // Explicit dicts and exposed normal globals are authoritative:
             // an alias may have changed the binding since `EnvValues` last

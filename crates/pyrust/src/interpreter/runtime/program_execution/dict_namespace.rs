@@ -1,4 +1,264 @@
+/// A `compile()` code object's parsed module-level program, retained so the
+/// code can be rebuilt in name mode the first time it runs against a non-dict
+/// `locals` mapping (issue #3897).
+///
+/// The register-mode `FnCode` keeps module names in fast-local registers that
+/// are seeded from and flushed to a dict around the run; a general mapping
+/// can neither be enumerated for seeding nor observe those deferred writes,
+/// so it needs code whose every module-level name operation reaches the
+/// namespace layer.
+pub(crate) struct NameModeProgram {
+    program: Vec<Stmt>,
+    linenos: Vec<u32>,
+    filename: String,
+    mode: crate::interpreter::CodeMode,
+    options: crate::compiler::CompileOptions,
+    compiled: std::cell::OnceCell<Rc<NameModeCode>>,
+}
+
+impl NameModeProgram {
+    pub(crate) fn new(
+        program: Vec<Stmt>,
+        linenos: Vec<u32>,
+        filename: &str,
+        mode: crate::interpreter::CodeMode,
+        options: crate::compiler::CompileOptions,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            program,
+            linenos,
+            filename: filename.to_string(),
+            mode,
+            options,
+            compiled: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// Whether the module code starts with `SETUP_ANNOTATIONS`.
+    pub(crate) fn has_module_annotations(&self) -> bool {
+        self.mode != crate::interpreter::CodeMode::Eval
+            && stmts_have_module_annotations(&self.program)
+    }
+
+    fn name_mode_code(&self) -> Result<Rc<NameModeCode>> {
+        if let Some(code) = self.compiled.get() {
+            return Ok(Rc::clone(code));
+        }
+        let code = Rc::new(NameModeCode::compile(
+            &self.program,
+            &self.linenos,
+            &self.filename,
+            self.mode,
+            self.options,
+        )?);
+        Ok(Rc::clone(self.compiled.get_or_init(|| code)))
+    }
+}
+
+/// Module-level code compiled without module fast locals: every module name
+/// load, store and delete is a `LoadGlobal` / `StoreGlobal` / `DeleteName`
+/// that the namespace layer routes through the locals mapping (#3897).
+struct NameModeCode {
+    code: Rc<crate::bytecode::FnCode>,
+    /// Module-level `global` declarations: those names bypass the mapping
+    /// (`LOAD_GLOBAL` / `STORE_GLOBAL` / `DELETE_GLOBAL`).
+    global_names: Rc<std::collections::HashSet<String>>,
+    setup_annotations: bool,
+}
+
+impl NameModeCode {
+    fn compile(
+        program: &[Stmt],
+        linenos: &[u32],
+        filename: &str,
+        mode: crate::interpreter::CodeMode,
+        options: crate::compiler::CompileOptions,
+    ) -> Result<Self> {
+        use crate::interpreter::CodeMode;
+        let no_fast_locals: Rc<HashMap<String, crate::bytecode::Reg>> = Rc::new(HashMap::new());
+        let code = match mode {
+            CodeMode::Eval => crate::compiler::compile_eval_expr_with_options(
+                program,
+                no_fast_locals,
+                linenos,
+                filename,
+                options,
+            )?,
+            CodeMode::Exec | CodeMode::Single => crate::compiler::compile_script_with_options(
+                program,
+                no_fast_locals,
+                mode == CodeMode::Single,
+                linenos,
+                filename,
+                options,
+            )?,
+        };
+        Ok(Self {
+            code: Rc::new(crate::optimizer::optimize(code)),
+            global_names: Rc::new(crate::interpreter::collect_global_names(program)),
+            setup_annotations: mode != CodeMode::Eval && stmts_have_module_annotations(program),
+        })
+    }
+}
+
 impl Interpreter {
+    /// Run module-level code against a non-dict `locals` mapping (#3897).
+    ///
+    /// The root namespace is explicit (uncached), seeded from `globals_dict`
+    /// only, and records the program's module-level `global` declarations,
+    /// so `LoadGlobal` / `StoreGlobal` / `DeleteName` of every other name
+    /// reach `mapping_locals_for_name` and index the mapping like CPython's
+    /// `LOAD_NAME` / `STORE_NAME` / `DELETE_NAME`.
+    fn run_code_in_mapping_env(
+        &mut self,
+        code: &NameModeCode,
+        globals_dict: Value,
+        mapping: Value,
+    ) -> Result<Value> {
+        let exec_env = self.build_dict_env(globals_dict.clone(), None)?;
+        exec_env.borrow_mut().global_names = Rc::clone(&code.global_names);
+        self.register_explicit_global_namespace(&exec_env, globals_dict, Some(mapping.clone()));
+        let previous_env = std::mem::replace(&mut self.env, exec_env);
+
+        let no_fast_locals: Rc<HashMap<String, crate::bytecode::Reg>> = Rc::new(HashMap::new());
+        let num_regs = code.code.num_regs as usize;
+        let mut regs: RegsBuf = smallvec![Value::unset(); num_regs];
+        let regs_ptr = unsafe { std::ptr::NonNull::new_unchecked(regs.as_mut_ptr()) };
+        let regs_len = regs.len();
+        self.vm_frame_views.push(VmFrameView::script_frame(
+            regs_ptr,
+            regs_len,
+            no_fast_locals,
+            Rc::clone(&self.env),
+        ));
+        let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
+        // `SETUP_ANNOTATIONS` is the module code's first instruction.
+        let vm_result = if code.setup_annotations {
+            self.setup_mapping_locals_annotations(&mapping)
+                .map(|()| Value::none())
+        } else {
+            Ok(Value::none())
+        }
+        .and_then(|_| {
+            self.run_script_bytecode_with_hooks(&code.code, regs_slice, CellSlice::empty())
+        });
+        self.detach_vm_frame_view();
+        record_exec_string_frame(self, &vm_result, &code.code.filename);
+        drop(regs);
+        self.env = previous_env;
+        self.finish_pop_vm_frame_view();
+        vm_result
+    }
+
+    /// `exec(code, globals, mapping)` / `eval(code, globals, mapping)` for a
+    /// code object whose `locals` is not a dict (#3897).
+    ///
+    /// A `compile()` result is rebuilt once in name mode from its retained
+    /// program. A code object without one (`func.__code__`, `code.replace()`,
+    /// `marshal`) runs as compiled: names it never assigned resolve through
+    /// the mapping, and its module fast locals are stored into the mapping
+    /// after the run.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_code_with_mapping_locals(
+        &mut self,
+        code: Rc<crate::bytecode::FnCode>,
+        local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
+        name_mode: Option<Rc<NameModeProgram>>,
+        globals_dict: Value,
+        mapping: Value,
+        closure: Option<Vec<pyrust_core::CellSlot>>,
+    ) -> Result<Value> {
+        let _int_max_str_digits_guard = IntMaxStrDigitsExecutionGuard::enter(self);
+        if closure.is_none()
+            && let Some(program) = name_mode
+        {
+            let code = program.name_mode_code()?;
+            return self.run_code_in_mapping_env(&code, globals_dict, mapping);
+        }
+
+        let mut cells_buf = CellsBuf::with_capacity(
+            code.own_cell_count as usize + closure.as_ref().map_or(0, Vec::len),
+        );
+        for _ in 0..code.own_cell_count {
+            cells_buf.push(pyrust_core::CellSlot::new_empty());
+        }
+        if let Some(free_cells) = closure {
+            cells_buf.extend(free_cells);
+        }
+        let cells_slice = CellSlice::from_slice(&cells_buf);
+        let exec_env = self.build_dict_env(globals_dict.clone(), None)?;
+        self.register_explicit_global_namespace(&exec_env, globals_dict, Some(mapping.clone()));
+        let previous_env = std::mem::replace(&mut self.env, exec_env);
+
+        let num_regs = code.num_regs as usize;
+        let mut regs: RegsBuf = smallvec![Value::unset(); num_regs];
+        let regs_ptr = unsafe { std::ptr::NonNull::new_unchecked(regs.as_mut_ptr()) };
+        let regs_len = regs.len();
+        self.vm_frame_views.push(VmFrameView::script_frame(
+            regs_ptr,
+            regs_len,
+            Rc::clone(&local_index),
+            Rc::clone(&self.env),
+        ));
+        let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
+        let vm_result = self.run_script_bytecode_with_hooks(&code, regs_slice, cells_slice);
+        self.detach_vm_frame_view();
+        record_exec_string_frame(self, &vm_result, &code.filename);
+        // Commit the fast locals in binding (register) order while the frame
+        // is still the active Script frame.
+        let mut bound: Vec<(crate::bytecode::Reg, &String)> = local_index
+            .iter()
+            .filter(|&(_, &slot)| !regs[slot as usize].is_unset())
+            .map(|(name, &slot)| (slot, name))
+            .collect();
+        bound.sort_unstable();
+        let mut flushed = Ok(());
+        if vm_result.is_ok() {
+            for (slot, name) in bound {
+                let value = regs[slot as usize].clone();
+                flushed = self.store_name_to_mapping_locals(&mapping, name, value);
+                if flushed.is_err() {
+                    break;
+                }
+            }
+        }
+        drop(regs);
+        self.env = previous_env;
+        self.finish_pop_vm_frame_view();
+        let value = vm_result?;
+        flushed.map(|()| value)
+    }
+
+    /// `SETUP_ANNOTATIONS` for exact-dict locals: create `__annotations__`
+    /// unless the mapping already binds it.
+    fn setup_dict_annotations(locals: &Value) -> Result<()> {
+        let present = locals
+            .dict_with(|dict| dict.contains_key(&StrKey("__annotations__")))
+            .unwrap_or(true);
+        if !present {
+            locals.dict_insert(
+                PyKey::str_from("__annotations__"),
+                Value::dict(PyDict::default()),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Run `SETUP_ANNOTATIONS` for an exact-dict exec of a `compile()` code
+    /// object whose module code has annotations (the register-mode code does
+    /// not carry the instruction itself).
+    pub(crate) fn setup_exec_code_annotations(
+        &self,
+        name_mode: Option<&NameModeProgram>,
+        globals_dict: &Value,
+        locals_dict: Option<&Value>,
+    ) -> Result<()> {
+        if name_mode.is_some_and(NameModeProgram::has_module_annotations) {
+            Self::setup_dict_annotations(locals_dict.unwrap_or(globals_dict))?;
+        }
+        Ok(())
+    }
+
     /// Run compiled statements in an explicit dict-based namespace.
     /// Used by `exec(code, globals_dict, locals_dict)`.
     fn exec_in_dict_env(
@@ -9,6 +269,28 @@ impl Interpreter {
         globals_dict: Value,
         locals_dict: Option<Value>,
     ) -> Result<()> {
+        if let Some(mapping) = locals_dict
+            .as_ref()
+            .filter(|locals| locals.get_dict_rc().is_none())
+        {
+            let options = crate::compiler::CompileOptions {
+                optimize: self.compile_optimize_level(),
+                allow_top_level_await: false,
+            };
+            let code = NameModeCode::compile(
+                program,
+                linenos,
+                filename,
+                crate::interpreter::CodeMode::Exec,
+                options,
+            )?;
+            return self
+                .run_code_in_mapping_env(&code, globals_dict, mapping.clone())
+                .map(|_| ());
+        }
+        if stmts_have_module_annotations(program) {
+            Self::setup_dict_annotations(locals_dict.as_ref().unwrap_or(&globals_dict))?;
+        }
         use std::collections::HashSet;
         let empty: HashSet<String> = HashSet::new();
         let global_names = crate::interpreter::collect_global_names(program);

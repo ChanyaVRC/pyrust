@@ -62,6 +62,14 @@ impl Interpreter {
             ))
         })?;
         let namespace = self.prepare_global_namespace(name);
+        // `LOAD_NAME` of exec/eval module code whose locals is not a dict
+        // (#3897): the mapping answers first. Such roots are explicit, hence
+        // never cached, so this only runs on the uncached path.
+        if let Some(mapping) = namespace.mapping_locals()
+            && let Some(value) = self.load_name_from_mapping_locals(mapping, name)?
+        {
+            return Ok(value);
+        }
         let resolution = self.resolve_global_uncached(
             name,
             comp_read_is_free(code, name),

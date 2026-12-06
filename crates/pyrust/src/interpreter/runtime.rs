@@ -12,8 +12,9 @@ mod program_execution {
     include!("runtime/program_execution.rs");
 }
 pub(crate) use program_execution::{
-    incomplete_input_error, is_incomplete_input, lex_parse_to_exc, needs_implied_dedent,
-    resolve_compile_error, resolve_compile_stage, resolve_frame_source_line, unclosed_block_error,
+    NameModeProgram, incomplete_input_error, is_incomplete_input, lex_parse_to_exc,
+    needs_implied_dedent, resolve_compile_error, resolve_compile_stage, resolve_frame_source_line,
+    unclosed_block_error,
 };
 
 mod value_protocols {
@@ -202,7 +203,7 @@ pub(crate) use builtin_methods::{
     is_builtin_class_getitem_sentinel, is_class_bound_any_callable, is_descriptor_type_method,
     is_descriptor_type_registry_name, is_object_protocol_method,
     is_unoverridden_defaultdict_getitem_class, is_unoverridden_defaultdict_setitem_class,
-    make_builtin_generic_alias, primitive_owned_object_dunder,
+    make_builtin_generic_alias, primitive_owned_object_dunder, py_mapping_check,
     try_construct_canonical_default_factory,
 };
 
