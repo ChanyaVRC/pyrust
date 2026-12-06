@@ -203,6 +203,87 @@ impl Interpreter {
             frame.regs[frame.yield_dst as usize] = sent_value;
         }
 
+        match self.run_generator_frame(frame, inject_exc, None)? {
+            GenRunExit::Yielded(value) => Ok(value),
+            GenRunExit::Returned(ret_val) => {
+                // CPython synthesises `StopIteration()` with *empty* args when a
+                // generator returns `None` (falls off the end or `return`/`return
+                // None`); only a non-None return value is passed as the single
+                // arg, so `.args` is `()` rather than `(None,)` in the common
+                // case (`.value` is `None` either way).
+                let args = if ret_val.is_none() {
+                    vec![]
+                } else {
+                    vec![ret_val]
+                };
+                Err(self.generator_completion_error(args)?)
+            }
+        }
+    }
+
+    /// Drain a generator frame to exhaustion into `items` for a native
+    /// consumer (`collect_iterable`: `list()`, `tuple()`, `sorted()`,
+    /// `set()`, `str.join()`, unpacking) in one VM entry (#3914).
+    ///
+    /// The frame runs with a [`CollectSink`](crate::interpreter::CollectSink)
+    /// installed: a plain `yield` in it appends its value to `items` and
+    /// resumes the body at once, which is what each `next()` resume would
+    /// deliver, instead of leaving the VM and re-entering it per element.
+    /// A return ends the drain without
+    /// materialising `StopIteration`, as CPython's `list_extend` treats an
+    /// exhausted `tp_iternext`. A yield the sink does not take (`yield from`,
+    /// or one after a frame-event hook was armed mid-drain) leaves the VM as
+    /// usual and the frame is entered again. While `sys.settrace`,
+    /// `sys.setprofile` or `sys.monitoring` is armed every element goes
+    /// through [`Interpreter::resume_generator`], so the hooks observe each
+    /// resume and yield.
+    pub(crate) fn resume_generator_collect(
+        &mut self,
+        frame: &mut GeneratorFrame,
+        items: &mut Vec<Value>,
+    ) -> Result<()> {
+        while !frame.done {
+            if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+                match self.resume_generator(frame) {
+                    Ok(yielded) => items.push(yielded),
+                    Err(ref error) if is_stop_iteration_error(error) => break,
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
+            // The `None` a `next()` resume sends (a fresh frame, `pc == 0`,
+            // has no yield destination yet).
+            if frame.pc != 0 {
+                frame.regs[frame.yield_dst as usize] = Value::none();
+            }
+            match self.run_generator_frame(
+                frame,
+                None,
+                Some(std::ptr::NonNull::from(&mut *items)),
+            )? {
+                GenRunExit::Yielded(yielded) => items.push(yielded),
+                GenRunExit::Returned(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a generator frame natively from `frame.pc` until it yields out of
+    /// the VM, returns, or raises, with its env, frame view, persisted
+    /// exception state, frame-event hooks, and traceback recording around the
+    /// dispatch loop. `inject_exc` is raised at the suspended yield first.
+    /// With `sink`, the frame's plain yields are collected into it without
+    /// leaving the VM ([`Interpreter::resume_generator_collect`]).
+    ///
+    /// On return the frame is marked done and its return value stashed for
+    /// `YieldFrom`; on an error it is marked done and an escaping
+    /// `StopIteration` is PEP 479-wrapped.
+    fn run_generator_frame(
+        &mut self,
+        frame: &mut GeneratorFrame,
+        inject_exc: Option<PyError>,
+        sink: Option<std::ptr::NonNull<Vec<Value>>>,
+    ) -> Result<GenRunExit> {
         // Swap the saved env in.
         let previous_env = std::mem::replace(&mut self.env, Rc::clone(&frame.function.env));
 
@@ -253,8 +334,8 @@ impl Interpreter {
         } else {
             Ok(())
         };
-        let result = match call_hook_res {
-            Ok(()) => self.run_bytecode_inner(
+        let result = match (call_hook_res, sink) {
+            (Ok(()), None) => self.run_bytecode_inner(
                 &frame.code,
                 regs_slice,
                 cells_slice,
@@ -266,7 +347,28 @@ impl Interpreter {
                 gen_active,
                 gen_exc_saved_active,
             ),
-            Err(e) => Err(e),
+            (Ok(()), Some(items)) => {
+                let mut scope = CollectSinkScope::enter(
+                    self,
+                    crate::interpreter::CollectSink {
+                        frame_regs: regs_ptr,
+                        items,
+                    },
+                );
+                scope.run_bytecode_inner(
+                    &frame.code,
+                    regs_slice,
+                    cells_slice,
+                    std::mem::take(&mut frame.iters),
+                    gen_exc_handlers,
+                    frame.pc,
+                    inject_exc,
+                    gen_handled,
+                    gen_active,
+                    gen_exc_saved_active,
+                )
+            }
+            (Err(e), _) => Err(e),
         };
         let result = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             let exit = match &result {
@@ -312,7 +414,7 @@ impl Interpreter {
                 );
                 frame.yield_dst = saved.yield_dst;
                 frame.suspended_pc = saved.suspended_pc;
-                Ok(value)
+                Ok(GenRunExit::Yielded(value))
             }
             Ok(FrameOutcome::Returned(ret_val)) => {
                 // Generator returned normally (fell off end or hit explicit `return`).
@@ -326,17 +428,7 @@ impl Interpreter {
                 if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
                     frame.release_locals();
                 }
-                // CPython synthesises `StopIteration()` with *empty* args when a
-                // generator returns `None` (falls off the end or `return`/`return
-                // None`); only a non-None return value is passed as the single
-                // arg, so `.args` is `()` rather than `(None,)` in the common
-                // case (`.value` is `None` either way).
-                let args = if ret_val.is_none() {
-                    vec![]
-                } else {
-                    vec![ret_val]
-                };
-                Err(self.generator_completion_error(args)?)
+                Ok(GenRunExit::Returned(ret_val))
             }
             Err(e) => {
                 // Propagating exception or other error.
@@ -953,5 +1045,54 @@ impl Interpreter {
             parked_catch_frames,
         });
         Ok(h)
+    }
+}
+
+/// How one native run of a generator frame ([`Interpreter::run_generator_frame`])
+/// ended, short of an error.
+enum GenRunExit {
+    /// The frame suspended at a yield that left the VM, with this value.
+    Yielded(Value),
+    /// The frame returned this value; it is now done.
+    Returned(Value),
+}
+
+/// Installs a [`CollectSink`](crate::interpreter::CollectSink) for one VM
+/// entry and restores the previous sink when dropped (#3914), whether the
+/// entry returns, raises, or unwinds from a panic, so the sink never outlives
+/// the item buffer it points at. A drain nested inside the drained body (a
+/// `list(other)` there) gets its own scope and hands the outer sink back.
+///
+/// The scope holds the interpreter's `&mut` for its lifetime and derefs to
+/// it, so the VM entry runs through the scope.
+struct CollectSinkScope<'a> {
+    interp: &'a mut Interpreter,
+    previous: Option<crate::interpreter::CollectSink>,
+}
+
+impl<'a> CollectSinkScope<'a> {
+    fn enter(interp: &'a mut Interpreter, sink: crate::interpreter::CollectSink) -> Self {
+        let previous = interp.cold.collect_sink.replace(sink);
+        Self { interp, previous }
+    }
+}
+
+impl std::ops::Deref for CollectSinkScope<'_> {
+    type Target = Interpreter;
+
+    fn deref(&self) -> &Interpreter {
+        self.interp
+    }
+}
+
+impl std::ops::DerefMut for CollectSinkScope<'_> {
+    fn deref_mut(&mut self) -> &mut Interpreter {
+        self.interp
+    }
+}
+
+impl Drop for CollectSinkScope<'_> {
+    fn drop(&mut self) {
+        self.interp.cold.collect_sink = self.previous;
     }
 }
