@@ -448,11 +448,17 @@ impl Interpreter {
                             entry.epoch,
                         );
                         if same_class && stamp_ok {
-                            match inst.attrs.get_member_slot(entry.slot_id) {
-                                Some(v) => AttrFastResult::Hit(v.clone()),
-                                // Unset slot — slow path raises AttributeError.
-                                None => AttrFastResult::Miss,
-                            }
+                            let value = match &entry.storage {
+                                crate::bytecode::SlotAttrStorage::Member(slot_id) => {
+                                    // Unset slot — slow path raises AttributeError.
+                                    inst.attrs.get_member_slot(*slot_id).cloned()
+                                }
+                                // Built-in exception native field (#3915).
+                                crate::bytecode::SlotAttrStorage::Native(slot) => {
+                                    native_slot_cache_read(&inst.attrs, slot)
+                                }
+                            };
+                            value.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
                         } else {
                             AttrFastResult::Miss
                         }
@@ -477,13 +483,17 @@ impl Interpreter {
                             Some(crate::bytecode::PolyAttrStorage::Dict(index_hint)) => code
                                 .names
                                 .get(name_idx as usize)
-                                .and_then(|n| inst.attrs.get_hinted(n, index_hint)),
+                                .and_then(|n| inst.attrs.get_hinted(n, index_hint))
+                                .cloned(),
                             Some(crate::bytecode::PolyAttrStorage::Slot(slot_id)) => {
-                                inst.attrs.get_member_slot(*slot_id)
+                                inst.attrs.get_member_slot(*slot_id).cloned()
+                            }
+                            Some(crate::bytecode::PolyAttrStorage::Native(slot)) => {
+                                native_slot_cache_read(&inst.attrs, slot)
                             }
                             None => None,
                         };
-                        value.map_or(AttrFastResult::Miss, |v| AttrFastResult::Hit(v.clone()))
+                        value.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
                     } else {
                         AttrFastResult::Miss
                     }

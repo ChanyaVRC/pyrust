@@ -20,6 +20,31 @@ fn attr_cache_receiver(
     }
 }
 
+/// Read of a cached built-in exception native slot (#3915), for a receiver
+/// whose class guards already hold.  Returns what `get_attr_instance_raw`
+/// returns for the field: the stored value, or the policy's constant default
+/// while the slot is unset.  `None` sends the read to the slow path: an unset
+/// slot without a constant default, or a deferred traceback placeholder that
+/// only the slow path may materialise.
+#[inline(always)]
+fn native_slot_cache_read(
+    attrs: &pyrust_core::InstanceAttrs,
+    slot: &crate::bytecode::NativeSlotRead,
+) -> Option<Value> {
+    use crate::bytecode::NativeSlotUnset;
+    match attrs.get_slot_hinted(&slot.key, &slot.index_hint) {
+        Some(value) if slot.may_defer_traceback && Interpreter::is_deferred_traceback(value) => {
+            None
+        }
+        Some(value) => Some(value.clone()),
+        None => match slot.unset {
+            NativeSlotUnset::Miss => None,
+            NativeSlotUnset::None => Some(Value::none()),
+            NativeSlotUnset::False => Some(Value::bool_(false)),
+        },
+    }
+}
+
 /// Non-zero identity of `obj_val`'s receiver class for the `Megamorphic`
 /// re-specialization window ([`crate::bytecode::AttrCacheEntry::tick_skip_refill`]).
 /// Every receiver that is neither an instance nor a class shares the id `1`.
@@ -143,8 +168,8 @@ fn attr_site_transition(
 #[inline(always)]
 fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, obj_val: &Value) {
     use crate::bytecode::{
-        AttrCacheEntry, NativeClassMethodCacheEntry, PropertyGetCacheEntry, SlotAttrCacheEntry,
-        TupleItemCacheEntry, is_attr_cache_site,
+        AttrCacheEntry, NativeClassMethodCacheEntry, NativeSlotRead, PropertyGetCacheEntry,
+        SlotAttrCacheEntry, SlotAttrStorage, TupleItemCacheEntry, is_attr_cache_site,
     };
     let site_pc = pc - 1;
     // While a site is deoptimized, generic lookup is authoritative. Avoid
@@ -214,9 +239,24 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                         class_ptr,
                         class_version,
                         epoch,
-                        slot_id,
+                        storage: SlotAttrStorage::Member(slot_id),
                     }))
                 }
+                ReadAttributeCachePlan::NativeSlot {
+                    key,
+                    unset,
+                    may_defer_traceback,
+                } => AttrCacheEntry::SlotAttr(Box::new(SlotAttrCacheEntry {
+                    class_ptr,
+                    class_version,
+                    epoch,
+                    storage: SlotAttrStorage::Native(NativeSlotRead {
+                        key,
+                        index_hint: std::cell::Cell::new(0),
+                        unset,
+                        may_defer_traceback,
+                    }),
+                })),
                 ReadAttributeCachePlan::Class(value) => {
                     AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &value)
                 }
