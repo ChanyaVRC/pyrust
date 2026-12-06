@@ -379,7 +379,11 @@ impl BuiltinTypeOps for NativeClassMethodDescriptorOps {
             "__name__" => Some(Value::string(metadata.name.as_str())),
             "__qualname__" => Some(Value::string(metadata.qualname.as_str())),
             "__objclass__" => metadata.owner.upgrade().map(Value::py_class),
-            "__doc__" => Some(Value::none()),
+            "__doc__" => Some(
+                crate::builtin_doc::method(metadata.owner_name.as_str(), metadata.name.as_str())
+                    .flatten()
+                    .map_or_else(Value::none, Value::string),
+            ),
             "__text_signature__" => Some(
                 crate::text_signature::method(metadata.owner_name.as_str(), metadata.name.as_str())
                     .flatten()

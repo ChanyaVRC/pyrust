@@ -157,6 +157,9 @@ pyrust_module! {
     #[native_state(PrinterState)]
     class _Printer {
         constants {
+            "__doc__" => Value::string(
+                "interactive prompt objects for printing the license text, a list of\n    contributors and the copyright notice.",
+            ),
             "MAXLINES" => Value::int(23),
         }
 
@@ -249,6 +252,12 @@ pyrust_module! {
     }
 
     class _Helper {
+        constants {
+            "__doc__" => Value::string(
+                "Define the builtin 'help'.\n\n    This is a wrapper around pydoc.help that provides a helpful message\n    when 'help' is typed at the Python interactive prompt.\n\n    Calling help() at the Python prompt starts an interactive help session.\n    Calling help(thing) prints help for the python object 'thing'.\n    ",
+            ),
+        }
+
         fn __repr__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             Ok(Value::string(
                 "Type help() for interactive help, or help(object) for help about object.",

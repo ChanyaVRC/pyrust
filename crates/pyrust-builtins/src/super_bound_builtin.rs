@@ -71,7 +71,11 @@ impl BuiltinTypeOps for SuperBoundBuiltinOps {
             // CPython's classmethod_descriptor.__module__ is None (unlike
             // top-level builtin_function_or_method which returns "builtins").
             "__module__" => Some(Value::none()),
-            "__doc__" => Some(Value::none()),
+            "__doc__" => Some(
+                crate::builtin_doc::for_key(&s.fn_name)
+                    .flatten()
+                    .map_or_else(Value::none, Value::string),
+            ),
             _ => None,
         }
     }

@@ -213,6 +213,11 @@ impl BuiltinTypeOps for GetsetDescriptorOps {
             "__doc__" if descriptor.owner.is_some() => {
                 Some(descriptor.doc.map_or_else(Value::none, Value::string))
             }
+            "__doc__" => Some(
+                crate::builtin_doc::method(descriptor.class_name, descriptor.attr_name)
+                    .flatten()
+                    .map_or_else(Value::none, Value::string),
+            ),
             "__qualname__" => Some(Value::string(format!(
                 "{}.{}",
                 descriptor.class_name, descriptor.attr_name
