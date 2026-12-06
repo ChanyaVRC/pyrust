@@ -160,9 +160,14 @@ impl Interpreter {
                     if let [source] = map_iter.sources.as_slice() {
                         match advance_plain_source(source) {
                             PlainStep::Item(item) => {
-                                let func = map_iter.func.clone();
+                                let direct = self.map_direct_fast(map_iter.fast);
+                                let func = if direct.is_some() {
+                                    Value::none()
+                                } else {
+                                    map_iter.func.clone()
+                                };
                                 drop(borrowed);
-                                return self.call_map_func_one(func, item);
+                                return self.call_map_func_one(direct, func, item);
                             }
                             PlainStep::Stop => {
                                 map_iter.done = true;

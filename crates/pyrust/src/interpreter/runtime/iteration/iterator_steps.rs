@@ -367,22 +367,36 @@ impl Interpreter {
         }
     }
 
+    /// The cached one-argument fast entry of a `map` cursor, unless profiling
+    /// requires the generic call path (checked per element).
+    #[inline(always)]
+    pub(crate) fn map_direct_fast(
+        &self,
+        fast: Option<crate::builtin_registry::BuiltinFastDispatchFn>,
+    ) -> Option<crate::builtin_registry::BuiltinFastDispatchFn> {
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_PROFILE == 0 {
+            fast
+        } else {
+            None
+        }
+    }
+
     /// Call a `map` function with the single element taken from a plain
     /// single-source cursor.
     ///
-    /// A plain registry builtin (`map(abs, xs)`) with a typed positional fast
-    /// entry accepting one argument skips the generic callable classification
-    /// and `[ExpandedCallArg]` staging; dotted names (`object.*`, protocol
-    /// dunders) and profiling keep the full path.
+    /// A plain registry builtin (`map(abs, xs)`) whose typed positional fast
+    /// entry was cached on the `MapIter` (`direct`, see [`MapIter::new`] and
+    /// [`Interpreter::map_direct_fast`]) skips the generic callable
+    /// classification and `[ExpandedCallArg]` staging; everything else keeps
+    /// the full path.
     #[inline]
-    pub(crate) fn call_map_func_one(&mut self, func: Value, item: Value) -> Result<Value> {
-        if let ValueKind::BuiltinFunction(name) = func.kind()
-            && !name.contains('.')
-            && self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_PROFILE == 0
-            && let Some(reg) = crate::builtin_registry::lookup_registration(name)
-            && let Some(fast) = reg.fast
-            && (reg.min_arity..=reg.max_arity).contains(&1)
-        {
+    pub(crate) fn call_map_func_one(
+        &mut self,
+        direct: Option<crate::builtin_registry::BuiltinFastDispatchFn>,
+        func: Value,
+        item: Value,
+    ) -> Result<Value> {
+        if let Some(fast) = direct {
             return fast(self, std::slice::from_ref(&item));
         }
         let arg = [ExpandedCallArg {
@@ -423,9 +437,14 @@ impl Interpreter {
             if let [source] = s.sources.as_slice() {
                 match advance_plain_source(source) {
                     PlainStep::Item(item) => {
-                        let func = s.func.clone();
+                        let direct = self.map_direct_fast(s.fast);
+                        let func = if direct.is_some() {
+                            Value::none()
+                        } else {
+                            s.func.clone()
+                        };
                         drop(borrow);
-                        return Ok(Some(self.call_map_func_one(func, item)?));
+                        return Ok(Some(self.call_map_func_one(direct, func, item)?));
                     }
                     PlainStep::Stop => {
                         drop(borrow);

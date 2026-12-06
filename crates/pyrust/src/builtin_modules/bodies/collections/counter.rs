@@ -235,11 +235,10 @@ fn counter_elements(
     let items_iter = crate::interpreter::make_iterator(interp, &items_view)?;
     let mut sources = IterSrcBuf::new();
     sources.push(items_iter);
-    let repeaters = Value::generator(Box::new(MapIter {
-        func: Value::builtin_function("collections._counter_repeat_entry"),
+    let repeaters = Value::generator(Box::new(MapIter::new(
+        Value::builtin_function("collections._counter_repeat_entry"),
         sources,
-        done: false,
-    }));
+    )));
     Ok(native_iterators::elements(chain_class, repeaters))
 }
 
