@@ -463,6 +463,7 @@ macro_rules! pyrust_builtin_modules {
                     return concurrent_futures::post_load_init(interp, module);
                 }
                 "venv" => return venv::post_load_init(interp, module),
+                "webbrowser" => return webbrowser::post_load_init(interp, module),
                 #[cfg(unix)]
                 "curses" => return curses::post_load_init(interp, module),
                 #[cfg(unix)]
