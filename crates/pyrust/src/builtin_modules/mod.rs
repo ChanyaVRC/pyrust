@@ -381,6 +381,7 @@ macro_rules! pyrust_builtin_modules {
                     return wsgiref_simple_server::post_load_init(interp, module);
                 }
                 "wsgiref.types" => return wsgiref_types::post_load_init(interp, module),
+                "xmlrpc.client" => return xmlrpc_client::post_load_init(interp, module),
                 "xmlrpc.server" => return xmlrpc_server::post_load_init(interp, module),
                 "ssl" => return ssl::post_load_init(interp, module),
                 "_ssl" => return _ssl::post_load_init(interp, module),
