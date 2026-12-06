@@ -19,33 +19,72 @@ use crate::builtin_modules::ssl_engine::{
     self, CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED, MemoryBioInner, MemoryBioState,
     OPENSSL_VERSION_NUMBER_VAL, OPENSSL_VERSION_STR, PROTOCOL_TLS, PROTOCOL_TLS_CLIENT,
     PROTOCOL_TLS_SERVER, PROTOCOL_TLSV1, PROTOCOL_TLSV1_1, PROTOCOL_TLSV1_2,
-    PURPOSE_CLIENT_AUTH_OID, PURPOSE_SERVER_AUTH_NID, PURPOSE_SERVER_AUTH_OID, SSL_ERROR_EOF,
-    SSL_ERROR_INVALID_ERROR_CODE, SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_CONNECT,
-    SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN,
+    PURPOSE_CLIENT_AUTH_OID, PURPOSE_SERVER_AUTH_NID, PURPOSE_SERVER_AUTH_OID, SSL_ERROR_SSL,
     SslContextState, TLS_VERSION_MAXIMUM_SUPPORTED, TLS_VERSION_MINIMUM_SUPPORTED,
     TLS_VERSION_SSLV3, TLS_VERSION_TLSV1, TLS_VERSION_TLSV1_1, TLS_VERSION_TLSV1_2,
     TLS_VERSION_TLSV1_3,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
-    FromValue, OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyPath, PyStr, PyValue,
-    PyValueRef,
+    FromValue, OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyNumber, PyPath, PyStr,
+    PyValue, PyValueRef,
 };
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
 use crate::value::{InstanceAttrs, PyDict, PyInstance, PyKey, PyModule, Value, ValueKind};
 
-// ── Struct-sequences, IntEnums, and IntFlags ─────────────────────────────────
+// ── Constants local to ssl / _ssl (issue #3905) ──────────────────────────────
 
-crate::pyrust_struct_seq! {
-    pub(crate) DefaultVerifyPaths in "ssl" {
-        fields: [
-            cafile,
-            capath,
-            openssl_cafile_env,
-            openssl_cafile,
-            openssl_capath_env,
-            openssl_capath,
-        ],
+const OP_ENABLE_KTLS: i64 = 0x0000_0008;
+const PURPOSE_SERVER_AUTH_SHORTNAME: &str = "serverAuth";
+const PURPOSE_SERVER_AUTH_LONGNAME: &str = "TLS Web Server Authentication";
+const PURPOSE_CLIENT_AUTH_SHORTNAME: &str = "clientAuth";
+const PURPOSE_CLIENT_AUTH_LONGNAME: &str = "TLS Web Client Authentication";
+
+// ── IntEnums and IntFlags ────────────────────────────────────────────────────
+
+crate::pyrust_int_enum! {
+    pub(crate) AlertDescription in "ssl" {
+        ALERT_DESCRIPTION_CLOSE_NOTIFY = 0,
+        ALERT_DESCRIPTION_UNEXPECTED_MESSAGE = 10,
+        ALERT_DESCRIPTION_BAD_RECORD_MAC = 20,
+        ALERT_DESCRIPTION_RECORD_OVERFLOW = 22,
+        ALERT_DESCRIPTION_DECOMPRESSION_FAILURE = 30,
+        ALERT_DESCRIPTION_HANDSHAKE_FAILURE = 40,
+        ALERT_DESCRIPTION_BAD_CERTIFICATE = 42,
+        ALERT_DESCRIPTION_UNSUPPORTED_CERTIFICATE = 43,
+        ALERT_DESCRIPTION_CERTIFICATE_REVOKED = 44,
+        ALERT_DESCRIPTION_CERTIFICATE_EXPIRED = 45,
+        ALERT_DESCRIPTION_CERTIFICATE_UNKNOWN = 46,
+        ALERT_DESCRIPTION_ILLEGAL_PARAMETER = 47,
+        ALERT_DESCRIPTION_UNKNOWN_CA = 48,
+        ALERT_DESCRIPTION_ACCESS_DENIED = 49,
+        ALERT_DESCRIPTION_DECODE_ERROR = 50,
+        ALERT_DESCRIPTION_DECRYPT_ERROR = 51,
+        ALERT_DESCRIPTION_PROTOCOL_VERSION = 70,
+        ALERT_DESCRIPTION_INSUFFICIENT_SECURITY = 71,
+        ALERT_DESCRIPTION_INTERNAL_ERROR = 80,
+        ALERT_DESCRIPTION_USER_CANCELLED = 90,
+        ALERT_DESCRIPTION_NO_RENEGOTIATION = 100,
+        ALERT_DESCRIPTION_UNSUPPORTED_EXTENSION = 110,
+        ALERT_DESCRIPTION_CERTIFICATE_UNOBTAINABLE = 111,
+        ALERT_DESCRIPTION_UNRECOGNIZED_NAME = 112,
+        ALERT_DESCRIPTION_BAD_CERTIFICATE_STATUS_RESPONSE = 113,
+        ALERT_DESCRIPTION_BAD_CERTIFICATE_HASH_VALUE = 114,
+        ALERT_DESCRIPTION_UNKNOWN_PSK_IDENTITY = 115,
+    }
+}
+
+crate::pyrust_int_enum! {
+    pub(crate) SSLErrorNumber in "ssl" {
+        SSL_ERROR_SSL = crate::builtin_modules::ssl_engine::SSL_ERROR_SSL,
+        SSL_ERROR_WANT_READ = crate::builtin_modules::ssl_engine::SSL_ERROR_WANT_READ,
+        SSL_ERROR_WANT_WRITE = crate::builtin_modules::ssl_engine::SSL_ERROR_WANT_WRITE,
+        SSL_ERROR_WANT_X509_LOOKUP = crate::builtin_modules::ssl_engine::SSL_ERROR_WANT_X509_LOOKUP,
+        SSL_ERROR_SYSCALL = crate::builtin_modules::ssl_engine::SSL_ERROR_SYSCALL,
+        SSL_ERROR_ZERO_RETURN = crate::builtin_modules::ssl_engine::SSL_ERROR_ZERO_RETURN,
+        SSL_ERROR_WANT_CONNECT = crate::builtin_modules::ssl_engine::SSL_ERROR_WANT_CONNECT,
+        SSL_ERROR_EOF = crate::builtin_modules::ssl_engine::SSL_ERROR_EOF,
+        SSL_ERROR_INVALID_ERROR_CODE = crate::builtin_modules::ssl_engine::SSL_ERROR_INVALID_ERROR_CODE,
     }
 }
 
@@ -99,6 +138,7 @@ crate::pyrust_int_flag! {
         OP_ENABLE_MIDDLEBOX_COMPAT = crate::builtin_modules::ssl_engine::OP_ENABLE_MIDDLEBOX_COMPAT,
         OP_IGNORE_UNEXPECTED_EOF = crate::builtin_modules::ssl_engine::OP_IGNORE_UNEXPECTED_EOF,
         OP_LEGACY_SERVER_CONNECT = crate::builtin_modules::ssl_engine::OP_LEGACY_SERVER_CONNECT,
+        OP_ENABLE_KTLS = super::OP_ENABLE_KTLS,
     }
 }
 
@@ -114,14 +154,15 @@ crate::pyrust_int_flag! {
     }
 }
 
-crate::pyrust_int_enum! {
-    pub(crate) Purpose in "ssl" {
-        SERVER_AUTH = crate::builtin_modules::ssl_engine::PURPOSE_SERVER_AUTH_NID,
-        CLIENT_AUTH = crate::builtin_modules::ssl_engine::PURPOSE_CLIENT_AUTH_NID,
-    }
-}
+// ── Native state types for SSLSession, SSLObject & SSLSocket ─────────────────
 
-// ── Native state types for SSLObject & SSLSocket ─────────────────────────────
+struct SslSessionState {
+    id: Vec<u8>,
+    time: i64,
+    timeout: i64,
+    ticket_lifetime_hint: i64,
+    has_ticket: bool,
+}
 
 struct SslObjectState {
     conn: Connection,
@@ -188,8 +229,490 @@ fn check_purpose_arg(interp: &mut Interpreter, val: &Value) -> Result<i64> {
             ),
         ));
     }
-    let idx = PyIndex::try_from_value_with_interp(interp, val, "purpose", "purpose")?;
+    let nid_val = interp.get_attr(val, "nid")?;
+    let idx = PyIndex::try_from_value_with_interp(interp, &nid_val, "purpose", "purpose")?;
     idx.expect_i64("purpose", "purpose")
+}
+
+fn lookup_asn1_txt(
+    string: &str,
+    allow_name: bool,
+) -> Result<(i64, &'static str, &'static str, &'static str)> {
+    match string {
+        PURPOSE_SERVER_AUTH_OID => Ok((
+            PURPOSE_SERVER_AUTH_NID,
+            PURPOSE_SERVER_AUTH_SHORTNAME,
+            PURPOSE_SERVER_AUTH_LONGNAME,
+            PURPOSE_SERVER_AUTH_OID,
+        )),
+        PURPOSE_CLIENT_AUTH_OID => Ok((
+            ssl_engine::PURPOSE_CLIENT_AUTH_NID,
+            PURPOSE_CLIENT_AUTH_SHORTNAME,
+            PURPOSE_CLIENT_AUTH_LONGNAME,
+            PURPOSE_CLIENT_AUTH_OID,
+        )),
+        PURPOSE_SERVER_AUTH_SHORTNAME | PURPOSE_SERVER_AUTH_LONGNAME if allow_name => Ok((
+            PURPOSE_SERVER_AUTH_NID,
+            PURPOSE_SERVER_AUTH_SHORTNAME,
+            PURPOSE_SERVER_AUTH_LONGNAME,
+            PURPOSE_SERVER_AUTH_OID,
+        )),
+        PURPOSE_CLIENT_AUTH_SHORTNAME | PURPOSE_CLIENT_AUTH_LONGNAME if allow_name => Ok((
+            ssl_engine::PURPOSE_CLIENT_AUTH_NID,
+            PURPOSE_CLIENT_AUTH_SHORTNAME,
+            PURPOSE_CLIENT_AUTH_LONGNAME,
+            PURPOSE_CLIENT_AUTH_OID,
+        )),
+        other => Err(PyError::named(
+            "ValueError",
+            format!("unknown object '{other}'"),
+        )),
+    }
+}
+
+fn lookup_asn1_nid(nid: i64) -> Result<(i64, &'static str, &'static str, &'static str)> {
+    if nid == PURPOSE_SERVER_AUTH_NID {
+        Ok((
+            PURPOSE_SERVER_AUTH_NID,
+            PURPOSE_SERVER_AUTH_SHORTNAME,
+            PURPOSE_SERVER_AUTH_LONGNAME,
+            PURPOSE_SERVER_AUTH_OID,
+        ))
+    } else if nid == ssl_engine::PURPOSE_CLIENT_AUTH_NID {
+        Ok((
+            ssl_engine::PURPOSE_CLIENT_AUTH_NID,
+            PURPOSE_CLIENT_AUTH_SHORTNAME,
+            PURPOSE_CLIENT_AUTH_LONGNAME,
+            PURPOSE_CLIENT_AUTH_OID,
+        ))
+    } else {
+        Err(PyError::named("ValueError", format!("unknown NID {nid}")))
+    }
+}
+
+fn make_asn1_tuple(
+    interp: &mut Interpreter,
+    cls: Value,
+    nid: i64,
+    shortname: &str,
+    longname: &str,
+    oid: &str,
+) -> Result<Value> {
+    let tuple_cls = Value::py_class(
+        crate::interpreter::primitive_class_by_name("tuple")
+            .ok_or_else(|| PyError::runtime("tuple class not available".to_string()))?,
+    );
+    let tuple_new = interp.get_attr(&tuple_cls, "__new__")?;
+    let items = Value::tuple(vec![
+        Value::int(nid),
+        Value::string(shortname),
+        Value::string(longname),
+        Value::string(oid),
+    ]);
+    call_pos(interp, tuple_new, &[cls, items])
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse OpenSSL/ASN.1 certificate time string (`"%b %d %H:%M:%S %Y GMT"`) into
+/// integer UTC epoch seconds matching CPython 3.12's `ssl.cert_time_to_seconds`.
+fn parse_cert_time_to_seconds(cert_time: &str) -> Result<i64> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let bad_full = || {
+        PyError::named(
+            "ValueError",
+            format!(
+                "time data {} does not match format \"%b %d %H:%M:%S %Y GMT\"",
+                Value::string(cert_time).repr_raw()
+            ),
+        )
+    };
+    let bytes = cert_time.as_bytes();
+    if bytes.len() < 3 || !cert_time.is_char_boundary(3) {
+        return Err(bad_full());
+    }
+    let mon_lower = cert_time[..3].to_ascii_lowercase();
+    let Some(mon_idx) = MONTHS.iter().position(|&m| m == mon_lower) else {
+        return Err(bad_full());
+    };
+    let month = (mon_idx as i64) + 1;
+    let rest = &cert_time[3..];
+    let bad_rest = || {
+        PyError::named(
+            "ValueError",
+            format!(
+                "time data {} does not match format ' %d %H:%M:%S %Y GMT'",
+                Value::string(rest).repr_raw()
+            ),
+        )
+    };
+
+    let rb = rest.as_bytes();
+    let mut i = 0usize;
+
+    let skip_ws = |pos: &mut usize| -> bool {
+        let start = *pos;
+        while *pos < rb.len() && rb[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        *pos > start
+    };
+
+    let parse_digits = |pos: &mut usize, min_len: usize, max_len: usize| -> Option<i64> {
+        let start = *pos;
+        let mut val: i64 = 0;
+        while *pos < rb.len() && (*pos - start) < max_len && rb[*pos].is_ascii_digit() {
+            val = val * 10 + i64::from(rb[*pos] - b'0');
+            *pos += 1;
+        }
+        let count = *pos - start;
+        if count >= min_len { Some(val) } else { None }
+    };
+
+    if !skip_ws(&mut i) {
+        return Err(bad_rest());
+    }
+    let day = parse_digits(&mut i, 1, 2).ok_or_else(bad_rest)?;
+    if !(1..=31).contains(&day) {
+        return Err(bad_rest());
+    }
+    if !skip_ws(&mut i) {
+        return Err(bad_rest());
+    }
+    let hour = parse_digits(&mut i, 1, 2).ok_or_else(bad_rest)?;
+    if !(0..=23).contains(&hour) {
+        return Err(bad_rest());
+    }
+    if i >= rb.len() || rb[i] != b':' {
+        return Err(bad_rest());
+    }
+    i += 1;
+    let minute = parse_digits(&mut i, 1, 2).ok_or_else(bad_rest)?;
+    if !(0..=59).contains(&minute) {
+        return Err(bad_rest());
+    }
+    if i >= rb.len() || rb[i] != b':' {
+        return Err(bad_rest());
+    }
+    i += 1;
+    let second = parse_digits(&mut i, 1, 2).ok_or_else(bad_rest)?;
+    if !(0..=61).contains(&second) {
+        return Err(bad_rest());
+    }
+    if !skip_ws(&mut i) {
+        return Err(bad_rest());
+    }
+    let year = parse_digits(&mut i, 4, 4).ok_or_else(bad_rest)?;
+    if year < 1 {
+        return Err(bad_rest());
+    }
+    if !skip_ws(&mut i) {
+        return Err(bad_rest());
+    }
+    if i + 3 > rb.len() || !rb[i..i + 3].eq_ignore_ascii_case(b"gmt") {
+        return Err(bad_rest());
+    }
+    i += 3;
+    if i != rb.len() {
+        return Err(PyError::named(
+            "ValueError",
+            format!("unconverted data remains: {}", &rest[i..]),
+        ));
+    }
+
+    // Match CPython's `calendar.timegm((year, month, day, hour, minute, second))`,
+    // which computes `date(year, month, 1).toordinal() - EPOCH + (day - 1)`.
+    let days = days_from_civil(year, month, 1) + (day - 1);
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+#[cfg(windows)]
+mod win_cert_store {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::GetLastError;
+
+    use crate::error::{PyError, Result};
+    use crate::value::{PyKey, PySet, Value};
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
+
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10 as *const c_void;
+    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2 << 16;
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *const c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CrlContext {
+        dw_cert_encoding_type: u32,
+        pb_crl_encoded: *const u8,
+        cb_crl_encoded: u32,
+        p_crl_info: *const c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CtlUsage {
+        c_usage_identifier: u32,
+        rgpsz_usage_identifier: *const *const c_char,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
+        fn CertEnumCRLsInStore(
+            h_cert_store: *mut c_void,
+            p_prev_crl_context: *const CrlContext,
+        ) -> *const CrlContext;
+        fn CertFreeCRLContext(p_crl_context: *const CrlContext) -> i32;
+        fn CertGetEnhancedKeyUsage(
+            p_cert_context: *const CertContext,
+            dw_flags: u32,
+            p_usage: *mut c_void,
+            pcb_usage: *mut u32,
+        ) -> i32;
+    }
+
+    struct CertStoreGuard(*mut c_void);
+
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid non-null HCERTSTORE opened by `CertOpenStore`.
+                unsafe {
+                    CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    fn encoding_type_value(encoding: u32) -> Value {
+        if encoding == X509_ASN_ENCODING {
+            Value::string("x509_asn")
+        } else if encoding == PKCS_7_ASN_ENCODING {
+            Value::string("pkcs_7_asn")
+        } else {
+            Value::int(i64::from(encoding))
+        }
+    }
+
+    fn open_system_store_with_flags(store_name: &str, flags: u32) -> Result<CertStoreGuard> {
+        if store_name.contains('\0') {
+            return Err(PyError::named("ValueError", "embedded null character"));
+        }
+        let mut wide: Vec<u16> = store_name.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 store name; flags open
+        // the requested system store read-only without mutating the registry.
+        let handle =
+            unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, wide.as_ptr().cast()) };
+        if handle.is_null() {
+            // SAFETY: `GetLastError` is thread-local and always safe to call.
+            let err = unsafe { GetLastError() };
+            return Err(PyError::named(
+                "OSError",
+                format!("[WinError {err}] Failed to open certificate store '{store_name}'"),
+            ));
+        }
+        Ok(CertStoreGuard(handle))
+    }
+
+    fn open_system_stores(store_name: &str) -> Result<Vec<CertStoreGuard>> {
+        let cu = open_system_store_with_flags(
+            store_name,
+            CERT_STORE_READONLY_FLAG | CERT_SYSTEM_STORE_CURRENT_USER,
+        )?;
+        let mut stores = vec![cu];
+        if let Ok(lm) = open_system_store_with_flags(
+            store_name,
+            CERT_STORE_READONLY_FLAG
+                | CERT_STORE_OPEN_EXISTING_FLAG
+                | CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        ) {
+            stores.push(lm);
+        }
+        Ok(stores)
+    }
+
+    fn parse_cert_eku(p_cert_ctx: *const CertContext) -> Result<Value> {
+        let mut cb_usage: u32 = 0;
+        // SAFETY: `p_cert_ctx` is a valid pointer returned by `CertEnumCertificatesInStore`.
+        let ok = unsafe { CertGetEnhancedKeyUsage(p_cert_ctx, 0, ptr::null_mut(), &mut cb_usage) };
+        if ok == 0 {
+            // SAFETY: `GetLastError` is thread-local and always safe to call.
+            let err = unsafe { GetLastError() };
+            if err == CRYPT_E_NOT_FOUND {
+                return Ok(Value::bool_(true));
+            }
+            return Err(PyError::named(
+                "OSError",
+                format!("[WinError {err}] CertGetEnhancedKeyUsage failed"),
+            ));
+        }
+        if cb_usage == 0 {
+            return Ok(Value::bool_(true));
+        }
+
+        let words = (cb_usage as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf: Vec<usize> = vec![0; words.max(2)];
+        // SAFETY: `buf` is properly aligned and has at least `cb_usage` bytes capacity.
+        let ok = unsafe {
+            CertGetEnhancedKeyUsage(p_cert_ctx, 0, buf.as_mut_ptr().cast(), &mut cb_usage)
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` is thread-local and always safe to call.
+            let err = unsafe { GetLastError() };
+            if err == CRYPT_E_NOT_FOUND {
+                return Ok(Value::bool_(true));
+            }
+            return Err(PyError::named(
+                "OSError",
+                format!("[WinError {err}] CertGetEnhancedKeyUsage failed"),
+            ));
+        }
+
+        // SAFETY: `CertGetEnhancedKeyUsage` writes a valid `CTL_USAGE` struct at the start of `buf`.
+        let usage = unsafe { &*buf.as_ptr().cast::<CtlUsage>() };
+        if usage.c_usage_identifier == 0 {
+            // SAFETY: `GetLastError` distinguishes "no EKU / all purposes" (`CRYPT_E_NOT_FOUND`)
+            // from "explicitly empty EKU / no purposes" (`ERROR_SUCCESS`).
+            let err = unsafe { GetLastError() };
+            if err == CRYPT_E_NOT_FOUND {
+                return Ok(Value::bool_(true));
+            }
+            return Ok(pyrust_builtins::frozenset::frozenset(PySet::default()));
+        }
+
+        let mut set = PySet::default();
+        for idx in 0..(usage.c_usage_identifier as usize) {
+            // SAFETY: `rgpsz_usage_identifier` points to `c_usage_identifier` NUL-terminated ASCII OID strings.
+            let oid_ptr = unsafe { *usage.rgpsz_usage_identifier.add(idx) };
+            if !oid_ptr.is_null() {
+                // SAFETY: `oid_ptr` is a valid NUL-terminated C string inside `buf`.
+                let oid = unsafe { CStr::from_ptr(oid_ptr) }.to_string_lossy();
+                set.insert(PyKey::str_from(oid.as_ref()));
+            }
+        }
+        Ok(pyrust_builtins::frozenset::frozenset(set))
+    }
+
+    pub(super) fn enum_certificates(store_name: &str) -> Result<Value> {
+        let stores = open_system_stores(store_name)?;
+        let mut results = Vec::new();
+        let mut seen = std::collections::HashSet::<(Vec<u8>, u32)>::new();
+        for store in &stores {
+            let mut p_ctx: *const CertContext = ptr::null();
+            loop {
+                // SAFETY: `store.0` is a valid open store and `p_ctx` is either null or the previous context.
+                p_ctx = unsafe { CertEnumCertificatesInStore(store.0, p_ctx) };
+                if p_ctx.is_null() {
+                    break;
+                }
+                // SAFETY: `p_ctx` is non-null and valid until the next `CertEnumCertificatesInStore` or free call.
+                let (der_bytes, encoding) = unsafe {
+                    let ctx = &*p_ctx;
+                    let slice = if ctx.pb_cert_encoded.is_null() || ctx.cb_cert_encoded == 0 {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(
+                            ctx.pb_cert_encoded,
+                            ctx.cb_cert_encoded as usize,
+                        )
+                    };
+                    (slice.to_vec(), ctx.dw_cert_encoding_type)
+                };
+                if !seen.insert((der_bytes.clone(), encoding)) {
+                    continue;
+                }
+                let trust = match parse_cert_eku(p_ctx) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // SAFETY: Exiting the enumeration loop early requires freeing `p_ctx`.
+                        unsafe {
+                            CertFreeCertificateContext(p_ctx);
+                        }
+                        return Err(e);
+                    }
+                };
+                results.push(Value::tuple(vec![
+                    Value::bytes(der_bytes),
+                    encoding_type_value(encoding),
+                    trust,
+                ]));
+            }
+        }
+        Ok(Value::list(results))
+    }
+
+    pub(super) fn enum_crls(store_name: &str) -> Result<Value> {
+        let stores = open_system_stores(store_name)?;
+        let mut results = Vec::new();
+        let mut seen = std::collections::HashSet::<(Vec<u8>, u32)>::new();
+        for store in &stores {
+            let mut p_ctx: *const CrlContext = ptr::null();
+            loop {
+                // SAFETY: `store.0` is a valid open store and `p_ctx` is either null or the previous CRL context.
+                p_ctx = unsafe { CertEnumCRLsInStore(store.0, p_ctx) };
+                if p_ctx.is_null() {
+                    break;
+                }
+                // SAFETY: `p_ctx` is non-null and valid until the next `CertEnumCRLsInStore` call.
+                let (der_bytes, encoding) = unsafe {
+                    let ctx = &*p_ctx;
+                    let slice = if ctx.pb_crl_encoded.is_null() || ctx.cb_crl_encoded == 0 {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(ctx.pb_crl_encoded, ctx.cb_crl_encoded as usize)
+                    };
+                    (slice.to_vec(), ctx.dw_cert_encoding_type)
+                };
+                if !seen.insert((der_bytes.clone(), encoding)) {
+                    continue;
+                }
+                results.push(Value::tuple(vec![
+                    Value::bytes(der_bytes),
+                    encoding_type_value(encoding),
+                ]));
+            }
+        }
+        let _ = CertFreeCRLContext;
+        Ok(Value::list(results))
+    }
 }
 
 fn parse_optional_hostname(val: OptValueRef<'_>) -> Result<Option<String>> {
@@ -487,7 +1010,7 @@ fn ssl_socket_write_impl(interp: &mut Interpreter, self_val: &Value, data: &[u8]
     })
 }
 
-fn get_default_verify_paths_impl() -> Value {
+fn get_default_verify_paths_impl(interp: &mut Interpreter) -> Result<Value> {
     let cafile_env = "SSL_CERT_FILE";
     let capath_env = "SSL_CERT_DIR";
 
@@ -519,14 +1042,19 @@ fn get_default_verify_paths_impl() -> Value {
         Value::none()
     };
 
-    DefaultVerifyPaths::make([
-        cafile_val,
-        capath_val,
-        Value::string(cafile_env),
-        Value::string(default_cafile),
-        Value::string(capath_env),
-        Value::string(default_capath),
-    ])
+    let dvp_cls = ssl_mod_attr(interp, "DefaultVerifyPaths")?;
+    call_pos(
+        interp,
+        dvp_cls,
+        &[
+            cafile_val,
+            capath_val,
+            Value::string(cafile_env),
+            Value::string(default_cafile),
+            Value::string(capath_env),
+            Value::string(default_capath),
+        ],
+    )
 }
 
 // ── Native post-load initialization ──────────────────────────────────────────
@@ -538,30 +1066,149 @@ pub(crate) fn post_load_init(
     let mod_val = Value::py_module(Rc::clone(module));
 
     // Install genuine Python IntEnum / IntFlag subclasses and global constants.
+    AlertDescription::install_with_globals(interp, &mod_val)?;
+    SSLErrorNumber::install_with_globals(interp, &mod_val)?;
     VerifyMode::install_with_globals(interp, &mod_val)?;
     TLSVersion::install(interp, &mod_val)?;
     _SSLMethod::install_with_globals(interp, &mod_val)?;
     Options::install_with_globals(interp, &mod_val)?;
     VerifyFlags::install_with_globals(interp, &mod_val)?;
-    let purpose_cls = Purpose::install(interp, &mod_val)?;
 
-    // Attach `.oid` attributes to Purpose.SERVER_AUTH and Purpose.CLIENT_AUTH.
-    if let Ok(sa) = interp.get_attr(&purpose_cls, "SERVER_AUTH") {
-        let _ = interp.assign_attr(sa, "oid", Value::string(PURPOSE_SERVER_AUTH_OID));
-    }
-    if let Ok(ca) = interp.get_attr(&purpose_cls, "CLIENT_AUTH") {
-        let _ = interp.assign_attr(ca, "oid", Value::string(PURPOSE_CLIENT_AUTH_OID));
+    // Alias `CertificateError` to `SSLCertVerificationError` (CPython 3.12 parity).
+    let cve_opt = module
+        .borrow()
+        .attrs
+        .get("SSLCertVerificationError")
+        .cloned();
+    if let Some(cve) = cve_opt {
+        module
+            .borrow_mut()
+            .insert_attr("CertificateError".to_string(), cve);
     }
 
-    // Wire `SSLSocket` to inherit from `socket.socket`.
-    let ssl_sock_opt = module.borrow().attrs.get("SSLSocket").cloned();
-    if let Ok(sock_mod) = interp.load_module("socket")
-        && let Ok(sock_cls) = interp.get_attr(&sock_mod, "socket")
-        && let Some(ssl_sock_cls) = ssl_sock_opt
-        && let (ValueKind::PyClass(ss_rc), ValueKind::PyClass(base_rc)) =
-            (ssl_sock_cls.kind(), sock_cls.kind())
+    // Mark `SSLSession` as non-subclassable (`_ssl.SSLSession`), matching CPython 3.12.
+    let sess_cls_opt = module.borrow().attrs.get("SSLSession").cloned();
+    if let Some(sess_cls) = sess_cls_opt
+        && let ValueKind::PyClass(sess_rc) = sess_cls.kind()
     {
-        crate::builtin_modules::macros::link_class_bases(ss_rc, vec![Rc::clone(base_rc)]);
+        let mut borrowed = sess_rc.borrow_mut();
+        borrowed.non_subclassable_name = Some("_ssl.SSLSession");
+        borrowed.error_name = Some("_ssl.SSLSession");
+    }
+
+    // Build `DefaultVerifyPaths` as a genuine `collections.namedtuple` (CPython 3.12).
+    let collections_mod = interp.load_module("collections")?;
+    let namedtuple_fn = interp.get_attr(&collections_mod, "namedtuple")?;
+    let dvp_cls = interp.call_function_expanded(
+        namedtuple_fn.clone(),
+        &[
+            ExpandedCallArg {
+                name: None,
+                value: Value::string("DefaultVerifyPaths"),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::string(
+                    "cafile capath openssl_cafile_env openssl_cafile openssl_capath_env openssl_capath",
+                ),
+            },
+            ExpandedCallArg {
+                name: Some("module".to_string()),
+                value: Value::string("ssl"),
+            },
+        ],
+    )?;
+    module
+        .borrow_mut()
+        .insert_attr("DefaultVerifyPaths".to_string(), dvp_cls);
+
+    // Wire `_ASN1Object` to inherit from `namedtuple("_ASN1Object", "nid shortname longname oid")`,
+    // then build `class Purpose(_ASN1Object, Enum)` via `enum.EnumType`.
+    let asn1_base = interp.call_function_expanded(
+        namedtuple_fn,
+        &[
+            ExpandedCallArg {
+                name: None,
+                value: Value::string("_ASN1Object"),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::string("nid shortname longname oid"),
+            },
+            ExpandedCallArg {
+                name: Some("module".to_string()),
+                value: Value::string("ssl"),
+            },
+        ],
+    )?;
+    let asn1_cls = module
+        .borrow()
+        .attrs
+        .get("_ASN1Object")
+        .cloned()
+        .ok_or_else(|| PyError::runtime("ssl._ASN1Object missing".to_string()))?;
+    if let (ValueKind::PyClass(asn1_rc), ValueKind::PyClass(base_rc)) =
+        (asn1_cls.kind(), asn1_base.kind())
+    {
+        crate::builtin_modules::macros::link_class_bases(asn1_rc, vec![Rc::clone(base_rc)]);
+    }
+
+    let enum_mod = interp.load_module("enum")?;
+    let enum_cls = interp.get_attr(&enum_mod, "Enum")?;
+    let enum_meta = interp.get_attr(&enum_mod, "EnumType")?;
+    let purpose_bases = Value::tuple(vec![asn1_cls, enum_cls]);
+    let prepare_fn = interp.get_attr(&enum_meta, "__prepare__")?;
+    let ns = call_pos(
+        interp,
+        prepare_fn,
+        &[Value::string("Purpose"), purpose_bases.clone()],
+    )?;
+    let setitem = interp.get_attr(&ns, "__setitem__")?;
+    call_pos(
+        interp,
+        setitem.clone(),
+        &[Value::string("__module__"), Value::string("ssl")],
+    )?;
+    call_pos(
+        interp,
+        setitem.clone(),
+        &[
+            Value::string("SERVER_AUTH"),
+            Value::string(PURPOSE_SERVER_AUTH_OID),
+        ],
+    )?;
+    call_pos(
+        interp,
+        setitem,
+        &[
+            Value::string("CLIENT_AUTH"),
+            Value::string(PURPOSE_CLIENT_AUTH_OID),
+        ],
+    )?;
+    let purpose_cls = call_pos(
+        interp,
+        enum_meta,
+        &[Value::string("Purpose"), purpose_bases, ns],
+    )?;
+    module
+        .borrow_mut()
+        .insert_attr("Purpose".to_string(), purpose_cls);
+
+    // Wire `SSLSocket` to inherit from `socket.socket` and re-export `_GLOBAL_DEFAULT_TIMEOUT`.
+    let ssl_sock_opt = module.borrow().attrs.get("SSLSocket").cloned();
+    if let Ok(sock_mod) = interp.load_module("socket") {
+        if let Ok(default_timeout) = interp.get_attr(&sock_mod, "_GLOBAL_DEFAULT_TIMEOUT") {
+            module
+                .borrow_mut()
+                .insert_attr("_GLOBAL_DEFAULT_TIMEOUT".to_string(), default_timeout);
+        }
+        if let Ok(sock_cls) = interp.get_attr(&sock_mod, "socket")
+            && let Some(ssl_sock_cls) = ssl_sock_opt
+            && let (ValueKind::PyClass(ss_rc), ValueKind::PyClass(base_rc)) =
+                (ssl_sock_cls.kind(), sock_cls.kind())
+        {
+            crate::builtin_modules::macros::link_class_bases(ss_rc, vec![Rc::clone(base_rc)]);
+        }
     }
 
     // Mirror `_create_default_https_context = create_default_context`,
@@ -610,8 +1257,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "DefaultVerifyPaths" => DefaultVerifyPaths::class(),
-
         "HAS_SNI" => Value::bool_(true),
         "HAS_ALPN" => Value::bool_(true),
         "HAS_ECDH" => Value::bool_(true),
@@ -636,15 +1281,7 @@ pyrust_module! {
         ]),
         "OPENSSL_VERSION_NUMBER" => Value::int(OPENSSL_VERSION_NUMBER_VAL),
 
-        "SSL_ERROR_SSL" => Value::int(SSL_ERROR_SSL),
-        "SSL_ERROR_WANT_READ" => Value::int(SSL_ERROR_WANT_READ),
-        "SSL_ERROR_WANT_WRITE" => Value::int(SSL_ERROR_WANT_WRITE),
-        "SSL_ERROR_WANT_X509_LOOKUP" => Value::int(SSL_ERROR_WANT_X509_LOOKUP),
-        "SSL_ERROR_SYSCALL" => Value::int(SSL_ERROR_SYSCALL),
-        "SSL_ERROR_ZERO_RETURN" => Value::int(SSL_ERROR_ZERO_RETURN),
-        "SSL_ERROR_WANT_CONNECT" => Value::int(SSL_ERROR_WANT_CONNECT),
-        "SSL_ERROR_EOF" => Value::int(SSL_ERROR_EOF),
-        "SSL_ERROR_INVALID_ERROR_CODE" => Value::int(SSL_ERROR_INVALID_ERROR_CODE),
+        "CHANNEL_BINDING_TYPES" => Value::list(vec![Value::string("tls-unique")]),
 
         "PEM_HEADER" => Value::string("-----BEGIN CERTIFICATE-----"),
         "PEM_FOOTER" => Value::string("-----END CERTIFICATE-----"),
@@ -666,6 +1303,79 @@ pyrust_module! {
     exception SSLEOFError(SSLError);
     /// Certificate verification failed.
     exception SSLCertVerificationError(SSLError, ValueError);
+
+    // ── _ASN1Object ──────────────────────────────────────────────────────────
+
+    class _ASN1Object {
+        constants {
+            "__slots__" => Value::tuple(Vec::new()),
+        }
+
+        fn __new__(#[positional_only] cls: PyValue, oid: PyStr<'_>) -> Result<Value> {
+            let (nid, shortname, longname, oid_str) = lookup_asn1_txt(&oid.0, false)?;
+            make_asn1_tuple(_interp, cls.0, nid, shortname, longname, oid_str)
+        }
+
+        #[classmethod]
+        fn fromnid(#[positional_only] cls: PyValue, nid: PyIndex) -> Result<Value> {
+            let nid_val = nid.expect_i64(FN_NAME, "nid")?;
+            let (nid_out, shortname, longname, oid_str) = lookup_asn1_nid(nid_val)?;
+            make_asn1_tuple(_interp, cls.0, nid_out, shortname, longname, oid_str)
+        }
+
+        #[classmethod]
+        fn fromname(#[positional_only] cls: PyValue, name: PyStr<'_>) -> Result<Value> {
+            let (nid, shortname, longname, oid_str) = lookup_asn1_txt(&name.0, true)?;
+            make_asn1_tuple(_interp, cls.0, nid, shortname, longname, oid_str)
+        }
+    }
+
+    // ── SSLSession ───────────────────────────────────────────────────────────
+
+    #[native_state(SslSessionState)]
+    class SSLSession {
+        constants {
+            "__module__" => Value::string("_ssl"),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            let _ = (_interp, args);
+            Err(PyError::named(
+                "TypeError",
+                "cannot create '_ssl.SSLSession' instances",
+            ))
+        }
+
+        #[getter]
+        fn id(#[state] st: &SslSessionState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bytes(st.id.clone()))
+        }
+
+        #[getter]
+        fn time(#[state] st: &SslSessionState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::int(st.time))
+        }
+
+        #[getter]
+        fn timeout(#[state] st: &SslSessionState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::int(st.timeout))
+        }
+
+        #[getter]
+        fn ticket_lifetime_hint(#[state] st: &SslSessionState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::int(st.ticket_lifetime_hint))
+        }
+
+        #[getter]
+        fn has_ticket(#[state] st: &SslSessionState) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(st.has_ticket))
+        }
+    }
 
     // ── MemoryBIO ────────────────────────────────────────────────────────────
 
@@ -1916,8 +2626,7 @@ pyrust_module! {
     }
 
     fn get_default_verify_paths() -> Result<Value> {
-        let _ = _interp;
-        Ok(get_default_verify_paths_impl())
+        get_default_verify_paths_impl(_interp)
     }
 
     fn get_protocol_name(protocol_code: PyIndex) -> Result<Value> {
@@ -1933,5 +2642,175 @@ pyrust_module! {
             _ => return Ok(Value::string(format!("<unknown protocol {code}>"))),
         };
         Ok(Value::string(name))
+    }
+
+    #[py_name = "RAND_bytes"]
+    fn rand_bytes(#[positional_only] n: PyIndex) -> Result<Value> {
+        let _ = _interp;
+        let count = n.expect_i64(FN_NAME, "n")?;
+        if count < 0 {
+            return Err(PyError::named("ValueError", "num must be positive"));
+        }
+        let len = usize::try_from(count)
+            .map_err(|_| PyError::named("OverflowError", "Python int too large to convert"))?;
+        let mut buf = vec![0u8; len];
+        if !buf.is_empty() {
+            getrandom::getrandom(&mut buf).map_err(|e| {
+                PyError::named("OSError", format!("RAND_bytes failed to gather entropy: {e}"))
+            })?;
+        }
+        Ok(Value::bytes(buf))
+    }
+
+    #[py_name = "RAND_status"]
+    fn rand_status() -> Result<Value> {
+        let _ = _interp;
+        Ok(Value::bool_(true))
+    }
+
+    #[py_name = "RAND_add"]
+    fn rand_add(
+        #[positional_only] string: PyValueRef<'_>,
+        #[positional_only] entropy: PyNumber,
+    ) -> Result<Value> {
+        // Accept `str` (encoded as UTF-8) or any bytes-like object, matching CPython 3.12.
+        if string.0.as_str().is_none() {
+            let _bytes = PyBytesLike::try_from_value_with_interp(
+                _interp, string.0, FN_NAME, "string",
+            )?;
+        }
+        let _ = entropy.0;
+        Ok(Value::none())
+    }
+
+    fn cert_time_to_seconds(cert_time: PyStr<'_>) -> Result<Value> {
+        let _ = _interp;
+        let secs = parse_cert_time_to_seconds(&cert_time.0)?;
+        Ok(Value::int(secs))
+    }
+
+    fn get_server_certificate(
+        addr: PyValue,
+        #[default(PROTOCOL_TLS_CLIENT.into())] ssl_version: PyIndex,
+        #[default(None)] ca_certs: Option<PyPath>,
+        #[default(OptionalArg::Omitted)] timeout: OptValueRef<'_>,
+    ) -> Result<Value> {
+        let items = _interp.collect_iterable(&addr.0)?;
+        if items.len() != 2 {
+            return Err(PyError::named(
+                "ValueError",
+                if items.len() < 2 {
+                    format!(
+                        "not enough values to unpack (expected 2, got {})",
+                        items.len()
+                    )
+                } else {
+                    "too many values to unpack (expected 2)".to_string()
+                },
+            ));
+        }
+        let host = items[0].clone();
+        let proto_val = ssl_version.expect_i64(FN_NAME, "ssl_version")?;
+        let cert_reqs = if ca_certs.is_some() {
+            CERT_REQUIRED
+        } else {
+            CERT_NONE
+        };
+
+        let create_ctx = ssl_mod_attr(_interp, "_create_stdlib_context")?;
+        let cafile_val = ca_certs
+            .map(|p| Value::string(p.as_path().to_string_lossy()))
+            .unwrap_or_else(Value::none);
+        let ctx = _interp.call_function_expanded(
+            create_ctx,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::int(proto_val),
+                },
+                ExpandedCallArg {
+                    name: Some("cert_reqs".to_string()),
+                    value: Value::int(cert_reqs),
+                },
+                ExpandedCallArg {
+                    name: Some("cafile".to_string()),
+                    value: cafile_val,
+                },
+            ],
+        )?;
+
+        let sock_mod = _interp.load_module("socket")?;
+        let timeout_val = match timeout.as_value() {
+            Some(v) => v.clone(),
+            None => _interp.get_attr(&sock_mod, "_GLOBAL_DEFAULT_TIMEOUT")?,
+        };
+        let create_conn = _interp.get_attr(&sock_mod, "create_connection")?;
+        let raw_sock = _interp.call_function_expanded(
+            create_conn,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: addr.0,
+                },
+                ExpandedCallArg {
+                    name: Some("timeout".to_string()),
+                    value: timeout_val,
+                },
+            ],
+        )?;
+
+        let wrap_fn = _interp.get_attr(&ctx, "wrap_socket")?;
+        let ssl_sock_res = _interp.call_function_expanded(
+            wrap_fn,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: raw_sock.clone(),
+                },
+                ExpandedCallArg {
+                    name: Some("server_hostname".to_string()),
+                    value: host,
+                },
+            ],
+        );
+        let ssl_sock = match ssl_sock_res {
+            Ok(s) => s,
+            Err(e) => {
+                if let Ok(close_fn) = _interp.get_attr(&raw_sock, "close") {
+                    let _ = call_pos(_interp, close_fn, &[]);
+                }
+                return Err(e);
+            }
+        };
+
+        let der_res = (|| -> Result<Value> {
+            let getpeercert_fn = _interp.get_attr(&ssl_sock, "getpeercert")?;
+            call_pos(_interp, getpeercert_fn, &[Value::bool_(true)])
+        })();
+        if let Ok(close_fn) = _interp.get_attr(&ssl_sock, "close") {
+            let _ = call_pos(_interp, close_fn, &[]);
+        }
+        if let Ok(close_fn) = _interp.get_attr(&raw_sock, "close") {
+            let _ = call_pos(_interp, close_fn, &[]);
+        }
+
+        let der_val = der_res?;
+        let der_bytes =
+            PyBytesLike::try_from_value_with_interp(_interp, &der_val, FN_NAME, "dercert")?;
+        Ok(Value::string(ssl_engine::der_cert_to_pem_cert(
+            der_bytes.as_bytes(),
+        )))
+    }
+
+    #[cfg(windows)]
+    fn enum_certificates(store_name: PyStr<'_>) -> Result<Value> {
+        let _ = _interp;
+        win_cert_store::enum_certificates(&store_name.0)
+    }
+
+    #[cfg(windows)]
+    fn enum_crls(store_name: PyStr<'_>) -> Result<Value> {
+        let _ = _interp;
+        win_cert_store::enum_crls(&store_name.0)
     }
 }
