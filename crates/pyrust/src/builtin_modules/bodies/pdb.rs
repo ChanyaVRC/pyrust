@@ -184,7 +184,12 @@ fn print_exception_value(interp: &mut Interpreter, exc: &Value) {
 fn dict_from_entries(interp: &mut Interpreter, entries: &[(&str, Value)]) -> Result<Value> {
     let dict = Value::dict(PyDict::default());
     for (k, v) in entries {
-        call_method(interp, &dict, "__setitem__", &[Value::string(*k), v.clone()])?;
+        call_method(
+            interp,
+            &dict,
+            "__setitem__",
+            &[Value::string(*k), v.clone()],
+        )?;
     }
     Ok(dict)
 }

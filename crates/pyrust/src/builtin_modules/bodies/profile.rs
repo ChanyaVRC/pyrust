@@ -121,16 +121,17 @@ fn read_code_file(interp: &mut Interpreter, progname: &Value) -> Result<Value> {
 fn dict_from_entries(interp: &mut Interpreter, entries: &[(&str, Value)]) -> Result<Value> {
     let dict = Value::dict(PyDict::default());
     for (k, v) in entries {
-        call_method(interp, &dict, "__setitem__", &[Value::string(*k), v.clone()])?;
+        call_method(
+            interp,
+            &dict,
+            "__setitem__",
+            &[Value::string(*k), v.clone()],
+        )?;
     }
     Ok(dict)
 }
 
-fn set_c_func_name_from_arg(
-    interp: &mut Interpreter,
-    self_val: &Value,
-    arg: &Value,
-) -> Result<()> {
+fn set_c_func_name_from_arg(interp: &mut Interpreter, self_val: &Value, arg: &Value) -> Result<()> {
     let cname = interp
         .get_attr(arg, "__name__")
         .ok()

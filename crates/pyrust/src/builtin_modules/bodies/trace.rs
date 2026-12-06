@@ -88,7 +88,12 @@ fn is_exc_type(interp: &mut Interpreter, err: &PyError, name: &str) -> bool {
 fn dict_from_entries(interp: &mut Interpreter, entries: &[(&str, Value)]) -> Result<Value> {
     let dict = Value::dict(PyDict::default());
     for (k, v) in entries {
-        call_method(interp, &dict, "__setitem__", &[Value::string(*k), v.clone()])?;
+        call_method(
+            interp,
+            &dict,
+            "__setitem__",
+            &[Value::string(*k), v.clone()],
+        )?;
     }
     Ok(dict)
 }
@@ -256,28 +261,36 @@ fn find_executable_linenos_rs(interp: &mut Interpreter, filename: &str) -> Resul
     {
         let isinstance = Value::builtin_function("isinstance");
         for node in nodes {
-            let is_stmt = call_pos(interp, isinstance.clone(), &[node.clone(), stmt_cls.clone()])
-                .and_then(|v| interp.truthy_value(&v))
-                .unwrap_or(false);
+            let is_stmt = call_pos(
+                interp,
+                isinstance.clone(),
+                &[node.clone(), stmt_cls.clone()],
+            )
+            .and_then(|v| interp.truthy_value(&v))
+            .unwrap_or(false);
             if !is_stmt {
                 continue;
             }
-            let is_docstring_expr =
-                call_pos(interp, isinstance.clone(), &[node.clone(), expr_cls.clone()])
+            let is_docstring_expr = call_pos(
+                interp,
+                isinstance.clone(),
+                &[node.clone(), expr_cls.clone()],
+            )
+            .and_then(|v| interp.truthy_value(&v))
+            .unwrap_or(false)
+                && interp.get_attr(&node, "value").ok().is_some_and(|val| {
+                    call_pos(
+                        interp,
+                        isinstance.clone(),
+                        &[val.clone(), const_cls.clone()],
+                    )
                     .and_then(|v| interp.truthy_value(&v))
                     .unwrap_or(false)
-                    && interp
-                        .get_attr(&node, "value")
-                        .ok()
-                        .is_some_and(|val| {
-                            call_pos(interp, isinstance.clone(), &[val.clone(), const_cls.clone()])
-                                .and_then(|v| interp.truthy_value(&v))
-                                .unwrap_or(false)
-                                && interp
-                                    .get_attr(&val, "value")
-                                    .ok()
-                                    .is_some_and(|inner| inner.as_str().is_some())
-                        });
+                        && interp
+                            .get_attr(&val, "value")
+                            .ok()
+                            .is_some_and(|inner| inner.as_str().is_some())
+                });
             if is_docstring_expr {
                 continue;
             }
