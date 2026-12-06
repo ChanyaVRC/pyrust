@@ -12,7 +12,7 @@ mod parser;
 mod token;
 mod value;
 
-use std::io::Read;
+use std::io::{BufRead, IsTerminal, Read, Write};
 
 use error::{PyError, Result};
 use interpreter::{Interpreter, RuntimeConfig, lex_parse_to_exc};
@@ -410,6 +410,7 @@ where
                     }
                     b'i' => {
                         config.inspect += 1;
+                        config.interactive += 1;
                         j += 1;
                     }
                     b'I' => {
@@ -719,13 +720,9 @@ where
     config.warnoptions.extend(env_warnoptions);
     config.warnoptions.extend(cli_warnoptions);
 
-    let resolved_action = action.unwrap_or(CliAction::Repl);
-    if matches!(resolved_action, CliAction::Repl) {
-        config.interactive = 1;
-    }
-
+    // `sys.flags.interactive` is the `-i` count only; a terminal REPL leaves it 0.
     Ok(ParsedCli {
-        action: resolved_action,
+        action: action.unwrap_or(CliAction::Repl),
         config,
     })
 }
@@ -818,7 +815,10 @@ fn finish_cli_interpreter(
             crate::error::print_escaped_error(&err);
             let _ = std::io::Write::flush(&mut std::io::stderr());
         }
-        run_repl_loop(interp)?;
+        // CPython's `pymain_repl` clears `config->inspect` first, so a
+        // `SystemExit` raised in the loop ends the process again.
+        interp.enter_interactive_stdin();
+        run_interactive_loop(interp)?;
         interp.run_atexit_callbacks();
         interp.run_exit_finalizers();
         pyrust_builtins::file::flush_open_files_at_exit();
@@ -865,11 +865,12 @@ fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result
     };
     let path_owned = path.to_string();
     let script_args = script_args.to_vec();
-    let inspect = config.inspect > 0;
+    let inspect = inspect_after_run(&config);
 
     run_on_interpreter_thread(move || {
         let mut interp = Interpreter::with_script_path_and_args(&path_owned, &script_args);
         interp.set_runtime_config(config);
+        interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
         let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, &path_owned)?;
         let res = interp.exec_program_with_linenos(&program, &linenos, &src, false);
@@ -880,11 +881,12 @@ fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result
 fn run_command(command: &str, script_args: &[String], config: RuntimeConfig) -> Result<()> {
     let src = command.to_string();
     let script_args = script_args.to_vec();
-    let inspect = config.inspect > 0;
+    let inspect = inspect_after_run(&config);
 
     run_on_interpreter_thread(move || {
         let mut interp = Interpreter::with_command_args(&script_args);
         interp.set_runtime_config(config);
+        interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
         let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, "<string>")?;
         let res = interp.exec_program_with_linenos(&program, &linenos, &src, false);
@@ -892,21 +894,45 @@ fn run_command(command: &str, script_args: &[String], config: RuntimeConfig) -> 
     })
 }
 
-fn run_stdin(script_args: &[String], config: RuntimeConfig) -> Result<()> {
+/// CPython's `stdin_is_interactive`: stdin is a terminal, or `-i` was given.
+fn stdin_is_interactive(config: &RuntimeConfig) -> bool {
+    config.interactive > 0 || std::io::stdin().is_terminal()
+}
+
+/// Whether the interactive loop follows a script, `-c` command or module:
+/// `-i` / `PYTHONINSPECT` is set *and* stdin is interactive
+/// (`pymain_repl`), so `PYTHONINSPECT=1` with a piped stdin is a no-op.
+fn inspect_after_run(config: &RuntimeConfig) -> bool {
+    config.inspect > 0 && stdin_is_interactive(config)
+}
+
+/// No script, `-c` or `-m`: the program comes from stdin, either `-` or
+/// nothing at all.  An interactive stdin (a terminal, or `-i`) gets the
+/// banner, `PYTHONSTARTUP` and the `>>> ` loop; any other stdin is run as a
+/// plain script (`PyRun_SimpleFile`): no banner, no prompts and no
+/// expression echo.
+fn run_stdin(explicit_dash: bool, script_args: &[String], config: RuntimeConfig) -> Result<()> {
+    if stdin_is_interactive(&config) {
+        return run_interactive_stdin(explicit_dash, script_args, config);
+    }
     let mut src = String::new();
     std::io::stdin()
         .read_to_string(&mut src)
         .map_err(|e| PyError::runtime(format!("failed to read stdin: {e}")))?;
     let script_args = script_args.to_vec();
-    let inspect = config.inspect > 0;
 
     run_on_interpreter_thread(move || {
-        let mut interp = Interpreter::with_stdin_args(&script_args);
+        let mut interp = if explicit_dash {
+            Interpreter::with_stdin_args(&script_args)
+        } else {
+            Interpreter::with_stdin_session("", &script_args, true)
+        };
         interp.set_runtime_config(config);
         interp.initialize_cli_startup()?;
         let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, "<stdin>")?;
-        let res = interp.exec_program_with_linenos(&program, &linenos, &src, false);
-        finish_cli_interpreter(&mut interp, res, inspect)
+        // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
+        let res = interp.exec_program_with_linenos(&program, &linenos, "", false);
+        finish_cli_interpreter(&mut interp, res, false)
     })
 }
 
@@ -919,30 +945,46 @@ fn run_module(
     let module_owned = module.to_string();
     let script_args = script_args.to_vec();
     let prog_owned = prog.to_string();
-    let inspect = config.inspect > 0;
+    let inspect = inspect_after_run(&config);
 
     run_on_interpreter_thread(move || {
         let mut interp = Interpreter::with_module_args(&script_args);
         interp.set_runtime_config(config);
+        interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
         let res = interp.run_module_as_main(&module_owned, &prog_owned);
         finish_cli_interpreter(&mut interp, res, inspect)
     })
 }
 
-fn last_line_is_indented(buf: &str) -> bool {
-    buf.lines()
-        .rfind(|l| !l.trim().is_empty())
-        .map(|l| l.starts_with([' ', '\t']))
-        .unwrap_or(false)
+/// Statements whose block can still grow (`else:`, `except:`, a longer body),
+/// so the interactive loop waits for an empty line before running them.
+fn is_compound_stmt(stmt: &ast::Stmt) -> bool {
+    matches!(
+        stmt,
+        ast::Stmt::Def { .. }
+            | ast::Stmt::Class { .. }
+            | ast::Stmt::If { .. }
+            | ast::Stmt::While { .. }
+            | ast::Stmt::For { .. }
+            | ast::Stmt::Try { .. }
+            | ast::Stmt::With { .. }
+            | ast::Stmt::Match { .. }
+    )
 }
 
 fn is_incomplete(err: &PyError) -> bool {
     // "found Eof" — input cut off mid-expression
     // "expected an indented block" — block header (e.g. "for x:") with no body yet;
     //   the trailing \n produces an extra Newline token instead of Eof
+    // "... was never closed" / "unterminated triple-quoted ..." / a trailing
+    //   backslash — a bracket, string or line continuation still open at EOF
     err.syntax_message().is_some_and(|msg| {
-        msg.contains("found Eof") || msg.starts_with("expected an indented block")
+        msg.contains("found Eof")
+            || msg.starts_with("expected an indented block")
+            || msg.contains(" was never closed")
+            || msg.starts_with("unterminated triple-quoted")
+            || msg.starts_with("unexpected EOF while parsing")
     })
 }
 
@@ -950,37 +992,190 @@ fn normalize_repl_error(error: PyError) -> PyError {
     lex_parse_to_exc(error)
 }
 
-fn run_repl_loop(interpreter: &mut Interpreter) -> Result<()> {
-    let mut rl = DefaultEditor::new().map_err(|e| PyError::runtime(e.to_string()))?;
+/// One read from the interactive input.
+enum ReadLine {
+    /// A line without its terminator.  `terminated` is `false` for a final
+    /// line that stdin ended without a newline.
+    Line {
+        text: String,
+        terminated: bool,
+    },
+    Eof,
+}
+
+/// Where the interactive loop reads its lines from.
+enum LineSource {
+    /// A terminal: line editing and history through rustyline.
+    Terminal(Box<DefaultEditor>),
+    /// A pipe or file (`-i` with redirected stdin): plain lines, with the
+    /// prompt written to stderr as CPython's `PyOS_StdioReadline` does.
+    Pipe,
+}
+
+impl LineSource {
+    fn open() -> Result<Self> {
+        if std::io::stdin().is_terminal() {
+            DefaultEditor::new()
+                .map(|editor| LineSource::Terminal(Box::new(editor)))
+                .map_err(|e| PyError::runtime(e.to_string()))
+        } else {
+            Ok(LineSource::Pipe)
+        }
+    }
+
+    fn read_line(&mut self, prompt: &str) -> ReadLine {
+        match self {
+            LineSource::Terminal(editor) => match editor.readline(prompt) {
+                Ok(text) => ReadLine::Line {
+                    text,
+                    terminated: true,
+                },
+                Err(ReadlineError::Eof) | Err(ReadlineError::Interrupted) => ReadLine::Eof,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ReadLine::Eof
+                }
+            },
+            LineSource::Pipe => {
+                write_stderr_raw(prompt);
+                let mut raw = Vec::new();
+                match std::io::stdin().lock().read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => ReadLine::Eof,
+                    Ok(_) => {
+                        let terminated = raw.last() == Some(&b'\n');
+                        if terminated {
+                            raw.pop();
+                            if raw.last() == Some(&b'\r') {
+                                raw.pop();
+                            }
+                        }
+                        ReadLine::Line {
+                            text: String::from_utf8_lossy(&raw).into_owned(),
+                            terminated,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remember(&mut self, line: &str) {
+        if let LineSource::Terminal(editor) = self {
+            // Add each line to history individually (not the whole buffer) so
+            // recalled lines are displayed one at a time with proper
+            // indentation.
+            editor.add_history_entry(line).ok();
+            #[cfg(unix)]
+            builtin_modules::readline::record_repl_history(line);
+        }
+    }
+}
+
+/// Write `text` to the process stderr exactly as given and flush: the prompt
+/// and banner bypass `sys.stderr`, like CPython's C-level `fprintf(stderr)`.
+fn write_stderr_raw(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
+
+/// The line end CPython's `sys.stderr` text layer produces (`\r\n` on Windows).
+fn stderr_newline() -> &'static str {
+    if cfg!(windows) { "\r\n" } else { "\n" }
+}
+
+/// Render `sys.<name>` the way `PyOS_Readline` does for a prompt: `str()` of
+/// the object, or `default` when it is unset or cannot be rendered.
+fn sys_text(interp: &mut Interpreter, name: &str, default: &str) -> String {
+    let Ok(sys) = interp.load_module("sys") else {
+        return default.to_string();
+    };
+    match interp.get_attr(&sys, name) {
+        Ok(value) => interp
+            .render_value_as_str(&value)
+            .unwrap_or_else(|_| default.to_string()),
+        Err(_) => default.to_string(),
+    }
+}
+
+/// `PyRun_InteractiveLoopFlags` binds `sys.ps1` / `sys.ps2` only when the
+/// program has not already set them (for example `PYTHONSTARTUP`).
+fn ensure_prompts(interp: &mut Interpreter) -> Result<()> {
+    let sys = interp.load_module("sys")?;
+    for (name, default) in [("ps1", ">>> "), ("ps2", "... ")] {
+        if interp.get_attr(&sys, name).is_err() {
+            interp.assign_attr(sys.clone(), name, crate::value::Value::string(default))?;
+        }
+    }
+    Ok(())
+}
+
+/// `flush_io()` after each interactive statement: push `sys.stdout` /
+/// `sys.stderr` out so output and prompts interleave in order.
+fn flush_python_streams(interp: &mut Interpreter) {
+    let _ = std::io::stdout().flush();
+    let Ok(sys) = interp.load_module("sys") else {
+        return;
+    };
+    for name in ["stdout", "stderr"] {
+        if let Ok(stream) = interp.get_attr(&sys, name)
+            && !stream.is_none()
+            && let Ok(flush) = interp.get_attr(&stream, "flush")
+        {
+            let _ = interp.call_function_expanded(flush, &[]);
+        }
+    }
+}
+
+/// Execute one complete interactive entry: parse, run with the display hook
+/// and report any error.  Returns `false` when the source did not parse
+/// because it is incomplete (only reachable for EOF-terminated input).
+fn run_interactive_source(interp: &mut Interpreter, src: &str) {
+    match interp.parse_source_to_stmts_with_warnings(src, "<stdin>") {
+        Ok((program, linenos)) => {
+            // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
+            if let Err(e) = interp.exec_program_with_linenos(&program, &linenos, "", true) {
+                crate::error::print_escaped_error(&e);
+            }
+        }
+        Err(e) => crate::error::print_escaped_error(&normalize_repl_error(e)),
+    }
+    flush_python_streams(interp);
+}
+
+fn run_interactive_loop(interp: &mut Interpreter) -> Result<()> {
+    ensure_prompts(interp)?;
+    let mut source = LineSource::open()?;
     let mut buf = String::new();
 
     loop {
-        let prompt = if buf.is_empty() { ">>> " } else { "... " };
-        let line = match rl.readline(prompt) {
-            Ok(l) => l,
-            Err(ReadlineError::Eof) | Err(ReadlineError::Interrupted) => break,
-            Err(e) => {
-                eprintln!("{e}");
-                break;
+        flush_python_streams(interp);
+        let prompt = if buf.is_empty() {
+            sys_text(interp, "ps1", ">>> ")
+        } else {
+            sys_text(interp, "ps2", "... ")
+        };
+        let (line, terminated) = match source.read_line(&prompt) {
+            ReadLine::Line { text, terminated } => (text, terminated),
+            ReadLine::Eof => {
+                // EOF ends the input with a newline on stderr; a block still
+                // being typed is then run as if it were complete.
+                write_stderr_raw(stderr_newline());
+                if buf.is_empty() {
+                    break;
+                }
+                let src = std::mem::take(&mut buf);
+                run_interactive_source(interp, &src);
+                continue;
             }
         };
 
         let trimmed = line.trim();
-        if buf.is_empty() && (trimmed == "exit" || trimmed == "quit") {
-            break;
-        }
 
         // Empty line while in a block flushes the buffer
         if !buf.is_empty() && trimmed.is_empty() {
             let src = std::mem::take(&mut buf);
-            match parse_source(&src) {
-                Ok(program) => {
-                    if let Err(e) = interpreter.exec_program(&program, true) {
-                        eprintln!("{e}");
-                    }
-                }
-                Err(e) => eprintln!("{}", normalize_repl_error(e)),
-            }
+            run_interactive_source(interp, &src);
             continue;
         }
 
@@ -988,55 +1183,126 @@ fn run_repl_loop(interpreter: &mut Interpreter) -> Result<()> {
             continue;
         }
 
-        // Add each line to history individually (not the whole buffer) so
-        // recalled lines are displayed one at a time with proper indentation.
-        rl.add_history_entry(&line).ok();
-        #[cfg(unix)]
-        builtin_modules::readline::record_repl_history(&line);
+        source.remember(&line);
 
         buf.push_str(&line);
         buf.push('\n');
 
-        // Lines ending with ':' always need a body — skip parse attempt
-        if trimmed.ends_with(':') {
+        // Lines ending with ':' always need a body — skip parse attempt.  A
+        // last line that stdin ended without a newline always asks for more
+        // input; the EOF that follows then runs it.
+        if trimmed.ends_with(':') || !terminated {
             continue;
         }
 
         // Try to parse and execute; stay in continuation if incomplete
         match parse_source(&buf) {
-            Ok(program) if !last_line_is_indented(&buf) => {
-                buf.clear();
-                if let Err(e) = interpreter.exec_program(&program, true) {
-                    eprintln!("{e}");
-                }
+            Ok(program) if program.last().is_some_and(is_compound_stmt) => {
+                // A compound statement ends only at an empty line (it may
+                // still grow an `else:` / `except:` clause).
             }
             Ok(_) => {
-                // Last line is still indented — wait for empty line to flush
+                let src = std::mem::take(&mut buf);
+                run_interactive_source(interp, &src);
             }
             Err(e) if is_incomplete(&e) => {
-                // Need more input — keep buf and show "..." next iteration
+                // Need more input — keep buf and show the ps2 prompt next iteration
             }
-            Err(e) => {
-                buf.clear();
-                eprintln!("{}", normalize_repl_error(e));
+            Err(_) => {
+                let src = std::mem::take(&mut buf);
+                run_interactive_source(interp, &src);
             }
         }
     }
     Ok(())
 }
 
-fn run_repl(config: RuntimeConfig) -> Result<()> {
-    if config.quiet == 0 {
-        println!("PyRust 0.2 (Python-like subset). Type 'exit' or 'quit' to leave.");
+/// The interactive banner `pymain_header` prints to stderr.
+fn print_interactive_banner(interp: &mut Interpreter, config: &RuntimeConfig) {
+    let version = sys_text(interp, "version", "3.12.3");
+    let platform = sys_text(interp, "platform", std::env::consts::OS);
+    let mut banner = format!("Python {version} on {platform}\n");
+    if config.no_site == 0 {
+        banner.push_str(
+            "Type \"help\", \"copyright\", \"credits\" or \"license\" for more information.\n",
+        );
     }
+    write_stderr_raw(&banner);
+}
+
+/// `pymain_run_startup`: run the `PYTHONSTARTUP` file in `__main__` before the
+/// first prompt.  `-E` and `-I` ignore the variable; an unreadable file is
+/// reported and the loop starts anyway.
+fn run_pythonstartup(interp: &mut Interpreter, config: &RuntimeConfig) {
+    if config.ignore_environment > 0 {
+        return;
+    }
+    let Some(path) = std::env::var("PYTHONSTARTUP")
+        .ok()
+        .filter(|path| !path.is_empty())
+    else {
+        return;
+    };
+    let src = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            let (name, errno, message) = match e.kind() {
+                std::io::ErrorKind::NotFound => (
+                    "FileNotFoundError",
+                    2,
+                    "No such file or directory".to_string(),
+                ),
+                std::io::ErrorKind::PermissionDenied => {
+                    ("PermissionError", 13, "Permission denied".to_string())
+                }
+                _ => (
+                    "OSError",
+                    e.raw_os_error().unwrap_or(0),
+                    e.to_string()
+                        .split(" (os error")
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+            };
+            crate::error::eprint_line("Could not open PYTHONSTARTUP");
+            crate::error::eprint_line(&format!(
+                "{name}: [Errno {errno}] {message}: {}",
+                crate::value::Value::string(&path).repr_raw()
+            ));
+            return;
+        }
+    };
+    if let Err(e) = interp.run_startup_file(&path, &src) {
+        crate::error::print_escaped_error(&normalize_repl_error(e));
+    }
+    flush_python_streams(interp);
+}
+
+/// An interactive stdin with no script (`pyrust` on a terminal, `pyrust -i`,
+/// `pyrust -`): banner, `PYTHONSTARTUP`, then the `>>> ` loop.
+fn run_interactive_stdin(
+    explicit_dash: bool,
+    script_args: &[String],
+    config: RuntimeConfig,
+) -> Result<()> {
+    let script_args = script_args.to_vec();
 
     run_on_interpreter_thread(move || {
-        let mut interpreter = Interpreter::default();
-        interpreter.set_runtime_config(config);
-        interpreter.initialize_cli_startup()?;
-        run_repl_loop(&mut interpreter)?;
-        interpreter.run_atexit_callbacks();
-        interpreter.run_exit_finalizers();
+        let mut interp = Interpreter::with_stdin_session(
+            if explicit_dash { "-" } else { "" },
+            &script_args,
+            false,
+        );
+        interp.set_runtime_config(config.clone());
+        interp.initialize_cli_startup()?;
+        if config.quiet == 0 {
+            print_interactive_banner(&mut interp, &config);
+        }
+        run_pythonstartup(&mut interp, &config);
+        run_interactive_loop(&mut interp)?;
+        interp.run_atexit_callbacks();
+        interp.run_exit_finalizers();
         pyrust_builtins::file::flush_open_files_at_exit();
         Ok(())
     })
@@ -1091,8 +1357,8 @@ fn main() {
         CliAction::RunFile { path, args } => run_file(&path, &args, parsed.config),
         CliAction::RunCommand { command, args } => run_command(&command, &args, parsed.config),
         CliAction::RunModule { module, args } => run_module(&module, &args, prog, parsed.config),
-        CliAction::RunStdin { args } => run_stdin(&args, parsed.config),
-        CliAction::Repl => run_repl(parsed.config),
+        CliAction::RunStdin { args } => run_stdin(true, &args, parsed.config),
+        CliAction::Repl => run_stdin(false, &[], parsed.config),
     };
 
     if let Err(e) = result {
@@ -1109,48 +1375,41 @@ fn main() {
 mod tests {
     use super::*;
 
-    // ── last_line_is_indented ────────────────────────────────────────────────
+    // ── is_compound_stmt ─────────────────────────────────────────────────────
 
-    #[test]
-    fn empty_buffer_is_not_indented() {
-        assert!(!last_line_is_indented(""));
+    fn last_stmt_is_compound(src: &str) -> bool {
+        parse_source(src)
+            .unwrap()
+            .last()
+            .is_some_and(is_compound_stmt)
     }
 
     #[test]
-    fn single_unindented_line_is_not_indented() {
-        assert!(!last_line_is_indented("x = 1\n"));
+    fn simple_statements_are_not_compound() {
+        assert!(!last_stmt_is_compound("x = 1\n"));
+        assert!(!last_stmt_is_compound("x = (1,\n 2)\n"));
+        assert!(!last_stmt_is_compound("import os\n"));
     }
 
     #[test]
-    fn single_indented_line_is_indented() {
-        assert!(last_line_is_indented("    return 1\n"));
+    fn block_statements_are_compound() {
+        assert!(last_stmt_is_compound("for i in range(3):\n    print(i)\n"));
+        assert!(last_stmt_is_compound("def f():\n\treturn 1\n"));
+        assert!(last_stmt_is_compound("class A:\n    x = 1\n"));
+        assert!(last_stmt_is_compound("while 0:\n    pass\n"));
+        assert!(last_stmt_is_compound(
+            "try:\n    pass\nfinally:\n    pass\n"
+        ));
+        assert!(last_stmt_is_compound("with a as b:\n    pass\n"));
+        assert!(last_stmt_is_compound("if 1: pass\n"));
     }
 
     #[test]
-    fn last_line_indented_after_header() {
-        assert!(last_line_is_indented("for i in range(3):\n    print(i)\n"));
-    }
-
-    #[test]
-    fn last_line_unindented_means_block_is_done() {
-        assert!(!last_line_is_indented(
+    fn trailing_simple_statement_ends_the_block() {
+        assert!(!last_stmt_is_compound(
             "for i in range(3):\n    print(i)\nresult = 1\n"
         ));
     }
-
-    #[test]
-    fn blank_trailing_line_looks_through_to_indented_line() {
-        // buffer has a trailing blank — last *non-empty* line is still indented
-        assert!(last_line_is_indented(
-            "for i in range(3):\n    print(i)\n\n"
-        ));
-    }
-
-    #[test]
-    fn tab_indentation_is_detected() {
-        assert!(last_line_is_indented("def f():\n\treturn 1\n"));
-    }
-
     // ── is_incomplete ────────────────────────────────────────────────────────
 
     #[test]
@@ -1182,10 +1441,28 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_delimiter_is_not_newly_treated_as_incomplete() {
+    fn unclosed_delimiter_is_incomplete() {
+        // CPython keeps prompting with `... ` until the bracket is closed.
         let err = parse_source("x = (1 +\n").unwrap_err();
         assert_eq!(err.to_string(), "Parse error: '(' was never closed");
-        assert!(!is_incomplete(&err));
+        assert!(is_incomplete(&err));
+        assert!(is_incomplete(&parse_source("x = [1,\n").unwrap_err()));
+    }
+
+    #[test]
+    fn open_triple_quoted_string_is_incomplete() {
+        assert!(is_incomplete(&parse_source("x = '''a\n").unwrap_err()));
+    }
+
+    #[test]
+    fn trailing_backslash_is_incomplete() {
+        assert!(is_incomplete(&parse_source("x = 1 + \\\n").unwrap_err()));
+    }
+
+    #[test]
+    fn dangling_operator_is_not_incomplete() {
+        // CPython reports `invalid syntax` at once instead of prompting.
+        assert!(!is_incomplete(&parse_source("x = 1 +\n").unwrap_err()));
     }
 
     #[test]
@@ -1226,18 +1503,14 @@ mod tests {
     }
 
     #[test]
-    fn complete_block_parses_ok_with_indented_last_line() {
-        // parse succeeds but last line is indented — REPL should wait for empty line
-        let src = "for i in range(3):\n    print(i)\n";
-        assert!(parse_source(src).is_ok());
-        assert!(last_line_is_indented(src));
+    fn complete_block_parses_ok_but_waits_for_an_empty_line() {
+        // parse succeeds but the block can still grow — REPL waits for an empty line
+        assert!(last_stmt_is_compound("for i in range(3):\n    print(i)\n"));
     }
 
     #[test]
-    fn def_with_body_parses_ok_but_still_indented() {
-        let src = "def f():\n    return 42\n";
-        assert!(parse_source(src).is_ok());
-        assert!(last_line_is_indented(src));
+    fn def_with_body_parses_ok_but_waits_for_an_empty_line() {
+        assert!(last_stmt_is_compound("def f():\n    return 42\n"));
     }
 
     // ── parse_cli_args ───────────────────────────────────────────────────────
@@ -1254,7 +1527,22 @@ mod tests {
     fn cli_no_args_starts_repl() {
         let parsed = parse_no_env(&["pyrust"]).unwrap();
         assert_eq!(parsed.action, CliAction::Repl);
-        assert_eq!(parsed.config.interactive, 1);
+        assert_eq!(parsed.config.interactive, 0);
+        assert_eq!(parsed.config.inspect, 0);
+        let inspect = parse_no_env(&["pyrust", "-i"]).unwrap();
+        assert_eq!(inspect.action, CliAction::Repl);
+        assert_eq!(inspect.config.interactive, 1);
+        assert_eq!(inspect.config.inspect, 1);
+    }
+
+    #[test]
+    fn pythoninspect_sets_inspect_but_not_interactive() {
+        let parsed = parse_cli_args_with_env(&argv(&["pyrust", "-c", "pass"]), |key| {
+            (key == "PYTHONINSPECT").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert_eq!(parsed.config.inspect, 1);
+        assert_eq!(parsed.config.interactive, 0);
     }
 
     #[test]

@@ -696,6 +696,11 @@ pub(crate) struct InterpreterColdState {
     /// objects carry `<string>` / `<stdin>` for tracebacks without defining a
     /// global `__file__`.
     script_define_file_dunder: bool,
+    /// `-i` / `PYTHONINSPECT` is pending: an uncaught `SystemExit` from the
+    /// script, `-c` command or module is reported but must not end the
+    /// process, because CPython enters the interactive loop afterwards
+    /// (`_Py_HandleSystemExit` returns early while `config->inspect` is set).
+    defer_system_exit: bool,
     /// Optional `__package__` value for top-level `-m` module execution
     /// (`""` for a top-level `.py` module, `"pkg"` for `pkg.sub` or
     /// `pkg/__main__.py`). `None` seeds `__package__ = None`.
@@ -1000,6 +1005,7 @@ impl InterpreterColdState {
             script_dir: None,
             script_filename: None,
             script_define_file_dunder: true,
+            defer_system_exit: false,
             script_package: None,
             script_main_spec: None,
             script_argv: Vec::new(),
