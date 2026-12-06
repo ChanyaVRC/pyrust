@@ -57,4 +57,22 @@ pyrust_module! {
     fn wsgiref_simple_server() -> Result<Value> {
         crate::builtin_modules::wsgiref_simple_server::run_main(_interp)
     }
+
+    /// `python -m asyncio`.
+    fn asyncio() -> Result<Value> {
+        crate::builtin_modules::asyncio_main::run_main(_interp, None)
+    }
+
+    /// Internal callback scheduled on the event loop thread by
+    /// `asyncio.__main__.AsyncIOInteractiveConsole.runcode`.
+    #[native_state(crate::builtin_modules::asyncio_main::ReplCallbackState)]
+    class _AsyncioReplCallback {
+        fn __call__(args) -> Result<Value> {
+            let this = args
+                .first()
+                .map(|a| &a.value)
+                .ok_or_else(|| crate::error::PyError::named("TypeError", "missing self"))?;
+            crate::builtin_modules::asyncio_main::run_callback_impl(_interp, this)
+        }
+    }
 }

@@ -4073,6 +4073,68 @@ fn chain_future_to_concurrent(
     Ok(())
 }
 
+/// `asyncio.futures._chain_future(source, destination)`: chain two futures
+/// (either `asyncio.Future` or `concurrent.futures.Future`) so that state and
+/// cancellation propagate between them.
+pub(crate) fn chain_future_impl(
+    interp: &mut Interpreter,
+    source: &Value,
+    destination: &Value,
+) -> Result<()> {
+    let cf_base = interp.load_module("concurrent.futures._base")?;
+    let cf_future_cls = interp.get_attr(&cf_base, "Future")?;
+    let is_cf = |interp: &mut Interpreter, obj: &Value| -> Result<bool> {
+        let r = call_pos(
+            interp,
+            Value::builtin_function("isinstance"),
+            &[obj.clone(), cf_future_cls.clone()],
+        )?;
+        interp.truthy_value(&r)
+    };
+    let src_is_asyncio = super::is_future_obj(interp, source);
+    let dst_is_asyncio = super::is_future_obj(interp, destination);
+    if !src_is_asyncio && !is_cf(interp, source)? {
+        return Err(PyError::named(
+            "TypeError",
+            "A future is required for source argument",
+        ));
+    }
+    if !dst_is_asyncio && !is_cf(interp, destination)? {
+        return Err(PyError::named(
+            "TypeError",
+            "A future is required for destination argument",
+        ));
+    }
+
+    if src_is_asyncio && !dst_is_asyncio {
+        let src_loop = call_method(interp, source, "get_loop", &[])?;
+        return chain_future_to_concurrent(interp, source, &src_loop, destination);
+    }
+    if dst_is_asyncio {
+        let dst_loop = call_method(interp, destination, "get_loop", &[])?;
+        return chain_concurrent_future(interp, source, destination, &dst_loop);
+    }
+    // Both `concurrent.futures.Future`: copy state directly in done callback.
+    let set_state = alloc_asyncio_instance(interp, "_ChainSetConcurrentStateCb")?;
+    set_native_state(
+        &set_state,
+        ChainSetConcurrentStateCbState {
+            dst: destination.clone(),
+        },
+    )?;
+    call_method(interp, source, "add_done_callback", &[set_state])?;
+    let check_cancel = alloc_asyncio_instance(interp, "_ChainCheckCancelCb")?;
+    set_native_state(
+        &check_cancel,
+        ChainCheckCancelCbState {
+            src: source.clone(),
+            src_loop: None,
+        },
+    )?;
+    call_method(interp, destination, "add_done_callback", &[check_cancel])?;
+    Ok(())
+}
+
 /// `asyncio.futures._set_concurrent_future_state(concurrent, source)`: copy
 /// the state of the (done) asyncio future `src` to the
 /// `concurrent.futures.Future` `dst`.

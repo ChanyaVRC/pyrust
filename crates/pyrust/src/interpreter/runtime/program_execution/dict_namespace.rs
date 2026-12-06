@@ -40,7 +40,7 @@ impl NameModeProgram {
             && stmts_have_module_annotations(&self.program)
     }
 
-    fn name_mode_code(&self) -> Result<Rc<NameModeCode>> {
+    pub(crate) fn name_mode_code(&self) -> Result<Rc<NameModeCode>> {
         if let Some(code) = self.compiled.get() {
             return Ok(Rc::clone(code));
         }
@@ -58,12 +58,12 @@ impl NameModeProgram {
 /// Module-level code compiled without module fast locals: every module name
 /// load, store and delete is a `LoadGlobal` / `StoreGlobal` / `DeleteName`
 /// that the namespace layer routes through the locals mapping (#3897).
-struct NameModeCode {
-    code: Rc<crate::bytecode::FnCode>,
+pub(crate) struct NameModeCode {
+    pub(crate) code: Rc<crate::bytecode::FnCode>,
     /// Module-level `global` declarations: those names bypass the mapping
     /// (`LOAD_GLOBAL` / `STORE_GLOBAL` / `DELETE_GLOBAL`).
-    global_names: Rc<std::collections::HashSet<String>>,
-    setup_annotations: bool,
+    pub(crate) global_names: Rc<std::collections::HashSet<String>>,
+    pub(crate) setup_annotations: bool,
 }
 
 impl NameModeCode {

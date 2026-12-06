@@ -7516,6 +7516,12 @@ pyrust_module! {
         Ok(Value::none())
     }
 
+    /// `asyncio.futures._chain_future(source, destination)` (#3902).
+    fn _chain_future(source: PyValue, destination: PyValue) -> Result<Value> {
+        awaitable::chain_future_impl(_interp, &source.0, &destination.0)?;
+        Ok(Value::none())
+    }
+
     fn iscoroutine(obj: PyValue) -> Result<Value> {
         let _ = _interp;
         Ok(Value::bool_(asyncio_rt::is_coroutine_obj(&obj.0)))

@@ -476,7 +476,7 @@ define_asyncio_reexport_submodules! {
     asyncio_futures => (
         "asyncio.futures",
         all: ["Future", "wrap_future", "isfuture"],
-        extra: ["_set_result_unless_cancelled"],
+        extra: ["_set_result_unless_cancelled", "_chain_future"],
         init(_interp, _module) { Ok(()) }
     ),
     asyncio_locks => (
