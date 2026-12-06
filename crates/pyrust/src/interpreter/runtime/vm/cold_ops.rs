@@ -138,14 +138,20 @@ impl Interpreter {
             }
 
             // ── Collection builders & formatting ─────────────────────────
+            // The tracked-container builders poll for a due automatic
+            // collection (U14e): the core constructors that track them cannot
+            // reach the interpreter's hook byte.
             Insn::BuildList(dst, base, n) => {
                 regs[*dst as usize] = Self::exec_build_list(regs, *base, *n, num_locals)?;
+                self.poll_gc_due();
             }
             Insn::BuildListReserve(dst, src) => {
                 regs[*dst as usize] = Self::exec_build_list_reserve(regs, *src, num_locals)?;
+                self.poll_gc_due();
             }
             Insn::BuildDictReserve(dst, src) => {
                 regs[*dst as usize] = Self::exec_build_dict_reserve(regs, *src, num_locals)?;
+                self.poll_gc_due();
             }
             Insn::BuildTuple(dst, base, n) => {
                 regs[*dst as usize] = Self::exec_build_tuple(regs, *base, *n, num_locals)?;
@@ -208,6 +214,7 @@ impl Interpreter {
                     desc.defs_base,
                     desc.annots_base,
                 )?;
+                self.poll_gc_due();
             }
             Insn::MakeClass(desc_idx) => {
                 let desc = code.descs[*desc_idx as usize].as_make_class();
@@ -239,6 +246,7 @@ impl Interpreter {
                         desc.meta_reg,
                     )?
                 };
+                self.poll_gc_due();
             }
             Insn::MakeTypeVar(dst, name_idx, kind) => {
                 regs[*dst as usize] = Self::exec_make_typevar(code, *name_idx, *kind)?;

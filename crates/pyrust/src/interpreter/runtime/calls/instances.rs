@@ -237,7 +237,9 @@ impl Interpreter {
             class: Rc::clone(class),
             attrs: InstanceAttrs::new(),
         }));
-        pyrust_core::gc_track(&instance);
+        if pyrust_core::gc_track_returns_pending(&instance) {
+            self.arm_gc_hook();
+        }
         Value::py_instance(instance)
     }
 
@@ -267,7 +269,11 @@ impl Interpreter {
             if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
                 self.note_possible_finalizable_instance(&class);
             }
-            return self.construct_exception_instance(class, args, exception_kinds);
+            let exception = self.construct_exception_instance(class, args, exception_kinds);
+            // The exception instance is tracked (U14d): its allocation may
+            // have made an automatic collection due (U14e).
+            self.poll_gc_due();
+            return exception;
         }
 
         self.instantiate_normal_instance(class, args)
@@ -480,7 +486,9 @@ impl Interpreter {
             class: Rc::clone(&class),
             attrs: InstanceAttrs::new(),
         }));
-        pyrust_core::gc_track(&instance);
+        if pyrust_core::gc_track_returns_pending(&instance) {
+            self.arm_gc_hook();
+        }
 
         // `prim` (the primitive-base classification) was resolved together with
         // `__new__` / `__init__` in the single construction-plan walk above.

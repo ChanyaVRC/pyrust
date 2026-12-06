@@ -299,14 +299,18 @@ pub(crate) fn queue_weakref_callbacks(callbacks: Vec<(Value, Value)>) {
     }
     let _ = PENDING_WEAKREF_CALLBACKS.try_with(|q| q.borrow_mut().extend(callbacks));
     if let Some(tls) = crate::gil_tls::try_active_tls() {
-        tls.has_pending_weakref_callbacks.set(true);
+        tls.pending_hook_work
+            .raise(crate::gil_tls::PendingHookWork::WEAKREF_CALLBACKS);
     }
 }
 
 /// Fast check: whether any finalized weakref callbacks are waiting to run.
 #[inline(always)]
 pub fn has_pending_weakref_callbacks() -> bool {
-    crate::gil_tls::try_active_tls().is_some_and(|tls| tls.has_pending_weakref_callbacks.get())
+    crate::gil_tls::try_active_tls().is_some_and(|tls| {
+        tls.pending_hook_work
+            .has(crate::gil_tls::PendingHookWork::WEAKREF_CALLBACKS)
+    })
 }
 
 /// Whether `value` currently has at least one registered live weakref.
@@ -453,8 +457,8 @@ pub fn get_weakrefs(target_addr: usize) -> Vec<Value> {
 #[inline(never)]
 pub fn take_pending_weakref_callbacks() -> Vec<(Value, Value)> {
     crate::gil_tls::active_tls()
-        .has_pending_weakref_callbacks
-        .set(false);
+        .pending_hook_work
+        .take(crate::gil_tls::PendingHookWork::WEAKREF_CALLBACKS);
     PENDING_WEAKREF_CALLBACKS.with(|q| q.borrow_mut().drain(..).collect())
 }
 
@@ -494,7 +498,8 @@ pub(crate) fn notify_object_dropped(addr: usize) {
     if !queued.is_empty() {
         let _ = PENDING_WEAKREF_CALLBACKS.try_with(|q| q.borrow_mut().extend(queued));
         if let Some(tls) = crate::gil_tls::try_active_tls() {
-            tls.has_pending_weakref_callbacks.set(true);
+            tls.pending_hook_work
+                .raise(crate::gil_tls::PendingHookWork::WEAKREF_CALLBACKS);
         }
     }
     // Drop unused callbacks outside every registry borrow.

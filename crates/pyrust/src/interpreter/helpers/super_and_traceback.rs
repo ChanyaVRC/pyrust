@@ -553,7 +553,7 @@ impl Interpreter {
     /// temporaries were not being released, so it starts by releasing the
     /// current frame's.
     fn start_finalizer_polling(&mut self) {
-        let polling = crate::interpreter::execution::VM_HOOK_FINALIZER;
+        let polling = crate::interpreter::execution::VM_HOOK_SAFEPOINT;
         if self.vm_hooks_flags & polling == 0 {
             self.bump_safepoint_epoch();
             self.vm_hooks_flags |= polling;
@@ -596,6 +596,18 @@ impl Interpreter {
             for instance in pyrust_core::take_pending_finalizers() {
                 self.run_finalizer(instance);
             }
+        }
+    }
+
+    /// Run the automatic cyclic collection an allocation made due (U14e), at
+    /// a VM safepoint, the way CPython's eval breaker calls `_Py_RunGC`. The
+    /// due flag is withdrawn first, so a collection that is skipped (nested,
+    /// disabled) or whose callbacks fail never leaves it set.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn run_automatic_gc(&mut self) {
+        if pyrust_core::gc_take_collection_pending() {
+            crate::builtin_modules::gc::collect_automatic(self);
         }
     }
 
@@ -642,6 +654,10 @@ impl Interpreter {
         if !finalizers_live {
             return;
         }
+        // The teardown below frees `__main__`'s namespace in a fixed order;
+        // an automatic collection started by a finalizer's allocations would
+        // reorder it (and call weakref callbacks CPython never calls there).
+        pyrust_core::gc_set_enabled(false);
         self.run_pending_finalizers();
         if let Ok(main_module) = self.load_module("__main__") {
             let names = self.module_global_names(&main_module);
@@ -673,6 +689,8 @@ impl Interpreter {
         collect_cycles(self, 2, CollectCallbacks::Silent);
         self.run_pending_finalizers();
         pyrust_core::disarm_finalizers();
+        // The mirror is shared by every interpreter of this thread's group.
+        pyrust_core::gc_set_enabled(gc_enabled);
         self.sync_vm_hooks_flags();
     }
 
@@ -755,6 +773,27 @@ impl Interpreter {
         if let Err(err) = invoke_class_method(self, method.clone(), instance, &[]) {
             let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
             self.report_unraisable(err, &frames, None, method);
+        }
+        pyrust_core::restore_captured_error_frames(outer_frames);
+        pyrust_core::set_current_vm_line(outer_line);
+        pyrust_core::set_current_vm_pc(outer_pc);
+        pyrust_core::set_current_vm_col_span(outer_span);
+    }
+
+    /// Call `callback(*args)` where no caller can receive its exception (a
+    /// weakref callback, a `gc.callbacks` entry): an exception is reported
+    /// through `sys.unraisablehook` with the callback as the object, as
+    /// CPython's `PyErr_WriteUnraisable(callback)`. Like a finalizer, the
+    /// callback runs between two instructions of unrelated code, so that
+    /// code's traceback state is kept out of its reach and restored.
+    pub(crate) fn call_reporting_unraisable(&mut self, callback: Value, args: &[ExpandedCallArg]) {
+        let outer_frames = pyrust_core::take_captured_error_frames();
+        let outer_line = pyrust_core::get_current_vm_line();
+        let outer_pc = pyrust_core::get_current_vm_pc();
+        let outer_span = pyrust_core::get_current_vm_col_span();
+        if let Err(err) = self.call_function_expanded(callback.clone(), args) {
+            let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+            self.report_unraisable(err, &frames, None, callback);
         }
         pyrust_core::restore_captured_error_frames(outer_frames);
         pyrust_core::set_current_vm_line(outer_line);

@@ -47,7 +47,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::gil_tls::{peek_active_tls, try_active_tls};
+use crate::gil_tls::{HotTlsState, PendingHookWork, peek_active_tls, try_active_tls};
 
 /// Link value of an untracked payload (slab index 0 is the gen-0 sentinel).
 const UNTRACKED: u32 = 0;
@@ -64,6 +64,26 @@ const SENTINELS: usize = 4;
 
 /// `GcEntry::kind` of a free slab entry.
 const FREE_KIND: u8 = u8::MAX;
+
+/// CPython 3.12's default `gc.get_threshold()[0]`.
+const DEFAULT_THRESHOLD0: i64 = 700;
+
+/// The young count above which an allocation makes an automatic collection
+/// due: CPython's `_PyObject_GC_Link` schedules one when
+/// `count > threshold && enabled && threshold != 0`. `u32::MAX` can never be
+/// exceeded, so it encodes "off"; a negative threshold is exceeded by every
+/// allocation, as in CPython.
+const fn automatic_trigger(enabled: bool, threshold0: i64) -> u32 {
+    if !enabled || threshold0 == 0 {
+        u32::MAX
+    } else if threshold0 < 0 {
+        0
+    } else if threshold0 >= u32::MAX as i64 {
+        u32::MAX
+    } else {
+        threshold0 as u32
+    }
+}
 
 /// Back-link stored inside a trackable container payload.
 ///
@@ -344,8 +364,21 @@ pub struct GcRegistryHot {
     /// CPython's `generations[0].count`: tracked allocations minus
     /// deallocations (floored at zero) since the last collection.
     count0: Cell<u32>,
-    /// Mirror of `gc.set_threshold`'s first value (read by U14e).
-    threshold0: Cell<u32>,
+    /// Automatic-collection trigger (U14e): an allocation that leaves
+    /// `count0 > trigger0` makes a collection due. Folds `gc.isenabled()` and
+    /// `threshold0 == 0` into one compare: `u32::MAX` (never exceeded) while
+    /// automatic collection is off. Next to `count0`, which `track` has just
+    /// written, so the check costs one load from a line already in cache.
+    trigger0: Cell<u32>,
+    /// Mirror of `gc.set_threshold`'s first value.
+    threshold0: Cell<i64>,
+    /// Mirror of `gc.isenabled()`.
+    enabled: Cell<bool>,
+    /// CPython's `long_lived_pending`: objects that survived a generation-1
+    /// collection (and moved to generation 2) since the last full collection.
+    long_lived_pending: Cell<usize>,
+    /// CPython's `long_lived_total`: survivors of the last full collection.
+    long_lived_total: Cell<usize>,
     /// Set once a link failed to round-trip to its entry: entries may then
     /// be stale, so they are no longer materialized as `Value`s.
     poisoned: Cell<bool>,
@@ -366,7 +399,11 @@ impl GcRegistryHot {
             slab: UnsafeCell::new(slab),
             free_head: Cell::new(UNTRACKED),
             count0: Cell::new(0),
-            threshold0: Cell::new(700),
+            trigger0: Cell::new(automatic_trigger(true, DEFAULT_THRESHOLD0)),
+            threshold0: Cell::new(DEFAULT_THRESHOLD0),
+            enabled: Cell::new(true),
+            long_lived_pending: Cell::new(0),
+            long_lived_total: Cell::new(0),
             poisoned: Cell::new(false),
             collecting: Cell::new(false),
             inbox: Arc::new(GcRemoteInbox::new()),
@@ -416,12 +453,14 @@ impl GcRegistryHot {
         unsafe { &mut *self.slab.get() }
     }
 
+    /// Link a new entry at the tail of generation 0. Returns whether the
+    /// young count now exceeds the automatic-collection trigger (U14e).
     #[inline]
-    fn track(&self, link: &GcLink, addr: usize, link_off: u16, kind: GcKind) {
+    fn track(&self, link: &GcLink, addr: usize, link_off: u16, kind: GcKind) -> bool {
         let current = link.0.get();
         if current != UNTRACKED {
             self.retrack(link, current, addr, link_off, kind);
-            return;
+            return false;
         }
         // SAFETY: GIL-confined; no other slab reference is live.
         let slab = unsafe { self.slab() };
@@ -431,7 +470,7 @@ impl GcRegistryHot {
             free
         } else {
             let Ok(index) = u32::try_from(slab.len()) else {
-                return;
+                return false;
             };
             slab.push(GcEntry::free(UNTRACKED));
             index
@@ -447,8 +486,10 @@ impl GcRegistryHot {
         };
         slab[tail as usize].next = index;
         slab[0].prev = index;
-        self.count0.set(self.count0.get().wrapping_add(1));
+        let count0 = self.count0.get().wrapping_add(1);
+        self.count0.set(count0);
         link.0.set(index);
+        count0 > self.trigger0.get()
     }
 
     /// `link` already names an entry: the tracked body was moved into a new
@@ -472,7 +513,7 @@ impl GcRegistryHot {
                 // another interpreter group, which the GIL model forbids.
                 self.poison("a tracked link was moved across registries");
                 link.0.set(UNTRACKED);
-                self.track(link, addr, link_off, kind);
+                let _ = self.track(link, addr, link_off, kind);
             }
         }
     }
@@ -606,20 +647,49 @@ impl GcRegistryHot {
 ///
 /// A link that is already tracked (a body moved into a new payload) has its
 /// entry re-pointed instead. Skipped silently during thread teardown.
+///
+/// When the young count passes the automatic-collection threshold, the
+/// collection is marked due in the pending-hook-work word, which the VM
+/// polls at its safepoints and allocation instructions (U14e).
 #[inline]
 pub fn gc_track<T: GcTracked>(rc: &Rc<T>) {
+    gc_track_returns_pending(rc);
+}
+
+/// [`gc_track`], returning whether an automatic collection is now due, for
+/// allocation sites that hold the interpreter and can arm its VM hook at once
+/// (instance construction, U14e).
+#[inline]
+pub fn gc_track_returns_pending<T: GcTracked>(rc: &Rc<T>) -> bool {
     let Some(link) = (**rc).gc_link() else {
-        return;
+        return false;
     };
     let addr = Rc::as_ptr(rc) as usize;
     let link_addr = link as *const GcLink as usize;
     let Ok(link_off) = u16::try_from(link_addr.wrapping_sub(addr)) else {
-        return;
+        return false;
     };
     let Some(tls) = try_active_tls() else {
-        return;
+        return false;
     };
-    tls.gc_registry.track(link, addr, link_off, T::KIND);
+    if tls.gc_registry.track(link, addr, link_off, T::KIND) {
+        return mark_collection_due(tls);
+    }
+    false
+}
+
+/// The young generation passed its threshold: mark an automatic collection
+/// due, unless one is running (CPython's `!gcstate->collecting` condition;
+/// allocations made by its callbacks and finalizers are looked at again by
+/// the first allocation after it).
+#[cold]
+#[inline(never)]
+fn mark_collection_due(tls: &HotTlsState) -> bool {
+    if tls.gc_registry.collecting.get() {
+        return false;
+    }
+    tls.pending_hook_work.raise(PendingHookWork::GC);
+    true
 }
 
 /// Unregister the payload owning `link`. Called from the payload's `Drop`
@@ -671,21 +741,81 @@ pub fn gc_young_count() -> u32 {
 /// Mirror `gc.set_threshold(threshold0, ...)` into the hot registry.
 pub fn gc_set_threshold0(threshold0: i64) {
     if let Some(tls) = try_active_tls() {
-        let clamped = threshold0.clamp(0, i64::from(u32::MAX)) as u32;
-        tls.gc_registry.threshold0.set(clamped);
+        tls.gc_registry.threshold0.set(threshold0);
+        update_automatic_trigger(tls);
     }
 }
 
-/// The mirrored first threshold.
+/// The mirrored first threshold, clamped to `0..=u32::MAX`.
 pub fn gc_threshold0() -> u32 {
-    try_active_tls().map_or(700, |tls| tls.gc_registry.threshold0.get())
+    try_active_tls().map_or(DEFAULT_THRESHOLD0 as u32, |tls| {
+        tls.gc_registry
+            .threshold0
+            .get()
+            .clamp(0, i64::from(u32::MAX)) as u32
+    })
 }
 
-/// Bookkeeping of a collection of `generation` that freed nothing (U14b has
-/// no cycle detection yet): every survivor of generations `0..=generation`
-/// moves to the next older generation, as in CPython, and the young count
-/// is reset.
+/// Mirror `gc.enable()` / `gc.disable()` into the hot registry (U14e).
+pub fn gc_set_enabled(enabled: bool) {
+    if let Some(tls) = try_active_tls() {
+        tls.gc_registry.enabled.set(enabled);
+        update_automatic_trigger(tls);
+    }
+}
+
+/// Recompute the allocation trigger from the mirrored `gc` settings. A
+/// collection marked due under settings that no longer allow one is
+/// withdrawn; one newly allowed is marked by the next allocation, as in
+/// CPython.
+fn update_automatic_trigger(tls: &HotTlsState) {
+    let registry = &tls.gc_registry;
+    let trigger = automatic_trigger(registry.enabled.get(), registry.threshold0.get());
+    registry.trigger0.set(trigger);
+    if trigger == u32::MAX {
+        tls.pending_hook_work.take(PendingHookWork::GC);
+    }
+}
+
+/// Whether an automatic collection is due (U14e).
+#[inline]
+pub fn gc_collection_pending() -> bool {
+    peek_active_tls().is_some_and(|tls| tls.pending_hook_work.has(PendingHookWork::GC))
+}
+
+/// Withdraw the due automatic collection, returning whether one was due.
+/// The interpreter takes it right before running the collection, so the
+/// flag is never left set by a collection that fails or nests.
+pub fn gc_take_collection_pending() -> bool {
+    peek_active_tls().is_some_and(|tls| tls.pending_hook_work.take(PendingHookWork::GC))
+}
+
+/// CPython's gen-2 guard in `gc_collect_generations`: a full collection is
+/// skipped while fewer than a quarter of the long-lived objects are new
+/// since the last one (`long_lived_pending < long_lived_total / 4`), so
+/// programs with large live heaps do not rescan them over and over.
+pub fn gc_full_collection_allowed() -> bool {
+    collector_registry().is_none_or(|registry| {
+        registry.long_lived_pending.get() >= registry.long_lived_total.get() / 4
+    })
+}
+
+/// Bookkeeping of a collection of `generation` that freed nothing: every
+/// survivor of generations `0..=generation` moves to the next older
+/// generation, as in CPython, and the young count is reset.
 pub fn gc_promote_survivors(generation: usize) {
+    promote_survivors(generation, None);
+}
+
+/// [`gc_promote_survivors`] for a real collection, with the number of
+/// tracked objects it found reachable: CPython's `gc_collect_main` adds the
+/// survivors of a generation-1 collection to `long_lived_pending`, and a full
+/// collection restarts the gen-2 guard from its survivors.
+pub(crate) fn gc_promote_collected(generation: usize, survivors: usize) {
+    promote_survivors(generation, Some(survivors));
+}
+
+fn promote_survivors(generation: usize, survivors: Option<usize>) {
     let Some(registry) = collector_registry() else {
         return;
     };
@@ -694,6 +824,20 @@ pub fn gc_promote_survivors(generation: usize) {
         registry.merge(younger, target);
     }
     registry.count0.set(0);
+    if let Some(survivors) = survivors {
+        if generation >= GC_GENERATIONS - 1 {
+            registry.long_lived_pending.set(0);
+            registry.long_lived_total.set(survivors);
+        } else if generation == GC_GENERATIONS - 2 {
+            registry
+                .long_lived_pending
+                .set(registry.long_lived_pending.get().saturating_add(survivors));
+        }
+    }
+    // The young count no longer exceeds any threshold.
+    if let Some(tls) = try_active_tls() {
+        tls.pending_hook_work.take(PendingHookWork::GC);
+    }
 }
 
 /// `gc.freeze()`: move every tracked object to the permanent generation and
@@ -706,6 +850,9 @@ pub fn gc_freeze() {
         registry.merge(generation, GC_PERMANENT_GENERATION);
     }
     registry.count0.set(0);
+    if let Some(tls) = try_active_tls() {
+        tls.pending_hook_work.take(PendingHookWork::GC);
+    }
 }
 
 /// `gc.unfreeze()`: move the permanent generation back into the oldest one.
@@ -805,13 +952,22 @@ pub(crate) fn gc_merge_and_snapshot_candidates(generation: usize) -> Vec<(GcKind
 /// (a stale entry would point at freed memory).
 #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
 pub(crate) fn gc_invalid_link_count() -> usize {
+    gc_invalid_link_count_upto(GC_PERMANENT_GENERATION)
+}
+
+/// [`gc_invalid_link_count`] over generations `0..=max_generation` only: a
+/// young collection checks what it is about to scan, so the debug-build
+/// check stays proportional to the collection (automatic collections run
+/// every few hundred allocations, U14e).
+#[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
+pub(crate) fn gc_invalid_link_count_upto(max_generation: usize) -> usize {
     let Some(registry) = collector_registry() else {
         return 0;
     };
     // SAFETY: GIL-confined; the slab is only read here.
     let slab = unsafe { registry.slab() };
     let mut invalid = 0;
-    for generation in 0..=GC_PERMANENT_GENERATION {
+    for generation in 0..=max_generation.min(GC_PERMANENT_GENERATION) {
         let mut cursor = slab[generation].next;
         while cursor as usize != generation {
             let entry = slab[cursor as usize];

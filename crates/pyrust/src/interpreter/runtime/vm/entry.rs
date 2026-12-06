@@ -446,7 +446,7 @@ impl Interpreter {
         self.exc_saved_active.truncate(exc_saved_active_entry_depth);
         self.active_exception = saved_active;
         self.cold.push_exc_ctx_marks = saved_push_exc_ctx_marks;
-        if self.vm_hooks_flags & (VM_HOOK_WEAKREF | VM_HOOK_FINALIZER_ARMED) != 0
+        if self.vm_hooks_flags & (VM_HOOK_SAFEPOINT | VM_HOOK_FINALIZER_ARMED) != 0
             && pyrust_core::has_pending_hook_work()
         {
             self.drain_frame_exit_hooks();
