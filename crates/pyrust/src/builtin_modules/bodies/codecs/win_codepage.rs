@@ -97,11 +97,7 @@ pub(super) fn require_str_pos(val: &Value, func_name: &str, pos: usize) -> Resul
     })
 }
 
-pub(super) fn check_errors_pos(
-    val: Option<&Value>,
-    func_name: &str,
-    pos: usize,
-) -> Result<String> {
+pub(super) fn check_errors_pos(val: Option<&Value>, func_name: &str, pos: usize) -> Result<String> {
     match val {
         None => Ok("strict".to_string()),
         Some(v) if v.is_none() => Ok("strict".to_string()),
@@ -158,8 +154,7 @@ fn utf16_to_py_string(units: &[u16]) -> String {
             && i + 1 < units.len()
             && (0xDC00..=0xDFFF).contains(&units[i + 1])
         {
-            let cp =
-                0x10000 + ((u32::from(u) - 0xD800) << 10) + (u32::from(units[i + 1]) - 0xDC00);
+            let cp = 0x10000 + ((u32::from(u) - 0xD800) << 10) + (u32::from(units[i + 1]) - 0xDC00);
             if let Some(ch) = char::from_u32(cp) {
                 out.push(ch);
             }
@@ -387,9 +382,8 @@ fn mb_to_wide_chunk(
     let len = slice.len() as i32;
     // SAFETY: `slice` has `len` valid bytes; passing `null_mut()` and `0`
     // queries the required UTF-16 output length.
-    let mut needed = unsafe {
-        MultiByteToWideChar(code_page, *flags, slice.as_ptr(), len, null_mut(), 0)
-    };
+    let mut needed =
+        unsafe { MultiByteToWideChar(code_page, *flags, slice.as_ptr(), len, null_mut(), 0) };
     if needed <= 0 {
         // SAFETY: `GetLastError` reads the calling thread's last Win32 error.
         let mut err = unsafe { GetLastError() };
@@ -399,9 +393,8 @@ fn mb_to_wide_chunk(
             // dwFlags == 0.
             *flags = 0;
             // SAFETY: same as above with `dwFlags = 0`.
-            needed = unsafe {
-                MultiByteToWideChar(code_page, 0, slice.as_ptr(), len, null_mut(), 0)
-            };
+            needed =
+                unsafe { MultiByteToWideChar(code_page, 0, slice.as_ptr(), len, null_mut(), 0) };
             if needed <= 0 {
                 // SAFETY: `GetLastError` reads the calling thread's last Win32 error.
                 err = unsafe { GetLastError() };
@@ -486,8 +479,7 @@ fn decode_code_page_errors(
             break;
         }
 
-        let exc =
-            make_unicode_decode_error(&enc_name, raw, start, start + 1, DECODE_ERR_REASON)?;
+        let exc = make_unicode_decode_error(&enc_name, raw, start, start + 1, DECODE_ERR_REASON)?;
         let (rep, next_start) = invoke_decode_error(interp, errors, exc, n)?;
         out.push_str(&rep);
         start = next_start;
