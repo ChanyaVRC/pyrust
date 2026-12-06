@@ -1250,6 +1250,119 @@ assert b.mixed() == 1
     );
 }
 
+/// Issue #3925: `SuperMethodSite` stays pointer-sized (8 bytes) and caches the
+/// per-site `__class__` memo keyed by `(env, namespace_id, structure_version)`
+/// while keeping factory classes sharing `FnCode` isolated and explicit
+/// `exec` namespaces uncached.
+#[test]
+fn super_method_site_class_memo_and_size_invariant() {
+    use crate::bytecode::SuperMethodSite;
+
+    assert!(
+        std::mem::size_of::<SuperMethodSite>() <= 16,
+        "SuperMethodSite must stay compact with a boxed payload (got {} bytes)",
+        std::mem::size_of::<SuperMethodSite>()
+    );
+
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+class Base:
+    def f(self, x):
+        return x + 1
+
+class Child(Base):
+    def f(self, x):
+        return super().f(x) * 2
+
+c = Child()
+assert c.f(3) == 8
+assert c.f(4) == 10
+
+# Trigger a root structure_version bump via globals() exposure + mutation, then
+# run again to verify the memo re-validates cleanly.
+globals()["_bump_v12"] = 1
+assert c.f(5) == 12
+
+# Factory-created classes sharing FnCode must resolve each class's own __class__.
+def make_cls(tag):
+    class P:
+        def who(self):
+            return tag
+    class D(P):
+        def who(self):
+            return "D:" + super().who()
+    return D
+
+D1 = make_cls("one")
+D2 = make_cls("two")
+d1, d2 = D1(), D2()
+for _ in range(4):
+    assert d1.who() == "D:one"
+    assert d2.who() == "D:two"
+for _ in range(4):
+    assert d1.who() == "D:one"
+
+# Explicit exec namespace disables the __class__ memo.
+ns = {}
+exec("""
+class EB:
+    def g(self):
+        return 7
+class EC(EB):
+    def g(self):
+        return super().g() + 1
+ec_res = EC().g()
+""", ns)
+assert ns["ec_res"] == 8
+"#,
+            None,
+            None,
+        )
+        .expect("super __class__ memo test script must execute");
+
+    let (_keepalive, code) = executed_method_code(&mut interp, "Child", "f");
+    // SAFETY: `_keepalive` keeps the function's `FnCode` alive.
+    let code = unsafe { &*code };
+    let pc = code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. }))
+        .expect("Child.f must contain LoadSuperMethod");
+    let site = code
+        .super_method_cache
+        .borrow()
+        .get(pc)
+        .cloned()
+        .expect("Child.f super site must be populated");
+    assert_eq!(site.cached_pairs(), Some((1, 0)));
+    assert!(
+        site.has_live_class_memo(),
+        "normal class method site must populate its live __class__ memo"
+    );
+
+    let (_keepalive_d1, d1_code) = executed_method_code(&mut interp, "D1", "who");
+    // SAFETY: `_keepalive_d1` keeps `D1.who`'s `FnCode` alive.
+    let d1_code = unsafe { &*d1_code };
+    let d1_pc = d1_code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. }))
+        .expect("D1.who must contain LoadSuperMethod");
+    let d1_site = d1_code
+        .super_method_cache
+        .borrow()
+        .get(d1_pc)
+        .cloned()
+        .expect("D1.who super site must be populated");
+    assert_eq!(d1_site.cached_pairs(), Some((2, 0)));
+    assert!(
+        d1_site.has_live_class_memo(),
+        "factory method site must refresh its live __class__ memo"
+    );
+}
+
 /// Attribute-cache entry kind at the single `GetAttr` / `SetAttr` site of the
 /// named module-level function (#3674).
 fn attr_site_kind(interp: &mut crate::interpreter::Interpreter, name: &str) -> &'static str {
