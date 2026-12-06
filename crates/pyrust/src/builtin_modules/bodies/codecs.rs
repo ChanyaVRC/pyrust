@@ -28,6 +28,9 @@ mod registry;
 mod single_byte;
 #[path = "codecs/support.rs"]
 mod support;
+#[cfg(windows)]
+#[path = "codecs/win_codepage.rs"]
+mod win_codepage;
 
 use pyrust_derive::pyrust_module;
 
@@ -1138,6 +1141,84 @@ pyrust_module! {
         lowlevel::utf_7_decode_impl(_interp, &input, &errors, final_flag)
     }
 
+    #[cfg(windows)]
+    fn code_page_encode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("code_page_encode", args, 2, 3)?;
+        let cp = win_codepage::parse_code_page(_interp, &pos[0].value, "code_page_encode")?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(2).map(|a| &a.value),
+            "code_page_encode",
+            3,
+        )?;
+        win_codepage::code_page_encode_impl(
+            _interp,
+            cp,
+            &pos[1].value,
+            &errors,
+            "code_page_encode",
+            2,
+        )
+    }
+
+    #[cfg(windows)]
+    fn code_page_decode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("code_page_decode", args, 2, 4)?;
+        let cp = win_codepage::parse_code_page(_interp, &pos[0].value, "code_page_decode")?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(2).map(|a| &a.value),
+            "code_page_decode",
+            3,
+        )?;
+        let final_flag = parse_final(_interp, pos.get(3).map(|a| a.value.clone()), false)?;
+        win_codepage::code_page_decode_impl(_interp, cp, &pos[1].value, &errors, final_flag)
+    }
+
+    #[cfg(windows)]
+    fn mbcs_encode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("mbcs_encode", args, 1, 2)?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(1).map(|a| &a.value),
+            "mbcs_encode",
+            2,
+        )?;
+        win_codepage::mbcs_encode_impl(_interp, &pos[0].value, &errors)
+    }
+
+    #[cfg(windows)]
+    fn mbcs_decode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("mbcs_decode", args, 1, 3)?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(1).map(|a| &a.value),
+            "mbcs_decode",
+            2,
+        )?;
+        let final_flag = parse_final(_interp, pos.get(2).map(|a| a.value.clone()), false)?;
+        win_codepage::mbcs_decode_impl(_interp, &pos[0].value, &errors, final_flag)
+    }
+
+    #[cfg(windows)]
+    fn oem_encode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("oem_encode", args, 1, 2)?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(1).map(|a| &a.value),
+            "oem_encode",
+            2,
+        )?;
+        win_codepage::oem_encode_impl(_interp, &pos[0].value, &errors)
+    }
+
+    #[cfg(windows)]
+    fn oem_decode(args) -> Result<Value> {
+        let pos = win_codepage::check_pos_only("oem_decode", args, 1, 3)?;
+        let errors = win_codepage::check_errors_pos(
+            pos.get(1).map(|a| &a.value),
+            "oem_decode",
+            2,
+        )?;
+        let final_flag = parse_final(_interp, pos.get(2).map(|a| a.value.clone()), false)?;
+        win_codepage::oem_decode_impl(_interp, &pos[0].value, &errors, final_flag)
+    }
+
     // ── Hidden Internal Helpers (removed from `codecs.__dict__` on load) ─────
 
     fn _surrogateescape_errors(args) -> Result<Value> {
@@ -1236,6 +1317,24 @@ pyrust_module! {
         let input = b.take(0).unwrap();
         let errors = support::check_errors_arg(b.take(1))?;
         lowlevel::utf_7_decode_impl(_interp, &input, &errors, true)
+    }
+
+    #[cfg(windows)]
+    fn _mbcs_decode_final(args) -> Result<Value> {
+        let s = fn_sig("decode", &["input", "errors"], 1, false);
+        let mut b = bind(&s, args)?;
+        let input = b.take(0).unwrap();
+        let errors = support::check_errors_arg(b.take(1))?;
+        win_codepage::mbcs_decode_impl(_interp, &input, &errors, true)
+    }
+
+    #[cfg(windows)]
+    fn _oem_decode_final(args) -> Result<Value> {
+        let s = fn_sig("decode", &["input", "errors"], 1, false);
+        let mut b = bind(&s, args)?;
+        let input = b.take(0).unwrap();
+        let errors = support::check_errors_arg(b.take(1))?;
+        win_codepage::oem_decode_impl(_interp, &input, &errors, true)
     }
 
     fn _cp1252_encode(args) -> Result<Value> {

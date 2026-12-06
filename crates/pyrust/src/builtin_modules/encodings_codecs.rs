@@ -12,6 +12,8 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::link_class_bases;
 use crate::builtin_registry::ModuleRegs;
+#[cfg(not(windows))]
+use crate::error::PyError;
 use crate::error::Result;
 use crate::interpreter::builtin_args::{PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
@@ -79,6 +81,62 @@ fn populate_codec_submodule(
     Ok(())
 }
 
+#[cfg(windows)]
+fn populate_windows_codec_submodule(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+    canonical_name: &str,
+    enc_attr: &str,
+    dec_attr: &str,
+) -> Result<()> {
+    let codecs_mod = interp.load_module("codecs")?;
+    let low_enc = interp.get_attr(&codecs_mod, enc_attr)?;
+    let low_dec = interp.get_attr(&codecs_mod, dec_attr)?;
+    let info = lookup_codec_info(interp, canonical_name)?;
+    let encode_fn = interp.get_attr(&info, "encode")?;
+    let decode_fn = interp.get_attr(&info, "decode")?;
+    let inc_enc = interp.get_attr(&info, "incrementalencoder")?;
+    let inc_dec = interp.get_attr(&info, "incrementaldecoder")?;
+    let stream_reader = interp.get_attr(&info, "streamreader")?;
+    let stream_writer = interp.get_attr(&info, "streamwriter")?;
+
+    let mut m = module.borrow_mut();
+    m.insert_attr("codecs".to_string(), codecs_mod);
+    m.insert_attr(enc_attr.to_string(), low_enc);
+    m.insert_attr(dec_attr.to_string(), low_dec);
+    m.insert_attr("encode".to_string(), encode_fn);
+    m.insert_attr("decode".to_string(), decode_fn);
+    m.insert_attr("IncrementalEncoder".to_string(), inc_enc);
+    m.insert_attr("IncrementalDecoder".to_string(), inc_dec);
+    m.insert_attr("StreamReader".to_string(), stream_reader);
+    m.insert_attr("StreamWriter".to_string(), stream_writer);
+    Ok(())
+}
+
+pub mod encodings_mbcs {
+    use super::*;
+
+    pyrust_module_identity!("encodings.mbcs");
+
+    pyrust_module! {
+        fn getregentry() -> Result<Value> {
+            lookup_codec_info(_interp, "mbcs")
+        }
+    }
+}
+
+pub mod encodings_oem {
+    use super::*;
+
+    pyrust_module_identity!("encodings.oem");
+
+    pyrust_module! {
+        fn getregentry() -> Result<Value> {
+            lookup_codec_info(_interp, "oem")
+        }
+    }
+}
+
 macro_rules! define_encoding_codec_submodules {
     (
         $(
@@ -144,6 +202,14 @@ macro_rules! define_encoding_codec_submodules {
                     regs: $mod_ident::REGS,
                 },
             )*
+            ModuleRegs {
+                name: encodings_mbcs::MODULE_NAME,
+                regs: encodings_mbcs::REGS,
+            },
+            ModuleRegs {
+                name: encodings_oem::MODULE_NAME,
+                regs: encodings_oem::REGS,
+            },
         ];
 
         pub(crate) fn load_builtin_module(name: &str) -> Option<Value> {
@@ -151,12 +217,14 @@ macro_rules! define_encoding_codec_submodules {
                 $(
                     $py_name => Some($mod_ident::module()),
                 )*
+                "encodings.mbcs" => Some(encodings_mbcs::module()),
+                "encodings.oem" => Some(encodings_oem::module()),
                 _ => None,
             }
         }
 
         pub(crate) fn is_builtin_module(name: &str) -> bool {
-            matches!(name, $($py_name)|*)
+            matches!(name, $($py_name)|* | "encodings.mbcs" | "encodings.oem")
         }
 
         pub(crate) fn post_load_init(
@@ -171,6 +239,48 @@ macro_rules! define_encoding_codec_submodules {
                         Ok(true)
                     }
                 )*
+                "encodings.mbcs" => {
+                    #[cfg(windows)]
+                    {
+                        populate_windows_codec_submodule(
+                            interp,
+                            module,
+                            "mbcs",
+                            "mbcs_encode",
+                            "mbcs_decode",
+                        )?;
+                        Ok(true)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (interp, module);
+                        Err(PyError::named(
+                            "ImportError",
+                            "cannot import name 'mbcs_encode' from 'codecs'",
+                        ))
+                    }
+                }
+                "encodings.oem" => {
+                    #[cfg(windows)]
+                    {
+                        populate_windows_codec_submodule(
+                            interp,
+                            module,
+                            "oem",
+                            "oem_encode",
+                            "oem_decode",
+                        )?;
+                        Ok(true)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (interp, module);
+                        Err(PyError::named(
+                            "ImportError",
+                            "cannot import name 'oem_encode' from 'codecs'",
+                        ))
+                    }
+                }
                 _ => Ok(false),
             }
         }

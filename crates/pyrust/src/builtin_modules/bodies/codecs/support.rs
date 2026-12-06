@@ -41,6 +41,10 @@ pub(super) enum StatelessCodecKind {
     Base64,
     Quopri,
     Uu,
+    #[cfg(windows)]
+    Mbcs,
+    #[cfg(windows)]
+    Oem,
 }
 
 /// Hidden classes needed to build single-byte `CodecInfo` objects lazily.
