@@ -13,7 +13,6 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
 
-use super::cjk::cjk_encode_impl;
 use super::lowlevel::{
     BOM_UTF8_BYTES, ascii_decode_impl, ascii_encode_impl, base64_decode_impl, base64_encode_impl,
     cp1252_decode_impl, cp1252_encode_impl, hex_decode_impl, hex_encode_impl, latin_1_decode_impl,
@@ -1453,7 +1452,6 @@ pub(super) fn stateless_inc_encode(
         StatelessCodecKind::SingleByte(idx) => {
             single_byte_encode_impl(interp, &input, &errors, usize::from(idx))?
         }
-        StatelessCodecKind::Cjk(idx) => cjk_encode_impl(interp, &input, &errors, usize::from(idx))?,
         StatelessCodecKind::UnicodeEscape => unicode_escape_encode_impl(&input)?,
         StatelessCodecKind::RawUnicodeEscape => raw_unicode_escape_encode_impl(&input)?,
         StatelessCodecKind::Utf7 => utf_7_encode_impl(&input)?,
@@ -1504,8 +1502,7 @@ pub(super) fn stateless_inc_decode(
         StatelessCodecKind::Base64 => base64_decode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Quopri => quopri_decode_impl(interp, &input, &errors)?,
         StatelessCodecKind::Uu => uu_decode_impl(interp, &input, &errors)?,
-        StatelessCodecKind::Cjk(_)
-        | StatelessCodecKind::Utf8
+        StatelessCodecKind::Utf8
         | StatelessCodecKind::Utf16Le
         | StatelessCodecKind::Utf16Be
         | StatelessCodecKind::Utf32Le

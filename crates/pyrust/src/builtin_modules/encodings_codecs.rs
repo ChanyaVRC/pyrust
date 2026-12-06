@@ -4,17 +4,23 @@
 //! Each generated submodule delegates to PyRust's `codecs` registry and exposes:
 //! `getregentry()`, `encode`, `decode`, `Codec`, `IncrementalEncoder`,
 //! `IncrementalDecoder`, `StreamReader`, and `StreamWriter`.
+//!
+//! The CJK submodules (`encodings.shift_jis`, `encodings.hz`, ...) mirror
+//! CPython's generated `encodings/<cjk>.py` shape instead: `codec` is the
+//! `_codecs_<xx>.getcodec()` object and the classes derive from the native
+//! `_multibytecodec` bases (issue #3912).  `encodings.charmap`,
+//! `encodings.iso8859_1` and `encodings.undefined` follow their CPython modules
+//! as well.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::json::args::{Sig, bind};
 use crate::builtin_modules::macros::link_class_bases;
 use crate::builtin_registry::ModuleRegs;
-#[cfg(not(windows))]
-use crate::error::PyError;
-use crate::error::Result;
+use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyModule, Value, ValueKind};
@@ -219,12 +225,14 @@ macro_rules! define_encoding_codec_submodules {
                 )*
                 "encodings.mbcs" => Some(encodings_mbcs::module()),
                 "encodings.oem" => Some(encodings_oem::module()),
-                _ => None,
+                _ => load_cjk_module(name).or_else(|| load_extra_module(name)),
             }
         }
 
         pub(crate) fn is_builtin_module(name: &str) -> bool {
             matches!(name, $($py_name)|* | "encodings.mbcs" | "encodings.oem")
+                || is_cjk_module(name)
+                || is_extra_module(name)
         }
 
         pub(crate) fn post_load_init(
@@ -281,7 +289,7 @@ macro_rules! define_encoding_codec_submodules {
                         ))
                     }
                 }
-                _ => Ok(false),
+                _ => post_load_cjk_or_extra(name, interp, module),
             }
         }
     };
@@ -299,16 +307,6 @@ define_encoding_codec_submodules! {
     encodings_utf_32_le => ("encodings.utf_32_le", "utf-32-le"),
     encodings_utf_32_be => ("encodings.utf_32_be", "utf-32-be"),
     encodings_cp1252 => ("encodings.cp1252", "cp1252"),
-    encodings_big5 => ("encodings.big5", "big5"),
-    encodings_cp932 => ("encodings.cp932", "cp932"),
-    encodings_cp949 => ("encodings.cp949", "cp949"),
-    encodings_cp950 => ("encodings.cp950", "cp950"),
-    encodings_euc_jp => ("encodings.euc_jp", "euc_jp"),
-    encodings_euc_kr => ("encodings.euc_kr", "euc_kr"),
-    encodings_gb18030 => ("encodings.gb18030", "gb18030"),
-    encodings_gb2312 => ("encodings.gb2312", "gb2312"),
-    encodings_gbk => ("encodings.gbk", "gbk"),
-    encodings_shift_jis => ("encodings.shift_jis", "shift_jis"),
     encodings_cp037 => ("encodings.cp037", "cp037"),
     encodings_cp1006 => ("encodings.cp1006", "cp1006"),
     encodings_cp1026 => ("encodings.cp1026", "cp1026"),
@@ -387,4 +385,710 @@ define_encoding_codec_submodules! {
     encodings_bz2_codec => ("encodings.bz2_codec", "bz2"),
     encodings_quopri_codec => ("encodings.quopri_codec", "quopri"),
     encodings_uu_codec => ("encodings.uu_codec", "uu"),
+}
+
+// ── `encodings.<cjk codec>` (issues #3789, #3912) ────────────────────────────
+
+/// The `pyrust_builtins::cjk` index of the codec of module `encodings.<name>`.
+fn cjk_index(module_name: &str) -> Result<usize> {
+    let name = module_name.trim_start_matches("encodings.");
+    pyrust_builtins::cjk::find_normalized(name)
+        .ok_or_else(|| PyError::runtime(format!("{module_name}: unknown CJK codec")))
+}
+
+/// `getregentry()` of a CJK codec module: a new `CodecInfo` over the
+/// module's classes.
+fn cjk_getregentry(interp: &mut Interpreter, module_name: &str) -> Result<Value> {
+    let idx = cjk_index(module_name)?;
+    crate::builtin_modules::codecs::cjk::new_codec_info(interp, idx)
+}
+
+/// Bind the globals of a generated CJK codec module (`Lib/encodings/<name>.py`):
+///
+/// ```python
+/// import _codecs_xx, codecs
+/// import _multibytecodec as mbc
+/// codec = _codecs_xx.getcodec('<name>')
+/// class Codec(codecs.Codec): ...
+/// class IncrementalEncoder(mbc.MultibyteIncrementalEncoder, codecs.IncrementalEncoder): ...
+/// class IncrementalDecoder(mbc.MultibyteIncrementalDecoder, codecs.IncrementalDecoder): ...
+/// class StreamReader(Codec, mbc.MultibyteStreamReader, codecs.StreamReader): ...
+/// class StreamWriter(Codec, mbc.MultibyteStreamWriter, codecs.StreamWriter): ...
+/// ```
+///
+/// The classes are shared with `codecs.lookup(<name>)`.
+fn populate_cjk_submodule(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+    module_name: &str,
+) -> Result<()> {
+    let idx = cjk_index(module_name)?;
+    let parts = crate::builtin_modules::codecs::cjk::cjk_parts(interp, idx)?;
+    let cjk_module_name = format!("_codecs_{}", pyrust_builtins::cjk::module(idx).suffix());
+    let cjk_module = interp.load_module(&cjk_module_name)?;
+    let codecs_mod = interp.load_module("codecs")?;
+    let mbc = interp.load_module("_multibytecodec")?;
+    let mut m = module.borrow_mut();
+    m.insert_attr(cjk_module_name, cjk_module);
+    m.insert_attr("codecs".to_string(), codecs_mod);
+    m.insert_attr("mbc".to_string(), mbc);
+    m.insert_attr("codec".to_string(), parts.codec);
+    m.insert_attr("Codec".to_string(), parts.codec_class);
+    m.insert_attr("IncrementalEncoder".to_string(), parts.inc_enc);
+    m.insert_attr("IncrementalDecoder".to_string(), parts.inc_dec);
+    m.insert_attr("StreamReader".to_string(), parts.reader);
+    m.insert_attr("StreamWriter".to_string(), parts.writer);
+    Ok(())
+}
+
+macro_rules! define_cjk_encoding_submodules {
+    ($($mod_ident:ident => $py_name:literal),* $(,)?) => {
+        $(
+            pub mod $mod_ident {
+                use super::*;
+
+                pyrust_module_identity!($py_name);
+
+                pyrust_module! {
+                    fn getregentry() -> Result<Value> {
+                        cjk_getregentry(_interp, MODULE_NAME)
+                    }
+                }
+            }
+        )*
+
+        /// Registry rows for the CJK codec submodules.
+        pub(crate) static CJK_MODULE_REGS: &[ModuleRegs] = &[
+            $(
+                ModuleRegs {
+                    name: $mod_ident::MODULE_NAME,
+                    regs: $mod_ident::REGS,
+                },
+            )*
+        ];
+
+        fn load_cjk_module(name: &str) -> Option<Value> {
+            match name {
+                $(
+                    $py_name => Some($mod_ident::module()),
+                )*
+                _ => None,
+            }
+        }
+
+        fn is_cjk_module(name: &str) -> bool {
+            matches!(name, $($py_name)|*)
+        }
+    };
+}
+
+define_cjk_encoding_submodules! {
+    encodings_shift_jis => "encodings.shift_jis",
+    encodings_cp932 => "encodings.cp932",
+    encodings_euc_jp => "encodings.euc_jp",
+    encodings_gbk => "encodings.gbk",
+    encodings_gb2312 => "encodings.gb2312",
+    encodings_gb18030 => "encodings.gb18030",
+    encodings_big5 => "encodings.big5",
+    encodings_cp950 => "encodings.cp950",
+    encodings_euc_kr => "encodings.euc_kr",
+    encodings_cp949 => "encodings.cp949",
+    encodings_iso2022_jp => "encodings.iso2022_jp",
+    encodings_iso2022_jp_1 => "encodings.iso2022_jp_1",
+    encodings_iso2022_jp_2 => "encodings.iso2022_jp_2",
+    encodings_iso2022_jp_2004 => "encodings.iso2022_jp_2004",
+    encodings_iso2022_jp_3 => "encodings.iso2022_jp_3",
+    encodings_iso2022_jp_ext => "encodings.iso2022_jp_ext",
+    encodings_iso2022_kr => "encodings.iso2022_kr",
+    encodings_shift_jis_2004 => "encodings.shift_jis_2004",
+    encodings_shift_jisx0213 => "encodings.shift_jisx0213",
+    encodings_euc_jis_2004 => "encodings.euc_jis_2004",
+    encodings_euc_jisx0213 => "encodings.euc_jisx0213",
+    encodings_big5hkscs => "encodings.big5hkscs",
+    encodings_johab => "encodings.johab",
+    encodings_hz => "encodings.hz",
+}
+
+// ── `encodings.charmap`, `encodings.iso8859_1`, `encodings.undefined` ───────
+
+/// A Python-level signature for [`bind`].
+const fn py_sig(qualname: &'static str, params: &'static [&'static str], defaults: usize) -> Sig {
+    Sig {
+        qualname,
+        params,
+        defaults,
+        kwonly: &[],
+        var_kw: false,
+    }
+}
+
+fn call_keywords(
+    interp: &mut Interpreter,
+    callee: Value,
+    keywords: Vec<(&str, Value)>,
+) -> Result<Value> {
+    let expanded: Vec<ExpandedCallArg> = keywords
+        .into_iter()
+        .map(|(name, value)| ExpandedCallArg {
+            name: Some(name.to_string()),
+            value,
+        })
+        .collect();
+    interp.call_function_expanded(callee, &expanded)
+}
+
+fn set_instance_attr(
+    interp: &mut Interpreter,
+    target: &Value,
+    name: &str,
+    value: Value,
+) -> Result<()> {
+    call_positional(
+        interp,
+        Value::builtin_function("setattr"),
+        &[target.clone(), Value::string(name), value],
+    )?;
+    Ok(())
+}
+
+/// `result[0]` of a `(output, length)` codec result.
+fn first_item(interp: &mut Interpreter, result: &Value) -> Result<Value> {
+    if let Some(items) = result.as_tuple()
+        && let Some(first) = items.first()
+    {
+        return Ok(first.clone());
+    }
+    let getitem = interp.get_attr(result, "__getitem__")?;
+    call_positional(interp, getitem, &[Value::int(0)])
+}
+
+/// `codecs.<name>`.
+fn codecs_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
+    let codecs_mod = interp.load_module("codecs")?;
+    interp.get_attr(&codecs_mod, name)
+}
+
+/// A global of the (already imported) module `module_name`.
+fn module_global(interp: &mut Interpreter, module_name: &str, name: &str) -> Result<Value> {
+    let module = interp.load_module(module_name)?;
+    interp.get_attr(&module, name)
+}
+
+/// Link the classes of a generated codec module to their `codecs` bases:
+/// `Codec(codecs.Codec)`, `IncrementalEncoder(codecs.IncrementalEncoder)`,
+/// `IncrementalDecoder(codecs.IncrementalDecoder)`,
+/// `StreamWriter(Codec, codecs.StreamWriter)` and
+/// `StreamReader(Codec, codecs.StreamReader)`; `codec_attrs` become class
+/// attributes of `Codec`.
+fn link_codec_module_classes(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+    codec_attrs: Vec<(&str, Value)>,
+) -> Result<()> {
+    let codecs_mod = interp.load_module("codecs")?;
+    let class_of = |value: &Value, name: &str| match value.kind() {
+        ValueKind::PyClass(class) => Ok(Rc::clone(class)),
+        _ => Err(PyError::runtime(format!("{name} is not a class"))),
+    };
+    let local = |name: &str| {
+        let value = module
+            .borrow()
+            .get_attr_value(name)
+            .ok_or_else(|| PyError::runtime(format!("missing class {name}")))?;
+        class_of(&value, name)
+    };
+    let codec = local("Codec")?;
+    let mut base = |name: &str| -> Result<Rc<RefCell<crate::value::PyClass>>> {
+        let value = interp.get_attr(&codecs_mod, name)?;
+        class_of(&value, name)
+    };
+    link_class_bases(&codec, vec![base("Codec")?]);
+    link_class_bases(
+        &local("IncrementalEncoder")?,
+        vec![base("IncrementalEncoder")?],
+    );
+    link_class_bases(
+        &local("IncrementalDecoder")?,
+        vec![base("IncrementalDecoder")?],
+    );
+    link_class_bases(
+        &local("StreamWriter")?,
+        vec![Rc::clone(&codec), base("StreamWriter")?],
+    );
+    link_class_bases(
+        &local("StreamReader")?,
+        vec![Rc::clone(&codec), base("StreamReader")?],
+    );
+    {
+        let mut class = codec.borrow_mut();
+        for (name, value) in codec_attrs {
+            class.attrs.insert(name.to_string(), value);
+        }
+        class.bump_mutation_version();
+    }
+    module
+        .borrow_mut()
+        .insert_attr("codecs".to_string(), codecs_mod);
+    Ok(())
+}
+
+/// `codecs.CodecInfo(name=..., encode=..., ...)` over the classes of module
+/// `module_name`; `instance_methods` picks `Codec().encode` over `Codec.encode`.
+fn module_codec_info(
+    interp: &mut Interpreter,
+    module_name: &str,
+    codec_name: &str,
+    instance_methods: bool,
+) -> Result<Value> {
+    let codec_cls = module_global(interp, module_name, "Codec")?;
+    let (encode, decode) = if instance_methods {
+        let a = call_positional(interp, codec_cls.clone(), &[])?;
+        let encode = interp.get_attr(&a, "encode")?;
+        let b = call_positional(interp, codec_cls, &[])?;
+        (encode, interp.get_attr(&b, "decode")?)
+    } else {
+        (
+            interp.get_attr(&codec_cls, "encode")?,
+            interp.get_attr(&codec_cls, "decode")?,
+        )
+    };
+    let inc_enc = module_global(interp, module_name, "IncrementalEncoder")?;
+    let inc_dec = module_global(interp, module_name, "IncrementalDecoder")?;
+    let writer = module_global(interp, module_name, "StreamWriter")?;
+    let reader = module_global(interp, module_name, "StreamReader")?;
+    let codec_info = codecs_attr(interp, "CodecInfo")?;
+    call_keywords(
+        interp,
+        codec_info,
+        vec![
+            ("name", Value::string(codec_name)),
+            ("encode", encode),
+            ("decode", decode),
+            ("incrementalencoder", inc_enc),
+            ("incrementaldecoder", inc_dec),
+            ("streamwriter", writer),
+            ("streamreader", reader),
+        ],
+    )
+}
+
+// `encodings.charmap` ---------------------------------------------------------
+
+/// `IncrementalEncoder.__init__` / `IncrementalDecoder.__init__`:
+/// `codecs.<base>.__init__(self, errors); self.mapping = mapping`.
+fn charmap_inc_init(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    base: &str,
+) -> Result<Value> {
+    let mut b = bind(&py_sig(qualname, &["self", "errors", "mapping"], 2), args)?;
+    let this = b.take(0).unwrap_or_else(Value::none);
+    let errors = b.take(1).unwrap_or_else(|| Value::string("strict"));
+    let mapping = b.take(2).unwrap_or_else(Value::none);
+    let base = codecs_attr(interp, base)?;
+    let init = interp.get_attr(&base, "__init__")?;
+    call_positional(interp, init, &[this.clone(), errors])?;
+    set_instance_attr(interp, &this, "mapping", mapping)?;
+    Ok(Value::none())
+}
+
+/// `StreamWriter.__init__` / `StreamReader.__init__`:
+/// `codecs.<base>.__init__(self, stream, errors); self.mapping = mapping`.
+fn charmap_stream_init(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    base: &str,
+) -> Result<Value> {
+    let mut b = bind(
+        &py_sig(qualname, &["self", "stream", "errors", "mapping"], 2),
+        args,
+    )?;
+    let this = b.take(0).unwrap_or_else(Value::none);
+    let stream = b.take(1).unwrap_or_else(Value::none);
+    let errors = b.take(2).unwrap_or_else(|| Value::string("strict"));
+    let mapping = b.take(3).unwrap_or_else(Value::none);
+    let base = codecs_attr(interp, base)?;
+    let init = interp.get_attr(&base, "__init__")?;
+    call_positional(interp, init, &[this.clone(), stream, errors])?;
+    set_instance_attr(interp, &this, "mapping", mapping)?;
+    Ok(Value::none())
+}
+
+/// `IncrementalEncoder.encode` / `IncrementalDecoder.decode`:
+/// `codecs.charmap_<code>(input, self.errors, self.mapping)[0]`.
+fn charmap_inc_code(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    func: &str,
+) -> Result<Value> {
+    let mut b = bind(&py_sig(qualname, &["self", "input", "final"], 1), args)?;
+    let this = b.take(0).unwrap_or_else(Value::none);
+    let input = b.take(1).unwrap_or_else(Value::none);
+    let func = codecs_attr(interp, func)?;
+    let errors = interp.get_attr(&this, "errors")?;
+    let mapping = interp.get_attr(&this, "mapping")?;
+    let result = call_positional(interp, func, &[input, errors, mapping])?;
+    first_item(interp, &result)
+}
+
+/// `StreamWriter.encode` / `StreamReader.decode`:
+/// `Codec.<code>(input, errors, self.mapping)`.
+fn charmap_stream_code(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    meth: &str,
+) -> Result<Value> {
+    let mut b = bind(&py_sig(qualname, &["self", "input", "errors"], 1), args)?;
+    let this = b.take(0).unwrap_or_else(Value::none);
+    let input = b.take(1).unwrap_or_else(Value::none);
+    let errors = b.take(2).unwrap_or_else(|| Value::string("strict"));
+    let codec = module_global(interp, "encodings.charmap", "Codec")?;
+    let func = interp.get_attr(&codec, meth)?;
+    let mapping = interp.get_attr(&this, "mapping")?;
+    call_positional(interp, func, &[input, errors, mapping])
+}
+
+pub mod encodings_charmap {
+    use super::*;
+
+    pyrust_module_identity!("encodings.charmap");
+
+    pyrust_module! {
+        class Codec {
+            constants {
+                "__doc__" => Value::none(),
+            }
+        }
+
+        class IncrementalEncoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn __init__(args) -> Result<Value> {
+                charmap_inc_init(_interp, args, "IncrementalEncoder.__init__", "IncrementalEncoder")
+            }
+
+            fn encode(args) -> Result<Value> {
+                charmap_inc_code(_interp, args, "IncrementalEncoder.encode", "charmap_encode")
+            }
+        }
+
+        class IncrementalDecoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn __init__(args) -> Result<Value> {
+                charmap_inc_init(_interp, args, "IncrementalDecoder.__init__", "IncrementalDecoder")
+            }
+
+            fn decode(args) -> Result<Value> {
+                charmap_inc_code(_interp, args, "IncrementalDecoder.decode", "charmap_decode")
+            }
+        }
+
+        class StreamWriter {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn __init__(args) -> Result<Value> {
+                charmap_stream_init(_interp, args, "StreamWriter.__init__", "StreamWriter")
+            }
+
+            fn encode(args) -> Result<Value> {
+                charmap_stream_code(_interp, args, "StreamWriter.encode", "encode")
+            }
+        }
+
+        class StreamReader {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn __init__(args) -> Result<Value> {
+                charmap_stream_init(_interp, args, "StreamReader.__init__", "StreamReader")
+            }
+
+            fn decode(args) -> Result<Value> {
+                charmap_stream_code(_interp, args, "StreamReader.decode", "decode")
+            }
+        }
+
+        fn getregentry() -> Result<Value> {
+            module_codec_info(_interp, MODULE_NAME, "charmap", false)
+        }
+    }
+}
+
+/// `Codec.encode = codecs.charmap_encode` / `Codec.decode =
+/// codecs.charmap_decode` (C functions do not bind as methods).
+fn populate_charmap(interp: &mut Interpreter, module: &Rc<RefCell<PyModule>>) -> Result<()> {
+    let encode = codecs_attr(interp, "charmap_encode")?;
+    let decode = codecs_attr(interp, "charmap_decode")?;
+    link_codec_module_classes(interp, module, vec![("encode", encode), ("decode", decode)])
+}
+
+// `encodings.iso8859_1` -------------------------------------------------------
+
+const ISO8859_1: &str = "encodings.iso8859_1";
+
+/// `codecs.charmap_<code>(input, errors, <table>)` with a table global of
+/// `encodings.iso8859_1`.
+fn iso8859_1_code(
+    interp: &mut Interpreter,
+    func: &str,
+    input: Value,
+    errors: Value,
+    table: &str,
+) -> Result<Value> {
+    let func = codecs_attr(interp, func)?;
+    let table = module_global(interp, ISO8859_1, table)?;
+    call_positional(interp, func, &[input, errors, table])
+}
+
+/// `Codec.encode(self, input, errors='strict')` / `Codec.decode`.
+fn iso8859_1_codec_method(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    func: &str,
+    table: &str,
+) -> Result<Value> {
+    let mut b = bind(&py_sig(qualname, &["self", "input", "errors"], 1), args)?;
+    let input = b.take(1).unwrap_or_else(Value::none);
+    let errors = b.take(2).unwrap_or_else(|| Value::string("strict"));
+    iso8859_1_code(interp, func, input, errors, table)
+}
+
+/// `IncrementalEncoder.encode(self, input, final=False)` / `.decode`.
+fn iso8859_1_inc_method(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    func: &str,
+    table: &str,
+) -> Result<Value> {
+    let mut b = bind(&py_sig(qualname, &["self", "input", "final"], 1), args)?;
+    let this = b.take(0).unwrap_or_else(Value::none);
+    let input = b.take(1).unwrap_or_else(Value::none);
+    let errors = interp.get_attr(&this, "errors")?;
+    let result = iso8859_1_code(interp, func, input, errors, table)?;
+    first_item(interp, &result)
+}
+
+pub mod encodings_iso8859_1 {
+    use super::*;
+
+    pyrust_module_identity!("encodings.iso8859_1");
+
+    pyrust_module! {
+        class Codec {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn encode(args) -> Result<Value> {
+                iso8859_1_codec_method(_interp, args, "Codec.encode", "charmap_encode", "encoding_table")
+            }
+
+            fn decode(args) -> Result<Value> {
+                iso8859_1_codec_method(_interp, args, "Codec.decode", "charmap_decode", "decoding_table")
+            }
+        }
+
+        class IncrementalEncoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn encode(args) -> Result<Value> {
+                iso8859_1_inc_method(
+                    _interp,
+                    args,
+                    "IncrementalEncoder.encode",
+                    "charmap_encode",
+                    "encoding_table",
+                )
+            }
+        }
+
+        class IncrementalDecoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn decode(args) -> Result<Value> {
+                iso8859_1_inc_method(
+                    _interp,
+                    args,
+                    "IncrementalDecoder.decode",
+                    "charmap_decode",
+                    "decoding_table",
+                )
+            }
+        }
+
+        class StreamWriter {
+            constants {
+                "__doc__" => Value::none(),
+            }
+        }
+
+        class StreamReader {
+            constants {
+                "__doc__" => Value::none(),
+            }
+        }
+
+        fn getregentry() -> Result<Value> {
+            module_codec_info(_interp, MODULE_NAME, "iso8859-1", true)
+        }
+    }
+}
+
+/// `decoding_table = '\x00' ... '\xff'` and
+/// `encoding_table = codecs.charmap_build(decoding_table)`.
+fn populate_iso8859_1(interp: &mut Interpreter, module: &Rc<RefCell<PyModule>>) -> Result<()> {
+    link_codec_module_classes(interp, module, Vec::new())?;
+    let decoding_table: String = (0u8..=255).map(char::from).collect();
+    let decoding_table = Value::string(decoding_table);
+    let charmap_build = codecs_attr(interp, "charmap_build")?;
+    let encoding_table =
+        call_positional(interp, charmap_build, std::slice::from_ref(&decoding_table))?;
+    let mut m = module.borrow_mut();
+    m.insert_attr("decoding_table".to_string(), decoding_table);
+    m.insert_attr("encoding_table".to_string(), encoding_table);
+    Ok(())
+}
+
+// `encodings.undefined` -------------------------------------------------------
+
+/// Every method of `encodings.undefined`: bind the arguments, then
+/// `raise UnicodeError("undefined encoding")`.
+fn undefined_method(
+    args: &[ExpandedCallArg],
+    qualname: &'static str,
+    params: &'static [&'static str],
+) -> Result<Value> {
+    bind(&py_sig(qualname, params, 1), args)?;
+    Err(PyError::named("UnicodeError", "undefined encoding"))
+}
+
+pub mod encodings_undefined {
+    use super::*;
+
+    pyrust_module_identity!("encodings.undefined");
+
+    pyrust_module! {
+        class Codec {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn encode(args) -> Result<Value> {
+                let _ = _interp;
+                undefined_method(args, "Codec.encode", &["self", "input", "errors"])
+            }
+
+            fn decode(args) -> Result<Value> {
+                let _ = _interp;
+                undefined_method(args, "Codec.decode", &["self", "input", "errors"])
+            }
+        }
+
+        class IncrementalEncoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn encode(args) -> Result<Value> {
+                let _ = _interp;
+                undefined_method(args, "IncrementalEncoder.encode", &["self", "input", "final"])
+            }
+        }
+
+        class IncrementalDecoder {
+            constants {
+                "__doc__" => Value::none(),
+            }
+
+            fn decode(args) -> Result<Value> {
+                let _ = _interp;
+                undefined_method(args, "IncrementalDecoder.decode", &["self", "input", "final"])
+            }
+        }
+
+        class StreamWriter {
+            constants {
+                "__doc__" => Value::none(),
+            }
+        }
+
+        class StreamReader {
+            constants {
+                "__doc__" => Value::none(),
+            }
+        }
+
+        fn getregentry() -> Result<Value> {
+            module_codec_info(_interp, MODULE_NAME, "undefined", true)
+        }
+    }
+}
+
+/// Registry rows for `encodings.charmap`, `encodings.iso8859_1` and
+/// `encodings.undefined`.
+pub(crate) static EXTRA_MODULE_REGS: &[ModuleRegs] = &[
+    ModuleRegs {
+        name: encodings_charmap::MODULE_NAME,
+        regs: encodings_charmap::REGS,
+    },
+    ModuleRegs {
+        name: encodings_iso8859_1::MODULE_NAME,
+        regs: encodings_iso8859_1::REGS,
+    },
+    ModuleRegs {
+        name: encodings_undefined::MODULE_NAME,
+        regs: encodings_undefined::REGS,
+    },
+];
+
+fn load_extra_module(name: &str) -> Option<Value> {
+    match name {
+        "encodings.charmap" => Some(encodings_charmap::module()),
+        "encodings.iso8859_1" => Some(encodings_iso8859_1::module()),
+        "encodings.undefined" => Some(encodings_undefined::module()),
+        _ => None,
+    }
+}
+
+fn is_extra_module(name: &str) -> bool {
+    matches!(
+        name,
+        "encodings.charmap" | "encodings.iso8859_1" | "encodings.undefined"
+    )
+}
+
+fn post_load_cjk_or_extra(
+    name: &str,
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<bool> {
+    if is_cjk_module(name) {
+        populate_cjk_submodule(interp, module, name)?;
+        return Ok(true);
+    }
+    match name {
+        "encodings.charmap" => populate_charmap(interp, module)?,
+        "encodings.iso8859_1" => populate_iso8859_1(interp, module)?,
+        "encodings.undefined" => link_codec_module_classes(interp, module, Vec::new())?,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }

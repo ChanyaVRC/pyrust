@@ -13,7 +13,7 @@
 // Reference: <https://docs.python.org/3.12/library/codecs.html>
 
 #[path = "codecs/cjk.rs"]
-mod cjk;
+pub(crate) mod cjk;
 #[path = "codecs/classes.rs"]
 mod classes;
 #[path = "codecs/docs.rs"]
@@ -647,21 +647,6 @@ pyrust_module! {
     class _SingleByteCodec("Codec") {
         fn encode(args) -> Result<Value> { single_byte::codec_encode(_interp, args) }
         fn decode(args) -> Result<Value> { single_byte::codec_decode(_interp, args) }
-    }
-
-    class _CjkCodec("Codec") {
-        fn encode(args) -> Result<Value> { cjk::codec_encode(_interp, args) }
-        fn decode(args) -> Result<Value> { cjk::codec_decode(_interp, args) }
-    }
-
-    class _CjkIncDecoder("BufferedIncrementalDecoder") {
-        fn _buffer_decode(args) -> Result<Value> { cjk::inc_buffer_decode(_interp, args) }
-    }
-
-    class _CjkStreamReader("StreamReader") {
-        fn read(args) -> Result<Value> { cjk::stream_reader_read(_interp, args) }
-        fn readline(args) -> Result<Value> { cjk::stream_reader_readline(_interp, args) }
-        fn readlines(args) -> Result<Value> { cjk::stream_reader_readlines(_interp, args) }
     }
 
     // ── Registry & High-Level API Functions ──────────────────────────────────

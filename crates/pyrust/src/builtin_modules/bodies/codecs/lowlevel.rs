@@ -1269,11 +1269,13 @@ pub(super) fn charmap_encode_impl(
                     match charmap_lookup_encode(interp, map_val, sub_cp)? {
                         Some(bytes) => sub_out.extend_from_slice(&bytes),
                         None => {
+                            // `charmap_encoding_error`: an unmappable replacement
+                            // raises for the original run, not the replacement.
                             return Err(PyError::raised(make_unicode_encode_error(
                                 "charmap",
-                                sub,
-                                0,
-                                1,
+                                &s,
+                                i,
+                                j,
                                 "character maps to <undefined>",
                             )?));
                         }
@@ -1422,11 +1424,13 @@ pub(super) fn cp1252_encode_impl(
                     match cp1252_encode_cp(sub_cp) {
                         Some(b) => sub_out.push(b),
                         None => {
+                            // `charmap_encoding_error`: an unmappable replacement
+                            // raises for the original run, not the replacement.
                             return Err(PyError::raised(make_unicode_encode_error(
                                 "charmap",
-                                sub,
-                                0,
-                                1,
+                                &s,
+                                i,
+                                j,
                                 "character maps to <undefined>",
                             )?));
                         }

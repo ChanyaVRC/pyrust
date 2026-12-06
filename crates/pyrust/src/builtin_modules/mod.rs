@@ -299,6 +299,7 @@ macro_rules! pyrust_builtin_modules {
                 "runpy" => return runpy::post_load_init(interp, module),
                 "rlcompleter" => return rlcompleter::post_load_init(interp, module),
                 "_queue" => return _queue::post_load_init(interp, module),
+                "_multibytecodec" => return _multibytecodec::post_load_init(interp, module),
                 "typing" => return typing::post_load_init(interp, module),
                 "dataclasses" => return dataclasses::post_load_init(interp, module),
                 "_locale" => return _locale::post_load_init(interp, module),
@@ -1011,6 +1012,19 @@ pyrust_builtin_modules! {
     // registry, error handlers, BOM constants, incremental/stream/recoder
     // classes, and standard text + binary/text transform codecs.
     codecs,
+    // `_multibytecodec` (issue #3912): `MultibyteIncrementalEncoder` /
+    // `MultibyteIncrementalDecoder` / `MultibyteStreamReader` /
+    // `MultibyteStreamWriter` (`Modules/cjkcodecs/multibytecodec.c`); the
+    // driver lives in `codecs/cjk.rs`, the codecs in `pyrust_builtins::cjk`.
+    _multibytecodec,
+    // `_codecs_{cn,hk,iso2022,jp,kr,tw}` (issue #3912): `getcodec(name)` of
+    // `Modules/cjkcodecs/_codecs_*.c`.
+    _codecs_cn,
+    _codecs_hk,
+    _codecs_iso2022,
+    _codecs_jp,
+    _codecs_kr,
+    _codecs_tw,
     // `token` (issues #3204, #3348): 100% native Rust token constants in
     // `token.rs`.  `tokenize` (issues #3204, #3479) is 100% native Rust in
     // `tokenize.rs` on top of the stateful PEP 701 lexer
@@ -1476,6 +1490,8 @@ pub(crate) const MODULE_REG_TABLES: &[&[ModuleRegs]] = &[
     MODULE_REGS,
     asyncio_submodules::MODULE_REGS,
     encodings_codecs::MODULE_REGS,
+    encodings_codecs::CJK_MODULE_REGS,
+    encodings_codecs::EXTRA_MODULE_REGS,
     internal_shims::MODULE_REGS,
     #[cfg(test)]
     macro_tests::MODULE_REGS,
