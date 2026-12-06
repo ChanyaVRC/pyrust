@@ -685,6 +685,11 @@ impl SharedFeatureStates {
 /// densely packed in the first few cache lines.
 pub(crate) struct InterpreterColdState {
     script_dir: Option<PathBuf>,
+    /// When `true` (directory / `.zip` / `.pyz` execution via `pyrust <path>`),
+    /// `initialize_cli_startup` always prepends `script_dir` to `sys.path[0]`
+    /// even when `-P` / `-I` (`safe_path`) is active, matching CPython 3.12's
+    /// `pymain_run_file_obj` -> `pymain_run_dir_or_zip`.
+    script_force_sys_path: bool,
     /// Path to the top-level script being executed, used to populate the
     /// `filename` field of `FrameInfo` when formatting tracebacks.
     /// `None` in REPL mode (no persistent filename).
@@ -1003,6 +1008,7 @@ impl InterpreterColdState {
     ) -> Self {
         Self {
             script_dir: None,
+            script_force_sys_path: false,
             script_filename: None,
             script_define_file_dunder: true,
             defer_system_exit: false,

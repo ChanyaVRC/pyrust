@@ -1205,7 +1205,8 @@ pub(crate) fn find_spec_private_impl(
     }
 
     if let Some(text) = name.as_str()
-        && crate::builtin_modules::is_builtin_module(text)
+        && (crate::builtin_modules::is_builtin_module(text)
+            || crate::builtin_modules::runpy::native_modules::is_native_package_main_submodule(text))
     {
         return builtin_spec(interp, text);
     }
@@ -1261,7 +1262,11 @@ fn find_spec_impl(interp: &mut Interpreter, name: &Value, package: &Value) -> Re
         let module = sys_modules_get(interp, &fullname)?;
         return loaded_module_spec(interp, name, &fullname, &module, true);
     }
-    if crate::builtin_modules::is_builtin_module(&fullname_text) {
+    if crate::builtin_modules::is_builtin_module(&fullname_text)
+        || crate::builtin_modules::runpy::native_modules::is_native_package_main_submodule(
+            &fullname_text,
+        )
+    {
         return builtin_spec(interp, &fullname_text);
     }
     let parent_path = match interp.get_attr(&parent, "__path__") {

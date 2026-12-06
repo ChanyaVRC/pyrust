@@ -478,6 +478,31 @@ fn get_module_details_impl(
             format!("{name} is a namespace package and cannot be executed"),
         ));
     }
+    if super::native_modules::is_builtin_importer(interp, &loader)?
+        && let Some(name_str) = mod_name.as_str().map(str::to_string)
+        && (crate::builtin_modules::is_builtin_module(&name_str)
+            || super::native_modules::is_native_package_main_submodule(&name_str))
+    {
+        if super::native_modules::is_c_builtin_without_code(interp, &name_str)? {
+            return Err(raise_new(
+                interp,
+                &error,
+                format!("No code object available for {name_str}"),
+            ));
+        }
+        let origin = super::native_modules::native_module_origin(&name_str);
+        let run_spec = if attr(interp, &spec, "origin")
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s == "built-in"))
+            .unwrap_or(false)
+        {
+            super::native_modules::build_native_run_spec(interp, &mod_name, &loader, &origin)?
+        } else {
+            spec
+        };
+        let code = super::native_modules::make_native_module_code(&name_str, &origin);
+        return Ok(Value::tuple(vec![mod_name, run_spec, code]));
+    }
     let loaded = try_catch(interp, |interp| {
         method(interp, &loader, "get_code", std::slice::from_ref(&mod_name))
     })?;
