@@ -158,7 +158,15 @@ impl BuiltinTypeOps for NativeStaticBuiltinOps {
                 callable.receiver.clone().unwrap_or_else(Value::none)
             }),
             "__module__" => Some(callable.module.clone()),
-            "__doc__" => Some(callable.doc.clone()),
+            "__doc__" => Some(if !callable.doc.is_none() {
+                callable.doc.clone()
+            } else if !callable.display_as_function && callable.module.is_none() {
+                crate::builtin_doc::for_key(callable.qualname.as_str())
+                    .flatten()
+                    .map_or_else(Value::none, Value::string)
+            } else {
+                Value::none()
+            }),
             _ => None,
         }
     }

@@ -1,5 +1,6 @@
 pub mod abc_marker;
 pub mod bound_method;
+pub mod builtin_doc;
 pub mod bytearray;
 pub mod bytes;
 pub mod cell;

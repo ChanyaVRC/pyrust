@@ -24,6 +24,54 @@ fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'stat
     }
 }
 
+/// `__doc__` of the builtin registered as `registry_key`: its registered
+/// native metadata, else CPython 3.12.3's generated docstring for that key
+/// (#3887).  `None` when neither knows the callable.
+#[cold]
+fn registered_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    crate::builtin_registry::native_callable_doc(registry_key)
+        .or_else(|| pyrust_builtins::builtin_doc::for_key(registry_key))
+}
+
+/// `__doc__` of the native method `method_name` bound to `receiver`
+/// (`"a".split`, `(1).__add__`, `MyList().append`): CPython 3.12.3's docstring
+/// of the routine the first built-in or `types` C type in the receiver's MRO
+/// resolves that name to, past user classes that do not define it (#3887).
+#[cold]
+fn native_method_doc(receiver: &Value, method_name: &str) -> Option<Option<&'static str>> {
+    let class = value_class(receiver);
+    let ValueKind::PyClass(class) = class.kind() else {
+        return None;
+    };
+    for base in c3_linearize_classes(class) {
+        let is_types_c_class = {
+            let borrowed = base.borrow();
+            borrowed
+                .attrs
+                .get("__module__")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "types")
+        };
+        if class_has_builtin_type_metadata(&base) || is_types_c_class {
+            let name = base.borrow().name.clone();
+            if pyrust_builtins::builtin_doc::type_doc(&name).is_some() {
+                pyrust_builtins::builtin_doc::defining_type(&name, method_name)?;
+                return pyrust_builtins::builtin_doc::method(&name, method_name);
+            }
+        }
+        let borrowed = base.borrow();
+        let native_module_class = borrowed
+            .attrs
+            .get("__module__")
+            .and_then(Value::as_str)
+            .is_some_and(Interpreter::is_native_module_name);
+        if native_module_class || borrowed.attrs.contains_key(method_name) {
+            return None;
+        }
+    }
+    None
+}
+
 /// A `__text_signature__` as its Python value: the signature string, or
 /// `None` for a C callable without one (#3796).
 fn text_signature_value(signature: Option<&'static str>) -> Value {
@@ -583,7 +631,7 @@ impl Interpreter {
             return Ok(function.module_value_with_default(metadata.python_module()));
         }
         if name == "__doc__"
-            && let Some(doc) = crate::builtin_registry::native_callable_doc(func_name)
+            && let Some(doc) = registered_doc(func_name)
         {
             return Ok(doc.map_or_else(Value::none, Value::string));
         }
@@ -765,8 +813,18 @@ impl Interpreter {
                     ));
                 }
                 "__doc__" => {
-                    return Ok(native_bound_method_doc(&method_name, &receiver)
-                        .map_or_else(Value::none, Value::string));
+                    if let Some(desc) = pyrust_builtins::bound_method::target_descriptor(target)
+                        && let Some(doc) = registered_doc(desc)
+                    {
+                        return Ok(doc.map_or_else(Value::none, Value::string));
+                    }
+                    if let Some(doc) = native_bound_method_doc(&method_name, &receiver) {
+                        return Ok(Value::string(doc));
+                    }
+                    if let Some(doc) = native_method_doc(&receiver, &method_name) {
+                        return Ok(doc.map_or_else(Value::none, Value::string));
+                    }
+                    return Ok(Value::none());
                 }
                 "__call__" => {
                     // Issue #2550: a builtin bound method (`[].append`) is
@@ -802,7 +860,7 @@ impl Interpreter {
             && let Some(native_call) =
                 pyrust_builtins::native_builtin_callable::as_native_static_builtin(target)
             && let ValueKind::BuiltinFunction(registry_key) = native_call.wrapped.kind()
-            && let Some(doc) = crate::builtin_registry::native_callable_doc(registry_key)
+            && let Some(doc) = registered_doc(registry_key)
         {
             return Ok(doc.map_or_else(Value::none, Value::string));
         }
@@ -923,7 +981,12 @@ impl Interpreter {
                                 return Ok(Value::py_class(cls));
                             }
                         }
-                        "__doc__" => return Ok(Value::none()),
+                        "__doc__" => {
+                            let doc = pyrust_builtins::builtin_doc::method(class_name, attr)
+                                .flatten()
+                                .map_or_else(Value::none, Value::string);
+                            return Ok(doc);
+                        }
                         "__text_signature__" => {
                             let sig = pyrust_builtins::text_signature::method(class_name, attr)
                                 .flatten()

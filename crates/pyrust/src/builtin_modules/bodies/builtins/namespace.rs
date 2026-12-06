@@ -238,6 +238,10 @@ pub(crate) fn module() -> Value {
         EAGER_SLOT_CAPACITY,
         Default::default(),
     );
+    attrs.insert(
+        "__doc__".to_string(),
+        Value::string(pyrust_builtins::builtin_doc::BUILTINS_MODULE_DOC),
+    );
     visit_startup_namespace(&mut |name, slot| {
         let value = match slot {
             BuiltinsSlot::Function(registry_name) => Value::builtin_function(registry_name),
