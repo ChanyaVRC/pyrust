@@ -474,7 +474,19 @@ impl BuiltinTypeOps for MemoryViewOps {
             && is_memoryview_ops(other_ops)
         {
             if Rc::ptr_eq(state, other_state) {
-                return true;
+                let a = state.borrow();
+                let a_mv = a
+                    .downcast_ref::<MemoryViewState>()
+                    .expect("memoryview state");
+                if a_mv.released
+                    || !matches!(
+                        a_mv.parsed_format,
+                        NativeFormat::Float16 | NativeFormat::Float32 | NativeFormat::Float64
+                    )
+                {
+                    return true;
+                }
+                return indexing::eq_memoryviews(a_mv, a_mv);
             }
             let a = state.borrow();
             let a_mv = a
@@ -524,7 +536,7 @@ impl BuiltinTypeOps for MemoryViewOps {
         let mv = borrow
             .downcast_ref::<MemoryViewState>()
             .expect("memoryview state");
-        indexing::get_item(mv, key)
+        indexing::get_item(state, mv, key)
     }
 
     fn set_item(&self, state: &BuiltinState, key: &Value, value: Value) -> Result<()> {
