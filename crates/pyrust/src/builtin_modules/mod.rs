@@ -515,6 +515,8 @@ macro_rules! pyrust_builtin_modules {
                 "multiprocessing" => {
                     return multiprocessing::post_load_init(interp, module);
                 }
+                "_py_abc" => return _py_abc::post_load_init(interp, module),
+                "_pylong" => return _pylong::post_load_init(interp, module),
                 _ => {}
             }
             if asyncio_submodules::post_load_init(name, interp, module)? {
@@ -1475,6 +1477,9 @@ pyrust_builtin_modules! {
     #[cfg(unix)]
     "multiprocessing.popen_forkserver" as multiprocessing_popen_forkserver,
     multiprocessing,
+    // Pure-Python reference modules implemented natively in Rust (#3974).
+    _py_abc,
+    _pylong,
 }
 
 pub(crate) use concurrent_futures_base as bodies_helpers_cf_base;
