@@ -38,4 +38,5 @@ mod tests {
     include!("strings.rs");
     include!("objects.rs");
     include!("gc_traverse.rs");
+    include!("gc_dict_tracking.rs");
 }

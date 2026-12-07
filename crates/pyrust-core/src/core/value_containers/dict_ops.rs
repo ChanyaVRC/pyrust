@@ -145,15 +145,21 @@ impl Value {
                 "dict_replace_existing receiver is not a dict".to_string(),
             )
         })?;
-        let (old, module) = {
+        let value_may_track = value.may_hold_references();
+        let (old, module, needs_track) = {
             let mut dict = rc.borrow_mut();
             dict.prepare_python_insert_is_str(key_is_str);
             let module = dict.is_module_namespace();
-            match dict.get_mut(key) {
-                Some(slot) => (std::mem::replace(slot, value), module),
-                None => return Ok(Err(value)),
+            let track_value =
+                value_may_track && dict.gc.needs_atomic_check() && value_gc_may_be_tracked(&value);
+            match dict.replace_existing_value_unchecked(key, value) {
+                Ok(old) => (old, module, track_value),
+                Err(value) => return Ok(Err(value)),
             }
         };
+        if needs_track {
+            gc_track_dict_lazy(rc);
+        }
         if let Some(mutation_state) = active_collection_mutation_state(dict_container_key(rc)) {
             capture_pre_mutation_dict_keys_rc(&mutation_state, rc);
             bump_active_collection_mutation_state(Some(mutation_state), None);
@@ -198,7 +204,8 @@ impl Value {
             return false;
         };
         let key_is_str = key.is_str();
-        let (replaced, module) = {
+        let may_track = key.may_hold_references() || value.may_hold_references();
+        let (replaced, module, needs_gc_check) = {
             let Ok(mut dict) = rc.try_borrow_mut() else {
                 return false;
             };
@@ -217,23 +224,27 @@ impl Value {
                 // `insert_full` probe both inserts a new key and updates an
                 // equal stored one (which keeps its key object and position),
                 // as `dict[int] = v` always did.
-                dict.insert_primitive_prepared(owned, value.clone())
+                dict.insert_primitive_prepared_unchecked(owned, value.clone())
             } else {
                 // A boxed key (a tuple or frozenset `PyKey` allocates): update
                 // in place when present and build the `PyKey` only on a miss.
-                match dict.get_mut(&probe) {
-                    Some(slot) => Some(std::mem::replace(slot, value.clone())),
-                    None => {
+                match dict.replace_existing_value_unchecked(&probe, value.clone()) {
+                    Ok(old) => Some(old),
+                    Err(value) => {
                         let owned = key
                             .to_key()
                             .expect("ValueKeyRef::try_new guarantees Value::to_key succeeds");
-                        dict.insert_primitive_prepared(owned, value.clone());
+                        dict.insert_primitive_prepared_unchecked(owned, value);
                         None
                     }
                 }
             };
-            (replaced, dict.is_module_namespace())
+            let needs_gc_check = may_track && dict.gc.needs_atomic_check();
+            (replaced, dict.is_module_namespace(), needs_gc_check)
         };
+        if needs_gc_check {
+            maybe_track_dict_for_values(rc, key, value);
+        }
         drop(replaced);
         notify_module_namespace_if(rc, module);
         if key_is_str && crate::environment::namespace_alias_tracking_active() {
@@ -440,16 +451,46 @@ impl Value {
     }
 }
 
-/// Run one storage mutation under the dict's mutable borrow and report, from
-/// the same borrow, whether the dict is an escaped native-module namespace
-/// (#3593). For every other dict this costs one byte test on a field that
-/// shares the already-borrowed cache line.
+/// Run one storage mutation under the dict's mutable borrow, synchronously
+/// register the dict with the cyclic GC if the mutation introduced its first
+/// non-atomic entry (#3922), and report from the same borrow whether the dict
+/// is an escaped native-module namespace (#3593).
 #[inline(always)]
 fn mutate_dict<R>(rc: &Rc<RefCell<PyDict>>, f: impl FnOnce(&mut PyDict) -> R) -> (R, bool) {
-    let mut dict = rc.borrow_mut();
-    let result = f(&mut dict);
-    let module = dict.is_module_namespace();
+    let (result, module, needs_track) = {
+        let mut dict = rc.borrow_mut();
+        let result = f(&mut dict);
+        (
+            result,
+            dict.is_module_namespace(),
+            dict.gc.is_pending_track(),
+        )
+    };
+    if needs_track {
+        gc_track_dict_lazy(rc);
+    }
     (result, module)
+}
+
+/// Synchronously register a previously atomic-only dict with the cyclic GC
+/// immediately after its mutable borrow ends (#3922). Kept out-of-line so the
+/// common already-tracked / atomic-only mutation paths stay compact.
+#[cold]
+#[inline(never)]
+fn gc_track_dict_lazy(rc: &Rc<RefCell<PyDict>>) {
+    gc_track(rc);
+}
+
+/// Out-of-line `MAINTAIN_TRACKING` check for `dict_store_pure_key` when either
+/// `key` or `value` is heap-tagged (`may_hold_references()`) and the dict is
+/// still atomic-untracked. Keeps `dict_store_pure_key` zero-overhead on
+/// unboxed-scalar / string stores (e.g., `dictcomp_range`, `dictcomp_items`).
+#[cold]
+#[inline(never)]
+fn maybe_track_dict_for_values(rc: &Rc<RefCell<PyDict>>, key: &Value, value: &Value) {
+    if value_gc_may_be_tracked(key) || value_gc_may_be_tracked(value) {
+        gc_track(rc);
+    }
 }
 
 /// The owned `PyKey` of a key accepted by [`ValueKeyRef::try_new`] when

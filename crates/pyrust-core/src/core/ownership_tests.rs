@@ -429,6 +429,18 @@ fn gc_tracked_bodies_are_not_moved_out_of_their_payloads() {
     }
 }
 
+/// Build a `Value::dict` that is immediately tracked in the GC slab without
+/// allocating a second tracked container: a non-empty tuple key `(1,)` is
+/// non-atomic (`MAINTAIN_TRACKING`, #3922) while tuples stay outside the slab.
+fn tracked_dict() -> crate::Value {
+    let mut dict = crate::PyDict::default();
+    dict.insert(
+        crate::PyKey::Tuple(Box::new([crate::PyKey::Int(1)])),
+        crate::Value::int(0),
+    );
+    crate::Value::dict(dict)
+}
+
 #[test]
 fn gc_track_untrack_lifecycle_leaves_no_entries() {
     on_fresh_registry(|| {
@@ -437,7 +449,7 @@ fn gc_track_untrack_lifecycle_leaves_no_entries() {
         assert_eq!(gc_young_count(), 0);
 
         let list = Value::list(vec![Value::int(1)]);
-        let dict = Value::dict(crate::PyDict::default());
+        let dict = tracked_dict();
         let set = Value::set(crate::PySet::default());
         let class = finalizable_class();
         let instance = Value::py_instance(tracked_instance(&class));
@@ -496,13 +508,13 @@ fn gc_generations_follow_collect_freeze_and_unfreeze() {
             gc_link_generation(&rc.borrow().gc)
         };
 
-        let old = Value::dict(crate::PyDict::default());
+        let old = tracked_dict();
         assert_eq!(generation_of(&old), Some(0));
         gc_promote_survivors(0);
         assert_eq!(generation_of(&old), Some(1));
         assert_eq!(gc_young_count(), 0);
 
-        let young = Value::dict(crate::PyDict::default());
+        let young = tracked_dict();
         assert_eq!(gc_young_count(), 1);
         assert_eq!((gc_generation_len(0), gc_generation_len(1)), (1, 1));
         gc_promote_survivors(1);
@@ -512,13 +524,13 @@ fn gc_generations_follow_collect_freeze_and_unfreeze() {
         assert_eq!(gc_generation_len(2), 2, "the oldest generation stays put");
 
         // Freeing an old object still decrements the young count, floored at 0.
-        let extra = Value::dict(crate::PyDict::default());
+        let extra = tracked_dict();
         assert_eq!(gc_young_count(), 1);
         gc_promote_survivors(0);
         drop(extra);
         assert_eq!(gc_young_count(), 0);
 
-        let fresh = Value::dict(crate::PyDict::default());
+        let fresh = tracked_dict();
         gc_freeze();
         assert_eq!(gc_young_count(), 0);
         assert_eq!(gc_freeze_count(), 3);
@@ -548,8 +560,11 @@ fn gc_dict_recycle_and_reuse_keep_a_single_entry() {
     on_fresh_registry(|| {
         use crate::{Value, gc_tracked_count};
         let build = || {
-            Value::dict_presized_with(4, true, |dict| {
-                dict.insert(crate::PyKey::str_from("k"), Value::int(1));
+            Value::dict_presized_with(4, false, |dict| {
+                dict.insert(
+                    crate::PyKey::Tuple(Box::new([crate::PyKey::Int(1)])),
+                    Value::int(1),
+                );
                 Ok::<(), ()>(())
             })
             .expect("fill cannot fail")
@@ -620,7 +635,7 @@ fn gc_debug_link_validation_catches_a_moved_body() {
     on_fresh_registry(|| {
         use crate::gc_registry::gc_invalid_link_count;
         use crate::{Value, gc_tracked_count};
-        let source = Value::dict(crate::PyDict::default());
+        let source = tracked_dict();
         let source_rc = Rc::clone(source.get_dict_rc().expect("a dict"));
         assert_eq!(gc_invalid_link_count(), 0);
 
@@ -651,8 +666,8 @@ fn gc_debug_link_validation_catches_a_moved_body() {
 #[test]
 fn gc_registry_poisons_instead_of_unlinking_a_foreign_entry() {
     on_fresh_registry(|| {
-        use crate::{Value, gc_generation_values};
-        let source = Value::dict(crate::PyDict::default());
+        use crate::gc_generation_values;
+        let source = tracked_dict();
         let source_rc = Rc::clone(source.get_dict_rc().expect("a dict"));
         let moved = std::mem::take(&mut *source_rc.borrow_mut());
         // Dropping the moved body without re-tracking it: its link does not
@@ -711,7 +726,7 @@ fn gc_untracks_from_a_worker_outside_the_gil_reach_the_owning_registry() {
         let parcel = Parcel {
             owner: std::sync::Arc::clone(&owner),
             without_state: Some(Value::list(Vec::new())),
-            under_worker_home: Some(Value::dict(crate::PyDict::default())),
+            under_worker_home: Some(tracked_dict()),
         };
         assert_eq!(gc_tracked_count(), 3);
 

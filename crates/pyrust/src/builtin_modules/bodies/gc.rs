@@ -64,7 +64,7 @@ fn is_tracked_value(value: &Value) -> bool {
         | ValueKind::Ellipsis
         | ValueKind::BuiltinFunction(_) => false,
         ValueKind::Tuple(items) => !items.is_empty(),
-        ValueKind::Dict(d) => !d.is_empty(),
+        ValueKind::Dict(d) => d.is_gc_tracked(),
         ValueKind::List(_)
         | ValueKind::Set(_)
         | ValueKind::UserFunction(_)

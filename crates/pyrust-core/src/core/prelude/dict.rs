@@ -170,6 +170,11 @@ impl Clone for PyDict {
         } else {
             DictKeyTableKind::General
         };
+        let gc = if self.gc.needs_atomic_check() {
+            GcLink::new()
+        } else {
+            GcLink::new_pending_track()
+        };
         Self {
             entries,
             live_object_key_count,
@@ -182,7 +187,7 @@ impl Clone for PyDict {
             python_key_table_kind,
             module_namespace: false,
             mutation_state_memo: MutationStateMemo::default(),
-            gc: GcLink::new(),
+            gc,
         }
     }
 }
@@ -237,6 +242,12 @@ impl PyDict {
         dict.python_hash_initial_table_kind = kind;
         dict.python_key_table_kind = kind;
         dict
+    }
+
+    /// Whether this dict is currently linked into a cyclic-GC generation list.
+    #[inline(always)]
+    pub fn is_gc_tracked(&self) -> bool {
+        self.gc.is_tracked()
     }
 
     /// Whether this dict is an escaped native-module namespace whose mutations
@@ -504,6 +515,7 @@ impl std::ops::DerefMut for PyDict {
         self.python_hash_initial_table_size = 0;
         self.python_hash_initial_table_kind = DictKeyTableKind::General;
         self.python_key_table_kind = DictKeyTableKind::General;
+        self.gc.mark_needs_track();
         self.bump_structural_version();
         &mut self.entries
     }
@@ -549,7 +561,9 @@ impl<'a> IntoIterator for &'a mut PyDict {
 
     fn into_iter(self) -> Self::IntoIter {
         // Keys are immutable through this iterator; changing only values does
-        // not invalidate key-kind metadata or the structural version.
+        // not invalidate key-kind metadata or the structural version, but an
+        // arbitrary value write could introduce a non-atomic referent.
+        self.gc.mark_needs_track();
         self.entries.iter_mut()
     }
 }

@@ -52,6 +52,31 @@ use crate::gil_tls::{HotTlsState, PendingHookWork, peek_active_tls, try_active_t
 /// Link value of an untracked payload (slab index 0 is the gen-0 sentinel).
 const UNTRACKED: u32 = 0;
 
+/// Link value of a live Python dict already accounted for in `count0` at
+/// allocation time, but not linked into a generation list because every key
+/// and value inserted so far is atomic (CPython `MAINTAIN_TRACKING` parity,
+/// #3922). Slab index 1 is the gen-1 sentinel, so no tracked entry uses it.
+const COUNTED_UNTRACKED: u32 = 1;
+
+/// Link value of an uncounted (`PyDict` before `Value::dict` /
+/// `dict_presized_with`) dict that has received a non-atomic entry and must be
+/// linked into generation 0 (with a `count0` increment) once wrapped. Slab
+/// index 2 is the gen-2 sentinel.
+const UNTRACKED_NEEDS_TRACK: u32 = 2;
+
+/// Link value of a live, already-counted dict that has received its first
+/// non-atomic entry during a `RefCell` mutation borrow and must be linked into
+/// generation 0 (without double-counting `count0`) as soon as the borrow ends.
+/// Slab index 3 is the permanent-generation sentinel.
+const COUNTED_NEEDS_TRACK: u32 = 3;
+
+/// Bit 0 distinguishes already-counted untracked states (`1`, `3`) from
+/// uncounted ones (`0`, `2`).
+const COUNTED_BIT: u32 = 1;
+
+/// Bit 1 marks pending lazy tracking (`2`, `3`).
+const NEEDS_TRACK_BIT: u32 = 2;
+
 /// Number of collectable generations (`gc.collect(0..=2)`).
 pub const GC_GENERATIONS: usize = 3;
 
@@ -101,10 +126,66 @@ impl GcLink {
         GcLink(Cell::new(UNTRACKED))
     }
 
+    /// An uncounted link already armed for GC tracking on wrap (`PyDict::clone`
+    /// of a non-empty tracked dict).
+    #[inline(always)]
+    pub(crate) const fn new_pending_track() -> Self {
+        GcLink(Cell::new(UNTRACKED_NEEDS_TRACK))
+    }
+
     /// Whether the owning payload is registered in a generation list.
     #[inline(always)]
     pub fn is_tracked(&self) -> bool {
-        self.0.get() != UNTRACKED
+        self.0.get() >= SENTINELS as u32
+    }
+
+    /// Whether inserting a non-atomic key or value must arm lazy tracking
+    /// (true only in states `UNTRACKED` and `COUNTED_UNTRACKED`).
+    #[inline(always)]
+    pub(crate) fn needs_atomic_check(&self) -> bool {
+        self.0.get() <= COUNTED_UNTRACKED
+    }
+
+    /// Arm lazy tracking while preserving whether this dict was already
+    /// counted in `count0` (`0 -> 2`, `1 -> 3`).
+    #[inline(always)]
+    pub(crate) fn mark_needs_track(&self) {
+        let current = self.0.get();
+        if current <= COUNTED_UNTRACKED {
+            self.0.set(current | NEEDS_TRACK_BIT);
+        }
+    }
+
+    /// Clear a pending-track arm (e.g., `PyDict::clear` before the borrow ends)
+    /// without untracking an already-tracked dict or losing the counted bit.
+    #[inline(always)]
+    pub(crate) fn clear_pending_track(&self) {
+        let current = self.0.get();
+        if current < SENTINELS as u32 {
+            self.0.set(current & !NEEDS_TRACK_BIT);
+        }
+    }
+
+    /// Whether the owning dict was armed for lazy tracking (`2` or `3`).
+    #[inline(always)]
+    pub(crate) fn is_pending_track(&self) -> bool {
+        let cur = self.0.get();
+        cur == UNTRACKED_NEEDS_TRACK || cur == COUNTED_NEEDS_TRACK
+    }
+
+    /// Whether the owning dict is an uncounted dict armed for tracking (`2`).
+    #[inline(always)]
+    pub(crate) fn is_untracked_pending_track(&self) -> bool {
+        self.0.get() == UNTRACKED_NEEDS_TRACK
+    }
+
+    /// Reset `UNTRACKED_NEEDS_TRACK (2)` back to `UNTRACKED (0)` right before
+    /// calling `gc_track` so fresh non-atomic dict construction stays on the
+    /// hot fresh-track path.
+    #[inline(always)]
+    pub(crate) fn clear_pending_to_untracked(&self) {
+        debug_assert_eq!(self.0.get(), UNTRACKED_NEEDS_TRACK);
+        self.0.set(UNTRACKED);
     }
 }
 
@@ -453,43 +534,109 @@ impl GcRegistryHot {
         unsafe { &mut *self.slab.get() }
     }
 
+    #[inline(always)]
+    fn note_alloc(&self) -> bool {
+        let count0 = self.count0.get().wrapping_add(1);
+        self.count0.set(count0);
+        count0 > self.trigger0.get()
+    }
+
+    #[inline(always)]
+    fn note_dealloc(&self) {
+        // CPython's `PyObject_GC_Del`: any deallocation decrements the young
+        // count while it is positive, whatever the object's generation.
+        self.count0.set(self.count0.get().saturating_sub(1));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slab_push_free_cold(slab: &mut Vec<GcEntry>) -> Option<u32> {
+        let index = u32::try_from(slab.len()).ok()?;
+        slab.push(GcEntry::free(UNTRACKED));
+        Some(index)
+    }
+
+    /// Allocate a slab slot and append it to the tail of generation 0 without
+    /// touching `count0`. Returns `false` only if the slab has exhausted `u32`.
+    #[inline(always)]
+    fn link_entry(&self, link: &GcLink, addr: usize, link_off: u16, kind: GcKind) -> bool {
+        // SAFETY: GIL-confined; no other slab reference is live.
+        let slab = unsafe { self.slab() };
+        let free = self.free_head.get();
+        let index = if free != UNTRACKED {
+            debug_assert!((free as usize) >= SENTINELS && (free as usize) < slab.len());
+            // SAFETY: every entry on the free list is a valid slab index and
+            // `slab` never shrinks.
+            let next_free = unsafe { slab.get_unchecked(free as usize).next };
+            self.free_head.set(next_free);
+            free
+        } else {
+            let Some(index) = Self::slab_push_free_cold(slab) else {
+                return false;
+            };
+            index
+        };
+        debug_assert!((index as usize) < slab.len());
+        // SAFETY: sentinel 0 is always present (`slab.len() >= SENTINELS`),
+        // `tail` is always a valid sentinel/live index, and `slab` never shrinks.
+        let tail = unsafe { slab.get_unchecked(0).prev };
+        debug_assert!((tail as usize) < slab.len());
+        unsafe {
+            *slab.get_unchecked_mut(index as usize) = GcEntry {
+                addr,
+                prev: tail,
+                next: 0,
+                link_off,
+                kind: kind as u8,
+                generation: 0,
+            };
+            slab.get_unchecked_mut(tail as usize).next = index;
+            slab.get_unchecked_mut(0).prev = index;
+        }
+        link.0.set(index);
+        true
+    }
+
     /// Link a new entry at the tail of generation 0. Returns whether the
     /// young count now exceeds the automatic-collection trigger (U14e).
     #[inline]
     fn track(&self, link: &GcLink, addr: usize, link_off: u16, kind: GcKind) -> bool {
         let current = link.0.get();
         if current != UNTRACKED {
+            return self.track_non_fresh(link, current, addr, link_off, kind);
+        }
+        if !self.link_entry(link, addr, link_off, kind) {
+            return false;
+        }
+        self.note_alloc()
+    }
+
+    /// Non-fresh `track`: either lazy tracking of an already-counted dict
+    /// (`COUNTED_UNTRACKED` / `COUNTED_NEEDS_TRACK`, which skips bumping
+    /// `count0` again), an armed uncounted dict (`UNTRACKED_NEEDS_TRACK`), or
+    /// re-pointing a moved tracked body (`current >= SENTINELS`).
+    #[cold]
+    #[inline(never)]
+    fn track_non_fresh(
+        &self,
+        link: &GcLink,
+        current: u32,
+        addr: usize,
+        link_off: u16,
+        kind: GcKind,
+    ) -> bool {
+        if current >= SENTINELS as u32 {
             self.retrack(link, current, addr, link_off, kind);
             return false;
         }
-        // SAFETY: GIL-confined; no other slab reference is live.
-        let slab = unsafe { self.slab() };
-        let free = self.free_head.get();
-        let index = if free != UNTRACKED {
-            self.free_head.set(slab[free as usize].next);
-            free
+        if !self.link_entry(link, addr, link_off, kind) {
+            return false;
+        }
+        if (current & COUNTED_BIT) == 0 {
+            self.note_alloc()
         } else {
-            let Ok(index) = u32::try_from(slab.len()) else {
-                return false;
-            };
-            slab.push(GcEntry::free(UNTRACKED));
-            index
-        };
-        let tail = slab[0].prev;
-        slab[index as usize] = GcEntry {
-            addr,
-            prev: tail,
-            next: 0,
-            link_off,
-            kind: kind as u8,
-            generation: 0,
-        };
-        slab[tail as usize].next = index;
-        slab[0].prev = index;
-        let count0 = self.count0.get().wrapping_add(1);
-        self.count0.set(count0);
-        link.0.set(index);
-        count0 > self.trigger0.get()
+            false
+        }
     }
 
     /// `link` already names an entry: the tracked body was moved into a new
@@ -537,16 +684,24 @@ impl GcRegistryHot {
     /// Remove live entry `index` from its generation list and free it.
     #[inline]
     fn unlink(&self, index: u32) {
-        // SAFETY: GIL-confined; no other slab reference is live.
+        // SAFETY: GIL-confined; no other slab reference is live. Callers verify
+        // `index` names a live entry (`>= SENTINELS && < slab.len()`), and its
+        // `prev`/`next` neighbors in the circular sentinel list are valid slab
+        // indices (`slab` never shrinks).
         let slab = unsafe { self.slab() };
-        let (prev, next) = (slab[index as usize].prev, slab[index as usize].next);
-        slab[prev as usize].next = next;
-        slab[next as usize].prev = prev;
-        slab[index as usize] = GcEntry::free(self.free_head.get());
+        debug_assert!((index as usize) >= SENTINELS && (index as usize) < slab.len());
+        let (prev, next) = unsafe {
+            let entry = slab.get_unchecked(index as usize);
+            (entry.prev, entry.next)
+        };
+        debug_assert!((prev as usize) < slab.len() && (next as usize) < slab.len());
+        unsafe {
+            slab.get_unchecked_mut(prev as usize).next = next;
+            slab.get_unchecked_mut(next as usize).prev = prev;
+            *slab.get_unchecked_mut(index as usize) = GcEntry::free(self.free_head.get());
+        }
         self.free_head.set(index);
-        // CPython's `PyObject_GC_Del`: any deallocation decrements the young
-        // count while it is positive, whatever the object's generation.
-        self.count0.set(self.count0.get().saturating_sub(1));
+        self.note_dealloc();
     }
 
     /// The link names no entry of this registry: either the object belongs
@@ -629,7 +784,7 @@ impl GcRegistryHot {
     #[cfg(test)]
     fn generation_of(&self, link: &GcLink) -> Option<usize> {
         let index = link.0.get();
-        if index == UNTRACKED {
+        if index < SENTINELS as u32 {
             return None;
         }
         // SAFETY: GIL-confined; no other slab reference is live.
@@ -692,12 +847,40 @@ fn mark_collection_due(tls: &HotTlsState) -> bool {
     true
 }
 
+/// Account for an allocation of a live, currently-untracked dict (CPython
+/// `MAINTAIN_TRACKING` parity, #3922): increments `count0` and arms automatic
+/// collection if `threshold0` is exceeded, without touching the generation
+/// slab. A no-op if `link` was already counted (e.g. a moved atomic dict body)
+/// or during thread teardown.
+#[inline]
+pub(crate) fn gc_note_untracked_alloc(link: &GcLink) {
+    if link.0.get() != UNTRACKED {
+        return;
+    }
+    let Some(tls) = try_active_tls() else {
+        return;
+    };
+    link.0.set(COUNTED_UNTRACKED);
+    if tls.gc_registry.note_alloc() {
+        mark_collection_due(tls);
+    }
+}
+
 /// Unregister the payload owning `link`. Called from the payload's `Drop`
-/// and before a payload is parked for reuse; a no-op for untracked links.
+/// and before a payload is parked for reuse; a no-op for uncounted untracked
+/// links, and a `count0`-only decrement for counted untracked dicts.
 #[inline]
 pub(crate) fn gc_untrack(link: &GcLink) {
     let index = link.0.get();
-    if index == UNTRACKED {
+    if index < SENTINELS as u32 {
+        if index != UNTRACKED {
+            link.0.set(UNTRACKED);
+            if (index & COUNTED_BIT) != 0
+                && let Some(tls) = peek_active_tls()
+            {
+                tls.gc_registry.note_dealloc();
+            }
+        }
         return;
     }
     link.0.set(UNTRACKED);
