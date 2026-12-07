@@ -224,7 +224,11 @@ fn get_code_array(interp: &mut Interpreter, co: &Value, adaptive: &Value) -> Res
 /// The PyRust `FnCode` behind `co`, when its code array is empty.
 fn pyrust_code(co: &Value, code_array: &Value) -> Option<Rc<FnCode>> {
     match code_array.kind() {
-        ValueKind::Bytes(data) if data.is_empty() => fncode::extract_fncode(co),
+        ValueKind::Bytes(data)
+            if data.is_empty() || pyrust_builtins::code::is_pyrust_co_code_token(data) =>
+        {
+            fncode::extract_fncode(co)
+        }
         _ => None,
     }
 }

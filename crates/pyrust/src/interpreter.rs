@@ -932,6 +932,38 @@ pub(crate) struct InterpreterColdState {
     pub(crate) gil_state: Arc<GilState>,
     /// True only on the root interpreter that owns the GIL group lifetime.
     pub(crate) is_gil_root: bool,
+    /// Active `sys.settrace` callback context for `frame.f_lineno = n` jump
+    /// validation and redirection (#3960).  `None` outside a trace callback.
+    pub(crate) active_trace_context: Option<ActiveTraceContext>,
+}
+
+/// Which `sys.settrace` event invoked the currently running trace callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveTraceEvent {
+    Call,
+    Line,
+    Return,
+    Exception,
+}
+
+/// Validated PC jump requested by `frame.f_lineno = n` inside a `'line'` trace
+/// callback (#3960).
+#[derive(Clone, Debug)]
+pub(crate) struct TraceLineJump {
+    pub(crate) target_pc: usize,
+    pub(crate) clear_iter_slots: smallvec::SmallVec<[u8; 4]>,
+    pub(crate) end_except_pops: u16,
+    pub(crate) exc_ctx_pops: u16,
+}
+
+/// Dynamic scope for an active `sys.settrace` callback on this interpreter.
+pub(crate) struct ActiveTraceContext {
+    pub(crate) frame: Value,
+    pub(crate) event: ActiveTraceEvent,
+    pub(crate) view_index: usize,
+    pub(crate) code_ptr: *const crate::bytecode::FnCode,
+    pub(crate) current_pc: usize,
+    pub(crate) jump: Option<TraceLineJump>,
 }
 
 /// Startup configuration populated from CPython 3.12 CLI flags and `PYTHON*`
@@ -1100,6 +1132,7 @@ impl InterpreterColdState {
             cli_startup_initialized: false,
             gil_state,
             is_gil_root,
+            active_trace_context: None,
         }
     }
 }
@@ -2080,6 +2113,7 @@ pub(crate) fn value_code_object_with_flags(
         local_index,
         name_mode,
     });
+    let code_bytes = register_pyrust_co_code(&code, None, Some(&meta));
     pyrust_builtins::code::install_raw_code_body_eq(fncode_body_eq);
     pyrust_builtins::code::CodeBuild {
         name: code.qualname.to_string(),
@@ -2099,7 +2133,7 @@ pub(crate) fn value_code_object_with_flags(
         names,
         freevars,
         cellvars,
-        code_bytes: Vec::new(),
+        code_bytes,
         linetable,
         exceptiontable: Vec::new(),
         lines,

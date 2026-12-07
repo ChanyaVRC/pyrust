@@ -308,6 +308,9 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                         if let Some(builtins) = &ov.builtins {
                             visitor.value(builtins);
                         }
+                        if let Some(target) = &ov.rebound_target {
+                            visitor.function(target);
+                        }
                     }
                 }
                 Err(_) => outcome = GcTraverse::Opaque,
@@ -941,6 +944,7 @@ pub(crate) unsafe fn clear_node(node: GcNodeRef) {
                     ov.code_object.take(),
                     ov.closure.take(),
                     ov.builtins.take(),
+                    ov.rebound_target.take(),
                 ))
             });
             let dropped_module = f

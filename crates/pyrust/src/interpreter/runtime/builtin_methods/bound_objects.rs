@@ -570,7 +570,8 @@ impl Interpreter {
             cloned_fc.qualname = std::sync::Arc::from(qualname.as_str());
             cloned_fc.first_lineno = firstlineno.max(0) as u32;
             if consts_changed {
-                cloned_fc.consts = consts.clone();
+                let has_template = pyrust_builtins::code::function_template(receiver).is_some();
+                super::introspection::apply_co_consts_to_fncode(&mut cloned_fc, &consts, has_template);
             }
             if names_changed {
                 cloned_fc.names = names

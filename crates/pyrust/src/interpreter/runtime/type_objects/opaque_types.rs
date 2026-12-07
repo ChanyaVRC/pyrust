@@ -767,24 +767,221 @@ fn cell_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     }
 }
 
-/// `types.CodeType(...)`: CPython's positional arity checks; PyRust cannot
-/// assemble a code object from raw bytecode fields.
+/// `types.CodeType(argcount, posonlyargcount, kwonlyargcount, nlocals,
+/// stacksize, flags, codestring, constants, names, varnames, filename, name,
+/// qualname, firstlineno, linetable, exceptiontable, freevars=(),
+/// cellvars=())` (CPython 3.12.3 `code_new`, issue #3960).
+///
+/// When `codestring` is a PyRust `co_code` token (e.g. rebuilding/modifying a
+/// compiled function or `compile()` code object via `types.CodeType(c.co_argcount,
+/// ..., c.co_code, ...)`), clones the matching `FnCode` with updated metadata,
+/// constants, and names so the constructed code object is fully executable via
+/// `types.FunctionType`, `f.__code__ = ...`, `exec`, and `eval`.
+/// When `codestring` is empty or unrecognized raw foreign CPython bytecode,
+/// constructs a valid inspectable `CodeType` preserving all 18 metadata fields
+/// (executing it raises a clear error because PyRust is a register VM).
 fn code_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     if args.iter().any(|arg| arg.name.is_some()) {
         return Err(pyrust_core::type_err!("code() takes no keyword arguments"));
     }
     match args.len() {
-        n if n < 16 => Err(pyrust_core::type_err!(
-            "code expected at least 16 arguments, got {n}"
-        )),
-        n if n > 18 => Err(pyrust_core::type_err!(
-            "code expected at most 18 arguments, got {n}"
-        )),
-        _ => Err(PyError::named(
-            "NotImplementedError",
-            "PyRust cannot construct code objects from raw fields",
-        )),
+        n if n < 16 => {
+            return Err(pyrust_core::type_err!(
+                "code expected at least 16 arguments, got {n}"
+            ));
+        }
+        n if n > 18 => {
+            return Err(pyrust_core::type_err!(
+                "code expected at most 18 arguments, got {n}"
+            ));
+        }
+        _ => {}
     }
+
+    let require_index = |v: &Value| -> Result<i64> {
+        match v.kind() {
+            ValueKind::Int(n) => Ok(n),
+            ValueKind::Bool(b) => Ok(i64::from(b)),
+            _ => Err(pyrust_core::type_err!(
+                "'{}' object cannot be interpreted as an integer",
+                value_type_name_str(v)
+            )),
+        }
+    };
+    let require_nonneg = |v: &Value, param: &str| -> Result<i64> {
+        let n = require_index(v)?;
+        if n < 0 {
+            return Err(pyrust_core::value_err!(
+                "code: {param} must not be negative"
+            ));
+        }
+        Ok(n)
+    };
+    let require_bytes = |v: &Value, pos: usize| -> Result<Vec<u8>> {
+        match v.kind() {
+            ValueKind::Bytes(b) => Ok((**b).clone()),
+            _ => Err(pyrust_core::type_err!(
+                "code() argument {pos} must be bytes, not {}",
+                value_type_name_str(v)
+            )),
+        }
+    };
+    let require_tuple = |v: &Value, pos: usize| -> Result<Vec<Value>> {
+        match v.kind() {
+            ValueKind::Tuple(t) => Ok(t.to_vec()),
+            _ => Err(pyrust_core::type_err!(
+                "code() argument {pos} must be tuple, not {}",
+                value_type_name_str(v)
+            )),
+        }
+    };
+    let require_str_tuple = |v: &Value, pos: usize| -> Result<Vec<Value>> {
+        let items = require_tuple(v, pos)?;
+        for item in &items {
+            if item.as_str().is_none() {
+                return Err(pyrust_core::type_err!(
+                    "name tuples must contain only strings, not '{}'",
+                    value_type_name_str(item)
+                ));
+            }
+        }
+        Ok(items)
+    };
+    let require_str = |v: &Value, pos: usize| -> Result<String> {
+        v.as_str().map(str::to_owned).ok_or_else(|| {
+            pyrust_core::type_err!(
+                "code() argument {pos} must be str, not {}",
+                value_type_name_str(v)
+            )
+        })
+    };
+
+    let argcount = require_nonneg(&args[0].value, "argcount")?;
+    let posonlyargcount = require_nonneg(&args[1].value, "posonlyargcount")?;
+    let kwonlyargcount = require_nonneg(&args[2].value, "kwonlyargcount")?;
+    let nlocals = require_nonneg(&args[3].value, "nlocals")?;
+    let stacksize = require_index(&args[4].value)?;
+    let flags = require_index(&args[5].value)?;
+    let code_bytes = require_bytes(&args[6].value, 7)?;
+    let consts = require_tuple(&args[7].value, 8)?;
+    let names = require_str_tuple(&args[8].value, 9)?;
+    let varnames = require_str_tuple(&args[9].value, 10)?;
+    let filename = require_str(&args[10].value, 11)?;
+    let name = require_str(&args[11].value, 12)?;
+    let qualname = require_str(&args[12].value, 13)?;
+    let firstlineno = require_index(&args[13].value)?;
+    let linetable = require_bytes(&args[14].value, 15)?;
+    let exceptiontable = require_bytes(&args[15].value, 16)?;
+    let freevars = match args.get(16) {
+        Some(arg) => require_str_tuple(&arg.value, 17)?,
+        None => Vec::new(),
+    };
+    let cellvars = match args.get(17) {
+        Some(arg) => require_str_tuple(&arg.value, 18)?,
+        None => Vec::new(),
+    };
+
+    // Match PyRust's `co_code` token back to its compiled `FnCode` when
+    // rebuilding/copying an existing PyRust code object.
+    let (raw_code, exec_meta, template, lines, positions) = if let Some(resolved) =
+        super::lookup_pyrust_co_code(&code_bytes, flags, argcount, &varnames)
+    {
+        let orig_fc = resolved.fncode;
+        let orig_template = resolved.template;
+        let orig_exec_meta = resolved.exec_meta;
+        let old_firstlineno = orig_fc.first_lineno as i64;
+        let mut cloned_fc = (*orig_fc).clone();
+        cloned_fc.filename = std::sync::Arc::from(filename.as_str());
+        cloned_fc.qualname = std::sync::Arc::from(qualname.as_str());
+        cloned_fc.first_lineno = firstlineno.max(0) as u32;
+        super::apply_co_consts_to_fncode(&mut cloned_fc, &consts, orig_template.is_some());
+        cloned_fc.names = names
+            .iter()
+            .filter_map(|v| v.as_str().map(pyrust_core::Symbol::intern))
+            .collect();
+        cloned_fc.cached_code_object = RefCell::new(None);
+
+        let (mut lines, mut positions) =
+            super::build_code_lines_and_positions(&cloned_fc, old_firstlineno);
+        let line_delta = firstlineno - old_firstlineno;
+        if line_delta != 0 {
+            for (_, _, ln) in &mut lines {
+                if let Some(l) = ln {
+                    *l += line_delta;
+                }
+            }
+            for (ln, end_ln, _, _) in &mut positions {
+                if let Some(l) = ln {
+                    *l += line_delta;
+                }
+                if let Some(el) = end_ln {
+                    *el += line_delta;
+                }
+            }
+        }
+
+        let new_fc = Rc::new(cloned_fc);
+        let updated_meta = orig_exec_meta.and_then(|meta_rc| {
+            meta_rc
+                .downcast_ref::<crate::interpreter::CodeState>()
+                .map(|cs| {
+                    let meta: Rc<dyn std::any::Any> = Rc::new(crate::interpreter::CodeState {
+                        code: Rc::clone(&new_fc),
+                        mode: cs.mode,
+                        local_index: Rc::clone(&cs.local_index),
+                        name_mode: None,
+                    });
+                    meta
+                })
+        });
+        let updated_template = orig_template.map(|tmpl| {
+            let mut cloned_tmpl = (*tmpl).clone();
+            cloned_tmpl.name = Rc::from(name.as_str());
+            cloned_tmpl.qualname = Rc::from(qualname.as_str());
+            cloned_tmpl.precompiled_code = Some(Rc::clone(&new_fc) as Rc<dyn std::any::Any>);
+            Rc::new(cloned_tmpl)
+        });
+        (
+            Some(new_fc as Rc<dyn std::any::Any>),
+            updated_meta,
+            updated_template,
+            lines,
+            positions,
+        )
+    } else {
+        (None, None, None, Vec::new(), Vec::new())
+    };
+
+    pyrust_builtins::code::install_raw_code_body_eq(super::fncode_body_eq);
+    let built = pyrust_builtins::code::CodeBuild {
+        name,
+        qualname,
+        argcount,
+        posonlyargcount,
+        kwonlyargcount,
+        nlocals,
+        stacksize,
+        varnames,
+        flags,
+        filename,
+        firstlineno,
+        consts,
+        names,
+        freevars,
+        cellvars,
+        code_bytes,
+        linetable,
+        exceptiontable,
+        lines,
+        positions,
+        raw_code,
+        exec_meta,
+    }
+    .build();
+    if let Some(template) = template {
+        pyrust_builtins::code::set_function_template(&built, template);
+    }
+    Ok(built)
 }
 
 /// `types.TracebackType(tb_next, tb_frame, tb_lasti, tb_lineno)`.

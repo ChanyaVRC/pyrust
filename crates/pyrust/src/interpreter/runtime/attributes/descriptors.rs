@@ -707,17 +707,7 @@ pub(crate) fn frame_native_field_store(
             )),
         },
         "f_lineno" => match value {
-            Some(val) => {
-                if !matches!(
-                    val.kind(),
-                    ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
-                ) {
-                    return Err(pyrust_core::value_err!("lineno must be an integer"));
-                }
-                Err(pyrust_core::value_err!(
-                    "f_lineno can only be set in a trace function"
-                ))
-            }
+            Some(val) => interp.frame_set_lineno(target, val),
             None => Err(pyrust_core::py_err!(
                 "AttributeError",
                 "cannot delete attribute"
@@ -958,7 +948,7 @@ pub(crate) fn native_field_store(
             }
             let func = Rc::clone(func);
             match value {
-                Some(val) => Interpreter::assign_attr_function(&func, info.attr_name, val),
+                Some(val) => interp.assign_attr_function(&func, info.attr_name, val),
                 None => interp.delete_attr(instance.clone(), info.attr_name),
             }
         }

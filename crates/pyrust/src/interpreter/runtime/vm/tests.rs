@@ -232,7 +232,7 @@ mod vm_tests {
             params: Vec::new(),
             param_binds: Rc::new(Vec::new()),
             memo_positional_parameter_count: 0,
-            trampoline_arity: UserFunction::TRAMPOLINE_INELIGIBLE,
+            trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
             self_bind: None,
             local_names: Rc::new(HashSet::new()),
             local_index: Rc::new(HashMap::new()),
@@ -240,8 +240,9 @@ mod vm_tests {
             nonlocal_names: Rc::new(HashSet::new()),
             env: Environment::new(None),
             closure_cells: smallvec::SmallVec::new(),
-            is_memo_pure: false,
+            is_memo_pure: std::cell::Cell::new(false),
             iterable_coroutine: std::cell::Cell::new(false),
+            code_rebound: std::cell::Cell::new(false),
             gc: pyrust_core::GcLink::new(),
             precompiled_code: None,
             wrapped_func: None,
@@ -1870,7 +1871,7 @@ cm_fn = C.__dict__['cm']
             let ValueKind::UserFunction(f) = val.kind() else {
                 panic!("{name} must be a UserFunction");
             };
-            f.trampoline_arity
+            f.trampoline_arity.get()
         };
 
         assert_eq!(arity_of("eligible0"), 0);
@@ -2115,7 +2116,7 @@ def wide_rec(n):
                 panic!("wide_rec must be a UserFunction");
             };
             assert_eq!(
-                f.trampoline_arity, 1,
+                f.trampoline_arity.get(), 1,
                 "wide_rec must be trampoline-eligible"
             );
             f.precompiled_code

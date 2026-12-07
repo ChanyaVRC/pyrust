@@ -576,7 +576,7 @@ fn scan_opcodes_advance(
     if let Some(co) = st.co.take() {
         let fncode_events = if code_obj::is_code(&co) {
             code_obj::with_code_state_ref(&co, |cs| {
-                if cs.code_bytes.is_empty() {
+                if cs.code_bytes.is_empty() || code_obj::is_pyrust_co_code_token(&cs.code_bytes) {
                     let varnames: Vec<String> = match cs.varnames.kind() {
                         ValueKind::Tuple(t) => t
                             .iter()

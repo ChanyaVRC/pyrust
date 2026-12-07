@@ -1366,6 +1366,27 @@ impl Interpreter {
         Some((frame, local_trace))
     }
 
+    /// Record a `frame.f_lineno = n` jump on both the live `frame` object and
+    /// `view_index`'s `VmFrameCache` so reading `frame.f_lineno` immediately
+    /// observes `actual_line` and resuming execution at `target_pc` does not
+    /// re-emit `'line'` for `actual_line` (matching CPython 3.12, issue #3960).
+    pub(crate) fn update_trace_cache_after_jump(
+        &mut self,
+        view_index: usize,
+        frame: &Value,
+        actual_line: u32,
+        target_pc: usize,
+    ) {
+        frame_obj::set_lineno(frame, actual_line as i64);
+        frame_obj::set_lasti(frame, (target_pc as i64) * 2);
+        with_frame_cache_mut(self, view_index, |slot| {
+            if let Some(cache) = slot.as_deref_mut() {
+                cache.trace_last_line = actual_line;
+                cache.trace_last_pc = target_pc;
+            }
+        });
+    }
+
     /// Resolve `(frame, local_trace)` for a `'return'` trace event on
     /// `view_index` when `f_trace` is non-`None`.
     pub(crate) fn active_frame_local_trace(&self, view_index: usize) -> Option<(Value, Value)> {

@@ -329,7 +329,9 @@ pub(super) fn try_inline_leaf_binop(
     let ValueKind::UserFunction(function) = callee.kind() else {
         return None;
     };
-    if !matches!(function.kind, pyrust_core::UserFunctionKind::Regular) {
+    if !matches!(function.kind, pyrust_core::UserFunctionKind::Regular)
+        || function.code_rebound.get()
+    {
         return None;
     }
     let expected = &code.fn_protos.get(proto as usize)?.code;

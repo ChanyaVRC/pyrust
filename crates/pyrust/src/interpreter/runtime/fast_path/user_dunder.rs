@@ -182,7 +182,7 @@ fn plan_user_dunder_cache(
             rhs_class,
             function,
         }) => {
-            let arity = function.trampoline_arity;
+            let arity = function.trampoline_arity.get();
             if arity != 2 && (arity < 2 || arity == UserFunction::TRAMPOLINE_INELIGIBLE) {
                 return None;
             }

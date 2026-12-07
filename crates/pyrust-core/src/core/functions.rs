@@ -67,6 +67,11 @@ pub struct FnNameOverrides {
     /// (CPython `PyFunctionObject.func_builtins`, issue #3959).  `None` reads
     /// the standard `builtins.__dict__` lazily on access.
     pub builtins: Option<Value>,
+    /// Rebound call target created by `f.__code__ = new_code` (#3960).
+    /// Carries the new code object's `FnCode`, parameter layout, and local
+    /// slot tables while sharing `f`'s defining globals, closure cells,
+    /// defaults, and identity metadata.  `None` for ordinary functions.
+    pub rebound_target: Option<Rc<UserFunction>>,
 }
 
 /// Lazily-boxed per-object overrides for `f.__defaults__` / `f.__kwdefaults__`
@@ -202,7 +207,7 @@ pub struct UserFunction {
     /// has its omitted defaults checked and bound at call time from
     /// `params[].default` (#3381), declining when `f.__defaults__` was
     /// reassigned or deleted.
-    pub trampoline_arity: u16,
+    pub trampoline_arity: std::cell::Cell<u16>,
     /// Precomputed bind target for the function's own name (the self-reference
     /// register used by recursive calls), or `None` when the name has no local
     /// slot / is a cell var.  Avoids a per-call `local_index` hash + `cell_vars`
@@ -225,13 +230,18 @@ pub struct UserFunction {
     /// raise or user dunder dispatch is acceptable because the cache only fires
     /// for all-integer arguments and a scalar result (issue #2523).  Copied from
     /// the function's `FnProto::is_memo_pure`.
-    pub is_memo_pure: bool,
+    pub is_memo_pure: std::cell::Cell<bool>,
     /// `types.coroutine` marks a generator *function* in place while returning
     /// that exact function object.  The marker belongs to this function
     /// instance rather than its shared compiled code: CPython replaces only
     /// the decorated function's `__code__`, so sibling closures compiled from
     /// the same prototype must remain ordinary generators.
     pub iterable_coroutine: std::cell::Cell<bool>,
+    /// Set to `true` once `f.__code__ = new_code` rebinds this function's
+    /// executable body (#3960).  Lives in existing bool alignment padding (0
+    /// bytes added to `UserFunction`) so call-path fast gates can reject
+    /// rebound functions with a single byte load.
+    pub code_rebound: std::cell::Cell<bool>,
     /// GC registry back-link (U14b). Construct with `GcLink::new()`; the
     /// interpreter tracks Python functions in `exec_make_function`, and the
     /// weakref-notifying `Drop` in `weakref_support.rs` untracks them.
@@ -270,10 +280,15 @@ impl UserFunction {
 
     /// Assign `f.__name__` (allocates the overrides box on first use).
     pub fn set_user_name(&self, name: String) {
-        self.name_overrides
-            .borrow_mut()
-            .get_or_insert_with(Box::<FnNameOverrides>::default)
-            .name = Some(name);
+        let rebound = {
+            let mut slot = self.name_overrides.borrow_mut();
+            let ov = slot.get_or_insert_with(Box::<FnNameOverrides>::default);
+            ov.name = Some(name.clone());
+            ov.rebound_target.clone()
+        };
+        if let Some(target) = rebound {
+            target.set_user_name(name);
+        }
     }
 
     /// `f.__module__` — the module name in which the function was defined.
@@ -300,10 +315,15 @@ impl UserFunction {
 
     /// Assign `f.__qualname__` (allocates the overrides box on first use).
     pub fn set_user_qualname(&self, qualname: String) {
-        self.name_overrides
-            .borrow_mut()
-            .get_or_insert_with(Box::<FnNameOverrides>::default)
-            .qualname = Some(qualname);
+        let rebound = {
+            let mut slot = self.name_overrides.borrow_mut();
+            let ov = slot.get_or_insert_with(Box::<FnNameOverrides>::default);
+            ov.qualname = Some(qualname.clone());
+            ov.rebound_target.clone()
+        };
+        if let Some(target) = rebound {
+            target.set_user_qualname(qualname);
+        }
     }
 
     /// `f.__type_params__`: the stored PEP 695 tuple, or `()` for a function
@@ -341,6 +361,74 @@ impl UserFunction {
             .borrow_mut()
             .get_or_insert_with(Box::<FnNameOverrides>::default)
             .code_object = Some(code);
+    }
+
+    /// Rebind `f.__code__` in place (#3960): store `code` as the returned code
+    /// object and `target` as the effective call/layout target, while marking
+    /// this function ineligible for trampoline / `CallMemo` / fast-bind caches.
+    pub fn set_code_rebind(&self, code: Value, target: Rc<UserFunction>) {
+        {
+            let mut slot = self.name_overrides.borrow_mut();
+            let ov = slot.get_or_insert_with(Box::<FnNameOverrides>::default);
+            ov.code_object = Some(code);
+            ov.rebound_target = Some(target);
+        }
+        self.trampoline_arity.set(Self::TRAMPOLINE_INELIGIBLE);
+        self.is_memo_pure.set(false);
+        self.code_rebound.set(true);
+    }
+
+    /// The rebound execution target installed by `f.__code__ = new_code`, if any.
+    pub fn rebound_target(&self) -> Option<Rc<UserFunction>> {
+        self.name_overrides
+            .borrow()
+            .as_deref()
+            .and_then(|overrides| overrides.rebound_target.clone())
+    }
+
+    /// The effective `UserFunction` to invoke (following `f.__code__` rebinds).
+    #[inline]
+    pub fn effective_target(self: &Rc<Self>) -> Rc<Self> {
+        if self.code_rebound.get()
+            && let Some(target) = self.rebound_target()
+        {
+            return target;
+        }
+        Rc::clone(self)
+    }
+
+    /// The effective `precompiled_code` handle (following `f.__code__` rebinds).
+    pub fn effective_precompiled_code(&self) -> Option<Rc<dyn Any>> {
+        if self.code_rebound.get()
+            && let Some(target) = self.rebound_target()
+        {
+            return target.precompiled_code.clone();
+        }
+        self.precompiled_code.clone()
+    }
+
+    /// Set `iterable_coroutine` and mirror to any rebound target.
+    pub fn set_iterable_coroutine(&self, flag: bool) {
+        self.iterable_coroutine.set(flag);
+        if self.code_rebound.get()
+            && let Some(target) = self.rebound_target()
+        {
+            target.iterable_coroutine.set(flag);
+        }
+    }
+
+    /// Ensure both `__defaults__` and `__kwdefaults__` are snapshotted into
+    /// `defaults_override` before rebinding `__code__`, so `f`'s existing
+    /// defaults are preserved independently of the new code object's params.
+    pub fn snapshot_defaults_for_rebind(&self) {
+        if self.defaults_override_slot().is_unset() {
+            let cur = self.defaults_value();
+            self.set_defaults_override(cur);
+        }
+        if self.kwdefaults_override_slot().is_unset() {
+            let cur = self.kwdefaults_value();
+            self.set_kwdefaults_override(cur);
+        }
     }
 
     /// The `closure` tuple recorded by `types.FunctionType(...)`, if any.
@@ -436,7 +524,12 @@ impl UserFunction {
         self.defaults_override
             .borrow_mut()
             .get_or_insert_with(Box::<DefaultsOverride>::default)
-            .defaults = value;
+            .defaults = value.clone();
+        if self.code_rebound.get()
+            && let Some(target) = self.rebound_target()
+        {
+            target.set_defaults_override(value);
+        }
     }
 
     /// Assign the `f.__kwdefaults__` override (#2395).  `value` is a dict or
@@ -445,7 +538,12 @@ impl UserFunction {
         self.defaults_override
             .borrow_mut()
             .get_or_insert_with(Box::<DefaultsOverride>::default)
-            .kwdefaults = value;
+            .kwdefaults = value.clone();
+        if self.code_rebound.get()
+            && let Some(target) = self.rebound_target()
+        {
+            target.set_kwdefaults_override(value);
+        }
     }
 
     /// `f.__defaults__` — the tuple of positional defaults, or `None`.  Honours a

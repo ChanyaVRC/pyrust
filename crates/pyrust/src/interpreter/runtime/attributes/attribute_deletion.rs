@@ -51,10 +51,9 @@ impl Interpreter {
                         *func.annotations.borrow_mut() = Value::dict(PyDict::default());
                         Ok(())
                     }
-                    // CPython-matched behaviour for validated-but-unimplemented slots.
-                    "__code__" => Err(pyrust_core::type_err!(
-                        "__code__ must be set to a code object"
-                    )),
+                    "__code__" if func.kind == UserFunctionKind::Regular => Err(
+                        pyrust_core::type_err!("__code__ must be set to a code object"),
+                    ),
                     "__globals__" | "__closure__" | "__builtins__" => {
                         Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
                     }

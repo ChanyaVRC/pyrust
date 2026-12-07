@@ -34,7 +34,7 @@ impl Interpreter {
             }
             ValueKind::UserFunction(func) => {
                 let func = Rc::clone(func);
-                Self::assign_attr_function(&func, name, value)
+                self.assign_attr_function(&func, name, value)
             }
             ValueKind::BuiltinFunction(func_name) => {
                 // CPython distinguishes two cases:
@@ -638,7 +638,12 @@ impl Interpreter {
     }
 
     /// `func.name = value` for a `UserFunction` target. Split out of `assign_attr`.
-    fn assign_attr_function(func: &Rc<UserFunction>, name: &str, value: Value) -> Result<()> {
+    fn assign_attr_function(
+        &mut self,
+        func: &Rc<UserFunction>,
+        name: &str,
+        value: Value,
+    ) -> Result<()> {
         // CPython allows assigning to __name__ and __qualname__ on
         // functions — both must be set to a str, otherwise TypeError.
         // __module__ and __doc__ accept any value (CPython imposes no
@@ -740,14 +745,9 @@ impl Interpreter {
                     ))
                 }
             }
-            // CPython validates these slots and rejects arbitrary values.
-            // They are not yet implemented as real fields in pyrust, so
-            // validate the type and silently succeed for accepted values
-            // (pyrust is already in the "unset" state CPython would be
-            // in after the assignment).
-            "__code__" => Err(pyrust_core::type_err!(
-                "__code__ must be set to a code object"
-            )),
+            "__code__" if func.kind == UserFunctionKind::Regular => {
+                self.assign_function_code(func, value)
+            }
             "__defaults__" => {
                 // #2395: CPython accepts None or a tuple; anything else →
                 // TypeError.  Store the per-object override so subsequent calls

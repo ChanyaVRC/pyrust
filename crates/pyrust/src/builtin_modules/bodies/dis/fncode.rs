@@ -1496,9 +1496,8 @@ pub(super) fn build_code_from_proto(proto: &FnProto) -> Value {
 pub(super) fn extract_fncode(val: &Value) -> Option<Rc<FnCode>> {
     if let ValueKind::UserFunction(func) = val.kind() {
         return func
-            .precompiled_code
-            .as_ref()
-            .and_then(|rc| Rc::clone(rc).downcast::<FnCode>().ok());
+            .effective_precompiled_code()
+            .and_then(|rc| rc.downcast::<FnCode>().ok());
     }
     if let Some(fc) =
         code_obj::with_raw_code(val, |raw| Rc::clone(raw).downcast::<FnCode>().ok()).flatten()
