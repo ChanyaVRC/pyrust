@@ -970,8 +970,8 @@ impl Interpreter {
     #[cold]
     #[inline(never)]
     pub(crate) fn check_bytes_comparison_warning(&mut self, a: &Value, b: &Value) -> Result<()> {
-        if let Some(msg) = bytes_warning_message_for_pair(a, b)
-            .or_else(|| bytes_warning_message_for_pair(b, a))
+        if let Some(msg) =
+            bytes_warning_message_for_pair(a, b).or_else(|| bytes_warning_message_for_pair(b, a))
         {
             crate::interpreter::emit_bytes_warning_via_module(self, msg)?;
         }
