@@ -83,7 +83,7 @@ impl Interpreter {
             return Ok(MemoCallProbe::Bypass);
         }
         let (function_id, positional_parameter_count) = match function.kind() {
-            ValueKind::UserFunction(function) if function.is_memo_pure => {
+            ValueKind::UserFunction(function) if function.is_memo_pure.get() => {
                 (function.id, function.memo_positional_parameter_count)
             }
             _ => return Ok(MemoCallProbe::Bypass),

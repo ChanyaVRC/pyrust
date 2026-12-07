@@ -87,7 +87,7 @@ impl Interpreter {
     /// `**kwargs`" — the shape [`bind_varargs_positional`] binds.
     #[inline(always)]
     pub(crate) fn is_varargs_positional_callee(function: &UserFunction) -> bool {
-        function.params.last().is_some_and(|p| p.is_args)
+        !function.code_rebound.get() && function.params.last().is_some_and(|p| p.is_args)
     }
 
     /// Does `function` declare `*args` or `**kwargs` (#3637)? Such a callee
@@ -96,7 +96,7 @@ impl Interpreter {
     /// instead.
     #[inline(always)]
     pub(crate) fn has_variadic_param(function: &UserFunction) -> bool {
-        function.params.iter().any(|p| p.is_args || p.is_kwargs)
+        !function.code_rebound.get() && function.params.iter().any(|p| p.is_args || p.is_kwargs)
     }
 
     /// `Insn::Call` into a `*args`-only callee (#3422): a plain function
@@ -236,6 +236,11 @@ impl Interpreter {
         keyword_vals: Vec<(String, Value)>,
         has_args_param: bool,
     ) -> Result<Value> {
+        let function = if function.code_rebound.get() {
+            function.effective_target()
+        } else {
+            function
+        };
         // Pre-check: reject excess positional arguments before binding when
         // there is no *args to absorb them. This matches CPython's error ordering.
         if !has_args_param {

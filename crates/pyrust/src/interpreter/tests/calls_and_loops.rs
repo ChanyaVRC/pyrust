@@ -245,7 +245,7 @@ after = resolve(1, 99, 88)
         panic!("resolve must be a user function");
     };
     assert!(
-        !function.is_memo_pure,
+        !function.is_memo_pure.get(),
         "a direct self-call that can consume mutable defaults must not use CallMemo"
     );
 }

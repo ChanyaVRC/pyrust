@@ -1277,7 +1277,7 @@ impl Interpreter {
         num_locals: u32,
         stale: bool,
         iters: &mut ItersBuf,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::interpreter::TraceLineJump>> {
         if self.vm_hooks_flags & VM_HOOK_SAFEPOINT != 0 {
             self.vm_dead_temp_safepoint(code, pc, regs_ptr, regs_len, num_locals, stale, iters);
         }
@@ -1293,8 +1293,11 @@ impl Interpreter {
                 None => (pc, false),
             };
             let cur_line = code.line_at(trace_pc);
-            if cur_line != 0 {
-                self.vm_emit_line_trace(cur_line, trace_pc, back_edge)?;
+            if cur_line != 0
+                && let Some(jump) =
+                    self.vm_emit_line_trace(code, cur_line, pc, trace_pc, back_edge)?
+            {
+                return Ok(Some(jump));
             }
         }
         if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
@@ -1306,7 +1309,7 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_THREADING != 0 {
             self.vm_threading_safepoint()?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Cold per-step allocation sampler for `_tracemalloc` / `tracemalloc`.
@@ -1513,27 +1516,48 @@ fn tracemalloc_heap_size(val: &Value) -> Option<usize> {
 impl Interpreter {
     /// Emit a `'line'` trace event for the innermost active frame if it has a
     /// non-`None` `f_trace` and `f_trace_lines == true` and the line changed
-    /// (or jumped backward in a loop).
+    /// (or jumped backward in a loop).  Returns `Some(jump)` when the trace
+    /// callback reassigned `frame.f_lineno`.
     #[cold]
     #[inline(never)]
-    fn vm_emit_line_trace(&mut self, cur_line: u32, pc: usize, back_edge: bool) -> Result<()> {
+    fn vm_emit_line_trace(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        cur_line: u32,
+        actual_pc: usize,
+        trace_pc: usize,
+        back_edge: bool,
+    ) -> Result<Option<crate::interpreter::TraceLineJump>> {
         let Some(view_index) = self.visible_view_index_for_depth(0) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some((frame, local_trace)) =
-            self.prepare_line_trace_frame(view_index, cur_line, pc, back_edge)
+            self.prepare_line_trace_frame(view_index, cur_line, trace_pc, back_edge)
         else {
-            return Ok(());
+            return Ok(None);
         };
         pyrust_core::set_current_vm_line(cur_line);
-        let ret =
-            self.invoke_hook_callback(local_trace, frame.clone(), "line", Value::none(), true)?;
+        let prev_ctx =
+            self.cold
+                .active_trace_context
+                .replace(crate::interpreter::ActiveTraceContext {
+                    frame: frame.clone(),
+                    event: crate::interpreter::ActiveTraceEvent::Line,
+                    view_index,
+                    code_ptr: code,
+                    current_pc: actual_pc,
+                    jump: None,
+                });
+        let call_res =
+            self.invoke_hook_callback(local_trace, frame.clone(), "line", Value::none(), true);
+        let finished_ctx = std::mem::replace(&mut self.cold.active_trace_context, prev_ctx);
+        let ret = call_res?;
         // CPython 3.12: a non-None return value from a local trace function
         // replaces `frame.f_trace`; returning None preserves the existing one.
         if !ret.is_none() {
             self.set_frame_trace_for_vm(&frame, None, ret);
         }
-        Ok(())
+        Ok(finished_ctx.and_then(|ctx| ctx.jump))
     }
 
     /// Emit `'call'` trace and/or profile hooks and the `sys.monitoring`
@@ -1602,13 +1626,25 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
             let global_trace = self.features().sys_with(|state| state.trace_func_for(tid));
             if !global_trace.is_none() {
-                let local_trace = self.invoke_hook_callback(
+                let prev_ctx = self.cold.active_trace_context.replace(
+                    crate::interpreter::ActiveTraceContext {
+                        frame: frame.clone(),
+                        event: crate::interpreter::ActiveTraceEvent::Call,
+                        view_index,
+                        code_ptr: code,
+                        current_pc: 0,
+                        jump: None,
+                    },
+                );
+                let call_res = self.invoke_hook_callback(
                     global_trace,
                     frame.clone(),
                     "call",
                     Value::none(),
                     true,
-                )?;
+                );
+                self.cold.active_trace_context = prev_ctx;
+                let local_trace = call_res?;
                 self.set_frame_trace_for_vm(&frame, Some(view_index), local_trace);
             }
         }
@@ -1642,8 +1678,21 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0
             && let Some((frame, local_trace)) = self.active_frame_local_trace(view_index)
         {
-            let ret =
-                self.invoke_hook_callback(local_trace, frame.clone(), "return", arg.clone(), true)?;
+            let prev_ctx =
+                self.cold
+                    .active_trace_context
+                    .replace(crate::interpreter::ActiveTraceContext {
+                        frame: frame.clone(),
+                        event: crate::interpreter::ActiveTraceEvent::Return,
+                        view_index,
+                        code_ptr: code,
+                        current_pc: 0,
+                        jump: None,
+                    });
+            let call_res =
+                self.invoke_hook_callback(local_trace, frame.clone(), "return", arg.clone(), true);
+            self.cold.active_trace_context = prev_ctx;
+            let ret = call_res?;
             if !ret.is_none() {
                 self.set_frame_trace_for_vm(&frame, None, ret);
             }
@@ -1675,10 +1724,122 @@ impl Interpreter {
         else {
             return Ok(());
         };
-        let ret =
-            self.invoke_hook_callback(local_trace, frame.clone(), "exception", exc_tuple, true)?;
+        let prev_ctx =
+            self.cold
+                .active_trace_context
+                .replace(crate::interpreter::ActiveTraceContext {
+                    frame: frame.clone(),
+                    event: crate::interpreter::ActiveTraceEvent::Exception,
+                    view_index,
+                    code_ptr: std::ptr::null(),
+                    current_pc: 0,
+                    jump: None,
+                });
+        let call_res =
+            self.invoke_hook_callback(local_trace, frame.clone(), "exception", exc_tuple, true);
+        self.cold.active_trace_context = prev_ctx;
+        let ret = call_res?;
         if !ret.is_none() {
             self.set_frame_trace_for_vm(&frame, None, ret);
+        }
+        Ok(())
+    }
+
+    /// Implement `frame.f_lineno = val` from inside a `sys.settrace` `'line'`
+    /// callback (CPython 3.12 `frame_setlineno`, issue #3960).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn frame_set_lineno(&mut self, target: &Value, val: Value) -> Result<()> {
+        use num_traits::{Signed, ToPrimitive};
+
+        // CPython validates exact int (`PyLong_CheckExact`, rejecting `bool`)
+        // before checking whether a trace function is active.
+        enum LineArg {
+            InRange(i64),
+            TooSmall(String),
+            TooLarge(String),
+        }
+        let line_arg = match val.kind() {
+            ValueKind::Int(n) => LineArg::InRange(n),
+            ValueKind::BigInt(bi) => match bi.to_i64() {
+                Some(n) => LineArg::InRange(n),
+                None if bi.is_negative() => LineArg::TooSmall(bi.to_string()),
+                None => LineArg::TooLarge(bi.to_string()),
+            },
+            _ => return Err(pyrust_core::value_err!("lineno must be an integer")),
+        };
+
+        let Some(ctx) = self.cold.active_trace_context.as_ref() else {
+            return Err(pyrust_core::value_err!(
+                "f_lineno can only be set in a trace function"
+            ));
+        };
+        if !target.is_identical_to(&ctx.frame) {
+            return Err(pyrust_core::value_err!("can't jump from unreachable code"));
+        }
+        match ctx.event {
+            crate::interpreter::ActiveTraceEvent::Call => {
+                return Err(pyrust_core::value_err!(
+                    "can't jump from the 'call' trace event of a new frame"
+                ));
+            }
+            crate::interpreter::ActiveTraceEvent::Return
+            | crate::interpreter::ActiveTraceEvent::Exception => {
+                return Err(pyrust_core::value_err!(
+                    "can only jump from a 'line' trace event"
+                ));
+            }
+            crate::interpreter::ActiveTraceEvent::Line => {}
+        }
+
+        let code_ptr = ctx.code_ptr;
+        let current_pc = ctx.current_pc;
+        let view_index = ctx.view_index;
+        if code_ptr.is_null() {
+            return Err(pyrust_core::value_err!("can't jump from unreachable code"));
+        }
+        // SAFETY: `code_ptr` borrows the active `FnCode` from the enclosing
+        // `vm_dispatch_step_hooks` Rust stack frame while the trace callback runs.
+        let code: &crate::bytecode::FnCode = unsafe { &*code_ptr };
+
+        let target_line = match line_arg {
+            LineArg::TooSmall(s) => {
+                return Err(pyrust_core::value_err!(
+                    "line {s} comes before the current code block"
+                ));
+            }
+            LineArg::TooLarge(s) => {
+                return Err(pyrust_core::value_err!(
+                    "line {s} comes after the current code block"
+                ));
+            }
+            LineArg::InRange(n) => n,
+        };
+
+        let (jump, actual_line) = analyze_trace_jump(code, current_pc, target_line)?;
+
+        // Update frame's visible `f_lineno` / `f_lasti` immediately and suppress
+        // a duplicate `'line'` event when execution resumes at `jump.target_pc`.
+        self.update_trace_cache_after_jump(view_index, target, actual_line, jump.target_pc);
+
+        if let Some(ctx) = self.cold.active_trace_context.as_mut() {
+            ctx.current_pc = jump.target_pc;
+            match ctx.jump.as_mut() {
+                Some(prev) => {
+                    prev.target_pc = jump.target_pc;
+                    for slot in jump.clear_iter_slots {
+                        if !prev.clear_iter_slots.contains(&slot) {
+                            prev.clear_iter_slots.push(slot);
+                        }
+                    }
+                    prev.end_except_pops =
+                        prev.end_except_pops.saturating_add(jump.end_except_pops);
+                    prev.exc_ctx_pops = prev.exc_ctx_pops.saturating_add(jump.exc_ctx_pops);
+                }
+                None => {
+                    ctx.jump = Some(jump);
+                }
+            }
         }
         Ok(())
     }
@@ -1758,4 +1919,396 @@ impl Interpreter {
         self.invoke_hook_callback(profile_func, frame, event, builtin_fn.clone(), false)?;
         Ok(())
     }
+}
+
+/// Normal-flow outgoing CFG edges of `insns[pc]` (excludes exception edges).
+fn trace_jump_normal_successors(
+    insns: &[crate::bytecode::Insn],
+    pc: usize,
+) -> smallvec::SmallVec<[usize; 2]> {
+    use crate::bytecode::Insn;
+    let n = insns.len();
+    let mut out = smallvec::SmallVec::new();
+    let target = |off: i32| -> Option<usize> {
+        let t = pc as isize + 1 + off as isize;
+        (t >= 0 && (t as usize) < n).then_some(t as usize)
+    };
+    let next = (pc + 1 < n).then_some(pc + 1);
+    match &insns[pc] {
+        Insn::Return(_)
+        | Insn::ReturnNone
+        | Insn::RaiseAssert(_)
+        | Insn::RaiseValue(_)
+        | Insn::RaiseFrom(_, _)
+        | Insn::RaiseReRaise
+        | Insn::RaiseExceptStarResidual(_) => {}
+        Insn::Jump(off) => {
+            if let Some(t) = target(*off) {
+                out.push(t);
+            }
+        }
+        Insn::JumpIfFalse(_, off)
+        | Insn::JumpIfTrue(_, off)
+        | Insn::JumpIfNotInt(_, off)
+        | Insn::JumpIfNotSeq(_, off)
+        | Insn::JumpIfIterNotIntRange(_, off)
+        | Insn::JumpIfIterNotIndexedSeq(_, off)
+        | Insn::JumpIfIterNotPairCursor(_, off)
+        | Insn::JumpIfIterNotEnumerate(_, off)
+        | Insn::JumpIfIterNotIntRangeExact(_, off)
+        | Insn::JumpIfNotBuiltinLen(_, off)
+        | Insn::LenSeqOrExit(_, _, off)
+        | Insn::CmpJumpIfFalse(_, _, _, off)
+        | Insn::CmpJumpIfTrue(_, _, _, off)
+        | Insn::CmpJumpIfFalseConst(_, _, _, off)
+        | Insn::CmpJumpIfTrueConst(_, _, _, off)
+        | Insn::CountCmpJumpTrue(_, _, _, _, off)
+        | Insn::CountCmpJumpFalse(_, _, _, _, off)
+        | Insn::ForIter(_, _, off)
+        | Insn::ForIterBack(_, _, off)
+        | Insn::ForIterBackInt(_, _, off)
+        | Insn::CallInlineBinOp(_, off)
+        | Insn::MatchExcept(_, off)
+        | Insn::MatchExceptStar(_, off) => {
+            if let Some(nx) = next {
+                out.push(nx);
+            }
+            if let Some(t) = target(*off) {
+                out.push(t);
+            }
+        }
+        Insn::GetItemSeqIntOrExit(_, _, _, off) => {
+            if let Some(nx) = next {
+                out.push(nx);
+            }
+            if let Some(t) = target(i32::from(*off)) {
+                out.push(t);
+            }
+        }
+        _ => {
+            if let Some(nx) = next {
+                out.push(nx);
+            }
+        }
+    }
+    out
+}
+
+/// Validate a `frame.f_lineno = target_line` jump on `code` from `current_pc`
+/// and return `(TraceLineJump, actual_line)` (#3960).
+#[cold]
+#[inline(never)]
+fn analyze_trace_jump(
+    code: &crate::bytecode::FnCode,
+    current_pc: usize,
+    target_line: i64,
+) -> Result<(crate::interpreter::TraceLineJump, u32)> {
+    use crate::bytecode::Insn;
+    let insns = &code.insns;
+    let n = insns.len();
+    if n == 0 || current_pc >= n {
+        return Err(pyrust_core::value_err!("can't jump from unreachable code"));
+    }
+
+    // 1. Bounds check against the function's line table runs.
+    let runs = code.lineno_table.runs();
+    let mut min_line = u32::MAX;
+    let mut max_line = 0u32;
+    for &(start_pc, line) in runs {
+        if line != 0 && (start_pc as usize) < n {
+            min_line = min_line.min(line);
+            max_line = max_line.max(line);
+        }
+    }
+    if max_line == 0 {
+        return Err(pyrust_core::value_err!(
+            "line {target_line} comes after the current code block"
+        ));
+    }
+    if target_line < i64::from(min_line) {
+        return Err(pyrust_core::value_err!(
+            "line {target_line} comes before the current code block"
+        ));
+    }
+    if target_line > i64::from(max_line) {
+        return Err(pyrust_core::value_err!(
+            "line {target_line} comes after the current code block"
+        ));
+    }
+    let target_line_u32 = target_line as u32;
+
+    // 2. Unified static CFG analysis computing per-PC `(visited, except_depth,
+    //    handler_region, setup_depth, push_ctx_depth)`.
+    //    Pass 1 runs normal control flow from pc = 0 (at except_depth = 0).
+    //    Pass 2 runs from each exception handler entry (at outer_depth + 1),
+    //    and when a handler executes `EndExcept`, its successor drops back down
+    //    to `except_depth - 1` (so normal post-try/post-with code reachable only
+    //    after `EndExcept` is properly classified at `except_depth = 0`).
+    let mut visited = vec![false; n];
+    let mut except_depth = vec![0u16; n];
+    let mut handler_region = vec![0u32; n];
+    let mut setup_depth = vec![0u16; n];
+    let mut push_ctx_depth = vec![0u16; n];
+    let mut queue = std::collections::VecDeque::new();
+
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(pc) = queue.pop_front() {
+        let sd = match insns[pc] {
+            Insn::SetupExcept(_) => setup_depth[pc].saturating_add(1),
+            Insn::PopExcept => setup_depth[pc].saturating_sub(1),
+            _ => setup_depth[pc],
+        };
+        let pd = match insns[pc] {
+            Insn::PushExcContext(_) => push_ctx_depth[pc].saturating_add(1),
+            Insn::PopExcContext => push_ctx_depth[pc].saturating_sub(1),
+            _ => push_ctx_depth[pc],
+        };
+        for succ in trace_jump_normal_successors(insns, pc) {
+            if !visited[succ] {
+                visited[succ] = true;
+                setup_depth[succ] = sd;
+                push_ctx_depth[succ] = pd;
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    // Collect all exception handler entry PCs along with the outer depth of the
+    // protected region that jumps to them.
+    let mut handler_entries: Vec<(usize, u16, u16, u16)> = Vec::new();
+    let mut add_handler = |hp: usize, outer_ed: u16, outer_sd: u16, outer_pd: u16| {
+        if hp < n && !handler_entries.iter().any(|&(h, ..)| h == hp) {
+            handler_entries.push((hp, outer_ed, outer_sd, outer_pd));
+        }
+    };
+    for (pc, &h) in code.exc_table.iter().enumerate() {
+        if h != crate::bytecode::EXC_NO_HANDLER {
+            let hp = h as usize;
+            let (ed, sd, pd) = if visited[pc] {
+                (except_depth[pc], setup_depth[pc], push_ctx_depth[pc])
+            } else {
+                (0, 0, 0)
+            };
+            add_handler(hp, ed, sd, pd);
+        }
+    }
+    for (pc, insn) in insns.iter().enumerate() {
+        if let Insn::SetupExcept(off) = insn {
+            let hp = pc as isize + 1 + *off as isize;
+            if hp >= 0 && (hp as usize) < n {
+                let (ed, sd, pd) = if visited[pc] {
+                    (except_depth[pc], setup_depth[pc], push_ctx_depth[pc])
+                } else {
+                    (0, 0, 0)
+                };
+                add_handler(hp as usize, ed, sd, pd);
+            }
+        }
+    }
+
+    let mut next_region_id = 1u32;
+    let mut post_end_except_seeds: Vec<(usize, u16, u16, u16)> = Vec::new();
+    for &(entry, outer_ed, outer_sd, outer_pd) in &handler_entries {
+        if visited[entry] {
+            continue;
+        }
+        let region_id = next_region_id;
+        next_region_id += 1;
+        visited[entry] = true;
+        except_depth[entry] = outer_ed.saturating_add(1);
+        handler_region[entry] = region_id;
+        setup_depth[entry] = outer_sd;
+        push_ctx_depth[entry] = outer_pd;
+        queue.push_back(entry);
+        while let Some(pc) = queue.pop_front() {
+            let sd = match insns[pc] {
+                Insn::SetupExcept(_) => setup_depth[pc].saturating_add(1),
+                Insn::PopExcept => setup_depth[pc].saturating_sub(1),
+                _ => setup_depth[pc],
+            };
+            let pd = match insns[pc] {
+                Insn::PushExcContext(_) => push_ctx_depth[pc].saturating_add(1),
+                Insn::PopExcContext => push_ctx_depth[pc].saturating_sub(1),
+                _ => push_ctx_depth[pc],
+            };
+            if matches!(insns[pc], Insn::EndExcept) {
+                let next_ed = except_depth[pc].saturating_sub(1);
+                for succ in trace_jump_normal_successors(insns, pc) {
+                    if !visited[succ] {
+                        post_end_except_seeds.push((succ, next_ed, sd, pd));
+                    }
+                }
+                continue;
+            }
+            for succ in trace_jump_normal_successors(insns, pc) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    except_depth[succ] = except_depth[pc];
+                    handler_region[succ] = handler_region[pc];
+                    setup_depth[succ] = sd;
+                    push_ctx_depth[succ] = pd;
+                    queue.push_back(succ);
+                }
+            }
+        }
+    }
+
+    // Propagate normal code reachable after `EndExcept` (e.g. `return x` after
+    // an unconditional `raise` inside `try:` or after tail-duplicated `with`).
+    for (seed, ed, sd, pd) in post_end_except_seeds {
+        if visited[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        except_depth[seed] = ed;
+        handler_region[seed] = 0;
+        setup_depth[seed] = sd;
+        push_ctx_depth[seed] = pd;
+        queue.push_back(seed);
+        while let Some(pc) = queue.pop_front() {
+            let sd = match insns[pc] {
+                Insn::SetupExcept(_) => setup_depth[pc].saturating_add(1),
+                Insn::PopExcept => setup_depth[pc].saturating_sub(1),
+                _ => setup_depth[pc],
+            };
+            let pd = match insns[pc] {
+                Insn::PushExcContext(_) => push_ctx_depth[pc].saturating_add(1),
+                Insn::PopExcContext => push_ctx_depth[pc].saturating_sub(1),
+                _ => push_ctx_depth[pc],
+            };
+            for succ in trace_jump_normal_successors(insns, pc) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    except_depth[succ] = except_depth[pc];
+                    handler_region[succ] = handler_region[pc];
+                    setup_depth[succ] = sd;
+                    push_ctx_depth[succ] = pd;
+                    queue.push_back(succ);
+                }
+            }
+        }
+    }
+
+    // 4. Locate candidate PCs for `target_line_u32` (or the next line for blank/comment lines).
+    let is_back_edge_insn = |pc: usize| {
+        matches!(
+            insns[pc],
+            Insn::ForIterBack(_, _, _) | Insn::ForIterBackInt(_, _, _)
+        )
+    };
+    let mut candidates: Vec<(usize, u32)> = Vec::new();
+    for &(start_pc, line) in runs {
+        let pc = start_pc as usize;
+        if line == target_line_u32 && pc < n && !is_back_edge_insn(pc) {
+            candidates.push((pc, line));
+        }
+    }
+    if candidates.is_empty() {
+        // Blank or comment line within the code block: jump to the next executable line.
+        let mut next_line = u32::MAX;
+        for &(start_pc, line) in runs {
+            let pc = start_pc as usize;
+            if line > target_line_u32 && pc < n && !is_back_edge_insn(pc) {
+                next_line = next_line.min(line);
+            }
+        }
+        if next_line == u32::MAX {
+            return Err(pyrust_core::value_err!(
+                "line {target_line} comes after the current code block"
+            ));
+        }
+        for &(start_pc, line) in runs {
+            let pc = start_pc as usize;
+            if line == next_line && pc < n && !is_back_edge_insn(pc) {
+                candidates.push((pc, line));
+            }
+        }
+    }
+
+    let cur_ed = except_depth[current_pc];
+    let cur_reg = handler_region[current_pc];
+    let (target_pc, actual_line) = candidates
+        .iter()
+        .copied()
+        .find(|&(pc, _)| except_depth[pc] == cur_ed && handler_region[pc] == cur_reg)
+        .or_else(|| candidates.first().copied())
+        .ok_or_else(|| {
+            pyrust_core::value_err!("line {target_line} comes after the current code block")
+        })?;
+
+    // 5. Block-safety validation (never corrupt VM exception/iterator/with state).
+    // (a) Cannot jump into an exception handler from outside or from a different handler.
+    let tgt_ed = except_depth[target_pc];
+    if tgt_ed > cur_ed || (tgt_ed > 0 && handler_region[target_pc] != cur_reg) {
+        return Err(pyrust_core::value_err!(
+            "can't jump into an 'except' block as there's no exception"
+        ));
+    }
+    let end_except_pops = cur_ed.saturating_sub(tgt_ed);
+
+    // (b) PushExcContext / PopExcContext nesting.
+    if push_ctx_depth[target_pc] > push_ctx_depth[current_pc] {
+        return Err(pyrust_core::value_err!(
+            "can't jump into an 'except' block as there's no exception"
+        ));
+    }
+    let exc_ctx_pops = push_ctx_depth[current_pc].saturating_sub(push_ctx_depth[target_pc]);
+
+    // (c) `with` / `async with` bodies (whose exception handler begins with
+    //     `GetAttrForWith(..., 1 | 4)` for `__exit__` / `__aexit__`).
+    if !code.exc_table.is_empty() {
+        for &(h, ..) in &handler_entries {
+            let scan_end = (h + 5).min(n);
+            let is_with_handler = insns[h..scan_end]
+                .iter()
+                .any(|insn| matches!(insn, Insn::GetAttrForWith(_, _, _, 1 | 4)));
+            if !is_with_handler {
+                continue;
+            }
+            if let Some(first) = code.exc_table.iter().position(|&entry| entry as usize == h) {
+                let in_with = |pc: usize| pc >= first && pc < h;
+                if in_with(target_pc) && !in_with(current_pc) {
+                    return Err(pyrust_core::value_err!("incompatible stacks"));
+                }
+            }
+        }
+    }
+
+    // (d) `for` loop bodies: reject jumping in; record exited iterator slots when jumping out.
+    let mut clear_iter_slots: smallvec::SmallVec<[u8; 4]> = smallvec::SmallVec::new();
+    for (h, insn) in insns.iter().enumerate() {
+        if let Insn::ForIter(_, slot, exit_off) = insn {
+            let exit_pc = (h as isize + 1 + *exit_off as isize).clamp(0, n as isize) as usize;
+            let body_start = h + 1;
+            if body_start < exit_pc {
+                let in_body = |pc: usize| pc >= body_start && pc < exit_pc;
+                if in_body(target_pc) && !in_body(current_pc) {
+                    return Err(pyrust_core::value_err!(
+                        "can't jump into the body of a for loop"
+                    ));
+                }
+                if in_body(current_pc) && !in_body(target_pc) && !clear_iter_slots.contains(slot) {
+                    clear_iter_slots.push(*slot);
+                }
+            }
+        }
+    }
+
+    // (e) Unoptimized dynamic SetupExcept / PopExcept handler stack.
+    if code.exc_table.is_empty() && setup_depth[target_pc] != setup_depth[current_pc] {
+        return Err(pyrust_core::value_err!(
+            "can't jump into or out of a try block"
+        ));
+    }
+
+    Ok((
+        crate::interpreter::TraceLineJump {
+            target_pc,
+            clear_iter_slots,
+            end_except_pops,
+            exc_ctx_pops,
+        },
+        actual_line,
+    ))
 }

@@ -308,7 +308,7 @@ impl Interpreter {
                     || hooks & VM_HOOK_EVERY_STEP_MASK != 0
                     || self.vm_safepoint_due(code, pc, &mut regs)
                 {
-                    vm_try!(self.vm_dispatch_step_hooks(
+                    if let Some(jump) = vm_try!(self.vm_dispatch_step_hooks(
                         code,
                         pc,
                         regs.non_null_ptr(),
@@ -316,7 +316,24 @@ impl Interpreter {
                         num_locals,
                         safepoint_epoch != epoch,
                         &mut iters,
-                    ));
+                    )) {
+                        for slot in jump.clear_iter_slots {
+                            if let Some(iter_slot) = iters.get_mut(slot as usize) {
+                                *iter_slot = None;
+                            }
+                        }
+                        for _ in 0..jump.exc_ctx_pops {
+                            self.exec_pop_exc_context(
+                                exc_ctx_frame_base,
+                                exc_saved_active_frame_base,
+                            );
+                        }
+                        for _ in 0..jump.end_except_pops {
+                            self.exec_end_except(exc_ctx_frame_base, exc_saved_active_frame_base);
+                        }
+                        pc = jump.target_pc;
+                        continue 'vm;
+                    }
                     // Only the activation's base frame is known released; a caller
                     // frame below stays stale until control returns to it.
                     if self.tramp_stack.len() == tramp_base
@@ -408,7 +425,7 @@ impl Interpreter {
                         // call trampoline like `CALL_METHOD` instead of opening
                         // a nested native VM frame.
                         if fget.self_bind.is_none()
-                            && vm_tramp_arity_may_fit(fget.trampoline_arity, 1)
+                            && vm_tramp_arity_may_fit(fget.trampoline_arity.get(), 1)
                         {
                             tramp_finish!(self.vm_tramp_try_method(
                                 *dst,
@@ -735,7 +752,10 @@ impl Interpreter {
                         } => (function, cache_probe),
                     };
                     if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
-                        && vm_tramp_arity_may_fit(function.trampoline_arity, (*argc as usize) + 1)
+                        && vm_tramp_arity_may_fit(
+                            function.trampoline_arity.get(),
+                            (*argc as usize) + 1,
+                        )
                     {
                         let f = Rc::clone(function);
                         let recv = Value::py_instance(Rc::clone(receiver));
@@ -833,7 +853,7 @@ impl Interpreter {
                     {
                         // (A resolved instance method rules out the
                         // class-object `Base.f(o, x)` branch below.)
-                        if vm_tramp_arity_may_fit(f.trampoline_arity, (*nargs as usize) + 1) {
+                        if vm_tramp_arity_may_fit(f.trampoline_arity.get(), (*nargs as usize) + 1) {
                             let recv = Value::py_instance(recv_rc);
                             tramp_finish!(self.vm_tramp_try_method(
                                 *dst,
@@ -857,7 +877,7 @@ impl Interpreter {
                     } else if *nargs != 0
                         && let Some(f) =
                             self.resolve_class_function_cached(&regs, *obj, code, pc - 1)
-                        && vm_tramp_arity_may_fit(f.trampoline_arity, *nargs as usize)
+                        && vm_tramp_arity_may_fit(f.trampoline_arity.get(), *nargs as usize)
                         && let Ok(first) = vm_read(&regs, *args_base, num_locals)
                     {
                         // `Base.f(o, x)` (#3568): a plain function call whose
@@ -933,7 +953,7 @@ impl Interpreter {
                     if let Some(function) = Self::resolved_super_method(&regs, desc.func, desc.recv)
                     {
                         if vm_tramp_arity_may_fit(
-                            function.trampoline_arity,
+                            function.trampoline_arity.get(),
                             (desc.nargs as usize) + 1,
                         ) {
                             let receiver = regs[desc.recv as usize].clone();

@@ -538,7 +538,10 @@ mod introspection {
     };
     include!("runtime/introspection.rs");
 }
-pub(crate) use introspection::{build_code_lines_and_positions, fncode_body_eq};
+pub(crate) use introspection::{
+    apply_co_consts_to_fncode, build_code_lines_and_positions, fncode_body_eq,
+    lookup_pyrust_co_code, register_pyrust_co_code,
+};
 
 #[cfg(test)]
 mod ownership_tests {

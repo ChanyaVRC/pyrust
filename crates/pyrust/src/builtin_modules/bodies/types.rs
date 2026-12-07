@@ -491,7 +491,7 @@ fn coroutine_impl(interp: &mut Interpreter, func: Value) -> Result<Value> {
             // `CO_ITERABLE_COROUTINE` (on this function object only).
             if flags & CO_GENERATOR != 0 {
                 if let ValueKind::UserFunction(function) = func.kind() {
-                    function.iterable_coroutine.set(true);
+                    function.set_iterable_coroutine(true);
                 }
                 return Ok(func);
             }

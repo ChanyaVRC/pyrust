@@ -59,6 +59,11 @@ impl Interpreter {
         args: &[ExpandedCallArg],
         bound_prefix: &[Value],
     ) -> Result<Value> {
+        let function = if function.code_rebound.get() {
+            function.effective_target()
+        } else {
+            function
+        };
         // Single pass over the parameter list (replaces three separate
         // `.iter().any()` scans on the hot call path): `*args` / `**kwargs`
         // divert to the variadic path, and whether any parameter is
@@ -79,11 +84,13 @@ impl Interpreter {
             // file (like CPython's fastlocals), skipping the per-call
             // `Vec<Option<Value>>` allocation + option-wrapping (#2123).
             let Some(code) = self.get_or_compile_bytecode(&function) else {
-                // All user functions must have precompiled bytecode.
-                return Err(PyError::runtime(format!(
-                    "no bytecode for '{}'",
-                    function.name
-                )));
+                return Err(PyError::named(
+                    "NotImplementedError",
+                    format!(
+                        "cannot execute code object for '{}' without PyRust bytecode",
+                        function.effective_name()
+                    ),
+                ));
             };
             let num_regs = code.num_regs as usize;
             let mut regs: RegsBuf = smallvec![Value::unset(); num_regs];

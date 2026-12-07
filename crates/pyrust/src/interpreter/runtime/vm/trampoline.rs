@@ -43,7 +43,7 @@ const TRAMP_ARENA_CAPACITY: usize = 16 * 1024;
 /// raises the exact CPython `TypeError` on a shortfall.
 #[inline(never)]
 fn vm_tramp_omitted_defaults_ok(f: &pyrust_core::UserFunction, nsupplied: usize) -> bool {
-    f.trampoline_arity != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
+    f.trampoline_arity.get() != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
         && f.defaults_override.borrow().is_none()
         && f.params
             .get(nsupplied..)
@@ -81,7 +81,7 @@ fn vm_tramp_fill_omitted_defaults(
     f: &pyrust_core::UserFunction,
     nsupplied: usize,
 ) {
-    for i in nsupplied..f.trampoline_arity as usize {
+    for i in nsupplied..f.trampoline_arity.get() as usize {
         if let pyrust_core::ParamBind::Reg(r) = f.param_binds[i]
             && let Some(default) = &f.params[i].default
         {
@@ -121,7 +121,7 @@ fn vm_tramp_check_gate<'a>(
     extra_slots: usize,
     tramp_arena: &mut Vec<Value>,
 ) -> Option<(&'a crate::bytecode::FnCode, usize)> {
-    let arity = f.trampoline_arity as usize;
+    let arity = f.trampoline_arity.get() as usize;
     if nsupplied != arity && (nsupplied > arity || !vm_tramp_omitted_defaults_ok(f, nsupplied)) {
         return None;
     }
@@ -455,7 +455,7 @@ impl Interpreter {
                 self.tramp_arena[base + r as usize] = v;
             }
         }
-        if nparams < func.trampoline_arity as usize {
+        if nparams < func.trampoline_arity.get() as usize {
             vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, &func, nparams);
         }
         if let Some(slot) = func.self_bind {
@@ -521,7 +521,7 @@ impl Interpreter {
                 self.tramp_arena[base + r as usize] = v;
             }
         }
-        if nparams < f.trampoline_arity as usize {
+        if nparams < f.trampoline_arity.get() as usize {
             vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, f, nparams);
         }
         if let Some(slot) = f.self_bind {
@@ -593,7 +593,7 @@ impl Interpreter {
                 self.tramp_arena[base + r as usize] = v;
             }
         }
-        if (argc as usize) + 1 < f.trampoline_arity as usize {
+        if (argc as usize) + 1 < f.trampoline_arity.get() as usize {
             vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, f, argc as usize + 1);
         }
         self.vm_tramp_commit_frame(
@@ -684,7 +684,7 @@ impl Interpreter {
             self.tramp_arena[base + r as usize] = instance.clone();
         }
         self.tramp_arena[instance_slot] = instance;
-        if nsupplied < f.trampoline_arity as usize {
+        if nsupplied < f.trampoline_arity.get() as usize {
             vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, &f, nsupplied);
         }
         if let Some(slot) = f.self_bind {

@@ -29,6 +29,40 @@ pub const CO_ITERABLE_COROUTINE: i64 = 0x0100;
 pub const CO_ASYNC_GENERATOR: i64 = 0x0200;
 pub const CO_FUTURE_ANNOTATIONS: i64 = 0x100_0000;
 
+/// 8-byte magic header for PyRust's opaque `co_code` bytecode tokens (#3960).
+///
+/// PyRust uses a register VM rather than CPython stack bytecode.  Every
+/// compiled `FnCode` exposes a deterministic 16-byte `co_code` token
+/// (`PYRUST_CO_CODE_MAGIC || hash_le`) so `types.CodeType(..., c.co_code, ...)`
+/// can recover the matching `FnCode` while equal bodies produce equal `co_code`
+/// bytes and `dis` can distinguish native PyRust code from raw CPython bytes.
+pub const PYRUST_CO_CODE_MAGIC: &[u8; 8] = b"PRBC\x00\x01\x00\x00";
+pub const PYRUST_CO_CODE_TOKEN_LEN: usize = 16;
+
+/// Returns `true` if `bytes` is a PyRust-issued `co_code` token.
+#[inline]
+pub fn is_pyrust_co_code_token(bytes: &[u8]) -> bool {
+    bytes.len() == PYRUST_CO_CODE_TOKEN_LEN && &bytes[..8] == PYRUST_CO_CODE_MAGIC
+}
+
+/// Encode a structural `FnCode` body hash into a 16-byte `co_code` token.
+pub fn encode_pyrust_co_code_token(hash: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PYRUST_CO_CODE_TOKEN_LEN);
+    out.extend_from_slice(PYRUST_CO_CODE_MAGIC);
+    out.extend_from_slice(&hash.to_le_bytes());
+    out
+}
+
+/// Decode a PyRust `co_code` token back to its structural body hash, if valid.
+#[inline]
+pub fn decode_pyrust_co_code_token(bytes: &[u8]) -> Option<u64> {
+    if !is_pyrust_co_code_token(bytes) {
+        return None;
+    }
+    let arr: [u8; 8] = bytes[8..16].try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
 /// Single `(start, end, lineno)` entry yielded by `code.co_lines()`.
 pub type CodeLineEntry = (i64, i64, Option<i64>);
 

@@ -30,6 +30,215 @@ pub(crate) fn fncode_body_eq(a: &dyn std::any::Any, b: &dyn std::any::Any) -> bo
     }
 }
 
+/// Deterministic structural hash of a compiled `FnCode` body (matching
+/// [`fncode_body_eq`] so structurally equal code bodies get identical
+/// `co_code` tokens and preserve `code.__eq__` parity).
+pub(crate) fn fncode_body_hash(fc: &crate::bytecode::FnCode) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn hash_into(fc: &crate::bytecode::FnCode, h: &mut std::collections::hash_map::DefaultHasher) {
+        fc.insns.hash(h);
+        fc.names.len().hash(h);
+        for name in &fc.names {
+            name.as_str().hash(h);
+        }
+        fc.num_regs.hash(h);
+        fc.num_locals.hash(h);
+        fc.num_iters.hash(h);
+        fc.own_cell_count.hash(h);
+        fc.is_generator.hash(h);
+        fc.is_coroutine.hash(h);
+        fc.is_function_scope.hash(h);
+        fc.fn_protos.len().hash(h);
+        for proto in &fc.fn_protos {
+            proto.name.hash(h);
+            hash_into(&proto.code, h);
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_into(fc, &mut hasher);
+    hasher.finish()
+}
+
+struct RegisteredPyRustCode {
+    fncode: std::rc::Weak<crate::bytecode::FnCode>,
+    template: Option<std::rc::Weak<UserFunction>>,
+    exec_meta: Option<std::rc::Weak<dyn std::any::Any>>,
+}
+
+thread_local! {
+    /// Weak registry mapping PyRust `co_code` token hashes back to live
+    /// compiled `FnCode`s (and optional `UserFunction` layout template /
+    /// `exec_meta`) so `types.CodeType(..., c.co_code, ...)` can reconstruct
+    /// an executable PyRust code object without leaking memory (#3960).
+    static PYRUST_CO_CODE_REGISTRY: RefCell<std::collections::HashMap<u64, Vec<RegisteredPyRustCode>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Issue a deterministic 16-byte PyRust `co_code` token for `fncode` and
+/// weakly register its backing handles for `types.CodeType(...)`.
+pub(crate) fn register_pyrust_co_code(
+    fncode: &Rc<crate::bytecode::FnCode>,
+    template: Option<&Rc<UserFunction>>,
+    exec_meta: Option<&Rc<dyn std::any::Any>>,
+) -> Vec<u8> {
+    let hash = fncode_body_hash(fncode);
+    let token = code_obj::encode_pyrust_co_code_token(hash);
+    PYRUST_CO_CODE_REGISTRY.with(|reg| {
+        let mut map = reg.borrow_mut();
+        let bucket = map.entry(hash).or_default();
+        // Prune dead weak entries and update any existing entry for this exact FnCode.
+        bucket.retain(|entry| entry.fncode.strong_count() > 0);
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|entry| entry.fncode.as_ptr() == Rc::as_ptr(fncode))
+        {
+            if existing.template.is_none()
+                && let Some(t) = template
+            {
+                existing.template = Some(Rc::downgrade(t));
+            }
+            if existing.exec_meta.is_none()
+                && let Some(m) = exec_meta
+            {
+                existing.exec_meta = Some(Rc::downgrade(m));
+            }
+        } else {
+            bucket.push(RegisteredPyRustCode {
+                fncode: Rc::downgrade(fncode),
+                template: template.map(Rc::downgrade),
+                exec_meta: exec_meta.map(Rc::downgrade),
+            });
+        }
+        // Periodic sweep when the map grows to avoid retaining empty buckets.
+        if map.len() > 512 {
+            map.retain(|_, entries| {
+                entries.retain(|e| e.fncode.strong_count() > 0);
+                !entries.is_empty()
+            });
+        }
+    });
+    token
+}
+
+/// Resolved live handles for a PyRust `co_code` token (#3960).
+pub(crate) struct ResolvedPyRustCode {
+    pub(crate) fncode: Rc<crate::bytecode::FnCode>,
+    pub(crate) template: Option<Rc<UserFunction>>,
+    pub(crate) exec_meta: Option<Rc<dyn std::any::Any>>,
+}
+
+/// Resolve a PyRust `co_code` token back to its live `(FnCode, template,
+/// exec_meta)`, preferring an entry whose calling layout matches `flags`,
+/// `argcount`, and `varnames`.
+pub(crate) fn lookup_pyrust_co_code(
+    bytes: &[u8],
+    flags: i64,
+    argcount: i64,
+    varnames: &[Value],
+) -> Option<ResolvedPyRustCode> {
+    let hash = code_obj::decode_pyrust_co_code_token(bytes)?;
+    let wants_function = (flags & code_obj::CO_OPTIMIZED) != 0;
+    PYRUST_CO_CODE_REGISTRY.with(|reg| {
+        let mut map = reg.borrow_mut();
+        let entries = map.get_mut(&hash)?;
+        entries.retain(|e| e.fncode.strong_count() > 0);
+        let mut best: Option<(usize, ResolvedPyRustCode)> = None;
+        for entry in entries.iter() {
+            let Some(fc) = entry.fncode.upgrade() else {
+                continue;
+            };
+            let tmpl = entry.template.as_ref().and_then(std::rc::Weak::upgrade);
+            let meta = entry.exec_meta.as_ref().and_then(std::rc::Weak::upgrade);
+            let mut score = 0usize;
+            if wants_function {
+                if let Some(ref t) = tmpl {
+                    score += 2;
+                    let t_argcount = t
+                        .params
+                        .iter()
+                        .filter(|p| !p.is_args && !p.is_kwargs && !p.is_keyword_only)
+                        .count() as i64;
+                    if t_argcount == argcount {
+                        score += 2;
+                    }
+                    if t.params.len() <= varnames.len()
+                        && t.params
+                            .iter()
+                            .zip(varnames.iter())
+                            .all(|(p, v)| v.as_str() == Some(p.name.as_str()))
+                    {
+                        score += 4;
+                    }
+                }
+            } else if meta.is_some() && tmpl.is_none() {
+                score += 4;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((
+                    score,
+                    ResolvedPyRustCode {
+                        fncode: fc,
+                        template: tmpl,
+                        exec_meta: meta,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, resolved)| resolved)
+    })
+}
+
+/// Update `fc.consts` in place from a Python-visible `co_consts` tuple
+/// (used by both `code.replace(co_consts=...)` and `types.CodeType(...)`).
+///
+/// Function code objects prepend `None` at `co_consts[0]` and deduplicate
+/// `None` entries when building `co_consts` (see `build_code_object`), while
+/// module/`compile()` code objects expose visible entries directly.
+pub(crate) fn apply_co_consts_to_fncode(
+    fc: &mut crate::bytecode::FnCode,
+    new_co_consts: &[Value],
+    has_function_template: bool,
+) {
+    let is_visible = |v: &Value| {
+        !matches!(
+            v.kind(),
+            ValueKind::BuiltinFunction(_) | ValueKind::PyClass(_)
+        )
+    };
+    if has_function_template {
+        let mut vis_idx = 1usize;
+        for slot in &mut fc.consts {
+            if !is_visible(slot) {
+                continue;
+            }
+            if slot.is_none() {
+                if let Some(v) = new_co_consts.first() {
+                    *slot = v.clone();
+                }
+            } else {
+                if let Some(v) = new_co_consts.get(vis_idx) {
+                    *slot = v.clone();
+                }
+                vis_idx += 1;
+            }
+        }
+    } else {
+        let mut vis_idx = 0usize;
+        for slot in &mut fc.consts {
+            if !is_visible(slot) {
+                continue;
+            }
+            if let Some(v) = new_co_consts.get(vis_idx) {
+                *slot = v.clone();
+            }
+            vis_idx += 1;
+        }
+    }
+}
+
 /// The calling layout `types.FunctionType(code, globals, ...)` rebuilds a
 /// function from: parameters without defaults (CPython takes defaults only
 /// from `argdefs`), local-slot tables, and the docstring.  Closure cells,
@@ -76,7 +285,7 @@ fn function_from_layout(
             .collect(),
         param_binds: Rc::clone(&function.param_binds),
         memo_positional_parameter_count: function.memo_positional_parameter_count,
-        trampoline_arity: function.trampoline_arity,
+        trampoline_arity: std::cell::Cell::new(function.trampoline_arity.get()),
         self_bind: function.self_bind,
         local_names: Rc::clone(&function.local_names),
         local_index: Rc::clone(&function.local_index),
@@ -84,8 +293,9 @@ fn function_from_layout(
         nonlocal_names: Rc::clone(&function.nonlocal_names),
         env,
         closure_cells,
-        is_memo_pure: false,
+        is_memo_pure: std::cell::Cell::new(false),
         iterable_coroutine: std::cell::Cell::new(false),
+        code_rebound: std::cell::Cell::new(false),
         gc: pyrust_core::GcLink::new(),
         precompiled_code,
         wrapped_func: None,
@@ -367,6 +577,12 @@ impl Interpreter {
         };
         let linetable = code_obj::encode_linetable(&lines, firstlineno);
 
+        let template = fncode.as_ref().map(|_| function_template(function));
+        let code_bytes = match fncode.as_ref() {
+            Some(fc) => register_pyrust_co_code(fc, template.as_ref(), None),
+            None => Vec::new(),
+        };
+
         let code = code_obj::CodeBuild {
             name: co_name,
             qualname,
@@ -383,7 +599,7 @@ impl Interpreter {
             names,
             freevars,
             cellvars,
-            code_bytes: Vec::new(),
+            code_bytes,
             linetable,
             exceptiontable: Vec::new(),
             lines,
@@ -395,8 +611,8 @@ impl Interpreter {
         }
         .build();
         code_obj::install_raw_code_body_eq(fncode_body_eq);
-        if fncode.is_some() {
-            code_obj::set_function_template(&code, function_template(function));
+        if let Some(template) = template {
+            code_obj::set_function_template(&code, template);
         }
         if cacheable && let Some(fc) = fncode.as_ref() {
             *fc.cached_code_object.borrow_mut() = pyrust_core::WeakValueCache::new(&code);
@@ -467,7 +683,9 @@ impl Interpreter {
         if cells.is_empty() {
             Value::none()
         } else {
-            Value::tuple(cells)
+            let tuple = Value::tuple(cells);
+            function.set_closure_override(tuple.clone());
+            tuple
         }
     }
 }
@@ -683,10 +901,11 @@ impl Interpreter {
                 let precompiled: Rc<dyn std::any::Any> = fncode;
                 (None, Some(precompiled), gnames)
             } else {
-                return Err(pyrust_core::type_err!(
-                    "types.FunctionType() is not supported for code objects that \
-                     were not taken from a function in pyrust"
-                ));
+                // Synthetic/foreign code object (e.g. from `types.CodeType(...)`
+                // with raw foreign or empty bytecode): construct the function
+                // cleanly with `precompiled_code: None`; calling it will raise
+                // a clear `NotImplementedError`.
+                (None, None, None)
             };
         // Closure cells follow the compiled body's free-variable slot order;
         // the caller supplied them in `co_freevars` order.
@@ -732,7 +951,7 @@ impl Interpreter {
                 params: Vec::new(),
                 param_binds: Rc::new(Vec::new()),
                 memo_positional_parameter_count: 0,
-                trampoline_arity: UserFunction::TRAMPOLINE_INELIGIBLE,
+                trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
                 self_bind: None,
                 local_names: Rc::new(std::collections::HashSet::new()),
                 local_index: Rc::new(std::collections::HashMap::new()),
@@ -740,8 +959,9 @@ impl Interpreter {
                 nonlocal_names: Rc::new(std::collections::HashSet::new()),
                 env,
                 closure_cells,
-                is_memo_pure: false,
+                is_memo_pure: std::cell::Cell::new(false),
                 iterable_coroutine: std::cell::Cell::new(false),
+                code_rebound: std::cell::Cell::new(false),
                 gc: pyrust_core::GcLink::new(),
                 precompiled_code,
                 wrapped_func: None,
@@ -772,6 +992,165 @@ impl Interpreter {
             function.set_builtins_override(builtins_val);
         }
         Ok(Value::user_function(Rc::new(function)))
+    }
+
+    /// Rebind `func.__code__ = value` (CPython 3.12 `func_set_code`, issue #3960).
+    ///
+    /// Validates that `value` is a `types.CodeType` and that `len(func.__closure__ or ())`
+    /// matches `len(value.co_freevars)`, preserves `func`'s existing defaults,
+    /// closure cells, globals, builtins, and name/qualname overrides, and installs
+    /// the new execution target on `func`.
+    pub(crate) fn assign_function_code(
+        &mut self,
+        func: &Rc<UserFunction>,
+        value: Value,
+    ) -> Result<()> {
+        if !code_obj::is_code(&value) {
+            return Err(pyrust_core::type_err!(
+                "__code__ must be set to a code object"
+            ));
+        }
+
+        // Gather the function's existing closure cells (in CPython positional
+        // order — `f.__closure__` is immutable across `__code__` rebinding).
+        let orig_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]> =
+            if let Some(closure_val) = func.closure_override() {
+                match closure_val.kind() {
+                    ValueKind::Tuple(items) => items
+                        .iter()
+                        .filter_map(pyrust_builtins::cell::cell_slot)
+                        .collect(),
+                    _ => smallvec::SmallVec::new(),
+                }
+            } else {
+                self.closure_free_var_cells(func)
+                    .into_iter()
+                    .map(|(_, slot)| slot)
+                    .collect()
+            };
+
+        let nfree = code_obj::with_code_state_ref(&value, |cs| match cs.freevars.kind() {
+            ValueKind::Tuple(items) => items.len(),
+            _ => 0,
+        })
+        .unwrap_or(0);
+
+        let nclosure = orig_cells.len();
+        if nclosure != nfree {
+            let func_name = func.effective_name();
+            return Err(pyrust_core::value_err!(
+                "{func_name}() requires a code object with {nclosure} free vars, not {nfree}"
+            ));
+        }
+
+        // Snapshot `func`'s current `__defaults__` / `__kwdefaults__` into
+        // `defaults_override` so they stay attached to `func` independently of
+        // the new code object's parameter layout, and bypass kw-call fast caches.
+        func.snapshot_defaults_for_rebind();
+        // Snapshot `__closure__` if the function had closure cells so repeated
+        // rebindings keep the exact same closure tuple.
+        if func.closure_override().is_none() && !orig_cells.is_empty() {
+            let cells: Vec<Value> = orig_cells
+                .iter()
+                .map(|slot| pyrust_builtins::cell::cell(slot.clone()))
+                .collect();
+            func.set_closure_override(Value::tuple(cells));
+        }
+
+        let (template, precompiled_code, global_names_override) =
+            if let Some(template) = code_obj::function_template(&value) {
+                let precompiled = code_obj::with_raw_code(&value, Rc::clone)
+                    .or_else(|| template.precompiled_code.clone());
+                (Some(template), precompiled, None)
+            } else if let Some((compiled_code, name_mode)) =
+                crate::interpreter::with_code_state(&value, |cs| {
+                    (Rc::clone(&cs.code), cs.name_mode.clone())
+                })
+            {
+                let (fncode, gnames) = match name_mode {
+                    Some(program) => {
+                        let nm = program.name_mode_code()?;
+                        (Rc::clone(&nm.code), Some(Rc::clone(&nm.global_names)))
+                    }
+                    None => (compiled_code, None),
+                };
+                let precompiled: Rc<dyn std::any::Any> = fncode;
+                (None, Some(precompiled), gnames)
+            } else {
+                let precompiled = code_obj::with_raw_code(&value, Rc::clone);
+                (None, precompiled, None)
+            };
+
+        let target = match template {
+            Some(template) => {
+                let mut t = function_from_layout(
+                    &template,
+                    Rc::clone(&func.env),
+                    orig_cells,
+                    precompiled_code,
+                );
+                // Keep `func`'s declared name/qualname for diagnostics & tracebacks.
+                t.name = Rc::clone(&func.name);
+                t.qualname = Rc::clone(&func.qualname);
+                t.trampoline_arity.set(UserFunction::TRAMPOLINE_INELIGIBLE);
+                t
+            }
+            None => UserFunction {
+                id: crate::value::next_fn_id(),
+                kind: UserFunctionKind::Regular,
+                name: Rc::clone(&func.name),
+                qualname: Rc::clone(&func.qualname),
+                name_overrides: RefCell::new(None),
+                module: RefCell::new(Value::unset()),
+                doc: RefCell::new(Value::none()),
+                attrs: RefCell::new(None),
+                annotations: RefCell::new(Value::unset()),
+                defaults_override: RefCell::new(None),
+                params: Vec::new(),
+                param_binds: Rc::new(Vec::new()),
+                memo_positional_parameter_count: 0,
+                trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
+                self_bind: None,
+                local_names: Rc::new(std::collections::HashSet::new()),
+                local_index: Rc::new(std::collections::HashMap::new()),
+                global_names: global_names_override.unwrap_or_default(),
+                nonlocal_names: Rc::new(std::collections::HashSet::new()),
+                env: Rc::clone(&func.env),
+                closure_cells: orig_cells,
+                is_memo_pure: std::cell::Cell::new(false),
+                iterable_coroutine: std::cell::Cell::new(false),
+                code_rebound: std::cell::Cell::new(false),
+                gc: pyrust_core::GcLink::new(),
+                precompiled_code,
+                wrapped_func: None,
+            },
+        };
+
+        // Mirror `func`'s mutable overrides onto `target` so call binding,
+        // `f.__builtins__`, `f.__defaults__`, `f.__kwdefaults__`, and
+        // `frame.f_code` inside the call all observe `func`'s state.
+        *target.defaults_override.borrow_mut() = func.defaults_override.borrow().clone();
+        target.iterable_coroutine.set(func.iterable_coroutine.get());
+        if let Some(ov) = func.name_overrides.borrow().as_deref() {
+            if let Some(n) = &ov.name {
+                target.set_user_name(n.clone());
+            }
+            if let Some(q) = &ov.qualname {
+                target.set_user_qualname(q.clone());
+            }
+            if let Some(b) = &ov.builtins {
+                target.set_builtins_override(b.clone());
+            }
+            if let Some(c) = &ov.closure {
+                target.set_closure_override(c.clone());
+            }
+        }
+        target.set_code_object_override(value.clone());
+
+        let target_rc = Rc::new(target);
+        pyrust_core::gc_track(&target_rc);
+        func.set_code_rebind(value, target_rc);
+        Ok(())
     }
 
     /// `types.MethodType(function, instance)` — CPython 3.12 `method_new`.

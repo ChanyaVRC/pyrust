@@ -408,7 +408,11 @@ impl PlainClassPlan {
     pub(crate) fn native_init(&self) -> Option<(Rc<dyn NativeInitPlan>, Rc<UserFunction>)> {
         let init = self.init.as_ref()?;
         let native = init.native.as_ref()?;
-        Some((Rc::clone(native), init.function.upgrade()?))
+        let func = init.function.upgrade()?;
+        if func.code_rebound.get() {
+            return None;
+        }
+        Some((Rc::clone(native), func))
     }
 
     /// Whether constructions are offered to the finalizer bookkeeping.
