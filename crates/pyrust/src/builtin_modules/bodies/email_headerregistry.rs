@@ -20,7 +20,7 @@ use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyStr, PyValue, PyValueRef,
 };
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyDict, PyKey, PyModule, Value, ValueKind};
+use crate::value::{PyDict, PyKey, PyModule, Value};
 
 fn call_kw(
     interp: &mut Interpreter,
@@ -162,176 +162,6 @@ fn parse_addr_spec(addr_spec: &str) -> std::result::Result<(String, String), Str
     Ok((local_part, domain.to_string()))
 }
 
-fn decode_rfc2047_if_needed(interp: &mut Interpreter, value: &str) -> Result<String> {
-    if !value.contains("=?") {
-        return Ok(value.to_string());
-    }
-    let header_mod = interp.load_module("email.header")?;
-    let decode_fn = interp.get_attr(&header_mod, "decode_header")?;
-    let Ok(parts_val) = call_pos(interp, decode_fn, &[Value::string(value)]) else {
-        return Ok(value.to_string());
-    };
-    let parts = interp.collect_iterable(&parts_val)?;
-    let mut out = String::new();
-    for pair in parts {
-        let kv = interp.collect_iterable(&pair)?;
-        if kv.len() < 2 {
-            continue;
-        }
-        if let Some(s) = kv[0].as_str() {
-            out.push_str(s);
-        } else if matches!(kv[0].kind(), ValueKind::Bytes(_)) {
-            let cs = kv[1].as_str().unwrap_or("ascii");
-            let norm_cs = if cs.eq_ignore_ascii_case("us-ascii") || cs == "unknown-8bit" {
-                "ascii"
-            } else {
-                cs
-            };
-            let dec_fn = interp.get_attr(&kv[0], "decode")?;
-            let decoded = match call_pos(
-                interp,
-                dec_fn.clone(),
-                &[Value::string(norm_cs), Value::string("replace")],
-            ) {
-                Ok(v) => v,
-                Err(_) => call_pos(
-                    interp,
-                    dec_fn,
-                    &[Value::string("ascii"), Value::string("replace")],
-                )?,
-            };
-            out.push_str(decoded.as_str().unwrap_or(""));
-        }
-    }
-    Ok(out)
-}
-
-fn strip_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
-    let mut in_quote = false;
-    let mut escape = false;
-    for ch in s.chars() {
-        if escape {
-            if depth == 0 {
-                out.push(ch);
-            }
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && (in_quote || depth > 0) {
-            escape = true;
-            if depth == 0 {
-                out.push(ch);
-            }
-            continue;
-        }
-        if depth == 0 && ch == '"' {
-            in_quote = !in_quote;
-            out.push(ch);
-            continue;
-        }
-        if !in_quote {
-            if ch == '(' {
-                depth += 1;
-                continue;
-            }
-            if ch == ')' && depth > 0 {
-                depth -= 1;
-                continue;
-            }
-        }
-        if depth == 0 {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn split_unquoted(s: &str, delim: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut escape = false;
-    let mut angle = 0usize;
-    let mut paren = 0usize;
-    for ch in s.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && (in_quote || paren > 0) {
-            cur.push(ch);
-            escape = true;
-            continue;
-        }
-        if paren == 0 && ch == '"' {
-            in_quote = !in_quote;
-            cur.push(ch);
-            continue;
-        }
-        if !in_quote {
-            if ch == '(' {
-                paren += 1;
-            } else if ch == ')' && paren > 0 {
-                paren -= 1;
-            } else if paren == 0 && ch == '<' {
-                angle += 1;
-            } else if paren == 0 && ch == '>' && angle > 0 {
-                angle -= 1;
-            } else if ch == delim && paren == 0 && angle == 0 {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-        }
-        cur.push(ch);
-    }
-    out.push(cur);
-    out
-}
-
-fn unquote_str(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        let mut out = String::with_capacity(t.len() - 2);
-        let mut chars = t[1..t.len() - 1].chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    } else {
-        t.to_string()
-    }
-}
-
-fn parse_mime_params(value: &str) -> (String, IndexMap<String, String>) {
-    let parts = split_unquoted(value, ';');
-    let main = parts
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let mut params = IndexMap::new();
-    for p in parts.into_iter().skip(1) {
-        let trimmed = p.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(eq) = trimmed.find('=') {
-            let k = trimmed[..eq].trim().to_ascii_lowercase();
-            let v = unquote_str(&trimmed[eq + 1..]);
-            params.insert(k, v);
-        }
-    }
-    (main, params)
-}
-
 fn make_address_obj(
     interp: &mut Interpreter,
     display_name: &str,
@@ -360,120 +190,6 @@ fn make_group_obj(
     let cls = interp.get_attr(&m, "Group")?;
     let dn = display_name.map(Value::string).unwrap_or_else(Value::none);
     call_pos(interp, cls, &[dn, Value::tuple(addresses)])
-}
-
-fn parse_single_mailbox(interp: &mut Interpreter, raw: &str) -> Result<Option<Value>> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    let decoded = decode_rfc2047_if_needed(interp, s)?;
-    let s = decoded.trim();
-    if let Some(lt) = s.find('<')
-        && let Some(gt) = s[lt + 1..].find('>')
-    {
-        let display = unquote_str(s[..lt].trim());
-        let inside = s[lt + 1..lt + 1 + gt].trim();
-        let (user, dom) = if let Some(at) = inside.rfind('@') {
-            (unquote_str(&inside[..at]), inside[at + 1..].to_string())
-        } else {
-            (inside.to_string(), String::new())
-        };
-        return Ok(Some(make_address_obj(interp, &display, &user, &dom)?));
-    }
-    let clean = strip_comments(s);
-    let clean = clean.trim();
-    if clean.is_empty() {
-        return Ok(None);
-    }
-    let (user, dom) = if let Some(at) = clean.rfind('@') {
-        (unquote_str(&clean[..at]), clean[at + 1..].to_string())
-    } else {
-        (clean.to_string(), String::new())
-    };
-    Ok(Some(make_address_obj(interp, "", &user, &dom)?))
-}
-
-fn parse_address_list_groups(interp: &mut Interpreter, value: &str) -> Result<Vec<Value>> {
-    let mut groups = Vec::new();
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(groups);
-    }
-    // Split top-level entries, respecting group `name: a@b, c@d;` syntax.
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut escape = false;
-    let mut in_group = false;
-    let mut angle = 0usize;
-    let mut paren = 0usize;
-    let mut entries: Vec<(bool, String)> = Vec::new();
-
-    for ch in trimmed.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && (in_quote || paren > 0) {
-            cur.push(ch);
-            escape = true;
-            continue;
-        }
-        if paren == 0 && ch == '"' {
-            in_quote = !in_quote;
-            cur.push(ch);
-            continue;
-        }
-        if !in_quote {
-            if ch == '(' {
-                paren += 1;
-            } else if ch == ')' && paren > 0 {
-                paren -= 1;
-            } else if paren == 0 && ch == '<' {
-                angle += 1;
-            } else if paren == 0 && ch == '>' && angle > 0 {
-                angle -= 1;
-            } else if paren == 0 && angle == 0 && ch == ':' && !in_group {
-                in_group = true;
-                cur.push(ch);
-                continue;
-            } else if paren == 0 && angle == 0 && ch == ';' && in_group {
-                in_group = false;
-                entries.push((true, std::mem::take(&mut cur)));
-                continue;
-            } else if paren == 0 && angle == 0 && ch == ',' && !in_group {
-                let s = std::mem::take(&mut cur);
-                if !s.trim().is_empty() {
-                    entries.push((false, s));
-                }
-                continue;
-            }
-        }
-        cur.push(ch);
-    }
-    if !cur.trim().is_empty() {
-        entries.push((in_group, cur));
-    }
-
-    for (is_grp, entry) in entries {
-        if is_grp {
-            if let Some(colon) = entry.find(':') {
-                let gname = unquote_str(entry[..colon].trim());
-                let body = &entry[colon + 1..];
-                let mut addrs = Vec::new();
-                for part in split_unquoted(body, ',') {
-                    if let Some(a) = parse_single_mailbox(interp, &part)? {
-                        addrs.push(a);
-                    }
-                }
-                groups.push(make_group_obj(interp, Some(&gname), addrs)?);
-            }
-        } else if let Some(a) = parse_single_mailbox(interp, &entry)? {
-            groups.push(make_group_obj(interp, None, vec![a])?);
-        }
-    }
-    Ok(groups)
 }
 
 fn default_header_map(interp: &mut Interpreter, mod_val: &Value) -> Result<Value> {
@@ -544,16 +260,72 @@ fn call_super_init(
     interp.call_function_expanded(init_fn, &expanded)
 }
 
+fn wrap_staticmethod(interp: &mut Interpreter, func: Value) -> Result<Value> {
+    let builtins = interp.load_module("builtins")?;
+    let sm_cls = interp.get_attr(&builtins, "staticmethod")?;
+    call_pos(interp, sm_cls, &[func])
+}
+
+fn is_str_instance(interp: &mut Interpreter, val: &Value) -> Result<bool> {
+    if val.as_str().is_some() {
+        return Ok(true);
+    }
+    let str_cls = Value::py_class(
+        crate::interpreter::primitive_class_by_name("str")
+            .ok_or_else(|| PyError::runtime("str class not found".to_string()))?,
+    );
+    let res = call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[val.clone(), str_cls],
+    )?;
+    interp.truthy_value(&res)
+}
+
+fn sanitize_str(interp: &mut Interpreter, val: Value) -> Result<Value> {
+    let utils = interp.load_module("email.utils")?;
+    let sanitize = interp.get_attr(&utils, "_sanitize")?;
+    call_pos(interp, sanitize, &[val])
+}
+
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
     let mod_val = Value::py_module(Rc::clone(module));
+    let parser_mod = interp.load_module("email._header_value_parser")?;
+
+    // Wire `value_parser = staticmethod(parser.<fn>)` on each header class
+    // matching CPython 3.12.3 (`AddressHeader.value_parser` is defined directly
+    // on `AddressHeader` via `#[staticmethod]`).
+    let vp_bindings: [(&str, &str); 7] = [
+        ("UnstructuredHeader", "get_unstructured"),
+        ("DateHeader", "get_unstructured"),
+        ("MIMEVersionHeader", "parse_mime_version"),
+        ("ContentTypeHeader", "parse_content_type_header"),
+        (
+            "ContentDispositionHeader",
+            "parse_content_disposition_header",
+        ),
+        (
+            "ContentTransferEncodingHeader",
+            "parse_content_transfer_encoding_header",
+        ),
+        ("MessageIDHeader", "parse_message_id"),
+    ];
+    for (cls_name, fn_name) in vp_bindings {
+        let cls = interp.get_attr(&mod_val, cls_name)?;
+        let fn_val = interp.get_attr(&parser_mod, fn_name)?;
+        let sm = wrap_staticmethod(interp, fn_val)?;
+        interp.assign_attr(cls, "value_parser", sm)?;
+    }
+
     let dmap = default_header_map(interp, &mod_val)?;
-    module
-        .borrow_mut()
-        .attrs
-        .insert("_default_header_map".to_string(), dmap);
+    {
+        let mut m = module.borrow_mut();
+        m.attrs.insert("parser".to_string(), parser_mod);
+        m.attrs.insert("_default_header_map".to_string(), dmap);
+    }
     Ok(())
 }
 
@@ -920,13 +692,14 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let s = super::email_errors::py_str(_interp, &value.0)?;
-            let decoded = decode_rfc2047_if_needed(_interp, &s)?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&decoded))?;
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, &[value.0])?;
+            let decoded = super::email_errors::py_str(_interp, &parse_tree)?;
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
             kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
             Ok(Value::none())
         }
@@ -945,10 +718,12 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
+            let parser_mod = _interp.load_module("email._header_value_parser")?;
+            let tl_cls = _interp.get_attr(&parser_mod, "TokenList")?;
             if !_interp.truthy_value(&value.0)? {
                 let defect =
                     super::email_errors::make_defect(_interp, "HeaderMissingRequiredValue", None)?;
@@ -960,17 +735,19 @@ pyrust_module! {
                     let app = _interp.get_attr(&d_list, "append")?;
                     call_pos(_interp, app, &[defect])?;
                 }
+                let empty_tl = call_pos(_interp, tl_cls, &[])?;
                 kwds.0.dict_insert(PyKey::str_from("datetime"), Value::none())?;
                 kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(""))?;
-                kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(""))?;
+                kwds.0.dict_insert(PyKey::str_from("parse_tree"), empty_tl)?;
                 return Ok(Value::none());
             }
 
             let utils = _interp.load_module("email.utils")?;
-            let dt_val = if let Some(s) = value.0.as_str() {
-                kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(s))?;
+            let dt_val = if is_str_instance(_interp, &value.0)? {
+                let s = super::email_errors::py_str(_interp, &value.0)?;
+                kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&s))?;
                 let p2d = _interp.get_attr(&utils, "parsedate_to_datetime")?;
-                match call_pos(_interp, p2d, &[Value::string(s)]) {
+                match call_pos(_interp, p2d, &[Value::string(&s)]) {
                     Ok(dt) => dt,
                     Err(e) if e.class_name_is("ValueError") => {
                         let defect = super::email_errors::make_defect(
@@ -986,8 +763,9 @@ pyrust_module! {
                             let app = _interp.get_attr(&d_list, "append")?;
                             call_pos(_interp, app, &[defect])?;
                         }
+                        let empty_tl = call_pos(_interp, tl_cls, &[])?;
                         kwds.0.dict_insert(PyKey::str_from("datetime"), Value::none())?;
-                        kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(""))?;
+                        kwds.0.dict_insert(PyKey::str_from("parse_tree"), empty_tl)?;
                         return Ok(Value::none());
                     }
                     Err(e) => return Err(e),
@@ -998,9 +776,11 @@ pyrust_module! {
 
             let fmt_dt = _interp.get_attr(&utils, "format_datetime")?;
             let formatted = call_pos(_interp, fmt_dt, std::slice::from_ref(&dt_val))?;
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, std::slice::from_ref(&formatted))?;
             kwds.0.dict_insert(PyKey::str_from("datetime"), dt_val)?;
-            kwds.0.dict_insert(PyKey::str_from("decoded"), formatted.clone())?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), formatted)?;
+            kwds.0.dict_insert(PyKey::str_from("decoded"), formatted)?;
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
             Ok(Value::none())
         }
 
@@ -1032,14 +812,71 @@ pyrust_module! {
             "max_count" => Value::none(),
         }
 
+        #[staticmethod]
+        fn value_parser(value: PyValue) -> Result<Value> {
+            let parser_mod = _interp.load_module("email._header_value_parser")?;
+            let get_addr_list = _interp.get_attr(&parser_mod, "get_address_list")?;
+            let res = call_pos(_interp, get_addr_list, &[value.0])?;
+            let items = _interp.collect_iterable(&res)?;
+            let address_list = items[0].clone();
+            let rem = items.get(1).cloned().unwrap_or_else(|| Value::string(""));
+            if _interp.truthy_value(&rem)? {
+                return Err(PyError::named(
+                    "AssertionError",
+                    "this should not happen".to_string(),
+                ));
+            }
+            Ok(address_list)
+        }
+
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let groups = if let Some(s) = value.0.as_str() {
-                parse_address_list_groups(_interp, s)?
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let (groups, defects, parse_tree_opt) = if is_str_instance(_interp, &value.0)? {
+                let address_list = call_pos(_interp, vp.clone(), &[value.0])?;
+                let addrs_val = _interp.get_attr(&address_list, "addresses")?;
+                let addrs = _interp.collect_iterable(&addrs_val)?;
+                let mut gs = Vec::with_capacity(addrs.len());
+                for addr in addrs {
+                    let dn_val = _interp.get_attr(&addr, "display_name")?;
+                    let dn = if dn_val.is_none() {
+                        None
+                    } else {
+                        Some(super::email_errors::py_str(_interp, &dn_val)?)
+                    };
+                    let mbs_val = _interp.get_attr(&addr, "all_mailboxes")?;
+                    let mbs = _interp.collect_iterable(&mbs_val)?;
+                    let mut mb_objs = Vec::with_capacity(mbs.len());
+                    for mb in mbs {
+                        let mb_dn_v = _interp.get_attr(&mb, "display_name")?;
+                        let mb_lp_v = _interp.get_attr(&mb, "local_part")?;
+                        let mb_dom_v = _interp.get_attr(&mb, "domain")?;
+                        let mb_dn = if mb_dn_v.is_none() {
+                            String::new()
+                        } else {
+                            super::email_errors::py_str(_interp, &mb_dn_v)?
+                        };
+                        let mb_lp = if mb_lp_v.is_none() {
+                            String::new()
+                        } else {
+                            super::email_errors::py_str(_interp, &mb_lp_v)?
+                        };
+                        let mb_dom = if mb_dom_v.is_none() {
+                            String::new()
+                        } else {
+                            super::email_errors::py_str(_interp, &mb_dom_v)?
+                        };
+                        mb_objs.push(make_address_obj(_interp, &mb_dn, &mb_lp, &mb_dom)?);
+                    }
+                    gs.push(make_group_obj(_interp, dn.as_deref(), mb_objs)?);
+                }
+                let all_def_val = _interp.get_attr(&address_list, "all_defects")?;
+                let all_def = _interp.collect_iterable(&all_def_val)?;
+                (gs, all_def, Some(address_list))
             } else {
                 let items = if _interp.get_attr(&value.0, "__iter__").is_ok() {
                     _interp.collect_iterable(&value.0)?
@@ -1054,16 +891,21 @@ pyrust_module! {
                         gs.push(make_group_obj(_interp, None, vec![item])?);
                     }
                 }
-                gs
+                (gs, Vec::new(), None)
             };
             let mut rendered = Vec::with_capacity(groups.len());
             for g in &groups {
                 rendered.push(super::email_errors::py_str(_interp, g)?);
             }
             let decoded = rendered.join(", ");
+            let parse_tree = match parse_tree_opt {
+                Some(pt) => pt,
+                None => call_pos(_interp, vp, &[Value::string(&decoded)])?,
+            };
             kwds.0.dict_insert(PyKey::str_from("groups"), Value::list(groups))?;
+            kwds.0.dict_insert(PyKey::str_from("defects"), Value::list(defects))?;
             kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&decoded))?;
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
             Ok(Value::none())
         }
 
@@ -1141,49 +983,39 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let raw = super::email_errors::py_str(_interp, &value.0)?;
-            let clean = strip_comments(&raw);
-            let trimmed = clean.trim();
-            let mut major: Option<i64> = None;
-            let mut minor: Option<i64> = None;
-            if let Some((a, b)) = trimmed.split_once('.')
-                && let (Ok(maj), Ok(min)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>())
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, &[value.0])?;
+            let decoded = super::email_errors::py_str(_interp, &parse_tree)?;
+            let all_def = _interp.get_attr(&parse_tree, "all_defects")?;
+            if let Some(d_list) = kwds
+                .0
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
             {
-                major = Some(maj);
-                minor = Some(min);
-            } else {
-                let defect = super::email_errors::make_defect(
-                    _interp,
-                    "InvalidHeaderDefect",
-                    Some(Value::string("Expected MIME version")),
-                )?;
-                if let Some(d_list) = kwds
-                    .0
-                    .as_dict()
-                    .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
-                {
-                    let app = _interp.get_attr(&d_list, "append")?;
-                    call_pos(_interp, app, &[defect])?;
-                }
+                let ext = _interp.get_attr(&d_list, "extend")?;
+                call_pos(_interp, ext, &[all_def])?;
             }
-            let version = match (major, minor) {
-                (Some(maj), Some(min)) => Value::string(format!("{maj}.{min}")),
-                _ => Value::none(),
+            let minor = _interp.get_attr(&parse_tree, "minor")?;
+            let major = if minor.is_none() {
+                Value::none()
+            } else {
+                _interp.get_attr(&parse_tree, "major")?
             };
-            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&raw))?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&raw))?;
-            kwds.0.dict_insert(
-                PyKey::str_from("major"),
-                major.map(Value::int).unwrap_or_else(Value::none),
-            )?;
-            kwds.0.dict_insert(
-                PyKey::str_from("minor"),
-                minor.map(Value::int).unwrap_or_else(Value::none),
-            )?;
+            let version = if !minor.is_none() {
+                let maj_s = super::email_errors::py_str(_interp, &major)?;
+                let min_s = super::email_errors::py_str(_interp, &minor)?;
+                Value::string(format!("{maj_s}.{min_s}"))
+            } else {
+                Value::none()
+            };
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
+            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
+            kwds.0.dict_insert(PyKey::str_from("major"), major)?;
+            kwds.0.dict_insert(PyKey::str_from("minor"), minor)?;
             kwds.0.dict_insert(PyKey::str_from("version"), version)?;
             Ok(Value::none())
         }
@@ -1226,18 +1058,39 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let raw = super::email_errors::py_str(_interp, &value.0)?;
-            let (_main, params) = parse_mime_params(&raw);
-            let mut pdict = PyDict::default();
-            for (k, v) in params {
-                pdict.insert(PyKey::str_from(&k), Value::string(v));
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, &[value.0])?;
+            let decoded = super::email_errors::py_str(_interp, &parse_tree)?;
+            let all_def = _interp.get_attr(&parse_tree, "all_defects")?;
+            if let Some(d_list) = kwds
+                .0
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
+            {
+                let ext = _interp.get_attr(&d_list, "extend")?;
+                call_pos(_interp, ext, &[all_def])?;
             }
-            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&raw))?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&raw))?;
+            let params_val = _interp.get_attr(&parse_tree, "params")?;
+            let mut pdict = PyDict::default();
+            if !params_val.is_none() {
+                for pair in _interp.collect_iterable(&params_val)? {
+                    let kv = _interp.collect_iterable(&pair)?;
+                    if kv.len() >= 2 {
+                        let k_san = sanitize_str(_interp, kv[0].clone())?;
+                        let v_san = sanitize_str(_interp, kv[1].clone())?;
+                        let lower_fn = _interp.get_attr(&k_san, "lower")?;
+                        let k_low_val = call_pos(_interp, lower_fn, &[])?;
+                        let k_low = super::email_errors::py_str(_interp, &k_low_val)?;
+                        pdict.insert(PyKey::str_from(k_low), v_san);
+                    }
+                }
+            }
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
+            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
             kwds.0.dict_insert(PyKey::str_from("params"), Value::dict(pdict))?;
             Ok(Value::none())
         }
@@ -1288,15 +1141,13 @@ pyrust_module! {
                 });
             }
             _interp.call_function_expanded(init_fn, &expanded)?;
-            let raw = super::email_errors::py_str(_interp, self_val.0)?;
-            let (main, _params) = parse_mime_params(&raw);
-            let (maintype, subtype) = if let Some((a, b)) = main.split_once('/') {
-                (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase())
-            } else {
-                ("text".to_string(), "plain".to_string())
-            };
-            _interp.assign_attr(self_val.0.clone(), "_maintype", Value::string(maintype))?;
-            _interp.assign_attr(self_val.0.clone(), "_subtype", Value::string(subtype))?;
+            let pt = _interp.get_attr(self_val.0, "_parse_tree")?;
+            let mt_raw = _interp.get_attr(&pt, "maintype")?;
+            let st_raw = _interp.get_attr(&pt, "subtype")?;
+            let mt = sanitize_str(_interp, mt_raw)?;
+            let st = sanitize_str(_interp, st_raw)?;
+            _interp.assign_attr(self_val.0.clone(), "_maintype", mt)?;
+            _interp.assign_attr(self_val.0.clone(), "_subtype", st)?;
             Ok(Value::none())
         }
 
@@ -1348,12 +1199,12 @@ pyrust_module! {
                 });
             }
             _interp.call_function_expanded(init_fn, &expanded)?;
-            let raw = super::email_errors::py_str(_interp, self_val.0)?;
-            let (main, _params) = parse_mime_params(&raw);
-            let cd = if main.is_empty() {
+            let pt = _interp.get_attr(self_val.0, "_parse_tree")?;
+            let cd_raw = _interp.get_attr(&pt, "content_disposition")?;
+            let cd = if cd_raw.is_none() {
                 Value::none()
             } else {
-                Value::string(main.to_ascii_lowercase())
+                sanitize_str(_interp, cd_raw)?
             };
             _interp.assign_attr(self_val.0.clone(), "_content_disposition", cd)?;
             Ok(Value::none())
@@ -1372,13 +1223,24 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let raw = super::email_errors::py_str(_interp, &value.0)?;
-            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&raw))?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&raw))?;
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, &[value.0])?;
+            let decoded = super::email_errors::py_str(_interp, &parse_tree)?;
+            let all_def = _interp.get_attr(&parse_tree, "all_defects")?;
+            if let Some(d_list) = kwds
+                .0
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
+            {
+                let ext = _interp.get_attr(&d_list, "extend")?;
+                call_pos(_interp, ext, &[all_def])?;
+            }
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
+            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
             Ok(Value::none())
         }
 
@@ -1388,9 +1250,10 @@ pyrust_module! {
             #[varkwargs] kw: IndexMap<String, Value>,
         ) -> Result<Value> {
             call_super_init(_interp, self_val.0, name.0, kw)?;
-            let raw = super::email_errors::py_str(_interp, self_val.0)?;
-            let cte = strip_comments(&raw).trim().to_ascii_lowercase();
-            _interp.assign_attr(self_val.0.clone(), "_cte", Value::string(cte))?;
+            let pt = _interp.get_attr(self_val.0, "_parse_tree")?;
+            let cte_raw = _interp.get_attr(&pt, "cte")?;
+            let cte = sanitize_str(_interp, cte_raw)?;
+            _interp.assign_attr(self_val.0.clone(), "_cte", cte)?;
             Ok(Value::none())
         }
 
@@ -1407,29 +1270,24 @@ pyrust_module! {
 
         #[classmethod]
         fn parse(
-            #[positional_only] _cls: PyValueRef<'_>,
+            #[positional_only] cls: PyValueRef<'_>,
             value: PyValue,
             kwds: PyValue,
         ) -> Result<Value> {
-            let raw = super::email_errors::py_str(_interp, &value.0)?;
-            let trimmed = raw.trim();
-            if !(trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.contains('@')) {
-                let defect = super::email_errors::make_defect(
-                    _interp,
-                    "InvalidHeaderDefect",
-                    Some(Value::string("Invalid Message-ID")),
-                )?;
-                if let Some(d_list) = kwds
-                    .0
-                    .as_dict()
-                    .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
-                {
-                    let app = _interp.get_attr(&d_list, "append")?;
-                    call_pos(_interp, app, &[defect])?;
-                }
+            let vp = _interp.get_attr(cls.0, "value_parser")?;
+            let parse_tree = call_pos(_interp, vp, &[value.0])?;
+            let decoded = super::email_errors::py_str(_interp, &parse_tree)?;
+            let all_def = _interp.get_attr(&parse_tree, "all_defects")?;
+            if let Some(d_list) = kwds
+                .0
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from("defects")).cloned())
+            {
+                let ext = _interp.get_attr(&d_list, "extend")?;
+                call_pos(_interp, ext, &[all_def])?;
             }
-            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&raw))?;
-            kwds.0.dict_insert(PyKey::str_from("parse_tree"), Value::string(&raw))?;
+            kwds.0.dict_insert(PyKey::str_from("parse_tree"), parse_tree)?;
+            kwds.0.dict_insert(PyKey::str_from("decoded"), Value::string(&decoded))?;
             Ok(Value::none())
         }
     }

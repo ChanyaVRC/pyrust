@@ -431,6 +431,12 @@ macro_rules! pyrust_builtin_modules {
                 "ssl" => return ssl::post_load_init(interp, module),
                 "_ssl" => return _ssl::post_load_init(interp, module),
                 "email.errors" => return email_errors::post_load_init(interp, module),
+                "email._encoded_words" => {
+                    return email_encoded_words::post_load_init(interp, module);
+                }
+                "email._header_value_parser" => {
+                    return email_header_value_parser::post_load_init(interp, module);
+                }
                 "email.contentmanager" => {
                     return email_contentmanager::post_load_init(interp, module);
                 }
@@ -1185,6 +1191,8 @@ pyrust_builtin_modules! {
     // `email.utils` and `email._parseaddr` (issue #3610) are 100% native Rust
     // in `email_utils.rs` and `email_parseaddr.rs`.
     "email.errors" as email_errors,
+    "email._encoded_words" as email_encoded_words,
+    "email._header_value_parser" as email_header_value_parser,
     "email.base64mime" as email_base64mime,
     "email.quoprimime" as email_quoprimime,
     "email.encoders" as email_encoders,
