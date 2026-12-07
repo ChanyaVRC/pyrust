@@ -1,8 +1,74 @@
+/// Homogeneous inline-`int` lane: returns the extreme `i48` value, or `None`
+/// as soon as any element is not an inline `i48` int (bool, wide int, BigInt,
+/// float, ...), so the generic comparator keeps every other case.
+/// Only a strictly greater/less element replaces the best, matching CPython's
+/// first-extreme rule.
+#[inline]
+fn min_max_inline_int_lane(mut best: i64, rest: &[Value], is_max: bool) -> Option<Value> {
+    if is_max {
+        for value in rest {
+            let current = value.as_inline_int()?;
+            if current > best {
+                best = current;
+            }
+        }
+    } else {
+        for value in rest {
+            let current = value.as_inline_int()?;
+            if current < best {
+                best = current;
+            }
+        }
+    }
+    Some(Value::int(best))
+}
+
+/// Homogeneous `float` lane with IEEE `>` / `<` semantics: a NaN never
+/// replaces the best and a NaN best is never replaced (`max([nan, 1.0])` is
+/// `nan`, `max([1.0, nan])` is `1.0`), exactly as CPython's loop behaves.
+/// Returning the winning `&Value` preserves signed zeros (`-0.0` vs `0.0`)
+/// and minted NaN object identity.
+#[inline]
+fn min_max_float_lane<'a>(
+    mut best: f64,
+    mut best_val: &'a Value,
+    rest: &'a [Value],
+    is_max: bool,
+) -> Option<Value> {
+    if is_max {
+        for value in rest {
+            let current = value.as_float()?;
+            if current > best {
+                best = current;
+                best_val = value;
+            }
+        }
+    } else {
+        for value in rest {
+            let current = value.as_float()?;
+            if current < best {
+                best = current;
+                best_val = value;
+            }
+        }
+    }
+    Some(best_val.clone())
+}
+
 fn min_max_primitive_slice(items: &[Value], is_max: bool) -> Option<Result<Value>> {
-    if items.is_empty()
-        || items
-            .iter()
-            .any(|value| matches!(value.kind(), ValueKind::PyInstance(_)))
+    let first = items.first()?;
+    if let Some(best) = first.as_inline_int() {
+        if let Some(result) = min_max_inline_int_lane(best, &items[1..], is_max) {
+            return Some(Ok(result));
+        }
+    } else if let Some(best) = first.as_float()
+        && let Some(result) = min_max_float_lane(best, first, &items[1..], is_max)
+    {
+        return Some(Ok(result));
+    }
+    if items
+        .iter()
+        .any(|value| matches!(value.kind(), ValueKind::PyInstance(_)))
     {
         return None;
     }
@@ -52,12 +118,28 @@ fn min_max_compare(
     }
 }
 
+fn min_max_sequence_fast(value: &Value, is_max: bool) -> Option<Result<Value>> {
+    if let Some(result) = value.list_with(|items| min_max_primitive_slice(items, is_max)) {
+        return result;
+    }
+    if let Some(items) = value.as_tuple() {
+        return min_max_primitive_slice(items, is_max);
+    }
+    None
+}
+
 fn min_max_impl(
     interp: &mut crate::Interpreter,
     args: &[ExpandedCallArg],
     is_max: bool,
     fn_name: &str,
 ) -> Result<Value> {
+    if args.len() == 1
+        && args[0].name.is_none()
+        && let Some(output) = min_max_sequence_fast(&args[0].value, is_max)
+    {
+        return output;
+    }
     let positional: Vec<&ExpandedCallArg> = args.iter().filter(|arg| arg.name.is_none()).collect();
     if positional.is_empty() {
         return Err(PyError::named(
@@ -87,10 +169,7 @@ fn min_max_impl(
     }
     if key_fn.is_none()
         && positional.len() == 1
-        && let Some(result) = positional[0]
-            .value
-            .list_with(|items| min_max_primitive_slice(items, is_max))
-        && let Some(output) = result
+        && let Some(output) = min_max_sequence_fast(&positional[0].value, is_max)
     {
         return output;
     }
