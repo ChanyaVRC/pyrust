@@ -242,11 +242,31 @@ pub(crate) fn post_load_init(
         bound_method_cls: &bound_method_cls,
     };
 
+    // Re-export `importlib._abc.Loader` so `importlib.abc.Loader is
+    // importlib._abc.Loader is importlib.util.Loader` (matching CPython 3.12)
+    // and link `ResourceLoader` / `InspectLoader` to inherit from it.
+    let private_abc = interp.load_module("importlib._abc")?;
+    let shared_loader = interp.get_attr(&private_abc, "Loader")?;
+    if let ValueKind::PyClass(loader_cls) = shared_loader.kind() {
+        for child_name in ["ResourceLoader", "InspectLoader"] {
+            if let Some(child_val) = module.borrow().attrs.get(child_name).cloned()
+                && let ValueKind::PyClass(child_cls) = child_val.kind()
+            {
+                crate::builtin_modules::macros::link_class_bases(
+                    child_cls,
+                    vec![Rc::clone(loader_cls)],
+                );
+            }
+        }
+    }
+    module
+        .borrow_mut()
+        .insert_attr("Loader".to_string(), shared_loader);
+
     let specs: &[(&str, bool, &[&str], &[&str])] = &[
         ("Finder", true, &[], &[]),
         ("MetaPathFinder", true, &[], &[]),
         ("PathEntryFinder", true, &[], &[]),
-        ("Loader", true, &[], &[]),
         ("ResourceLoader", false, &["get_data"], &["get_data"]),
         ("InspectLoader", false, &["get_source"], &["get_source"]),
         (
@@ -460,51 +480,7 @@ pyrust_module! {
         }
     }
 
-    class Loader {
-        fn create_module(
-            #[positional_only] _self: PyValueRef<'_>,
-            _spec: PyValue,
-        ) -> Result<Value> {
-            Ok(Value::none())
-        }
-
-        fn load_module(
-            #[positional_only] self_val: PyValueRef<'_>,
-            fullname: PyValue,
-        ) -> Result<Value> {
-            if _interp.get_attr(self_val.0, "exec_module").is_err() {
-                return Err(PyError::import_error(
-                    "ImportError",
-                    "Loader.load_module() is not implemented".to_string(),
-                    fullname.0.as_str().map(str::to_string),
-                ));
-            }
-            let util = _interp.load_module("importlib.util")?;
-            let spec_from_loader = _interp.get_attr(&util, "spec_from_loader")?;
-            let spec = call_pos(_interp, spec_from_loader, &[fullname.0.clone(), self_val.0.clone()])?;
-            let mod_from_spec = _interp.get_attr(&util, "module_from_spec")?;
-            let module = call_pos(_interp, mod_from_spec, &[spec])?;
-            let sys_mod = _interp.load_module("sys")?;
-            let modules = _interp.get_attr(&sys_mod, "modules")?;
-            let setitem = _interp.get_attr(&modules, "__setitem__")?;
-            call_pos(_interp, setitem, &[fullname.0, module.clone()])?;
-            let exec_fn = _interp.get_attr(self_val.0, "exec_module")?;
-            call_pos(_interp, exec_fn, std::slice::from_ref(&module))?;
-            Ok(module)
-        }
-
-        fn module_repr(
-            #[positional_only] _self: PyValueRef<'_>,
-            _module: PyValue,
-        ) -> Result<Value> {
-            Err(PyError::named(
-                "NotImplementedError",
-                "module_repr is not implemented",
-            ))
-        }
-    }
-
-    class ResourceLoader("Loader") {
+    class ResourceLoader {
         fn get_data(
             #[positional_only] _self: PyValueRef<'_>,
             _path: PyValue,
@@ -513,7 +489,7 @@ pyrust_module! {
         }
     }
 
-    class InspectLoader("Loader") {
+    class InspectLoader {
         fn is_package(
             #[positional_only] _self: PyValueRef<'_>,
             fullname: PyValue,

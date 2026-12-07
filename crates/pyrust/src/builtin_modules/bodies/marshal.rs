@@ -1218,6 +1218,20 @@ impl<S: ByteSource> MarshalReader<S> {
                 };
 
                 let ln_opt = (firstlineno > 0).then_some(firstlineno);
+                let resolved = crate::interpreter::lookup_pyrust_co_code(
+                    &code_bytes,
+                    flags,
+                    argcount,
+                    &varnames,
+                );
+                let (raw_code, exec_meta, template) = match resolved {
+                    Some(res) => (
+                        Some(res.fncode as Rc<dyn std::any::Any>),
+                        res.exec_meta,
+                        res.template,
+                    ),
+                    None => (None, None, None),
+                };
                 let co = CodeBuild {
                     name,
                     qualname,
@@ -1239,10 +1253,13 @@ impl<S: ByteSource> MarshalReader<S> {
                     exceptiontable,
                     lines: vec![(0, 2, ln_opt)],
                     positions: vec![(ln_opt, ln_opt, None, None)],
-                    raw_code: None,
-                    exec_meta: None,
+                    raw_code,
+                    exec_meta,
                 }
                 .build();
+                if let Some(tmpl) = template {
+                    pyrust_builtins::code::set_function_template(&co, tmpl);
+                }
                 Ok(Some(self.finish_ref(slot, co)))
             }
             _ => Err(PyError::named(
@@ -1262,7 +1279,57 @@ pub(crate) fn marshal_dumps_impl(val: &Value, version: i64) -> Result<Vec<u8>> {
 
 pub(crate) fn marshal_loads_impl(interp: &mut Interpreter, data: &[u8]) -> Result<Value> {
     let mut reader = MarshalReader::new(SliceSource { data, pos: 0 });
-    reader.read_object_required(interp)
+    let obj = reader.read_object_required(interp)?;
+    if is_code(&obj)
+        && pyrust_builtins::code::with_raw_code(&obj, |_| ()).is_none()
+        && crate::interpreter::with_code_state(&obj, |_| ()).is_none()
+    {
+        let rest = &data[reader.src.pos..];
+        let magic = super::py_compile::PYRUST_PYC_TRAILER_MAGIC;
+        if rest.len() >= magic.len() + 5 && &rest[..magic.len()] == magic {
+            let optimize = rest[magic.len()] as i8 as i64;
+            let len_off = magic.len() + 1;
+            let source_len = u32::from_le_bytes([
+                rest[len_off],
+                rest[len_off + 1],
+                rest[len_off + 2],
+                rest[len_off + 3],
+            ]) as usize;
+            let src_off = len_off + 4;
+            if rest.len() >= src_off + source_len {
+                let source_bytes = rest[src_off..src_off + source_len].to_vec();
+                let filename = with_code_state_ref(&obj, |cs| cs.filename.clone())
+                    .unwrap_or_else(|| "<pyc>".to_string());
+                let compile_fn = Value::builtin_function("compile");
+                return interp.call_function_expanded(
+                    compile_fn,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::bytes(source_bytes),
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::string(filename),
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::string("exec"),
+                        },
+                        ExpandedCallArg {
+                            name: Some("dont_inherit".to_string()),
+                            value: Value::bool_(true),
+                        },
+                        ExpandedCallArg {
+                            name: Some("optimize".to_string()),
+                            value: Value::int(optimize),
+                        },
+                    ],
+                );
+            }
+        }
+    }
+    Ok(obj)
 }
 
 pyrust_module! {

@@ -563,10 +563,10 @@ impl Interpreter {
         };
         let hooks_val = self.cached_sys_attr("path_hooks");
         let cache_key = if entry_str.is_empty() {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            match std::env::current_dir() {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(_) => return Ok(PathEntryFinderLookup::CachedNone),
+            }
         } else {
             entry_str.to_string()
         };
@@ -601,18 +601,9 @@ impl Interpreter {
             return Ok(PathEntryFinderLookup::Finder(finder));
         }
 
-        // Not cached yet — consult `sys.path_hooks` if any hooks are registered.
-        let hooks: Vec<Value> = match hooks_val {
-            Some(ref h) if !h.is_none() => match h.kind() {
-                ValueKind::List(items) => items.clone(),
-                _ => self.collect_iterable(h)?,
-            },
-            _ => return Ok(PathEntryFinderLookup::DefaultFilesystem),
-        };
-        if hooks.is_empty() && !startup_hook_deferred {
-            return Ok(PathEntryFinderLookup::DefaultFilesystem);
-        }
-
+        // Not cached yet — consult `sys.path_hooks` (or the deferred default
+        // `FileFinder` path hook when startup hooks are still deferred so
+        // `zipimport` stays lazily unloaded for directory/missing entries).
         let store_in_cache =
             |interp: &mut Self, cache_obj: &Value, key: &str, val: Value| -> Result<()> {
                 let is_dict = matches!(cache_obj.kind(), ValueKind::Dict(_));
@@ -635,6 +626,29 @@ impl Interpreter {
                 }
                 Ok(())
             };
+
+        if startup_hook_deferred {
+            let path_probe = std::path::Path::new(&cache_key);
+            if path_probe.is_dir()
+                && let Ok(finder) = self.build_default_file_finder(&cache_key)
+            {
+                store_in_cache(self, &cache, &cache_key, finder.clone())?;
+                return Ok(PathEntryFinderLookup::Finder(finder));
+            }
+            store_in_cache(self, &cache, &cache_key, Value::none())?;
+            return Ok(PathEntryFinderLookup::CachedNone);
+        }
+
+        let hooks: Vec<Value> = match hooks_val {
+            Some(ref h) if !h.is_none() => match h.kind() {
+                ValueKind::List(items) => items.clone(),
+                _ => self.collect_iterable(h)?,
+            },
+            _ => {
+                store_in_cache(self, &cache, &cache_key, Value::none())?;
+                return Ok(PathEntryFinderLookup::CachedNone);
+            }
+        };
 
         for hook in hooks {
             match self.call_function_expanded(
@@ -660,20 +674,116 @@ impl Interpreter {
             }
         }
 
-        // All hooks rejected this entry with `ImportError`. Cache `None` for
-        // non-directory entries (matching CPython 3.12's `PathFinder` cache
-        // behavior) while allowing real filesystem directories to fall through
-        // to PyRust's built-in filesystem loader.
-        let path_probe = if cache_key.is_empty() {
-            std::path::Path::new(".")
-        } else {
-            std::path::Path::new(&cache_key)
+        // All hooks rejected this entry with `ImportError` (or `sys.path_hooks`
+        // is empty). Cache `None`, matching CPython 3.12's `PathFinder`.
+        store_in_cache(self, &cache, &cache_key, Value::none())?;
+        Ok(PathEntryFinderLookup::CachedNone)
+    }
+
+    /// Build a `FileFinder(directory, *supported_file_loaders)` via
+    /// `_frozen_importlib_external` without importing `zipimport` or
+    /// `importlib.machinery`.
+    fn build_default_file_finder(&mut self, directory: &str) -> Result<Value> {
+        let ext = self.load_module("_frozen_importlib_external")?;
+        let file_finder = self.get_attr(&ext, "FileFinder")?;
+        let ext_loader = self.get_attr(&ext, "ExtensionFileLoader")?;
+        let ext_suffixes = self.get_attr(&ext, "EXTENSION_SUFFIXES")?;
+        let src_loader = self.get_attr(&ext, "SourceFileLoader")?;
+        let src_suffixes = self.get_attr(&ext, "SOURCE_SUFFIXES")?;
+        let pyc_loader = self.get_attr(&ext, "SourcelessFileLoader")?;
+        let pyc_suffixes = self.get_attr(&ext, "BYTECODE_SUFFIXES")?;
+        self.call_function_expanded(
+            file_finder,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(directory),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::tuple(vec![ext_loader, ext_suffixes]),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::tuple(vec![src_loader, src_suffixes]),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::tuple(vec![pyc_loader, pyc_suffixes]),
+                },
+            ],
+        )
+    }
+
+    /// Recognize an unmodified `importlib.machinery.SourceFileLoader` spec so
+    /// normal `.py` imports discovered through `FileFinder` can still run on
+    /// PyRust's fast native filesystem executor while preserving exact spec,
+    /// loader, and dunder identity.
+    fn try_extract_unmodified_source_target(
+        &mut self,
+        spec: &Value,
+        loader: &Value,
+    ) -> Option<(FilesystemModuleTarget, SourceModuleSpec)> {
+        let ext = self.load_module("_frozen_importlib_external").ok()?;
+        let sfl_class = self.get_attr(&ext, "SourceFileLoader").ok()?;
+        let ValueKind::PyClass(sfl_cls_rc) = sfl_class.kind() else {
+            return None;
         };
-        if !path_probe.is_dir() {
-            store_in_cache(self, &cache, &cache_key, Value::none())?;
-            return Ok(PathEntryFinderLookup::CachedNone);
+        let ValueKind::PyInstance(inst) = loader.kind() else {
+            return None;
+        };
+        if !Rc::ptr_eq(&inst.borrow().class, sfl_cls_rc) {
+            return None;
         }
-        Ok(PathEntryFinderLookup::DefaultFilesystem)
+        {
+            let cls_ref = sfl_cls_rc.borrow();
+            let inst_ref = inst.borrow();
+            for method in [
+                "create_module",
+                "exec_module",
+                "get_code",
+                "get_source",
+                "get_data",
+                "get_filename",
+                "source_to_code",
+            ] {
+                if cls_ref.attrs.contains_key(method) || inst_ref.attrs.contains_key(method) {
+                    return None;
+                }
+            }
+        }
+        let origin = self.get_attr(spec, "origin").ok()?;
+        let origin_str = origin.as_str()?.to_string();
+        let file_path = PathBuf::from(&origin_str);
+        if !file_path.is_file() {
+            return None;
+        }
+        let smsl = self.get_attr(spec, "submodule_search_locations").ok()?;
+        let (package_dir, search_locations) = if smsl.is_none() {
+            (None, None)
+        } else {
+            let first_dir = self
+                .collect_iterable(&smsl)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|v| v.as_str().map(PathBuf::from));
+            (first_dir, Some(smsl))
+        };
+        let cached = self
+            .get_attr(spec, "cached")
+            .unwrap_or_else(|_| Value::none());
+        Some((
+            FilesystemModuleTarget {
+                file_path,
+                package_dir,
+            },
+            SourceModuleSpec {
+                loader: loader.clone(),
+                spec: spec.clone(),
+                search_locations,
+                cached,
+            },
+        ))
     }
 
     /// Create, register, and execute a module from a Python `ModuleSpec`
@@ -871,8 +981,8 @@ impl Interpreter {
     /// `NamespaceLoader.__new__(NamespaceLoader)` with `loader._path = path`,
     /// the loader `_bootstrap._init_module_attrs` gives a spec without one.
     fn bare_namespace_loader(&mut self, path: Value) -> Result<Value> {
-        let machinery = self.load_module("importlib.machinery")?;
-        let loader_class = self.get_attr(&machinery, "NamespaceLoader")?;
+        let ext = self.load_module("_frozen_importlib_external")?;
+        let loader_class = self.get_attr(&ext, "NamespaceLoader")?;
         let object = Value::py_class(crate::interpreter::object_class_singleton());
         let object_new = self.get_attr(&object, "__new__")?;
         let loader = self.call_function_expanded(
@@ -929,12 +1039,23 @@ impl Interpreter {
     ) -> Result<Value> {
         let path_list = Value::list(namespace_dirs.into_iter().map(Value::string).collect());
 
-        let (loader_val, spec_val) = if let Ok(machinery) = self.load_module("importlib.machinery")
-            && let Ok(spec_cls) = self.get_attr(&machinery, "ModuleSpec")
+        let (loader_val, spec_val, ns_path_val) = if let Ok(bootstrap) =
+            self.load_module("_frozen_importlib")
+            && let Ok(ext) = self.load_module("_frozen_importlib_external")
+            && let Ok(spec_cls) = self.get_attr(&bootstrap, "ModuleSpec")
         {
             let loader = self
-                .namespace_package_loader(&machinery, name, path_list.clone())
+                .namespace_package_loader(&ext, name, path_list.clone())
                 .unwrap_or_else(|_| Value::none());
+            // `NamespaceLoader.__init__` builds a `_NamespacePath` on
+            // `loader._path`; share that exact object with both
+            // `spec.submodule_search_locations` and `module.__path__`,
+            // matching CPython 3.12.3.
+            let ns_path = self
+                .get_attr(&loader, "_path")
+                .ok()
+                .filter(|v| !v.is_none())
+                .unwrap_or_else(|| path_list.clone());
             let spec = self
                 .call_function_expanded(
                     spec_cls,
@@ -955,15 +1076,12 @@ impl Interpreter {
                 )
                 .unwrap_or_else(|_| Value::none());
             if !spec.is_none() {
-                let _ = self.assign_attr(
-                    spec.clone(),
-                    "submodule_search_locations",
-                    path_list.clone(),
-                );
+                let _ =
+                    self.assign_attr(spec.clone(), "submodule_search_locations", ns_path.clone());
             }
-            (loader, spec)
+            (loader, spec, ns_path)
         } else {
-            (Value::none(), Value::none())
+            (Value::none(), Value::none(), path_list)
         };
 
         let module_rc = Rc::new(RefCell::new(PyModule::new(
@@ -978,7 +1096,7 @@ impl Interpreter {
             module.insert_attr("__package__".to_string(), Value::string(name));
             module.insert_attr("__loader__".to_string(), loader_val);
             module.insert_attr("__spec__".to_string(), spec_val);
-            module.insert_attr("__path__".to_string(), path_list);
+            module.insert_attr("__path__".to_string(), ns_path_val);
             module.insert_attr("__file__".to_string(), Value::none());
         }
         let module = Value::py_module(module_rc);
@@ -1030,9 +1148,9 @@ impl Interpreter {
     /// `ntpath` / `posixpath` directly, so its spec carries that name and
     /// `importlib.reload(os.path)` resolves `spec.name` in `sys.modules`).
     fn native_module_spec(&mut self, name: &str) -> Result<Value> {
-        let machinery = self.load_module("importlib.machinery")?;
-        let spec_class = self.get_attr(&machinery, "ModuleSpec")?;
-        let importer = self.get_attr(&machinery, "BuiltinImporter")?;
+        let bootstrap = self.load_module("_frozen_importlib")?;
+        let spec_class = self.get_attr(&bootstrap, "ModuleSpec")?;
+        let importer = self.get_attr(&bootstrap, "BuiltinImporter")?;
         let is_package = crate::builtin_modules::is_builtin_package(name);
         self.call_function_expanded(
             spec_class,
@@ -1142,8 +1260,8 @@ impl Interpreter {
         origin: &str,
         package_dir: Option<&str>,
     ) -> Result<SourceModuleSpec> {
-        let machinery = self.load_module("importlib.machinery")?;
-        let loader_class = self.get_attr(&machinery, "SourceFileLoader")?;
+        let ext = self.load_module("_frozen_importlib_external")?;
+        let loader_class = self.get_attr(&ext, "SourceFileLoader")?;
         let loader = self.call_function_expanded(
             loader_class,
             &[
@@ -1157,7 +1275,8 @@ impl Interpreter {
                 },
             ],
         )?;
-        let spec_class = self.get_attr(&machinery, "ModuleSpec")?;
+        let bootstrap = self.load_module("_frozen_importlib")?;
+        let spec_class = self.get_attr(&bootstrap, "ModuleSpec")?;
         let spec = self.call_function_expanded(
             spec_class,
             &[
@@ -1825,7 +1944,8 @@ impl Interpreter {
             (None, self.user_module_search_entries()?)
         };
 
-        let mut filesystem_target: Option<FilesystemModuleTarget> = None;
+        let mut filesystem_target: Option<(FilesystemModuleTarget, Option<SourceModuleSpec>)> =
+            None;
         let mut namespace_dirs: Vec<String> = Vec::new();
 
         for entry_val in &search_entries {
@@ -1858,6 +1978,12 @@ impl Interpreter {
                             .get_attr(&spec, "loader")
                             .unwrap_or_else(|_| Value::none());
                         if !loader.is_none() {
+                            if let Some((target, prebuilt_spec)) =
+                                self.try_extract_unmodified_source_target(&spec, &loader)
+                            {
+                                filesystem_target = Some((target, Some(prebuilt_spec)));
+                                break;
+                            }
                             return self.load_module_from_spec(
                                 name,
                                 spec,
@@ -1880,7 +2006,7 @@ impl Interpreter {
                 PathEntryFinderLookup::DefaultFilesystem => {
                     let dir = PathBuf::from(&entry_str);
                     if let Some(target) = find_filesystem_module_in_dir(&dir, leaf_name) {
-                        filesystem_target = Some(target);
+                        filesystem_target = Some((target, None));
                         break;
                     }
                     let ns_dir = dir.join(leaf_name);
@@ -1895,7 +2021,7 @@ impl Interpreter {
             }
         }
 
-        if let Some(target) = filesystem_target {
+        if let Some((target, prebuilt_spec)) = filesystem_target {
             let full_path = target.file_path;
             let src = std::fs::read_to_string(&full_path).map_err(|e| {
                 PyError::runtime(format!("failed to read '{}': {e}", full_path.display()))
@@ -1957,7 +2083,9 @@ impl Interpreter {
                 .as_ref()
                 .map(|dir| dir.to_string_lossy().into_owned());
             // What `PathFinder` / `FileFinder` would have found (issue #3851).
-            let spec = self.source_module_spec(name, &module_filename, package_dir.as_deref());
+            let spec = prebuilt_spec.unwrap_or_else(|| {
+                self.source_module_spec(name, &module_filename, package_dir.as_deref())
+            });
             let spec_obj = spec.spec.clone();
             // Source modules and functions must observe one namespace
             // owner, not a post-execution `env.values -> PyModule.attrs`

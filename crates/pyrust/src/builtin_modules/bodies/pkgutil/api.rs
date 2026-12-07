@@ -137,20 +137,7 @@ pub(super) fn get_importer_impl(interp: &mut Interpreter, path_item: Value) -> R
             return Ok(importer);
         }
     }
-    // PyRust's `sys.path_hooks` has no entry for CPython's
-    // `FileFinder.path_hook(...)` (the runtime importer reads directories
-    // natively): run what that last hook would, so directories still get
-    // their `FileFinder`.
-    let found = try_except(interp, "ImportError", |interp| {
-        let Some(importer) =
-            crate::builtin_modules::importlib_machinery::default_path_hook(interp, &path_item)?
-        else {
-            return Ok(Value::none());
-        };
-        cache_importer(interp, &path_item, &importer)?;
-        Ok(importer)
-    })?;
-    Ok(found.unwrap_or_else(|_| Value::none()))
+    Ok(Value::none())
 }
 
 /// `sys.path_importer_cache.setdefault(path_item, importer)`.

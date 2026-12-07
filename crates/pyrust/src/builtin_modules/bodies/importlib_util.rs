@@ -1864,18 +1864,87 @@ pyrust_module! {
     }
 }
 
-/// Wire `Loader` (`importlib.abc.Loader`, `importlib._abc.Loader` in CPython)
+const BOOTSTRAP_UTIL_CACHE_KEY: &str = "<bootstrap:importlib.util>";
+
+/// Return the interpreter's canonical `importlib.util` function/constant
+/// backing module without registering `"importlib.util"` in `sys.modules` or
+/// loading `importlib._abc`.
+pub(crate) fn bootstrap_util(interp: &mut Interpreter) -> Result<Value> {
+    if let Some(cached) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get(BOOTSTRAP_UTIL_CACHE_KEY)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    if let Some(loaded) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get("importlib.util")
+        .cloned()
+    {
+        interp
+            .cold
+            .module_cache
+            .borrow_mut()
+            .insert(BOOTSTRAP_UTIL_CACHE_KEY.to_string(), loaded.clone());
+        return Ok(loaded);
+    }
+    let module_val = module();
+    interp
+        .cold
+        .module_cache
+        .borrow_mut()
+        .insert(BOOTSTRAP_UTIL_CACHE_KEY.to_string(), module_val.clone());
+    Ok(module_val)
+}
+
+/// Wire `Loader` (`importlib._abc.Loader`, shared with `importlib.abc.Loader`)
 /// onto the module and make it the base of `LazyLoader`, with the ABC
 /// bookkeeping a `class LazyLoader(Loader)` statement would give it.
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
-    let abc = interp.load_module("importlib.abc")?;
-    let loader = interp.get_attr(&abc, "Loader")?;
+    if let Some(cached) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get(BOOTSTRAP_UTIL_CACHE_KEY)
+        .cloned()
+        && let ValueKind::PyModule(cached_mod) = cached.kind()
+        && !Rc::ptr_eq(cached_mod, module)
+    {
+        for name in [
+            "spec_from_loader",
+            "module_from_spec",
+            "_find_spec",
+            "_init_module_attrs",
+            "spec_from_file_location",
+            "cache_from_source",
+            "source_from_cache",
+            "decode_source",
+            "MAGIC_NUMBER",
+        ] {
+            if let Some(val) = cached_mod.borrow().get_attr_value(name) {
+                module.borrow_mut().insert_attr(name.to_string(), val);
+            }
+        }
+    } else {
+        interp.cold.module_cache.borrow_mut().insert(
+            BOOTSTRAP_UTIL_CACHE_KEY.to_string(),
+            Value::py_module(Rc::clone(module)),
+        );
+    }
+
+    let private_abc = interp.load_module("importlib._abc")?;
+    let loader = interp.get_attr(&private_abc, "Loader")?;
     let ValueKind::PyClass(loader_class) = loader.kind() else {
         return Err(PyError::runtime(
-            "importlib.util: importlib.abc.Loader is not a class".to_string(),
+            "importlib.util: importlib._abc.Loader is not a class".to_string(),
         ));
     };
     let lazy_loader = module.borrow().get_attr_value("LazyLoader");

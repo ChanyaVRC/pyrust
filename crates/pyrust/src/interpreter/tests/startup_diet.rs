@@ -127,11 +127,11 @@ fn default_cli_startup_compiles_no_python_and_defers_zipimport_and_sys() {
 fn observing_sys_modules_or_path_hooks_installs_the_zipimport_hook() {
     for probe in [
         "import sys\nseen = 'zipimport' in sys.modules\n",
-        "import sys\nseen = len(sys.path_hooks) == 1\n",
+        "import sys\nseen = len(sys.path_hooks) == 2\n",
         "import sys\nseen = 'path_hooks' in vars(sys)\n",
         "import sys\nseen = 'zipimport' in sys.__dict__['modules']\n",
-        "from sys import path_hooks\nseen = len(path_hooks) == 1\n",
-        "import sys\nseen = len(getattr(sys, 'path_hooks')) == 1\n",
+        "from sys import path_hooks\nseen = len(path_hooks) == 2\n",
+        "import sys\nseen = len(getattr(sys, 'path_hooks')) == 2\n",
         "import zipimport, sys\nseen = sys.path_hooks[0] is zipimport.zipimporter\n",
     ] {
         on_fresh_runtime_thread(move || {
@@ -145,12 +145,13 @@ fn observing_sys_modules_or_path_hooks_installs_the_zipimport_hook() {
             );
             assert!(!cached_sys(&interpreter).borrow().has_deferred_init());
 
-            // The hook is installed exactly once, as the first entry.
+            // Both startup hooks are installed exactly once: `zipimporter`
+            // first, then `FileFinder`'s path hook.
             run_source(
                 &mut interpreter,
                 "import sys, zipimport\n\
                  hooks = [hook is zipimport.zipimporter for hook in sys.path_hooks]\n\
-                 once = hooks == [True]\n",
+                 once = hooks == [True, False] and sys.path_hooks[1].__name__ == 'path_hook_for_FileFinder'\n",
             );
             assert!(global_is_true(&interpreter, "once"), "probe: {probe}");
         });
