@@ -354,7 +354,9 @@ impl Interpreter {
         call_site_pc: usize,
     ) -> Option<Rc<UserFunction>> {
         use crate::bytecode::AttrCacheEntry;
-        let ValueKind::PyClass(class) = regs[obj as usize].kind() else {
+        let Some(pyrust_core::Opaque::PyClass(class)) =
+            regs[obj as usize].as_some().and_then(Value::as_opaque)
+        else {
             return None;
         };
         let cache = code.attr_cache.borrow();
@@ -405,11 +407,14 @@ impl Interpreter {
         Rc<std::cell::RefCell<pyrust_core::PyInstance>>,
     )> {
         use crate::bytecode::AttrCacheEntry;
+        // Tag-only instance check before borrowing `attr_cache` (#3921):
+        // non-instance receivers (`list`/`dict`/`str`/`set`/primitives)
+        // never hit a `ClassAttr` entry, so exit before touching the cache.
+        let inst_rc = regs[obj as usize].as_some()?.as_py_instance_rc()?;
         let cache = code.attr_cache.borrow();
         let Some(AttrCacheEntry::ClassAttr(entry)) = cache.get(call_site_pc) else {
             return None;
         };
-        let inst_rc = regs[obj as usize].as_py_instance_rc()?;
         let inst = inst_rc.borrow();
         let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
         let no_shadow = !inst.attrs.contains_key(method);
@@ -461,7 +466,7 @@ impl Interpreter {
     #[inline]
     fn probe_builtin_method_cache(
         receiver: &Value,
-        method: &str,
+        name_idx: u16,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> BuiltinMethodSiteHit {
@@ -483,7 +488,7 @@ impl Interpreter {
                     BuiltinMethodCacheEntry::Megamorphic
                 }
                 Some(BuiltinMethodCacheEntry::NativeMethod(entry)) => {
-                    match receiver.as_py_instance_rc() {
+                    match receiver.as_some().and_then(Value::as_py_instance_rc) {
                         Some(inst_rc) => {
                             let inst = inst_rc.borrow();
                             if Rc::as_ptr(&inst.class) != entry.class_ptr.as_ptr() {
@@ -492,7 +497,10 @@ impl Interpreter {
                                 inst.class.borrow().mutation_version.get(),
                                 entry.class_version,
                                 entry.epoch,
-                            ) && !inst.attrs.contains_key(method)
+                            ) && (inst.attrs.is_empty()
+                                || code.names.get(name_idx as usize).is_some_and(|method| {
+                                    !inst.attrs.contains_key(method.as_str())
+                                }))
                             {
                                 return BuiltinMethodSiteHit::Native(entry.method);
                             } else {
