@@ -27,9 +27,20 @@ impl Interpreter {
             (true, false) => GeneratorKind::Coroutine,
             (false, _) => GeneratorKind::Generator,
         };
+        let cr_origin = if kind == GeneratorKind::Coroutine {
+            let depth = self.features().coroutine_origin_tracking_depth();
+            if depth > 0 {
+                Some(self.capture_coroutine_origin(depth))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let display_names = Rc::new(std::cell::RefCell::new(pyrust_core::GeneratorNames {
             name: std::sync::Arc::clone(&fn_name),
             qualname,
+            cr_origin,
         }));
         let boxed_cells: Box<[pyrust_core::CellSlot]> = if cells.is_empty() {
             Box::new([])

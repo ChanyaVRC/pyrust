@@ -62,6 +62,11 @@ pub struct FnNameOverrides {
     /// The `closure` tuple a `types.FunctionType(..., closure)` call was
     /// given (CPython stores the object, so `f.__closure__ is closure`).
     pub closure: Option<Value>,
+    /// Snapshot of `globals["__builtins__"]` captured at function creation
+    /// time when it differs from the interpreter's canonical `builtins` module
+    /// (CPython `PyFunctionObject.func_builtins`, issue #3959).  `None` reads
+    /// the standard `builtins.__dict__` lazily on access.
+    pub builtins: Option<Value>,
 }
 
 /// Lazily-boxed per-object overrides for `f.__defaults__` / `f.__kwdefaults__`
@@ -352,6 +357,24 @@ impl UserFunction {
             .borrow_mut()
             .get_or_insert_with(Box::<FnNameOverrides>::default)
             .closure = Some(closure);
+    }
+
+    /// Captured custom `__builtins__` provider from function creation time, if
+    /// it differed from the canonical `builtins` module.
+    pub fn builtins_override(&self) -> Option<Value> {
+        self.name_overrides
+            .borrow()
+            .as_deref()
+            .and_then(|overrides| overrides.builtins.clone())
+    }
+
+    /// Record a non-default `__builtins__` provider captured at function
+    /// creation time (`def`, `lambda`, or `types.FunctionType`).
+    pub fn set_builtins_override(&self, builtins: Value) {
+        self.name_overrides
+            .borrow_mut()
+            .get_or_insert_with(Box::<FnNameOverrides>::default)
+            .builtins = Some(builtins);
     }
 
     /// `f.__annotations__` — the function's annotation dict.

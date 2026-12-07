@@ -764,6 +764,13 @@ impl Interpreter {
         if !closure.is_none() {
             function.set_closure_override(closure);
         }
+        if let Some(builtins_val) = globals_dict
+            .as_dict()
+            .and_then(|d| d.get(&StrKey("__builtins__")).cloned())
+            .and_then(Self::capture_custom_builtins_val)
+        {
+            function.set_builtins_override(builtins_val);
+        }
         Ok(Value::user_function(Rc::new(function)))
     }
 

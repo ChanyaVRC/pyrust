@@ -556,7 +556,7 @@ impl Interpreter {
         // in CPython `type_setattro` finds that non-descriptor and deletes the
         // key from `cls.__dict__` instead of invoking `type`'s descriptor
         // (#2929).
-        if matches!(name, "__name__" | "__qualname__") {
+        if matches!(name, "__name__" | "__qualname__" | "__type_params__") {
             let n = class.borrow().name.clone();
             return Err(pyrust_core::type_err!(
                 "cannot delete '{name}' attribute of immutable type '{n}'"

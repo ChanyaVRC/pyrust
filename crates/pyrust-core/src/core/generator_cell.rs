@@ -47,6 +47,10 @@ impl GeneratorKind {
 pub struct GeneratorNames {
     pub name: std::sync::Arc<str>,
     pub qualname: std::sync::Arc<str>,
+    /// Captured `(filename, lineno, funcname)` frame tuple for `coro.cr_origin`
+    /// when `sys.set_coroutine_origin_tracking_depth(depth > 0)` was active at
+    /// coroutine creation time, or `None` otherwise (issue #3959).
+    pub cr_origin: Option<Value>,
 }
 
 /// The allocation a `ValueKind::Generator` value points at.
@@ -132,6 +136,14 @@ impl GeneratorCell {
         if let Some(names) = self.names.as_ref() {
             names.borrow_mut().qualname = std::sync::Arc::from(value);
         }
+    }
+
+    /// Captured `cr_origin` tuple when coroutine origin tracking was enabled
+    /// at coroutine creation time, or `None` otherwise.
+    pub fn cr_origin(&self) -> Option<Value> {
+        self.names
+            .as_ref()
+            .and_then(|n| n.borrow().cr_origin.clone())
     }
 }
 

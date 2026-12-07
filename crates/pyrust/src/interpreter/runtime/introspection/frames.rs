@@ -636,6 +636,85 @@ impl Interpreter {
         Some((filename, lineno, module, globals))
     }
 
+    /// Capture up to `depth` active Python calling frames as a tuple of
+    /// `(filename, lineno, funcname)` tuples (innermost caller first) for
+    /// `coro.cr_origin` when `sys.set_coroutine_origin_tracking_depth(depth)`
+    /// is active (CPython 3.12 `compute_cr_origin`, issue #3959).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn capture_coroutine_origin(&self, depth: usize) -> Value {
+        let mut entries = Vec::with_capacity(depth.min(self.vm_frame_views.len()));
+        for (view_index, view) in self.vm_frame_views.iter().enumerate().rev() {
+            if is_inlined_comprehension_view(view) {
+                continue;
+            }
+            let is_innermost = entries.is_empty();
+            let lineno = self.resolve_view_lineno(view_index, is_innermost, 0);
+            let (filename, funcname): (String, String) = match (view.function(), view.gen_frame()) {
+                (Some(func), _) => {
+                    let filename = func
+                        .precompiled_code
+                        .as_deref()
+                        .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+                        .map(|code| code.filename.to_string())
+                        .unwrap_or_else(|| {
+                            self.cold
+                                .script_filename
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "<string>".to_string())
+                        });
+                    (filename, func.name.to_string())
+                }
+                (None, Some(gen_frame)) => {
+                    // SAFETY: `gen_frame` points to the heap-stable `GeneratorFrame`
+                    // while this view is on `vm_frame_views`.
+                    let gf = unsafe { gen_frame.as_ref() };
+                    (gf.code.filename.to_string(), gf.fn_name.to_string())
+                }
+                (None, None) => {
+                    if view.kind() == FrameKind::Class
+                        && let Some((class_name, filename)) = class_frame_identity(self, view)
+                    {
+                        (filename.to_string(), class_name.to_string())
+                    } else {
+                        let regs_ptr = view.regs_ptr.as_ptr();
+                        let saved_filename = self
+                            .tramp_stack
+                            .iter()
+                            .rev()
+                            .find(|frame| frame.saved_regs_ptr() == regs_ptr)
+                            .map(|frame| unsafe { &*frame.saved_code_ptr() }.filename.as_ref())
+                            .or_else(|| {
+                                self.gen_drive_stack
+                                    .iter()
+                                    .rev()
+                                    .find(|frame| frame.saved_regs_ptr() == regs_ptr)
+                                    .map(|frame| {
+                                        unsafe { &*frame.saved_code_ptr() }.filename.as_ref()
+                                    })
+                            })
+                            .filter(|name| !name.is_empty());
+                        let filename = saved_filename
+                            .map(str::to_string)
+                            .or_else(|| self.cold.script_filename.as_ref().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "<string>".to_string());
+                        (filename, "<module>".to_string())
+                    }
+                }
+            };
+            entries.push(Value::tuple(vec![
+                Value::string(filename),
+                Value::int(lineno),
+                Value::string(funcname),
+            ]));
+            if entries.len() >= depth {
+                break;
+            }
+        }
+        Value::tuple(entries)
+    }
+
     /// Detach the top non-generator frame view from `vm_frame_views` without
     /// yet touching `vm_frame_caches`. Callers that still own the popped
     /// frame's register slice drop/truncate those registers and restore the

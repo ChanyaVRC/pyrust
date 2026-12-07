@@ -288,8 +288,10 @@ impl Interpreter {
                     // False when unstarted, running, exhausted, or closed (#2980).
                     "suspended" => return Ok(Value::bool_(generator_is_suspended(cell))),
                     // cr_origin: coroutine creation traceback tuple when origin
-                    // tracking is enabled, None by default (#2980).
-                    "origin" if prefix == "cr_" => return Ok(Value::none()),
+                    // tracking is enabled, None by default (#2980, #3959).
+                    "origin" if prefix == "cr_" => {
+                        return Ok(cell.cr_origin().unwrap_or_else(Value::none));
+                    }
                     // code: the originating function's `types.CodeType` object,
                     // readable across all states (unstarted, running, suspended,
                     // exhausted, closed) because `function` lives on

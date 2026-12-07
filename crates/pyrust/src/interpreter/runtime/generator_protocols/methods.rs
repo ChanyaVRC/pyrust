@@ -45,8 +45,19 @@ impl Interpreter {
                 if args.is_empty() || args.len() > 3 {
                     return Err(pyrust_core::type_err!("athrow() takes 1 to 3 arguments"));
                 }
-                let exc_arg = args.into_iter().next().unwrap();
-                let exc_val = self.coerce_to_exception(exc_arg)?;
+                if args.len() >= 2 {
+                    self.warn_deprecated_throw("athrow")?;
+                }
+                if args.len() == 3
+                    && !args[2].is_none()
+                    && !pyrust_builtins::traceback::is_traceback(&args[2])
+                {
+                    return Err(pyrust_core::type_err!(
+                        "throw() third argument must be a traceback object"
+                    ));
+                }
+                let exc_arg = self.extract_throw_exception_arg(args)?;
+                let exc_val = self.coerce_throw_exception(exc_arg)?;
                 return self.make_async_gen_asend(
                     &receiver,
                     None,
@@ -377,6 +388,9 @@ impl Interpreter {
                         "generator.throw() takes 1 to 3 arguments"
                     ));
                 }
+                if args.len() >= 2 {
+                    self.warn_deprecated_throw("throw")?;
+                }
                 if args.len() == 3
                     && !args[2].is_none()
                     && !pyrust_builtins::traceback::is_traceback(&args[2])
@@ -386,68 +400,7 @@ impl Interpreter {
                         "throw() third argument must be a traceback object"
                     ));
                 }
-                // CPython's throw(typ, val=None, tb=None) semantics (3.12):
-                //   - 1 arg:  pass through to generator_throw (handles both
-                //             class and instance via coerce_to_exception).
-                //   - 2+ args: typ=args[0], val=args[1]; traceback (args[2])
-                //             is validated above, then ignored (PEP 3109;
-                //             deprecated since 3.12).
-                //     * val is None          → raise typ() with no message.
-                //     * val is instance of typ → use val directly.
-                //     * otherwise            → raise typ(val).
-                let exc = if args.len() == 1 {
-                    args.into_iter().next().unwrap()
-                } else {
-                    let mut arg_iter = args.into_iter();
-                    let typ = arg_iter.next().unwrap();
-                    let val = arg_iter.next().unwrap();
-                    // Extract the class Rc before consuming `typ`, so the
-                    // non-class fall-through branch can still return `typ`.
-                    let class_opt = match typ.kind() {
-                        ValueKind::PyClass(c) => Some(Rc::clone(c)),
-                        _ => None,
-                    };
-                    if let Some(class) = class_opt {
-                        // Two-arg construction: val=None, val=instance, or
-                        // val=arbitrary value to be passed to the constructor.
-                        if val.is_none() {
-                            // throw(ExcType, None) — same as throw(ExcType)
-                            instantiate_exception(class, Vec::new())
-                        } else {
-                            // Check if val is already a subclass instance of
-                            // typ; extract the Rc before we potentially move val.
-                            let val_inst_rc = match val.kind() {
-                                ValueKind::PyInstance(inst) => {
-                                    let inst_class = Rc::clone(&inst.borrow().class);
-                                    if class_is_subclass_of(&inst_class, &class) {
-                                        Some(Rc::clone(inst))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(inst_rc) = val_inst_rc {
-                                // val is already a suitable instance — use directly.
-                                Value::py_instance(inst_rc)
-                            } else {
-                                // Construct typ(val).
-                                instantiate_exception(class, vec![val])
-                            }
-                        }
-                    } else {
-                        // typ is already an instance.  CPython 3.12 requires
-                        // val to be None in this case; any other value is a
-                        // TypeError ("instance exception may not have a
-                        // separate value").
-                        if !val.is_none() {
-                            return Err(pyrust_core::type_err!(
-                                "instance exception may not have a separate value"
-                            ));
-                        }
-                        typ
-                    }
-                };
+                let exc = self.extract_throw_exception_arg(args)?;
                 self.generator_throw(receiver, exc)
             }
             "send" => {
@@ -500,6 +453,119 @@ impl Interpreter {
                 ))
             }
         }
+    }
+
+    /// Emit CPython 3.12's `DeprecationWarning` for the legacy 2/3-argument
+    /// `throw(type, exc, tb)` / `athrow(type, exc, tb)` signature (#3959).
+    #[cold]
+    #[inline(never)]
+    fn warn_deprecated_throw(&mut self, method_name: &str) -> Result<()> {
+        let warnings = self.load_module("warnings")?;
+        let warn = self.get_attr(&warnings, "warn")?;
+        let category = crate::interpreter::lookup_exc_class("DeprecationWarning")
+            .map(Value::py_class)
+            .ok_or_else(|| PyError::runtime("DeprecationWarning is missing".to_string()))?;
+        let message = format!(
+            "the (type, exc, tb) signature of {method_name}() is deprecated, use the single-arg signature instead."
+        );
+        self.call_function_expanded(
+            warn,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::string(message),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: category,
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::int(1),
+                },
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Normalize the 1..=3 positional arguments of `throw()` / `athrow()` into
+    /// a single exception value ready for `coerce_to_exception` (CPython 3.12).
+    fn extract_throw_exception_arg(&mut self, args: Vec<Value>) -> Result<Value> {
+        if args.len() == 1 {
+            return Ok(args.into_iter().next().unwrap());
+        }
+        let mut arg_iter = args.into_iter();
+        let typ = arg_iter.next().unwrap();
+        let val = arg_iter.next().unwrap();
+        let base_exc = crate::interpreter::lookup_exc_class("BaseException");
+        let class_opt = match typ.kind() {
+            ValueKind::PyClass(c) => Some(Rc::clone(c)),
+            _ => None,
+        };
+        if let Some(class) = class_opt {
+            if base_exc
+                .as_ref()
+                .is_some_and(|base| !class_is_subclass_of(&class, base))
+            {
+                return Ok(typ);
+            }
+            if val.is_none() {
+                Ok(instantiate_exception(class, Vec::new()))
+            } else {
+                let val_inst_rc = match val.kind() {
+                    ValueKind::PyInstance(inst) => {
+                        let inst_class = Rc::clone(&inst.borrow().class);
+                        if class_is_subclass_of(&inst_class, &class) {
+                            Some(Rc::clone(inst))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(inst_rc) = val_inst_rc {
+                    Ok(Value::py_instance(inst_rc))
+                } else {
+                    Ok(instantiate_exception(class, vec![val]))
+                }
+            }
+        } else {
+            let is_exc_instance = matches!(
+                typ.kind(),
+                ValueKind::PyInstance(inst)
+                    if base_exc
+                        .as_ref()
+                        .is_some_and(|base| class_is_subclass_of(&inst.borrow().class, base))
+            );
+            if is_exc_instance && !val.is_none() {
+                return Err(pyrust_core::type_err!(
+                    "instance exception may not have a separate value"
+                ));
+            }
+            Ok(typ)
+        }
+    }
+
+    /// Coerce an exception class or instance for `throw()` / `athrow()`,
+    /// reporting CPython 3.12's exact `TypeError` diagnostic on non-exceptions.
+    fn coerce_throw_exception(&mut self, exc: Value) -> Result<Value> {
+        let base_exc = crate::interpreter::lookup_exc_class("BaseException");
+        let is_valid = match exc.kind() {
+            ValueKind::PyClass(cls) => base_exc
+                .as_ref()
+                .is_none_or(|base| class_is_subclass_of(cls, base)),
+            ValueKind::PyInstance(inst) => base_exc
+                .as_ref()
+                .is_none_or(|base| class_is_subclass_of(&inst.borrow().class, base)),
+            _ => false,
+        };
+        if !is_valid {
+            return Err(pyrust_core::type_err!(
+                "exceptions must be classes or instances deriving from BaseException, not {}",
+                pyrust_core::builtin_type_name(&exc)
+            ));
+        }
+        self.coerce_to_exception(exc)
     }
 
     /// Implementation of `generator.close()`.
@@ -761,7 +827,7 @@ impl Interpreter {
         // a `raise` statement: an exception class (auto-instantiates) or an
         // exception instance.  coerce_to_exception already raises TypeError for
         // non-exception values, matching CPython's generator.throw() behaviour.
-        let exc_val = self.coerce_to_exception(exc)?;
+        let exc_val = self.coerce_throw_exception(exc)?;
 
         if let Some((gen_fn, state)) = provider_generator(&receiver) {
             let op = crate::interpreter::ProviderGenOp::Throw(PyError::raised(exc_val));

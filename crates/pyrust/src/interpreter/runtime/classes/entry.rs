@@ -142,6 +142,9 @@ impl Interpreter {
             precompiled_code: Some(proto_code),
             wrapped_func: None,
         });
+        if let Some(builtins_val) = self.capture_function_builtins_for_env(&func.env) {
+            func.set_builtins_override(builtins_val);
+        }
         pyrust_core::gc_track(&func);
         Ok(Value::user_function(func))
     }

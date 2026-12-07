@@ -206,6 +206,8 @@ pub(super) fn set_coroutine_origin_tracking_depth(
 ) -> Result<Value> {
     let depth_val = require_single_named_arg(args, "set_coroutine_origin_tracking_depth", "depth")?;
     let depth = interp.value_to_isize(depth_val, "Python int too large to convert to C int")?;
+    let depth = i32::try_from(depth)
+        .map_err(|_| pyrust_core::overflow_err!("Python int too large to convert to C int"))?;
     if depth < 0 {
         return Err(PyError::named(
             "ValueError",
