@@ -8,7 +8,10 @@
 //
 // Reference: <https://docs.python.org/3/library/pickletools.html>
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
@@ -17,7 +20,7 @@ use crate::interpreter::builtin_args::{
     FromValue, OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyStr, PyValue, PyValueRef,
 };
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, ascii_repr_interp, object_class_singleton,
+    ExpandedCallArg, Interpreter, ProviderIterator, ascii_repr_interp, object_class_singleton,
     primitive_class_by_name, render_value_repr, type_class_singleton, value_class,
     value_type_name_str,
 };
@@ -31,6 +34,87 @@ fn py_isinstance(interp: &mut Interpreter, obj: &Value, cls: &Value) -> Result<b
     )?;
     interp.truthy_value(&res)
 }
+
+const MODULE_DOC: &str = r#""Executable documentation" for the pickle module.
+
+Extensive comments about the pickle protocols and pickle-machine opcodes
+can be found here.  Some functions meant for external use:
+
+genops(pickle)
+   Generate all the opcodes in a pickle, as (opcode, arg, position) triples.
+
+dis(pickle, out=None, memo=None, indentlevel=4)
+   Print a symbolic disassembly of a pickle.
+"#;
+
+const DIS_TEST_DOC: &str = r#"
+>>> import pickle
+>>> x = [1, 2, (3, 4), {b'abc': "def"}]
+>>> pkl0 = pickle.dumps(x, 0)
+>>> dis(pkl0)
+    0: (    MARK
+    1: l        LIST       (MARK at 0)
+    2: p    PUT        0
+    5: I    INT        1
+    8: a    APPEND
+    9: I    INT        2
+   12: a    APPEND
+   13: (    MARK
+   14: I        INT        3
+   17: I        INT        4
+   20: t        TUPLE      (MARK at 13)
+   21: p    PUT        1
+   24: a    APPEND
+   25: (    MARK
+   26: d        DICT       (MARK at 25)
+   27: p    PUT        2
+   30: c    GLOBAL     '_codecs encode'
+   46: p    PUT        3
+   49: (    MARK
+   50: V        UNICODE    'abc'
+   55: p        PUT        4
+   58: V        UNICODE    'latin1'
+   66: p        PUT        5
+   69: t        TUPLE      (MARK at 49)
+   70: p    PUT        6
+   73: R    REDUCE
+   74: p    PUT        7
+   77: V    UNICODE    'def'
+   82: p    PUT        8
+   85: s    SETITEM
+   86: a    APPEND
+   87: .    STOP
+highest protocol among opcodes = 0
+"#;
+
+const MEMO_TEST_DOC: &str = r#"
+>>> import pickle
+>>> import io
+>>> f = io.BytesIO()
+>>> p = pickle.Pickler(f, 2)
+>>> x = [1, 2, 3]
+>>> p.dump(x)
+>>> p.dump(x)
+>>> f.seek(0)
+0
+>>> memo = {}
+>>> dis(f, memo=memo)
+    0: \x80 PROTO      2
+    2: ]    EMPTY_LIST
+    3: q    BINPUT     0
+    5: (    MARK
+    6: K        BININT1    1
+    8: K        BININT1    2
+   10: K        BININT1    3
+   12: e        APPENDS    (MARK at 5)
+   13: .    STOP
+highest protocol among opcodes = 2
+>>> dis(f, memo=memo)
+   14: \x80 PROTO      2
+   16: h    BINGET     0
+   18: .    STOP
+highest protocol among opcodes = 2
+"#;
 
 const UP_TO_NEWLINE: i64 = -1;
 const TAKEN_FROM_ARGUMENT1: i64 = -2;
@@ -798,12 +882,14 @@ const OPCODE_SPECS: &[OpcodeSpec] = &[
     },
 ];
 
-// ── Native iterator state for genops ─────────────────────────────────────────
+// ── Native generator state for _genops / genops ──────────────────────────────
 
 struct GenopsState {
+    initial_data: Option<Value>,
     stream: Value,
     getpos: Option<Value>,
     code2op: Value,
+    yield_end_pos: bool,
     done: bool,
 }
 
@@ -857,27 +943,82 @@ fn next_op_step(
     Ok((opcode, arg, pos, end_pos, is_stop))
 }
 
-fn make_genops_iter(interp: &mut Interpreter, data: &Value) -> Result<Value> {
-    let stream = wrap_pickle_source(interp, data)?;
-    let getpos = match interp.get_attr(&stream, "tell") {
-        Ok(v) => Some(v),
-        Err(ref e) if e.class_name_is("AttributeError") => None,
-        Err(e) => return Err(e),
+fn genops_advance(
+    interp: &mut Interpreter,
+    state_rc: &Rc<RefCell<Box<dyn Any>>>,
+) -> Result<Option<Value>> {
+    let (init_data, done, stream, getpos, code2op, yield_end_pos) = {
+        let mut borrowed = state_rc.borrow_mut();
+        let Some(st) = borrowed.downcast_mut::<GenopsState>() else {
+            return Err(PyError::runtime(
+                "internal: pickletools._genops state corrupted".to_string(),
+            ));
+        };
+        if st.done {
+            return Ok(None);
+        }
+        (
+            st.initial_data.take(),
+            st.done,
+            st.stream.clone(),
+            st.getpos.clone(),
+            st.code2op.clone(),
+            st.yield_end_pos,
+        )
     };
-    let mod_val = interp.load_module("pickletools")?;
-    let code2op = interp.get_attr(&mod_val, "code2op")?;
-    let iter_cls = interp.get_attr(&mod_val, "_GenopsIterator")?;
-    let inst = call_pos(interp, iter_cls, &[])?;
-    crate::builtin_modules::macros::native_state::set_native_state(
-        &inst,
-        GenopsState {
-            stream,
-            getpos,
-            code2op,
-            done: false,
-        },
-    )?;
-    Ok(inst)
+    if done {
+        return Ok(None);
+    }
+    let (stream, getpos, code2op) = if let Some(data) = init_data {
+        let stream = wrap_pickle_source(interp, &data)?;
+        let getpos = match interp.get_attr(&stream, "tell") {
+            Ok(v) => Some(v),
+            Err(ref e) if e.class_name_is("AttributeError") => None,
+            Err(e) => return Err(e),
+        };
+        let mod_val = interp.load_module("pickletools")?;
+        let code2op = interp.get_attr(&mod_val, "code2op")?;
+        let mut borrowed = state_rc.borrow_mut();
+        if let Some(st) = borrowed.downcast_mut::<GenopsState>() {
+            st.stream = stream.clone();
+            st.getpos = getpos.clone();
+            st.code2op = code2op.clone();
+        }
+        (stream, getpos, code2op)
+    } else {
+        (stream, getpos, code2op)
+    };
+    let (opcode, arg, pos, end_pos, is_stop) = next_op_step(interp, &stream, &getpos, &code2op)?;
+    if is_stop {
+        let mut borrowed = state_rc.borrow_mut();
+        if let Some(st) = borrowed.downcast_mut::<GenopsState>() {
+            st.done = true;
+        }
+    }
+    let yielded = if yield_end_pos {
+        Value::tuple(vec![opcode, arg, pos, end_pos])
+    } else {
+        Value::tuple(vec![opcode, arg, pos])
+    };
+    Ok(Some(yielded))
+}
+
+fn make_genops_iter(data: Value, yield_end_pos: bool) -> Value {
+    let state = GenopsState {
+        initial_data: Some(data),
+        stream: Value::none(),
+        getpos: None,
+        code2op: Value::none(),
+        yield_end_pos,
+        done: false,
+    };
+    Value::generator(Box::new(ProviderIterator::new(
+        Box::new(state),
+        genops_advance,
+        "generator",
+        "generator",
+        None,
+    )))
 }
 
 fn write_line(interp: &mut Interpreter, out: &Value, line: &str) -> Result<()> {
@@ -952,11 +1093,51 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     let none_type = value_class(&Value::none());
     let obj_type = Value::py_class(object_class_singleton());
 
-    // `bytes_types = (bytes, bytearray)`
+    // `bytes_types = pickle.bytes_types` (tuple of `(bytes, bytearray)`) and
+    // standard imports bound at module level in CPython 3.12.3 `Lib/pickletools.py`.
     let bytes_types = Value::tuple(vec![prim("bytes"), prim("bytearray")]);
-    mod_rc
-        .borrow_mut()
-        .insert_attr("bytes_types".to_string(), bytes_types);
+    {
+        let mut m = mod_rc.borrow_mut();
+        m.insert_attr("bytes_types".to_string(), bytes_types);
+        m.insert_attr("_dis_test".to_string(), Value::string(DIS_TEST_DOC));
+        m.insert_attr("_memo_test".to_string(), Value::string(MEMO_TEST_DOC));
+        let mut tests = PyDict::default();
+        tests.insert(
+            PyKey::str_from("disassembler_test"),
+            Value::string(DIS_TEST_DOC),
+        );
+        tests.insert(
+            PyKey::str_from("disassembler_memo_test"),
+            Value::string(MEMO_TEST_DOC),
+        );
+        m.insert_attr("__test__".to_string(), Value::dict(tests));
+    }
+    for mod_name in ["codecs", "io", "pickle", "re", "sys"] {
+        if let Ok(loaded) = interp.load_module(mod_name) {
+            if mod_name == "pickle" {
+                if let Ok(bt) = interp.get_attr(&loaded, "bytes_types") {
+                    mod_rc
+                        .borrow_mut()
+                        .insert_attr("bytes_types".to_string(), bt);
+                }
+                if let Ok(dec_long) = interp.get_attr(&loaded, "decode_long") {
+                    mod_rc
+                        .borrow_mut()
+                        .insert_attr("decode_long".to_string(), dec_long);
+                }
+            }
+            mod_rc
+                .borrow_mut()
+                .insert_attr(mod_name.to_string(), loaded);
+        }
+    }
+    if let Ok(struct_mod) = interp.load_module("struct")
+        && let Ok(unpack_fn) = interp.get_attr(&struct_mod, "unpack")
+    {
+        mod_rc
+            .borrow_mut()
+            .insert_attr("_unpack".to_string(), unpack_fn);
+    }
 
     // 1. ArgumentDescriptor instances
     let arg_specs: [(&str, i64, &str, &str); 24] = [
@@ -1440,6 +1621,7 @@ pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
 
 pyrust_module! {
     constants {
+        "__doc__" => Value::string(MODULE_DOC),
         "__all__" => Value::list(vec![
             Value::string("dis"),
             Value::string("genops"),
@@ -1847,8 +2029,17 @@ pyrust_module! {
 
     // ── Public API: genops, dis, optimize ────────────────────────────────────
 
+    fn _genops(
+        data: PyValueRef<'_>,
+        #[default(false.into())] yield_end_pos: PyBool,
+    ) -> Result<Value> {
+        let _ = _interp;
+        Ok(make_genops_iter(data.0.clone(), *yield_end_pos))
+    }
+
     fn genops(pickle: PyValueRef<'_>) -> Result<Value> {
-        make_genops_iter(_interp, pickle.0)
+        let _ = _interp;
+        Ok(make_genops_iter(pickle.0.clone(), false))
     }
 
     fn _test() -> Result<Value> {
@@ -2335,31 +2526,13 @@ pyrust_module! {
         }
     }
 
-    #[native_state(GenopsState)]
-    class _GenopsIterator {
-        iter_self;
-
-        fn __next__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let (done, stream, getpos, code2op) = with_state(self_val.0, |st| {
-                Ok((
-                    st.done,
-                    st.stream.clone(),
-                    st.getpos.clone(),
-                    st.code2op.clone(),
-                ))
-            })?;
-            if done {
-                return Err(PyError::named("StopIteration", ""));
-            }
-            let (opcode, arg, pos, _end_pos, is_stop) =
-                next_op_step(_interp, &stream, &getpos, &code2op)?;
-            if is_stop {
-                with_state_mut(self_val.0, |st| {
-                    st.done = true;
-                    Ok(())
-                })?;
-            }
-            Ok(Value::tuple(vec![opcode, arg, pos]))
+    class _Example {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            value: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "value", value.0)?;
+            Ok(Value::none())
         }
     }
 }
