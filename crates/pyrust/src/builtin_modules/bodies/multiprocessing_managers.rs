@@ -229,29 +229,30 @@ fn client_rpc_call(
     let cached_stream = CLIENT_RPC_CONNS.with(|c| c.borrow_mut().remove(&cache_key));
     let gil = Arc::clone(&interp.cold.gil_state);
 
-    let io_res: io::Result<(Option<TcpStream>, Option<Vec<u8>>)> = interp.release_gil_during(|| {
-        let should_abort = || gil.is_shutting_down() && current_thread_is_daemon_worker();
-        if let Some(mut stream) = cached_stream
-            && stream.write_all(&[op]).is_ok()
-            && write_rpc_frame(&mut stream, &req_bytes).is_ok()
-            && let Ok(Some(reply)) = read_rpc_frame(&mut stream, None, should_abort)
-        {
-            return Ok((Some(stream), Some(reply)));
-        }
+    let io_res: io::Result<(Option<TcpStream>, Option<Vec<u8>>)> =
+        interp.release_gil_during(|| {
+            let should_abort = || gil.is_shutting_down() && current_thread_is_daemon_worker();
+            if let Some(mut stream) = cached_stream
+                && stream.write_all(&[op]).is_ok()
+                && write_rpc_frame(&mut stream, &req_bytes).is_ok()
+                && let Ok(Some(reply)) = read_rpc_frame(&mut stream, None, should_abort)
+            {
+                return Ok((Some(stream), Some(reply)));
+            }
 
-        let mut stream = TcpStream::connect(&addr_owned)?;
-        let _ = stream.set_nodelay(true);
-        // Send authkey frame once on fresh connection, then op byte + request frame.
-        write_rpc_frame(&mut stream, &key_owned)?;
-        stream.write_all(&[op])?;
-        write_rpc_frame(&mut stream, &req_bytes)?;
-        let reply = read_rpc_frame(&mut stream, None, should_abort)?;
-        if reply.is_some() {
-            Ok((Some(stream), reply))
-        } else {
-            Ok((None, None))
-        }
-    });
+            let mut stream = TcpStream::connect(&addr_owned)?;
+            let _ = stream.set_nodelay(true);
+            // Send authkey frame once on fresh connection, then op byte + request frame.
+            write_rpc_frame(&mut stream, &key_owned)?;
+            stream.write_all(&[op])?;
+            write_rpc_frame(&mut stream, &req_bytes)?;
+            let reply = read_rpc_frame(&mut stream, None, should_abort)?;
+            if reply.is_some() {
+                Ok((Some(stream), reply))
+            } else {
+                Ok((None, None))
+            }
+        });
 
     let (ret_stream, reply_opt) = io_res.map_err(|e| PyError::from_io_error(&e, None))?;
     if let Some(s) = ret_stream {
@@ -699,7 +700,29 @@ pub(crate) fn post_load_init(
         Value::tuple(vec![xml_listener, xml_client]),
     )?;
 
-    let (server_cls, shm_server_cls, base_mgr_cls, sync_mgr_cls, shm_mgr_cls, vp, list_proxy, base_pool_proxy, dict_proxy, val_cls, arr_fn, ns_cls, event_p, acq_p, cond_p, bar_p, pool_p, val_p, arr_p, ns_p, iter_p) = {
+    let (
+        server_cls,
+        shm_server_cls,
+        base_mgr_cls,
+        sync_mgr_cls,
+        shm_mgr_cls,
+        vp,
+        list_proxy,
+        base_pool_proxy,
+        dict_proxy,
+        val_cls,
+        arr_fn,
+        ns_cls,
+        event_p,
+        acq_p,
+        cond_p,
+        bar_p,
+        pool_p,
+        val_p,
+        arr_p,
+        ns_p,
+        iter_p,
+    ) = {
         let m = module.borrow();
         (
             m.get_attr_value("Server"),
@@ -817,7 +840,9 @@ pub(crate) fn post_load_init(
     {
         let reg = Value::dict(PyDict::default());
         let q_mod = interp.load_module("queue").ok();
-        let q_cls = q_mod.as_ref().and_then(|m| interp.get_attr(m, "Queue").ok());
+        let q_cls = q_mod
+            .as_ref()
+            .and_then(|m| interp.get_attr(m, "Queue").ok());
         let th_mod = interp.load_module("threading").ok();
         let pool_mod = interp.load_module("multiprocessing.pool").ok();
         let pool_cls = pool_mod
@@ -827,7 +852,9 @@ pub(crate) fn post_load_init(
 
         let add_entry = |tid: &str, callable: Option<Value>, ptype: Option<Value>| {
             let c_val = callable.unwrap_or_else(Value::none);
-            let p_val = ptype.or_else(|| auto_proxy.clone()).unwrap_or_else(Value::none);
+            let p_val = ptype
+                .or_else(|| auto_proxy.clone())
+                .unwrap_or_else(Value::none);
             let _ = reg.dict_insert(
                 PyKey::str_from(tid),
                 Value::tuple(vec![c_val, Value::none(), Value::none(), p_val]),
@@ -860,7 +887,10 @@ pub(crate) fn post_load_init(
         add_entry("Namespace", ns_cls, ns_p);
         add_entry("Iterator", None, iter_p);
         add_entry("AsyncResult", None, auto_proxy.clone());
-        sm_rc.borrow_mut().attrs.insert("_registry".to_string(), reg);
+        sm_rc
+            .borrow_mut()
+            .attrs
+            .insert("_registry".to_string(), reg);
     }
 
     Ok(())

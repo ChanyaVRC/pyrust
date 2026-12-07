@@ -39,9 +39,9 @@ struct ListenerState {
 }
 
 fn extract_connection_core(interp: &mut Interpreter, val: &Value) -> Result<Arc<ConnectionCore>> {
-    if let Ok(core) = with_native_state::<ConnectionState, _>(val, "Connection", |st| {
-        Ok(Arc::clone(&st.core))
-    }) {
+    if let Ok(core) =
+        with_native_state::<ConnectionState, _>(val, "Connection", |st| Ok(Arc::clone(&st.core)))
+    {
         return Ok(core);
     }
     if let Ok(inner) = interp.get_attr(val, "_conn") {
@@ -49,10 +49,7 @@ fn extract_connection_core(interp: &mut Interpreter, val: &Value) -> Result<Arc<
             Ok(Arc::clone(&st.core))
         });
     }
-    Err(PyError::named(
-        "TypeError",
-        "expected a Connection object",
-    ))
+    Err(PyError::named("TypeError", "expected a Connection object"))
 }
 
 fn wrap_connection(interp: &mut Interpreter, core: Arc<ConnectionCore>) -> Result<Value> {

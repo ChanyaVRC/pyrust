@@ -299,7 +299,7 @@ if __name__ == "__main__":
         try:
             child_code = f"import os; os.write({w_fd}, b'passfd_ok')"
             pid = mu.spawnv_passfds(
-                sys.executable,
+                os.fsencode(sys.executable),
                 [sys.executable, "-c", child_code],
                 [w_fd],
             )

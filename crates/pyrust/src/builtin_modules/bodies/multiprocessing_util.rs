@@ -36,8 +36,7 @@ fn extract_c_bytes(interp: &mut Interpreter, val: &Value) -> Result<std::ffi::CS
             }
         }
     };
-    std::ffi::CString::new(raw)
-        .map_err(|_| PyError::named("ValueError", "embedded null byte"))
+    std::ffi::CString::new(raw).map_err(|_| PyError::named("ValueError", "embedded null byte"))
 }
 
 #[cfg(unix)]
@@ -198,10 +197,7 @@ fn spawnv_passfds_unix(
 
     if let Some(errno) = exec_err {
         let err = std::io::Error::from_raw_os_error(errno);
-        return Err(PyError::from_io_error(
-            &err,
-            path.as_str(),
-        ));
+        return Err(PyError::from_io_error(&err, path.as_str()));
     }
 
     Ok(pid as i64)

@@ -71,10 +71,10 @@ pub(crate) fn post_load_init(
         if let ValueKind::PyClass(base_rc) = pickler.kind() {
             crate::builtin_modules::macros::link_class_bases(fp_rc, vec![Rc::clone(base_rc)]);
         }
-        fp_rc
-            .borrow_mut()
-            .attrs
-            .insert("_extra_reducers".to_string(), Value::dict(PyDict::default()));
+        fp_rc.borrow_mut().attrs.insert(
+            "_extra_reducers".to_string(),
+            Value::dict(PyDict::default()),
+        );
     }
 
     // Populate AbstractReducer with ABCMeta metaclass and exact CPython 3.12.3
