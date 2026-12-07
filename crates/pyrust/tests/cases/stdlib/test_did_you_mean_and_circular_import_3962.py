@@ -92,15 +92,28 @@ for label, fn in [("local", _name_local), ("self_attr", sample.compute)]:
 
 
 # 5. ImportError suggestions and attributes (`name`, `path`, `name_from`)
+_MATH_FILE = getattr(math, "__file__", None)
+
+
+def _normalize_loc(text, tmpdir=None):
+    if _MATH_FILE:
+        text = text.replace(_MATH_FILE, "unknown location")
+    if tmpdir:
+        text = text.replace(tmpdir, "<TMP>").replace("\\", "/")
+    return text
+
+
 def show_imp(label, code, tmpdir=None):
     try:
         exec(code, {})
     except ImportError as e:
-        msg = traceback.format_exception_only(type(e), e)[0].strip()
+        msg = _normalize_loc(traceback.format_exception_only(type(e), e)[0].strip(), tmpdir)
         path = e.path
-        if tmpdir and isinstance(path, str):
+        if e.name == "math":
+            assert path == _MATH_FILE, (path, _MATH_FILE)
+            path = "<MATH_PATH>"
+        elif tmpdir and isinstance(path, str):
             path = path.replace(tmpdir, "<TMP>").replace("\\", "/")
-            msg = msg.replace(tmpdir, "<TMP>").replace("\\", "/")
         print(
             f"IMP {label}:",
             type(e).__name__,
@@ -124,7 +137,7 @@ def run_cli(code, tmpdir):
         capture_output=True,
         text=True,
     )
-    stderr = proc.stderr.strip().replace(tmpdir, "<TMP>").replace("\\", "/")
+    stderr = _normalize_loc(proc.stderr.strip(), tmpdir)
     lines = stderr.splitlines()
     return proc.returncode, lines[-1] if lines else "", stderr
 
