@@ -2,90 +2,59 @@
 
 use std::rc::Rc;
 
-use pyrust_core::{PyError, Result, Value, ValueKind};
+use pyrust_core::{BuiltinState, PyError, Result, Value, ValueKind};
 
 use super::format::{NativeFormat, pack_element, unpack_element};
 use super::{BufferBacking, MEMORYVIEW_OPS, MemoryViewState, is_memoryview_ops, released_error};
 
-fn normalize_dim_index(key: &Value, dim_len: usize) -> Result<usize> {
-    let raw: i64 = match key.kind() {
-        ValueKind::Int(n) => n,
-        ValueKind::Bool(b) => i64::from(b),
-        ValueKind::BigInt(_) => {
-            return Err(PyError::named(
-                "IndexError",
-                "cannot fit 'int' into an index-sized integer".to_string(),
-            ));
-        }
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "memoryview: invalid slice key (got {})",
-                    pyrust_core::builtin_type_name(key)
-                ),
-            ));
-        }
-    };
-    let resolved = if raw < 0 {
+#[inline]
+fn is_index_key(key: &Value) -> bool {
+    matches!(
+        key.kind(),
+        ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
+    )
+}
+
+fn value_to_i64_index(key: &Value) -> Result<i64> {
+    match key.kind() {
+        ValueKind::Int(n) => Ok(n),
+        ValueKind::Bool(b) => Ok(i64::from(b)),
+        ValueKind::BigInt(_) => Err(PyError::named(
+            "IndexError",
+            "cannot fit 'int' into an index-sized integer".to_string(),
+        )),
+        _ => Err(PyError::named(
+            "TypeError",
+            "memoryview: invalid slice key".to_string(),
+        )),
+    }
+}
+
+fn normalize_raw_index(raw: i64, dim_len: usize, dim_1based: usize) -> Result<usize> {
+    if raw < 0 {
         let from_end = raw.unsigned_abs();
         if from_end > dim_len as u64 {
             return Err(PyError::named(
                 "IndexError",
-                "index out of bounds on dimension 1".to_string(),
+                format!("index out of bounds on dimension {dim_1based}"),
             ));
         }
-        dim_len - from_end as usize
+        Ok(dim_len - from_end as usize)
     } else {
         let u = raw as u64;
         if u >= dim_len as u64 {
             return Err(PyError::named(
                 "IndexError",
-                "index out of bounds on dimension 1".to_string(),
+                format!("index out of bounds on dimension {dim_1based}"),
             ));
         }
-        u as usize
-    };
-    Ok(resolved)
+        Ok(u as usize)
+    }
 }
 
 fn normalize_nd_index(key: &Value, dim_len: usize, dim_1based: usize) -> Result<usize> {
-    let raw: i64 = match key.kind() {
-        ValueKind::Int(n) => n,
-        ValueKind::Bool(b) => i64::from(b),
-        ValueKind::BigInt(_) => {
-            return Err(PyError::named(
-                "IndexError",
-                "cannot fit 'int' into an index-sized integer".to_string(),
-            ));
-        }
-        _ => {
-            return Err(PyError::named(
-                "TypeError",
-                "memoryview: invalid slice key".to_string(),
-            ));
-        }
-    };
-    let resolved = if raw < 0 {
-        let from_end = raw.unsigned_abs();
-        if from_end > dim_len as u64 {
-            return Err(PyError::named(
-                "IndexError",
-                format!("index out of bounds on dimension {dim_1based}"),
-            ));
-        }
-        dim_len - from_end as usize
-    } else {
-        let u = raw as u64;
-        if u >= dim_len as u64 {
-            return Err(PyError::named(
-                "IndexError",
-                format!("index out of bounds on dimension {dim_1based}"),
-            ));
-        }
-        u as usize
-    };
-    Ok(resolved)
+    let raw = value_to_i64_index(key)?;
+    normalize_raw_index(raw, dim_len, dim_1based)
 }
 
 fn slice_count(start: i64, stop: i64, step: i64) -> usize {
@@ -105,30 +74,36 @@ fn slice_count(start: i64, stop: i64, step: i64) -> usize {
     count.max(0) as usize
 }
 
-pub(super) fn get_item(mv: &MemoryViewState, key: &Value) -> Result<Value> {
+pub(super) fn get_item(state: &BuiltinState, mv: &MemoryViewState, key: &Value) -> Result<Value> {
     if mv.released {
         return Err(released_error());
     }
     let ndim = mv.shape.len();
-    // Slice subscript
+
+    // 0-dimensional memoryview: only `mv[()]` (scalar) and `mv[...]` (self) are valid.
+    if ndim == 0 {
+        if matches!(key.kind(), ValueKind::Tuple(items) if items.is_empty()) {
+            return mv.read_element_at(mv.offset);
+        }
+        if matches!(key.kind(), ValueKind::Ellipsis) {
+            return Ok(Value::builtin_object_shared(
+                MEMORYVIEW_OPS,
+                Rc::clone(state),
+            ));
+        }
+        return Err(PyError::named(
+            "TypeError",
+            "invalid indexing of 0-dim memory".to_string(),
+        ));
+    }
+
+    // Slice subscript on dimension 0 (works for any ndim >= 1, matching CPython 3.12.3).
     if let ValueKind::BuiltinObject {
         ops,
         state: slice_state,
     } = key.kind()
         && crate::slice::is_slice_ops(ops)
     {
-        if ndim == 0 {
-            return Err(PyError::named(
-                "TypeError",
-                "invalid indexing of 0-dim memory".to_string(),
-            ));
-        }
-        if ndim > 1 {
-            return Err(PyError::named(
-                "NotImplementedError",
-                "multi-dimensional sub-views are not implemented".to_string(),
-            ));
-        }
         let sb = slice_state.borrow();
         let sl = sb
             .downcast_ref::<crate::slice::SliceState>()
@@ -143,68 +118,73 @@ pub(super) fn get_item(mv: &MemoryViewState, key: &Value) -> Result<Value> {
         } else {
             mv.offset + (start as isize) * mv.strides[0]
         };
-        let new_stride = mv.strides[0] * (step as isize);
+        let mut new_shape = mv.shape.clone();
+        new_shape[0] = new_len;
+        let mut new_strides = mv.strides.clone();
+        new_strides[0] = mv.strides[0].wrapping_mul(step as isize);
         let derived = mv.derive_view(super::ViewLayout {
             readonly: mv.readonly,
             format: mv.format.clone(),
             parsed_format: mv.parsed_format,
             itemsize: mv.itemsize,
             offset: new_offset,
-            shape: vec![new_len],
-            strides: vec![new_stride],
+            shape: new_shape,
+            strides: new_strides,
         });
         return Ok(Value::builtin_object(MEMORYVIEW_OPS, Box::new(derived)));
     }
 
-    // Tuple subscript (supports 0D `mv[()]`, 1D `mv[(i,)]`, ND `mv[i, j, ...]`)
+    // Tuple subscript (1D `mv[(i,)]`, ND `mv[i, j, ...]`)
     if let ValueKind::Tuple(items) = key.kind() {
-        if items.len() == ndim {
-            let mut byte_off = mv.offset;
-            for (d, (idx_val, (&dim_len, &stride))) in items
-                .iter()
-                .zip(mv.shape.iter().zip(mv.strides.iter()))
-                .enumerate()
-            {
-                let idx = normalize_nd_index(idx_val, dim_len, d + 1)?;
-                byte_off += (idx as isize) * stride;
-            }
-            return mv.read_element_at(byte_off);
+        if !items.is_empty() && items.iter().all(crate::slice::is_slice) {
+            return Err(PyError::named(
+                "NotImplementedError",
+                "multi-dimensional slicing is not implemented".to_string(),
+            ));
         }
-        if ndim == 0 {
+        if !items.iter().all(is_index_key) {
             return Err(PyError::named(
                 "TypeError",
-                "invalid indexing of 0-dim memory".to_string(),
+                "memoryview: invalid slice key".to_string(),
             ));
         }
         if items.len() < ndim {
             return Err(PyError::named(
                 "NotImplementedError",
-                "multi-dimensional sub-views are not implemented".to_string(),
+                "sub-views are not implemented".to_string(),
             ));
         }
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "cannot index {ndim}-dimension view with {}-element tuple",
-                items.len()
-            ),
-        ));
+        if items.len() > ndim {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "cannot index {ndim}-dimension view with {}-element tuple",
+                    items.len()
+                ),
+            ));
+        }
+        let mut byte_off = mv.offset;
+        for (d, (idx_val, (&dim_len, &stride))) in items
+            .iter()
+            .zip(mv.shape.iter().zip(mv.strides.iter()))
+            .enumerate()
+        {
+            let idx = normalize_nd_index(idx_val, dim_len, d + 1)?;
+            byte_off += (idx as isize) * stride;
+        }
+        return mv.read_element_at(byte_off);
     }
 
-    // Scalar integer subscript
-    if ndim == 0 {
-        return Err(PyError::named(
-            "TypeError",
-            "invalid indexing of 0-dim memory".to_string(),
-        ));
-    }
+    // Scalar integer subscript: validate key type and index-size fit before ndim > 1 check
+    // (matches CPython 3.12.3 `memory_subscr` error precedence).
+    let raw = value_to_i64_index(key)?;
     if ndim > 1 {
         return Err(PyError::named(
             "NotImplementedError",
             "multi-dimensional sub-views are not implemented".to_string(),
         ));
     }
-    let idx = normalize_dim_index(key, mv.shape[0])?;
+    let idx = normalize_raw_index(raw, mv.shape[0], 1)?;
     let byte_off = mv.offset + (idx as isize) * mv.strides[0];
     mv.read_element_at(byte_off)
 }
@@ -275,6 +255,20 @@ pub(super) fn set_item(mv: &MemoryViewState, key: &Value, value: Value) -> Resul
     }
     let ndim = mv.shape.len();
 
+    // 0-dimensional assignment: only `mv[()] = v` and `mv[...] = v` are valid.
+    if ndim == 0 {
+        if matches!(key.kind(), ValueKind::Tuple(items) if items.is_empty())
+            || matches!(key.kind(), ValueKind::Ellipsis)
+        {
+            let packed = pack_element(mv.parsed_format, &mv.format, &value)?;
+            return mv.write_bytes_at(mv.offset, &packed);
+        }
+        return Err(PyError::named(
+            "TypeError",
+            "invalid indexing of 0-dim memory".to_string(),
+        ));
+    }
+
     // Slice assignment: `mv[a:b:step] = rhs`
     if let ValueKind::BuiltinObject {
         ops,
@@ -282,16 +276,10 @@ pub(super) fn set_item(mv: &MemoryViewState, key: &Value, value: Value) -> Resul
     } = key.kind()
         && crate::slice::is_slice_ops(ops)
     {
-        if ndim == 0 {
-            return Err(PyError::named(
-                "TypeError",
-                "invalid indexing of 0-dim memory".to_string(),
-            ));
-        }
         if ndim > 1 {
             return Err(PyError::named(
                 "NotImplementedError",
-                "multi-dimensional sub-views are not implemented".to_string(),
+                "memoryview slice assignments are currently restricted to ndim = 1".to_string(),
             ));
         }
         let sb = slice_state.borrow();
@@ -318,61 +306,67 @@ pub(super) fn set_item(mv: &MemoryViewState, key: &Value, value: Value) -> Resul
             return Ok(());
         }
         let first_offset = mv.offset + (start as isize) * mv.strides[0];
-        let elem_stride = mv.strides[0] * (step as isize);
+        let elem_stride = mv.strides[0].wrapping_mul(step as isize);
         mv.write_1d_strided(first_offset, elem_stride, target_len, &rhs.bytes)?;
         return Ok(());
     }
 
-    // Tuple assignment: `mv[()] = v` or `mv[i, j] = v`
+    // Tuple assignment: `mv[(i,)] = v` or `mv[i, j] = v`
     if let ValueKind::Tuple(items) = key.kind() {
-        if items.len() == ndim {
-            let mut byte_off = mv.offset;
-            for (d, (idx_val, (&dim_len, &stride))) in items
-                .iter()
-                .zip(mv.shape.iter().zip(mv.strides.iter()))
-                .enumerate()
-            {
-                let idx = normalize_nd_index(idx_val, dim_len, d + 1)?;
-                byte_off += (idx as isize) * stride;
-            }
-            let packed = pack_element(mv.parsed_format, &mv.format, &value)?;
-            return mv.write_bytes_at(byte_off, &packed);
+        if !items.is_empty() && items.iter().all(crate::slice::is_slice) {
+            return Err(PyError::named(
+                "NotImplementedError",
+                "memoryview slice assignments are currently restricted to ndim = 1".to_string(),
+            ));
         }
-        if ndim == 0 {
+        if !items.iter().all(is_index_key) {
             return Err(PyError::named(
                 "TypeError",
-                "invalid indexing of 0-dim memory".to_string(),
+                "memoryview: invalid slice key".to_string(),
             ));
         }
         if items.len() < ndim {
             return Err(PyError::named(
                 "NotImplementedError",
-                "multi-dimensional sub-views are not implemented".to_string(),
+                "sub-views are not implemented".to_string(),
             ));
         }
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "cannot index {ndim}-dimension view with {}-element tuple",
-                items.len()
-            ),
-        ));
+        if items.len() > ndim {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "cannot index {ndim}-dimension view with {}-element tuple",
+                    items.len()
+                ),
+            ));
+        }
+        let mut byte_off = mv.offset;
+        for (d, (idx_val, (&dim_len, &stride))) in items
+            .iter()
+            .zip(mv.shape.iter().zip(mv.strides.iter()))
+            .enumerate()
+        {
+            let idx = normalize_nd_index(idx_val, dim_len, d + 1)?;
+            byte_off += (idx as isize) * stride;
+        }
+        let packed = pack_element(mv.parsed_format, &mv.format, &value)?;
+        return mv.write_bytes_at(byte_off, &packed);
     }
 
     // Scalar integer assignment
-    if ndim == 0 {
+    if !is_index_key(key) {
         return Err(PyError::named(
             "TypeError",
-            "invalid indexing of 0-dim memory".to_string(),
+            "memoryview: invalid slice key".to_string(),
         ));
     }
     if ndim > 1 {
         return Err(PyError::named(
             "NotImplementedError",
-            "multi-dimensional sub-views are not implemented".to_string(),
+            "sub-views are not implemented".to_string(),
         ));
     }
-    let idx = normalize_dim_index(key, mv.shape[0])?;
+    let idx = normalize_nd_index(key, mv.shape[0], 1)?;
     let byte_off = mv.offset + (idx as isize) * mv.strides[0];
     let packed = pack_element(mv.parsed_format, &mv.format, &value)?;
     mv.write_bytes_at(byte_off, &packed)
@@ -420,12 +414,16 @@ pub(super) fn eq_memoryviews(a: &MemoryViewState, b: &MemoryViewState) -> bool {
     if a.released || b.released {
         return false;
     }
-    if a.shape != b.shape {
+    if a.shape.len() != b.shape.len() {
         return false;
     }
     let total_elems: usize = a.shape.iter().product();
-    if total_elems == 0 {
+    let b_total_elems: usize = b.shape.iter().product();
+    if total_elems == 0 && b_total_elems == 0 {
         return true;
+    }
+    if a.shape != b.shape {
+        return false;
     }
     // Fast path: both are contiguous unsigned bytes ('B')
     if a.parsed_format.is_unsigned_byte()

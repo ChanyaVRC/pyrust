@@ -239,15 +239,47 @@ pub(super) fn call_cast(
     let dest_fmt = NativeFormat::parse_for_cast(fmt_str)?;
     let dest_itemsize = dest_fmt.itemsize();
 
-    // CPython 3.12: multi-dimensional cast requires either source or dest to be byte format
-    // unless reshaping from/to 1D byte view.
+    // CPython 3.12: casting zero-sized views is only allowed for 1D views without an explicit shape.
     let nbytes = mv.nbytes();
-    if shape_val.is_some() && (mv.shape.contains(&0) || mv.strides.contains(&0)) {
+    if (shape_val.is_some() || mv.shape.len() > 1)
+        && (mv.shape.contains(&0) || mv.strides.contains(&0))
+    {
         return Err(PyError::named(
             "TypeError",
             "memoryview: cannot cast view with zeros in shape or strides".to_string(),
         ));
     }
+
+    // Validate shape container & 1D -> ND / ND -> 1D restriction before format/size checks
+    // (matches CPython 3.12.3 `memory_cast` error precedence).
+    let parsed_dims: Option<Vec<Value>> = if let Some(sv) = shape_val {
+        let dims: Vec<Value> = match sv.kind() {
+            ValueKind::Tuple(t) => t.to_vec(),
+            ValueKind::List(l) => l.to_vec(),
+            _ => {
+                return Err(PyError::named(
+                    "TypeError",
+                    "shape must be a list or a tuple".to_string(),
+                ));
+            }
+        };
+        if dims.len() > 64 {
+            return Err(PyError::named(
+                "ValueError",
+                "memoryview: number of dimensions must not exceed 64".to_string(),
+            ));
+        }
+        if mv.shape.len() != 1 && dims.len() != 1 {
+            return Err(PyError::named(
+                "TypeError",
+                "memoryview: cast must be 1D -> ND or ND -> 1D".to_string(),
+            ));
+        }
+        Some(dims)
+    } else {
+        None
+    };
+
     if !mv.parsed_format.is_byte_format() && !dest_fmt.is_byte_format() {
         return Err(PyError::named(
             "TypeError",
@@ -261,23 +293,7 @@ pub(super) fn call_cast(
         ));
     }
 
-    let (new_shape, new_strides) = if let Some(sv) = shape_val {
-        let dims: Vec<Value> = match sv.kind() {
-            ValueKind::Tuple(t) => t.to_vec(),
-            ValueKind::List(l) => l.to_vec(),
-            _ => {
-                return Err(PyError::named(
-                    "TypeError",
-                    "shape must be a list or a tuple of ints".to_string(),
-                ));
-            }
-        };
-        if dims.len() > 64 {
-            return Err(PyError::named(
-                "ValueError",
-                "memoryview: number of dimensions must not exceed 64".to_string(),
-            ));
-        }
+    let (new_shape, new_strides) = if let Some(dims) = parsed_dims {
         let mut parsed_shape = Vec::with_capacity(dims.len());
         let mut product: usize = 1;
         for d in &dims {
