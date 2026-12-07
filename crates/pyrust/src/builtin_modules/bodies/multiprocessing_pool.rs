@@ -1440,6 +1440,22 @@ pyrust_module! {
 
     #[native_state(ProcessPoolState)]
     class Pool {
+        constants {
+            "_wrap_exception" => Value::bool_(true),
+        }
+
+        #[staticmethod]
+        #[py_name = "Process"]
+        fn process_factory(
+            #[positional_only] ctx: PyValueRef<'_>,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwds: indexmap::IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let proc_cls = _interp.get_attr(ctx.0, "Process")?;
+            let kw: Vec<(String, Value)> = kwds.into_iter().collect();
+            call_pos_kw(_interp, proc_cls, args, &kw)
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] processes: OptValueRef<'_>,
@@ -1827,6 +1843,23 @@ pyrust_module! {
 
     #[native_state(ThreadPoolState)]
     class ThreadPool {
+        constants {
+            "_wrap_exception" => Value::bool_(false),
+        }
+
+        #[staticmethod]
+        #[py_name = "Process"]
+        fn process_factory(
+            #[positional_only] _ctx: PyValueRef<'_>,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwds: indexmap::IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let dummy = _interp.load_module("multiprocessing.dummy")?;
+            let proc_cls = _interp.get_attr(&dummy, "Process")?;
+            let kw: Vec<(String, Value)> = kwds.into_iter().collect();
+            call_pos_kw(_interp, proc_cls, args, &kw)
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] processes: OptValueRef<'_>,

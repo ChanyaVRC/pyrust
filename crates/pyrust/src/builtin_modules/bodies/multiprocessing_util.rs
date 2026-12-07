@@ -10,10 +10,202 @@ use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::mp_rt::{MP_STATE, call_pos, call_pos_kw, random_hex};
-use crate::error::Result;
+use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyIndex, PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyModule, Value};
+
+#[cfg(unix)]
+fn extract_c_bytes(interp: &mut Interpreter, val: &Value) -> Result<std::ffi::CString> {
+    let raw: Vec<u8> = match val.kind() {
+        crate::value::ValueKind::Str(s) => s.as_bytes().to_vec(),
+        crate::value::ValueKind::Bytes(b) => b.as_slice().to_vec(),
+        _ => {
+            let os_mod = interp.load_module("os")?;
+            let fspath = interp.get_attr(&os_mod, "fspath")?;
+            let p = call_pos(interp, fspath, std::slice::from_ref(val))?;
+            match p.kind() {
+                crate::value::ValueKind::Str(s) => s.as_bytes().to_vec(),
+                crate::value::ValueKind::Bytes(b) => b.as_slice().to_vec(),
+                _ => {
+                    return Err(PyError::named(
+                        "TypeError",
+                        "expected str, bytes or os.PathLike object",
+                    ));
+                }
+            }
+        }
+    };
+    std::ffi::CString::new(raw)
+        .map_err(|_| PyError::named("ValueError", "embedded null byte"))
+}
+
+#[cfg(unix)]
+fn collect_open_fds_to_close(passfds: &[libc::c_int]) -> Vec<libc::c_int> {
+    let mut to_close = Vec::new();
+    let fd_dirs = ["/proc/self/fd", "/dev/fd"];
+    for dir in fd_dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Ok(fd) = name.parse::<libc::c_int>()
+                    && fd >= 3
+                    && !passfds.contains(&fd)
+                {
+                    to_close.push(fd);
+                }
+            }
+            return to_close;
+        }
+    }
+    for fd in 3..1024 {
+        if !passfds.contains(&fd) {
+            to_close.push(fd);
+        }
+    }
+    to_close
+}
+
+#[cfg(unix)]
+fn spawnv_passfds_unix(
+    interp: &mut Interpreter,
+    path: &Value,
+    args: &Value,
+    passfds: &Value,
+) -> Result<i64> {
+    use std::io::Write as _;
+
+    let path_c = extract_c_bytes(interp, path)?;
+    let arg_vals = interp.collect_iterable(args)?;
+    if arg_vals.is_empty() {
+        return Err(PyError::named("ValueError", "args must not be empty"));
+    }
+    let mut arg_cstrings = Vec::with_capacity(arg_vals.len());
+    for v in &arg_vals {
+        arg_cstrings.push(extract_c_bytes(interp, v)?);
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = arg_cstrings.iter().map(|c| c.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let fd_vals = interp.collect_iterable(passfds)?;
+    let mut keep_fds = Vec::with_capacity(fd_vals.len());
+    for v in fd_vals {
+        let fd_i64 = v
+            .as_int()
+            .ok_or_else(|| PyError::named("TypeError", "passfds must contain integers"))?;
+        if fd_i64 < 0 || fd_i64 > i32::MAX as i64 {
+            return Err(PyError::named("ValueError", "bad fd value in passfds"));
+        }
+        keep_fds.push(fd_i64 as libc::c_int);
+    }
+    keep_fds.sort_unstable();
+    keep_fds.dedup();
+
+    let fds_to_close = collect_open_fds_to_close(&keep_fds);
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    let mut err_pipe = [0 as libc::c_int; 2];
+    // SAFETY: creating a POSIX pipe for exec error reporting.
+    if unsafe { libc::pipe(err_pipe.as_mut_ptr()) } < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(PyError::from_io_error(&err, None));
+    }
+    let (err_read, err_write) = (err_pipe[0], err_pipe[1]);
+    // SAFETY: mark both ends of err_pipe close-on-exec so execv closes err_write on success.
+    unsafe {
+        for fd in [err_read, err_write] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+
+    // SAFETY: child only calls async-signal-safe syscalls before execv/_exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(err_read);
+            libc::close(err_write);
+        }
+        return Err(PyError::from_io_error(&err, None));
+    }
+
+    if pid == 0 {
+        unsafe {
+            libc::close(err_read);
+            for &fd in &fds_to_close {
+                if fd != err_write {
+                    libc::close(fd);
+                }
+            }
+            for &fd in &keep_fds {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+            }
+            libc::execv(path_c.as_ptr(), argv_ptrs.as_ptr());
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOENT);
+            let bytes = errno.to_ne_bytes();
+            let _ = libc::write(
+                err_write,
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+            );
+            libc::close(err_write);
+            libc::_exit(127);
+        }
+    }
+
+    // Parent: close write end and wait for either EOF (exec succeeded) or 4-byte errno.
+    let exec_err: Option<i32> = interp.release_gil_during(|| unsafe {
+        libc::close(err_write);
+        let mut buf = [0u8; 4];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = libc::read(
+                err_read,
+                buf[got..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - got,
+            );
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        libc::close(err_read);
+        if got == 4 {
+            let mut status: libc::c_int = 0;
+            let _ = libc::waitpid(pid, &mut status, 0);
+            Some(i32::from_ne_bytes(buf))
+        } else {
+            None
+        }
+    });
+
+    if let Some(errno) = exec_err {
+        let err = std::io::Error::from_raw_os_error(errno);
+        return Err(PyError::from_io_error(
+            &err,
+            path.as_str(),
+        ));
+    }
+
+    Ok(pid as i64)
+}
 
 const NOTSET: i64 = 0;
 const SUBDEBUG: i64 = 5;
@@ -167,6 +359,26 @@ pyrust_module! {
 
     fn close_fds(#[varargs] _fds: &[Value]) -> Result<Value> {
         Ok(Value::none())
+    }
+
+    fn spawnv_passfds(
+        path: PyValueRef<'_>,
+        args: PyValueRef<'_>,
+        passfds: PyValueRef<'_>,
+    ) -> Result<Value> {
+        #[cfg(unix)]
+        {
+            let pid = spawnv_passfds_unix(_interp, path.0, args.0, passfds.0)?;
+            Ok(Value::int(pid))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, args, passfds);
+            Err(PyError::named(
+                "ModuleNotFoundError",
+                "No module named '_posixsubprocess'",
+            ))
+        }
     }
 
     #[native_state(FinalizeState)]
