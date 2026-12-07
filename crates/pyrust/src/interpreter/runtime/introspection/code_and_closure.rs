@@ -173,7 +173,10 @@ pub(crate) fn lookup_pyrust_co_code(
             } else if meta.is_some() && tmpl.is_none() {
                 score += 4;
             }
-            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
                 best = Some((
                     score,
                     ResolvedPyRustCode {

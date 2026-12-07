@@ -1537,16 +1537,17 @@ impl Interpreter {
             return Ok(None);
         };
         pyrust_core::set_current_vm_line(cur_line);
-        let prev_ctx = self.cold.active_trace_context.replace(
-            crate::interpreter::ActiveTraceContext {
-                frame: frame.clone(),
-                event: crate::interpreter::ActiveTraceEvent::Line,
-                view_index,
-                code_ptr: code,
-                current_pc: actual_pc,
-                jump: None,
-            },
-        );
+        let prev_ctx =
+            self.cold
+                .active_trace_context
+                .replace(crate::interpreter::ActiveTraceContext {
+                    frame: frame.clone(),
+                    event: crate::interpreter::ActiveTraceEvent::Line,
+                    view_index,
+                    code_ptr: code,
+                    current_pc: actual_pc,
+                    jump: None,
+                });
         let call_res =
             self.invoke_hook_callback(local_trace, frame.clone(), "line", Value::none(), true);
         let finished_ctx = std::mem::replace(&mut self.cold.active_trace_context, prev_ctx);
@@ -1677,16 +1678,17 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0
             && let Some((frame, local_trace)) = self.active_frame_local_trace(view_index)
         {
-            let prev_ctx = self.cold.active_trace_context.replace(
-                crate::interpreter::ActiveTraceContext {
-                    frame: frame.clone(),
-                    event: crate::interpreter::ActiveTraceEvent::Return,
-                    view_index,
-                    code_ptr: code,
-                    current_pc: 0,
-                    jump: None,
-                },
-            );
+            let prev_ctx =
+                self.cold
+                    .active_trace_context
+                    .replace(crate::interpreter::ActiveTraceContext {
+                        frame: frame.clone(),
+                        event: crate::interpreter::ActiveTraceEvent::Return,
+                        view_index,
+                        code_ptr: code,
+                        current_pc: 0,
+                        jump: None,
+                    });
             let call_res =
                 self.invoke_hook_callback(local_trace, frame.clone(), "return", arg.clone(), true);
             self.cold.active_trace_context = prev_ctx;
@@ -1722,16 +1724,17 @@ impl Interpreter {
         else {
             return Ok(());
         };
-        let prev_ctx = self.cold.active_trace_context.replace(
-            crate::interpreter::ActiveTraceContext {
-                frame: frame.clone(),
-                event: crate::interpreter::ActiveTraceEvent::Exception,
-                view_index,
-                code_ptr: std::ptr::null(),
-                current_pc: 0,
-                jump: None,
-            },
-        );
+        let prev_ctx =
+            self.cold
+                .active_trace_context
+                .replace(crate::interpreter::ActiveTraceContext {
+                    frame: frame.clone(),
+                    event: crate::interpreter::ActiveTraceEvent::Exception,
+                    view_index,
+                    code_ptr: std::ptr::null(),
+                    current_pc: 0,
+                    jump: None,
+                });
         let call_res =
             self.invoke_hook_callback(local_trace, frame.clone(), "exception", exc_tuple, true);
         self.cold.active_trace_context = prev_ctx;
@@ -1829,7 +1832,8 @@ impl Interpreter {
                             prev.clear_iter_slots.push(slot);
                         }
                     }
-                    prev.end_except_pops = prev.end_except_pops.saturating_add(jump.end_except_pops);
+                    prev.end_except_pops =
+                        prev.end_except_pops.saturating_add(jump.end_except_pops);
                     prev.exc_ctx_pops = prev.exc_ctx_pops.saturating_add(jump.exc_ctx_pops);
                 }
                 None => {
@@ -1918,7 +1922,10 @@ impl Interpreter {
 }
 
 /// Normal-flow outgoing CFG edges of `insns[pc]` (excludes exception edges).
-fn trace_jump_normal_successors(insns: &[crate::bytecode::Insn], pc: usize) -> smallvec::SmallVec<[usize; 2]> {
+fn trace_jump_normal_successors(
+    insns: &[crate::bytecode::Insn],
+    pc: usize,
+) -> smallvec::SmallVec<[usize; 2]> {
     use crate::bytecode::Insn;
     let n = insns.len();
     let mut out = smallvec::SmallVec::new();
@@ -2259,11 +2266,7 @@ fn analyze_trace_jump(
             if !is_with_handler {
                 continue;
             }
-            if let Some(first) = code
-                .exc_table
-                .iter()
-                .position(|&entry| entry as usize == h)
-            {
+            if let Some(first) = code.exc_table.iter().position(|&entry| entry as usize == h) {
                 let in_with = |pc: usize| pc >= first && pc < h;
                 if in_with(target_pc) && !in_with(current_pc) {
                     return Err(pyrust_core::value_err!("incompatible stacks"));

@@ -752,7 +752,10 @@ impl Interpreter {
                         } => (function, cache_probe),
                     };
                     if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
-                        && vm_tramp_arity_may_fit(function.trampoline_arity.get(), (*argc as usize) + 1)
+                        && vm_tramp_arity_may_fit(
+                            function.trampoline_arity.get(),
+                            (*argc as usize) + 1,
+                        )
                     {
                         let f = Rc::clone(function);
                         let recv = Value::py_instance(Rc::clone(receiver));

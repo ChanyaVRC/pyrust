@@ -2116,7 +2116,8 @@ def wide_rec(n):
                 panic!("wide_rec must be a UserFunction");
             };
             assert_eq!(
-                f.trampoline_arity.get(), 1,
+                f.trampoline_arity.get(),
+                1,
                 "wide_rec must be trampoline-eligible"
             );
             f.precompiled_code
