@@ -337,6 +337,20 @@ fn validate_unix_signal(signum: i64) -> Result<i32> {
     Ok(sig)
 }
 
+/// Enable `faulthandler` at CLI startup for `-X faulthandler` / `PYTHONFAULTHANDLER`.
+pub(crate) fn enable_default(interp: &mut Interpreter) {
+    let stored_file = interp
+        .load_module("sys")
+        .ok()
+        .and_then(|sys_mod| interp.get_attr(&sys_mod, "stderr").ok())
+        .filter(|v| !v.is_none())
+        .or_else(|| Some(Value::int(2)));
+    let mut st = interp.features().faulthandler_mut();
+    st.enabled = true;
+    st.all_threads = true;
+    st.enabled_file = stored_file;
+}
+
 pyrust_module! {
     fn enable(
         #[default(OptionalArg::Omitted)] file: OptValueRef<'_>,

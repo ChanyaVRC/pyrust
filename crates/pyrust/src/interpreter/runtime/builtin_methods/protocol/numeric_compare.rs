@@ -128,6 +128,9 @@ impl Interpreter {
         let other = coerce_subclass_backing(other, &[]).unwrap_or_else(|| other.clone());
         let is_equality = matches!(method, "__eq__" | "__ne__");
         if !richcmp_operand_accepted(&recv, &other, is_equality) {
+            if is_equality && self.cold.runtime_config.bytes_warning > 0 {
+                self.check_bytes_dunder_comparison_warning(&recv, &other)?;
+            }
             return Ok(Value::not_implemented());
         }
         let op = match method {

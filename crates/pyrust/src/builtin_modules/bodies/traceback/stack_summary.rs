@@ -168,7 +168,8 @@ impl WalkTbFull {
         });
         let recorded = spans.get(self.index).copied();
         self.index += 1;
-        if let Some((tb_lineno, Some(span))) = recorded
+        if !interp.cold.runtime_config.no_debug_ranges
+            && let Some((tb_lineno, Some(span))) = recorded
             && getitem(interp, &positions, Value::int(2))?.is_none()
             && let Some(found) = span_positions(interp, &code, tb_lineno, span)?
         {
@@ -878,6 +879,9 @@ fn format_carets(
     stripped_line: &Value,
     row: &mut Vec<Value>,
 ) -> Result<()> {
+    if interp.cold.runtime_config.no_debug_ranges {
+        return Ok(());
+    }
     let line = interp.get_attr(fs, "_original_line")?;
     let orig_line_len = len(interp, &line)?;
     let current = interp.get_attr(fs, "line")?;

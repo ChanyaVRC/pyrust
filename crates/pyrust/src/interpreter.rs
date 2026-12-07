@@ -949,6 +949,10 @@ pub struct RuntimeConfig {
     pub warn_default_encoding: i64,
     pub safe_path: bool,
     pub perf_profiling: bool,
+    pub faulthandler: bool,
+    pub tracemalloc: u32,
+    pub import_time: bool,
+    pub no_debug_ranges: bool,
     pub int_max_str_digits: i64,
     pub unbuffered: bool,
     /// `PYTHONIOENCODING`'s encoding (`config->stdio_encoding`), resolved to a
@@ -996,6 +1000,10 @@ impl Default for RuntimeConfig {
             warn_default_encoding: 0,
             safe_path: false,
             perf_profiling: false,
+            faulthandler: false,
+            tracemalloc: 0,
+            import_time: false,
+            no_debug_ranges: false,
             int_max_str_digits: pyrust_core::INT_MAX_STR_DIGITS_DEFAULT as i64,
             unbuffered: false,
             stdio_encoding: None,
@@ -1228,6 +1236,10 @@ pub(crate) struct SysRuntimeState {
     /// Whether the Linux `perf` stack profiler trampoline is active (issue #3954).
     #[cfg(target_os = "linux")]
     pub(crate) stack_trampoline_active: bool,
+    /// Shared `-X importtime` / `PYTHONPROFILEIMPORTTIME` profiling state (issue #3955).
+    pub(crate) import_time_header_printed: bool,
+    pub(crate) import_time_level: usize,
+    pub(crate) import_time_accumulated_us: u64,
 }
 
 impl Default for SysRuntimeState {
@@ -1243,6 +1255,9 @@ impl Default for SysRuntimeState {
             audit_hooks: Vec::new(),
             #[cfg(target_os = "linux")]
             stack_trampoline_active: false,
+            import_time_header_printed: false,
+            import_time_level: 0,
+            import_time_accumulated_us: 0,
         }
     }
 }
@@ -2100,6 +2115,21 @@ pub(crate) fn emit_syntax_warning_via_module(
     lineno: i64,
 ) -> Result<()> {
     crate::builtin_modules::warnings::emit_syntax_warning(interp, msg, filename, lineno)
+}
+
+/// Forward a `-b` / `-bb` `BytesWarning` to the `warnings` module.
+pub(crate) fn emit_bytes_warning_via_module(interp: &mut Interpreter, msg: &str) -> Result<()> {
+    crate::builtin_modules::warnings::emit_bytes_warning(interp, msg)
+}
+
+/// Enable `faulthandler` at CLI startup (`-X faulthandler` / `PYTHONFAULTHANDLER`).
+pub(crate) fn enable_faulthandler_at_startup(interp: &mut Interpreter) {
+    crate::builtin_modules::faulthandler::enable_default(interp);
+}
+
+/// Start `tracemalloc` at CLI startup (`-X tracemalloc[=N]` / `PYTHONTRACEMALLOC`).
+pub(crate) fn start_tracemalloc_at_startup(interp: &mut Interpreter, nframe: i64) -> Result<()> {
+    crate::builtin_modules::_tracemalloc::start_tracing(interp, nframe)
 }
 
 include!("interpreter/runtime.rs");
