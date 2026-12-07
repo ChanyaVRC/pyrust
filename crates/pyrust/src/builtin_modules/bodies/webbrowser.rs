@@ -75,15 +75,7 @@ fn webbrowser_error(interp: &mut Interpreter, msg: &str) -> PyError {
 }
 
 fn audit_open(interp: &mut Interpreter, url: &Value) -> Result<()> {
-    let sys_mod = wb_dep(interp, "sys")?;
-    if let Ok(audit_fn) = interp.get_attr(&sys_mod, "audit") {
-        call(
-            interp,
-            audit_fn,
-            &[Value::string("webbrowser.open"), url.clone()],
-        )?;
-    }
-    Ok(())
+    interp.emit_audit_event("webbrowser.open", std::slice::from_ref(url))
 }
 
 fn sys_platform(interp: &mut Interpreter) -> Result<String> {

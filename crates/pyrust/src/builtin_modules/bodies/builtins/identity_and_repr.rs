@@ -33,7 +33,9 @@ pyrust_module! {
     /// METH_O wording `id() takes exactly one argument (N given)`.
     #[arity_style(takes_exactly_one)]
     fn id(#[positional_only] obj: PyValue) -> Result<Value> {
-        Ok(obj.0.object_id())
+        let id_val = obj.0.object_id();
+        _interp.emit_audit_event("builtins.id", std::slice::from_ref(&id_val))?;
+        Ok(id_val)
     }
 
     /// CPython: repr(object) — printable representation string.

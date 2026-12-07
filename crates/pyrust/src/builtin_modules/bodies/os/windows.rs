@@ -93,6 +93,7 @@ fn string_or_bytes_like_input(path: &PyPath, out: String) -> Result<Value> {
 // ── startfile ────────────────────────────────────────────────────────────────
 
 pub(crate) fn startfile(
+    interp: &mut Interpreter,
     filepath: PyPath,
     operation: Option<&str>,
     arguments: Option<&str>,
@@ -113,6 +114,13 @@ pub(crate) fn startfile(
         Some(dir) => Some(encode_wide_nul(dir.as_os_str())?),
         None => None,
     };
+
+    interp.emit_audit_event_with("os.startfile", |_| {
+        Ok([
+            Value::string(&file_disp),
+            operation.map(Value::string).unwrap_or_else(Value::none),
+        ])
+    })?;
 
     // SAFETY: All non-null wide buffers are NUL-terminated for the duration of
     // the synchronous `ShellExecuteW` call.

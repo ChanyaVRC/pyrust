@@ -120,11 +120,7 @@ pub(super) fn is_writable_dir(interp: &mut Interpreter, dir: &Value) -> Result<b
 
 /// `sys.audit(event, path)`.
 fn audit(interp: &mut Interpreter, event: &str, path: &Value) -> Result<()> {
-    let sys = global("_sys")?;
-    if let Some(hook) = super::support::getattr_opt(interp, &sys, "audit")? {
-        super::support::call(interp, hook, &[Value::string(event), path.clone()])?;
-    }
-    Ok(())
+    interp.emit_audit_event(event, std::slice::from_ref(path))
 }
 
 fn tmp_max() -> Result<usize> {

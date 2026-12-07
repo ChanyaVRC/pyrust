@@ -1278,11 +1278,17 @@ pyrust_module! {
             Some(v) => v.expect_i64("dumps", "version")?,
             None => MARSHAL_VERSION,
         };
+        _interp.emit_audit_event_with("marshal.dumps", |_| {
+            Ok([value.0.clone(), Value::int(ver)])
+        })?;
         let bytes = marshal_dumps_impl(&value.0, ver)?;
         Ok(Value::bytes(bytes))
     }
 
     fn loads(#[positional_only] bytes: PyBytesLike<'_>) -> Result<Value> {
+        _interp.emit_audit_event_with("marshal.loads", |_| {
+            Ok([Value::bytes(bytes.as_bytes().to_vec())])
+        })?;
         marshal_loads_impl(_interp, bytes.as_bytes())
     }
 
@@ -1300,6 +1306,9 @@ pyrust_module! {
                 "TypeError",
                 "file.write() must be a callable accepting bytes",
             )
+        })?;
+        _interp.emit_audit_event_with("marshal.dumps", |_| {
+            Ok([value.0.clone(), Value::int(ver)])
         })?;
         let bytes = marshal_dumps_impl(&value.0, ver)?;
         _interp.call_function_expanded(
@@ -1319,6 +1328,7 @@ pyrust_module! {
                 "file must have a 'read' method",
             )
         })?;
+        _interp.emit_audit_event("marshal.load", &[])?;
         let mut reader = MarshalReader::new(FileSource { read_fn });
         reader.read_object_required(_interp)
     }

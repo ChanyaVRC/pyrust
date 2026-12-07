@@ -355,6 +355,7 @@ pyrust_module! {
                         "cannot use a closure with this code object".to_string(),
                     ));
                 }
+                _interp.emit_audit_event("exec", std::slice::from_ref(source_val))?;
                 crate::builtin_modules::runpy::native_modules::exec_native_module_code(
                     _interp,
                     &native_mod_name,
@@ -423,6 +424,8 @@ pyrust_module! {
                 Some(slots)
             };
 
+            _interp.emit_audit_event("exec", std::slice::from_ref(source_val))?;
+
             if let Some((mapping, globals)) = mapping_locals {
                 _interp.run_code_with_mapping_locals(
                     fn_code,
@@ -468,6 +471,17 @@ pyrust_module! {
 
         // String / bytes / bytearray path.
         let source = extract_source_text(_interp, source_val, FN_NAME, "string, bytes or code object")?;
+        if _interp.has_audit_hooks() {
+            exec_source_audited(
+                _interp,
+                source_val,
+                &source,
+                globals_opt,
+                locals_opt,
+                mapping_locals,
+            )?;
+            return Ok(Value::none());
+        }
         _interp.exec_source(&source, globals_opt, locals_opt)?;
         Ok(Value::none())
     }
@@ -500,6 +514,7 @@ pyrust_module! {
         }
         // Code object path (from compile() or func.__code__).
         if pyrust_builtins::code::is_code(source_val) {
+            _interp.emit_audit_event("exec", std::slice::from_ref(source_val))?;
             if let Some(native_mod_name) = pyrust_builtins::code::with_exec_meta(source_val, |m| {
                 m.downcast_ref::<crate::builtin_modules::runpy::native_modules::NativeModuleCode>()
                     .map(|n| n.module_name.clone())
@@ -586,6 +601,9 @@ pyrust_module! {
         }
         // String / bytes / bytearray path.
         let source = extract_source_text(_interp, source_val, FN_NAME, "string, bytes or code object")?;
+        if _interp.has_audit_hooks() {
+            return eval_source_audited(_interp, &source, globals_opt, locals_opt);
+        }
         _interp.eval_source(&source, globals_opt, locals_opt)
     }
 
@@ -754,6 +772,12 @@ pyrust_module! {
             }
             let source_text =
                 extract_source_text(_interp, source_val, FN_NAME, "string, bytes or AST object")?;
+            _interp.emit_audit_event_with("compile", |_| {
+                Ok([
+                    audit_source_bytes(source_val, &source_text),
+                    Value::string(compile_filename.as_str()),
+                ])
+            })?;
             // Emit invalid-escape SyntaxWarnings via lexer when parsing non-func_type source.
             if mode_str != "func_type"
                 && let Ok(lexer) = crate::lexer::Lexer::new(&source_text)
@@ -811,6 +835,7 @@ pyrust_module! {
                     ),
                 ));
             }
+            _interp.emit_audit_event_with("compile", |_| Ok([source_val.clone(), Value::none()]))?;
             _interp.load_module("ast")?;
             let explicit_linenos = extract_ast_linenos(_interp, source_val, mode_str);
             let text =
@@ -819,6 +844,12 @@ pyrust_module! {
         } else {
             let text =
                 extract_source_text(_interp, source_val, FN_NAME, "string, bytes or AST object")?;
+            _interp.emit_audit_event_with("compile", |_| {
+                Ok([
+                    audit_source_bytes(source_val, &text),
+                    Value::string(compile_filename.as_str()),
+                ])
+            })?;
             (text, Vec::new())
         };
 

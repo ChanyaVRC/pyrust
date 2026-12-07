@@ -182,11 +182,11 @@ pyrust_module! {
     fn remove(args) -> Result<Value> { filesystem::remove(_interp, args, FN_NAME) }
     fn unlink(args) -> Result<Value> { filesystem::unlink(_interp, args, FN_NAME) }
     fn rmdir(args) -> Result<Value> { filesystem::rmdir(_interp, args, FN_NAME) }
-    fn removedirs(name: PyPath) -> Result<Value> { filesystem::removedirs(name) }
+    fn removedirs(name: PyPath) -> Result<Value> { filesystem::removedirs(_interp, name) }
     fn rename(args) -> Result<Value> { filesystem::rename(_interp, args, FN_NAME) }
-    fn renames(old: PyPath, new: PyPath) -> Result<Value> { filesystem::renames(old, new) }
-    fn replace(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::replace(src, dst) }
-    fn link(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::link(src, dst) }
+    fn renames(old: PyPath, new: PyPath) -> Result<Value> { filesystem::renames(_interp, old, new) }
+    fn replace(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::replace(_interp, src, dst) }
+    fn link(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::link(_interp, src, dst) }
     fn walk(args) -> Result<Value> { filesystem::walk(_interp, args, FN_NAME) }
     fn stat(args) -> Result<Value> { filesystem::stat(_interp, args, FN_NAME) }
     fn lstat(args) -> Result<Value> { filesystem::lstat(_interp, args, FN_NAME) }
@@ -219,7 +219,7 @@ pyrust_module! {
         flags: PyIndex,
         #[default(0o777_i64.into())] mode: PyIndex,
     ) -> Result<Value> {
-        fd_ops::open_path(path, flags.expect_i64(FN_NAME, "flags")?, mode.expect_i64(FN_NAME, "mode")?)
+        fd_ops::open_path(_interp, path, flags.expect_i64(FN_NAME, "flags")?, mode.expect_i64(FN_NAME, "mode")?)
     }
 
     fn fdopen(
@@ -302,10 +302,10 @@ pyrust_module! {
     // ── Environment & encoding operations ────────────────────────────────────
     fn getenv(args) -> Result<Value> { environment::getenv(args, FN_NAME) }
     fn putenv(name: PyValueRef<'_>, value: PyValueRef<'_>) -> Result<Value> {
-        environment::putenv(name.0, value.0, FN_NAME)
+        environment::putenv(_interp, name.0, value.0, FN_NAME)
     }
     fn unsetenv(name: PyValueRef<'_>) -> Result<Value> {
-        environment::unsetenv(name.0, FN_NAME)
+        environment::unsetenv(_interp, name.0, FN_NAME)
     }
     fn fsencode(filename: PyValueRef<'_>) -> Result<Value> {
         environment::fsencode(_interp, filename.0)
@@ -324,7 +324,7 @@ pyrust_module! {
     fn urandom(args) -> Result<Value> { system::urandom(args, FN_NAME) }
     fn strerror(args) -> Result<Value> { system::strerror(args, FN_NAME) }
     fn get_terminal_size(args) -> Result<Value> { system::get_terminal_size(args, FN_NAME) }
-    fn system(command: PyStr<'_>) -> Result<Value> { process::system(&command) }
+    fn system(command: PyStr<'_>) -> Result<Value> { process::system(_interp, &command) }
     fn popen(
         cmd: PyStr<'_>,
         #[default("r".into())] mode: PyStr<'_>,
@@ -333,7 +333,7 @@ pyrust_module! {
         process::popen_open(_interp, &cmd, &mode, buffering.expect_i64(FN_NAME, "buffering")?)
     }
     fn kill(pid: PyIndex, sig: PyIndex) -> Result<Value> {
-        process::kill(pid.expect_i64(FN_NAME, "pid")?, sig.expect_i64(FN_NAME, "sig")?)
+        process::kill(_interp, pid.expect_i64(FN_NAME, "pid")?, sig.expect_i64(FN_NAME, "sig")?)
     }
     fn waitpid(pid: PyIndex, options: PyIndex) -> Result<Value> {
         process::waitpid(pid.expect_i64(FN_NAME, "pid")?, options.expect_i64(FN_NAME, "options")?)
@@ -389,7 +389,7 @@ pyrust_module! {
     }
     #[cfg(windows)]
     fn startfile(filepath: PyPath, #[default(None)] operation: Option<PyStr<'_>>, #[default(None)] arguments: Option<PyStr<'_>>, #[default(None)] cwd: Option<PyPath>, #[default(1_i64.into())] show_cmd: PyIndex) -> Result<Value> {
-        windows::startfile(filepath, operation.as_deref(), arguments.as_deref(), cwd, show_cmd.expect_i64(FN_NAME, "show_cmd")?)
+        windows::startfile(_interp, filepath, operation.as_deref(), arguments.as_deref(), cwd, show_cmd.expect_i64(FN_NAME, "show_cmd")?)
     }
     #[cfg(windows)]
     fn add_dll_directory(path: PyPath) -> Result<Value> { windows::add_dll_directory(_interp, path) }
@@ -414,9 +414,9 @@ pyrust_module! {
     #[py_name = "_Environ.__getitem__"]
     fn environ_getitem(args) -> Result<Value> { environment::environ_getitem(args, FN_NAME) }
     #[py_name = "_Environ.__setitem__"]
-    fn environ_setitem(args) -> Result<Value> { environment::environ_setitem(args, FN_NAME) }
+    fn environ_setitem(args) -> Result<Value> { environment::environ_setitem(_interp, args, FN_NAME) }
     #[py_name = "_Environ.__delitem__"]
-    fn environ_delitem(args) -> Result<Value> { environment::environ_delitem(args, FN_NAME) }
+    fn environ_delitem(args) -> Result<Value> { environment::environ_delitem(_interp, args, FN_NAME) }
     #[py_name = "_Environ.__contains__"]
     fn environ_contains(args) -> Result<Value> { environment::environ_contains(args, FN_NAME) }
     #[py_name = "_Environ.__iter__"]

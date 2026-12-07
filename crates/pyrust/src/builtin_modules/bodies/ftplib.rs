@@ -774,6 +774,13 @@ pyrust_module! {
 
             let cur_host = get_str_attr(_interp, self_val.0, "host", "")?;
             let cur_port = get_int_attr(_interp, self_val.0, "port", FTP_PORT_VAL)?;
+            _interp.emit_audit_event_with("ftplib.connect", |_| {
+                Ok([
+                    self_val.0.clone(),
+                    Value::string(&cur_host),
+                    Value::int(cur_port),
+                ])
+            })?;
             let cur_src = _interp
                 .get_attr(self_val.0, "source_address")
                 .unwrap_or_else(|_| Value::none());
@@ -866,6 +873,9 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             line: PyStr<'_>,
         ) -> Result<Value> {
+            _interp.emit_audit_event_with("ftplib.sendcmd", |_| {
+                Ok([self_val.0.clone(), Value::string(&*line.0)])
+            })?;
             let dbg = get_int_attr(_interp, self_val.0, "debugging", 0)?;
             if dbg != 0 {
                 let s = call_method(_interp, self_val.0, "sanitize", &[Value::string(&*line.0)])?;

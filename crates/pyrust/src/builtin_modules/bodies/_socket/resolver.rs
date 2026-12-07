@@ -453,6 +453,15 @@ pub(crate) fn getaddrinfo(
             None => return Err(os_error_msg("Int or String expected")),
         },
     };
+    interp.emit_audit_event_with("socket.getaddrinfo", |_| {
+        Ok([
+            host_val.clone(),
+            port_val.clone(),
+            Value::int(i64::from(ints[0])),
+            Value::int(i64::from(ints[1])),
+            Value::int(i64::from(ints[2])),
+        ])
+    })?;
     let entries = resolve(
         interp,
         host.as_ref(),
@@ -517,6 +526,7 @@ pub(crate) fn setipaddr(interp: &mut Interpreter, name: &CString, family: i32) -
 /// `gethostbyname(hostname)`.
 pub(crate) fn gethostbyname(interp: &mut Interpreter, host: &Value) -> Result<Value> {
     let name = et_host(interp, "gethostbyname", host)?;
+    interp.emit_audit_event_with("socket.gethostbyname", |_| Ok([host.clone()]))?;
     let ip = setipaddr(interp, &name, sys::AF_INET)?;
     Ok(Value::string(ip.to_string()))
 }
@@ -598,6 +608,7 @@ fn host_error() -> PyError {
 /// `gethostbyname_ex(hostname)`.
 pub(crate) fn gethostbyname_ex(interp: &mut Interpreter, host: &Value) -> Result<Value> {
     let name = et_host(interp, "gethostbyname_ex", host)?;
+    interp.emit_audit_event_with("socket.gethostbyname", |_| Ok([host.clone()]))?;
     setipaddr(interp, &name, sys::AF_INET)?;
     let entry = interp.release_gil_during(|| {
         let _guard = NETDB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -616,6 +627,7 @@ pub(crate) fn gethostbyname_ex(interp: &mut Interpreter, host: &Value) -> Result
 /// `gethostbyaddr(ip_address)`.
 pub(crate) fn gethostbyaddr(interp: &mut Interpreter, host: &Value) -> Result<Value> {
     let name = et_host(interp, "gethostbyaddr", host)?;
+    interp.emit_audit_event_with("socket.gethostbyaddr", |_| Ok([host.clone()]))?;
     let ip = setipaddr(interp, &name, 0)?;
     let entry = interp.release_gil_during(|| {
         let _guard = NETDB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,6 +675,7 @@ pub(crate) fn getnameinfo(interp: &mut Interpreter, sa: &Value, flags: i32) -> R
         return Err(illegal());
     };
     let port = c_int(interp, &items[1])?;
+    interp.emit_audit_event_with("socket.getnameinfo", |_| Ok([sa.clone()]))?;
     let mut unsigned = [0u32; 2];
     for (i, item) in items.iter().skip(2).enumerate() {
         let n = crate::builtin_modules::bz2::support::ssize_of(interp, item)?;

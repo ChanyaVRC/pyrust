@@ -284,6 +284,12 @@ pub(super) fn set_asyncgen_hooks(
             ));
         }
     }
+    if finalizer.is_some() {
+        interp.emit_audit_event("sys.set_asyncgen_hook_finalizer", &[])?;
+    }
+    if firstiter.is_some() {
+        interp.emit_audit_event("sys.set_asyncgen_hook_firstiter", &[])?;
+    }
     let mut state = interp.features().sys_mut();
     if let Some(f) = firstiter {
         state.asyncgen_firstiter = f;
@@ -292,6 +298,30 @@ pub(super) fn set_asyncgen_hooks(
         state.asyncgen_finalizer = f;
     }
     Ok(Value::none())
+}
+
+fn error_is_exception_subclass(err: &PyError) -> bool {
+    match err.kind() {
+        crate::error::PyErrorKind::Raised(exc) => match exc.kind() {
+            ValueKind::PyInstance(inst) => pyrust_core::class_chain_contains_builtin_exception(
+                &inst.borrow().class,
+                "Exception",
+            ),
+            _ => true,
+        },
+        crate::error::PyErrorKind::Class(cls, _) => {
+            pyrust_core::class_chain_contains_builtin_exception(cls, "Exception")
+        }
+        crate::error::PyErrorKind::Named(name, _) => !matches!(
+            name.as_ref(),
+            "BaseException"
+                | "SystemExit"
+                | "KeyboardInterrupt"
+                | "GeneratorExit"
+                | "BaseExceptionGroup"
+        ),
+        _ => true,
+    }
 }
 
 pub(super) fn addaudithook(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
@@ -305,7 +335,18 @@ pub(super) fn addaudithook(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
             ),
         ));
     }
-    interp.features().sys_mut().audit_hooks.push(hook);
+    if let Err(err) = interp.emit_audit_event("sys.addaudithook", &[]) {
+        if error_is_exception_subclass(&err) {
+            // CPython 3.12 (`sys_addaudithook_impl`): any `Exception` raised by
+            // an existing hook blocks adding the new hook and is suppressed so
+            // callers cannot detect the rejection. Non-`Exception`
+            // `BaseException` subclasses propagate.
+            return Ok(Value::none());
+        }
+        return Err(err);
+    }
+    interp.features().add_audit_hook(hook);
+    interp.audit_hooks_active = true;
     Ok(Value::none())
 }
 
@@ -330,6 +371,9 @@ pub(super) fn audit(
                 value_type_name_str(&event)
             ),
         ));
+    }
+    if !interp.has_audit_hooks() {
+        return Ok(Value::none());
     }
     let hooks: Vec<Value> = interp
         .features()

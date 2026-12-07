@@ -880,21 +880,13 @@ pub(super) fn opener_open(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
         req = call(interp, meth, &[req])?;
     }
 
-    let audit_url = attr(interp, &req, "full_url")?;
-    let audit_data = attr(interp, &req, "data")?;
-    let audit_headers = attr(interp, &req, "headers")?;
-    let audit_method = method(interp, &req, "get_method", &[])?;
-    call_global(
-        interp,
-        &["sys", "audit"],
-        &[
-            Value::string("urllib.Request"),
-            audit_url,
-            audit_data,
-            audit_headers,
-            audit_method,
-        ],
-    )?;
+    interp.emit_audit_event_with("urllib.Request", |interp| {
+        let audit_url = attr(interp, &req, "full_url")?;
+        let audit_data = attr(interp, &req, "data")?;
+        let audit_headers = attr(interp, &req, "headers")?;
+        let audit_method = method(interp, &req, "get_method", &[])?;
+        Ok([audit_url, audit_data, audit_headers, audit_method])
+    })?;
 
     let mut response = method(interp, &this, "_open", &[req.clone(), data])?;
 

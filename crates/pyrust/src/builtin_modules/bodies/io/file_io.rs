@@ -593,55 +593,78 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     }
     let parsed = parse_raw_mode(&mode)?;
 
+    /// `mode_string()` without `'b'` for the PEP 578 `open` audit event
+    /// (`Modules/_io/fileio.c`: `fileio_init`).
+    fn audit_mode_str(parsed: &RawMode) -> &'static str {
+        if parsed.created {
+            if parsed.readable { "x+" } else { "x" }
+        } else if parsed.appending {
+            if parsed.readable { "a+" } else { "a" }
+        } else if parsed.truncate {
+            if parsed.readable { "w+" } else { "w" }
+        } else if parsed.readable {
+            if parsed.writable { "r+" } else { "r" }
+        } else {
+            "w"
+        }
+    }
+
+    if fd.is_none() && !closefd {
+        return Err(PyError::named(
+            "ValueError",
+            "Cannot use closefd=False with file name".to_string(),
+        ));
+    }
+
+    interp.emit_audit_event_with("open", |_| {
+        Ok([
+            nameobj.clone(),
+            Value::string(audit_mode_str(&parsed)),
+            Value::int(open_flags(&parsed)),
+        ])
+    })?;
+
     let (file, fd_kind, closefd, fd_is_own) = match (fd, path) {
         (Some(fd), _) => {
             let file = crate::builtin_modules::os::clone_fd(fd).map_err(|e| os_error(&e))?;
             (file, Fd::Table(fd), closefd, false)
         }
-        (None, Some(path)) => {
-            if !closefd {
-                return Err(PyError::named(
-                    "ValueError",
-                    "Cannot use closefd=False with file name".to_string(),
-                ));
+        (None, Some(path)) => match opener {
+            None => {
+                let file = open_path(&path, &parsed)?;
+                let fd = cfg!(unix).then(|| path_fd(&file));
+                (file, Fd::Path(fd), true, true)
             }
-            match opener {
-                None => {
-                    let file = open_path(&path, &parsed)?;
-                    let fd = cfg!(unix).then(|| path_fd(&file));
-                    (file, Fd::Path(fd), true, true)
+            Some(opener) => {
+                let flags = open_flags(&parsed);
+                let fdobj = call(interp, opener, &[nameobj.clone(), Value::int(flags)])?;
+                if !crate::builtin_modules::bz2::support::is_int(&fdobj) {
+                    return Err(type_error("expected integer from opener"));
                 }
-                Some(opener) => {
-                    let flags = open_flags(&parsed);
-                    let fdobj = call(interp, opener, &[nameobj.clone(), Value::int(flags)])?;
-                    if !crate::builtin_modules::bz2::support::is_int(&fdobj) {
-                        return Err(type_error("expected integer from opener"));
-                    }
-                    let fd = int_i64(&fdobj)
-                        .filter(|n| i32::try_from(*n).is_ok())
-                        .ok_or_else(|| {
-                            PyError::named(
-                                "OverflowError",
-                                "Python int too large to convert to C int".to_string(),
-                            )
-                        })?;
-                    if fd < 0 {
-                        return Err(PyError::named(
-                            "ValueError",
-                            format!("opener returned {fd}"),
-                        ));
-                    }
-                    let file = match crate::builtin_modules::os::clone_fd(fd) {
-                        Ok(file) => file,
-                        Err(e) => {
-                            let _ = crate::builtin_modules::os::close_fd_raw(fd);
-                            return Err(os_error(&e));
-                        }
-                    };
-                    (file, Fd::Table(fd), true, true)
+                let fd = int_i64(&fdobj)
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .ok_or_else(|| {
+                        PyError::named(
+                            "OverflowError",
+                            "Python int too large to convert to C int".to_string(),
+                        )
+                    })?;
+                if fd < 0 {
+                    return Err(PyError::named(
+                        "ValueError",
+                        format!("opener returned {fd}"),
+                    ));
                 }
+                let file = match crate::builtin_modules::os::clone_fd(fd) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = crate::builtin_modules::os::close_fd_raw(fd);
+                        return Err(os_error(&e));
+                    }
+                };
+                (file, Fd::Table(fd), true, true)
             }
-        }
+        },
         (None, None) => unreachable!("a path is computed whenever there is no descriptor"),
     };
 

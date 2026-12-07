@@ -297,6 +297,9 @@ impl Interpreter {
                     // exhausted, closed) because `function` lives on
                     // `GeneratorCell` outside the checked-out state (#2980).
                     "code" => {
+                        self.emit_audit_event_with("object.__getattr__", |_| {
+                            Ok([target.clone(), Value::string(name)])
+                        })?;
                         if let Some(func) = cell.function() {
                             return Ok(self.build_code_object(func));
                         }
@@ -306,6 +309,9 @@ impl Interpreter {
                     // frame object while unstarted/paused (#2185), or None once
                     // exhausted/closed.
                     "frame" => {
+                        self.emit_audit_event_with("object.__getattr__", |_| {
+                            Ok([target.clone(), Value::string(name)])
+                        })?;
                         if let Some(live_frame) = self.build_running_generator_frame_object(cell) {
                             return Ok(live_frame);
                         }

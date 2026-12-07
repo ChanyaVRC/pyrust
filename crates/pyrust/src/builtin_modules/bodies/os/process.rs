@@ -62,7 +62,8 @@ fn exit_status_to_wait_code(status: ExitStatus) -> i64 {
 }
 
 /// CPython: `os.system(command)` -> int exit/wait status.
-pub(super) fn system(command: &str) -> Result<Value> {
+pub(super) fn system(interp: &mut Interpreter, command: &str) -> Result<Value> {
+    interp.emit_audit_event_with("os.system", |_| Ok([Value::string(command)]))?;
     let status = shell_command(command)
         .status()
         .map_err(|e| PyError::from_io_error(&e, None))?;
@@ -318,7 +319,8 @@ pub(super) fn popen_writable(st: &PopenStreamState) -> Result<Value> {
 
 // ── kill / waitpid / waitstatus_to_exitcode / abort / umask / getlogin / times ─
 
-pub(super) fn kill(pid: i64, sig: i64) -> Result<Value> {
+pub(super) fn kill(interp: &mut Interpreter, pid: i64, sig: i64) -> Result<Value> {
+    interp.emit_audit_event_with("os.kill", |_| Ok([Value::int(pid), Value::int(sig)]))?;
     #[cfg(unix)]
     {
         // SAFETY: standard POSIX `kill`.
@@ -1048,6 +1050,13 @@ pub(super) fn execv(interp: &mut Interpreter, path: &Value, argv: &Value) -> Res
     let pv = gp::fspath_resolve(interp, path)?;
     let pb = pv.to_path_buf()?;
     let args = extract_argv_list(interp, argv, "execv")?;
+    interp.emit_audit_event_with("os.exec", |_| {
+        Ok([
+            Value::string(pb.to_string_lossy().as_ref()),
+            argv.clone(),
+            Value::none(),
+        ])
+    })?;
     exec_raw(&pb, &args, None)
 }
 
@@ -1061,6 +1070,13 @@ pub(super) fn execve(
     let pb = pv.to_path_buf()?;
     let args = extract_argv_list(interp, argv, "execve")?;
     let pairs = extract_env_pairs(interp, env)?;
+    interp.emit_audit_event_with("os.exec", |_| {
+        Ok([
+            Value::string(pb.to_string_lossy().as_ref()),
+            argv.clone(),
+            env.clone(),
+        ])
+    })?;
     exec_raw(&pb, &args, Some(&pairs))
 }
 
@@ -1068,6 +1084,13 @@ pub(super) fn execl(interp: &mut Interpreter, file: &Value, args: &[Value]) -> R
     let pv = gp::fspath_resolve(interp, file)?;
     let pb = pv.to_path_buf()?;
     let argv = extract_argv_slice(interp, args, "execv")?;
+    interp.emit_audit_event_with("os.exec", |_| {
+        Ok([
+            Value::string(pb.to_string_lossy().as_ref()),
+            Value::tuple(args.to_vec()),
+            Value::none(),
+        ])
+    })?;
     exec_raw(&pb, &argv, None)
 }
 
@@ -1082,6 +1105,13 @@ pub(super) fn execle(interp: &mut Interpreter, file: &Value, args: &[Value]) -> 
     let pb = pv.to_path_buf()?;
     let argv = extract_argv_slice(interp, rest, "execve")?;
     let pairs = extract_env_pairs(interp, env)?;
+    interp.emit_audit_event_with("os.exec", |_| {
+        Ok([
+            Value::string(pb.to_string_lossy().as_ref()),
+            Value::tuple(rest.to_vec()),
+            env.clone(),
+        ])
+    })?;
     exec_raw(&pb, &argv, Some(&pairs))
 }
 
@@ -1101,6 +1131,17 @@ fn execvpe_impl(
     let mut saved_exc: Option<PyError> = None;
     let mut last_exc: Option<PyError> = None;
     for candidate in candidates {
+        interp.emit_audit_event_with("os.exec", |_| {
+            Ok([
+                Value::string(candidate.to_string_lossy().as_ref()),
+                Value::list(
+                    argv.iter()
+                        .map(|a| Value::string(a.to_string_lossy().as_ref()))
+                        .collect(),
+                ),
+                env.cloned().unwrap_or_else(Value::none),
+            ])
+        })?;
         match exec_raw(&candidate, argv, env_pairs.as_deref()) {
             Ok(v) => return Ok(v),
             Err(err) => {
@@ -1377,6 +1418,14 @@ pub(super) fn spawnv(
         let pv = gp::fspath_resolve(interp, path)?;
         let pb = pv.to_path_buf()?;
         let args = extract_argv_list(interp, argv, "spawnv")?;
+        interp.emit_audit_event_with("os.spawn", |_| {
+            Ok([
+                Value::int(mode),
+                Value::string(pb.to_string_lossy().as_ref()),
+                argv.clone(),
+                Value::none(),
+            ])
+        })?;
         spawn_windows_raw(mode, &pb, &args, None)
     }
     #[cfg(unix)]
@@ -1407,6 +1456,14 @@ pub(super) fn spawnve(
         let pb = pv.to_path_buf()?;
         let args = extract_argv_list(interp, argv, "spawnve")?;
         let pairs = extract_env_pairs(interp, env)?;
+        interp.emit_audit_event_with("os.spawn", |_| {
+            Ok([
+                Value::int(mode),
+                Value::string(pb.to_string_lossy().as_ref()),
+                argv.clone(),
+                env.clone(),
+            ])
+        })?;
         spawn_windows_raw(mode, &pb, &args, Some(&pairs))
     }
     #[cfg(unix)]
@@ -1435,6 +1492,14 @@ pub(super) fn spawnl(
         let pv = gp::fspath_resolve(interp, file)?;
         let pb = pv.to_path_buf()?;
         let argv = extract_argv_slice(interp, args, "spawnv")?;
+        interp.emit_audit_event_with("os.spawn", |_| {
+            Ok([
+                Value::int(mode),
+                Value::string(pb.to_string_lossy().as_ref()),
+                Value::tuple(args.to_vec()),
+                Value::none(),
+            ])
+        })?;
         spawn_windows_raw(mode, &pb, &argv, None)
     }
     #[cfg(unix)]
@@ -1470,6 +1535,14 @@ pub(super) fn spawnle(
         let pb = pv.to_path_buf()?;
         let argv = extract_argv_slice(interp, rest, "spawnve")?;
         let pairs = extract_env_pairs(interp, env)?;
+        interp.emit_audit_event_with("os.spawn", |_| {
+            Ok([
+                Value::int(mode),
+                Value::string(pb.to_string_lossy().as_ref()),
+                Value::tuple(rest.to_vec()),
+                env.clone(),
+            ])
+        })?;
         spawn_windows_raw(mode, &pb, &argv, Some(&pairs))
     }
     #[cfg(unix)]

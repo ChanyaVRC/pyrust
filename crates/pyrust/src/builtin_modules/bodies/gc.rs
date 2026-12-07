@@ -733,6 +733,9 @@ pyrust_module! {
             None => None,
             Some(v) => get_objects_generation(_interp, v)?,
         };
+        _interp.emit_audit_event_with("gc.get_objects", |_| {
+            Ok([Value::int(generation.map_or(-1, |g| g as i64))])
+        })?;
         match generation {
             None => Ok(Value::list(collect_gc_universe(_interp))),
             Some(generation) => Ok(Value::list(pyrust_core::gc_generation_values(generation))),
@@ -740,6 +743,7 @@ pyrust_module! {
     }
 
     fn get_referents(#[varargs] objs: &[Value]) -> Result<Value> {
+        _interp.emit_audit_event_with("gc.get_referents", |_| Ok([Value::tuple(objs.to_vec())]))?;
         let mut out = Vec::new();
         for obj in objs {
             collect_direct_referents(obj, &mut out);
@@ -748,6 +752,7 @@ pyrust_module! {
     }
 
     fn get_referrers(#[varargs] objs: &[Value]) -> Result<Value> {
+        _interp.emit_audit_event_with("gc.get_referrers", |_| Ok([Value::tuple(objs.to_vec())]))?;
         if objs.is_empty() {
             return Ok(Value::list(Vec::new()));
         }

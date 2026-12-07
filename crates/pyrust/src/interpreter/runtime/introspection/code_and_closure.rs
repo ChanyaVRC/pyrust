@@ -1010,6 +1010,13 @@ impl Interpreter {
                 "__code__ must be set to a code object"
             ));
         }
+        self.emit_audit_event_with("object.__setattr__", |_| {
+            Ok([
+                Value::user_function(Rc::clone(func)),
+                Value::string("__code__"),
+                value.clone(),
+            ])
+        })?;
 
         // Gather the function's existing closure cells (in CPython positional
         // order — `f.__closure__` is immutable across `__code__` rebinding).

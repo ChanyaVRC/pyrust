@@ -1267,28 +1267,6 @@ impl Interpreter {
         }
     }
 
-    /// Notify all registered `sys.addaudithook` callbacks of an audit event.
-    pub(crate) fn emit_audit_event(&mut self, event: &str, event_args: &[Value]) -> Result<()> {
-        let hooks: Vec<Value> = self.features().sys_with(|state| state.audit_hooks.clone());
-        if hooks.is_empty() {
-            return Ok(());
-        }
-        let call_args = [
-            ExpandedCallArg {
-                name: None,
-                value: Value::string(event),
-            },
-            ExpandedCallArg {
-                name: None,
-                value: Value::tuple(event_args.to_vec()),
-            },
-        ];
-        for hook in hooks {
-            self.call_function_expanded(hook, &call_args)?;
-        }
-        Ok(())
-    }
-
     /// Read a module-scope dunder (`__package__`, `__name__`, `__path__`) from
     /// the active defining module's root namespace without forcing a globals
     /// alias exposure on fastlocal scripts.
@@ -1559,7 +1537,40 @@ impl Interpreter {
         result
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_import_audit(&mut self, name: &str) -> Result<()> {
+        let sys_mod = self
+            .lookup_internal_import_registry("sys")
+            .or_else(|| self.lookup_sys_modules("sys").ok().flatten());
+        let (sys_path, sys_meta_path, sys_path_hooks) = if let Some(sys_mod) = sys_mod {
+            (
+                self.get_attr(&sys_mod, "path")
+                    .unwrap_or_else(|_| Value::none()),
+                self.get_attr(&sys_mod, "meta_path")
+                    .unwrap_or_else(|_| Value::none()),
+                self.get_attr(&sys_mod, "path_hooks")
+                    .unwrap_or_else(|_| Value::none()),
+            )
+        } else {
+            (Value::none(), Value::none(), Value::none())
+        };
+        self.emit_audit_event_slow(
+            "import",
+            &[
+                Value::string(name),
+                Value::none(),
+                sys_path,
+                sys_meta_path,
+                sys_path_hooks,
+            ],
+        )
+    }
+
     fn load_module_uncached(&mut self, name: &str) -> Result<Value> {
+        if self.has_audit_hooks() {
+            self.emit_import_audit(name)?;
+        }
         // Present in PyRust's object-owner map but absent from both import
         // registries means the Python-visible cache entry was deleted. Drop the
         // stale owner and load a fresh object.
@@ -2013,6 +2024,7 @@ impl Interpreter {
             }
             let child_int_max_str_digits = get_int_max_str_digits(&sub);
             set_int_max_str_digits(self, child_int_max_str_digits);
+            self.audit_hooks_active |= sub.audit_hooks_active;
             if let Err(e) = execution_result {
                 // CPython removes a half-initialised module from sys.modules
                 // (and thus the import cache) when its body raises, so a

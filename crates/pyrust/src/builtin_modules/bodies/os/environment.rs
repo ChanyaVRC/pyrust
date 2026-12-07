@@ -104,7 +104,12 @@ fn env_str_or_bytes(value: &Value, fn_name: &str, what: &str) -> Result<String> 
     }
 }
 
-pub(super) fn putenv(name: &Value, value: &Value, fn_name: &str) -> Result<Value> {
+pub(super) fn putenv(
+    interp: &mut Interpreter,
+    name: &Value,
+    value: &Value,
+    fn_name: &str,
+) -> Result<Value> {
     let key = env_str_or_bytes(name, fn_name, "name")?;
     let val = env_str_or_bytes(value, fn_name, "value")?;
     if key.is_empty() || key.contains('\0') || key.contains('=') {
@@ -119,13 +124,22 @@ pub(super) fn putenv(name: &Value, value: &Value, fn_name: &str) -> Result<Value
             "embedded null character".to_string(),
         ));
     }
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.putenv", |_| {
+        Ok([
+            Value::bytes(key.as_bytes().to_vec()),
+            Value::bytes(val.as_bytes().to_vec()),
+        ])
+    })?;
+    #[cfg(not(unix))]
+    interp.emit_audit_event_with("os.putenv", |_| Ok([name.clone(), value.clone()]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
     unsafe { std::env::set_var(&key, &val) };
     Ok(Value::none())
 }
 
-pub(super) fn unsetenv(name: &Value, fn_name: &str) -> Result<Value> {
+pub(super) fn unsetenv(interp: &mut Interpreter, name: &Value, fn_name: &str) -> Result<Value> {
     let key = env_str_or_bytes(name, fn_name, "name")?;
     if key.is_empty() || key.contains('\0') || key.contains('=') {
         return Err(PyError::named(
@@ -133,6 +147,12 @@ pub(super) fn unsetenv(name: &Value, fn_name: &str) -> Result<Value> {
             "illegal environment variable name".to_string(),
         ));
     }
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.unsetenv", |_| {
+        Ok([Value::bytes(key.as_bytes().to_vec())])
+    })?;
+    #[cfg(not(unix))]
+    interp.emit_audit_event_with("os.unsetenv", |_| Ok([name.clone()]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
     unsafe { std::env::remove_var(&key) };
@@ -264,7 +284,11 @@ pub(super) fn environ_getitem(args: &[ExpandedCallArg], fn_name: &str) -> Result
     }
 }
 
-pub(super) fn environ_setitem(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn environ_setitem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     require_self(args, fn_name)?;
     if args.len() != 3 {
         return Err(PyError::named(
@@ -274,6 +298,17 @@ pub(super) fn environ_setitem(args: &[ExpandedCallArg], fn_name: &str) -> Result
     }
     let key = require_str(fn_name, &args[1].value, "key")?;
     let value = require_str(fn_name, &args[2].value, "value")?;
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.putenv", |_| {
+        Ok([
+            Value::bytes(key.as_bytes().to_vec()),
+            Value::bytes(value.as_bytes().to_vec()),
+        ])
+    })?;
+    #[cfg(not(unix))]
+    interp.emit_audit_event_with("os.putenv", |_| {
+        Ok([Value::string(&key), Value::string(&value)])
+    })?;
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     // SAFETY: all process-environment access controlled by this module holds `ENV_LOCK`.
@@ -281,8 +316,18 @@ pub(super) fn environ_setitem(args: &[ExpandedCallArg], fn_name: &str) -> Result
     Ok(Value::none())
 }
 
-pub(super) fn environ_delitem(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn environ_delitem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.unsetenv", |_| {
+        Ok([Value::bytes(key.as_bytes().to_vec())])
+    })?;
+    #[cfg(not(unix))]
+    interp.emit_audit_event_with("os.unsetenv", |_| Ok([Value::string(&key)]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if std::env::var_os(&key).is_none() {
         return Err(PyError::key_error(Value::string(key)));

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::builtin_modules::genericpath::ops::{fspath_resolve, path_buf_to_bytes};
+use crate::builtin_modules::genericpath::ops::{PathValue, fspath_resolve, path_buf_to_bytes};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::PyPath;
 use crate::interpreter::{ExpandedCallArg, Interpreter, reject_keyword_args_expanded};
@@ -56,12 +56,15 @@ pub(super) fn getcwdb() -> Result<Value> {
     Ok(Value::bytes(path_buf_to_bytes(&cwd)))
 }
 
+const DEFAULT_DIR_FD: i64 = -1;
+
 pub(super) fn chdir(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
     fn_name: &str,
 ) -> Result<Value> {
     let path = single_fspath_arg(interp, fn_name, args)?;
+    interp.emit_audit_event_with("os.chdir", |_| Ok([Value::string(&path)]))?;
     std::env::set_current_dir(&path)
         .map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
     Ok(Value::none())
@@ -82,16 +85,23 @@ pub(super) fn listdir(
             ),
         ));
     }
-    let (path_buf, path_disp, is_bytes) = match args.first() {
+    let (path_buf, path_disp, is_bytes, audit_path) = match args.first() {
         Some(arg) if !arg.value.is_none() => {
             let pv = fspath_resolve(interp, &arg.value)?;
             let is_b = pv.is_bytes();
             let pb = pv.to_path_buf()?;
             let disp = pb.to_string_lossy().into_owned();
-            (pb, disp, is_b)
+            let ap = match &pv {
+                PathValue::Str(s) => Value::string(s),
+                PathValue::Bytes(b) => Value::bytes(b.clone()),
+            };
+            (pb, disp, is_b, Some(ap))
         }
-        _ => (std::path::PathBuf::from("."), ".".to_string(), false),
+        _ => (std::path::PathBuf::from("."), ".".to_string(), false, None),
     };
+    interp.emit_audit_event_with("os.listdir", |_| {
+        Ok([audit_path.unwrap_or_else(Value::none)])
+    })?;
     let entries = std::fs::read_dir(&path_buf)
         .map_err(|error| PyError::from_io_error(&error, Some(&path_disp)))?;
     let mut names = Vec::new();
@@ -125,6 +135,13 @@ pub(super) fn mkdir(
         Some(mode) => Some(require_int(fn_name, &mode.value, "mode")?),
         None => None,
     };
+    interp.emit_audit_event_with("os.mkdir", |_| {
+        Ok([
+            Value::string(&path),
+            Value::int(mode.unwrap_or(0o777)),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -156,6 +173,7 @@ pub(super) fn makedirs(
         ));
     }
     let path = extract_path_str(interp, &args[0].value)?;
+    let mut mode_val: i64 = 0o777;
     let mut exist_ok = false;
     let mut seen_mode_positional = false;
     let mut seen_mode_keyword = false;
@@ -171,7 +189,7 @@ pub(super) fn makedirs(
                         format!("{fn_name}() got multiple values for argument 'mode'"),
                     ));
                 }
-                require_int(fn_name, &arg.value, "mode")?;
+                mode_val = require_int(fn_name, &arg.value, "mode")?;
                 seen_mode_keyword = true;
             }
             Some("exist_ok") => {
@@ -192,7 +210,7 @@ pub(super) fn makedirs(
             }
             None => match index {
                 1 if !seen_mode_positional && !seen_mode_keyword => {
-                    require_int(fn_name, &arg.value, "mode")?;
+                    mode_val = require_int(fn_name, &arg.value, "mode")?;
                     seen_mode_positional = true;
                 }
                 2 if !seen_exist_ok_positional && !seen_exist_ok_keyword => {
@@ -208,6 +226,14 @@ pub(super) fn makedirs(
             },
         }
     }
+
+    interp.emit_audit_event_with("os.mkdir", |_| {
+        Ok([
+            Value::string(&path),
+            Value::int(mode_val),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
 
     if !exist_ok && Path::new(&path).exists() {
         return match std::fs::create_dir(&path) {
@@ -225,6 +251,9 @@ pub(super) fn remove(
     fn_name: &str,
 ) -> Result<Value> {
     let path = single_fspath_arg(interp, fn_name, args)?;
+    interp.emit_audit_event_with("os.remove", |_| {
+        Ok([Value::string(&path), Value::int(DEFAULT_DIR_FD)])
+    })?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
@@ -252,6 +281,9 @@ pub(super) fn rmdir(
     fn_name: &str,
 ) -> Result<Value> {
     let path = single_fspath_arg(interp, fn_name, args)?;
+    interp.emit_audit_event_with("os.rmdir", |_| {
+        Ok([Value::string(&path), Value::int(DEFAULT_DIR_FD)])
+    })?;
     std::fs::remove_dir(&path).map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
     Ok(Value::none())
 }
@@ -273,22 +305,46 @@ pub(super) fn rename(
     }
     let source = extract_path_str(interp, &args[0].value)?;
     let destination = extract_path_str(interp, &args[1].value)?;
+    interp.emit_audit_event_with("os.rename", |_| {
+        Ok([
+            Value::string(&source),
+            Value::string(&destination),
+            Value::int(DEFAULT_DIR_FD),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     std::fs::rename(&source, &destination)
         .map_err(|error| PyError::from_io_error2(&error, Some(&source), Some(&destination)))?;
     Ok(Value::none())
 }
 
-pub(super) fn replace(src: PyPath, dst: PyPath) -> Result<Value> {
+pub(super) fn replace(interp: &mut Interpreter, src: PyPath, dst: PyPath) -> Result<Value> {
     let s = src.as_path();
     let d = dst.as_path();
     let s_disp = s.to_string_lossy();
     let d_disp = d.to_string_lossy();
+    interp.emit_audit_event_with("os.rename", |_| {
+        Ok([
+            Value::string(s_disp.as_ref()),
+            Value::string(d_disp.as_ref()),
+            Value::int(DEFAULT_DIR_FD),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     std::fs::rename(s, d)
         .map_err(|error| PyError::from_io_error2(&error, Some(&s_disp), Some(&d_disp)))?;
     Ok(Value::none())
 }
 
-pub(super) fn link(src: PyPath, dst: PyPath) -> Result<Value> {
+pub(super) fn link(interp: &mut Interpreter, src: PyPath, dst: PyPath) -> Result<Value> {
+    interp.emit_audit_event_with("os.link", |_| {
+        Ok([
+            Value::string(src.as_path().to_string_lossy().as_ref()),
+            Value::string(dst.as_path().to_string_lossy().as_ref()),
+            Value::int(DEFAULT_DIR_FD),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     hard_link_path(src.as_path(), dst.as_path())?;
     Ok(Value::none())
 }
@@ -341,8 +397,11 @@ fn host_split(path: &str) -> (String, String) {
     }
 }
 
-pub(super) fn removedirs(name: PyPath) -> Result<Value> {
+pub(super) fn removedirs(interp: &mut Interpreter, name: PyPath) -> Result<Value> {
     let p_str = name.as_path().to_string_lossy().into_owned();
+    interp.emit_audit_event_with("os.rmdir", |_| {
+        Ok([Value::string(&p_str), Value::int(DEFAULT_DIR_FD)])
+    })?;
     std::fs::remove_dir(&p_str).map_err(|e| PyError::from_io_error(&e, Some(&p_str)))?;
     let (mut head, mut tail) = host_split(&p_str);
     if tail.is_empty() {
@@ -351,6 +410,9 @@ pub(super) fn removedirs(name: PyPath) -> Result<Value> {
         tail = t;
     }
     while !head.is_empty() && !tail.is_empty() {
+        interp.emit_audit_event_with("os.rmdir", |_| {
+            Ok([Value::string(&head), Value::int(DEFAULT_DIR_FD)])
+        })?;
         if std::fs::remove_dir(&head).is_err() {
             break;
         }
@@ -361,19 +423,34 @@ pub(super) fn removedirs(name: PyPath) -> Result<Value> {
     Ok(Value::none())
 }
 
-pub(super) fn renames(old: PyPath, new: PyPath) -> Result<Value> {
+pub(super) fn renames(interp: &mut Interpreter, old: PyPath, new: PyPath) -> Result<Value> {
     let old_str = old.as_path().to_string_lossy().into_owned();
     let new_str = new.as_path().to_string_lossy().into_owned();
     let (new_head, new_tail) = host_split(&new_str);
     if !new_head.is_empty() && !new_tail.is_empty() && !Path::new(&new_head).exists() {
+        interp.emit_audit_event_with("os.mkdir", |_| {
+            Ok([
+                Value::string(&new_head),
+                Value::int(0o777),
+                Value::int(DEFAULT_DIR_FD),
+            ])
+        })?;
         std::fs::create_dir_all(&new_head)
             .map_err(|e| PyError::from_io_error(&e, Some(&new_head)))?;
     }
+    interp.emit_audit_event_with("os.rename", |_| {
+        Ok([
+            Value::string(&old_str),
+            Value::string(&new_str),
+            Value::int(DEFAULT_DIR_FD),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     std::fs::rename(&old_str, &new_str)
         .map_err(|e| PyError::from_io_error2(&e, Some(&old_str), Some(&new_str)))?;
     let (old_head, old_tail) = host_split(&old_str);
     if !old_head.is_empty() && !old_tail.is_empty() {
-        let _ = removedirs(PyPath::from(old_head));
+        let _ = removedirs(interp, PyPath::from(old_head));
     }
     Ok(Value::none())
 }
@@ -468,6 +545,14 @@ pub(super) fn utime(
 
     let p = path.as_path();
     let p_disp = p.to_string_lossy();
+    interp.emit_audit_event_with("os.utime", |_| {
+        Ok([
+            Value::string(p_disp.as_ref()),
+            times.cloned().unwrap_or_else(Value::none),
+            ns.cloned().unwrap_or_else(Value::none),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
 
     #[cfg(unix)]
     {
@@ -722,6 +807,13 @@ pub(super) fn chmod(
             }
         }
     }
+    interp.emit_audit_event_with("os.chmod", |_| {
+        Ok([
+            Value::string(&path),
+            Value::int(mode),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     chmod_path(&path, mode, follow_symlinks)?;
     Ok(Value::none())
 }
@@ -862,6 +954,13 @@ pub(super) fn symlink(
             }
         }
     }
+    interp.emit_audit_event_with("os.symlink", |_| {
+        Ok([
+            Value::string(&src),
+            Value::string(&dst),
+            Value::int(DEFAULT_DIR_FD),
+        ])
+    })?;
     symlink_path(&src, &dst, target_is_directory)?;
     Ok(Value::none())
 }

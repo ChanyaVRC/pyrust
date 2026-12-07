@@ -965,6 +965,7 @@ impl Interpreter {
             flags |= VM_HOOK_GC;
         }
         self.vm_hooks_flags = flags;
+        self.audit_hooks_active = self.cold.feature_states.has_audit_hooks();
         if !had_safepoint && flags & VM_HOOK_SAFEPOINT != 0 {
             self.bump_safepoint_epoch();
         }

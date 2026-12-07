@@ -123,6 +123,7 @@ pub(super) fn getframe(
             "call stack is not deep enough".to_string(),
         ));
     }
+    interp.emit_audit_event("sys._getframe", std::slice::from_ref(&frame))?;
     Ok(frame)
 }
 
@@ -274,6 +275,7 @@ pub(super) fn current_frames(
     fn_name: &str,
 ) -> Result<Value> {
     require_no_args(args, fn_name, "_current_frames")?;
+    interp.emit_audit_event("sys._current_frames", &[])?;
     let mut d = crate::value::PyDict::default();
     let frame = interp.build_frame_object(0, pyrust_core::get_current_vm_line() as i64);
     if !frame.is_none() {

@@ -361,7 +361,12 @@ fn get_handle_inheritable_raw(
 
 // ── Python-callable operations ───────────────────────────────────────────────
 
-pub(super) fn open_path(path: PyPath, flags: i64, mode: i64) -> Result<Value> {
+pub(super) fn open_path(
+    interp: &mut crate::interpreter::Interpreter,
+    path: PyPath,
+    flags: i64,
+    mode: i64,
+) -> Result<Value> {
     let p = path.as_path();
     let p_str = p.to_string_lossy();
     if p_str.as_bytes().contains(&0) {
@@ -370,6 +375,19 @@ pub(super) fn open_path(path: PyPath, flags: i64, mode: i64) -> Result<Value> {
             "embedded null byte".to_string(),
         ));
     }
+    #[cfg(unix)]
+    let audit_flags = flags | i64::from(libc::O_CLOEXEC);
+    #[cfg(windows)]
+    let audit_flags = flags | 0x0080; // O_NOINHERIT
+    #[cfg(not(any(unix, windows)))]
+    let audit_flags = flags;
+    interp.emit_audit_event_with("open", |_| {
+        Ok([
+            Value::string(p_str.as_ref()),
+            Value::none(),
+            Value::int(audit_flags),
+        ])
+    })?;
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -821,13 +839,27 @@ pub(super) fn truncate(
         return Err(PyError::named("OSError", "Invalid argument".to_string()));
     }
     match path_or_fd.kind() {
-        ValueKind::Int(fd) => return ftruncate(fd, length),
-        ValueKind::Bool(b) => return ftruncate(i64::from(b), length),
+        ValueKind::Int(fd) => {
+            interp.emit_audit_event_with("os.truncate", |_| {
+                Ok([Value::int(fd), Value::int(length)])
+            })?;
+            return ftruncate(fd, length);
+        }
+        ValueKind::Bool(b) => {
+            let fd = i64::from(b);
+            interp.emit_audit_event_with("os.truncate", |_| {
+                Ok([Value::int(fd), Value::int(length)])
+            })?;
+            return ftruncate(fd, length);
+        }
         _ => {}
     }
     let pv = crate::builtin_modules::genericpath::ops::fspath_resolve(interp, path_or_fd)?;
     let pb = pv.to_path_buf()?;
     let p_str = pb.to_string_lossy();
+    interp.emit_audit_event_with("os.truncate", |_| {
+        Ok([Value::string(p_str.as_ref()), Value::int(length)])
+    })?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(&pb)

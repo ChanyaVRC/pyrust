@@ -684,26 +684,7 @@ impl GlobState {
 
 /// `sys.audit(event, *args)`.
 fn audit(interp: &mut Interpreter, event: &str, args: Vec<Value>) -> Result<()> {
-    let hooks: Vec<Value> = interp
-        .features()
-        .sys_with(|state| state.audit_hooks.clone());
-    if hooks.is_empty() {
-        return Ok(());
-    }
-    let call_args = [
-        ExpandedCallArg {
-            name: None,
-            value: Value::string(event),
-        },
-        ExpandedCallArg {
-            name: None,
-            value: Value::tuple(args),
-        },
-    ];
-    for hook in hooks {
-        interp.call_function_expanded(hook, &call_args)?;
-    }
-    Ok(())
+    interp.emit_audit_event(event, &args)
 }
 
 /// The body of `iglob()` up to (not including) returning the iterator.

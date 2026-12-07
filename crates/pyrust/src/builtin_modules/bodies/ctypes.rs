@@ -129,12 +129,22 @@ fn build_dll_funcptr(
     };
 
     let (addr, sym_name) = match name_or_ordinal.kind() {
-        ValueKind::Str(sym) => (dynlib::lookup_symbol(handle, sym)?, sym.to_string()),
+        ValueKind::Str(sym) => {
+            interp.emit_audit_event_with("ctypes.dlsym", |_| {
+                Ok([dll_val.clone(), name_or_ordinal.clone()])
+            })?;
+            (dynlib::lookup_symbol(handle, sym)?, sym.to_string())
+        }
         #[cfg(windows)]
-        ValueKind::Int(ord) => (
-            dynlib::get_proc_address_ordinal(handle, ord as u16)?,
-            format!("#{ord}"),
-        ),
+        ValueKind::Int(ord) => {
+            interp.emit_audit_event_with("ctypes.dlsym", |_| {
+                Ok([dll_val.clone(), name_or_ordinal.clone()])
+            })?;
+            (
+                dynlib::get_proc_address_ordinal(handle, ord as u16)?,
+                format!("#{ord}"),
+            )
+        }
         _ => {
             return Err(PyError::named(
                 "TypeError",
@@ -221,7 +231,15 @@ pyrust_module! {
             let name_str: Option<String> = name.map(|p| p.as_path().to_string_lossy().into_owned());
             let handle_usize = match handle {
                 Some(h) => h.expect_i64(FN_NAME, "handle")? as usize,
-                None => dynlib::open_library(name_str.as_deref(), mode_i32)?,
+                None => {
+                    _interp.emit_audit_event_with("ctypes.dlopen", |_| {
+                        Ok([match &name_str {
+                            Some(s) => Value::string(s),
+                            None => Value::none(),
+                        }])
+                    })?;
+                    dynlib::open_library(name_str.as_deref(), mode_i32)?
+                }
             };
 
             let name_val = match name_str {

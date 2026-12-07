@@ -298,6 +298,162 @@ fn extract_source_text(
     ))
 }
 
+/// Build the `bytes` payload passed as arg 1 to PEP 578's `"compile"` audit
+/// event (`PySys_Audit("compile", "OO", source_bytes, filename)`).
+fn audit_source_bytes(source_val: &Value, source_text: &str) -> Value {
+    match source_val.kind() {
+        ValueKind::Bytes(_) => source_val.clone(),
+        ValueKind::Str(s) => Value::bytes(s.as_bytes().to_vec()),
+        _ => Value::bytes(source_text.as_bytes().to_vec()),
+    }
+}
+
+/// Cold path for `exec(str_or_bytes, ...)` when PEP 578 audit hooks are active:
+/// emits `("compile", (source_bytes, "<string>"))`, compiles to a real
+/// `CodeType`, emits `("exec", (code_obj,))`, and executes it.
+#[cold]
+#[inline(never)]
+fn exec_source_audited(
+    interp: &mut Interpreter,
+    source_val: &Value,
+    source: &str,
+    globals_opt: Option<Value>,
+    locals_opt: Option<Value>,
+    mapping_locals: Option<(Value, Value)>,
+) -> Result<()> {
+    interp.emit_audit_event_slow(
+        "compile",
+        &[
+            audit_source_bytes(source_val, source),
+            Value::string("<string>"),
+        ],
+    )?;
+    let compile_opts = crate::compiler::CompileOptions {
+        optimize: interp.compile_optimize_level(),
+        allow_top_level_await: false,
+    };
+    let (program, linenos) = interp.parse_source_to_stmts_with_warnings(source, "<string>")?;
+    let extra_co_flags = source_future_flags(&program);
+    let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let global_names = crate::interpreter::collect_global_names(&program);
+    let local_names = crate::interpreter::collect_local_names(&[], &program, &global_names, &empty);
+    let local_index: Rc<std::collections::HashMap<String, crate::bytecode::Reg>> = Rc::new(
+        (0u32..)
+            .zip(local_names.iter())
+            .map(|(i, n)| (n.clone(), i))
+            .collect(),
+    );
+    let fn_code = crate::compiler::compile_script_with_options(
+        &program,
+        Rc::clone(&local_index),
+        false,
+        &linenos,
+        "<string>",
+        compile_opts,
+    )
+    .map_err(|e| crate::interpreter::resolve_compile_error(e, source))
+    .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+    let name_mode = crate::interpreter::NameModeProgram::new(
+        program,
+        linenos,
+        "<string>",
+        crate::interpreter::CodeMode::Exec,
+        compile_opts,
+    );
+    let code_obj = crate::interpreter::value_code_object_with_flags(
+        Rc::clone(&fn_code),
+        crate::interpreter::CodeMode::Exec,
+        Rc::clone(&local_index),
+        extra_co_flags,
+        Some(name_mode.clone()),
+    );
+    interp.emit_audit_event_slow("exec", std::slice::from_ref(&code_obj))?;
+    if let Some((mapping, globals)) = mapping_locals {
+        interp.run_code_with_mapping_locals(
+            fn_code,
+            local_index,
+            Some(name_mode),
+            globals,
+            mapping,
+            None,
+        )?;
+        return Ok(());
+    }
+    if let Some(globals) = &globals_opt {
+        interp.setup_exec_code_annotations(Some(&name_mode), globals, locals_opt.as_ref())?;
+    }
+    interp.run_exec_code_with_closure(fn_code, local_index, globals_opt, locals_opt, None)?;
+    Ok(())
+}
+
+/// Cold path for `eval(str_or_bytes, ...)` when PEP 578 audit hooks are active:
+/// trims leading spaces/tabs (matching CPython's `builtin_eval_impl`), emits
+/// `("compile", (source_bytes, "<string>"))`, compiles to a real `CodeType`,
+/// emits `("exec", (code_obj,))`, and evaluates it.
+#[cold]
+#[inline(never)]
+fn eval_source_audited(
+    interp: &mut Interpreter,
+    source: &str,
+    globals_opt: Option<Value>,
+    locals_opt: Option<Value>,
+) -> Result<Value> {
+    let trimmed = source.trim_start_matches([' ', '\t']);
+    interp.emit_audit_event_slow(
+        "compile",
+        &[
+            Value::bytes(trimmed.as_bytes().to_vec()),
+            Value::string("<string>"),
+        ],
+    )?;
+    let compile_opts = crate::compiler::CompileOptions {
+        optimize: interp.compile_optimize_level(),
+        allow_top_level_await: false,
+    };
+    let (program, linenos) =
+        interp.parse_eval_source_to_stmts_with_warnings(trimmed, "<string>")?;
+    let local_index = crate::interpreter::Interpreter::eval_expression_local_index(&program);
+    let fn_code = crate::compiler::compile_eval_expr_with_options(
+        &program,
+        Rc::clone(&local_index),
+        &linenos,
+        "<string>",
+        compile_opts,
+    )
+    .map_err(|e| crate::interpreter::resolve_compile_error(e, trimmed))
+    .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+    let name_mode = crate::interpreter::NameModeProgram::new(
+        program,
+        linenos,
+        "<string>",
+        crate::interpreter::CodeMode::Eval,
+        compile_opts,
+    );
+    let code_obj = crate::interpreter::value_code_object_with_flags(
+        Rc::clone(&fn_code),
+        crate::interpreter::CodeMode::Eval,
+        Rc::clone(&local_index),
+        0,
+        Some(name_mode.clone()),
+    );
+    interp.emit_audit_event_slow("exec", std::slice::from_ref(&code_obj))?;
+    if let Some(mapping) = locals_opt
+        .as_ref()
+        .filter(|locals| locals.get_dict_rc().is_none())
+        && let Some(globals) = &globals_opt
+    {
+        return interp.run_code_with_mapping_locals(
+            fn_code,
+            local_index,
+            Some(name_mode),
+            globals.clone(),
+            mapping.clone(),
+            None,
+        );
+    }
+    interp.run_eval_code_dispatch(fn_code, local_index, globals_opt, locals_opt)
+}
+
 /// Extract `filename` for `compile()` from `str`, `bytes`, `bytearray`, or
 /// `os.PathLike` (`__fspath__`).
 fn extract_compile_filename(interp: &mut Interpreter, val: &Value) -> Result<String> {

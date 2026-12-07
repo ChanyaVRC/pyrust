@@ -605,6 +605,20 @@ impl Interpreter {
             (None, exec_meta)
         };
 
+        self.emit_audit_event_with("code.__new__", |_| {
+            Ok([
+                Value::bytes(code_bytes.clone()),
+                Value::string(filename.as_str()),
+                Value::string(name.as_str()),
+                Value::int(argcount),
+                Value::int(posonlyargcount),
+                Value::int(kwonlyargcount),
+                Value::int(nlocals),
+                Value::int(stacksize),
+                Value::int(flags),
+            ])
+        })?;
+
         let replaced = pyrust_builtins::code::CodeBuild {
             name,
             qualname,

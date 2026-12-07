@@ -733,21 +733,14 @@ fn audit(
     cwd: &Value,
     env: &Value,
 ) -> Result<()> {
-    let sys = imported(interp, "sys")?;
-    if let Some(hook) = crate::builtin_modules::bz2::support::getattr_opt(interp, &sys, "audit")? {
-        call(
-            interp,
-            hook,
-            &[
-                Value::string("subprocess.Popen"),
-                executable.clone(),
-                cmd_args.clone(),
-                cwd.clone(),
-                env.clone(),
-            ],
-        )?;
-    }
-    Ok(())
+    interp.emit_audit_event_with("subprocess.Popen", |_| {
+        Ok([
+            executable.clone(),
+            cmd_args.clone(),
+            cwd.clone(),
+            env.clone(),
+        ])
+    })
 }
 
 /// `Popen.__init__`.

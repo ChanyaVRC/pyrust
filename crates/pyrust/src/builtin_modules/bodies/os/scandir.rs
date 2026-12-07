@@ -77,24 +77,42 @@ fn make_native_instance<T: 'static>(class: Rc<RefCell<PyClass>>, state: T) -> Re
 }
 
 pub(super) fn scandir_open(interp: &mut Interpreter, path_arg: Option<&Value>) -> Result<Value> {
-    let (path_buf, base_str, base_bytes, is_bytes) = match path_arg {
-        None => (PathBuf::from("."), ".".to_string(), b".".to_vec(), false),
-        Some(v) if v.is_none() => (PathBuf::from("."), ".".to_string(), b".".to_vec(), false),
+    let (path_buf, base_str, base_bytes, is_bytes, audit_path) = match path_arg {
+        None => (
+            PathBuf::from("."),
+            ".".to_string(),
+            b".".to_vec(),
+            false,
+            None,
+        ),
+        Some(v) if v.is_none() => (
+            PathBuf::from("."),
+            ".".to_string(),
+            b".".to_vec(),
+            false,
+            None,
+        ),
         Some(v) => {
             let pv = fspath_resolve(interp, v)?;
             let pb = pv.to_path_buf()?;
             match pv {
                 PathValue::Str(s) => {
                     let b = s.as_bytes().to_vec();
-                    (pb, s, b, false)
+                    let ap = Value::string(&s);
+                    (pb, s, b, false, Some(ap))
                 }
                 PathValue::Bytes(b) => {
                     let s = String::from_utf8_lossy(&b).into_owned();
-                    (pb, s, b, true)
+                    let ap = Value::bytes(b.clone());
+                    (pb, s, b, true, Some(ap))
                 }
             }
         }
     };
+
+    interp.emit_audit_event_with("os.scandir", |_| {
+        Ok([audit_path.unwrap_or_else(Value::none)])
+    })?;
 
     let read_dir =
         std::fs::read_dir(&path_buf).map_err(|e| PyError::from_io_error(&e, Some(&base_str)))?;
