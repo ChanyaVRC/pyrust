@@ -342,7 +342,7 @@ impl FirstSet {
 
 /// A compiled pattern.
 #[derive(Debug)]
-pub(super) struct Program {
+pub(crate) struct Program {
     pub(super) insts: Vec<Inst>,
     pub(super) sets: Vec<CharSet>,
     /// Number of mark slots (two per group the program can set).
@@ -365,7 +365,7 @@ pub(super) struct Program {
 
 /// `error(msg)` raised by the compiler (no pattern, no position).
 #[derive(Debug)]
-pub(super) struct CompileError(pub(super) String);
+pub(crate) struct CompileError(pub(crate) String);
 
 type CResult<T> = Result<T, CompileError>;
 
@@ -903,7 +903,7 @@ impl Compiler<'_> {
 
 /// Compile `pattern` (already parsed with final `flags`) for `groups`
 /// capturing groups.
-pub(super) fn compile(
+pub(crate) fn compile(
     pattern: &Seq,
     flags: u32,
     groups: u32,

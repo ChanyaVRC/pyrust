@@ -133,8 +133,11 @@ impl Interpreter {
                     args.len()
                 ));
             }
-            let is_dict = matches!(args[0].kind(), ValueKind::Dict(_));
-            if is_dict {
+            let is_fast_dict = match args[0].kind() {
+                ValueKind::Dict(d) => !d.may_have_object_key(),
+                _ => false,
+            };
+            if is_fast_dict {
                 // pyrust-builtins matches mapping values on `ValueKind`
                 // directly, so a builtin-subclass replacement value
                 // (`class MyInt(int)` / `class MyStr(str)`) would be rejected

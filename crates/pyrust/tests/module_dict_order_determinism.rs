@@ -154,6 +154,10 @@ import multiprocessing.sharedctypes
 import multiprocessing.spawn
 import multiprocessing.synchronize
 import multiprocessing.util
+import re._casefix
+import re._compiler
+import re._constants
+import re._parser
 import sqlite3.dbapi2
 import sqlite3.dump
 import unittest.mock
@@ -206,7 +210,7 @@ names = ["_abc", "_ast", "_asyncio", "_bisect", "_blake2", "_bz2", "_codecs", "_
          "hmac", "html", "http", "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword",
          "linecache", "locale", "logging", "lzma", "mailbox", "marshal", "math", "mimetypes", "mmap", "modulefinder", "multiprocessing", "netrc", "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle",
          "pickletools", "pkgutil", "platform", "plistlib", "poplib", "posixpath", "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue", "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil",
-         "signal", "site", "smtplib", "socket", "socketserver", "sqlite3", "ssl", "stat", "statistics", "string", "stringprep", "subprocess", "symtable", "sys", "sysconfig", "tabnanny", "tarfile",
+         "signal", "site", "smtplib", "socket", "socketserver", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "subprocess", "symtable", "sys", "sysconfig", "tabnanny", "tarfile",
          "tempfile", "textwrap", "this", "threading", "time", "timeit", "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc",
          "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "wsgiref",
          "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo"]
@@ -336,6 +340,10 @@ for name, module in [("os.path", os.path),
                      ("multiprocessing.spawn", multiprocessing.spawn),
                      ("multiprocessing.synchronize", multiprocessing.synchronize),
                      ("multiprocessing.util", multiprocessing.util),
+                     ("re._casefix", re._casefix),
+                     ("re._compiler", re._compiler),
+                     ("re._constants", re._constants),
+                     ("re._parser", re._parser),
                      ("sqlite3.dbapi2", sqlite3.dbapi2),
                      ("sqlite3.dump", sqlite3.dump),
                      ("unittest.mock", unittest.mock),
