@@ -182,7 +182,20 @@ pub fn call_prevalidated(
         }
         return Ok(Value::tuple(vec![receiver.clone()]));
     }
-    call_on_slice(method, bytes, args, kwargs)
+    call_on_slice(method, bytes, args, kwargs).map_err(|err| {
+        if matches!(
+            err.kind(),
+            pyrust_core::PyErrorKind::AttributeError { obj: None, .. }
+        ) {
+            PyError::attribute_error(
+                format!("'bytes' object has no attribute '{method}'"),
+                Some(method.to_string()),
+                Some(receiver.clone()),
+            )
+        } else {
+            err
+        }
+    })
 }
 
 /// Shared `hex(sep=..., bytes_per_sep=1)` helper reused by `memoryview.hex()`.
@@ -283,9 +296,10 @@ pub fn call_on_slice(method: &str, bytes: &[u8], args: &[Value], kwargs: &PyDict
             let merged = merge_single_kwarg("expandtabs", "tabsize", args, kwargs)?;
             bytes_expandtabs(bytes, &merged)
         }
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'bytes' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            None,
         )),
     }
 }

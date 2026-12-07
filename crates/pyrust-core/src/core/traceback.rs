@@ -535,6 +535,119 @@ pub fn format_traceback_with_carets(
     out
 }
 
+/// CPython 3.12.3 `Python/suggestions.c` / `Lib/traceback.py` constants.
+pub const SUGGESTION_MAX_CANDIDATE_ITEMS: i64 = 750;
+pub const SUGGESTION_MAX_STRING_SIZE: i64 = 40;
+pub const SUGGESTION_MOVE_COST: i64 = 2;
+pub const SUGGESTION_CASE_COST: i64 = 1;
+
+fn suggestion_substitution_cost(a: char, b: char) -> i64 {
+    if a == b {
+        return 0;
+    }
+    if a.to_lowercase().eq(b.to_lowercase()) {
+        return SUGGESTION_CASE_COST;
+    }
+    SUGGESTION_MOVE_COST
+}
+
+/// CPython 3.12.3 `Python/suggestions.c:levenshtein_distance` over Unicode
+/// scalar values, returning `max_cost + 1` on early bailout.
+#[cold]
+pub fn levenshtein_chars(a: &[char], b: &[char], max_cost: i64) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let (a, b) = (&a[pre..], &b[pre..]);
+    let mut post = 0;
+    while post < a.len() && post < b.len() && a[a.len() - 1 - post] == b[b.len() - 1 - post] {
+        post += 1;
+    }
+    let (mut a, mut b) = (&a[..a.len() - post], &b[..b.len() - post]);
+    let as_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    if a.is_empty() || b.is_empty() {
+        return SUGGESTION_MOVE_COST * (as_i64(a.len()) + as_i64(b.len()));
+    }
+    if as_i64(a.len()) > SUGGESTION_MAX_STRING_SIZE || as_i64(b.len()) > SUGGESTION_MAX_STRING_SIZE
+    {
+        return max_cost + 1;
+    }
+    if b.len() < a.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if (as_i64(b.len()) - as_i64(a.len())) * SUGGESTION_MOVE_COST > max_cost {
+        return max_cost + 1;
+    }
+    let mut row: Vec<i64> = (1..=as_i64(a.len()))
+        .map(|i| i * SUGGESTION_MOVE_COST)
+        .collect();
+    let mut result = 0;
+    for (bindex, &bchar) in b.iter().enumerate() {
+        let mut distance = as_i64(bindex) * SUGGESTION_MOVE_COST;
+        result = distance;
+        let mut minimum = i64::MAX;
+        for (index, &achar) in a.iter().enumerate() {
+            let substitute = distance + suggestion_substitution_cost(bchar, achar);
+            distance = row[index];
+            let insert_delete = result.min(distance) + SUGGESTION_MOVE_COST;
+            result = insert_delete.min(substitute);
+            row[index] = result;
+            if result < minimum {
+                minimum = result;
+            }
+        }
+        if minimum > max_cost {
+            return max_cost + 1;
+        }
+    }
+    result
+}
+
+/// Pure-Rust CPython 3.12.3 suggestion matcher
+/// (`Python/suggestions.c:calculate_suggestions`), shared between the
+/// uncaught-exception printer and the `traceback` module.
+#[cold]
+pub fn compute_best_suggestion(wrong_name: &str, candidates: &[String]) -> Option<String> {
+    if i64::try_from(candidates.len()).unwrap_or(i64::MAX) > SUGGESTION_MAX_CANDIDATE_ITEMS {
+        return None;
+    }
+    let wrong_chars: Vec<char> = wrong_name.chars().collect();
+    let wrong_len = i64::try_from(wrong_chars.len()).unwrap_or(i64::MAX);
+    if wrong_len > SUGGESTION_MAX_STRING_SIZE {
+        return None;
+    }
+    let mut best_distance = wrong_len;
+    let mut suggestion: Option<String> = None;
+    for possible_name in candidates {
+        if possible_name == wrong_name {
+            // A missing attribute is "found". Don't suggest it (GH-88821).
+            continue;
+        }
+        let possible_chars: Vec<char> = possible_name.chars().collect();
+        let possible_len = i64::try_from(possible_chars.len()).unwrap_or(i64::MAX);
+        // No more than 1/3 of the involved characters should need changed.
+        let max_distance = ((possible_len + wrong_len + 3) * SUGGESTION_MOVE_COST).div_euclid(6);
+        // Don't take matches we've already beaten.
+        let max_distance = max_distance.min(best_distance - 1);
+        if max_distance < 0 {
+            continue;
+        }
+        let current_distance = levenshtein_chars(&wrong_chars, &possible_chars, max_distance);
+        if current_distance > max_distance {
+            continue;
+        }
+        if suggestion.is_none() || current_distance < best_distance {
+            suggestion = Some(possible_name.clone());
+            best_distance = current_distance;
+        }
+    }
+    suggestion
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;

@@ -710,6 +710,7 @@ pyrust_module! {
         constants {
             "__doc__" => Value::string(docs::MODULE_SPEC_DOC),
             "__hash__" => Value::none(),
+            "_initializing" => Value::bool_(false),
         }
 
         fn __init__(args) -> Result<Value> {

@@ -268,7 +268,7 @@ impl Interpreter {
     /// in the interpreter's original dict forces re-execution. Existing entries
     /// in that original dict are resolved before this mapping by
     /// [`Self::load_module`].
-    fn lookup_sys_modules(&mut self, name: &str) -> Result<Option<Value>> {
+    pub(crate) fn lookup_sys_modules(&mut self, name: &str) -> Result<Option<Value>> {
         let cached = self.lookup_import_registry(name)?;
         validate_import_cache_entry(name, cached)
     }
@@ -812,6 +812,11 @@ impl Interpreter {
             }
         }
 
+        // Mark the spec as initializing before putting the module in
+        // `sys.modules` so circular imports observe `_initializing = True`
+        // (matching CPython 3.12's `importlib._bootstrap._load_unlocked`).
+        let _ = self.assign_attr(spec.clone(), "_initializing", Value::bool_(true));
+
         // Register in `sys.modules` BEFORE executing the module body so
         // circular imports and `sys.modules[__name__]` lookups succeed.
         self.cold
@@ -819,20 +824,27 @@ impl Interpreter {
             .borrow_mut()
             .insert(name.to_string(), module.clone());
         if let Err(error) = self.register_in_sys_modules(name, &module) {
+            let _ = self.assign_attr(spec.clone(), "_initializing", Value::bool_(false));
             self.unregister_failed_module(name);
             return Err(error);
         }
 
-        if !effective_loader.is_none()
+        let exec_result = if !effective_loader.is_none()
             && let Ok(exec_fn) = self.get_attr(&effective_loader, "exec_module")
-            && let Err(e) = self.call_function_expanded(
+        {
+            self.call_function_expanded(
                 exec_fn,
                 &[ExpandedCallArg {
                     name: None,
                     value: module.clone(),
                 }],
             )
-        {
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let _ = self.assign_attr(spec.clone(), "_initializing", Value::bool_(false));
+        if let Err(e) = exec_result {
             self.unregister_failed_module(name);
             return Err(e);
         }
@@ -1935,6 +1947,7 @@ impl Interpreter {
                 .map(|dir| dir.to_string_lossy().into_owned());
             // What `PathFinder` / `FileFinder` would have found (issue #3851).
             let spec = self.source_module_spec(name, &module_filename, package_dir.as_deref());
+            let spec_obj = spec.spec.clone();
             // Source modules and functions must observe one namespace
             // owner, not a post-execution `env.values -> PyModule.attrs`
             // snapshot. The module keeps the root globals dict strongly
@@ -1972,6 +1985,11 @@ impl Interpreter {
                 module.insert_attr("__cached__".to_string(), spec.cached);
             }
             let module = Value::py_module(Rc::clone(&module_rc));
+            // Mark the spec as initializing before publishing in `sys.modules`
+            // so circular imports see `_initializing = True` (CPython 3.12).
+            if !spec_obj.is_none() {
+                let _ = self.assign_attr(spec_obj.clone(), "_initializing", Value::bool_(true));
+            }
             // Register before executing the body so a circular import sees
             // this partial object. Script writes are mirrored into its live
             // backing immediately, making already-executed bindings visible.
@@ -1980,12 +1998,19 @@ impl Interpreter {
                 .borrow_mut()
                 .insert(name.to_string(), module.clone());
             if let Err(error) = self.register_in_sys_modules(name, &module) {
+                if !spec_obj.is_none() {
+                    let _ =
+                        self.assign_attr(spec_obj.clone(), "_initializing", Value::bool_(false));
+                }
                 self.unregister_failed_module(name);
                 return Err(error);
             }
             // call_depth is thread_local — the child automatically shares
             // the active host-stack counter.
             let execution_result = sub.exec_import_program_with_linenos(&program, &linenos, &src);
+            if !spec_obj.is_none() {
+                let _ = self.assign_attr(spec_obj, "_initializing", Value::bool_(false));
+            }
             let child_int_max_str_digits = get_int_max_str_digits(&sub);
             set_int_max_str_digits(self, child_int_max_str_digits);
             if let Err(e) = execution_result {

@@ -554,9 +554,10 @@ pub fn call_prevalidated(method: &str, src: &Value, args: &[Value]) -> Result<Va
             }
             Ok(Value::tuple(vec![src.clone()]))
         }
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'str' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(src.clone()),
         )),
     }
 }

@@ -405,17 +405,6 @@ pub(super) fn str_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
 // Suggestions
 // ---------------------------------------------------------------------------
 
-/// `_substitution_cost(ch_a, ch_b)`.
-fn substitution_cost_chars(a: char, b: char) -> i64 {
-    if a == b {
-        return 0;
-    }
-    if a.to_lowercase().eq(b.to_lowercase()) {
-        return CASE_COST;
-    }
-    MOVE_COST
-}
-
 pub(super) fn substitution_cost(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
@@ -507,10 +496,7 @@ fn levenshtein<T>(
 
 /// `_levenshtein_distance` of two strings.
 pub(super) fn levenshtein_chars(a: &[char], b: &[char], max_cost: i64) -> i64 {
-    levenshtein(a, b, max_cost, &mut |x, y| Ok(x == y), &mut |x, y| {
-        Ok(substitution_cost_chars(*x, *y))
-    })
-    .unwrap_or(max_cost + 1)
+    pyrust_core::levenshtein_chars(a, b, max_cost)
 }
 
 /// The characters of an exact `str` without lone surrogates.

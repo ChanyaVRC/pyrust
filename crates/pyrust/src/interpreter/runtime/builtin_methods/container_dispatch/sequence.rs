@@ -112,7 +112,17 @@ impl Interpreter {
                 pyrust_builtins::tuple::call_prevalidated(method, &items, pos)
             }
         } else {
-            pyrust_builtins::tuple::call_prevalidated(method, &items, pos)
+            pyrust_builtins::tuple::call_prevalidated(method, &items, pos).map_err(|err| {
+                if matches!(err.kind(), pyrust_core::PyErrorKind::AttributeError { .. }) {
+                    PyError::attribute_error(
+                        format!("'tuple' object has no attribute '{method}'"),
+                        Some(method.to_string()),
+                        Some(receiver),
+                    )
+                } else {
+                    err
+                }
+            })
         }
     }
 

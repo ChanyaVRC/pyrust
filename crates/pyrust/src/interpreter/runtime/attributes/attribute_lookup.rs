@@ -151,9 +151,10 @@ impl Interpreter {
                             name,
                         ));
                     }
-                    return Err(pyrust_core::py_err!(
-                        "AttributeError",
-                        "'super' object has no attribute '{name}'"
+                    return Err(PyError::attribute_error(
+                        format!("'super' object has no attribute '{name}'"),
+                        Some(name.to_string()),
+                        Some(target.clone()),
                     ));
                 };
                 let user_fn = match value.kind() {
@@ -376,9 +377,10 @@ impl Interpreter {
                         name,
                     ));
                 }
-                Err(pyrust_core::py_err!(
-                    "AttributeError",
-                    "'super' object has no attribute '{name}'"
+                Err(PyError::attribute_error(
+                    format!("'super' object has no attribute '{name}'"),
+                    Some(name.to_string()),
+                    Some(target.clone()),
                 ))
             }
             ValueKind::SuperProxyUnbound { class } => {
@@ -399,9 +401,10 @@ impl Interpreter {
                             name,
                         ))
                     }
-                    _ => Err(pyrust_core::py_err!(
-                        "AttributeError",
-                        "'super' object has no attribute '{name}'"
+                    _ => Err(PyError::attribute_error(
+                        format!("'super' object has no attribute '{name}'"),
+                        Some(name.to_string()),
+                        Some(target.clone()),
                     )),
                 }
             }

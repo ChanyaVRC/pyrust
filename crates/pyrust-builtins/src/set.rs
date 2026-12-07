@@ -197,9 +197,10 @@ pub fn keyword_policy(method: &str) -> Option<KeywordPolicy> {
 /// same storage (#448).
 pub fn call(method: &str, receiver: &Value, args: Vec<Value>) -> Result<Value> {
     let Some(spec) = method_spec(method) else {
-        return Err(PyError::named(
-            "AttributeError",
+        return Err(PyError::attribute_error(
             format!("'set' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(receiver.clone()),
         ));
     };
     spec.validate_positional_arity(args.len())?;

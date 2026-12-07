@@ -235,9 +235,10 @@ pub fn needs_rc(method: &str) -> bool {
 /// (#448).
 pub fn call(method: &str, receiver: &Value, args: Vec<Value>, kwargs: &PyDict) -> Result<Value> {
     let Some(spec) = method_spec(method) else {
-        return Err(PyError::named(
-            "AttributeError",
+        return Err(PyError::attribute_error(
             format!("'dict' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(receiver.clone()),
         ));
     };
     spec.validate_keywords(!kwargs.is_empty())?;
@@ -306,9 +307,10 @@ pub fn call_resolved(
         Method::Copy => receiver
             .dict_with(|dict| Value::dict(dict.clone()))
             .ok_or_else(not_dict),
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'dict' object has no attribute '{}'", method.name()),
+            Some(method.name().to_string()),
+            Some(receiver.clone()),
         )),
     }
 }

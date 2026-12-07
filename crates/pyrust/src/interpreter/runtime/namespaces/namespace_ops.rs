@@ -422,7 +422,7 @@ impl Interpreter {
                     return Err(PyError::attribute_error(
                         attr_err_msg,
                         Some(attr_err_name),
-                        None,
+                        Some(Value::py_module(Rc::clone(m))),
                     ));
                 }
                 out

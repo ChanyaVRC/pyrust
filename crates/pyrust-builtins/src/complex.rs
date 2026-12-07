@@ -83,9 +83,10 @@ pub fn call(method: &str, receiver: &Value, args: Vec<Value>) -> Result<Value> {
                 )),
             }
         }
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'complex' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(receiver.clone()),
         )),
     }
 }
