@@ -56,9 +56,6 @@ pub(super) fn getcwdb() -> Result<Value> {
     Ok(Value::bytes(path_buf_to_bytes(&cwd)))
 }
 
-#[cfg(unix)]
-const DEFAULT_DIR_FD: i64 = libc::AT_FDCWD as i64;
-#[cfg(not(unix))]
 const DEFAULT_DIR_FD: i64 = -1;
 
 pub(super) fn chdir(

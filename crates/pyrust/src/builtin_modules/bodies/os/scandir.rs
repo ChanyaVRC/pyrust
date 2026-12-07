@@ -78,8 +78,20 @@ fn make_native_instance<T: 'static>(class: Rc<RefCell<PyClass>>, state: T) -> Re
 
 pub(super) fn scandir_open(interp: &mut Interpreter, path_arg: Option<&Value>) -> Result<Value> {
     let (path_buf, base_str, base_bytes, is_bytes, audit_path) = match path_arg {
-        None => (PathBuf::from("."), ".".to_string(), b".".to_vec(), false, None),
-        Some(v) if v.is_none() => (PathBuf::from("."), ".".to_string(), b".".to_vec(), false, None),
+        None => (
+            PathBuf::from("."),
+            ".".to_string(),
+            b".".to_vec(),
+            false,
+            None,
+        ),
+        Some(v) if v.is_none() => (
+            PathBuf::from("."),
+            ".".to_string(),
+            b".".to_vec(),
+            false,
+            None,
+        ),
         Some(v) => {
             let pv = fspath_resolve(interp, v)?;
             let pb = pv.to_path_buf()?;
