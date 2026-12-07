@@ -780,7 +780,7 @@ fn cell_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
 /// When `codestring` is empty or unrecognized raw foreign CPython bytecode,
 /// constructs a valid inspectable `CodeType` preserving all 18 metadata fields
 /// (executing it raises a clear error because PyRust is a register VM).
-fn code_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+fn code_type_ctor(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     if args.iter().any(|arg| arg.name.is_some()) {
         return Err(pyrust_core::type_err!("code() takes no keyword arguments"));
     }
@@ -880,6 +880,20 @@ fn code_type_ctor(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
         Some(arg) => require_str_tuple(&arg.value, 18)?,
         None => Vec::new(),
     };
+
+    interp.emit_audit_event_with("code.__new__", |_| {
+        Ok([
+            args[6].value.clone(),
+            args[10].value.clone(),
+            args[11].value.clone(),
+            Value::int(argcount),
+            Value::int(posonlyargcount),
+            Value::int(kwonlyargcount),
+            Value::int(nlocals),
+            Value::int(stacksize),
+            Value::int(flags),
+        ])
+    })?;
 
     // Match PyRust's `co_code` token back to its compiled `FnCode` when
     // rebuilding/copying an existing PyRust code object.

@@ -661,7 +661,7 @@ impl Interpreter {
                                 if *argc == 1
                                     && let Some(argument) = regs.get((*func_reg as usize) + 1)
                                     && let Some(result) =
-                                        Self::try_direct_unary_builtin_call(builtin_name, argument)
+                                        self.try_direct_unary_builtin_call(builtin_name, argument)
                                 {
                                     regs[*func_reg as usize] = result;
                                     continue 'vm;

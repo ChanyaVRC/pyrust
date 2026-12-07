@@ -593,18 +593,43 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     }
     let parsed = parse_raw_mode(&mode)?;
 
+    /// `mode_string()` without `'b'` for the PEP 578 `open` audit event
+    /// (`Modules/_io/fileio.c`: `fileio_init`).
+    fn audit_mode_str(parsed: &RawMode) -> &'static str {
+        if parsed.created {
+            if parsed.readable { "x+" } else { "x" }
+        } else if parsed.appending {
+            if parsed.readable { "a+" } else { "a" }
+        } else if parsed.truncate {
+            if parsed.readable { "w+" } else { "w" }
+        } else if parsed.readable {
+            if parsed.writable { "r+" } else { "r" }
+        } else {
+            "w"
+        }
+    }
+
+    if fd.is_none() && !closefd {
+        return Err(PyError::named(
+            "ValueError",
+            "Cannot use closefd=False with file name".to_string(),
+        ));
+    }
+
+    interp.emit_audit_event_with("open", |_| {
+        Ok([
+            nameobj.clone(),
+            Value::string(audit_mode_str(&parsed)),
+            Value::int(open_flags(&parsed)),
+        ])
+    })?;
+
     let (file, fd_kind, closefd, fd_is_own) = match (fd, path) {
         (Some(fd), _) => {
             let file = crate::builtin_modules::os::clone_fd(fd).map_err(|e| os_error(&e))?;
             (file, Fd::Table(fd), closefd, false)
         }
         (None, Some(path)) => {
-            if !closefd {
-                return Err(PyError::named(
-                    "ValueError",
-                    "Cannot use closefd=False with file name".to_string(),
-                ));
-            }
             match opener {
                 None => {
                     let file = open_path(&path, &parsed)?;

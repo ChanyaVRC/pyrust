@@ -465,6 +465,9 @@ fn smtp_connect_impl(
     if port == 0 {
         port = get_int_attr(interp, self_val, "default_port", SMTP_PORT_VAL)?;
     }
+    interp.emit_audit_event_with("smtplib.connect", |_| {
+        Ok([self_val.clone(), Value::string(&host), Value::int(port)])
+    })?;
 
     let timeout = interp.get_attr(self_val, "timeout")?;
     let sock = call_method(
@@ -806,6 +809,9 @@ pyrust_module! {
             } else {
                 s.0
             };
+            _interp.emit_audit_event_with("smtplib.send", |_| {
+                Ok([self_val.0.clone(), payload.clone()])
+            })?;
             match call_method(_interp, &sock, "sendall", &[payload]) {
                 Ok(_) => Ok(Value::none()),
                 Err(err) if is_os_error(_interp, &err) => {

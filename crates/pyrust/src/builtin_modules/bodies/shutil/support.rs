@@ -283,14 +283,7 @@ pub(super) fn os_name_is_nt(interp: &mut Interpreter) -> Result<bool> {
 
 /// `sys.audit(event, *args)`, when the runtime provides it.
 pub(super) fn audit(interp: &mut Interpreter, event: &str, args: &[Value]) -> Result<()> {
-    let sys = dep(interp, "sys")?;
-    if let Some(hook) = getattr_opt(interp, &sys, "audit")? {
-        let mut pos = Vec::with_capacity(args.len() + 1);
-        pos.push(Value::string(event));
-        pos.extend_from_slice(args);
-        call(interp, hook, &pos)?;
-    }
-    Ok(())
+    interp.emit_audit_event(event, args)
 }
 
 // ---------------------------------------------------------------------------

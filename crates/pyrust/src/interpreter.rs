@@ -500,6 +500,9 @@ pub(crate) struct SharedFeatureStates {
     warnings: std::cell::OnceCell<Box<crate::builtin_modules::warnings::WarningsState>>,
     atexit: RefCell<Option<Vec<Option<AtexitCallback>>>>,
     sys: LazySlot<SysRuntimeState>,
+    /// Fast single-byte flag mirroring `!sys.audit_hooks.is_empty()` so normal
+    /// execution with no audit hooks pays one byte load and zero allocations.
+    has_audit_hooks: Cell<bool>,
 }
 
 impl SharedFeatureStates {
@@ -650,6 +653,19 @@ impl SharedFeatureStates {
             .borrow()
             .as_deref()
             .map_or(0, |state| state.coroutine_origin_tracking_depth)
+    }
+
+    /// Fast single-byte check for whether any `sys.addaudithook` callback has
+    /// been registered. Never touches or allocates the lazy `sys` slot.
+    #[inline(always)]
+    pub(crate) fn has_audit_hooks(&self) -> bool {
+        self.has_audit_hooks.get()
+    }
+
+    /// Register a `sys.addaudithook` callback and arm the fast-path flag.
+    pub(crate) fn add_audit_hook(&self, hook: Value) {
+        self.sys_mut().audit_hooks.push(hook);
+        self.has_audit_hooks.set(true);
     }
 
     #[inline]
@@ -1782,6 +1798,67 @@ impl Interpreter {
     #[inline(always)]
     pub(crate) fn features(&self) -> &SharedFeatureStates {
         &self.cold.feature_states
+    }
+
+    /// Fast single-byte check for whether any PEP 578 audit hook is installed.
+    #[inline(always)]
+    pub(crate) fn has_audit_hooks(&self) -> bool {
+        self.cold.feature_states.has_audit_hooks()
+    }
+
+    /// Notify all registered `sys.addaudithook` callbacks of an audit event.
+    /// Zero overhead when no audit hooks are registered.
+    #[inline(always)]
+    pub(crate) fn emit_audit_event(&mut self, event: &str, event_args: &[Value]) -> Result<()> {
+        if !self.has_audit_hooks() {
+            return Ok(());
+        }
+        self.emit_audit_event_slow(event, event_args)
+    }
+
+    /// Lazily build audit event arguments and notify registered hooks ONLY when
+    /// at least one audit hook is installed. When no hooks are installed,
+    /// `build_args` is never called and zero `Value`s or tuples are constructed.
+    #[inline(always)]
+    pub(crate) fn emit_audit_event_with<const N: usize>(
+        &mut self,
+        event: &str,
+        build_args: impl FnOnce(&mut Self) -> Result<[Value; N]>,
+    ) -> Result<()> {
+        if !self.has_audit_hooks() {
+            return Ok(());
+        }
+        let args = build_args(self)?;
+        self.emit_audit_event_slow(event, &args)
+    }
+
+    /// Out-of-line slow path for dispatching a PEP 578 audit event to all
+    /// registered hooks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn emit_audit_event_slow(
+        &mut self,
+        event: &str,
+        event_args: &[Value],
+    ) -> Result<()> {
+        let hooks: Vec<Value> = self.features().sys_with(|state| state.audit_hooks.clone());
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let call_args = [
+            ExpandedCallArg {
+                name: None,
+                value: Value::string(event),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::tuple(event_args.to_vec()),
+            },
+        ];
+        for hook in hooks {
+            self.call_function_expanded(hook, &call_args)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn new_worker(

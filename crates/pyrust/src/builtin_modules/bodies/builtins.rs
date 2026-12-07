@@ -109,9 +109,10 @@ mod iteration {
 mod reflection {
     use super::{
         ExpandedCallArg, FN_PREFIX, MODULE_NAME, OptValueRef, OptionalArg, PyError, PyValueRef, Rc,
-        Result, UserFunctionKind, Value, ValueKind, attr_name_arg, bind_dict_subclass_globals,
-        calling_frame_has_future_annotations, check_eval_namespaces, check_exec_namespaces,
-        class_suppresses_instance_dict, compare_values, current_locals_value, dir_names,
+        Result, UserFunctionKind, Value, ValueKind, attr_name_arg, audit_source_bytes,
+        bind_dict_subclass_globals, calling_frame_has_future_annotations, check_eval_namespaces,
+        check_exec_namespaces, class_suppresses_instance_dict, compare_values,
+        current_locals_value, dir_names, eval_source_audited, exec_source_audited,
         extract_ast_linenos, extract_compile_filename, extract_source_text,
         inject_builtins_into_globals, instance_is_ast_subclass, invoke_class_method, is_ast_node,
         isinstance_check, issubclass_check, lookup_class_attr, reject_keyword_args_expanded,

@@ -2621,6 +2621,7 @@ pyrust_module! {
 
     fn gethostname(args) -> Result<Value> {
         methods::module_noargs("gethostname", args)?;
+        _interp.emit_audit_event("socket.gethostname", &[])?;
         native_gethostname_impl()
     }
 

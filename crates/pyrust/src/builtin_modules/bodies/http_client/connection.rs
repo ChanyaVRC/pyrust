@@ -102,10 +102,7 @@ fn receiver(args: &[ExpandedCallArg]) -> Result<Value> {
 
 /// `sys.audit(event, *args)`.
 fn audit(interp: &mut Interpreter, event: &str, args: &[Value]) -> Result<()> {
-    let sys = global("sys")?;
-    let mut pos = vec![Value::string(event)];
-    pos.extend_from_slice(args);
-    method(interp, &sys, "audit", &pos).map(|_| ())
+    interp.emit_audit_event(event, args)
 }
 
 /// `self._HTTPConnection__state`.

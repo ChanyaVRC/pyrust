@@ -661,6 +661,9 @@ pyrust_module! {
             };
             let info = ensure_ctype_info(_interp, cls_rc)?;
             let addr = address.expect_i64(FN_NAME, "address")? as usize;
+            _interp.emit_audit_event_with("ctypes.cdata", |_| {
+                Ok([u64_to_py_value(addr as u64)])
+            })?;
             let storage = CDataStorage::from_raw(addr as *mut u8, info.size(), None);
             create_cdata_instance(Rc::clone(cls_rc), storage)
         }
@@ -677,6 +680,9 @@ pyrust_module! {
             let info = ensure_ctype_info(_interp, cls_rc)?;
             let handle_val = _interp.get_attr(&dll.0, "_handle")?;
             let handle = value_to_u64_wrapping(_interp, &handle_val)? as usize;
+            _interp.emit_audit_event_with("ctypes.dlsym", |_| {
+                Ok([dll.0.clone(), Value::string(&*name.0)])
+            })?;
             let sym_addr = dynlib::lookup_symbol(handle, &name.0).map_err(|_| {
                 PyError::named("ValueError", format!("symbol '{}' not found", name.0))
             })?;
@@ -2110,6 +2116,7 @@ pyrust_module! {
 
     fn set_errno(#[positional_only] value: PyIndex) -> Result<Value> {
         let v = value.expect_i64(FN_NAME, "value")? as i32;
+        _interp.emit_audit_event_with("ctypes.set_errno", |_| Ok([Value::int(i64::from(v))]))?;
         Ok(Value::int(i64::from(dynlib::set_errno(v))))
     }
 
@@ -2121,6 +2128,9 @@ pyrust_module! {
     #[cfg(windows)]
     fn set_last_error(#[positional_only] value: PyIndex) -> Result<Value> {
         let v = value.expect_i64(FN_NAME, "value")? as u32;
+        _interp.emit_audit_event_with("ctypes.set_last_error", |_| {
+            Ok([Value::int(i64::from(v))])
+        })?;
         Ok(Value::int(i64::from(dynlib::set_last_error(v))))
     }
 
@@ -2179,6 +2189,12 @@ pyrust_module! {
             Some(idx) => idx.expect_i64(FN_NAME, "mode")? as i32,
             None => dynlib::default_mode() as i32,
         };
+        _interp.emit_audit_event_with("ctypes.dlopen", |_| {
+            Ok([name
+                .as_deref()
+                .map(Value::string)
+                .unwrap_or_else(Value::none)])
+        })?;
         let handle = dynlib::dlopen(name.as_deref(), m)?;
         Ok(u64_to_py_value(handle as u64))
     }
@@ -2196,6 +2212,9 @@ pyrust_module! {
         #[positional_only] name: PyStr<'_>,
     ) -> Result<Value> {
         let h = handle.expect_i64(FN_NAME, "handle")? as usize;
+        _interp.emit_audit_event_with("ctypes.dlsym", |_| {
+            Ok([u64_to_py_value(h as u64), Value::string(&*name.0)])
+        })?;
         let addr = dynlib::dlsym(h, &name.0)?;
         Ok(u64_to_py_value(addr as u64))
     }
@@ -2333,6 +2352,9 @@ pyrust_module! {
     ) -> Result<Value> {
         let sz = size.expect_i64(FN_NAME, "size")?;
         let (addr, _keep) = extract_memory_address(_interp, &ptr.0)?;
+        _interp.emit_audit_event_with("ctypes.string_at", |_| {
+            Ok([u64_to_py_value(addr as u64), Value::int(sz)])
+        })?;
         let max_len = if sz < 0 { None } else { Some(sz as usize) };
         let bytes = read_c_string(addr, max_len)?;
         Ok(Value::bytes(bytes))
@@ -2346,6 +2368,9 @@ pyrust_module! {
     ) -> Result<Value> {
         let sz = size.expect_i64(FN_NAME, "size")?;
         let (addr, _keep) = extract_memory_address(_interp, &ptr.0)?;
+        _interp.emit_audit_event_with("ctypes.wstring_at", |_| {
+            Ok([u64_to_py_value(addr as u64), Value::int(sz)])
+        })?;
         let max_chars = if sz < 0 { None } else { Some(sz as usize) };
         let text = read_c_wstring(addr, max_chars)?;
         Ok(Value::string(text))

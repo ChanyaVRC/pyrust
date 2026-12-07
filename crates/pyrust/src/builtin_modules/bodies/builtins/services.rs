@@ -227,6 +227,9 @@ pyrust_module! {
     fn input(
         #[positional_only] #[default(OptionalArg::Omitted)] prompt: OptValueRef,
     ) -> Result<Value> {
+        _interp.emit_audit_event_with("builtins.input", |_| {
+            Ok([prompt.as_value().cloned().unwrap_or_else(Value::none)])
+        })?;
         // A redirected `sys.stdin` / `sys.stdout` (`io.StringIO`, a custom file
         // object, ...) takes CPython's non-console path: the prompt goes
         // through `sys.stdout.write`, then `sys.stdout.flush()`, and the line

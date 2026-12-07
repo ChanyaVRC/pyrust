@@ -413,6 +413,13 @@ impl Interpreter {
         // so it is handled *before* `__slots__` enforcement — a slotted
         // instance can still be re-typed.
         if name == "__class__" {
+            self.emit_audit_event_with("object.__setattr__", |_| {
+                Ok([
+                    Value::py_instance(Rc::clone(instance)),
+                    Value::string("__class__"),
+                    value.clone(),
+                ])
+            })?;
             return self.retype_instance(instance, value);
         }
         debug_assert!(exception_slot.is_none());

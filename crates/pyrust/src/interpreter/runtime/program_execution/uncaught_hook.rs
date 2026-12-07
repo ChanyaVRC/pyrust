@@ -108,6 +108,18 @@ impl Interpreter {
             Ok(hook) => hook,
             Err(_) => return PyError::runtime(format!("sys.excepthook is missing\n{text}")),
         };
+        if self.has_audit_hooks()
+            && let Err(audit_err) = self.emit_audit_event_slow(
+                "sys.excepthook",
+                &[hook.clone(), exc_type.clone(), exc.clone(), tb.clone()],
+            )
+        {
+            self.exit_if_system_exit(&audit_err);
+            let hook_text = self.render_hook_failure_text(&audit_err, filename, src);
+            return PyError::runtime(format!(
+                "Error in sys.excepthook:\n{hook_text}\n\nOriginal exception was:\n{text}"
+            ));
+        }
         if let Ok(default_hook) = self.get_attr(&sys, "__excepthook__")
             && self
                 .eval_binary(hook.clone(), crate::ast::BinaryOp::Is, default_hook)

@@ -855,6 +855,14 @@ pub(crate) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
             if proto == -1 {
                 proto = 0;
             }
+            interp.emit_audit_event_with("socket.__new__", |_| {
+                Ok([
+                    this.clone(),
+                    Value::int(family),
+                    Value::int(sock_type),
+                    Value::int(proto),
+                ])
+            })?;
             new_state(family, sock_type, proto)?
         }
     };
@@ -908,6 +916,7 @@ pub(crate) fn bind(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
         }
         Ok(sock.family)
     })?;
+    interp.emit_audit_event_with("socket.bind", |_| Ok([this.clone(), address.clone()]))?;
     #[cfg(unix)]
     if family == plat::AF_UNIX {
         let path = super::parse_unix_addr(interp, &address, "bind")?;
@@ -1025,6 +1034,7 @@ pub(crate) fn connect(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Res
     let (this, address) = meth_o("connect", args)?;
     let handle = handle_of(interp, &this)?;
     let timeout = with_socket(&handle, |sock| Ok(sock.timeout))?;
+    interp.emit_audit_event_with("socket.connect", |_| Ok([this.clone(), address.clone()]))?;
     connect_handle(interp, &handle, &address, "connect")?
         .map_err(|e| io_error_to_socket_py(&e, timeout))?;
     Ok(Value::none())
@@ -1034,6 +1044,7 @@ pub(crate) fn connect(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Res
 pub(crate) fn connect_ex(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, address) = meth_o("connect_ex", args)?;
     let handle = handle_of(interp, &this)?;
+    interp.emit_audit_event_with("socket.connect", |_| Ok([this.clone(), address.clone()]))?;
     let errno = match connect_handle(interp, &handle, &address, "connect_ex")? {
         Ok(()) => 0,
         Err(e) => io_error_to_errno(&e),

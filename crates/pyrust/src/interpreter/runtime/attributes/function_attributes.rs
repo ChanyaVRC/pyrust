@@ -92,6 +92,9 @@ impl Interpreter {
                 return Ok(self.build_closure(func));
             }
             "__code__" => {
+                self.emit_audit_event_with("object.__getattr__", |_| {
+                    Ok([target.clone(), Value::string("__code__")])
+                })?;
                 // A lightweight code object carrying the introspection
                 // attributes most consumers read: co_name / co_argcount /
                 // co_varnames (CPython parameter order), plus the
