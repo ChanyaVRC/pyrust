@@ -387,6 +387,9 @@ fn command_doc(cmd: &str) -> Option<&'static str> {
         "condition" => {
             Some("condition bpnumber [condition]\n\nSet a new condition for the breakpoint.")
         }
+        "commands" => Some(
+            "(Pdb) commands [bpnumber]\n(com) ...\n(com) end\n(Pdb)\n\nSpecify a list of commands for breakpoint number bpnumber.\nThe commands themselves are entered on the following lines.\nType a line containing just 'end' to terminate the commands.\nThe commands are executed when the breakpoint is hit.",
+        ),
         "s" | "step" => Some(
             "s(tep)\n\nExecute the current line, stop at the first possible occasion\n(either in a function that is called or in the current\nfunction).",
         ),
@@ -403,6 +406,12 @@ fn command_doc(cmd: &str) -> Option<&'static str> {
             Some("c(ont(inue))\n\nContinue execution, only stop when a breakpoint is encountered.")
         }
         "j" | "jump" => Some("j(ump) lineno\n\nSet the next line that will be executed."),
+        "debug" => Some(
+            "debug code\n\nEnter a recursive debugger that steps through the code\nargument (which is an arbitrary expression or statement to be\nexecuted in the current environment).",
+        ),
+        "interact" => Some(
+            "interact\n\nStart an interactive interpreter whose global namespace\ncontains all the (global and local) names found in the current scope.",
+        ),
         "l" | "list" => {
             Some("l(ist) [first[, last] | .]\n\nList source code for the current file.")
         }
@@ -656,7 +665,7 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
         crate::builtin_modules::macros::link_class_bases(pdb_cls, bases);
     }
 
-    // Bind standard CPython command aliases onto Pdb.
+    // Bind standard CPython command and completion aliases onto Pdb.
     let aliases = [
         ("do_b", "do_break"),
         ("do_cl", "do_clear"),
@@ -679,6 +688,24 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
         ("do_ll", "do_longlist"),
         ("do_h", "do_help"),
         ("do_restart", "do_run"),
+        // Tab-completion aliases matching CPython 3.12.3 Lib/pdb.py.
+        ("complete_commands", "_complete_bpnumber"),
+        ("complete_break", "_complete_location"),
+        ("complete_b", "_complete_location"),
+        ("complete_tbreak", "_complete_location"),
+        ("complete_enable", "_complete_bpnumber"),
+        ("complete_disable", "_complete_bpnumber"),
+        ("complete_condition", "_complete_bpnumber"),
+        ("complete_ignore", "_complete_bpnumber"),
+        ("complete_clear", "_complete_location"),
+        ("complete_cl", "_complete_location"),
+        ("complete_debug", "_complete_expression"),
+        ("complete_print", "_complete_expression"),
+        ("complete_p", "_complete_expression"),
+        ("complete_pp", "_complete_expression"),
+        ("complete_source", "_complete_expression"),
+        ("complete_whatis", "_complete_expression"),
+        ("complete_display", "_complete_expression"),
     ];
     let mut cls_mut = pdb_cls.borrow_mut();
     for (alias, target) in aliases {
@@ -1088,6 +1115,29 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn sigint_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            _signum: PyValue,
+            frame: PyValue,
+        ) -> Result<Value> {
+            let allow = _interp.get_attr(self_val.0, "allow_kbdint")?;
+            if _interp.truthy_value(&allow)? {
+                if let Some(cls) = crate::interpreter::lookup_exc_class("KeyboardInterrupt") {
+                    let exc = call_pos(_interp, Value::py_class(cls), &[])?;
+                    return Err(PyError::raised(exc));
+                }
+                return Err(PyError::named("KeyboardInterrupt", ""));
+            }
+            pdb_message(
+                _interp,
+                self_val.0,
+                "\nProgram interrupted. (Use 'cont' to resume).",
+            )?;
+            call_method(_interp, self_val.0, "set_step", &[])?;
+            call_method(_interp, self_val.0, "set_trace", &[frame.0])?;
+            Ok(Value::none())
+        }
+
         fn reset(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let bdb_cls = bdb_attr(_interp, "Bdb")?;
             let bdb_reset = _interp.get_attr(&bdb_cls, "reset")?;
@@ -1395,7 +1445,7 @@ pyrust_module! {
             Ok(Value::none())
         }
 
-        fn _show_display(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+        fn preloop(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let displaying = _interp.get_attr(self_val.0, "displaying")?;
             let curframe = _interp.get_attr(self_val.0, "curframe")?;
             let entry = call_method(_interp, &displaying, "get", &[curframe])?;
@@ -1411,7 +1461,8 @@ pyrust_module! {
                 }
                 let expr_str = kv[0].as_str().unwrap_or("").to_string();
                 let old_val = &kv[1];
-                let new_val = eval_in_frame_except(_interp, self_val.0, &expr_str, None);
+                let new_val =
+                    call_method(_interp, self_val.0, "_getval_except", &[kv[0].clone()])?;
                 let changed = !values_are_identical(&new_val, old_val)
                     && _interp
                         .eval_binary(new_val.clone(), crate::ast::BinaryOp::Ne, old_val.clone())
@@ -1424,12 +1475,24 @@ pyrust_module! {
                         "__setitem__",
                         &[kv[0].clone(), new_val.clone()],
                     )?;
-                    let new_r = safe_repr(_interp, &new_val, &expr_str);
-                    let old_r = safe_repr(_interp, old_val, &expr_str);
+                    let new_r = call_method(
+                        _interp,
+                        self_val.0,
+                        "_safe_repr",
+                        &[new_val, kv[0].clone()],
+                    )?;
+                    let old_r = call_method(
+                        _interp,
+                        self_val.0,
+                        "_safe_repr",
+                        &[old_val.clone(), kv[0].clone()],
+                    )?;
+                    let new_rs = _interp.render_value_as_str(&new_r)?;
+                    let old_rs = _interp.render_value_as_str(&old_r)?;
                     pdb_message(
                         _interp,
                         self_val.0,
-                        &format!("display {expr_str}: {new_r}  [old: {old_r}]"),
+                        &format!("display {expr_str}: {new_rs}  [old: {old_rs}]"),
                     )?;
                 }
             }
@@ -1441,38 +1504,31 @@ pyrust_module! {
             frame: PyValue,
             traceback: PyValue,
         ) -> Result<Value> {
+            let pdb_cls = pdb_attr(_interp, "Pdb")?;
+            let prev_handler = _interp.get_attr(&pdb_cls, "_previous_sigint_handler")?;
+            if _interp.truthy_value(&prev_handler)? {
+                let signal_mod = _interp.load_module("signal")?;
+                let sigint = _interp.get_attr(&signal_mod, "SIGINT")?;
+                let set_sig = _interp.get_attr(&signal_mod, "signal")?;
+                match call_pos(_interp, set_sig, &[sigint, prev_handler]) {
+                    Ok(_) => {
+                        _interp.assign_attr(pdb_cls, "_previous_sigint_handler", Value::none())?;
+                    }
+                    Err(e) if is_exc_type(_interp, &e, "ValueError") => {}
+                    Err(e) => return Err(e),
+                }
+            }
             call_method(_interp, self_val.0, "setup", &[frame.0, traceback.0])?;
             let cmdqueue = _interp.get_attr(self_val.0, "cmdqueue")?;
-            call_method(
-                _interp,
-                &cmdqueue,
-                "append",
-                &[Value::string("_pdbcmd_print_frame_status")],
-            )?;
-            let loop_res = call_method(_interp, self_val.0, "_cmdloop", &[]);
-            if let Ok(cq) = _interp.get_attr(self_val.0, "cmdqueue")
-                && let Ok(items) = _interp.collect_iterable(&cq)
-                && items
-                    .last()
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s == "_pdbcmd_print_frame_status")
-            {
-                let _ = call_method(_interp, &cq, "pop", &[]);
+            if !_interp.truthy_value(&cmdqueue)? {
+                let stack = _interp.get_attr(self_val.0, "stack")?;
+                let curindex = _interp.get_attr(self_val.0, "curindex")?;
+                let entry = _interp.eval_index(&stack, curindex)?;
+                call_method(_interp, self_val.0, "print_stack_entry", &[entry])?;
             }
+            let loop_res = call_method(_interp, self_val.0, "_cmdloop", &[]);
             let _ = call_method(_interp, self_val.0, "forget", &[]);
             loop_res?;
-            Ok(Value::none())
-        }
-
-        fn _pdbcmd_print_frame_status(
-            #[positional_only] self_val: PyValueRef<'_>,
-            #[default(OptionalArg::Omitted)] _arg: OptValueRef<'_>,
-        ) -> Result<Value> {
-            let stack = _interp.get_attr(self_val.0, "stack")?;
-            let curindex = _interp.get_attr(self_val.0, "curindex")?;
-            let entry = _interp.eval_index(&stack, curindex)?;
-            call_method(_interp, self_val.0, "print_stack_entry", &[entry])?;
-            call_method(_interp, self_val.0, "_show_display", &[])?;
             Ok(Value::none())
         }
 
@@ -1543,6 +1599,87 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn _replace_convenience_variables(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            line: PyStr<'_>,
+        ) -> Result<Value> {
+            let line_str: &str = line.0.as_ref();
+            if !line_str.contains('$') {
+                return Ok(Value::string(line_str));
+            }
+            let io_mod = _interp.load_module("io")?;
+            let string_io_cls = _interp.get_attr(&io_mod, "StringIO")?;
+            let buf = call_pos(_interp, string_io_cls, &[Value::string(line_str)])?;
+            let readline = _interp.get_attr(&buf, "readline")?;
+            let tok_mod = _interp.load_module("tokenize")?;
+            let gen_tokens = _interp.get_attr(&tok_mod, "generate_tokens")?;
+            let token_mod = _interp.load_module("token")?;
+            let tok_op = _interp.get_attr(&token_mod, "OP")?.as_int().unwrap_or(-1);
+            let tok_name = _interp.get_attr(&token_mod, "NAME")?.as_int().unwrap_or(-1);
+            let iter_val = call_pos(_interp, gen_tokens, &[readline])?;
+            let tokens = match _interp.collect_iterable(&iter_val) {
+                Ok(ts) => ts,
+                Err(_) => return Ok(Value::string(line_str)),
+            };
+
+            let mut dollar_start: Option<(i64, i64)> = None;
+            let mut dollar_end: Option<(i64, i64)> = None;
+            let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+            for t in tokens {
+                let parts = _interp.collect_iterable(&t)?;
+                if parts.len() < 4 {
+                    continue;
+                }
+                let ttype = parts[0].as_int().unwrap_or(-1);
+                let tstr = parts[1].as_str().unwrap_or("");
+                let start_items = _interp.collect_iterable(&parts[2])?;
+                let end_items = _interp.collect_iterable(&parts[3])?;
+                if start_items.len() < 2 || end_items.len() < 2 {
+                    continue;
+                }
+                let start = (
+                    start_items[0].as_int().unwrap_or(0),
+                    start_items[1].as_int().unwrap_or(0),
+                );
+                let end = (
+                    end_items[0].as_int().unwrap_or(0),
+                    end_items[1].as_int().unwrap_or(0),
+                );
+                if ttype == tok_op && tstr == "$" {
+                    dollar_start = Some(start);
+                    dollar_end = Some(end);
+                } else if dollar_end == Some(start)
+                    && ttype == tok_name
+                    && let Some(ds) = dollar_start
+                {
+                    replacements.push((
+                        ds.1.max(0) as usize,
+                        end.1.max(0) as usize,
+                        tstr.to_string(),
+                    ));
+                }
+            }
+            if replacements.is_empty() {
+                return Ok(Value::string(line_str));
+            }
+            let chars: Vec<char> = line_str.chars().collect();
+            let mut last_end = 0usize;
+            let mut out = String::new();
+            for (start_col, end_col, name) in replacements {
+                let s = start_col.min(chars.len());
+                let e = end_col.min(chars.len());
+                if s >= last_end {
+                    out.extend(&chars[last_end..s]);
+                    out.push_str(&format!("__pdb_convenience_variables[\"{name}\"]"));
+                    last_end = e;
+                }
+            }
+            if last_end <= chars.len() {
+                out.extend(&chars[last_end..]);
+            }
+            Ok(Value::string(out))
+        }
+
         fn precmd(
             #[positional_only] self_val: PyValueRef<'_>,
             line: PyStr<'_>,
@@ -1591,7 +1728,12 @@ pyrust_module! {
                 )?;
                 s = s[..marker].trim_end().to_string();
             }
-            Ok(Value::string(s))
+            call_method(
+                _interp,
+                self_val.0,
+                "_replace_convenience_variables",
+                &[Value::string(s)],
+            )
         }
 
         fn onecmd(
@@ -1601,21 +1743,6 @@ pyrust_module! {
             let line_str: &str = line.0.as_ref();
             let defining = _interp.get_attr(self_val.0, "commands_defining")?;
             if !_interp.truthy_value(&defining)? {
-                if line_str.starts_with("_pdbcmd") {
-                    let parsed = call_method(
-                        _interp,
-                        self_val.0,
-                        "parseline",
-                        &[Value::string(line_str)],
-                    )?;
-                    let parts = _interp.collect_iterable(&parsed)?;
-                    if let Some(cmd_name) = parts.first().and_then(|v| v.as_str())
-                        && let Ok(method) = _interp.get_attr(self_val.0, cmd_name)
-                    {
-                        let arg_val = parts.get(1).cloned().unwrap_or_else(|| Value::string(""));
-                        return call_pos(_interp, method, &[arg_val]);
-                    }
-                }
                 let cmd_mod = _interp.load_module("cmd")?;
                 let cmd_cls = _interp.get_attr(&cmd_mod, "Cmd")?;
                 let cmd_onecmd = _interp.get_attr(&cmd_cls, "onecmd")?;
@@ -1624,6 +1751,74 @@ pyrust_module! {
                     cmd_onecmd,
                     &[self_val.0.clone(), Value::string(line_str)],
                 );
+            }
+            call_method(
+                _interp,
+                self_val.0,
+                "handle_command_def",
+                &[Value::string(line_str)],
+            )
+        }
+
+        fn handle_command_def(
+            #[positional_only] self_val: PyValueRef<'_>,
+            line: PyStr<'_>,
+        ) -> Result<Value> {
+            let parsed = call_method(
+                _interp,
+                self_val.0,
+                "parseline",
+                &[Value::string(line.0.as_ref())],
+            )?;
+            let parts = _interp.collect_iterable(&parsed)?;
+            let cmd_val = parts.first().cloned().unwrap_or_else(Value::none);
+            let arg_val = parts.get(1).cloned().unwrap_or_else(Value::none);
+            if !_interp.truthy_value(&cmd_val)? {
+                return Ok(Value::bool_(false));
+            }
+            let cmd_str = _interp.render_value_as_str(&cmd_val)?;
+            let bnum = _interp.get_attr(self_val.0, "commands_bnum")?;
+            if cmd_str == "silent" {
+                let silent_map = _interp.get_attr(self_val.0, "commands_silent")?;
+                call_method(
+                    _interp,
+                    &silent_map,
+                    "__setitem__",
+                    &[bnum, Value::bool_(true)],
+                )?;
+                return Ok(Value::bool_(false));
+            }
+            if cmd_str == "end" {
+                return Ok(Value::bool_(true));
+            }
+            let commands = _interp.get_attr(self_val.0, "commands")?;
+            let cmdlist = _interp.eval_index(&commands, bnum.clone())?;
+            let entry = if _interp.truthy_value(&arg_val)? {
+                let arg_str = _interp.render_value_as_str(&arg_val)?;
+                format!("{cmd_str} {arg_str}")
+            } else {
+                cmd_str.clone()
+            };
+            call_method(_interp, &cmdlist, "append", &[Value::string(entry)])?;
+            let func = match _interp.get_attr(self_val.0, &format!("do_{cmd_str}")) {
+                Ok(f) => f,
+                Err(e) if is_exc_type(_interp, &e, "AttributeError") => {
+                    _interp.get_attr(self_val.0, "default")?
+                }
+                Err(e) => return Err(e),
+            };
+            let func_name = _interp.get_attr(&func, "__name__")?;
+            let resuming = _interp.get_attr(self_val.0, "commands_resuming")?;
+            let is_resuming = call_method(_interp, &resuming, "__contains__", &[func_name])?;
+            if _interp.truthy_value(&is_resuming)? {
+                let doprompt_map = _interp.get_attr(self_val.0, "commands_doprompt")?;
+                call_method(
+                    _interp,
+                    &doprompt_map,
+                    "__setitem__",
+                    &[bnum, Value::bool_(false)],
+                )?;
+                return Ok(Value::bool_(true));
             }
             Ok(Value::bool_(false))
         }
@@ -1828,7 +2023,307 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        // ── Tab Completion Helpers ───────────────────────────────────────────
+
+        fn _complete_location(
+            #[positional_only] self_val: PyValueRef<'_>,
+            text: PyStr<'_>,
+            line: PyStr<'_>,
+            begidx: PyValue,
+            endidx: PyValue,
+        ) -> Result<Value> {
+            let trimmed = line.0.trim();
+            if trimmed.ends_with(':') || trimmed.ends_with(',') {
+                return Ok(Value::list(Vec::new()));
+            }
+            let mut ret: Vec<Value> = match call_method(
+                _interp,
+                self_val.0,
+                "_complete_expression",
+                &[
+                    Value::string(text.0.as_ref()),
+                    Value::string(line.0.as_ref()),
+                    begidx.0,
+                    endidx.0,
+                ],
+            ) {
+                Ok(val) => _interp.collect_iterable(&val)?,
+                Err(e) if is_exc_type(_interp, &e, "Exception") => Vec::new(),
+                Err(e) => return Err(e),
+            };
+
+            let glob_mod = _interp.load_module("glob")?;
+            let escape_fn = _interp.get_attr(&glob_mod, "escape")?;
+            let glob_fn = _interp.get_attr(&glob_mod, "glob")?;
+            let escaped = call_pos(_interp, escape_fn, &[Value::string(text.0.as_ref())])?;
+            let escaped_str = _interp.render_value_as_str(&escaped)?;
+            let globs_val = call_pos(_interp, glob_fn, &[Value::string(format!("{escaped_str}*"))])?;
+            let globs = _interp.collect_iterable(&globs_val)?;
+
+            let os_path = _interp.load_module("os.path")?;
+            let isdir = _interp.get_attr(&os_path, "isdir")?;
+            let isfile = _interp.get_attr(&os_path, "isfile")?;
+            for fn_val in globs {
+                let d = call_pos(_interp, isdir.clone(), std::slice::from_ref(&fn_val))?;
+                if _interp.truthy_value(&d)? {
+                    let s = _interp.render_value_as_str(&fn_val)?;
+                    ret.push(Value::string(format!("{s}/")));
+                } else {
+                    let f = call_pos(_interp, isfile.clone(), std::slice::from_ref(&fn_val))?;
+                    if _interp.truthy_value(&f)? {
+                        let s = _interp.render_value_as_str(&fn_val)?;
+                        let lower = s.to_lowercase();
+                        if lower.ends_with(".py") || lower.ends_with(".pyw") {
+                            ret.push(Value::string(format!("{s}:")));
+                        }
+                    }
+                }
+            }
+            Ok(Value::list(ret))
+        }
+
+        fn _complete_bpnumber(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            text: PyStr<'_>,
+            _line: PyValue,
+            _begidx: PyValue,
+            _endidx: PyValue,
+        ) -> Result<Value> {
+            let bp_cls = bdb_attr(_interp, "Breakpoint")?;
+            let bpbynumber = _interp.get_attr(&bp_cls, "bpbynumber")?;
+            let bps = _interp.collect_iterable(&bpbynumber)?;
+            let prefix = text.0.as_ref();
+            let mut out = Vec::new();
+            for (i, bp) in bps.into_iter().enumerate() {
+                if !bp.is_none() {
+                    let s = i.to_string();
+                    if s.starts_with(prefix) {
+                        out.push(Value::string(s));
+                    }
+                }
+            }
+            Ok(Value::list(out))
+        }
+
+        fn _complete_expression(
+            #[positional_only] self_val: PyValueRef<'_>,
+            text: PyStr<'_>,
+            _line: PyValue,
+            _begidx: PyValue,
+            _endidx: PyValue,
+        ) -> Result<Value> {
+            let curframe = _interp.get_attr(self_val.0, "curframe")?;
+            if !_interp.truthy_value(&curframe)? {
+                return Ok(Value::list(Vec::new()));
+            }
+            let f_globals = _interp.get_attr(&curframe, "f_globals")?;
+            let f_locals = _interp.get_attr(self_val.0, "curframe_locals")?;
+            let ns = Value::dict(PyDict::default());
+            call_method(_interp, &ns, "update", &[f_globals])?;
+            call_method(_interp, &ns, "update", &[f_locals])?;
+
+            let text_str: &str = text.0.as_ref();
+            if text_str.contains('.') {
+                let dotted: Vec<&str> = text_str.split('.').collect();
+                let mut obj = match _interp.eval_index(&ns, Value::string(dotted[0])) {
+                    Ok(v) => v,
+                    Err(e) if is_exc_type(_interp, &e, "KeyError") => {
+                        return Ok(Value::list(Vec::new()));
+                    }
+                    Err(e) => return Err(e),
+                };
+                for &part in &dotted[1..dotted.len() - 1] {
+                    match _interp.get_attr(&obj, part) {
+                        Ok(next) => obj = next,
+                        Err(e) if is_exc_type(_interp, &e, "AttributeError") => {
+                            return Ok(Value::list(Vec::new()));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let prefix = format!("{}.", dotted[..dotted.len() - 1].join("."));
+                let tail = dotted[dotted.len() - 1];
+                let dir_val = call_pos(_interp, Value::builtin_function("dir"), &[obj])?;
+                let names = _interp.collect_iterable(&dir_val)?;
+                let mut out = Vec::new();
+                for n in names {
+                    if let Some(s) = n.as_str()
+                        && s.starts_with(tail)
+                    {
+                        out.push(Value::string(format!("{prefix}{s}")));
+                    }
+                }
+                Ok(Value::list(out))
+            } else {
+                let keys_val = call_method(_interp, &ns, "keys", &[])?;
+                let keys = _interp.collect_iterable(&keys_val)?;
+                let mut out = Vec::new();
+                for k in keys {
+                    if let Some(s) = k.as_str() {
+                        if s.starts_with(text_str) {
+                            out.push(k);
+                        }
+                    } else {
+                        let ok =
+                            call_method(_interp, &k, "startswith", &[Value::string(text_str)])?;
+                        if _interp.truthy_value(&ok)? {
+                            out.push(k);
+                        }
+                    }
+                }
+                Ok(Value::list(out))
+            }
+        }
+
         // ── Debugger Commands ────────────────────────────────────────────────
+
+        fn do_commands(
+            #[positional_only] self_val: PyValueRef<'_>,
+            arg: PyStr<'_>,
+        ) -> Result<Value> {
+            let arg_str: &str = arg.0.as_ref();
+            let bnum_val = if arg_str.is_empty() {
+                let bp_cls = bdb_attr(_interp, "Breakpoint")?;
+                let bpbynumber = _interp.get_attr(&bp_cls, "bpbynumber")?;
+                let len = _interp.collect_iterable(&bpbynumber)?.len() as i64;
+                Value::int(len - 1)
+            } else {
+                let int_cls = crate::interpreter::primitive_class_by_name("int")
+                    .map(Value::py_class)
+                    .unwrap_or_else(|| Value::builtin_function("int"));
+                match call_pos(_interp, int_cls, &[Value::string(arg_str)]) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        pdb_error(
+                            _interp,
+                            self_val.0,
+                            "Usage: commands [bnum]\n        ...\n        end",
+                        )?;
+                        return Ok(Value::none());
+                    }
+                }
+            };
+            match call_method(
+                _interp,
+                self_val.0,
+                "get_bpbynumber",
+                std::slice::from_ref(&bnum_val),
+            ) {
+                Ok(_) => {}
+                Err(e) if is_exc_type(_interp, &e, "ValueError") => {
+                    let exc = _interp.materialize_pyerror(e)?;
+                    let err_str = _interp.render_value_as_str(&exc)?;
+                    pdb_error(
+                        _interp,
+                        self_val.0,
+                        &format!("cannot set commands: {err_str}"),
+                    )?;
+                    return Ok(Value::none());
+                }
+                Err(e) => return Err(e),
+            }
+
+            _interp.assign_attr(self_val.0.clone(), "commands_bnum", bnum_val.clone())?;
+            let commands = _interp.get_attr(self_val.0, "commands")?;
+            let commands_doprompt = _interp.get_attr(self_val.0, "commands_doprompt")?;
+            let commands_silent = _interp.get_attr(self_val.0, "commands_silent")?;
+            let has_old = call_method(
+                _interp,
+                &commands,
+                "__contains__",
+                std::slice::from_ref(&bnum_val),
+            )?;
+            let old_command_defs = if _interp.truthy_value(&has_old)? {
+                Some((
+                    _interp.eval_index(&commands, bnum_val.clone())?,
+                    _interp.eval_index(&commands_doprompt, bnum_val.clone())?,
+                    _interp.eval_index(&commands_silent, bnum_val.clone())?,
+                ))
+            } else {
+                None
+            };
+
+            call_method(
+                _interp,
+                &commands,
+                "__setitem__",
+                &[bnum_val.clone(), Value::list(Vec::new())],
+            )?;
+            call_method(
+                _interp,
+                &commands_doprompt,
+                "__setitem__",
+                &[bnum_val.clone(), Value::bool_(true)],
+            )?;
+            call_method(
+                _interp,
+                &commands_silent,
+                "__setitem__",
+                &[bnum_val.clone(), Value::bool_(false)],
+            )?;
+
+            let prompt_back = _interp.get_attr(self_val.0, "prompt")?;
+            _interp.assign_attr(self_val.0.clone(), "prompt", Value::string("(com) "))?;
+            _interp.assign_attr(self_val.0.clone(), "commands_defining", Value::bool_(true))?;
+
+            let loop_res = call_method(_interp, self_val.0, "cmdloop", &[]);
+            let outcome = match loop_res {
+                Ok(_) => Ok(Value::none()),
+                Err(e) if is_exc_type(_interp, &e, "KeyboardInterrupt") => {
+                    let commands = _interp.get_attr(self_val.0, "commands")?;
+                    let commands_doprompt = _interp.get_attr(self_val.0, "commands_doprompt")?;
+                    let commands_silent = _interp.get_attr(self_val.0, "commands_silent")?;
+                    if let Some((old_cmds, old_doprompt, old_silent)) = old_command_defs {
+                        call_method(
+                            _interp,
+                            &commands,
+                            "__setitem__",
+                            &[bnum_val.clone(), old_cmds],
+                        )?;
+                        call_method(
+                            _interp,
+                            &commands_doprompt,
+                            "__setitem__",
+                            &[bnum_val.clone(), old_doprompt],
+                        )?;
+                        call_method(
+                            _interp,
+                            &commands_silent,
+                            "__setitem__",
+                            &[bnum_val, old_silent],
+                        )?;
+                    } else {
+                        let _ = call_method(
+                            _interp,
+                            &commands,
+                            "__delitem__",
+                            std::slice::from_ref(&bnum_val),
+                        );
+                        let _ = call_method(
+                            _interp,
+                            &commands_doprompt,
+                            "__delitem__",
+                            std::slice::from_ref(&bnum_val),
+                        );
+                        let _ = call_method(_interp, &commands_silent, "__delitem__", &[bnum_val]);
+                    }
+                    pdb_error(
+                        _interp,
+                        self_val.0,
+                        "command definition aborted, old commands restored",
+                    )?;
+                    Ok(Value::none())
+                }
+                Err(e) => Err(e),
+            };
+            let _ = _interp.assign_attr(
+                self_val.0.clone(),
+                "commands_defining",
+                Value::bool_(false),
+            );
+            let _ = _interp.assign_attr(self_val.0.clone(), "prompt", prompt_back);
+            outcome
+        }
 
         fn do_break(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -2239,6 +2734,21 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             _arg: PyStr<'_>,
         ) -> Result<Value> {
+            let nosigint = _interp.get_attr(self_val.0, "nosigint")?;
+            if !_interp.truthy_value(&nosigint)? {
+                let signal_mod = _interp.load_module("signal")?;
+                let sigint = _interp.get_attr(&signal_mod, "SIGINT")?;
+                let handler = _interp.get_attr(self_val.0, "sigint_handler")?;
+                let set_sig = _interp.get_attr(&signal_mod, "signal")?;
+                match call_pos(_interp, set_sig, &[sigint, handler]) {
+                    Ok(prev) => {
+                        let pdb_cls = pdb_attr(_interp, "Pdb")?;
+                        _interp.assign_attr(pdb_cls, "_previous_sigint_handler", prev)?;
+                    }
+                    Err(e) if is_exc_type(_interp, &e, "ValueError") => {}
+                    Err(e) => return Err(e),
+                }
+            }
             call_method(_interp, self_val.0, "set_continue", &[])?;
             Ok(Value::int(1))
         }
@@ -2279,6 +2789,52 @@ pyrust_module! {
                     pdb_error(_interp, self_val.0, &format!("Jump failed: {stripped}"))?;
                 }
             }
+            Ok(Value::none())
+        }
+
+        fn do_debug(
+            #[positional_only] self_val: PyValueRef<'_>,
+            arg: PyStr<'_>,
+        ) -> Result<Value> {
+            let sys_mod = _interp.load_module("sys")?;
+            let settrace = _interp.get_attr(&sys_mod, "settrace")?;
+            call_pos(_interp, settrace.clone(), &[Value::none()])?;
+
+            let curframe = _interp.get_attr(self_val.0, "curframe")?;
+            let globals = _interp.get_attr(&curframe, "f_globals")?;
+            let locals = _interp.get_attr(self_val.0, "curframe_locals")?;
+
+            let completekey = _interp.get_attr(self_val.0, "completekey")?;
+            let stdin = _interp.get_attr(self_val.0, "stdin")?;
+            let stdout = _interp.get_attr(self_val.0, "stdout")?;
+            let pdb_cls = pdb_attr(_interp, "Pdb")?;
+            let p = call_pos(_interp, pdb_cls, &[completekey, stdin, stdout])?;
+
+            let cur_prompt = _interp.get_attr(self_val.0, "prompt")?;
+            let cur_prompt_str = _interp.render_value_as_str(&cur_prompt)?;
+            let new_prompt = format!("({}) ", cur_prompt_str.trim());
+            _interp.assign_attr(p.clone(), "prompt", Value::string(new_prompt))?;
+
+            pdb_message(_interp, self_val.0, "ENTERING RECURSIVE DEBUGGER")?;
+            let call_tracing = _interp.get_attr(&sys_mod, "call_tracing")?;
+            let p_run = _interp.get_attr(&p, "run")?;
+            let run_args = Value::tuple(vec![Value::string(arg.0.as_ref()), globals, locals]);
+            if let Err(e) = call_pos(_interp, call_tracing, &[p_run, run_args]) {
+                if is_exc_type(_interp, &e, "Exception") {
+                    let exc = _interp.materialize_pyerror(e)?;
+                    let prev_exc = _interp.active_exception.replace(exc);
+                    let err_res = call_method(_interp, self_val.0, "_error_exc", &[]);
+                    _interp.active_exception = prev_exc;
+                    err_res?;
+                } else {
+                    return Err(e);
+                }
+            }
+            pdb_message(_interp, self_val.0, "LEAVING RECURSIVE DEBUGGER")?;
+            let trace_dispatch = _interp.get_attr(self_val.0, "trace_dispatch")?;
+            call_pos(_interp, settrace, &[trace_dispatch])?;
+            let p_lastcmd = _interp.get_attr(&p, "lastcmd")?;
+            _interp.assign_attr(self_val.0.clone(), "lastcmd", p_lastcmd)?;
             Ok(Value::none())
         }
 
@@ -2750,6 +3306,60 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn complete_undisplay(
+            #[positional_only] self_val: PyValueRef<'_>,
+            text: PyStr<'_>,
+            _line: PyValue,
+            _begidx: PyValue,
+            _endidx: PyValue,
+        ) -> Result<Value> {
+            let displaying = _interp.get_attr(self_val.0, "displaying")?;
+            let curframe = _interp.get_attr(self_val.0, "curframe")?;
+            let cur_map = call_method(
+                _interp,
+                &displaying,
+                "get",
+                &[curframe, Value::dict(PyDict::default())],
+            )?;
+            let keys = _interp.collect_iterable(&cur_map)?;
+            let prefix = text.0.as_ref();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(s) = k.as_str() {
+                    if s.starts_with(prefix) {
+                        out.push(k);
+                    }
+                } else {
+                    let ok = call_method(_interp, &k, "startswith", &[Value::string(prefix)])?;
+                    if _interp.truthy_value(&ok)? {
+                        out.push(k);
+                    }
+                }
+            }
+            Ok(Value::list(out))
+        }
+
+        fn do_interact(
+            #[positional_only] self_val: PyValueRef<'_>,
+            _arg: PyStr<'_>,
+        ) -> Result<Value> {
+            let curframe = _interp.get_attr(self_val.0, "curframe")?;
+            let f_globals = _interp.get_attr(&curframe, "f_globals")?;
+            let f_locals = _interp.get_attr(self_val.0, "curframe_locals")?;
+            let ns = Value::dict(PyDict::default());
+            call_method(_interp, &ns, "update", &[f_globals])?;
+            call_method(_interp, &ns, "update", &[f_locals])?;
+            let code_mod = _interp.load_module("code")?;
+            let interact_fn = _interp.get_attr(&code_mod, "interact")?;
+            call_kw(
+                _interp,
+                interact_fn,
+                &[Value::string("*interactive*")],
+                &[("local", ns)],
+            )?;
+            Ok(Value::none())
+        }
+
         fn do_alias(
             #[positional_only] self_val: PyValueRef<'_>,
             arg: PyStr<'_>,
@@ -2804,6 +3414,32 @@ pyrust_module! {
                 let _ = call_method(_interp, &aliases, "pop", &[Value::string(*first), Value::none()]);
             }
             Ok(Value::none())
+        }
+
+        fn complete_unalias(
+            #[positional_only] self_val: PyValueRef<'_>,
+            text: PyStr<'_>,
+            _line: PyValue,
+            _begidx: PyValue,
+            _endidx: PyValue,
+        ) -> Result<Value> {
+            let aliases = _interp.get_attr(self_val.0, "aliases")?;
+            let keys = _interp.collect_iterable(&aliases)?;
+            let prefix = text.0.as_ref();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(s) = k.as_str() {
+                    if s.starts_with(prefix) {
+                        out.push(k);
+                    }
+                } else {
+                    let ok = call_method(_interp, &k, "startswith", &[Value::string(prefix)])?;
+                    if _interp.truthy_value(&ok)? {
+                        out.push(k);
+                    }
+                }
+            }
+            Ok(Value::list(out))
         }
 
         fn print_stack_trace(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -2975,6 +3611,108 @@ pyrust_module! {
 
             let target_code = _interp.get_attr(&target.0, "code")?;
             call_method(_interp, self_val.0, "run", &[target_code])
+        }
+
+        fn _getval(
+            #[positional_only] self_val: PyValueRef<'_>,
+            arg: PyStr<'_>,
+        ) -> Result<Value> {
+            eval_in_curframe(_interp, self_val.0, arg.0.as_ref())
+        }
+
+        fn _getval_except(
+            #[positional_only] self_val: PyValueRef<'_>,
+            arg: PyStr<'_>,
+            #[default(OptionalArg::Omitted)] frame: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let frame_opt = frame.as_value().filter(|v| !v.is_none());
+            Ok(eval_in_frame_except(_interp, self_val.0, arg.0.as_ref(), frame_opt))
+        }
+
+        fn _error_exc(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let sys_mod = _interp.load_module("sys")?;
+            let exc_fn = _interp.get_attr(&sys_mod, "exception")?;
+            let exc = call_pos(_interp, exc_fn, &[])?;
+            let formatted = call_method(_interp, self_val.0, "_format_exc", &[exc])?;
+            call_method(_interp, self_val.0, "error", &[formatted])?;
+            Ok(Value::none())
+        }
+
+        fn _msg_val_func(
+            #[positional_only] self_val: PyValueRef<'_>,
+            arg: PyStr<'_>,
+            func: PyValue,
+        ) -> Result<Value> {
+            let Ok(val) = call_method(_interp, self_val.0, "_getval", &[Value::string(arg.0.as_ref())])
+            else {
+                return Ok(Value::none());
+            };
+            match call_pos(_interp, func.0, &[val]) {
+                Ok(rendered) => {
+                    call_method(_interp, self_val.0, "message", &[rendered])?;
+                }
+                Err(e) => {
+                    let exc = _interp.materialize_pyerror(e)?;
+                    let prev_exc = _interp.active_exception.replace(exc);
+                    let err_res = call_method(_interp, self_val.0, "_error_exc", &[]);
+                    _interp.active_exception = prev_exc;
+                    err_res?;
+                }
+            }
+            Ok(Value::none())
+        }
+
+        fn _safe_repr(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            obj: PyValue,
+            expr: PyStr<'_>,
+        ) -> Result<Value> {
+            Ok(Value::string(safe_repr(_interp, &obj.0, expr.0.as_ref())))
+        }
+
+        fn _format_exc(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            exc: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::string(format_exc_only(_interp, &exc.0)))
+        }
+
+        fn _compile_error_message(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            expr: PyStr<'_>,
+        ) -> Result<Value> {
+            Ok(Value::string(
+                compile_error_message(_interp, expr.0.as_ref()).unwrap_or_default(),
+            ))
+        }
+
+        fn _getsourcelines(
+            #[positional_only] _self_val: PyValueRef<'_>,
+            obj: PyValue,
+        ) -> Result<Value> {
+            let inspect_mod = _interp.load_module("inspect")?;
+            let getsourcelines = _interp.get_attr(&inspect_mod, "getsourcelines")?;
+            let pair = call_pos(_interp, getsourcelines, &[obj.0])?;
+            let items = _interp.collect_iterable(&pair)?;
+            let lines_val = items.first().cloned().unwrap_or_else(|| Value::list(Vec::new()));
+            let lineno = items
+                .get(1)
+                .and_then(|v| v.as_int())
+                .unwrap_or(1)
+                .max(1);
+            Ok(Value::tuple(vec![lines_val, Value::int(lineno)]))
+        }
+
+        fn _help_message_from_doc(
+            #[positional_only] self_val: PyValueRef<'_>,
+            doc: PyStr<'_>,
+        ) -> Result<Value> {
+            let prompt = _interp
+                .get_attr(self_val.0, "prompt")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "(Pdb) ".to_string());
+            Ok(Value::string(format_help_from_doc(&prompt, doc.0.as_ref())))
         }
     }
 
