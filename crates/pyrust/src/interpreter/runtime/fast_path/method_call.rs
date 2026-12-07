@@ -12,6 +12,34 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
+        // Per-site typed built-in method cache (#3379, #3921): a warm hit
+        // skips `code.names` lookup, name-based routing, registry resolution,
+        // and receiver rebinding.
+        let fillable = match Self::probe_builtin_method_cache(
+            &regs[obj as usize],
+            name_idx,
+            code,
+            call_site_pc,
+        ) {
+            BuiltinMethodSiteHit::Container(handle) => {
+                return self.exec_builtin_container_site_hit(
+                    regs, num_locals, obj, args_base, nargs, handle,
+                );
+            }
+            BuiltinMethodSiteHit::Native(handle) => {
+                return self.exec_builtin_native_site_hit(
+                    regs,
+                    num_locals,
+                    obj,
+                    args_base,
+                    nargs,
+                    handle,
+                    code,
+                    call_site_pc,
+                );
+            }
+            BuiltinMethodSiteHit::Miss { fillable } => fillable,
+        };
         let method: &str = code
             .names
             .get(name_idx as usize)
@@ -21,30 +49,6 @@ impl Interpreter {
                 ))
             })?
             .as_str();
-        // Per-site typed built-in method cache (#3379): a warm site skips
-        // name-based routing, registry resolution, and receiver rebinding.
-        let fillable =
-            match Self::probe_builtin_method_cache(&regs[obj as usize], method, code, call_site_pc)
-            {
-                BuiltinMethodSiteHit::Container(handle) => {
-                    return self.exec_builtin_container_site_hit(
-                        regs, num_locals, obj, args_base, nargs, handle,
-                    );
-                }
-                BuiltinMethodSiteHit::Native(handle) => {
-                    return self.exec_builtin_native_site_hit(
-                        regs,
-                        num_locals,
-                        obj,
-                        args_base,
-                        nargs,
-                        handle,
-                        code,
-                        call_site_pc,
-                    );
-                }
-                BuiltinMethodSiteHit::Miss { fillable } => fillable,
-            };
         let obj_kind = BuiltinContainerKind::classify(regs[obj as usize].as_some());
         if fillable && obj_kind.is_some() {
             Self::fill_builtin_container_method_cache(

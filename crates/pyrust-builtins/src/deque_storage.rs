@@ -10,7 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use pyrust_core::{BuiltinState, BuiltinTypeOps, PyInstance, Value, ValueKind, builtin_ops_is};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, Opaque, PyInstance, Value, ValueKind, builtin_ops_is,
+    intern_attr_key,
+};
 
 pub const TYPE_NAME: &str = "_deque_storage";
 pub const DEQUE_STORAGE_OPS: &DequeStorageOps = &DequeStorageOps;
@@ -29,9 +32,25 @@ pub type DequeData = Rc<RefCell<VecDeque<Value>>>;
 /// is reading it.
 pub type DequeMutationState = Rc<Cell<i64>>;
 
+// Thread-local justification:
+// (a) Why `gil_local!`: holds the `!Send` interned `Rc<str>` key handle for
+//     the `maxlen` native slot so constructing deque storage clones the shared
+//     key without probing the attribute-key interner on every `deque()`.
+// (b) Multi-interpreter / multi-threaded impact: Python threads in one GIL
+//     group share the same interned attribute-key table; independent
+//     interpreters on separate OS threads own their own handle.
+pyrust_core::gil_local! {
+    static MAXLEN_SLOT_KEY: Rc<str> = intern_attr_key("maxlen");
+}
+
 pub struct DequeStorageState {
     data: DequeData,
     mutation_state: DequeMutationState,
+    /// Shared interned key and self-healing slot index hint for `maxlen`
+    /// (#3921), eliminating a linear string scan of `native_slots` on every
+    /// `append` / `appendleft`.
+    maxlen_key: Rc<str>,
+    maxlen_hint: Cell<u16>,
 }
 
 pub struct DequeStorageOps;
@@ -102,6 +121,10 @@ pub fn deque_storage(items: Vec<Value>) -> Value {
     let state = DequeStorageState {
         data: Rc::new(RefCell::new(VecDeque::from(items))),
         mutation_state: Rc::new(Cell::new(0)),
+        maxlen_key: MAXLEN_SLOT_KEY.with(Rc::clone),
+        // Canonical deque layout inserts `_items` at 0 and `maxlen` at 1;
+        // `get_slot_hinted` verifies key identity and refreshes on mismatch.
+        maxlen_hint: Cell::new(1),
     };
     Value::builtin_object(DEQUE_STORAGE_OPS, Box::new(state))
 }
@@ -130,12 +153,28 @@ pub fn mutation_state(value: &Value) -> Option<DequeMutationState> {
 
 #[inline]
 fn with_storage_state<R>(value: &Value, f: impl FnOnce(&DequeStorageState) -> R) -> Option<R> {
-    let ValueKind::BuiltinObject { state, .. } = value.kind() else {
+    let Opaque::BuiltinObject { state, .. } = value.as_opaque()? else {
         return None;
     };
     let borrow = state.borrow();
     let storage = borrow.downcast_ref::<DequeStorageState>()?;
     Some(f(storage))
+}
+
+#[inline]
+fn decode_maxlen(value: Option<&Value>) -> Option<usize> {
+    let value = value?;
+    if value.is_none() {
+        return None;
+    }
+    if let Some(n) = value.as_inline_int() {
+        return (n >= 0).then_some(n as usize);
+    }
+    match value.kind() {
+        ValueKind::Int(n) if n >= 0 => Some(n as usize),
+        ValueKind::Bool(b) => Some(b as usize),
+        _ => None,
+    }
 }
 
 /// Whether `value` is the native `collections.deque.__len__` descriptor.
@@ -183,18 +222,17 @@ pub fn try_push_end(
     let Some(items_val) = inst.attrs.get_slot("_items") else {
         return Err(value);
     };
-    let ValueKind::BuiltinObject { state, .. } = items_val.kind() else {
+    let Some(Opaque::BuiltinObject { state, .. }) = items_val.as_opaque() else {
         return Err(value);
     };
     let borrow = state.borrow();
     let Some(storage) = borrow.downcast_ref::<DequeStorageState>() else {
         return Err(value);
     };
-    let maxlen = match inst.attrs.get_slot("maxlen").map(Value::kind) {
-        Some(ValueKind::Int(n)) if n >= 0 => Some(n as usize),
-        Some(ValueKind::Bool(b)) => Some(b as usize),
-        _ => None,
-    };
+    let maxlen = decode_maxlen(
+        inst.attrs
+            .get_slot_hinted(&storage.maxlen_key, &storage.maxlen_hint),
+    );
     if maxlen == Some(0) {
         storage
             .mutation_state
@@ -362,5 +400,63 @@ mod tests {
             try_push_end(&uninit, Value::int(7), false),
             Err(Value::int(7))
         );
+    }
+
+    #[test]
+    fn maxlen_slot_hint_adapts_to_non_default_slot_order_and_missing_maxlen() {
+        let class = Rc::new(RefCell::new(pyrust_core::PyClass::new(
+            "SubDeque",
+            "SubDeque",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+
+        // Reversed slot order: `maxlen` at 0, `_items` at 1 (default hint is 1).
+        let mut attrs = pyrust_core::InstanceAttrs::new();
+        attrs.insert_slot("maxlen", Value::int(2));
+        attrs.insert_slot(
+            "_items",
+            deque_storage(vec![Value::int(10), Value::int(20)]),
+        );
+        let reversed = PyInstance {
+            class: Rc::clone(&class),
+            attrs,
+        };
+        assert_eq!(
+            try_push_end(&reversed, Value::int(30), false),
+            Ok(Some(Value::int(10)))
+        );
+        assert_eq!(
+            try_push_end(&reversed, Value::int(40), false),
+            Ok(Some(Value::int(20)))
+        );
+        assert_eq!(try_pop_end(&reversed, true), Some(Ok(Value::int(30))));
+
+        // Shifted slot order with extra prefix slot and bool maxlen (`True` == 1).
+        let mut shifted_attrs = pyrust_core::InstanceAttrs::new();
+        shifted_attrs.insert_slot("_extra", Value::int(999));
+        shifted_attrs.insert_slot("_items", deque_storage(vec![]));
+        shifted_attrs.insert_slot("maxlen", Value::bool_(true));
+        let shifted = PyInstance {
+            class: Rc::clone(&class),
+            attrs: shifted_attrs,
+        };
+        assert_eq!(try_push_end(&shifted, Value::int(1), false), Ok(None));
+        assert_eq!(
+            try_push_end(&shifted, Value::int(2), false),
+            Ok(Some(Value::int(1)))
+        );
+        assert_eq!(try_instance_len(&shifted), Some(1));
+
+        // Missing `maxlen` slot behaves as unbounded.
+        let mut no_maxlen_attrs = pyrust_core::InstanceAttrs::new();
+        no_maxlen_attrs.insert_slot("_items", deque_storage(vec![]));
+        let no_maxlen = PyInstance {
+            class,
+            attrs: no_maxlen_attrs,
+        };
+        assert_eq!(try_push_end(&no_maxlen, Value::int(1), false), Ok(None));
+        assert_eq!(try_push_end(&no_maxlen, Value::int(2), false), Ok(None));
+        assert_eq!(try_instance_len(&no_maxlen), Some(2));
     }
 }
