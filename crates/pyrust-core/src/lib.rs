@@ -121,10 +121,10 @@ pub use string_interning::{intern_string, intern_string_value, interned_string_c
 pub use symbol::Symbol;
 pub use traceback::{
     FrameGlobals, FrameInfo, captured_error_frames_len, clone_captured_error_frames,
-    format_traceback, get_current_vm_col_span, get_current_vm_line, get_current_vm_pc,
-    record_traceback_frame, recycle_captured_error_frames, reset_captured_error_frames,
-    reset_current_vm_line, restore_captured_error_frames, set_current_vm_col_span,
-    set_current_vm_line, set_current_vm_pc, take_captured_error_frames,
+    format_traceback, format_traceback_with_carets, get_current_vm_col_span, get_current_vm_line,
+    get_current_vm_pc, record_traceback_frame, recycle_captured_error_frames,
+    reset_captured_error_frames, reset_current_vm_line, restore_captured_error_frames,
+    set_current_vm_col_span, set_current_vm_line, set_current_vm_pc, take_captured_error_frames,
 };
 
 #[cfg(test)]

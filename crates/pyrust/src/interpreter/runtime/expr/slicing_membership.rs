@@ -353,7 +353,7 @@ impl Interpreter {
     /// over every element followed by the membership scan), which was O(n) even
     /// when the match was the first element (#2341).
     fn seq_membership(&mut self, items: &[Value], item: &Value) -> Result<Value> {
-        if !Self::value_search_dispatches(item) {
+        if !Self::value_search_dispatches(item) && self.cold.runtime_config.bytes_warning <= 0 {
             for elem in items {
                 if !elem.cannot_user_eq() {
                     // Non-scalar element: a dispatching element could match
@@ -394,7 +394,8 @@ impl Interpreter {
     /// callback-capable values both permits re-entry and retains CPython's live
     /// list-walk behaviour.
     fn list_membership(&mut self, list: &Value, item: &Value) -> Result<Value> {
-        let item_dispatches = Self::value_search_dispatches(item);
+        let item_dispatches =
+            Self::value_search_dispatches(item) || self.cold.runtime_config.bytes_warning > 0;
         let mut index = 0;
         loop {
             enum Step {

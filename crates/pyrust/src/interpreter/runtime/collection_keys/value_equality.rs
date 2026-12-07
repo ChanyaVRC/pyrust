@@ -37,6 +37,53 @@ fn sequence_item_at(value: &Value, index: usize) -> Option<Value> {
     }
 }
 
+/// CPython 3.12 `BytesWarning` message when `lhs` is `bytes`/`bytearray` and
+/// `rhs` is `str`, or when `lhs` is `bytes` and `rhs` is `int` (including
+/// `bool` and `BigInt`). `bytearray == int` does not warn on CPython 3.12.
+fn bytes_warning_message_for_pair(lhs: &Value, rhs: &Value) -> Option<&'static str> {
+    fn is_str_val(v: &Value) -> bool {
+        match v.kind() {
+            ValueKind::Str(_) => true,
+            ValueKind::PyInstance(_) => {
+                builtin_data_backing(v).is_some_and(|b| matches!(b.kind(), ValueKind::Str(_)))
+            }
+            _ => false,
+        }
+    }
+    fn is_int_val(v: &Value) -> bool {
+        match v.kind() {
+            ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_) => true,
+            ValueKind::PyInstance(_) => builtin_data_backing(v).is_some_and(|b| {
+                matches!(
+                    b.kind(),
+                    ValueKind::Int(_) | ValueKind::BigInt(_) | ValueKind::Bool(_)
+                )
+            }),
+            _ => false,
+        }
+    }
+    let is_bytes = match lhs.kind() {
+        ValueKind::Bytes(_) => true,
+        ValueKind::BuiltinObject { .. }
+            if pyrust_builtins::bytearray::as_bytearray_rc(lhs).is_some() =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    if is_str_val(rhs) {
+        return Some(if is_bytes {
+            "Comparison between bytes and string"
+        } else {
+            "Comparison between bytearray and string"
+        });
+    }
+    if is_bytes && is_int_val(rhs) {
+        return Some("Comparison between bytes and int");
+    }
+    None
+}
+
 impl Interpreter {
     fn dict_items_backing_value(view: &Value) -> Option<Value> {
         if !matches!(
@@ -541,18 +588,26 @@ impl Interpreter {
                 if la.len() != lb.len() {
                     return Ok(false);
                 }
-                match try_seq_fast_eq(&la, &lb) {
-                    SeqFast::Resolved(v) => return Ok(v),
-                    SeqFast::NeedsDispatch => true,
+                if self.cold.runtime_config.bytes_warning > 0 {
+                    true
+                } else {
+                    match try_seq_fast_eq(&la, &lb) {
+                        SeqFast::Resolved(v) => return Ok(v),
+                        SeqFast::NeedsDispatch => true,
+                    }
                 }
             }
             (ValueKind::Tuple(la), ValueKind::Tuple(lb)) => {
                 if la.len() != lb.len() {
                     return Ok(false);
                 }
-                match try_seq_fast_eq(la, lb) {
-                    SeqFast::Resolved(v) => return Ok(v),
-                    SeqFast::NeedsDispatch => true,
+                if self.cold.runtime_config.bytes_warning > 0 {
+                    true
+                } else {
+                    match try_seq_fast_eq(la, lb) {
+                        SeqFast::Resolved(v) => return Ok(v),
+                        SeqFast::NeedsDispatch => true,
+                    }
                 }
             }
             _ => false,
@@ -606,7 +661,9 @@ impl Interpreter {
                 if values_are_identical(a, b) {
                     return Ok(true);
                 }
-                if let Some(equal) = try_dict_fast_eq(&left, &right) {
+                if self.cold.runtime_config.bytes_warning <= 0
+                    && let Some(equal) = try_dict_fast_eq(&left, &right)
+                {
                     return Ok(equal);
                 }
             }
@@ -893,9 +950,47 @@ impl Interpreter {
             || !matches!(b_cmp.kind(), ValueKind::PyInstance(_))
         {
             // At least one side was coerced out of PyInstance.
-            return Ok(a_cmp == b_cmp);
+            if a_cmp == b_cmp {
+                return Ok(true);
+            }
+            if self.cold.runtime_config.bytes_warning > 0 {
+                self.check_bytes_comparison_warning(&a_cmp, &b_cmp)?;
+            }
+            return Ok(false);
+        }
+        if self.cold.runtime_config.bytes_warning > 0 {
+            self.check_bytes_comparison_warning(a, b)?;
         }
         Ok(false)
+    }
+
+    /// Cold `-b` / `-bb` `BytesWarning` check for `bytes`/`bytearray` equality
+    /// comparisons against `str` and `bytes` equality comparisons against `int`
+    /// (matching CPython 3.12's `bytes_richcompare` and `bytearray_richcompare`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_bytes_comparison_warning(&mut self, a: &Value, b: &Value) -> Result<()> {
+        if let Some(msg) =
+            bytes_warning_message_for_pair(a, b).or_else(|| bytes_warning_message_for_pair(b, a))
+        {
+            crate::interpreter::emit_bytes_warning_via_module(self, msg)?;
+        }
+        Ok(())
+    }
+
+    /// Cold one-sided `-b` / `-bb` `BytesWarning` check for explicit
+    /// `bytes.__eq__`/`__ne__` and `bytearray.__eq__`/`__ne__` dunder calls.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_bytes_dunder_comparison_warning(
+        &mut self,
+        recv: &Value,
+        other: &Value,
+    ) -> Result<()> {
+        if let Some(msg) = bytes_warning_message_for_pair(recv, other) {
+            crate::interpreter::emit_bytes_warning_via_module(self, msg)?;
+        }
+        Ok(())
     }
 
     /// Reject a Python equality callback once the retained native comparison

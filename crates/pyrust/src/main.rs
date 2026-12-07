@@ -165,15 +165,20 @@ These variables have equivalent command-line options (see --help for details):\n
 PYTHONDEBUG     : enable parser debug mode (-d)\n\
 PYTHONDEVMODE   : enable Python Development Mode (-X dev)\n\
 PYTHONDONTWRITEBYTECODE: don't write .pyc files (-B)\n\
+PYTHONFAULTHANDLER: dump the Python traceback on fatal errors (-X faulthandler)\n\
 PYTHONINSPECT   : inspect interactively after running script (-i)\n\
 PYTHONINTMAXSTRDIGITS: limit the size of int<->str conversions;\n\
                   0 disables the limit (-X int_max_str_digits=N)\n\
+PYTHONNODEBUGRANGES: don't include extra location information in code objects\n\
+                  (-X no_debug_ranges)\n\
 PYTHONNOUSERSITE: disable user site directory (-s)\n\
 PYTHONOPTIMIZE  : enable level 1 optimizations (-O)\n\
 PYTHONPERFSUPPORT: support the Linux \"perf\" profiler (-X perf)\n\
+PYTHONPROFILEIMPORTTIME: show how long each import takes (-X importtime)\n\
 PYTHONPYCACHEPREFIX: root directory for bytecode cache (pyc) files\n\
                   (-X pycache_prefix)\n\
 PYTHONSAFEPATH  : don't prepend a potentially unsafe path to sys.path (-P)\n\
+PYTHONTRACEMALLOC: trace Python memory allocations (-X tracemalloc[=N])\n\
 PYTHONUNBUFFERED: disable stdout/stderr buffering (-u)\n\
 PYTHONUTF8      : control the UTF-8 mode (-X utf8)\n\
 PYTHONVERBOSE   : trace import statements (-v)\n\
@@ -242,6 +247,18 @@ fn validate_int_max_str_digits(
     }
 }
 
+fn validate_tracemalloc_nframe(
+    raw: &str,
+    source_label: &str,
+) -> std::result::Result<u32, CliUsageError> {
+    match raw.parse::<i64>() {
+        Ok(n) if (0..=i32::MAX as i64).contains(&n) => Ok(n as u32),
+        _ => Err(CliUsageError::fatal(format!(
+            "Fatal Python error: config_init_tracemalloc: {source_label}: invalid number of frames"
+        ))),
+    }
+}
+
 fn parse_cli_args_with_env<F>(
     args: &[String],
     get_env: F,
@@ -257,6 +274,7 @@ where
     let mut version_count: usize = 0;
     let mut help_mode: Option<HelpMode> = None;
     let mut cli_warnoptions: Vec<String> = Vec::new();
+    let mut cli_hash_randomization = false;
     let mut action: Option<CliAction> = None;
     let mut i = 1;
 
@@ -434,6 +452,11 @@ where
                         config.quiet += 1;
                         j += 1;
                     }
+                    b'R' => {
+                        cli_hash_randomization = true;
+                        config.hash_randomization = 1;
+                        j += 1;
+                    }
                     b's' => {
                         config.no_user_site += 1;
                         j += 1;
@@ -606,6 +629,26 @@ where
         {
             config.perf_profiling = true;
         }
+        if let Some(v) = get_env("PYTHONFAULTHANDLER")
+            && !v.is_empty()
+        {
+            config.faulthandler = true;
+        }
+        if let Some(v) = get_env("PYTHONTRACEMALLOC")
+            && !v.is_empty()
+        {
+            config.tracemalloc = validate_tracemalloc_nframe(&v, "PYTHONTRACEMALLOC")?;
+        }
+        if let Some(v) = get_env("PYTHONPROFILEIMPORTTIME")
+            && !v.is_empty()
+        {
+            config.import_time = true;
+        }
+        if let Some(v) = get_env("PYTHONNODEBUGRANGES")
+            && !v.is_empty()
+        {
+            config.no_debug_ranges = true;
+        }
         if let Some(v) = get_env("PYTHONDEVMODE")
             && !v.is_empty()
         {
@@ -666,7 +709,7 @@ where
         if let Some(v) = get_env("PYTHONHASHSEED")
             && !v.is_empty()
         {
-            if v == "0" {
+            if v == "0" && !cli_hash_randomization {
                 config.hash_randomization = 0;
             } else {
                 config.hash_randomization = 1;
@@ -719,6 +762,22 @@ where
             }
             "perf" => {
                 config.perf_profiling = true;
+            }
+            "faulthandler" => {
+                config.faulthandler = true;
+            }
+            "tracemalloc" => match val.as_deref() {
+                None => config.tracemalloc = 1,
+                Some("") => config.tracemalloc = 0,
+                Some(raw) => {
+                    config.tracemalloc = validate_tracemalloc_nframe(raw, "-X tracemalloc=NFRAME")?;
+                }
+            },
+            "importtime" => {
+                config.import_time = true;
+            }
+            "no_debug_ranges" => {
+                config.no_debug_ranges = true;
             }
             _ => {}
         }
@@ -1902,5 +1961,134 @@ mod tests {
         )
         .unwrap();
         assert!(!ignored_i.config.perf_profiling);
+    }
+
+    #[test]
+    fn x_flags_env_vars_and_r_flag_parsing() {
+        // -R accepted (standalone, combined, and overrides PYTHONHASHSEED=0)
+        let r_only = parse_no_env(&["pyrust", "-R", "-c", "pass"]).unwrap();
+        assert_eq!(r_only.config.hash_randomization, 1);
+
+        let rb = parse_no_env(&["pyrust", "-Rb", "-c", "pass"]).unwrap();
+        assert_eq!(rb.config.hash_randomization, 1);
+        assert_eq!(rb.config.bytes_warning, 1);
+
+        let r_vs_env = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-R".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONHASHSEED").then(|| "0".to_string()),
+        )
+        .unwrap();
+        assert_eq!(r_vs_env.config.hash_randomization, 1);
+
+        // -X faulthandler / PYTHONFAULTHANDLER
+        let fh_x = parse_no_env(&["pyrust", "-X", "faulthandler", "-c", "pass"]).unwrap();
+        assert!(fh_x.config.faulthandler);
+        let fh_env = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| (k == "PYTHONFAULTHANDLER").then(|| "0".to_string()),
+        )
+        .unwrap();
+        assert!(fh_env.config.faulthandler);
+        let fh_empty = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| (k == "PYTHONFAULTHANDLER").then(String::new),
+        )
+        .unwrap();
+        assert!(!fh_empty.config.faulthandler);
+        let fh_e = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-E".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONFAULTHANDLER").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(!fh_e.config.faulthandler);
+
+        // -X tracemalloc[=N] / PYTHONTRACEMALLOC
+        let tm_default = parse_no_env(&["pyrust", "-X", "tracemalloc", "-c", "pass"]).unwrap();
+        assert_eq!(tm_default.config.tracemalloc, 1);
+        let tm_3 = parse_no_env(&["pyrust", "-X", "tracemalloc=3", "-c", "pass"]).unwrap();
+        assert_eq!(tm_3.config.tracemalloc, 3);
+        let tm_0 = parse_no_env(&["pyrust", "-X", "tracemalloc=0", "-c", "pass"]).unwrap();
+        assert_eq!(tm_0.config.tracemalloc, 0);
+        assert_eq!(
+            parse_no_env(&["pyrust", "-X", "tracemalloc=-1", "-c", "pass"])
+                .unwrap_err()
+                .exit_code,
+            1
+        );
+        assert_eq!(
+            parse_no_env(&["pyrust", "-X", "tracemalloc=abc", "-c", "pass"])
+                .unwrap_err()
+                .exit_code,
+            1
+        );
+        let tm_env_override = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-X".to_string(),
+                "tracemalloc=0".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONTRACEMALLOC").then(|| "5".to_string()),
+        )
+        .unwrap();
+        assert_eq!(tm_env_override.config.tracemalloc, 0);
+        let tm_e_ignores_bad_env = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-E".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONTRACEMALLOC").then(|| "abc".to_string()),
+        )
+        .unwrap();
+        assert_eq!(tm_e_ignores_bad_env.config.tracemalloc, 0);
+
+        // -X importtime / PYTHONPROFILEIMPORTTIME & -X no_debug_ranges / PYTHONNODEBUGRANGES
+        let it_x = parse_no_env(&["pyrust", "-X", "importtime", "-c", "pass"]).unwrap();
+        assert!(it_x.config.import_time);
+        let ndr_x = parse_no_env(&["pyrust", "-X", "no_debug_ranges", "-c", "pass"]).unwrap();
+        assert!(ndr_x.config.no_debug_ranges);
+        let env_both = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| match k {
+                "PYTHONPROFILEIMPORTTIME" | "PYTHONNODEBUGRANGES" => Some("1".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(env_both.config.import_time);
+        assert!(env_both.config.no_debug_ranges);
+        let iso_ignores = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-I".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| match k {
+                "PYTHONFAULTHANDLER"
+                | "PYTHONTRACEMALLOC"
+                | "PYTHONPROFILEIMPORTTIME"
+                | "PYTHONNODEBUGRANGES" => Some("1".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(!iso_ignores.config.faulthandler);
+        assert_eq!(iso_ignores.config.tracemalloc, 0);
+        assert!(!iso_ignores.config.import_time);
+        assert!(!iso_ignores.config.no_debug_ranges);
     }
 }

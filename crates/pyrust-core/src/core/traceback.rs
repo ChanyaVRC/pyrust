@@ -490,6 +490,16 @@ fn caret_row(
 /// (rule 4) are deferred to later stages; until then those forms carry no span
 /// and stay caret-free.
 pub fn format_traceback(frames: &[FrameInfo], error_line: &str) -> String {
+    format_traceback_with_carets(frames, error_line, true)
+}
+
+/// Format a Python traceback, omitting PEP 657 caret indicator rows when
+/// `show_carets` is `false` (`-X no_debug_ranges` / `PYTHONNODEBUGRANGES`).
+pub fn format_traceback_with_carets(
+    frames: &[FrameInfo],
+    error_line: &str,
+    show_carets: bool,
+) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("Traceback (most recent call last):\n");
     for frame in frames {
@@ -507,7 +517,8 @@ pub fn format_traceback(frames: &[FrameInfo], error_line: &str) -> String {
         }
         // Emit the source line, dedented to a fixed 4-space indent (#2418),
         // then a PEP 657 caret row when this frame carries a column anchor
-        // (#2426).  Carets are placed against the dedented line.
+        // (#2426) and debug ranges are enabled.  Carets are placed against
+        // the dedented line.
         if let Some(src) = &frame.source_line {
             let stripped = src.trim_start();
             if stripped.is_empty() {
@@ -515,7 +526,7 @@ pub fn format_traceback(frames: &[FrameInfo], error_line: &str) -> String {
             }
             let leading = src.chars().count() - stripped.chars().count();
             let _ = writeln!(out, "    {stripped}");
-            if let Some(caret) = caret_row(stripped, leading, frame.col_span) {
+            if show_carets && let Some(caret) = caret_row(stripped, leading, frame.col_span) {
                 out.push_str(&caret);
             }
         }

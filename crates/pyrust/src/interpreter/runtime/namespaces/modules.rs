@@ -1512,6 +1512,42 @@ impl Interpreter {
         if let Some(cached) = self.lookup_sys_modules(name)? {
             return Ok(cached);
         }
+        if !self.cold.runtime_config.import_time {
+            return self.load_module_uncached(name);
+        }
+        self.load_module_timed(name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_module_timed(&mut self, name: &str) -> Result<Value> {
+        let accumulated_copy = {
+            let mut st = self.features().sys_mut();
+            if !st.import_time_header_printed {
+                eprintln!("import time: self [us] | cumulative | imported package");
+                st.import_time_header_printed = true;
+            }
+            let prev = st.import_time_accumulated_us;
+            st.import_time_accumulated_us = 0;
+            st.import_time_level += 1;
+            prev
+        };
+        let t1 = std::time::Instant::now();
+        let result = self.load_module_uncached(name);
+        let cum_us = t1.elapsed().as_micros() as u64;
+        let (level, self_us) = {
+            let mut st = self.features().sys_mut();
+            st.import_time_level = st.import_time_level.saturating_sub(1);
+            let child_us = st.import_time_accumulated_us;
+            st.import_time_accumulated_us = accumulated_copy.saturating_add(cum_us);
+            (st.import_time_level, cum_us.saturating_sub(child_us))
+        };
+        let indent = " ".repeat(level * 2);
+        eprintln!("import time: {self_us:9} | {cum_us:10} | {indent}{name}");
+        result
+    }
+
+    fn load_module_uncached(&mut self, name: &str) -> Result<Value> {
         // Present in PyRust's object-owner map but absent from both import
         // registries means the Python-visible cache entry was deleted. Drop the
         // stale owner and load a fresh object.

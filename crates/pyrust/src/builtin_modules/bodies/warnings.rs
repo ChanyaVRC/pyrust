@@ -292,8 +292,14 @@ pub(crate) fn post_load_init(interp: &mut crate::Interpreter) -> Result<()> {
         return Ok(());
     }
 
-    // `-b` / `-bb`: register BytesWarning filter before explicit `-W` options
-    // so explicit `-W` overrides it, matching CPython 3.12's `warnings._processoptions`.
+    for opt in options {
+        if let Err(msg) = apply_single_warnoption(interp, &opt) {
+            eprintln!("Invalid -W option ignored: {msg}");
+        }
+    }
+
+    // `-b` / `-bb`: register BytesWarning filter at index 0 after `-W` options,
+    // matching CPython 3.12's `Lib/warnings.py` initialization order.
     if bytes_warning >= 2 {
         if let Ok(cls) = built_in_warning_class("BytesWarning") {
             let item = Value::tuple(vec![
@@ -316,12 +322,6 @@ pub(crate) fn post_load_init(interp: &mut crate::Interpreter) -> Result<()> {
             Value::int(0),
         ]);
         add_filter_entry(interp, item, false)?;
-    }
-
-    for opt in options {
-        if let Err(msg) = apply_single_warnoption(interp, &opt) {
-            eprintln!("Invalid -W option ignored: {msg}");
-        }
     }
     Ok(())
 }
@@ -434,23 +434,16 @@ fn apply_single_warnoption(
     Ok(())
 }
 
-/// Emit or raise `BytesWarning` when `-b` / `-bb` is active (issue #3243).
+/// Emit or raise `BytesWarning` when `-b` / `-bb` is active (issue #3243 / #3955).
 pub(crate) fn emit_bytes_warning(interp: &mut crate::Interpreter, message: &str) -> Result<()> {
     let bw = interp.cold.runtime_config.bytes_warning;
     if bw <= 0 {
         return Ok(());
     }
+    // Ensure startup `-b` / `-bb` filters are installed before evaluating
+    // active filters (idempotent via `startup_options_applied`).
+    post_load_init(interp)?;
     let cls = built_in_warning_class("BytesWarning")?;
-    if bw >= 2 {
-        let exc = interp.call_function_expanded(
-            Value::py_class(cls),
-            &[ExpandedCallArg {
-                name: None,
-                value: Value::string(message),
-            }],
-        )?;
-        return Err(PyError::raised(exc));
-    }
     let (filename, lineno, module, registry) =
         if let Some((filename, lineno, module, globals)) = interp.resolve_warning_caller(1) {
             let reg = if matches!(globals.kind(), ValueKind::Dict(_)) {

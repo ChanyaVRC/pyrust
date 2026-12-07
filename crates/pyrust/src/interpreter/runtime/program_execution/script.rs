@@ -457,6 +457,17 @@ impl Interpreter {
         self.initialize_std_stream_encodings();
         self.initialize_script_argv()?;
 
+        if self.cold.runtime_config.faulthandler {
+            let _ = self.load_module("faulthandler")?;
+            crate::interpreter::enable_faulthandler_at_startup(self);
+        }
+        if self.cold.runtime_config.tracemalloc > 0 {
+            crate::interpreter::start_tracemalloc_at_startup(
+                self,
+                i64::from(self.cold.runtime_config.tracemalloc),
+            )?;
+        }
+
         if !self.cold.runtime_config.warnoptions.is_empty()
             || self.cold.runtime_config.bytes_warning > 0
         {
@@ -612,7 +623,11 @@ impl Interpreter {
                 let formatted = if frames.is_empty() {
                     error_line
                 } else {
-                    pyrust_core::format_traceback(&frames, &error_line)
+                    pyrust_core::format_traceback_with_carets(
+                        &frames,
+                        &error_line,
+                        !self.cold.runtime_config.no_debug_ranges,
+                    )
                 };
                 return Err(PyError::runtime(formatted));
             }

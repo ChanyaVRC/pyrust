@@ -32,7 +32,11 @@ impl Interpreter {
             // entered a Python frame.
             error_line
         } else {
-            pyrust_core::format_traceback(frames, &error_line)
+            pyrust_core::format_traceback_with_carets(
+                frames,
+                &error_line,
+                !self.cold.runtime_config.no_debug_ranges,
+            )
         };
         format!("{chain_prefix}{main_tb}")
     }

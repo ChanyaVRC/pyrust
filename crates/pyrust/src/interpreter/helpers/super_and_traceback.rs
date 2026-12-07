@@ -250,7 +250,11 @@ fn format_exception_group_at_depth(
     let exc_line = format_single_exc_line_with_notes(interp, exc);
 
     if !frames.is_empty() {
-        let plain = pyrust_core::format_traceback(frames, &exc_line);
+        let plain = pyrust_core::format_traceback_with_carets(
+            frames,
+            &exc_line,
+            !interp.cold.runtime_config.no_debug_ranges,
+        );
         let mut lines = plain.split('\n');
         if let Some(first) = lines.next() {
             let header = first.replacen(
@@ -466,7 +470,11 @@ fn format_chained_exc_block(
     let exc_line = format_single_exc_line(interp, exc);
     let frames = chained_exc_frames(interp, exc, filename, src);
     match frames {
-        Some(frames) if !frames.is_empty() => pyrust_core::format_traceback(&frames, &exc_line),
+        Some(frames) if !frames.is_empty() => pyrust_core::format_traceback_with_carets(
+            &frames,
+            &exc_line,
+            !interp.cold.runtime_config.no_debug_ranges,
+        ),
         // No traceback: constructed-but-never-raised exception.  CPython omits
         // the traceback header and prints only the `ClassName: msg` line.
         _ => exc_line,
@@ -949,7 +957,11 @@ impl Interpreter {
         let body = if frames.is_empty() {
             format!("{error_line}\n")
         } else {
-            let mut text = pyrust_core::format_traceback(frames, &error_line);
+            let mut text = pyrust_core::format_traceback_with_carets(
+                frames,
+                &error_line,
+                !self.cold.runtime_config.no_debug_ranges,
+            );
             if !text.ends_with('\n') {
                 text.push('\n');
             }
