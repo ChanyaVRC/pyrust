@@ -1999,6 +1999,7 @@ impl Interpreter {
             let execution_result = sub.exec_import_program_with_linenos(&program, &linenos, &src);
             let child_int_max_str_digits = get_int_max_str_digits(&sub);
             set_int_max_str_digits(self, child_int_max_str_digits);
+            self.audit_hooks_active |= sub.audit_hooks_active;
             if let Err(e) = execution_result {
                 // CPython removes a half-initialised module from sys.modules
                 // (and thus the import cache) when its body raises, so a

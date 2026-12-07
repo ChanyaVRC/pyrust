@@ -124,6 +124,14 @@ pub(super) fn putenv(
             "embedded null character".to_string(),
         ));
     }
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.putenv", |_| {
+        Ok([
+            Value::bytes(key.as_bytes().to_vec()),
+            Value::bytes(val.as_bytes().to_vec()),
+        ])
+    })?;
+    #[cfg(not(unix))]
     interp.emit_audit_event_with("os.putenv", |_| Ok([name.clone(), value.clone()]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
@@ -139,6 +147,11 @@ pub(super) fn unsetenv(interp: &mut Interpreter, name: &Value, fn_name: &str) ->
             "illegal environment variable name".to_string(),
         ));
     }
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.unsetenv", |_| {
+        Ok([Value::bytes(key.as_bytes().to_vec())])
+    })?;
+    #[cfg(not(unix))]
     interp.emit_audit_event_with("os.unsetenv", |_| Ok([name.clone()]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
@@ -285,6 +298,14 @@ pub(super) fn environ_setitem(
     }
     let key = require_str(fn_name, &args[1].value, "key")?;
     let value = require_str(fn_name, &args[2].value, "value")?;
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.putenv", |_| {
+        Ok([
+            Value::bytes(key.as_bytes().to_vec()),
+            Value::bytes(value.as_bytes().to_vec()),
+        ])
+    })?;
+    #[cfg(not(unix))]
     interp.emit_audit_event_with("os.putenv", |_| {
         Ok([Value::string(&key), Value::string(&value)])
     })?;
@@ -301,6 +322,11 @@ pub(super) fn environ_delitem(
     fn_name: &str,
 ) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
+    #[cfg(unix)]
+    interp.emit_audit_event_with("os.unsetenv", |_| {
+        Ok([Value::bytes(key.as_bytes().to_vec())])
+    })?;
+    #[cfg(not(unix))]
     interp.emit_audit_event_with("os.unsetenv", |_| Ok([Value::string(&key)]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if std::env::var_os(&key).is_none() {

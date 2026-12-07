@@ -346,6 +346,7 @@ pub(super) fn addaudithook(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
         return Err(err);
     }
     interp.features().add_audit_hook(hook);
+    interp.audit_hooks_active = true;
     Ok(Value::none())
 }
 

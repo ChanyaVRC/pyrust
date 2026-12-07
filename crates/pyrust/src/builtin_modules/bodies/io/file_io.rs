@@ -629,44 +629,42 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
             let file = crate::builtin_modules::os::clone_fd(fd).map_err(|e| os_error(&e))?;
             (file, Fd::Table(fd), closefd, false)
         }
-        (None, Some(path)) => {
-            match opener {
-                None => {
-                    let file = open_path(&path, &parsed)?;
-                    let fd = cfg!(unix).then(|| path_fd(&file));
-                    (file, Fd::Path(fd), true, true)
-                }
-                Some(opener) => {
-                    let flags = open_flags(&parsed);
-                    let fdobj = call(interp, opener, &[nameobj.clone(), Value::int(flags)])?;
-                    if !crate::builtin_modules::bz2::support::is_int(&fdobj) {
-                        return Err(type_error("expected integer from opener"));
-                    }
-                    let fd = int_i64(&fdobj)
-                        .filter(|n| i32::try_from(*n).is_ok())
-                        .ok_or_else(|| {
-                            PyError::named(
-                                "OverflowError",
-                                "Python int too large to convert to C int".to_string(),
-                            )
-                        })?;
-                    if fd < 0 {
-                        return Err(PyError::named(
-                            "ValueError",
-                            format!("opener returned {fd}"),
-                        ));
-                    }
-                    let file = match crate::builtin_modules::os::clone_fd(fd) {
-                        Ok(file) => file,
-                        Err(e) => {
-                            let _ = crate::builtin_modules::os::close_fd_raw(fd);
-                            return Err(os_error(&e));
-                        }
-                    };
-                    (file, Fd::Table(fd), true, true)
-                }
+        (None, Some(path)) => match opener {
+            None => {
+                let file = open_path(&path, &parsed)?;
+                let fd = cfg!(unix).then(|| path_fd(&file));
+                (file, Fd::Path(fd), true, true)
             }
-        }
+            Some(opener) => {
+                let flags = open_flags(&parsed);
+                let fdobj = call(interp, opener, &[nameobj.clone(), Value::int(flags)])?;
+                if !crate::builtin_modules::bz2::support::is_int(&fdobj) {
+                    return Err(type_error("expected integer from opener"));
+                }
+                let fd = int_i64(&fdobj)
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .ok_or_else(|| {
+                        PyError::named(
+                            "OverflowError",
+                            "Python int too large to convert to C int".to_string(),
+                        )
+                    })?;
+                if fd < 0 {
+                    return Err(PyError::named(
+                        "ValueError",
+                        format!("opener returned {fd}"),
+                    ));
+                }
+                let file = match crate::builtin_modules::os::clone_fd(fd) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = crate::builtin_modules::os::close_fd_raw(fd);
+                        return Err(os_error(&e));
+                    }
+                };
+                (file, Fd::Table(fd), true, true)
+            }
+        },
         (None, None) => unreachable!("a path is computed whenever there is no descriptor"),
     };
 

@@ -148,7 +148,7 @@ impl Interpreter {
         }
         match builtin_name {
             "len" => Self::try_direct_builtin_len(argument),
-            "id" if !self.has_audit_hooks() => Some(argument.object_id()),
+            "id" if !self.audit_hooks_active => Some(argument.object_id()),
             _ => None,
         }
     }

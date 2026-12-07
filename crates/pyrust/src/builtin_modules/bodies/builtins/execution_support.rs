@@ -336,8 +336,7 @@ fn exec_source_audited(
     let extra_co_flags = source_future_flags(&program);
     let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
     let global_names = crate::interpreter::collect_global_names(&program);
-    let local_names =
-        crate::interpreter::collect_local_names(&[], &program, &global_names, &empty);
+    let local_names = crate::interpreter::collect_local_names(&[], &program, &global_names, &empty);
     let local_index: Rc<std::collections::HashMap<String, crate::bytecode::Reg>> = Rc::new(
         (0u32..)
             .zip(local_names.iter())
@@ -411,7 +410,8 @@ fn eval_source_audited(
         optimize: interp.compile_optimize_level(),
         allow_top_level_await: false,
     };
-    let (program, linenos) = interp.parse_eval_source_to_stmts_with_warnings(trimmed, "<string>")?;
+    let (program, linenos) =
+        interp.parse_eval_source_to_stmts_with_warnings(trimmed, "<string>")?;
     let local_index = crate::interpreter::Interpreter::eval_expression_local_index(&program);
     let fn_code = crate::compiler::compile_eval_expr_with_options(
         &program,

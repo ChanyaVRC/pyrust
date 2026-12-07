@@ -1274,6 +1274,10 @@ pub struct Interpreter {
     /// padding next to `reraise_is_bare` so `size_of::<Interpreter>()` stays
     /// unchanged; normal execution with all hooks disabled pays one byte test.
     pub(crate) vm_hooks_flags: u8,
+    /// Inline mirror of `cold.feature_states.has_audit_hooks()` packed into
+    /// existing struct padding next to `vm_hooks_flags` so hot VM paths check
+    /// one byte without dereferencing `self.cold`.
+    pub(crate) audit_hooks_active: bool,
 }
 
 /// Per-interpreter mutable state backing `sys` runtime getters/setters and
@@ -1867,6 +1871,7 @@ impl Interpreter {
         recursion_limit: usize,
         cold: Box<InterpreterColdState>,
     ) -> Self {
+        let audit_hooks_active = cold.feature_states.has_audit_hooks();
         Self {
             env,
             active_exception: None,
@@ -1884,6 +1889,7 @@ impl Interpreter {
             cold,
             reraise_is_bare: false,
             vm_hooks_flags: 0,
+            audit_hooks_active,
         }
     }
 }
@@ -1927,6 +1933,7 @@ impl Default for Interpreter {
             cold: Box::default(),
             reraise_is_bare: false,
             vm_hooks_flags: 0,
+            audit_hooks_active: false,
         }
     }
 }
