@@ -68,21 +68,7 @@ impl Interpreter {
                 return Ok(self.globals_for_environment(&func.env));
             }
             "__builtins__" if func.kind == UserFunctionKind::Regular => {
-                let globals = self.globals_for_environment(&func.env);
-                if let Some(builtins_val) = globals
-                    .as_dict()
-                    .and_then(|d| d.get(&StrKey("__builtins__")).cloned())
-                {
-                    if matches!(builtins_val.kind(), ValueKind::Dict(_)) {
-                        return Ok(builtins_val);
-                    }
-                    if let Ok(d) = self.get_attr(&builtins_val, "__dict__") {
-                        return Ok(d);
-                    }
-                    return Ok(builtins_val);
-                }
-                let builtins_mod = self.load_module("builtins")?;
-                return self.get_attr(&builtins_mod, "__dict__");
+                return self.resolve_function_builtins(func);
             }
             // PEP 695: `()` unless a generic `def` (or user code) stored a
             // tuple.  `staticmethod` / `classmethod` objects do not expose it.
@@ -256,6 +242,7 @@ impl Interpreter {
                 | "__kwdefaults__"
                 | "__code__"
                 | "__globals__"
+                | "__builtins__"
                 | "__closure__"
                 | "__annotations__"
                 | "__type_params__"
@@ -269,8 +256,69 @@ impl Interpreter {
         self.get_attr(&func, name)
     }
 
-    pub(super) fn try_get_bound_method_attribute(
+    /// Filter a candidate `__builtins__` value at function-creation time.
+    /// Returns `None` when it is the canonical per-thread `builtins` module so
+    /// ordinary functions pay zero `FnNameOverrides` allocation and never
+    /// materialize `builtins.__dict__` eagerly (#3561, #3959).
+    #[inline]
+    pub(crate) fn capture_custom_builtins_val(val: Value) -> Option<Value> {
+        if let ValueKind::PyModule(module) = val.kind()
+            && crate::interpreter::is_cached_builtins_module(module)
+        {
+            return None;
+        }
+        Some(val)
+    }
+
+    /// Snapshot `globals["__builtins__"]` from `env`'s defining root at
+    /// function-creation time, matching CPython's `_PyEval_BuiltinsFromGlobals`.
+    /// Returns `None` when the root uses the canonical `builtins` module.
+    #[inline]
+    pub(crate) fn capture_function_builtins_for_env(
         &self,
+        env: &pyrust_core::EnvRef,
+    ) -> Option<Value> {
+        let root = crate::interpreter::module_env(env);
+        let root_ref = root.borrow();
+        let candidate = if root_ref.namespace_mapping_authoritative() {
+            let globals = root_ref.namespace_globals();
+            globals
+                .as_dict()
+                .and_then(|d| d.get(&StrKey("__builtins__")).cloned())
+        } else {
+            root_ref
+                .namespace_fastlocal_value("__builtins__")
+                .or_else(|| root_ref.namespace_values().get("__builtins__").cloned())
+        };
+        candidate.and_then(Self::capture_custom_builtins_val)
+    }
+
+    /// Resolve `f.__builtins__` with CPython 3.12.3 semantics (#3959):
+    /// returns the captured builtins object; if it is a `types.ModuleType`
+    /// (including subclasses), unwraps its `__dict__`; otherwise returns the
+    /// captured value verbatim (including custom dicts and arbitrary objects).
+    pub(super) fn resolve_function_builtins(&mut self, func: &UserFunction) -> Result<Value> {
+        if let Some(builtins_val) = func.builtins_override() {
+            let is_module = matches!(builtins_val.kind(), ValueKind::PyModule(_))
+                || matches!(
+                    builtins_val.kind(),
+                    ValueKind::PyInstance(inst)
+                        if class_is_subclass_of(
+                            &inst.borrow().class,
+                            &crate::interpreter::module_type_singleton(),
+                        )
+                );
+            if is_module {
+                return self.get_attr(&builtins_val, "__dict__");
+            }
+            return Ok(builtins_val);
+        }
+        let builtins_mod = self.load_module("builtins")?;
+        self.get_attr(&builtins_mod, "__dict__")
+    }
+
+    pub(super) fn try_get_bound_method_attribute(
+        &mut self,
         target: &Value,
         name: &str,
     ) -> Option<Result<Value>> {
@@ -281,6 +329,10 @@ impl Interpreter {
                 }
                 if name == "__self__" {
                     return Some(Ok(Value::py_instance(Rc::clone(receiver))));
+                }
+                if name == "__builtins__" && function.kind == UserFunctionKind::Regular {
+                    let function = Rc::clone(function);
+                    return Some(self.resolve_function_builtins(&function));
                 }
                 // `method.__getattribute__` forwards `__get__` to `__func__`.
                 if name == "__get__" && function.kind == UserFunctionKind::Regular {
@@ -320,7 +372,7 @@ impl Interpreter {
                 if name == "__self__" {
                     return Some(Ok(Value::py_class(Rc::clone(class))));
                 }
-                if matches!(name, "__get__" | "__type_params__") {
+                if matches!(name, "__get__" | "__type_params__" | "__builtins__") {
                     let inner = if function.kind == UserFunctionKind::ClassMethod {
                         function.wrapped_func.as_ref().map(Rc::clone)
                     } else {
@@ -329,6 +381,9 @@ impl Interpreter {
                     if let Some(inner) = inner
                         && inner.kind == UserFunctionKind::Regular
                     {
+                        if name == "__builtins__" {
+                            return Some(self.resolve_function_builtins(&inner));
+                        }
                         return Some(Ok(if name == "__get__" {
                             pyrust_builtins::type_call_wrapper::descr_get_wrapper(
                                 Value::user_function(inner),

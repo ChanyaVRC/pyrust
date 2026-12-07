@@ -642,6 +642,16 @@ impl SharedFeatureStates {
         }
     }
 
+    /// Fast-path read of `sys.get_coroutine_origin_tracking_depth()` without
+    /// constructing `SysRuntimeState::default()` on every coroutine creation.
+    #[inline]
+    pub(crate) fn coroutine_origin_tracking_depth(&self) -> usize {
+        self.sys
+            .borrow()
+            .as_deref()
+            .map_or(0, |state| state.coroutine_origin_tracking_depth)
+    }
+
     #[inline]
     pub(crate) fn sys_mut(&self) -> RefMut<'_, SysRuntimeState> {
         lazy_slot_mut(&self.sys)
