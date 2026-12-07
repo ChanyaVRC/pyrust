@@ -15,7 +15,7 @@ use crate::builtin_registry::ModuleRegs;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyIndex, PyNumber, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
-use crate::value::{PyDict, PyModule, Value, ValueKind};
+use crate::value::{PyDict, PyKey, PyModule, PySet, Value, ValueKind};
 
 const SKIP_DUNDERS: &[&str] = &[
     "__name__",
@@ -1014,6 +1014,134 @@ define_reexport_shims! {
             )
         }
     },
+
+    // CPython 3.12.3 pure-Python reference modules (#3974).
+    _pyio {
+        constants {
+            "__doc__" => Value::string("Python implementation of the io module.\n"),
+        }
+        init(interp, module) {
+            copy_selected_from(interp, "io", &["__all__"], module)?;
+            copy_all_from(interp, "io", module)?;
+            copy_aliases_from(interp, "_thread", &[("Lock", "allocate_lock")], module)?;
+            let mut flags = PySet::default();
+            flags.insert(PyKey::Int(0));
+            flags.insert(PyKey::Int(1));
+            flags.insert(PyKey::Int(2));
+            if let Ok(os_mod) = interp.load_module("os") {
+                for name in ["SEEK_HOLE", "SEEK_DATA"] {
+                    if let Ok(val) = interp.get_attr(&os_mod, name)
+                        && let Some(n) = val.as_int()
+                    {
+                        flags.insert(PyKey::Int(n));
+                    }
+                }
+            }
+            module
+                .borrow_mut()
+                .insert_attr("valid_seek_flags".to_string(), Value::set(flags));
+            Ok(())
+        }
+    },
+
+    _pydecimal {
+        constants {
+            "__xname__" => Value::string("_pydecimal"),
+            "__name__" => Value::string("decimal"),
+            "__all__" => Value::list(
+                [
+                    "Decimal",
+                    "Context",
+                    "DecimalTuple",
+                    "DefaultContext",
+                    "BasicContext",
+                    "ExtendedContext",
+                    "DecimalException",
+                    "Clamped",
+                    "InvalidOperation",
+                    "DivisionByZero",
+                    "Inexact",
+                    "Rounded",
+                    "Subnormal",
+                    "Overflow",
+                    "Underflow",
+                    "FloatOperation",
+                    "DivisionImpossible",
+                    "InvalidContext",
+                    "ConversionSyntax",
+                    "DivisionUndefined",
+                    "ROUND_DOWN",
+                    "ROUND_HALF_UP",
+                    "ROUND_HALF_EVEN",
+                    "ROUND_CEILING",
+                    "ROUND_FLOOR",
+                    "ROUND_UP",
+                    "ROUND_HALF_DOWN",
+                    "ROUND_05UP",
+                    "setcontext",
+                    "getcontext",
+                    "localcontext",
+                    "MAX_PREC",
+                    "MAX_EMAX",
+                    "MIN_EMIN",
+                    "MIN_ETINY",
+                    "HAVE_THREADS",
+                    "HAVE_CONTEXTVAR",
+                ]
+                .into_iter()
+                .map(Value::string)
+                .collect(),
+            ),
+        }
+        init(interp, module) {
+            copy_selected_from(interp, "decimal", &["__doc__"], module)?;
+            copy_all_from(interp, "decimal", module)
+        }
+    },
+
+    _pydatetime {
+        constants {
+            "__doc__" => Value::string(
+                "Concrete date/time and related types.\n\n\
+                 See http://www.iana.org/time-zones/repository/tz-link.html for\n\
+                 time zone and DST data sources.\n",
+            ),
+            "__all__" => Value::tuple(
+                [
+                    "date",
+                    "datetime",
+                    "time",
+                    "timedelta",
+                    "timezone",
+                    "tzinfo",
+                    "MINYEAR",
+                    "MAXYEAR",
+                    "UTC",
+                ]
+                .into_iter()
+                .map(Value::string)
+                .collect(),
+            ),
+        }
+        init(interp, module) {
+            copy_selected_from(
+                interp,
+                "datetime",
+                &[
+                    "MAXYEAR",
+                    "MINYEAR",
+                    "UTC",
+                    "date",
+                    "datetime",
+                    "time",
+                    "timedelta",
+                    "timezone",
+                    "tzinfo",
+                ],
+                module,
+            )
+        }
+    },
 }
 
 // ── Uniform Registration Dispatch Across All 47 Shims ────────────────────────
@@ -1100,4 +1228,7 @@ register_shim_dispatch!(
     _uuid,
     _statistics,
     _threading_local,
+    _pyio,
+    _pydecimal,
+    _pydatetime,
 );
