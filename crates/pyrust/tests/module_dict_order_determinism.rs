@@ -49,6 +49,7 @@ import asyncio.protocols
 import asyncio.queues
 import asyncio.runners
 import asyncio.selector_events
+import asyncio.sslproto
 import asyncio.staggered
 import asyncio.streams
 import asyncio.subprocess
@@ -123,8 +124,18 @@ import http.server
 import importlib.abc
 import importlib.machinery
 import importlib.metadata
+import importlib.metadata._adapters
+import importlib.metadata._collections
+import importlib.metadata._functools
+import importlib.metadata._itertools
+import importlib.metadata._meta
+import importlib.metadata._text
 import importlib.readers
 import importlib.resources
+import importlib.resources._adapters
+import importlib.resources._common
+import importlib.resources._itertools
+import importlib.resources._legacy
 import importlib.resources.abc
 import importlib.resources.readers
 import importlib.resources.simple
@@ -141,6 +152,7 @@ import multiprocessing.connection
 import multiprocessing.context
 import multiprocessing.dummy
 import multiprocessing.dummy.connection
+import multiprocessing.forkserver
 import multiprocessing.heap
 import multiprocessing.managers
 import multiprocessing.pool
@@ -160,6 +172,9 @@ import re._constants
 import re._parser
 import sqlite3.dbapi2
 import sqlite3.dump
+import tomllib._parser
+import tomllib._re
+import tomllib._types
 import unittest.mock
 import urllib.error
 import urllib.parse
@@ -190,12 +205,18 @@ import xml.etree.cElementTree
 import xml.parsers
 import xml.parsers.expat
 import xml.sax
+import xml.sax._exceptions
 import xml.sax.expatreader
 import xml.sax.handler
 import xml.sax.saxutils
 import xml.sax.xmlreader
 import xmlrpc.client
 import xmlrpc.server
+import zipfile._path
+import zipfile._path.glob
+import zoneinfo._common
+import zoneinfo._tzpath
+import zoneinfo._zoneinfo
 import __future__
 names = ["_abc", "_ast", "_asyncio", "_bisect", "_blake2", "_bz2", "_codecs", "_collections", "_collections_abc",
          "_compat_pickle", "_compression", "_contextvars", "_csv", "_ctypes", "_datetime", "_decimal", "_elementtree",
@@ -235,6 +256,7 @@ for name, module in [("os.path", os.path),
                      ("asyncio.queues", asyncio.queues),
                      ("asyncio.runners", asyncio.runners),
                      ("asyncio.selector_events", asyncio.selector_events),
+                     ("asyncio.sslproto", asyncio.sslproto),
                      ("asyncio.staggered", asyncio.staggered),
                      ("asyncio.streams", asyncio.streams),
                      ("asyncio.subprocess", asyncio.subprocess),
@@ -309,8 +331,18 @@ for name, module in [("os.path", os.path),
                      ("importlib.abc", importlib.abc),
                      ("importlib.machinery", importlib.machinery),
                      ("importlib.metadata", importlib.metadata),
+                     ("importlib.metadata._adapters", importlib.metadata._adapters),
+                     ("importlib.metadata._collections", importlib.metadata._collections),
+                     ("importlib.metadata._functools", importlib.metadata._functools),
+                     ("importlib.metadata._itertools", importlib.metadata._itertools),
+                     ("importlib.metadata._meta", importlib.metadata._meta),
+                     ("importlib.metadata._text", importlib.metadata._text),
                      ("importlib.readers", importlib.readers),
                      ("importlib.resources", importlib.resources),
+                     ("importlib.resources._adapters", importlib.resources._adapters),
+                     ("importlib.resources._common", importlib.resources._common),
+                     ("importlib.resources._itertools", importlib.resources._itertools),
+                     ("importlib.resources._legacy", importlib.resources._legacy),
                      ("importlib.resources.abc", importlib.resources.abc),
                      ("importlib.resources.readers", importlib.resources.readers),
                      ("importlib.resources.simple", importlib.resources.simple),
@@ -327,6 +359,7 @@ for name, module in [("os.path", os.path),
                      ("multiprocessing.context", multiprocessing.context),
                      ("multiprocessing.dummy", multiprocessing.dummy),
                      ("multiprocessing.dummy.connection", multiprocessing.dummy.connection),
+                     ("multiprocessing.forkserver", multiprocessing.forkserver),
                      ("multiprocessing.heap", multiprocessing.heap),
                      ("multiprocessing.managers", multiprocessing.managers),
                      ("multiprocessing.pool", multiprocessing.pool),
@@ -346,6 +379,9 @@ for name, module in [("os.path", os.path),
                      ("re._parser", re._parser),
                      ("sqlite3.dbapi2", sqlite3.dbapi2),
                      ("sqlite3.dump", sqlite3.dump),
+                     ("tomllib._parser", tomllib._parser),
+                     ("tomllib._re", tomllib._re),
+                     ("tomllib._types", tomllib._types),
                      ("unittest.mock", unittest.mock),
                      ("urllib.error", urllib.error),
                      ("urllib.parse", urllib.parse),
@@ -376,12 +412,18 @@ for name, module in [("os.path", os.path),
                      ("xml.parsers", xml.parsers),
                      ("xml.parsers.expat", xml.parsers.expat),
                      ("xml.sax", xml.sax),
+                     ("xml.sax._exceptions", xml.sax._exceptions),
                      ("xml.sax.expatreader", xml.sax.expatreader),
                      ("xml.sax.handler", xml.sax.handler),
                      ("xml.sax.saxutils", xml.sax.saxutils),
                      ("xml.sax.xmlreader", xml.sax.xmlreader),
                      ("xmlrpc.client", xmlrpc.client),
                      ("xmlrpc.server", xmlrpc.server),
+                     ("zipfile._path", zipfile._path),
+                     ("zipfile._path.glob", zipfile._path.glob),
+                     ("zoneinfo._common", zoneinfo._common),
+                     ("zoneinfo._tzpath", zoneinfo._tzpath),
+                     ("zoneinfo._zoneinfo", zoneinfo._zoneinfo),
                      ("__future__", __future__)]:
     print(name, list(vars(module)))
 print(list(math.__dict__))

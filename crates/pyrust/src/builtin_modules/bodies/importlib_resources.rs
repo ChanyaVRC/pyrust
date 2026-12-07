@@ -217,16 +217,31 @@ pub(crate) fn post_load_init(
             .borrow_mut()
             .insert_attr("ResourceReader".to_string(), rr);
     }
-    // Typing aliases matching CPython 3.12 (`Package`, `Resource`).
-    if let Ok(typing) = interp.load_module("typing")
-        && let Ok(any_val) = interp.get_attr(&typing, "Any")
+    // Typing aliases matching CPython 3.12 (`Package = Union[ModuleType, str]`,
+    // `Resource = str`).
+    let str_cls = crate::interpreter::primitive_class_by_name("str")
+        .map(Value::py_class)
+        .unwrap_or_else(|| Value::builtin_function("str"));
+    let package_val = if let Ok(typing) = interp.load_module("typing")
+        && let Ok(union_val) = interp.get_attr(&typing, "Union")
+        && let Ok(types_mod) = interp.load_module("types")
+        && let Ok(module_type) = interp.get_attr(&types_mod, "ModuleType")
+        && let Ok(op_mod) = interp.load_module("operator")
+        && let Ok(gi) = interp.get_attr(&op_mod, "getitem")
     {
-        module
-            .borrow_mut()
-            .insert_attr("Package".to_string(), any_val.clone());
-        module
-            .borrow_mut()
-            .insert_attr("Resource".to_string(), any_val);
+        call_pos(
+            interp,
+            gi,
+            &[union_val, Value::tuple(vec![module_type, str_cls.clone()])],
+        )
+        .unwrap_or_else(|_| str_cls.clone())
+    } else {
+        str_cls.clone()
+    };
+    {
+        let mut m = module.borrow_mut();
+        m.insert_attr("Package".to_string(), package_val);
+        m.insert_attr("Resource".to_string(), str_cls);
     }
     Ok(())
 }
