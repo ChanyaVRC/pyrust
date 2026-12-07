@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
@@ -18,7 +19,7 @@ use crate::builtin_modules::mp_rt::ipc::{
     arbitrary_address_str, client_connect, default_family_str, deliver_challenge_core,
 };
 use crate::builtin_modules::mp_rt::{
-    SHUTDOWN_POLL_SLICE, call_pos, parse_timeout, pickle_dumps, pickle_loads,
+    SHUTDOWN_POLL_SLICE, call_pos, call_pos_kw, parse_timeout, pickle_dumps, pickle_loads,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
@@ -35,6 +36,20 @@ pub(crate) struct ConnectionState {
 
 struct ListenerState {
     core: Arc<ListenerCore>,
+}
+
+fn extract_connection_core(interp: &mut Interpreter, val: &Value) -> Result<Arc<ConnectionCore>> {
+    if let Ok(core) =
+        with_native_state::<ConnectionState, _>(val, "Connection", |st| Ok(Arc::clone(&st.core)))
+    {
+        return Ok(core);
+    }
+    if let Ok(inner) = interp.get_attr(val, "_conn") {
+        return with_native_state::<ConnectionState, _>(&inner, "Connection", |st| {
+            Ok(Arc::clone(&st.core))
+        });
+    }
+    Err(PyError::named("TypeError", "expected a Connection object"))
 }
 
 fn wrap_connection(interp: &mut Interpreter, core: Arc<ConnectionCore>) -> Result<Value> {
@@ -105,6 +120,17 @@ fn parse_authkey(val: Option<&Value>) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn platform_families() -> Value {
+    #[cfg(windows)]
+    {
+        Value::list(vec![Value::string("AF_INET"), Value::string("AF_PIPE")])
+    }
+    #[cfg(not(windows))]
+    {
+        Value::list(vec![Value::string("AF_INET"), Value::string("AF_UNIX")])
+    }
+}
+
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
@@ -115,6 +141,7 @@ pub(crate) fn post_load_init(
     let mut m = module.borrow_mut();
     m.insert_attr("BufferTooShort".to_string(), buf_short);
     m.insert_attr("AuthenticationError".to_string(), auth_err);
+    m.insert_attr("families".to_string(), platform_families());
     let conn_cls = m.get_attr_value("Connection");
     if let Some(c) = conn_cls {
         m.insert_attr("PipeConnection".to_string(), c);
@@ -206,9 +233,10 @@ pyrust_module! {
     #[py_name = "Client"]
     fn client(
         address: PyValueRef<'_>,
-        #[default(OptionalArg::Omitted)] _family: OptValueRef<'_>,
+        #[default(OptionalArg::Omitted)] family: OptValueRef<'_>,
         #[default(OptionalArg::Omitted)] authkey: OptValueRef<'_>,
     ) -> Result<Value> {
+        let _ = family;
         let addr = parse_address(address.0)?;
         let key = parse_authkey(authkey.as_value())?;
         let core = client_connect(_interp, addr, key)?;
@@ -219,9 +247,7 @@ pyrust_module! {
         #[positional_only] connection: PyValueRef<'_>,
         #[positional_only] authkey: PyBytesLike<'_>,
     ) -> Result<Value> {
-        let core = with_native_state::<ConnectionState, _>(connection.0, "Connection", |st| {
-            Ok(Arc::clone(&st.core))
-        })?;
+        let core = extract_connection_core(_interp, connection.0)?;
         deliver_challenge_core(_interp, &core, authkey.as_bytes())?;
         Ok(Value::none())
     }
@@ -230,9 +256,7 @@ pyrust_module! {
         #[positional_only] connection: PyValueRef<'_>,
         #[positional_only] authkey: PyBytesLike<'_>,
     ) -> Result<Value> {
-        let core = with_native_state::<ConnectionState, _>(connection.0, "Connection", |st| {
-            Ok(Arc::clone(&st.core))
-        })?;
+        let core = extract_connection_core(_interp, connection.0)?;
         answer_challenge_core(_interp, &core, authkey.as_bytes())?;
         Ok(Value::none())
     }
@@ -518,9 +542,10 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] address: OptValueRef<'_>,
             #[default(OptionalArg::Omitted)] family: OptValueRef<'_>,
-            #[default(1i64.into())] _backlog: PyIndex,
+            #[default(1i64.into())] backlog: PyIndex,
             #[default(OptionalArg::Omitted)] authkey: OptValueRef<'_>,
         ) -> Result<Value> {
+            let _ = backlog;
             let addr = match address.as_value() {
                 None => None,
                 Some(v) if v.is_none() => None,
@@ -575,5 +600,110 @@ pyrust_module! {
             })?;
             Ok(Value::none())
         }
+    }
+
+    class ConnectionWrapper {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            conn: PyValueRef<'_>,
+            dumps: PyValueRef<'_>,
+            loads: PyValueRef<'_>,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "_conn", conn.0.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "_dumps", dumps.0.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "_loads", loads.0.clone())?;
+            for attr in ["fileno", "close", "poll", "recv_bytes", "send_bytes"] {
+                let obj = _interp.get_attr(conn.0, attr)?;
+                _interp.assign_attr(self_val.0.clone(), attr, obj)?;
+            }
+            Ok(Value::none())
+        }
+
+        fn send(
+            #[positional_only] self_val: PyValueRef<'_>,
+            obj: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let dumps = _interp.get_attr(self_val.0, "_dumps")?;
+            let s = call_pos(_interp, dumps, std::slice::from_ref(obj.0))?;
+            let conn = _interp.get_attr(self_val.0, "_conn")?;
+            let send_bytes = _interp.get_attr(&conn, "send_bytes")?;
+            call_pos(_interp, send_bytes, &[s])?;
+            Ok(Value::none())
+        }
+
+        fn recv(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let conn = _interp.get_attr(self_val.0, "_conn")?;
+            let recv_bytes = _interp.get_attr(&conn, "recv_bytes")?;
+            let s = call_pos(_interp, recv_bytes, &[])?;
+            let loads = _interp.get_attr(self_val.0, "_loads")?;
+            call_pos(_interp, loads, &[s])
+        }
+    }
+
+    fn _xml_dumps(#[positional_only] obj: PyValueRef<'_>) -> Result<Value> {
+        let xmlrpc_client = _interp.load_module("xmlrpc.client")?;
+        let dumps_fn = _interp.get_attr(&xmlrpc_client, "dumps")?;
+        let xml_val = call_pos(
+            _interp,
+            dumps_fn,
+            &[
+                Value::tuple(vec![obj.0.clone()]),
+                Value::none(),
+                Value::none(),
+                Value::none(),
+                Value::bool_(true),
+            ],
+        )?;
+        let s = xml_val
+            .as_str()
+            .ok_or_else(|| PyError::named("TypeError", "xmlrpc.client.dumps must return str"))?;
+        Ok(Value::bytes(s.as_bytes().to_vec()))
+    }
+
+    fn _xml_loads(#[positional_only] s: PyBytesLike<'_>) -> Result<Value> {
+        let text = std::str::from_utf8(s.as_bytes()).map_err(|e| {
+            PyError::named("UnicodeDecodeError", format!("invalid utf-8 in xml payload: {e}"))
+        })?;
+        let xmlrpc_client = _interp.load_module("xmlrpc.client")?;
+        let loads_fn = _interp.get_attr(&xmlrpc_client, "loads")?;
+        let res = call_pos(_interp, loads_fn, &[Value::string(text)])?;
+        let pair = _interp.collect_iterable(&res)?;
+        if pair.is_empty() {
+            return Err(PyError::named("ValueError", "invalid xmlrpc.client.loads result"));
+        }
+        let params = _interp.collect_iterable(&pair[0])?;
+        if params.len() != 1 {
+            return Err(PyError::named("ValueError", "expected single xmlrpc param"));
+        }
+        Ok(params.into_iter().next().unwrap())
+    }
+
+    #[native_state(ListenerState)]
+    class XmlListener : "Listener" {
+        fn accept(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let core = with_state(self_val.0, |st| Ok(Arc::clone(&st.core)))?;
+            let (conn_core, _) = core.accept(_interp)?;
+            let conn = wrap_connection(_interp, conn_core)?;
+            let m = _interp.load_module("multiprocessing.connection")?;
+            let wrapper_cls = _interp.get_attr(&m, "ConnectionWrapper")?;
+            let dumps = _interp.get_attr(&m, "_xml_dumps")?;
+            let loads = _interp.get_attr(&m, "_xml_loads")?;
+            call_pos(_interp, wrapper_cls, &[conn, dumps, loads])
+        }
+    }
+
+    #[py_name = "XmlClient"]
+    fn xml_client(
+        #[varargs] args: &[Value],
+        #[varkwargs] kwds: IndexMap<String, Value>,
+    ) -> Result<Value> {
+        let m = _interp.load_module("multiprocessing.connection")?;
+        let client_fn = _interp.get_attr(&m, "Client")?;
+        let kw: Vec<(String, Value)> = kwds.into_iter().collect();
+        let conn = call_pos_kw(_interp, client_fn, args, &kw)?;
+        let wrapper_cls = _interp.get_attr(&m, "ConnectionWrapper")?;
+        let dumps = _interp.get_attr(&m, "_xml_dumps")?;
+        let loads = _interp.get_attr(&m, "_xml_loads")?;
+        call_pos(_interp, wrapper_cls, &[conn, dumps, loads])
     }
 }
