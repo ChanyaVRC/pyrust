@@ -1227,10 +1227,7 @@ impl Interpreter {
         is_trace: bool,
     ) -> Result<Value> {
         let tid = crate::interpreter::current_os_thread_ident();
-        let prev_in_progress = self
-            .features()
-            .sys_mut()
-            .set_tracing_in_progress(tid, true);
+        let prev_in_progress = self.features().sys_mut().set_tracing_in_progress(tid, true);
         self.sync_vm_hooks_flags();
 
         let call_args = [
@@ -1617,7 +1614,9 @@ impl Interpreter {
         }
 
         if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
-            let profile_func = self.features().sys_with(|state| state.profile_func_for(tid));
+            let profile_func = self
+                .features()
+                .sys_with(|state| state.profile_func_for(tid));
             if !profile_func.is_none() {
                 self.invoke_hook_callback(profile_func, frame, "call", Value::none(), false)?;
             }
@@ -1652,7 +1651,9 @@ impl Interpreter {
 
         if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
             let tid = crate::interpreter::current_os_thread_ident();
-            let profile_func = self.features().sys_with(|state| state.profile_func_for(tid));
+            let profile_func = self
+                .features()
+                .sys_with(|state| state.profile_func_for(tid));
             if !profile_func.is_none() {
                 let frame = self.build_frame_object_at_view(view_index, 0);
                 self.invoke_hook_callback(profile_func, frame, "return", arg, false)?;
@@ -1722,7 +1723,9 @@ impl Interpreter {
             return Ok(());
         }
         let tid = crate::interpreter::current_os_thread_ident();
-        let profile_func = self.features().sys_with(|state| state.profile_func_for(tid));
+        let profile_func = self
+            .features()
+            .sys_with(|state| state.profile_func_for(tid));
         if profile_func.is_none() {
             return Ok(());
         }
@@ -1744,7 +1747,9 @@ impl Interpreter {
             return Ok(());
         }
         let tid = crate::interpreter::current_os_thread_ident();
-        let profile_func = self.features().sys_with(|state| state.profile_func_for(tid));
+        let profile_func = self
+            .features()
+            .sys_with(|state| state.profile_func_for(tid));
         if profile_func.is_none() {
             return Ok(());
         }

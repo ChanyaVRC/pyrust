@@ -76,7 +76,10 @@ const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("exec_prefix", Slot::Eager(default_prefix)),
     ("base_prefix", Slot::Eager(default_prefix)),
     ("base_exec_prefix", Slot::Eager(default_prefix)),
-    ("_stdlib_dir", Slot::Eager(platform_info::default_sys_stdlib_dir)),
+    (
+        "_stdlib_dir",
+        Slot::Eager(platform_info::default_sys_stdlib_dir),
+    ),
     ("_git", Slot::Eager(platform_info::make_git_info)),
     ("_framework", Slot::Eager(|| Value::string(""))),
     #[cfg(windows)]

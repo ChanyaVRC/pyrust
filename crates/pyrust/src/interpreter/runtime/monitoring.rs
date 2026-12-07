@@ -105,10 +105,7 @@ impl Interpreter {
     /// callback runs, as CPython's `tstate->tracing` does.
     fn monitor_enter_callback(&mut self) -> bool {
         let tid = crate::interpreter::current_os_thread_ident();
-        let previous = self
-            .features()
-            .sys_mut()
-            .set_tracing_in_progress(tid, true);
+        let previous = self.features().sys_mut().set_tracing_in_progress(tid, true);
         self.sync_vm_hooks_flags();
         previous
     }

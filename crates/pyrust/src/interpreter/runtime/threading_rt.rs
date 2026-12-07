@@ -792,9 +792,9 @@ impl Interpreter {
 
                 // Drop per-thread sys trace/profile hooks and all Python objects
                 // WHILE STILL HOLDING THE GIL!
-                worker_interp
-                    .features()
-                    .sys_if_initialized_mut(|state| state.remove_thread_hooks(current_os_thread_ident()));
+                worker_interp.features().sys_if_initialized_mut(|state| {
+                    state.remove_thread_hooks(current_os_thread_ident())
+                });
                 drop(_digit_guard);
                 drop(worker_interp);
                 // The traceback frames of the thread's last unwinding error
