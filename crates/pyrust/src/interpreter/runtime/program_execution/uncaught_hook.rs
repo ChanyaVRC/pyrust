@@ -259,8 +259,7 @@ impl Interpreter {
             let wrong_name = name_val.as_ref().and_then(Value::as_str)?;
             return self.attribute_suggestion_suffix(wrong_name, &obj_val);
         }
-        if crate::interpreter::lookup_exc_class("ImportError")
-            .is_some_and(|c| Rc::ptr_eq(&c, &cls))
+        if crate::interpreter::lookup_exc_class("ImportError").is_some_and(|c| Rc::ptr_eq(&c, &cls))
         {
             let (mod_val, name_from_val) = {
                 let borrow = inst.borrow();

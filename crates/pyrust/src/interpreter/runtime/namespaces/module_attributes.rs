@@ -126,7 +126,9 @@ impl Interpreter {
                         }
                     }
                     None => {
-                        format!("cannot import name '{name}' from '{module_name}' (unknown location)")
+                        format!(
+                            "cannot import name '{name}' from '{module_name}' (unknown location)"
+                        )
                     }
                 };
                 Err(PyError::import_from_error(
