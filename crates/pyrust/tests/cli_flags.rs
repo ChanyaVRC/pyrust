@@ -1058,3 +1058,131 @@ fn flags_bytes_warning_verbose_skip_first_line_quiet_inspect_help_and_pyc() {
     assert_eq!(m_pydoc_missing.status.code(), Some(1));
     assert!(stdout_str(&m_pydoc_missing).contains("No Python documentation found"));
 }
+
+#[test]
+fn cli_perf_trampoline_and_interactivehook_respect_flags_and_env() {
+    let expect_perf_active = cfg!(target_os = "linux");
+
+    // -X perf sets sys._xoptions['perf'] = True and activates trampoline on Linux.
+    let x_perf = run_cli_with_env(
+        None,
+        &[
+            "-X",
+            "perf",
+            "-c",
+            "import sys; print(sys._xoptions.get('perf'), sys.is_stack_trampoline_active())",
+        ],
+        &[],
+    );
+    assert!(x_perf.status.success(), "{}", stderr_str(&x_perf));
+    assert_eq!(
+        stdout_str(&x_perf),
+        format!(
+            "True {}\n",
+            if expect_perf_active { "True" } else { "False" }
+        )
+    );
+
+    // PYTHONPERFSUPPORT=1 activates trampoline on Linux, ignored under -E and -I.
+    let env_perf = run_cli_with_env(
+        None,
+        &["-c", "import sys; print(sys.is_stack_trampoline_active())"],
+        &[("PYTHONPERFSUPPORT", "1")],
+    );
+    assert!(env_perf.status.success(), "{}", stderr_str(&env_perf));
+    assert_eq!(
+        stdout_str(&env_perf),
+        format!("{}\n", if expect_perf_active { "True" } else { "False" })
+    );
+
+    for flag in ["-E", "-I"] {
+        let ignored = run_cli_with_env(
+            None,
+            &[
+                flag,
+                "-c",
+                "import sys; print(sys.is_stack_trampoline_active())",
+            ],
+            &[("PYTHONPERFSUPPORT", "1")],
+        );
+        assert!(ignored.status.success(), "{}", stderr_str(&ignored));
+        assert_eq!(stdout_str(&ignored), "False\n", "flag {flag}");
+    }
+
+    let env_zero = run_cli_with_env(
+        None,
+        &["-c", "import sys; print(sys.is_stack_trampoline_active())"],
+        &[("PYTHONPERFSUPPORT", "0")],
+    );
+    assert!(env_zero.status.success(), "{}", stderr_str(&env_zero));
+    assert_eq!(stdout_str(&env_zero), "False\n");
+
+    // --help-xoptions and --help-env advertise perf support.
+    let help_x = run_cli_with_env(None, &["--help-xoptions"], &[]);
+    assert!(stdout_str(&help_x).contains("-X perf"));
+    let help_env = run_cli_with_env(None, &["--help-env"], &[]);
+    assert!(stdout_str(&help_env).contains("PYTHONPERFSUPPORT"));
+
+    // sys.__interactivehook__ installed normally, absent under -S and -I.
+    let normal_hook = run_cli_with_env(
+        None,
+        &[
+            "-c",
+            "import sys; print(hasattr(sys, '__interactivehook__'), callable(getattr(sys, '__interactivehook__', None)), getattr(getattr(sys, '__interactivehook__', None), '__name__', None))",
+        ],
+        &[],
+    );
+    assert!(normal_hook.status.success(), "{}", stderr_str(&normal_hook));
+    assert_eq!(stdout_str(&normal_hook), "True True register_readline\n");
+
+    let no_site_hook = run_cli_with_env(
+        None,
+        &[
+            "-S",
+            "-c",
+            "import sys; print(hasattr(sys, '__interactivehook__'))",
+        ],
+        &[],
+    );
+    assert!(
+        no_site_hook.status.success(),
+        "{}",
+        stderr_str(&no_site_hook)
+    );
+    assert_eq!(stdout_str(&no_site_hook), "False\n");
+
+    let isolated_hook = run_cli_with_env(
+        None,
+        &[
+            "-I",
+            "-c",
+            "import sys; print(hasattr(sys, '__interactivehook__'))",
+        ],
+        &[],
+    );
+    assert!(
+        isolated_hook.status.success(),
+        "{}",
+        stderr_str(&isolated_hook)
+    );
+    assert_eq!(stdout_str(&isolated_hook), "False\n");
+
+    let manual_site_hook = run_cli_with_env(
+        None,
+        &[
+            "-S",
+            "-c",
+            "import sys, site; before = hasattr(sys, '__interactivehook__'); site.enablerlcompleter(); print(before, hasattr(sys, '__interactivehook__'), sys.__interactivehook__.__name__)",
+        ],
+        &[],
+    );
+    assert!(
+        manual_site_hook.status.success(),
+        "{}",
+        stderr_str(&manual_site_hook)
+    );
+    assert_eq!(
+        stdout_str(&manual_site_hook),
+        "False True register_readline\n"
+    );
+}

@@ -170,6 +170,7 @@ PYTHONINTMAXSTRDIGITS: limit the size of int<->str conversions;\n\
                   0 disables the limit (-X int_max_str_digits=N)\n\
 PYTHONNOUSERSITE: disable user site directory (-s)\n\
 PYTHONOPTIMIZE  : enable level 1 optimizations (-O)\n\
+PYTHONPERFSUPPORT: support the Linux \"perf\" profiler (-X perf)\n\
 PYTHONPYCACHEPREFIX: root directory for bytecode cache (pyc) files\n\
                   (-X pycache_prefix)\n\
 PYTHONSAFEPATH  : don't prepend a potentially unsafe path to sys.path (-P)\n\
@@ -190,6 +191,7 @@ fn format_help_xoptions() -> &'static str {
 -X int_max_str_digits=N: limit the size of int<->str conversions;\n\
          0 disables the limit; also PYTHONINTMAXSTRDIGITS\n\
 -X no_debug_ranges: don't include extra location information in code objects\n\
+-X perf: support the Linux \"perf\" profiler; also PYTHONPERFSUPPORT=1\n\
 -X pycache_prefix=PATH: write .pyc files to a parallel tree instead of to the\n\
          code tree; also PYTHONPYCACHEPREFIX\n\
 -X showrefcount: output total reference count on exit\n\
@@ -599,6 +601,11 @@ where
         {
             config.safe_path = true;
         }
+        if let Some(v) = get_env("PYTHONPERFSUPPORT")
+            && v.trim().parse::<i64>().is_ok_and(|n| n != 0)
+        {
+            config.perf_profiling = true;
+        }
         if let Some(v) = get_env("PYTHONDEVMODE")
             && !v.is_empty()
         {
@@ -709,6 +716,9 @@ where
             },
             "pycache_prefix" => {
                 config.pycache_prefix = val.as_ref().filter(|s| !s.is_empty()).cloned();
+            }
+            "perf" => {
+                config.perf_profiling = true;
             }
             _ => {}
         }
@@ -1848,5 +1858,49 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(parse_pythonioencoding(raw), owned(expected), "{raw}");
         }
+    }
+
+    #[test]
+    fn perf_profiling_parses_x_option_and_env_var() {
+        let with_x = parse_no_env(&["pyrust", "-X", "perf", "-c", "pass"]).unwrap();
+        assert!(with_x.config.perf_profiling);
+
+        let with_env = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| (k == "PYTHONPERFSUPPORT").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(with_env.config.perf_profiling);
+
+        let with_env_zero = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| (k == "PYTHONPERFSUPPORT").then(|| "0".to_string()),
+        )
+        .unwrap();
+        assert!(!with_env_zero.config.perf_profiling);
+
+        let ignored_e = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-E".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONPERFSUPPORT").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(!ignored_e.config.perf_profiling);
+
+        let ignored_i = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-I".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONPERFSUPPORT").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(!ignored_i.config.perf_profiling);
     }
 }

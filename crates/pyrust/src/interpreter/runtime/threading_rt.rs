@@ -153,6 +153,9 @@ struct GilInner {
     yielding_thread: Option<(ThreadId, u64)>,
     epoch: u64,
     active_workers: usize,
+    /// Live spawned worker thread idents (`current_os_thread_ident()`), used
+    /// by `sys._setprofileallthreads` / `sys._settraceallthreads` (issue #3954).
+    active_worker_idents: Vec<i64>,
     shutting_down: bool,
     interpreter_dropped: bool,
 }
@@ -169,6 +172,7 @@ pub(crate) struct GilState {
     has_waiters: AtomicBool,
     shutting_down: AtomicBool,
     active_worker_count: AtomicUsize,
+    root_thread_ident: i64,
     tls_owner: Arc<HotTlsOwner>,
     non_daemon_joins: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -182,6 +186,7 @@ impl GilState {
                 yielding_thread: None,
                 epoch: 0,
                 active_workers: 0,
+                active_worker_idents: Vec::new(),
                 shutting_down: false,
                 interpreter_dropped: false,
             }),
@@ -193,9 +198,48 @@ impl GilState {
             has_waiters: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             active_worker_count: AtomicUsize::new(0),
+            root_thread_ident: current_os_thread_ident(),
             tls_owner: home_tls_owner(),
             non_daemon_joins: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Return the thread idents (`current_os_thread_ident()`) of all currently
+    /// live threads belonging to this interpreter (root thread + active workers).
+    pub(crate) fn live_thread_idents(&self) -> Vec<i64> {
+        let cur = current_os_thread_ident();
+        if !self.is_multi_threaded() {
+            return if cur == self.root_thread_ident {
+                vec![cur]
+            } else {
+                vec![self.root_thread_ident, cur]
+            };
+        }
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut idents = Vec::with_capacity(inner.active_worker_idents.len() + 2);
+        idents.push(self.root_thread_ident);
+        for &id in &inner.active_worker_idents {
+            if !idents.contains(&id) {
+                idents.push(id);
+            }
+        }
+        if !idents.contains(&cur) {
+            idents.push(cur);
+        }
+        idents
+    }
+
+    fn register_worker_ident(&self, ident: i64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.active_worker_idents.contains(&ident) {
+            inner.active_worker_idents.push(ident);
+        }
     }
 
     #[inline(always)]
@@ -344,11 +388,13 @@ impl GilState {
     /// is true.
     fn finish_worker(&self, release: bool) {
         let me = thread::current().id();
+        let me_ident = current_os_thread_ident();
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.active_workers = inner.active_workers.saturating_sub(1);
+        inner.active_worker_idents.retain(|&id| id != me_ident);
         self.active_worker_count
             .store(inner.active_workers, Ordering::Relaxed);
         if release && inner.holder == Some(me) {
@@ -638,8 +684,11 @@ impl Interpreter {
         if dur.is_zero() {
             if self.cold.gil_state.is_multi_threaded() && self.cold.gil_state.has_waiters() {
                 let gil = Arc::clone(&self.cold.gil_state);
-                let _release = GilReleaseGuard::new(&gil, true);
-                thread::yield_now();
+                {
+                    let _release = GilReleaseGuard::new(&gil, true);
+                    thread::yield_now();
+                }
+                self.sync_vm_hooks_flags();
             }
             return Ok(());
         }
@@ -741,7 +790,11 @@ impl Interpreter {
                     drop(init.bootstrap_fn);
                 }
 
-                // Drop all Python objects and `worker_interp` WHILE STILL HOLDING THE GIL!
+                // Drop per-thread sys trace/profile hooks and all Python objects
+                // WHILE STILL HOLDING THE GIL!
+                worker_interp.features().sys_if_initialized_mut(|state| {
+                    state.remove_thread_hooks(current_os_thread_ident())
+                });
                 drop(_digit_guard);
                 drop(worker_interp);
                 // The traceback frames of the thread's last unwinding error
@@ -756,6 +809,7 @@ impl Interpreter {
         match spawn_res {
             Ok(handle) => {
                 let ident = ident_of_thread_id(handle.thread().id());
+                gil.register_worker_ident(ident);
                 if !is_daemon {
                     gil.non_daemon_joins
                         .lock()

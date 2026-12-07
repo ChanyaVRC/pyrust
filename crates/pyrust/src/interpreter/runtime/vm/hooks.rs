@@ -924,14 +924,15 @@ impl Interpreter {
     pub(crate) fn sync_vm_hooks_flags(&mut self) {
         let mut flags = 0u8;
         let had_safepoint = self.vm_hooks_flags & VM_HOOK_SAFEPOINT != 0;
+        let tid = crate::interpreter::current_os_thread_ident();
         let mut tracing_in_progress = false;
         self.features().sys_with(|state| {
-            tracing_in_progress = state.tracing_in_progress;
-            if !state.tracing_in_progress {
-                if !state.trace_func.is_none() {
+            tracing_in_progress = state.is_tracing_in_progress(tid);
+            if !tracing_in_progress {
+                if state.has_trace_func(tid) {
                     flags |= VM_HOOK_TRACE;
                 }
-                if !state.profile_func.is_none() {
+                if state.has_profile_func(tid) {
                     flags |= VM_HOOK_PROFILE;
                 }
             }
@@ -1225,12 +1226,8 @@ impl Interpreter {
         arg: Value,
         is_trace: bool,
     ) -> Result<Value> {
-        let prev_in_progress = {
-            let mut state = self.features().sys_mut();
-            let prev = state.tracing_in_progress;
-            state.tracing_in_progress = true;
-            prev
-        };
+        let tid = crate::interpreter::current_os_thread_ident();
+        let prev_in_progress = self.features().sys_mut().set_tracing_in_progress(tid, true);
         self.sync_vm_hooks_flags();
 
         let call_args = [
@@ -1251,14 +1248,14 @@ impl Interpreter {
 
         {
             let mut state = self.features().sys_mut();
-            state.tracing_in_progress = prev_in_progress;
+            state.set_tracing_in_progress(tid, prev_in_progress);
             if result.is_err() {
                 // CPython 3.12: an exception escaping a trace or profile
-                // function immediately clears that hook.
+                // function immediately clears that hook for the current thread.
                 if is_trace {
-                    state.trace_func = Value::none();
+                    state.set_trace_func(tid, Value::none());
                 } else {
-                    state.profile_func = Value::none();
+                    state.set_profile_func(tid, Value::none());
                 }
             }
         }
@@ -1601,8 +1598,9 @@ impl Interpreter {
         };
         let frame = self.build_frame_object_at_view_with_code(view_index, first_line, Some(code));
 
+        let tid = crate::interpreter::current_os_thread_ident();
         if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
-            let global_trace = self.features().sys_with(|state| state.trace_func.clone());
+            let global_trace = self.features().sys_with(|state| state.trace_func_for(tid));
             if !global_trace.is_none() {
                 let local_trace = self.invoke_hook_callback(
                     global_trace,
@@ -1616,7 +1614,9 @@ impl Interpreter {
         }
 
         if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
-            let profile_func = self.features().sys_with(|state| state.profile_func.clone());
+            let profile_func = self
+                .features()
+                .sys_with(|state| state.profile_func_for(tid));
             if !profile_func.is_none() {
                 self.invoke_hook_callback(profile_func, frame, "call", Value::none(), false)?;
             }
@@ -1650,7 +1650,10 @@ impl Interpreter {
         }
 
         if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
-            let profile_func = self.features().sys_with(|state| state.profile_func.clone());
+            let tid = crate::interpreter::current_os_thread_ident();
+            let profile_func = self
+                .features()
+                .sys_with(|state| state.profile_func_for(tid));
             if !profile_func.is_none() {
                 let frame = self.build_frame_object_at_view(view_index, 0);
                 self.invoke_hook_callback(profile_func, frame, "return", arg, false)?;
@@ -1719,7 +1722,10 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 {
             return Ok(());
         }
-        let profile_func = self.features().sys_with(|state| state.profile_func.clone());
+        let tid = crate::interpreter::current_os_thread_ident();
+        let profile_func = self
+            .features()
+            .sys_with(|state| state.profile_func_for(tid));
         if profile_func.is_none() {
             return Ok(());
         }
@@ -1740,7 +1746,10 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 {
             return Ok(());
         }
-        let profile_func = self.features().sys_with(|state| state.profile_func.clone());
+        let tid = crate::interpreter::current_os_thread_ident();
+        let profile_func = self
+            .features()
+            .sys_with(|state| state.profile_func_for(tid));
         if profile_func.is_none() {
             return Ok(());
         }

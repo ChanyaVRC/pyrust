@@ -107,3 +107,9 @@ pub fn intern_string_value(s: &str, val: &Value) -> Value {
         v
     })
 }
+
+/// Return the number of strings currently held in the per-GIL-group intern
+/// table (backs `sys.getunicodeinternedsize()`).
+pub fn interned_string_count() -> usize {
+    INTERN.with(|cache| cache.borrow().len())
+}

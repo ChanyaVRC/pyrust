@@ -117,7 +117,7 @@ pub use object_model::{
     take_pending_finalizers, take_pending_weakref_callbacks, unregister_weakref,
     value_may_exceed_int_str_limit, weakref_target_addr,
 };
-pub use string_interning::{intern_string, intern_string_value};
+pub use string_interning::{intern_string, intern_string_value, interned_string_count};
 pub use symbol::Symbol;
 pub use traceback::{
     FrameGlobals, FrameInfo, captured_error_frames_len, clone_captured_error_frames,

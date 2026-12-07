@@ -129,12 +129,23 @@ fn prepare_sys_module(interpreter: &Interpreter, module: &Value) {
     let ValueKind::PyModule(sys_mod) = module.kind() else {
         return;
     };
+    let cfg = &interpreter.cold.runtime_config;
+    let mut sys_borrowed = sys_mod.borrow_mut();
     // `sys.flags` reflects this interpreter's configuration but is only built
     // when a script reads it (issue #3293).
-    sys_mod.borrow_mut().set_deferred_attr(
-        "flags",
-        sys::deferred_flags(&interpreter.cold.runtime_config),
-    );
+    sys_borrowed.set_deferred_attr("flags", sys::deferred_flags(cfg));
+    if let Some(base_prefix) = cfg
+        .prefix_override
+        .as_deref()
+        .or(cfg.venv_base_prefix.as_deref())
+    {
+        sys_borrowed.insert_attr(
+            "_stdlib_dir".to_string(),
+            sys::stdlib_dir_for_prefix(base_prefix)
+                .map(Value::string)
+                .unwrap_or_else(Value::none),
+        );
+    }
 }
 
 fn prepare_collections_module(module: &Value) {

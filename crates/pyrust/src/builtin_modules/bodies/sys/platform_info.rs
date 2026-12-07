@@ -82,6 +82,39 @@ pub(crate) fn default_sys_prefix() -> String {
     default_sys_prefix_for_exe(&exe)
 }
 
+/// Standard-library directory derived from a prefix (`<prefix>\Lib` on Windows,
+/// `<prefix>/lib/python3.12` on Unix/macOS), matching CPython 3.12.3's
+/// `sys._stdlib_dir`.
+pub(crate) fn stdlib_dir_for_prefix(prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let base = std::path::Path::new(prefix);
+    #[cfg(windows)]
+    let path = base.join("Lib");
+    #[cfg(not(windows))]
+    let path = base.join("lib").join("python3.12");
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Default `sys._stdlib_dir` value (`str | None`).
+pub(super) fn default_sys_stdlib_dir() -> Value {
+    let prefix = default_sys_prefix();
+    stdlib_dir_for_prefix(&prefix)
+        .map(Value::string)
+        .unwrap_or_else(Value::none)
+}
+
+/// Build `sys._git` — 3-tuple `(implementation, tag_or_branch, revision)`
+/// matching CPython 3.12.3 release builds.
+pub(super) fn make_git_info() -> Value {
+    Value::tuple(vec![
+        Value::string("CPython"),
+        Value::string(""),
+        Value::string(""),
+    ])
+}
+
 /// Startup metadata parsed from PEP 405 `pyvenv.cfg` when the executable lives
 /// inside a virtual environment (either alongside `pyvenv.cfg` or in a child
 /// directory such as `bin/` or `Scripts/`).

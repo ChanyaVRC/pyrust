@@ -90,6 +90,7 @@ fn sys_flag(interp: &mut Interpreter, name: &str) -> Result<i64> {
         return Ok(match name {
             "no_user_site" => config.no_user_site,
             "no_site" => config.no_site,
+            "isolated" => config.isolated,
             _ => 0,
         });
     }
@@ -703,6 +704,97 @@ fn sethelper_impl(interp: &mut Interpreter) -> Result<()> {
     Ok(())
 }
 
+fn enablerlcompleter_impl(interp: &mut Interpreter) -> Result<()> {
+    let sys_mod = interp.load_module("sys")?;
+    let hook = Value::fresh_builtin_function("site.register_readline");
+    interp.assign_attr(sys_mod, "__interactivehook__", hook)?;
+    Ok(())
+}
+
+fn register_readline_impl(interp: &mut Interpreter) -> Result<()> {
+    let atexit = interp.load_module("atexit")?;
+    let readline = match interp.load_module("readline") {
+        Ok(m) => m,
+        Err(ref e) if e.class_name_is("ImportError") || e.class_name_is("ModuleNotFoundError") => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    match interp.load_module("rlcompleter") {
+        Ok(_) => {}
+        Err(ref e) if e.class_name_is("ImportError") || e.class_name_is("ModuleNotFoundError") => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
+
+    let doc = interp
+        .get_attr(&readline, "__doc__")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let bind_cmd = if doc.contains("libedit") {
+        "bind ^I rl_complete"
+    } else {
+        "tab: complete"
+    };
+    let parse_and_bind = interp.get_attr(&readline, "parse_and_bind")?;
+    interp.call_function_expanded(
+        parse_and_bind,
+        &[ExpandedCallArg {
+            name: None,
+            value: Value::string(bind_cmd),
+        }],
+    )?;
+
+    if let Ok(read_init_file) = interp.get_attr(&readline, "read_init_file") {
+        match interp.call_function_expanded(read_init_file, &[]) {
+            Ok(_) => {}
+            Err(ref e) if e.class_name_is("OSError") => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let get_len = interp.get_attr(&readline, "get_current_history_length")?;
+    let hist_len = interp
+        .call_function_expanded(get_len, &[])?
+        .as_int()
+        .unwrap_or(0);
+    if hist_len == 0 {
+        let home = path_ops::expanduser(interp, &Value::string("~"))?;
+        let history = path_join(interp, &[home, Value::string(".python_history")])?;
+        if let Ok(read_hist) = interp.get_attr(&readline, "read_history_file") {
+            match interp.call_function_expanded(
+                read_hist,
+                &[ExpandedCallArg {
+                    name: None,
+                    value: history.clone(),
+                }],
+            ) {
+                Ok(_) => {}
+                Err(ref e) if e.class_name_is("OSError") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let register_fn = interp.get_attr(&atexit, "register")?;
+        let write_hist_cb = Value::fresh_builtin_function("site._write_history");
+        interp.call_function_expanded(
+            register_fn,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: write_hist_cb,
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: history,
+                },
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn exec_customize_module(interp: &mut Interpreter, mod_name: &str) {
     match interp.load_module(mod_name) {
         Ok(_) => {}
@@ -857,6 +949,9 @@ fn main_impl(interp: &mut Interpreter) -> Result<()> {
     setquit_impl(interp)?;
     setcopyright_impl(interp)?;
     sethelper_impl(interp)?;
+    if sys_flag(interp, "isolated")? == 0 {
+        enablerlcompleter_impl(interp)?;
+    }
     exec_customize_module(interp, "sitecustomize");
     let enabled = get_site_attr(interp, "ENABLE_USER_SITE")
         .map(|v| interp.truthy_value(&v).unwrap_or(false))
@@ -899,6 +994,8 @@ pub(crate) fn post_load_init(interp: &mut Interpreter, module: &Value) -> Result
 
     if let ValueKind::PyModule(m) = module.kind() {
         let mut borrowed = m.borrow_mut();
+        borrowed.remove_attr("register_readline");
+        borrowed.remove_attr("_write_history");
         borrowed.insert_attr("PREFIXES".to_string(), Value::list(initial_prefixes));
         borrowed.insert_attr("ENABLE_USER_SITE".to_string(), Value::none());
         borrowed.insert_attr("USER_SITE".to_string(), Value::none());
@@ -1015,6 +1112,35 @@ pyrust_module! {
 
     fn sethelper() -> Result<Value> {
         sethelper_impl(_interp)?;
+        Ok(Value::none())
+    }
+
+    fn enablerlcompleter() -> Result<Value> {
+        enablerlcompleter_impl(_interp)?;
+        Ok(Value::none())
+    }
+
+    fn register_readline() -> Result<Value> {
+        register_readline_impl(_interp)?;
+        Ok(Value::none())
+    }
+
+    fn _write_history(history: PyValue) -> Result<Value> {
+        if let Ok(readline) = _interp.load_module("readline")
+            && let Ok(write_hist) = _interp.get_attr(&readline, "write_history_file")
+        {
+            match _interp.call_function_expanded(
+                write_hist,
+                &[ExpandedCallArg {
+                    name: None,
+                    value: history.0,
+                }],
+            ) {
+                Ok(_) => {}
+                Err(ref e) if e.class_name_is("OSError") => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(Value::none())
     }
 

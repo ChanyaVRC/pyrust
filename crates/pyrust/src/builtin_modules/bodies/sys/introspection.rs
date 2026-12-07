@@ -190,6 +190,25 @@ pub(super) fn getallocatedblocks(args: &[ExpandedCallArg], fn_name: &str) -> Res
     Ok(Value::int(1))
 }
 
+pub(super) fn getunicodeinternedsize(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    require_no_args(args, fn_name, "getunicodeinternedsize")?;
+    Ok(Value::int(pyrust_core::interned_string_count() as i64))
+}
+
+pub(super) fn debugmallocstats(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    use std::io::Write;
+
+    require_no_args(args, fn_name, "_debugmallocstats")?;
+    let mut err = std::io::stderr();
+    let _ = writeln!(
+        err,
+        "PyRust allocator statistics:\ninterned strings: {}",
+        pyrust_core::interned_string_count()
+    );
+    let _ = err.flush();
+    Ok(Value::none())
+}
+
 pub(super) fn clear_type_cache(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_args(args, fn_name, "_clear_type_cache")?;
     Ok(Value::none())
