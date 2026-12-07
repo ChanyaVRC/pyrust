@@ -79,7 +79,7 @@ pub(super) fn is_str(interp: &mut Interpreter, entry: &Value) -> Result<bool> {
 }
 
 /// `_get_supported_file_loaders()`: extension, source, bytecode.
-fn supported_file_loaders(interp: &mut Interpreter) -> Result<Vec<Value>> {
+pub(super) fn supported_file_loaders(interp: &mut Interpreter) -> Result<Vec<Value>> {
     let extension = machinery_attr(interp, "ExtensionFileLoader")?;
     let source = machinery_attr(interp, "SourceFileLoader")?;
     let sourceless = machinery_attr(interp, "SourcelessFileLoader")?;
@@ -346,8 +346,15 @@ pub(super) fn path_finder_invalidate_caches(interp: &mut Interpreter) -> Result<
     let epoch = interp.eval_binary(epoch, BinaryOp::Add, Value::int(1))?;
     set(interp, &namespace_path, "_epoch", epoch)?;
 
-    let metadata_finder = module_attr(interp, "importlib.metadata", "MetadataPathFinder")?;
-    call_method(interp, &metadata_finder, "invalidate_caches", &[])?;
+    if interp
+        .lookup_sys_modules("importlib.metadata")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        let metadata_finder = module_attr(interp, "importlib.metadata", "MetadataPathFinder")?;
+        call_method(interp, &metadata_finder, "invalidate_caches", &[])?;
+    }
     Ok(())
 }
 
@@ -374,25 +381,6 @@ pub(super) fn path_hooks(interp: &mut Interpreter, path: &Value) -> Result<Value
     Ok(Value::none())
 }
 
-/// The `FileFinder` CPython's `sys.path_hooks` entry would build for `path`.
-fn fallback_file_finder(interp: &mut Interpreter, path: &Value) -> Result<Value> {
-    let file_finder = machinery_attr(interp, "FileFinder")?;
-    let mut args = vec![path.clone()];
-    args.extend(supported_file_loaders(interp)?);
-    call(interp, &file_finder, &args)
-}
-
-/// What CPython's `FileFinder.path_hook(*_get_supported_file_loaders())`
-/// entry of `sys.path_hooks`, which PyRust's list lacks, returns for `path`:
-/// a `FileFinder` for a directory (`''` is the current directory), `None`
-/// where that hook raises `ImportError`.
-pub(super) fn default_file_finder(interp: &mut Interpreter, path: &Value) -> Result<Option<Value>> {
-    if !path_isdir(interp, path)? {
-        return Ok(None);
-    }
-    fallback_file_finder(interp, path).map(Some)
-}
-
 pub(super) fn path_importer_cache(
     interp: &mut Interpreter,
     cls: &Value,
@@ -415,18 +403,8 @@ pub(super) fn path_importer_cache(
         return Ok(finder);
     }
     let finder = call_method(interp, cls, "_path_hooks", std::slice::from_ref(&path))?;
-    if !finder.is_none() {
-        call_method(interp, &cache, "__setitem__", &[path, finder.clone()])?;
-        return Ok(finder);
-    }
-    // PyRust's `sys.path_hooks` has no `FileFinder` hook: a directory no hook
-    // claims gets an uncached `FileFinder` (caching `None` would hide the
-    // directory from the runtime importer).
-    if path_isdir(interp, &path)? {
-        return fallback_file_finder(interp, &path);
-    }
-    call_method(interp, &cache, "__setitem__", &[path, Value::none()])?;
-    Ok(Value::none())
+    call_method(interp, &cache, "__setitem__", &[path, finder.clone()])?;
+    Ok(finder)
 }
 
 pub(super) fn path_finder_get_spec(
@@ -605,9 +583,7 @@ fn directory_mtime(interp: &mut Interpreter, path: &Value) -> Result<Value> {
 /// `_relax_case()`: `PYTHONCASEOK` on case-insensitive platforms.
 #[cfg(any(windows, target_os = "macos"))]
 fn relax_case(interp: &mut Interpreter) -> Result<bool> {
-    let flags = sys_attr(interp, "flags")?;
-    let ignore_environment = get(interp, &flags, "ignore_environment")?;
-    if truthy(interp, &ignore_environment)? {
+    if interp.cold.runtime_config.ignore_environment != 0 {
         return Ok(false);
     }
     Ok(std::env::var_os("PYTHONCASEOK").is_some())

@@ -29,6 +29,7 @@
 // Reference: <https://docs.python.org/3.12/library/importlib.html>
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
@@ -40,7 +41,7 @@ use crate::builtin_modules::importlib_util::{
 use crate::builtin_modules::json::args::{self, Sig};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::Value;
+use crate::value::{PyModule, Value, ValueKind};
 
 const SIG_DUNDER_IMPORT: Sig = Sig {
     qualname: "__import__",
@@ -179,11 +180,69 @@ fn import_dunder_impl(
 /// `invalidate_caches()`.
 fn invalidate_caches_impl(interp: &mut Interpreter) -> Result<()> {
     let meta_path = sys_attr(interp, "meta_path")?;
+    let path_finder =
+        crate::builtin_modules::importlib_machinery::bootstrap_attr(interp, "PathFinder")?;
+    let mut invalidated_path_finder = false;
     for finder in interp.collect_iterable(&meta_path)? {
+        if finder.is_identical_to(&path_finder) {
+            invalidated_path_finder = true;
+        }
         if has_attr(interp, &finder, "invalidate_caches")? {
             call_method(interp, &finder, "invalidate_caches", &[])?;
         }
     }
+    if !invalidated_path_finder {
+        call_method(interp, &path_finder, "invalidate_caches", &[])?;
+    }
+    Ok(())
+}
+
+/// Mirror CPython 3.12.3's `Lib/importlib/__init__.py` bootstrap aliasing:
+/// bind `_bootstrap = _frozen_importlib` (`__name__ = 'importlib._bootstrap'`,
+/// `__package__ = 'importlib'`) and `_bootstrap_external =
+/// _frozen_importlib_external` (`__name__ = 'importlib._bootstrap_external'`,
+/// `__package__ = 'importlib'`) and register both aliases in `sys.modules`.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let bootstrap = interp.load_module("_frozen_importlib")?;
+    if let ValueKind::PyModule(m) = bootstrap.kind() {
+        let mut borrowed = m.borrow_mut();
+        borrowed.insert_attr(
+            "__name__".to_string(),
+            Value::string("importlib._bootstrap"),
+        );
+        borrowed.insert_attr("__package__".to_string(), Value::string("importlib"));
+    }
+    interp.register_module_alias("importlib._bootstrap", &bootstrap)?;
+    module
+        .borrow_mut()
+        .insert_attr("_bootstrap".to_string(), bootstrap);
+
+    let bootstrap_external = interp.load_module("_frozen_importlib_external")?;
+    if let ValueKind::PyModule(m) = bootstrap_external.kind() {
+        let mut borrowed = m.borrow_mut();
+        borrowed.insert_attr(
+            "__name__".to_string(),
+            Value::string("importlib._bootstrap_external"),
+        );
+        borrowed.insert_attr("__package__".to_string(), Value::string("importlib"));
+    }
+    interp.register_module_alias("importlib._bootstrap_external", &bootstrap_external)?;
+    if let Ok(pack) = interp.get_attr(&bootstrap_external, "_pack_uint32") {
+        module
+            .borrow_mut()
+            .insert_attr("_pack_uint32".to_string(), pack);
+    }
+    if let Ok(unpack) = interp.get_attr(&bootstrap_external, "_unpack_uint32") {
+        module
+            .borrow_mut()
+            .insert_attr("_unpack_uint32".to_string(), unpack);
+    }
+    module
+        .borrow_mut()
+        .insert_attr("_bootstrap_external".to_string(), bootstrap_external);
     Ok(())
 }
 

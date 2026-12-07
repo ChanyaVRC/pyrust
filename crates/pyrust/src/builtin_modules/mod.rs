@@ -336,6 +336,8 @@ macro_rules! pyrust_builtin_modules {
                 "contextvars" => return contextvars::post_load_init(interp, module),
                 #[cfg(unix)]
                 "posix" => return posix::post_load_init(interp, module),
+                "importlib" => return importlib::post_load_init(interp, module),
+                "importlib._abc" => return importlib_private_abc::post_load_init(interp, module),
                 "importlib.abc" => return importlib_abc::post_load_init(interp, module),
                 "importlib.machinery" => {
                     return importlib_machinery::post_load_init(interp, module);
@@ -996,6 +998,7 @@ pyrust_builtin_modules! {
     "importlib.resources" as importlib_resources,
     "importlib.readers" as importlib_readers,
     "importlib.simple" as importlib_simple,
+    "importlib._abc" as importlib_private_abc,
     "importlib.abc" as importlib_abc,
     "importlib.metadata" as importlib_metadata,
     importlib,

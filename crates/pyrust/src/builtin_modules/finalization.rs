@@ -105,22 +105,26 @@ pub(crate) fn post_load_deferred(
         return Ok(());
     }
     module.borrow().set_deferred_init(false);
-    install_zipimport_path_hook(interpreter, module)
+    install_startup_path_hooks(interpreter, module)
 }
 
-/// Import `zipimport` and register `zipimport.zipimporter` as the first
-/// `sys.path_hooks` entry, as CPython does while bootstrapping its import
-/// system.
-fn install_zipimport_path_hook(
+/// Import `zipimport`, `_frozen_importlib`, and `_frozen_importlib_external`,
+/// and register `[zipimport.zipimporter, FileFinder.path_hook(...)]` on
+/// `sys.path_hooks`, matching CPython 3.12's import-system bootstrap.
+fn install_startup_path_hooks(
     interpreter: &mut Interpreter,
     sys_module: &Rc<std::cell::RefCell<crate::value::PyModule>>,
 ) -> crate::error::Result<()> {
+    let _ = interpreter.load_module("_frozen_importlib")?;
+    let _ = interpreter.load_module("_frozen_importlib_external")?;
     let zipimport_module = interpreter.load_module("zipimport")?;
+    let file_finder_hook = importlib_machinery::default_file_finder_path_hook(interpreter)?;
     if let Ok(zipimporter_class) = interpreter.get_attr(&zipimport_module, "zipimporter")
         && let Some(path_hooks) = sys_module.borrow().get_attr_value("path_hooks")
         && matches!(path_hooks.kind(), ValueKind::List(_))
     {
         path_hooks.list_insert(0, zipimporter_class)?;
+        path_hooks.list_insert(1, file_finder_hook)?;
     }
     Ok(())
 }

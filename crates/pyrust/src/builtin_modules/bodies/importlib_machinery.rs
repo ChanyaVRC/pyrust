@@ -30,7 +30,6 @@
 // Reference: <https://docs.python.org/3.12/library/importlib.html#module-importlib.machinery>
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
@@ -322,24 +321,64 @@ pub(crate) const HIDDEN_CLASS_NAMES: &[&str] = &[
     "_FileFinderPathHook",
 ];
 
-// `gil_local!` justification:
-// (a) Why: the hidden classes are `!Send` `Rc` handles created with the
-//     module and shared by every Python thread of one interpreter under the
-//     GIL.
-// (b) Isolation: independent interpreters on separate OS threads each get
-//     their own table, so classes never leak between them.
-pyrust_core::gil_local! {
-    static HIDDEN_CLASSES: RefCell<HashMap<&'static str, Value>> = RefCell::new(HashMap::new());
+const BOOTSTRAP_MACHINERY_CACHE_KEY: &str = "<bootstrap:importlib.machinery>";
+
+fn hidden_class_cache_key(name: &str) -> String {
+    format!("<bootstrap:hidden:{name}>")
 }
 
-/// One of [`HIDDEN_CLASS_NAMES`], creating `importlib.machinery` on first use.
+/// Return the interpreter's canonical `importlib.machinery` backing module
+/// without registering `"importlib.machinery"` in `sys.modules`.
+pub(crate) fn bootstrap_machinery(interp: &mut Interpreter) -> Result<Value> {
+    if let Some(cached) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get(BOOTSTRAP_MACHINERY_CACHE_KEY)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    if let Some(loaded) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get("importlib.machinery")
+        .cloned()
+    {
+        interp
+            .cold
+            .module_cache
+            .borrow_mut()
+            .insert(BOOTSTRAP_MACHINERY_CACHE_KEY.to_string(), loaded.clone());
+        return Ok(loaded);
+    }
+    let module_val = module();
+    if let ValueKind::PyModule(m) = module_val.kind() {
+        initialize_machinery_attrs(interp, m)?;
+    }
+    interp.cold.module_cache.borrow_mut().insert(
+        BOOTSTRAP_MACHINERY_CACHE_KEY.to_string(),
+        module_val.clone(),
+    );
+    Ok(module_val)
+}
+
+/// One of [`HIDDEN_CLASS_NAMES`], initializing the bootstrap machinery
+/// classes on first use without loading `importlib.machinery` into
+/// `sys.modules`.
 pub(crate) fn hidden_class(interp: &mut Interpreter, name: &str) -> Result<Value> {
-    if let Some(class) = HIDDEN_CLASSES.with(|table| table.borrow().get(name).cloned()) {
+    let key = hidden_class_cache_key(name);
+    if let Some(class) = interp.cold.module_cache.borrow().get(&key).cloned() {
         return Ok(class);
     }
-    interp.load_module("importlib.machinery")?;
-    HIDDEN_CLASSES
-        .with(|table| table.borrow().get(name).cloned())
+    bootstrap_machinery(interp)?;
+    interp
+        .cold
+        .module_cache
+        .borrow()
+        .get(&key)
+        .cloned()
         .ok_or_else(|| PyError::runtime(format!("importlib.machinery: {name} is missing")))
 }
 
@@ -377,8 +416,38 @@ fn builtin(name: &'static str) -> Value {
 }
 
 fn machinery_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
-    let machinery = interp.load_module("importlib.machinery")?;
+    if let Ok(Some(loaded)) = interp.lookup_sys_modules("importlib.machinery") {
+        return interp.get_attr(&loaded, name);
+    }
+    let machinery = bootstrap_machinery(interp)?;
     interp.get_attr(&machinery, name)
+}
+
+/// Read an attribute from `importlib.machinery` (or the canonical bootstrap
+/// backing module if `importlib.machinery` has not been imported yet).
+pub(crate) fn bootstrap_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
+    machinery_attr(interp, name)
+}
+
+/// Build CPython's default `sys.path_hooks` entry for filesystem directories:
+/// `FileFinder.path_hook((ExtensionFileLoader, EXTENSION_SUFFIXES),
+///                       (SourceFileLoader, SOURCE_SUFFIXES),
+///                       (SourcelessFileLoader, BYTECODE_SUFFIXES))`.
+pub(crate) fn default_file_finder_path_hook(interp: &mut Interpreter) -> Result<Value> {
+    let file_finder = machinery_attr(interp, "FileFinder")?;
+    let path_hook_fn = interp.get_attr(&file_finder, "path_hook")?;
+    let loaders = finders::supported_file_loaders(interp)?;
+    call(interp, &path_hook_fn, &loaders)
+}
+
+/// Expose `_bootstrap._load_module_shim(loader, fullname)` to
+/// `_frozen_importlib` and `importlib._abc`.
+pub(crate) fn load_module_shim(
+    interp: &mut Interpreter,
+    loader: &Value,
+    fullname: &Value,
+) -> Result<Value> {
+    loaders::load_module_shim(interp, loader, fullname)
 }
 
 fn module_attr(interp: &mut Interpreter, module: &str, name: &str) -> Result<Value> {
@@ -530,14 +599,6 @@ pub(crate) fn bare_namespace_loader(interp: &mut Interpreter, path: Value) -> Re
     Ok(loader)
 }
 
-/// What CPython's `FileFinder` entry of `sys.path_hooks` (missing from
-/// PyRust's list) returns for `path`: a `FileFinder` for a directory, `None`
-/// where that hook would raise `ImportError`.  `pkgutil.get_importer` falls
-/// back to it once every `sys.path_hooks` entry rejected `path`.
-pub(crate) fn default_path_hook(interp: &mut Interpreter, path: &Value) -> Result<Option<Value>> {
-    finders::default_file_finder(interp, path)
-}
-
 /// Classes whose CPython home is `_frozen_importlib` (`_bootstrap`); every
 /// other class comes from `_frozen_importlib_external`.
 const BOOTSTRAP_CLASSES: &[&str] = &["ModuleSpec", "BuiltinImporter", "FrozenImporter"];
@@ -565,11 +626,10 @@ const NAMESPACE_ORDER: &[&str] = &[
 /// Give the classes CPython's `__module__`, move the `_bootstrap_external`
 /// internals off the namespace, share the bytecode suffix list and restore
 /// `machinery.py`'s namespace order.
-pub(crate) fn post_load_init(
+fn initialize_machinery_attrs(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
-    let _ = interp;
     let mut module = module.borrow_mut();
     // `DEBUG_BYTECODE_SUFFIXES = OPTIMIZED_BYTECODE_SUFFIXES = BYTECODE_SUFFIXES`.
     if let Some(bytecode) = module.get_attr_value("BYTECODE_SUFFIXES") {
@@ -621,7 +681,11 @@ pub(crate) fn post_load_init(
     }
     for name in HIDDEN_CLASS_NAMES {
         if let Some(class) = module.attrs.shift_remove(*name) {
-            HIDDEN_CLASSES.with(|table| table.borrow_mut().insert(name, class));
+            interp
+                .cold
+                .module_cache
+                .borrow_mut()
+                .insert(hidden_class_cache_key(name), class);
         }
     }
     for name in NAMESPACE_ORDER {
@@ -629,6 +693,41 @@ pub(crate) fn post_load_init(
             module.attrs.insert((*name).to_string(), value);
         }
     }
+    Ok(())
+}
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    if let Some(cached) = interp
+        .cold
+        .module_cache
+        .borrow()
+        .get(BOOTSTRAP_MACHINERY_CACHE_KEY)
+        .cloned()
+        && let ValueKind::PyModule(cached_mod) = cached.kind()
+    {
+        if !Rc::ptr_eq(cached_mod, module) {
+            let entries: Vec<(String, Value)> = cached_mod
+                .borrow()
+                .attrs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut target = module.borrow_mut();
+            target.attrs.clear();
+            for (k, v) in entries {
+                target.attrs.insert(k, v);
+            }
+        }
+        return Ok(());
+    }
+    initialize_machinery_attrs(interp, module)?;
+    interp.cold.module_cache.borrow_mut().insert(
+        BOOTSTRAP_MACHINERY_CACHE_KEY.to_string(),
+        Value::py_module(Rc::clone(module)),
+    );
     Ok(())
 }
 
@@ -1590,6 +1689,7 @@ pyrust_module! {
                 "__qualname__",
                 s("FileFinder.path_hook.<locals>.path_hook_for_FileFinder"),
             )?;
+            set(_interp, self_val.0, "__module__", s("_frozen_importlib_external"))?;
             Ok(Value::none())
         }
 
