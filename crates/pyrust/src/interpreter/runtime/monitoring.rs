@@ -104,13 +104,20 @@ impl Interpreter {
     /// Silence monitoring, `sys.settrace` and `sys.setprofile` while a
     /// callback runs, as CPython's `tstate->tracing` does.
     fn monitor_enter_callback(&mut self) -> bool {
-        let previous = std::mem::replace(&mut self.features().sys_mut().tracing_in_progress, true);
+        let tid = crate::interpreter::current_os_thread_ident();
+        let previous = self
+            .features()
+            .sys_mut()
+            .set_tracing_in_progress(tid, true);
         self.sync_vm_hooks_flags();
         previous
     }
 
     fn monitor_leave_callback(&mut self, previous: bool) {
-        self.features().sys_mut().tracing_in_progress = previous;
+        let tid = crate::interpreter::current_os_thread_ident();
+        self.features()
+            .sys_mut()
+            .set_tracing_in_progress(tid, previous);
         self.sync_vm_hooks_flags();
     }
 

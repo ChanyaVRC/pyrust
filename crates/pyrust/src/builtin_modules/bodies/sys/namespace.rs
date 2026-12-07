@@ -76,6 +76,11 @@ const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("exec_prefix", Slot::Eager(default_prefix)),
     ("base_prefix", Slot::Eager(default_prefix)),
     ("base_exec_prefix", Slot::Eager(default_prefix)),
+    ("_stdlib_dir", Slot::Eager(platform_info::default_sys_stdlib_dir)),
+    ("_git", Slot::Eager(platform_info::make_git_info)),
+    ("_framework", Slot::Eager(|| Value::string(""))),
+    #[cfg(windows)]
+    ("_vpath", Slot::Eager(|| Value::string("..\\.."))),
     // 3.12.3 final → 0x030c03f0
     ("hexversion", Slot::Eager(|| Value::int(0x030c_03f0))),
     ("copyright", Slot::Eager(|| Value::string(PYRUST_COPYRIGHT))),

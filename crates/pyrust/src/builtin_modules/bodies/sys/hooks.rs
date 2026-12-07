@@ -60,9 +60,10 @@ pub(super) fn getprofile(
     fn_name: &str,
 ) -> Result<Value> {
     require_no_args(args, fn_name, "getprofile")?;
+    let tid = crate::interpreter::current_os_thread_ident();
     Ok(interp
         .features()
-        .sys_with(|state| state.profile_func.clone()))
+        .sys_with(|state| state.profile_func_for(tid)))
 }
 
 pub(super) fn setprofile(
@@ -70,8 +71,26 @@ pub(super) fn setprofile(
     args: &[ExpandedCallArg],
     fn_name: &str,
 ) -> Result<Value> {
-    let func = require_exact_one_arg(args, fn_name, "setprofile")?;
-    interp.features().sys_mut().profile_func = func.clone();
+    let func = require_exact_one_arg(args, fn_name, "setprofile")?.clone();
+    interp.emit_audit_event("sys.setprofile", &[])?;
+    let tid = crate::interpreter::current_os_thread_ident();
+    interp.features().sys_mut().set_profile_func(tid, func);
+    interp.sync_vm_hooks_flags();
+    Ok(Value::none())
+}
+
+pub(super) fn setprofileallthreads(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let func = require_exact_one_arg(args, fn_name, "_setprofileallthreads")?.clone();
+    interp.emit_audit_event("sys.setprofile", &[])?;
+    let tids = interp.cold.gil_state.live_thread_idents();
+    interp
+        .features()
+        .sys_mut()
+        .set_profile_func_all(&tids, func);
     interp.sync_vm_hooks_flags();
     Ok(Value::none())
 }
@@ -82,7 +101,10 @@ pub(super) fn gettrace(
     fn_name: &str,
 ) -> Result<Value> {
     require_no_args(args, fn_name, "gettrace")?;
-    Ok(interp.features().sys_with(|state| state.trace_func.clone()))
+    let tid = crate::interpreter::current_os_thread_ident();
+    Ok(interp
+        .features()
+        .sys_with(|state| state.trace_func_for(tid)))
 }
 
 pub(super) fn settrace(
@@ -90,10 +112,95 @@ pub(super) fn settrace(
     args: &[ExpandedCallArg],
     fn_name: &str,
 ) -> Result<Value> {
-    let func = require_exact_one_arg(args, fn_name, "settrace")?;
-    interp.features().sys_mut().trace_func = func.clone();
+    let func = require_exact_one_arg(args, fn_name, "settrace")?.clone();
+    interp.emit_audit_event("sys.settrace", &[])?;
+    let tid = crate::interpreter::current_os_thread_ident();
+    interp.features().sys_mut().set_trace_func(tid, func);
     interp.sync_vm_hooks_flags();
     Ok(Value::none())
+}
+
+pub(super) fn settraceallthreads(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let func = require_exact_one_arg(args, fn_name, "_settraceallthreads")?.clone();
+    interp.emit_audit_event("sys.settrace", &[])?;
+    let tids = interp.cold.gil_state.live_thread_idents();
+    interp.features().sys_mut().set_trace_func_all(&tids, func);
+    interp.sync_vm_hooks_flags();
+    Ok(Value::none())
+}
+
+pub(super) fn activate_stack_trampoline(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let backend = require_exact_one_arg(args, fn_name, "activate_stack_trampoline")?;
+    let Some(backend_str) = backend.as_str() else {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "activate_stack_trampoline() argument must be str, not {}",
+                value_type_name_str(backend)
+            ),
+        ));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if backend_str == "perf" {
+            interp.features().sys_mut().stack_trampoline_active = true;
+            Ok(Value::none())
+        } else {
+            Err(PyError::named(
+                "ValueError",
+                format!("invalid backend: {backend_str}"),
+            ))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (interp, backend_str);
+        Err(PyError::named(
+            "ValueError",
+            "perf trampoline not available".to_string(),
+        ))
+    }
+}
+
+pub(super) fn deactivate_stack_trampoline(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_args(args, fn_name, "deactivate_stack_trampoline")?;
+    #[cfg(target_os = "linux")]
+    interp
+        .features()
+        .sys_if_initialized_mut(|state| state.stack_trampoline_active = false);
+    #[cfg(not(target_os = "linux"))]
+    let _ = interp;
+    Ok(Value::none())
+}
+
+pub(super) fn is_stack_trampoline_active(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_args(args, fn_name, "is_stack_trampoline_active")?;
+    #[cfg(target_os = "linux")]
+    let active = interp
+        .features()
+        .sys_with(|state| state.stack_trampoline_active);
+    #[cfg(not(target_os = "linux"))]
+    let active = {
+        let _ = interp;
+        false
+    };
+    Ok(Value::bool_(active))
 }
 
 pub(super) fn get_asyncgen_hooks(
@@ -374,15 +481,17 @@ pub(super) fn call_tracing(
             value: v.clone(),
         })
         .collect();
-    let prev_in_progress = {
-        let mut state = interp.features().sys_mut();
-        let prev = state.tracing_in_progress;
-        state.tracing_in_progress = false;
-        prev
-    };
+    let tid = crate::interpreter::current_os_thread_ident();
+    let prev_in_progress = interp
+        .features()
+        .sys_mut()
+        .set_tracing_in_progress(tid, false);
     interp.sync_vm_hooks_flags();
     let result = interp.call_function_expanded(func, &call_args);
-    interp.features().sys_mut().tracing_in_progress = prev_in_progress;
+    interp
+        .features()
+        .sys_mut()
+        .set_tracing_in_progress(tid, prev_in_progress);
     interp.sync_vm_hooks_flags();
     result
 }

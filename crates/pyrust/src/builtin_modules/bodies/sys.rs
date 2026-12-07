@@ -37,7 +37,7 @@ mod version_info;
 
 pub(crate) use exports::REGS;
 pub(crate) use namespace::module;
-pub(crate) use platform_info::{detect_pyvenv_startup, parse_pyvenv_cfg};
+pub(crate) use platform_info::{detect_pyvenv_startup, parse_pyvenv_cfg, stdlib_dir_for_prefix};
 pub(crate) use version_info::deferred_flags;
 
 #[cfg(test)]
@@ -140,12 +140,32 @@ mod exports {
             hooks::setprofile(_interp, args, FN_NAME)
         }
 
+        fn _setprofileallthreads(args) -> Result<Value> {
+            hooks::setprofileallthreads(_interp, args, FN_NAME)
+        }
+
         fn gettrace(args) -> Result<Value> {
             hooks::gettrace(_interp, args, FN_NAME)
         }
 
         fn settrace(args) -> Result<Value> {
             hooks::settrace(_interp, args, FN_NAME)
+        }
+
+        fn _settraceallthreads(args) -> Result<Value> {
+            hooks::settraceallthreads(_interp, args, FN_NAME)
+        }
+
+        fn activate_stack_trampoline(args) -> Result<Value> {
+            hooks::activate_stack_trampoline(_interp, args, FN_NAME)
+        }
+
+        fn deactivate_stack_trampoline(args) -> Result<Value> {
+            hooks::deactivate_stack_trampoline(_interp, args, FN_NAME)
+        }
+
+        fn is_stack_trampoline_active(args) -> Result<Value> {
+            hooks::is_stack_trampoline_active(_interp, args, FN_NAME)
         }
 
         fn get_asyncgen_hooks(args) -> Result<Value> {
@@ -186,6 +206,14 @@ mod exports {
 
         fn getallocatedblocks(args) -> Result<Value> {
             introspection::getallocatedblocks(args, FN_NAME)
+        }
+
+        fn getunicodeinternedsize(args) -> Result<Value> {
+            introspection::getunicodeinternedsize(args, FN_NAME)
+        }
+
+        fn _debugmallocstats(args) -> Result<Value> {
+            introspection::debugmallocstats(args, FN_NAME)
         }
 
         fn _clear_type_cache(args) -> Result<Value> {

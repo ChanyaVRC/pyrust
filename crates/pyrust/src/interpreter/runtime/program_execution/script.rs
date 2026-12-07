@@ -450,6 +450,10 @@ impl Interpreter {
         let _ = self.insert_import_registry("builtins", builtins_val);
 
         let _ = self.load_module("sys")?;
+        #[cfg(target_os = "linux")]
+        if self.cold.runtime_config.perf_profiling {
+            self.features().sys_mut().stack_trampoline_active = true;
+        }
         self.initialize_std_stream_encodings();
         self.initialize_script_argv()?;
 

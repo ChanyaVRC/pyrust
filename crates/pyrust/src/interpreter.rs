@@ -647,6 +647,13 @@ impl SharedFeatureStates {
         lazy_slot_mut(&self.sys)
     }
 
+    #[inline]
+    pub(crate) fn sys_if_initialized_mut(&self, f: impl FnOnce(&mut SysRuntimeState)) {
+        if let Some(state) = self.sys.borrow_mut().as_deref_mut() {
+            f(state);
+        }
+    }
+
     /// Names of the feature slots that have been materialized (tests only).
     #[cfg(test)]
     pub(crate) fn initialized_slots(&self) -> Vec<&'static str> {
@@ -941,6 +948,7 @@ pub struct RuntimeConfig {
     pub utf8_mode: i64,
     pub warn_default_encoding: i64,
     pub safe_path: bool,
+    pub perf_profiling: bool,
     pub int_max_str_digits: i64,
     pub unbuffered: bool,
     /// `PYTHONIOENCODING`'s encoding (`config->stdio_encoding`), resolved to a
@@ -987,6 +995,7 @@ impl Default for RuntimeConfig {
             utf8_mode: 0,
             warn_default_encoding: 0,
             safe_path: false,
+            perf_profiling: false,
             int_max_str_digits: pyrust_core::INT_MAX_STR_DIGITS_DEFAULT as i64,
             unbuffered: false,
             stdio_encoding: None,
@@ -1206,14 +1215,19 @@ pub struct Interpreter {
 pub(crate) struct SysRuntimeState {
     pub(crate) switch_interval: f64,
     pub(crate) coroutine_origin_tracking_depth: usize,
-    pub(crate) profile_func: Value,
-    pub(crate) trace_func: Value,
-    /// Re-entrancy guard: suppresses nested trace/profile dispatch while a
-    /// trace or profile callback is executing (matching CPython 3.12).
-    pub(crate) tracing_in_progress: bool,
+    /// Per-thread `sys.setprofile` callbacks keyed by `current_os_thread_ident()`.
+    pub(crate) profile_funcs: HashMap<i64, Value>,
+    /// Per-thread `sys.settrace` callbacks keyed by `current_os_thread_ident()`.
+    pub(crate) trace_funcs: HashMap<i64, Value>,
+    /// Per-thread re-entrancy guard: threads currently executing inside a trace,
+    /// profile, or `sys.monitoring` callback (matching CPython's `tstate->tracing`).
+    pub(crate) tracing_threads: Vec<i64>,
     pub(crate) asyncgen_firstiter: Value,
     pub(crate) asyncgen_finalizer: Value,
     pub(crate) audit_hooks: Vec<Value>,
+    /// Whether the Linux `perf` stack profiler trampoline is active (issue #3954).
+    #[cfg(target_os = "linux")]
+    pub(crate) stack_trampoline_active: bool,
 }
 
 impl Default for SysRuntimeState {
@@ -1221,13 +1235,106 @@ impl Default for SysRuntimeState {
         Self {
             switch_interval: 0.005,
             coroutine_origin_tracking_depth: 0,
-            profile_func: Value::none(),
-            trace_func: Value::none(),
-            tracing_in_progress: false,
+            profile_funcs: HashMap::new(),
+            trace_funcs: HashMap::new(),
+            tracing_threads: Vec::new(),
             asyncgen_firstiter: Value::none(),
             asyncgen_finalizer: Value::none(),
             audit_hooks: Vec::new(),
+            #[cfg(target_os = "linux")]
+            stack_trampoline_active: false,
         }
+    }
+}
+
+impl SysRuntimeState {
+    #[inline]
+    pub(crate) fn profile_func_for(&self, tid: i64) -> Value {
+        self.profile_funcs
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(Value::none)
+    }
+
+    #[inline]
+    pub(crate) fn has_profile_func(&self, tid: i64) -> bool {
+        self.profile_funcs.contains_key(&tid)
+    }
+
+    pub(crate) fn set_profile_func(&mut self, tid: i64, func: Value) {
+        if func.is_none() {
+            self.profile_funcs.remove(&tid);
+        } else {
+            self.profile_funcs.insert(tid, func);
+        }
+    }
+
+    pub(crate) fn set_profile_func_all(&mut self, tids: &[i64], func: Value) {
+        if func.is_none() {
+            for &tid in tids {
+                self.profile_funcs.remove(&tid);
+            }
+        } else {
+            for &tid in tids {
+                self.profile_funcs.insert(tid, func.clone());
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn trace_func_for(&self, tid: i64) -> Value {
+        self.trace_funcs
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(Value::none)
+    }
+
+    #[inline]
+    pub(crate) fn has_trace_func(&self, tid: i64) -> bool {
+        self.trace_funcs.contains_key(&tid)
+    }
+
+    pub(crate) fn set_trace_func(&mut self, tid: i64, func: Value) {
+        if func.is_none() {
+            self.trace_funcs.remove(&tid);
+        } else {
+            self.trace_funcs.insert(tid, func);
+        }
+    }
+
+    pub(crate) fn set_trace_func_all(&mut self, tids: &[i64], func: Value) {
+        if func.is_none() {
+            for &tid in tids {
+                self.trace_funcs.remove(&tid);
+            }
+        } else {
+            for &tid in tids {
+                self.trace_funcs.insert(tid, func.clone());
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_tracing_in_progress(&self, tid: i64) -> bool {
+        !self.tracing_threads.is_empty() && self.tracing_threads.contains(&tid)
+    }
+
+    pub(crate) fn set_tracing_in_progress(&mut self, tid: i64, active: bool) -> bool {
+        let prev = self.tracing_threads.contains(&tid);
+        if active {
+            if !prev {
+                self.tracing_threads.push(tid);
+            }
+        } else if prev {
+            self.tracing_threads.retain(|&id| id != tid);
+        }
+        prev
+    }
+
+    pub(crate) fn remove_thread_hooks(&mut self, tid: i64) {
+        self.profile_funcs.remove(&tid);
+        self.trace_funcs.remove(&tid);
+        self.tracing_threads.retain(|&id| id != tid);
     }
 }
 
