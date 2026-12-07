@@ -235,7 +235,12 @@ fn find_module_helper(interp: &mut Interpreter, name: &str, path: &Value) -> Res
     let is_pkg = call_method(interp, &loader, "is_package", &[Value::string(name)])?;
     if interp.truthy_value(&is_pkg)? {
         let os_path = interp.load_module("os.path")?;
-        let dirname = call_method(interp, &os_path, "dirname", std::slice::from_ref(&file_path))?;
+        let dirname = call_method(
+            interp,
+            &os_path,
+            "dirname",
+            std::slice::from_ref(&file_path),
+        )?;
         return Ok(Value::tuple(vec![
             Value::none(),
             dirname,

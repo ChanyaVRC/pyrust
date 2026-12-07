@@ -460,10 +460,7 @@ pub(crate) fn post_load_init(
     let blank_re = call_pos(
         interp,
         re_compile,
-        &[
-            Value::bytes(br"^[ \t\f]*(?:[#\r\n]|$)".to_vec()),
-            re_ascii,
-        ],
+        &[Value::bytes(br"^[ \t\f]*(?:[#\r\n]|$)".to_vec()), re_ascii],
     )?;
     {
         let mut m = module.borrow_mut();
