@@ -66,6 +66,8 @@ pub enum PyErrorKind {
         class_name: &'static str,
         message: String,
         module_name: Option<String>,
+        path: Option<String>,
+        name_from: Option<String>,
     },
     /// An `OSError` (or one of its subclasses) raised from an OS-level
     /// operation.  Carries the structured fields that CPython 3.12 sets on
@@ -462,6 +464,28 @@ impl PyError {
             class_name,
             message: message.into(),
             module_name,
+            path: None,
+            name_from: None,
+        })
+    }
+
+    /// Constructor for a `from <module> import <name>` `ImportError` that
+    /// carries `name`, `path`, and `name_from` (matching CPython 3.12
+    /// `PyErr_SetImportErrorSubclass` + `name_from`).
+    #[cold]
+    #[inline]
+    pub fn import_from_error(
+        message: impl Into<String>,
+        module_name: Option<String>,
+        path: Option<String>,
+        name_from: Option<String>,
+    ) -> Self {
+        Self::new(PyErrorKind::ImportError {
+            class_name: "ImportError",
+            message: message.into(),
+            module_name,
+            path,
+            name_from,
         })
     }
 

@@ -551,11 +551,15 @@ fn format_single_exc_line(interp: &mut crate::Interpreter, value: &Value) -> Str
             let msg =
                 crate::interpreter::exception_str_with_dispatch(interp, value, &inst_rc, &cls)
                     .unwrap_or_else(|_| value.to_py_str());
-            if msg.is_empty() {
+            let mut line = if msg.is_empty() {
                 class_name
             } else {
                 format!("{class_name}: {msg}")
+            };
+            if let Some(suffix) = interp.suggestion_suffix_for_exc_value(value, None) {
+                line.push_str(&suffix);
             }
+            line
         }
         _ => format!("Uncaught exception: {}", value.repr_raw()),
     }

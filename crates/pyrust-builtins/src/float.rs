@@ -115,9 +115,11 @@ pub fn call(method: &str, receiver: f64, args: &[Value]) -> Result<Value> {
             Ok(Value::tuple(vec![Value::float(receiver)]))
         }
 
-        _ => Err(PyError::runtime(format!(
-            "'float' object has no attribute '{method}'"
-        ))),
+        _ => Err(PyError::attribute_error(
+            format!("'float' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(Value::float(receiver)),
+        )),
     }
 }
 

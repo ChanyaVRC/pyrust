@@ -40,11 +40,12 @@ impl Interpreter {
             // unslotted ancestor) suppresses the instance `__dict__` entirely —
             // `inst.__dict__` raises AttributeError (so `hasattr` is False).
             if class_suppresses_instance_dict(&instance.borrow().class) {
-                let class_name =
-                    pyrust_core::error_type_name(&Value::py_instance(Rc::clone(&instance)));
-                return Err(pyrust_core::py_err!(
-                    "AttributeError",
-                    "'{class_name}' object has no attribute '__dict__'"
+                let obj = Value::py_instance(Rc::clone(&instance));
+                let class_name = pyrust_core::error_type_name(&obj);
+                return Err(PyError::attribute_error(
+                    format!("'{class_name}' object has no attribute '__dict__'"),
+                    Some("__dict__".to_string()),
+                    Some(obj),
                 ));
             }
             // Issue #1981: when `__dict__` was replaced wholesale
@@ -96,9 +97,10 @@ impl Interpreter {
             && is_typevar_class(&instance.borrow().class)
         {
             let class_name = instance.borrow().class.borrow().name.clone();
-            return Err(pyrust_core::py_err!(
-                "AttributeError",
-                "'{class_name}' object has no attribute '{name}'"
+            return Err(PyError::attribute_error(
+                format!("'{class_name}' object has no attribute '{name}'"),
+                Some(name.to_string()),
+                Some(Value::py_instance(Rc::clone(&instance))),
             ));
         }
 
@@ -122,9 +124,10 @@ impl Interpreter {
         }
         if name == "__evaluate_value__" && is_type_alias_class(&instance.borrow().class) {
             let class_name = instance.borrow().class.borrow().name.clone();
-            return Err(pyrust_core::py_err!(
-                "AttributeError",
-                "'{class_name}' object has no attribute '{name}'"
+            return Err(PyError::attribute_error(
+                format!("'{class_name}' object has no attribute '{name}'"),
+                Some(name.to_string()),
+                Some(Value::py_instance(Rc::clone(&instance))),
             ));
         }
 

@@ -43,7 +43,15 @@ impl Interpreter {
                 class_name,
                 message,
                 module_name,
-            } => self.instantiate_import_error_exception(class_name, message, module_name)?,
+                path,
+                name_from,
+            } => self.instantiate_import_error_exception(
+                class_name,
+                message,
+                module_name,
+                path,
+                name_from,
+            )?,
             pyrust_core::PyErrorKind::OsError {
                 class_name,
                 errno,
@@ -539,7 +547,7 @@ impl Interpreter {
     }
 
     /// Instantiate an `ImportError` or `ModuleNotFoundError` with the CPython
-    /// 3.12 `.name` and `.path` instance attributes set.
+    /// 3.12 `.name`, `.path`, and `.name_from` instance attributes set.
     ///
     /// `class_name` must be `"ImportError"` or `"ModuleNotFoundError"`.
     pub(super) fn instantiate_import_error_exception(
@@ -547,11 +555,19 @@ impl Interpreter {
         class_name: &str,
         message: String,
         module_name: Option<String>,
+        path: Option<String>,
+        name_from: Option<String>,
     ) -> Result<Value> {
         let class = lookup_exc_class(class_name).ok_or_else(|| {
             PyError::runtime(format!("built-in exception '{class_name}' is not defined"))
         })?;
-        Ok(instantiate_import_error(class, message, module_name))
+        Ok(instantiate_import_error(
+            class,
+            message,
+            module_name,
+            path,
+            name_from,
+        ))
     }
 
     /// Instantiate an `AttributeError` with the CPython 3.12 `.name` and `.obj`

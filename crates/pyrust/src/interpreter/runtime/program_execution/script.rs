@@ -619,7 +619,7 @@ impl Interpreter {
                         fi.source_line = resolve_frame_source_line(&fi.filename, fi.lineno, "", "");
                     }
                 }
-                let error_line = self.format_error_line(&err);
+                let error_line = self.format_error_line_with_suggestions(&err, Some(&frames));
                 let formatted = if frames.is_empty() {
                     error_line
                 } else {
@@ -1058,6 +1058,16 @@ impl Interpreter {
     /// Format the final exception summary line (e.g. `ValueError: boom`) for
     /// uncaught tracebacks.
     pub(crate) fn format_error_line(&mut self, e: &PyError) -> String {
+        self.format_error_line_with_suggestions(e, None)
+    }
+
+    /// Format the final exception summary line, appending CPython 3.12
+    /// `"Did you mean"` / `"Did you forget to import"` hints when available.
+    pub(crate) fn format_error_line_with_suggestions(
+        &mut self,
+        e: &PyError,
+        frames: Option<&[pyrust_core::FrameInfo]>,
+    ) -> String {
         match e.kind() {
             pyrust_core::PyErrorKind::Lex(s) => format!("Lex error: {s}"),
             pyrust_core::PyErrorKind::Parse(s) => format!("Parse error: {s}"),
@@ -1086,19 +1096,43 @@ impl Interpreter {
             pyrust_core::PyErrorKind::NameError {
                 class_name,
                 message,
-                ..
+                name,
             } => {
-                format!("{class_name}: {message}")
+                let mut line = format!("{class_name}: {message}");
+                if *class_name == "NameError"
+                    && let Some(wrong_name) = name.as_deref()
+                    && let Some(suffix) = self.name_suggestion_suffix(wrong_name, frames, None)
+                {
+                    line.push_str(&suffix);
+                }
+                line
             }
-            pyrust_core::PyErrorKind::AttributeError { message, .. } => {
-                format!("AttributeError: {message}")
+            pyrust_core::PyErrorKind::AttributeError { message, name, obj } => {
+                let mut line = format!("AttributeError: {message}");
+                if let Some(wrong_name) = name.as_deref() {
+                    let obj_val = obj.clone().unwrap_or_else(Value::none);
+                    if let Some(suffix) = self.attribute_suggestion_suffix(wrong_name, &obj_val) {
+                        line.push_str(&suffix);
+                    }
+                }
+                line
             }
             pyrust_core::PyErrorKind::ImportError {
                 class_name,
                 message,
+                module_name,
+                name_from,
                 ..
             } => {
-                format!("{class_name}: {message}")
+                let mut line = format!("{class_name}: {message}");
+                if *class_name == "ImportError"
+                    && let (Some(mod_name), Some(wrong_name)) =
+                        (module_name.as_deref(), name_from.as_deref())
+                    && let Some(suffix) = self.import_suggestion_suffix(mod_name, wrong_name)
+                {
+                    line.push_str(&suffix);
+                }
+                line
             }
             pyrust_core::PyErrorKind::OsError {
                 class_name,
@@ -1177,6 +1211,9 @@ impl Interpreter {
                     };
                     if let Some((location, _)) = &syntax_location {
                         line = location.render_before(&line);
+                    } else if let Some(suffix) = self.suggestion_suffix_for_exc_value(value, frames)
+                    {
+                        line.push_str(&suffix);
                     }
                     // PEP 678: append each note from `__notes__` after the
                     // error message, matching CPython's traceback printer

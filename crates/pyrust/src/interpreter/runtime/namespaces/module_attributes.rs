@@ -40,6 +40,55 @@ impl Interpreter {
         })
     }
 
+    /// Whether `module.__spec__._initializing` is truthy (CPython 3.12
+    /// `_PyModuleSpec_IsInitializing`).
+    pub(crate) fn is_module_initializing(&mut self, module: &Value) -> bool {
+        let spec = if let ValueKind::PyModule(m) = module.kind() {
+            if m.borrow().has_pending_spec() {
+                return false;
+            }
+            match m.borrow().get_attr_value("__spec__") {
+                Some(v) if !v.is_unset() && !v.is_none() => v,
+                _ => return false,
+            }
+        } else {
+            match self.get_attr(module, "__spec__") {
+                Ok(v) if !v.is_none() => v,
+                _ => return false,
+            }
+        };
+        let Ok(init) = self.get_attr(&spec, "_initializing") else {
+            return false;
+        };
+        self.truthy_value(&init).unwrap_or(false)
+    }
+
+    /// Build the CPython 3.12 `AttributeError` for a missing attribute on a
+    /// module object, including the partially-initialized circular-import hint
+    /// when `module.__spec__._initializing` is truthy.
+    #[cold]
+    fn module_missing_attr_error(
+        &mut self,
+        target: &Value,
+        module: &Rc<RefCell<PyModule>>,
+        name: &str,
+        name_tombstoned: bool,
+    ) -> PyError {
+        let msg = if name_tombstoned {
+            format!("module has no attribute '{name}'")
+        } else {
+            let mod_name = module.borrow().name.clone();
+            if self.is_module_initializing(target) {
+                format!(
+                    "partially initialized module '{mod_name}' has no attribute '{name}' (most likely due to a circular import)"
+                )
+            } else {
+                format!("module '{mod_name}' has no attribute '{name}'")
+            }
+        };
+        PyError::attribute_error(msg, Some(name.to_string()), Some(target.clone()))
+    }
+
     /// Resolve one name for `from module import name`, loading submodules on
     /// packages when the attribute is not yet bound and translating a missing
     /// name to `ImportError` at the namespace boundary.
@@ -62,19 +111,31 @@ impl Interpreter {
                         Err(load_err) => return Err(load_err),
                     }
                 }
-                let location = match module.kind() {
-                    ValueKind::PyModule(module) => module
-                        .borrow()
-                        .get_attr_value("__file__")
-                        .filter(|v| !v.is_unset())
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_else(|| "unknown location".to_string()),
-                    _ => "unknown location".to_string(),
+                let pkgpath = match self.get_attr(module, "__file__") {
+                    Ok(val) => val.as_str().map(str::to_string),
+                    Err(_) => None,
                 };
-                Err(PyError::import_error(
-                    "ImportError",
-                    format!("cannot import name '{name}' from '{module_name}' ({location})"),
+                let message = match &pkgpath {
+                    Some(path) => {
+                        if self.is_module_initializing(module) {
+                            format!(
+                                "cannot import name '{name}' from partially initialized module '{module_name}' (most likely due to a circular import) ({path})"
+                            )
+                        } else {
+                            format!("cannot import name '{name}' from '{module_name}' ({path})")
+                        }
+                    }
+                    None => {
+                        format!(
+                            "cannot import name '{name}' from '{module_name}' (unknown location)"
+                        )
+                    }
+                };
+                Err(PyError::import_from_error(
+                    message,
                     Some(module_name),
+                    pkgpath,
+                    Some(name.to_string()),
                 ))
             }
             Err(error) => Err(error),
@@ -185,13 +246,7 @@ impl Interpreter {
                 if name == "__doc__" {
                     return Ok(Value::string(MODULE_TYPE_DOC));
                 }
-                let msg = if name_tombstoned {
-                    format!("module has no attribute '{name}'")
-                } else {
-                    let mod_name = module.borrow().name.clone();
-                    format!("module '{mod_name}' has no attribute '{name}'")
-                };
-                return Err(pyrust_core::py_err!("AttributeError", msg));
+                return Err(self.module_missing_attr_error(target, &module, name, name_tombstoned));
             }
             return Ok(value);
         }
@@ -217,17 +272,7 @@ impl Interpreter {
             if let Some(bound) = bind_module_class_attr(target, name) {
                 return Ok(bound);
             }
-            let mod_name = module.borrow().name.clone();
-            let msg = if name_tombstoned {
-                format!("module has no attribute '{name}'")
-            } else {
-                format!("module '{mod_name}' has no attribute '{name}'")
-            };
-            return Err(PyError::attribute_error(
-                msg,
-                Some(name.to_string()),
-                Some(target.clone()),
-            ));
+            return Err(self.module_missing_attr_error(target, &module, name, name_tombstoned));
         }
 
         // Synthetic dunder attributes for built-in modules.  These are
@@ -266,16 +311,7 @@ impl Interpreter {
         if let Some(bound) = bind_module_class_attr(target, name) {
             return Ok(bound);
         }
-        let msg = if name_tombstoned {
-            format!("module has no attribute '{name}'")
-        } else {
-            format!("module '{mod_name}' has no attribute '{name}'")
-        };
-        Err(PyError::attribute_error(
-            msg,
-            Some(name.to_string()),
-            Some(target.clone()),
-        ))
+        Err(self.module_missing_attr_error(target, &module, name, name_tombstoned))
     }
 }
 

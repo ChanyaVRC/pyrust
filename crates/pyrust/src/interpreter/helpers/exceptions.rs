@@ -682,27 +682,31 @@ pub(crate) fn instantiate_os_error(
     tracked_exception(class, attrs)
 }
 
-/// Instantiate an `ImportError` or `ModuleNotFoundError` with `.name` and
-/// `.path` instance attributes, matching CPython 3.12 `ImportError.__init__`.
+/// Instantiate an `ImportError` or `ModuleNotFoundError` with `.name`, `.path`,
+/// and `.name_from` instance attributes, matching CPython 3.12 `ImportError.__init__`.
 ///
 /// `class_name` must be `"ImportError"` or `"ModuleNotFoundError"`.
-/// `message` becomes `args[0]`.
-/// `module_name` is stored as `.name`; if `None`, `.name` is set to `None`.
-/// `.path` is always `None` (pyrust has no physical package paths).
+/// `message` becomes `args[0]` and `.msg`.
+/// `module_name` is stored as `.name`; `path` as `.path`; `name_from` as `.name_from`.
 pub(crate) fn instantiate_import_error(
     class: Rc<RefCell<PyClass>>,
     message: String,
     module_name: Option<String>,
+    path: Option<String>,
+    name_from: Option<String>,
 ) -> Value {
     let mut attrs = InstanceAttrs::new();
     attrs.insert_slot("args", Value::tuple(vec![Value::string(&message)]));
     attrs.insert_slot("msg", Value::string(message));
-    let name_val = match module_name {
-        Some(n) => Value::string(n),
-        None => Value::none(),
-    };
-    attrs.insert_slot("name", name_val);
-    attrs.insert_slot("path", Value::none());
+    attrs.insert_slot(
+        "name",
+        module_name.map(Value::string).unwrap_or_else(Value::none),
+    );
+    attrs.insert_slot("path", path.map(Value::string).unwrap_or_else(Value::none));
+    attrs.insert_slot(
+        "name_from",
+        name_from.map(Value::string).unwrap_or_else(Value::none),
+    );
     tracked_exception(class, attrs)
 }
 

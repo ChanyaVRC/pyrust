@@ -234,9 +234,10 @@ pub fn call(method: &str, receiver: &Value, args: &[Value], kw: &PyDict) -> Resu
             };
             Ok(Value::tuple(vec![self_val]))
         }
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'int' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(receiver.clone()),
         )),
     }
 }

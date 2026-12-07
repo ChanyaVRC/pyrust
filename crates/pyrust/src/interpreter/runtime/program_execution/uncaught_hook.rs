@@ -13,7 +13,7 @@ impl Interpreter {
         src: &str,
         bare_without_frames: bool,
     ) -> String {
-        let error_line = self.format_error_line(e);
+        let error_line = self.format_error_line_with_suggestions(e, Some(frames));
         // PEP 3134: walk __cause__ / __context__ and prepend each
         // chained exception's line with the appropriate connecting
         // banner ("The above exception was the direct cause of..."
@@ -178,5 +178,278 @@ impl Interpreter {
         let frames = chained_exc_frames(self, exc, &filename, "").unwrap_or_default();
         let err = PyError::raised(exc.clone());
         self.render_uncaught_text(&err, &frames, &filename, "", true)
+    }
+
+    /// Compute `"Did you mean: '...'?"` for an uncaught `AttributeError`
+    /// (`Python/suggestions.c`).
+    #[cold]
+    pub(crate) fn attribute_suggestion_suffix(
+        &mut self,
+        wrong_name: &str,
+        obj: &Value,
+    ) -> Option<String> {
+        let names = self.collect_dir_names_safe(obj)?;
+        let suggestion = pyrust_core::compute_best_suggestion(wrong_name, &names)?;
+        Some(format!(". Did you mean: '{suggestion}'?"))
+    }
+
+    /// Compute `"Did you mean: '...'?"` for an uncaught `ImportError`
+    /// (`Python/suggestions.c`), consulting only already-loaded `sys.modules`.
+    #[cold]
+    pub(crate) fn import_suggestion_suffix(
+        &mut self,
+        module_name: &str,
+        wrong_name: &str,
+    ) -> Option<String> {
+        let module = self
+            .lookup_internal_import_registry(module_name)
+            .or_else(|| self.lookup_sys_modules(module_name).ok().flatten())
+            .filter(|v| !v.is_none())?;
+        let names = self.collect_dir_names_safe(&module)?;
+        let suggestion = pyrust_core::compute_best_suggestion(wrong_name, &names)?;
+        Some(format!(". Did you mean: '{suggestion}'?"))
+    }
+
+    /// Compute `"Did you mean: '...'?"` and/or `"Did you forget to import '...'?"`
+    /// for an uncaught `NameError` (`Python/suggestions.c` + `Python/traceback.c`).
+    #[cold]
+    pub(crate) fn name_suggestion_suffix(
+        &mut self,
+        wrong_name: &str,
+        frames: Option<&[pyrust_core::FrameInfo]>,
+        tb: Option<&Value>,
+    ) -> Option<String> {
+        let suggestion = self.compute_name_error_suggestion(wrong_name, frames, tb);
+        let is_stdlib = self.is_stdlib_module_name(wrong_name);
+        match (suggestion, is_stdlib) {
+            (Some(s), true) => Some(format!(
+                ". Did you mean: '{s}'? Or did you forget to import '{wrong_name}'?"
+            )),
+            (Some(s), false) => Some(format!(". Did you mean: '{s}'?")),
+            (None, true) => Some(format!(". Did you forget to import '{wrong_name}'?")),
+            (None, false) => None,
+        }
+    }
+
+    /// Compute the CPython 3.12 `PyErr_Display` suggestion suffix for an
+    /// already-materialized exception instance (exact `AttributeError`,
+    /// `ImportError`, or `NameError` only — matching CPython's `Py_IS_TYPE`).
+    #[cold]
+    pub(crate) fn suggestion_suffix_for_exc_value(
+        &mut self,
+        value: &Value,
+        frames: Option<&[pyrust_core::FrameInfo]>,
+    ) -> Option<String> {
+        let ValueKind::PyInstance(inst) = value.kind() else {
+            return None;
+        };
+        let cls = Rc::clone(&inst.borrow().class);
+        if crate::interpreter::lookup_exc_class("AttributeError")
+            .is_some_and(|c| Rc::ptr_eq(&c, &cls))
+        {
+            let (name_val, obj_val) = {
+                let borrow = inst.borrow();
+                let name_val = borrow.attrs.get_cloned_or_slot("name");
+                let obj_val = borrow
+                    .attrs
+                    .get_cloned_or_slot("obj")
+                    .unwrap_or_else(Value::none);
+                (name_val, obj_val)
+            };
+            let wrong_name = name_val.as_ref().and_then(Value::as_str)?;
+            return self.attribute_suggestion_suffix(wrong_name, &obj_val);
+        }
+        if crate::interpreter::lookup_exc_class("ImportError").is_some_and(|c| Rc::ptr_eq(&c, &cls))
+        {
+            let (mod_val, name_from_val) = {
+                let borrow = inst.borrow();
+                (
+                    borrow.attrs.get_cloned_or_slot("name"),
+                    borrow.attrs.get_cloned_or_slot("name_from"),
+                )
+            };
+            let mod_name = mod_val.as_ref().and_then(Value::as_str)?;
+            let wrong_name = name_from_val.as_ref().and_then(Value::as_str)?;
+            return self.import_suggestion_suffix(mod_name, wrong_name);
+        }
+        if crate::interpreter::lookup_exc_class("NameError").is_some_and(|c| Rc::ptr_eq(&c, &cls)) {
+            let (name_val, tb_val) = {
+                let borrow = inst.borrow();
+                (
+                    borrow.attrs.get_cloned_or_slot("name"),
+                    borrow
+                        .attrs
+                        .get_cloned_or_slot("__traceback__")
+                        .filter(|v| !v.is_none()),
+                )
+            };
+            let wrong_name = name_val.as_ref().and_then(Value::as_str)?;
+            return self.name_suggestion_suffix(wrong_name, frames, tb_val.as_ref());
+        }
+        None
+    }
+
+    #[cold]
+    fn collect_dir_names_safe(&mut self, obj: &Value) -> Option<Vec<String>> {
+        let dir_fn = crate::builtin_registry::lookup("dir")?;
+        let saved_frames = pyrust_core::take_captured_error_frames();
+        let res = dir_fn(
+            self,
+            &[ExpandedCallArg {
+                name: None,
+                value: obj.clone(),
+            }],
+        );
+        pyrust_core::restore_captured_error_frames(saved_frames);
+        let dir_list = res.ok()?;
+        let items = dir_list.as_list()?;
+        let mut names = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            if let Some(s) = item.as_str() {
+                names.push(s.to_string());
+            }
+        }
+        Some(names)
+    }
+
+    #[cold]
+    fn is_stdlib_module_name(&mut self, name: &str) -> bool {
+        let saved_frames = pyrust_core::take_captured_error_frames();
+        let found = self
+            .load_module("sys")
+            .and_then(|sys| self.get_attr(&sys, "stdlib_module_names"))
+            .and_then(|stdlib| {
+                self.eval_binary(Value::string(name), crate::ast::BinaryOp::In, stdlib)
+            })
+            .is_ok_and(|v| v.as_bool());
+        pyrust_core::restore_captured_error_frames(saved_frames);
+        found
+    }
+
+    #[cold]
+    fn compute_name_error_suggestion(
+        &mut self,
+        wrong_name: &str,
+        frames: Option<&[pyrust_core::FrameInfo]>,
+        tb: Option<&Value>,
+    ) -> Option<String> {
+        let saved_frames = pyrust_core::take_captured_error_frames();
+        let scopes = self.resolve_innermost_name_scopes(frames, tb);
+        let result = scopes.and_then(|(f_locals, f_globals, f_builtins)| {
+            // Check `self.<wrong_name>` first when inside a method.
+            if let Some(ref locals) = f_locals
+                && let Some(self_obj) = self.mapping_get_str(locals, "self")
+                && self.get_attr(&self_obj, wrong_name).is_ok()
+            {
+                return Some(format!("self.{wrong_name}"));
+            }
+            let mut candidates: Vec<String> = Vec::new();
+            for scope in [f_locals, f_globals, f_builtins].into_iter().flatten() {
+                self.collect_mapping_str_keys(&scope, &mut candidates);
+            }
+            pyrust_core::compute_best_suggestion(wrong_name, &candidates)
+        });
+        pyrust_core::restore_captured_error_frames(saved_frames);
+        result
+    }
+
+    #[cold]
+    fn resolve_innermost_name_scopes(
+        &mut self,
+        frames: Option<&[pyrust_core::FrameInfo]>,
+        tb: Option<&Value>,
+    ) -> Option<(Option<Value>, Option<Value>, Option<Value>)> {
+        if let Some(last) = frames.and_then(|fs| fs.last()) {
+            if let Some(ref frame_obj) = last.frame {
+                let f_locals = self.get_attr(frame_obj, "f_locals").ok();
+                let f_globals = self.get_attr(frame_obj, "f_globals").ok();
+                let f_builtins = self.get_attr(frame_obj, "f_builtins").ok();
+                return Some((f_locals, f_globals, f_builtins));
+            }
+            // Display-only frames reconstructed by `chained_exc_frames` (e.g.
+            // `sys.__excepthook__`) leave `frame`, `locals`, and `globals` as
+            // `None`; fall through to `tb` below when one is available so we
+            // still inspect the live `tb_frame.f_locals` / `f_globals`.
+            if last.locals.is_some() || last.globals.is_some() || tb.is_none() {
+                let f_globals = last
+                    .globals
+                    .as_ref()
+                    .map(|g| self.globals_for_environment(g.environment()))
+                    .unwrap_or_else(|| self.globals_for_environment(&self.env));
+                let f_locals = if let Some(ref loc) = last.locals {
+                    Some(crate::interpreter::resolve_unwound_frame_locals(loc))
+                } else if last.funcname.as_ref() == "<module>" {
+                    Some(f_globals.clone())
+                } else {
+                    None
+                };
+                let f_builtins = self
+                    .mapping_get_str(&f_globals, "__builtins__")
+                    .or_else(|| self.load_module("builtins").ok());
+                return Some((f_locals, Some(f_globals), f_builtins));
+            }
+        }
+        let tb_val = tb?;
+        let mut cur = self
+            .materialize_deferred_traceback(tb_val)
+            .unwrap_or_else(|| tb_val.clone());
+        loop {
+            match self.get_attr(&cur, "tb_next") {
+                Ok(next) if !next.is_none() => cur = next,
+                _ => break,
+            }
+        }
+        let frame_obj = self.get_attr(&cur, "tb_frame").ok()?;
+        let f_locals = self.get_attr(&frame_obj, "f_locals").ok();
+        let f_globals = self.get_attr(&frame_obj, "f_globals").ok();
+        let f_builtins = self.get_attr(&frame_obj, "f_builtins").ok();
+        Some((f_locals, f_globals, f_builtins))
+    }
+
+    #[cold]
+    fn mapping_get_str(&mut self, mapping: &Value, key: &str) -> Option<Value> {
+        if let Some(val) = mapping.dict_with(|d| d.get(&PyKey::str_from(key)).cloned()) {
+            return val;
+        }
+        let getitem = self.get_attr(mapping, "__getitem__").ok()?;
+        self.call_function_expanded(
+            getitem,
+            &[ExpandedCallArg {
+                name: None,
+                value: Value::string(key),
+            }],
+        )
+        .ok()
+    }
+
+    #[cold]
+    fn collect_mapping_str_keys(&mut self, scope: &Value, out: &mut Vec<String>) {
+        // `f_builtins` may be the `builtins` module rather than its `__dict__`.
+        let dict_val = if matches!(scope.kind(), ValueKind::PyModule(_)) {
+            match self.get_attr(scope, "__dict__") {
+                Ok(d) => d,
+                Err(_) => return,
+            }
+        } else {
+            scope.clone()
+        };
+        if let Some(keys) = dict_val.dict_with(|d| {
+            d.keys()
+                .filter_map(|k| match k {
+                    PyKey::Str(s) => s.as_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }) {
+            out.extend(keys);
+            return;
+        }
+        if let Ok(items) = self.collect_iterable(&dict_val) {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_string());
+                }
+            }
+        }
     }
 }

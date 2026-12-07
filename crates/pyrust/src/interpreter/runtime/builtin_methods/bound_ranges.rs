@@ -86,9 +86,10 @@ impl Interpreter {
                     }
                 }
             }
-            _ => Err(pyrust_core::py_err!(
-                "AttributeError",
-                "'range' object has no attribute '{method}'"
+            _ => Err(PyError::attribute_error(
+                format!("'range' object has no attribute '{method}'"),
+                Some(method.to_string()),
+                Some(receiver.clone()),
             )),
         }
     }
@@ -161,9 +162,10 @@ impl Interpreter {
                     }
                 }
             }
-            _ => Err(pyrust_core::py_err!(
-                "AttributeError",
-                "'range' object has no attribute '{method}'"
+            _ => Err(PyError::attribute_error(
+                format!("'range' object has no attribute '{method}'"),
+                Some(method.to_string()),
+                Some(receiver.clone()),
             )),
         }
     }

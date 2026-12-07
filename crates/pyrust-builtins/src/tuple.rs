@@ -110,9 +110,10 @@ pub fn call_prevalidated(method: &str, items: &[Value], args: Vec<Value>) -> Res
             "TypeError",
             "'tuple' __iter__ must be dispatched by the interpreter",
         )),
-        _ => Err(PyError::named(
-            "AttributeError",
+        _ => Err(PyError::attribute_error(
             format!("'tuple' object has no attribute '{method}'"),
+            Some(method.to_string()),
+            Some(Value::tuple(items.to_vec())),
         )),
     }
 }
