@@ -23,7 +23,7 @@ use crate::value::{PyDict, PyInstance, PyKey, Value, ValueKind};
 
 /// What a compiled pattern can be matched against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PatternKind {
+pub(crate) enum PatternKind {
     Str,
     Bytes,
     /// Compiled from a parse tree (`re.Scanner`): `pattern` is `None`.
@@ -31,7 +31,7 @@ pub(super) enum PatternKind {
 }
 
 /// The state of a `re.Pattern` object.
-pub(super) struct PatternData {
+pub(crate) struct PatternData {
     pub(super) prog: Program,
     /// The `pattern` attribute: the object the pattern was compiled from.
     pub(super) pattern: Value,
@@ -48,7 +48,7 @@ pub(super) struct PatternData {
 }
 
 impl PatternData {
-    pub(super) fn new(
+    pub(crate) fn new(
         prog: Program,
         pattern: Value,
         flags: u32,
@@ -100,7 +100,7 @@ fn pattern_self(value: &Value, method: &str) -> Result<Rc<PatternData>> {
 }
 
 /// Wrap compiled pattern state in a new `re.Pattern` instance.
-pub(super) fn new_pattern(data: PatternData) -> Result<Value> {
+pub(crate) fn new_pattern(data: PatternData) -> Result<Value> {
     let state = api::state()?;
     let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(&state.pattern_class),

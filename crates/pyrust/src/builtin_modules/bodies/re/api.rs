@@ -379,6 +379,15 @@ fn parse_pattern(
 
 /// `_compiler.compile(pattern, flags)`.
 fn compile_new(interp: &mut Interpreter, pattern: &Value, flags: u32) -> Result<Value> {
+    if flags & SRE_FLAG_DEBUG != 0 {
+        let re_compiler = interp.load_module("re._compiler")?;
+        let compile_fn = interp.get_attr(&re_compiler, "compile")?;
+        return call(
+            interp,
+            compile_fn,
+            &[pattern.clone(), Value::int(i64::from(flags))],
+        );
+    }
     let (istext, parsed) = parse_pattern(interp, pattern, flags)?;
     let flags = flags | parsed.state.flags;
     let groups = parsed.state.groups() - 1;

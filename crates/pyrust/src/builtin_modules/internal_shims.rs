@@ -426,7 +426,7 @@ pub mod _sre {
             "CODESIZE" => Value::int(4),
             "MAGIC" => Value::int(20221023),
             "MAXREPEAT" => Value::int(4294967295),
-            "MAXGROUPS" => Value::int(2147483647),
+            "MAXGROUPS" => Value::int(1073741823),
             "copyright" => Value::string(" SRE 2.2.2 Copyright (c) 1997-2002 by Secret Labs AB "),
         }
 

@@ -26,15 +26,15 @@
 // Reference: <https://docs.python.org/3/library/re.html>
 
 #[path = "re/api.rs"]
-mod api;
+pub(crate) mod api;
 #[path = "re/compiler.rs"]
-mod compiler;
+pub(crate) mod compiler;
 #[path = "re/docs.rs"]
 mod docs;
 #[path = "re/objects.rs"]
-mod objects;
+pub(crate) mod objects;
 #[path = "re/parser.rs"]
-mod parser;
+pub(crate) mod parser;
 #[path = "re/template.rs"]
 mod template;
 #[cfg(test)]
@@ -218,11 +218,29 @@ pub(crate) fn post_load_init(
         )?;
     }
 
-    let mut m = module.borrow_mut();
-    for name in NAMESPACE_ORDER {
-        if let Some(value) = m.attrs.shift_remove(name) {
-            m.attrs.insert(name.to_string(), value);
+    {
+        let mut m = module.borrow_mut();
+        for name in NAMESPACE_ORDER {
+            if let Some(value) = m.attrs.shift_remove(name) {
+                m.attrs.insert(name.to_string(), value);
+            }
         }
+    }
+
+    // Eagerly load `re` internal submodules matching CPython 3.12.3's
+    // `re/__init__.py` (`from . import _compiler, _parser`) so
+    // `re._constants`, `re._casefix`, `re._parser`, and `re._compiler` are
+    // available as package attributes immediately after `import re`.
+    let re_constants = interp.load_module("re._constants")?;
+    let re_casefix = interp.load_module("re._casefix")?;
+    let re_parser = interp.load_module("re._parser")?;
+    let re_compiler = interp.load_module("re._compiler")?;
+    {
+        let mut m = module.borrow_mut();
+        m.insert_attr("_constants".to_string(), re_constants);
+        m.insert_attr("_casefix".to_string(), re_casefix);
+        m.insert_attr("_parser".to_string(), re_parser);
+        m.insert_attr("_compiler".to_string(), re_compiler);
     }
     Ok(())
 }

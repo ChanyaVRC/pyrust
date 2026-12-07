@@ -31,11 +31,11 @@ pub(super) const MAXGROUPS: u64 = 1_073_741_823;
 pub(super) const MAXWIDTH: u128 = 1 << 64;
 
 /// `(min, max)` width of a subpattern.
-pub(super) type Width = (u128, u128);
+pub(crate) type Width = (u128, u128);
 
 /// `CATEGORY_*` codes the parser emits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) enum Cat {
+pub(crate) enum Cat {
     Digit,
     NotDigit,
     Space,
@@ -46,7 +46,7 @@ pub(super) enum Cat {
 
 /// `AT_*` codes the parser emits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum At {
+pub(crate) enum At {
     Beginning,
     BeginningString,
     Boundary,
@@ -57,7 +57,7 @@ pub(super) enum At {
 
 /// One member of an `IN` set.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(super) enum SetItem {
+pub(crate) enum SetItem {
     Negate,
     Literal(u32),
     Range(u32, u32),
@@ -65,7 +65,7 @@ pub(super) enum SetItem {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum RepeatKind {
+pub(crate) enum RepeatKind {
     Max,
     Min,
     Possessive,
@@ -84,13 +84,13 @@ impl RepeatKind {
 
 /// A `SubPattern`: a sequence of nodes with its cached width.
 #[derive(Debug, Default)]
-pub(super) struct Seq {
-    pub(super) items: Vec<Node>,
+pub(crate) struct Seq {
+    pub(crate) items: Vec<Node>,
     width: Cell<Option<Width>>,
 }
 
 impl Seq {
-    pub(super) fn new(items: Vec<Node>) -> Self {
+    pub(crate) fn new(items: Vec<Node>) -> Self {
         Seq {
             items,
             width: Cell::new(None),
@@ -174,7 +174,7 @@ impl Seq {
 
 /// One `(opcode, argument)` pair of the intermediate form.
 #[derive(Debug)]
-pub(super) enum Node {
+pub(crate) enum Node {
     Literal(u32),
     NotLiteral(u32),
     Any,

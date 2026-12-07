@@ -278,6 +278,13 @@ macro_rules! pyrust_builtin_modules {
                 "tarfile" => return tarfile::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "re" => return re_mod::post_load_init(interp, module),
+                "re._constants" => return re_constants::post_load_init(interp, module),
+                "re._casefix" => return re_casefix::post_load_init(interp, module),
+                "re._parser" => return re_parser::post_load_init(interp, module),
+                "re._compiler" => return re_compiler::post_load_init(interp, module),
+                "sre_constants" => return sre_constants::post_load_init(interp, module),
+                "sre_parse" => return sre_parse::post_load_init(interp, module),
+                "sre_compile" => return sre_compile::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
                 "locale" => return locale::post_load_init(interp, module),
@@ -728,6 +735,16 @@ pyrust_builtin_modules! {
     // Python-source injection.  The Rust ident is `re_mod` because `re` is a
     // keyword; its Python-level name is `re`.
     "re" as re_mod,
+    // `re` internal submodules and deprecated `sre_*` aliases (issue #3973):
+    // 100% native Rust ports of CPython 3.12.3's `Lib/re/_constants.py`,
+    // `_casefix.py`, `_parser.py`, `_compiler.py`, and `Lib/sre_*.py`.
+    "re._constants" as re_constants,
+    "re._casefix" as re_casefix,
+    "re._parser" as re_parser,
+    "re._compiler" as re_compiler,
+    sre_constants,
+    sre_parse,
+    sre_compile,
     // `types` — the type objects for runtime objects without a built-in name
     // binding (`NoneType`, `FunctionType`, `MappingProxyType`, …).  100%
     // native Rust in `types.rs` (issue #3460): the type-object constants, the
