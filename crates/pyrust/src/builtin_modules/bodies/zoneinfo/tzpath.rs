@@ -236,6 +236,25 @@ fn fspath_to_str(interp: &mut Interpreter, item: &Value) -> Result<String> {
     }
 }
 
+/// Synchronize `zoneinfo._tzpath.TZPATH` if `zoneinfo._tzpath` has already
+/// been imported into `sys.modules` (never eagerly imports it).
+fn sync_tzpath_submodule(interp: &mut Interpreter) {
+    let Ok(sys_mod) = interp.load_module("sys") else {
+        return;
+    };
+    let Ok(modules) = interp.get_attr(&sys_mod, "modules") else {
+        return;
+    };
+    let existing = modules.as_dict().and_then(|d| {
+        d.get(&crate::value::PyKey::str_from("zoneinfo._tzpath"))
+            .cloned()
+    });
+    if let Some(sub_mod) = existing {
+        let tup = super::state::get_tzpath_tuple();
+        let _ = interp.assign_attr(sub_mod, "TZPATH", tup);
+    }
+}
+
 /// Implementation of `zoneinfo.reset_tzpath(to=None)`.
 pub(super) fn reset_tzpath_impl(
     interp: &mut Interpreter,
@@ -267,12 +286,14 @@ pub(super) fn reset_tzpath_impl(
             return Err(value_error(invalid_paths_message(&invalid)));
         }
         set_tzpath(valid, false);
+        sync_tzpath_submodule(interp);
         return Ok(());
     }
 
     if let Some(env_var) = read_python_tzpath_env(interp)? {
         if env_var.is_empty() {
             set_tzpath(Vec::new(), false);
+            sync_tzpath_submodule(interp);
             return Ok(());
         }
         let mut valid = Vec::new();
@@ -301,6 +322,7 @@ pub(super) fn reset_tzpath_impl(
             .collect();
         set_tzpath(default_paths, true);
     }
+    sync_tzpath_submodule(interp);
     Ok(())
 }
 

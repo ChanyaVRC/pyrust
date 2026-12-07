@@ -275,8 +275,13 @@ macro_rules! pyrust_builtin_modules {
                 "_lzma" => return _lzma::post_load_init(interp, module),
                 "lzma" => return lzma::post_load_init(interp, module),
                 "zipfile" => return zipfile::post_load_init(interp, module),
+                "zipfile._path" => return zipfile_path::post_load_init(interp, module),
+                "zipfile._path.glob" => return zipfile_path_glob::post_load_init(interp, module),
                 "tarfile" => return tarfile::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
+                "tomllib._types" => return tomllib_types::post_load_init(interp, module),
+                "tomllib._re" => return tomllib_re::post_load_init(interp, module),
+                "tomllib._parser" => return tomllib_parser::post_load_init(interp, module),
                 "re" => return re_mod::post_load_init(interp, module),
                 "re._constants" => return re_constants::post_load_init(interp, module),
                 "re._casefix" => return re_casefix::post_load_init(interp, module),
@@ -331,6 +336,9 @@ macro_rules! pyrust_builtin_modules {
                 "decimal" => return decimal::post_load_init(interp, module),
                 "datetime" => return datetime::post_load_init(interp, module),
                 "zoneinfo" => return zoneinfo::post_load_init(interp, module),
+                "zoneinfo._common" => return zoneinfo_common::post_load_init(interp, module),
+                "zoneinfo._tzpath" => return zoneinfo_tzpath::post_load_init(interp, module),
+                "zoneinfo._zoneinfo" => return zoneinfo_zoneinfo::post_load_init(interp, module),
                 "email._parseaddr" => return email_parseaddr::post_load_init(interp, module),
                 "email.utils" => return email_utils::post_load_init(interp, module),
                 "email.header" => return email_header::post_load_init(interp, module),
@@ -362,9 +370,36 @@ macro_rules! pyrust_builtin_modules {
                 "importlib.resources" => {
                     return importlib_resources::post_load_init(interp, module);
                 }
+                "importlib.resources._adapters" => {
+                    return importlib_resources_adapters::post_load_init(interp, module);
+                }
+                "importlib.resources._common" => {
+                    return importlib_resources_common::post_load_init(interp, module);
+                }
+                "importlib.resources._legacy" => {
+                    return importlib_resources_legacy::post_load_init(interp, module);
+                }
                 "importlib.readers" => return importlib_readers::post_load_init(interp, module),
                 "importlib.simple" => return importlib_simple::post_load_init(interp, module),
                 "importlib.metadata" => return importlib_metadata::post_load_init(interp, module),
+                "importlib.metadata._adapters" => {
+                    return importlib_metadata_adapters::post_load_init(interp, module);
+                }
+                "importlib.metadata._collections" => {
+                    return importlib_metadata_collections::post_load_init(interp, module);
+                }
+                "importlib.metadata._functools" => {
+                    return importlib_metadata_functools::post_load_init(interp, module);
+                }
+                "importlib.metadata._itertools" => {
+                    return importlib_metadata_itertools::post_load_init(interp, module);
+                }
+                "importlib.metadata._meta" => {
+                    return importlib_metadata_meta::post_load_init(interp, module);
+                }
+                "importlib.metadata._text" => {
+                    return importlib_metadata_text::post_load_init(interp, module);
+                }
                 "_frozen_importlib" => return _frozen_importlib::post_load_init(interp, module),
                 "_frozen_importlib_external" => {
                     return _frozen_importlib_external::post_load_init(interp, module);
@@ -420,6 +455,9 @@ macro_rules! pyrust_builtin_modules {
                 "pyexpat" => return pyexpat::post_load_init(interp, module),
                 "xml.parsers.expat" => return xml_parsers_expat::post_load_init(interp, module),
                 "xml.sax" => return xml_sax::post_load_init(interp, module),
+                "xml.sax._exceptions" => {
+                    return xml_sax_exceptions::post_load_init(interp, module);
+                }
                 "xml.sax.xmlreader" => return xml_sax_xmlreader::post_load_init(interp, module),
                 "xml.sax.saxutils" => return xml_sax_saxutils::post_load_init(interp, module),
                 "xml.sax.expatreader" => return xml_sax_expatreader::post_load_init(interp, module),
@@ -519,8 +557,14 @@ macro_rules! pyrust_builtin_modules {
                 "multiprocessing.dummy" => {
                     return multiprocessing_dummy::post_load_init(interp, module);
                 }
+                "multiprocessing.forkserver" => {
+                    return multiprocessing_forkserver::post_load_init(interp, module);
+                }
                 "multiprocessing" => {
                     return multiprocessing::post_load_init(interp, module);
+                }
+                "asyncio.sslproto" => {
+                    return asyncio_sslproto::post_load_init(interp, module);
                 }
                 "_py_abc" => return _py_abc::post_load_init(interp, module),
                 "_pylong" => return _pylong::post_load_init(interp, module),
@@ -949,6 +993,9 @@ pyrust_builtin_modules! {
     // `Lib/tomllib/` (`loads`, `load`, `TOMLDecodeError`); `post_load_init`
     // binds the `datetime` classes.  No Python-source injection.
     tomllib,
+    "tomllib._types" as tomllib_types,
+    "tomllib._re" as tomllib_re,
+    "tomllib._parser" as tomllib_parser,
     // `zlib` (issues #3186, #3324): 100% native pure-Rust RFC 1950/1951/1952
     // compression engine in `zlib/` plus the CPython 3.12 `error`,
     // `Compress`, and `Decompress` surfaces in `zlib.rs`; no Python-source
@@ -983,6 +1030,8 @@ pyrust_builtin_modules! {
     // `ZipExtFile` / `_ZipWriteFile`, `ZipInfo`, `ZipFile`, `PyZipFile`,
     // `CompleteDirs`, `FastLookup`, and `Path`.
     zipfile,
+    "zipfile._path.glob" as zipfile_path_glob,
+    "zipfile._path" as zipfile_path,
     // `tarfile` (issues #3186, #3649): 100% native Rust port of CPython 3.12.3's
     // `Lib/tarfile.py` in `tarfile.rs` (+ `tarfile/`) — USTAR / GNU / PAX
     // headers, uncompressed/gz/bz2/xz archives, streaming `_Stream`,
@@ -1015,11 +1064,21 @@ pyrust_builtin_modules! {
     "importlib.resources.readers" as importlib_resources_readers,
     "importlib.resources.simple" as importlib_resources_simple,
     "importlib.resources" as importlib_resources,
+    "importlib.resources._adapters" as importlib_resources_adapters,
+    "importlib.resources._common" as importlib_resources_common,
+    "importlib.resources._itertools" as importlib_resources_itertools,
+    "importlib.resources._legacy" as importlib_resources_legacy,
     "importlib.readers" as importlib_readers,
     "importlib.simple" as importlib_simple,
     "importlib._abc" as importlib_private_abc,
     "importlib.abc" as importlib_abc,
     "importlib.metadata" as importlib_metadata,
+    "importlib.metadata._adapters" as importlib_metadata_adapters,
+    "importlib.metadata._collections" as importlib_metadata_collections,
+    "importlib.metadata._functools" as importlib_metadata_functools,
+    "importlib.metadata._itertools" as importlib_metadata_itertools,
+    "importlib.metadata._meta" as importlib_metadata_meta,
+    "importlib.metadata._text" as importlib_metadata_text,
     importlib,
     _frozen_importlib,
     _frozen_importlib_external,
@@ -1163,6 +1222,7 @@ pyrust_builtin_modules! {
     pyexpat,
     "xml.parsers.expat" as xml_parsers_expat,
     "xml.parsers" as xml_parsers,
+    "xml.sax._exceptions" as xml_sax_exceptions,
     "xml.sax.handler" as xml_sax_handler,
     "xml.sax.xmlreader" as xml_sax_xmlreader,
     "xml.sax.saxutils" as xml_sax_saxutils,
@@ -1230,6 +1290,9 @@ pyrust_builtin_modules! {
     // `post_load_init` links `ZoneInfo` onto `datetime.tzinfo`.  No
     // Python-source injection.
     zoneinfo,
+    "zoneinfo._common" as zoneinfo_common,
+    "zoneinfo._tzpath" as zoneinfo_tzpath,
+    "zoneinfo._zoneinfo" as zoneinfo_zoneinfo,
     // `locale` (issues #3226, #3539): 100% native Rust in `locale.rs`
     // (+ `locale/`) — CPython 3.12.3's number formatting APIs, the
     // `normalize` aliasing engine over `locale_alias` / `locale_encoding_alias`
@@ -1493,7 +1556,9 @@ pyrust_builtin_modules! {
     "multiprocessing.popen_fork" as multiprocessing_popen_fork,
     #[cfg(unix)]
     "multiprocessing.popen_forkserver" as multiprocessing_popen_forkserver,
+    "multiprocessing.forkserver" as multiprocessing_forkserver,
     multiprocessing,
+    "asyncio.sslproto" as asyncio_sslproto,
     // Pure-Python reference modules implemented natively in Rust (#3974).
     _py_abc,
     _pylong,
