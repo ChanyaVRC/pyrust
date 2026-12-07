@@ -30,14 +30,9 @@
 pub(crate) fn resolve_zero_arg_super(interp: &Interpreter) -> crate::error::Result<(Value, Value)> {
     let no_arguments = || PyError::runtime("super(): no arguments".to_string());
 
-    let Some(view) = interp.zero_arg_super_frame_view() else {
-        // Module / class-body scope — no function frame at all.
-        return Err(no_arguments());
-    };
-
     // CPython checks `co_argcount == 0` (and an unbound first argument)
     // before looking at `__class__`.
-    let Some(first_arg) = view.first_positional_arg() else {
+    let Some(first_arg) = resolve_zero_arg_super_first_arg(interp) else {
         return Err(no_arguments());
     };
 
@@ -51,6 +46,94 @@ pub(crate) fn resolve_zero_arg_super(interp: &Interpreter) -> crate::error::Resu
     };
 
     Ok((class_val, first_arg))
+}
+
+/// Fast inline borrow of the current frame's register-bound first positional
+/// argument for a non-inlined-comprehension `FnCode` (#3925).
+///
+/// When `code.is_inlined_comp` is false, the top entry of `vm_frame_views` is
+/// the executing frame itself, so we avoid `zero_arg_super_frame_view`'s
+/// comprehension-name scan and `Any` downcast and avoid cloning the receiver
+/// until the cache probe hits. Returns `Err(())` for inlined comprehensions,
+/// generators, cell-captured `self`, or missing/unset arguments so callers
+/// fall back to [`resolve_zero_arg_super_first_arg`].
+#[inline]
+pub(crate) fn fast_zero_arg_super_first_arg_ref<'a>(
+    interp: &'a Interpreter,
+    code: &crate::bytecode::FnCode,
+) -> std::result::Result<&'a Value, ()> {
+    if code.is_inlined_comp {
+        return Err(());
+    }
+    let view = interp.vm_frame_views.last().ok_or(())?;
+    let function = match &view.owner {
+        FrameOwner::ClassMethod(f) | FrameOwner::Function(f) => f,
+        _ => return Err(()),
+    };
+    let first = function.params.first().ok_or(())?;
+    if first.is_args || first.is_kwargs || first.is_keyword_only {
+        return Err(());
+    }
+    let pyrust_core::ParamBind::Reg(reg) = *function.param_binds.first().ok_or(())? else {
+        return Err(());
+    };
+    let slot = reg as usize;
+    if slot >= view.regs_len {
+        return Err(());
+    }
+    // SAFETY: `view` is the live active frame at the top of `vm_frame_views`,
+    // `slot < view.regs_len`, and `interp` is immutably borrowed for `'a`, so
+    // the register slot is live and not mutably aliased for `'a`.
+    let value = unsafe { view.regs_ptr.add(slot).as_ref() };
+    if value.is_unset() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+/// Read the current frame's first positional argument (`self` / `cls`) for
+/// zero-argument `super()`, skipping PEP 709 inlined comprehension views as
+/// CPython 3.12 does.
+#[inline]
+pub(crate) fn resolve_zero_arg_super_first_arg(interp: &Interpreter) -> Option<Value> {
+    interp.zero_arg_super_frame_view()?.first_positional_arg()
+}
+
+/// Resolve the defining class (`__class__`) for zero-argument `super()` from
+/// `interp.env`, returning `(class, cacheable)` (#3925).
+///
+/// A lookup is cacheable only when `__class__` is bound directly in the active
+/// non-root lexical environment (the method's class env, with no active
+/// class-annotation provider) and the enclosing root namespace has caching
+/// enabled with a non-saturated structure version. Module-scope bindings and
+/// ancestor lookups stay uncached so class-body execution and module fast-local
+/// writes cannot leave a stale site entry behind.
+#[inline]
+pub(crate) fn resolve_zero_arg_super_class_uncached(
+    interp: &Interpreter,
+) -> Option<(Rc<RefCell<PyClass>>, bool)> {
+    {
+        let env = interp.env.borrow();
+        if env.parent.is_some()
+            && env.class_annotation_binding("__class__").is_none()
+            && let Some(class_val) = env.namespace_values().get("__class__")
+        {
+            return match class_val.kind() {
+                ValueKind::PyClass(class) => {
+                    let (_, _, structure_version, _, cache_disabled) =
+                        env.namespace_cache_snapshot();
+                    let cacheable = !cache_disabled && structure_version != u64::MAX;
+                    Some((Rc::clone(class), cacheable))
+                }
+                _ => None,
+            };
+        }
+    }
+    let class_val = lookup_name_in_env(&interp.env, "__class__").ok()??;
+    match class_val.kind() {
+        ValueKind::PyClass(class) => Some((Rc::clone(class), false)),
+        _ => None,
+    }
 }
 
 /// Format the exception chain that precedes `exc_val` as a prefix string to

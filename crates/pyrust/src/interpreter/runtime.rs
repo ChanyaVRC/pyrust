@@ -255,11 +255,12 @@ mod fast_path {
         ReadAttributeCachePlan, ReadMethodCachePlan, RegSlice, Result, StrKey, UserFunction, Value,
         ValueKind, WriteAttributeCachePlan, active_live_class_namespace, bind_builtin_attribute,
         bind_cached_native_class_method, comp_read_is_free, defaultdict_setitem_cache_plan,
-        exact_dict_pure_key_probe, exact_set_pure_key_contains, float_divmod,
-        indexed_sequence_item, invoke_class_method, live_collection_len, live_dict_view_item,
-        operator_dunder_cache_plan, ordered_mapping_guard_outcome, py_mod_i64,
-        read_attribute_cache_plan, read_method_cache_plan, resolve_zero_arg_super,
-        super_plain_method, unbound_binding_error, value_from_bigint, write_attribute_cache_plan,
+        exact_dict_pure_key_probe, exact_set_pure_key_contains, fast_zero_arg_super_first_arg_ref,
+        float_divmod, indexed_sequence_item, invoke_class_method, live_collection_len,
+        live_dict_view_item, operator_dunder_cache_plan, ordered_mapping_guard_outcome, py_mod_i64,
+        read_attribute_cache_plan, read_method_cache_plan, resolve_zero_arg_super_class_uncached,
+        resolve_zero_arg_super_first_arg, super_plain_method, unbound_binding_error,
+        value_from_bigint, write_attribute_cache_plan,
     };
     include!("runtime/fast_path.rs");
 }

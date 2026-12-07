@@ -44,45 +44,133 @@ impl Interpreter {
     ) -> Option<(Value, Value)> {
         use crate::bytecode::SuperMethodProbe;
 
-        // `super` is a real class (issue #3816); only this thread's exact
-        // singleton is the real `super`: a module-level rebinding, a
-        // `builtins.super` patch, a subclass, or a shadowing local all load
-        // some other value.
-        let is_builtin_super = match callee.kind() {
-            ValueKind::PyClass(class) => {
-                crate::interpreter::BuiltinTypeClass::Super.is_singleton(class)
-            }
-            _ => false,
-        };
-        if !is_builtin_super || self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return None;
         }
+        let ValueKind::PyClass(callee_class) = callee.kind() else {
+            return None;
+        };
         // One cache borrow covers the whole hit path. Nothing below runs
         // Python code or touches this cache until the borrow is released.
         let cache = code.super_method_cache.borrow();
         let site = cache.get(call_site_pc);
-        if site.is_some_and(crate::bytecode::SuperMethodSite::is_generic) {
+        if let Some(site) = site {
+            if site.is_generic() {
+                return None;
+            }
+            if let Ok(recv_ref) = fast_zero_arg_super_first_arg_ref(self, code)
+                && let Some(instance) = recv_ref.as_py_instance_rc()
+            {
+                let (namespace_id, structure_version, cache_disabled) = {
+                    let env = self.env.borrow();
+                    let (ns_id, _, struct_ver, _, disabled) = env.namespace_cache_snapshot();
+                    (ns_id, struct_ver, disabled)
+                };
+                if !cache_disabled {
+                    let probe = {
+                        let instance_ref = instance.borrow();
+                        let class_version = instance_ref.class.borrow().mutation_version.get();
+                        site.probe_with_cached_class(
+                            callee_class,
+                            &self.env,
+                            namespace_id,
+                            structure_version,
+                            Rc::as_ptr(&instance_ref.class),
+                            class_version,
+                        )
+                    };
+                    if let Some(probe) = probe {
+                        let receiver = match probe {
+                            SuperMethodProbe::Method(function) => {
+                                let receiver = recv_ref.clone();
+                                drop(cache);
+                                return Some((function, receiver));
+                            }
+                            SuperMethodProbe::NotPlainMethod => return None,
+                            SuperMethodProbe::Miss => recv_ref.clone(),
+                        };
+                        drop(cache);
+                        return self.try_load_super_method_miss(
+                            callee_class,
+                            name_idx,
+                            code,
+                            call_site_pc,
+                            Some(receiver),
+                        );
+                    }
+                }
+            }
+        }
+        drop(cache);
+        self.try_load_super_method_miss(callee_class, name_idx, code, call_site_pc, None)
+    }
+
+    /// Cold miss path for [`Self::try_load_super_method`]: verifies `callee` is
+    /// the canonical `super` singleton, resolves `__class__` from `self.env`,
+    /// probes the method table, and records any fresh MRO resolution and
+    /// `__class__` memo into `code.super_method_cache` (#3925).
+    #[cold]
+    #[inline(never)]
+    fn try_load_super_method_miss(
+        &self,
+        callee_class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        name_idx: u16,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+        receiver: Option<Value>,
+    ) -> Option<(Value, Value)> {
+        use crate::bytecode::SuperMethodProbe;
+
+        // `super` is a real class (issue #3816); only this thread's exact
+        // singleton is the real `super`: a module-level rebinding, a
+        // `builtins.super` patch, a subclass, or a shadowing local all load
+        // some other value.
+        if !crate::interpreter::BuiltinTypeClass::Super.is_singleton(callee_class) {
             return None;
         }
-
-        let (class_value, receiver) = resolve_zero_arg_super(self).ok()?;
-        let ValueKind::PyClass(start_class) = class_value.kind() else {
-            return None;
+        let receiver = match receiver {
+            Some(receiver) => receiver,
+            None => resolve_zero_arg_super_first_arg(self)?,
         };
         let instance = receiver.as_py_instance_rc()?;
+        let (start_class, class_cacheable) = resolve_zero_arg_super_class_uncached(self)?;
         let (self_class, class_version) = {
-            let instance = instance.borrow();
-            let version = instance.class.borrow().mutation_version.get();
-            (Rc::clone(&instance.class), version)
+            let instance_ref = instance.borrow();
+            let version = instance_ref.class.borrow().mutation_version.get();
+            (Rc::clone(&instance_ref.class), version)
+        };
+        let (namespace_id, structure_version) = if class_cacheable {
+            let env = self.env.borrow();
+            let (ns_id, _, struct_ver, _, _) = env.namespace_cache_snapshot();
+            (ns_id, struct_ver)
+        } else {
+            (0, u64::MAX)
         };
 
-        let probe = match site {
-            Some(site) => site.probe(&self_class, start_class, class_version),
-            None => SuperMethodProbe::Miss,
+        let probe = {
+            let cache = code.super_method_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(site) => site.probe(&self_class, &start_class, class_version),
+                None => SuperMethodProbe::Miss,
+            }
         };
-        drop(cache);
         match probe {
-            SuperMethodProbe::Method(function) => return Some((function, receiver)),
+            SuperMethodProbe::Method(function) => {
+                if class_cacheable
+                    && let Some(site) = code
+                        .super_method_cache
+                        .borrow_mut()
+                        .entry_or_default(call_site_pc)
+                {
+                    site.record_class_memo(
+                        &self.env,
+                        namespace_id,
+                        structure_version,
+                        &start_class,
+                    );
+                }
+                return Some((function, receiver));
+            }
             SuperMethodProbe::NotPlainMethod => return None,
             SuperMethodProbe::Miss => {}
         }
@@ -90,13 +178,22 @@ impl Interpreter {
         // Resolve once along the MRO, then remember the answer — also when it
         // is "not a plain method", so such a site stops paying for the walk.
         let name = code.names.get(name_idx as usize)?.as_str();
-        let target = super_plain_method(start_class, instance, name);
+        let target = super_plain_method(&start_class, instance, name);
+        let class_memo_env =
+            class_cacheable.then_some((&self.env, namespace_id, structure_version));
         if let Some(site) = code
             .super_method_cache
             .borrow_mut()
             .entry_or_default(call_site_pc)
         {
-            site.record(&self_class, start_class, class_version, target.as_ref());
+            site.record(
+                callee_class,
+                &self_class,
+                &start_class,
+                class_version,
+                target.as_ref(),
+                class_memo_env,
+            );
         }
         target.map(|function| (function, receiver))
     }
