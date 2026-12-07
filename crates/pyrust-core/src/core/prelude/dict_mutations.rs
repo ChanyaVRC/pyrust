@@ -1,4 +1,89 @@
+/// Whether `value` could participate in or reach a reference cycle, mirroring
+/// CPython 3.12's `_PyObject_GC_MAY_BE_TRACKED` for dict `MAINTAIN_TRACKING`
+/// (#3922).
+///
+/// The fast path is a single NaN-box tag compare (`!may_hold_references()`)
+/// covering floats, `None`, `bool`, inline `int`, `str`, `Ellipsis`,
+/// `NotImplemented`, and `unset`. Heap-allocated atomic scalars (`BigInt`,
+/// `PyInt64`, `bytes`, `complex`, `range`, `BigRange`, and the empty tuple)
+/// also return `false`; containers (including untracked dicts), non-empty
+/// tuples, instances, classes, functions, generators, modules, and builtin
+/// objects return `true`.
+#[inline(always)]
+fn value_gc_may_be_tracked(value: &Value) -> bool {
+    if !value.may_hold_references() {
+        return false;
+    }
+    value_gc_may_be_tracked_heap(value)
+}
+
+#[cold]
+#[inline(never)]
+fn value_gc_may_be_tracked_heap(value: &Value) -> bool {
+    match top16(value.0) {
+        TAG_TUPLE => {
+            // SAFETY: `top16 == TAG_TUPLE`.
+            unsafe { !(*value.tuple_inner_ptr()).items.is_empty() }
+        }
+        TAG_LIST => true,
+        TAG_OPAQUE => {
+            // SAFETY: `top16 == TAG_OPAQUE`.
+            !matches!(
+                unsafe { &*value.opaque_ptr() },
+                Opaque::PyBigInt(_)
+                    | Opaque::PyInt64(_)
+                    | Opaque::Bytes(_)
+                    | Opaque::Complex(_, _)
+                    | Opaque::Range { .. }
+                    | Opaque::BigRange(_)
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `key` could participate in or reach a reference cycle, mirroring
+/// CPython 3.12's `_PyObject_GC_MAY_BE_TRACKED` for dict keys (#3922).
+#[inline(always)]
+fn pykey_gc_may_be_tracked(key: &PyKey) -> bool {
+    match key {
+        PyKey::Int(_) | PyKey::Str(_) | PyKey::Bool(_) | PyKey::None | PyKey::Float(_) => false,
+        _ => pykey_gc_may_be_tracked_cold(key),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pykey_gc_may_be_tracked_cold(key: &PyKey) -> bool {
+    match key {
+        PyKey::Int(_)
+        | PyKey::BigInt(_)
+        | PyKey::Float(_)
+        | PyKey::Str(_)
+        | PyKey::Bool(_)
+        | PyKey::None
+        | PyKey::Ellipsis
+        | PyKey::NotImplemented
+        | PyKey::Bytes(_)
+        | PyKey::Complex(_, _) => false,
+        PyKey::Tuple(items) => !items.is_empty(),
+        PyKey::FrozenSet(_) => true,
+        PyKey::Object { value, .. } => value_gc_may_be_tracked(value),
+    }
+}
+
 impl PyDict {
+    /// Arm lazy GC tracking if this dict is still atomic-untracked and either
+    /// `key` or `value` is GC-trackable (CPython `MAINTAIN_TRACKING`).
+    #[inline(always)]
+    fn note_gc_entry(&self, key: &PyKey, value: &Value) {
+        if self.gc.needs_atomic_check()
+            && (pykey_gc_may_be_tracked(key) || value_gc_may_be_tracked(value))
+        {
+            self.gc.mark_needs_track();
+        }
+    }
+
     /// Perform CPython's unicode-only-to-general conversion before lookup of
     /// a non-exact-string insertion key. This must run before user equality:
     /// the conversion also happens when lookup finds an equal existing string.
@@ -59,12 +144,33 @@ impl PyDict {
 
     /// Borrow an existing entry's value mutably without poisoning key metadata
     /// or bumping `structural_version` (keys are immutable through this borrow).
+    /// Conservatively arms lazy GC tracking when an entry is returned because
+    /// the caller may overwrite it with a non-atomic value.
     #[inline]
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut Value>
     where
         Q: ?Sized + Hash + indexmap::Equivalent<PyKey>,
     {
-        self.entries.get_mut(key)
+        let slot = self.entries.get_mut(key)?;
+        self.gc.mark_needs_track();
+        Some(slot)
+    }
+
+    /// Replace an existing entry's value in place without touching `self.gc`.
+    /// Callers in `dict_ops.rs` handle lazy GC tracking on the value directly.
+    #[inline]
+    pub(crate) fn replace_existing_value_unchecked<Q>(
+        &mut self,
+        key: &Q,
+        value: Value,
+    ) -> std::result::Result<Value, Value>
+    where
+        Q: ?Sized + Hash + indexmap::Equivalent<PyKey>,
+    {
+        match self.entries.get_mut(key) {
+            Some(slot) => Ok(std::mem::replace(slot, value)),
+            None => Err(value),
+        }
     }
 
     #[inline]
@@ -161,6 +267,7 @@ impl PyDict {
 
     #[inline]
     pub fn insert(&mut self, key: PyKey, value: Value) -> Option<Value> {
+        self.note_gc_entry(&key, &value);
         let is_object = matches!(key, PyKey::Object { .. });
         let is_dynamic = pykey_contains_object(&key);
         self.prepare_python_insert(&key);
@@ -177,6 +284,20 @@ impl PyDict {
     /// checks on the hot `d[k] = v` path.
     #[inline]
     pub fn insert_primitive_prepared(&mut self, key: PyKey, value: Value) -> Option<Value> {
+        debug_assert!(!matches!(key, PyKey::Object { .. }) && !pykey_contains_object(&key));
+        self.note_gc_entry(&key, &value);
+        self.insert_primitive_prepared_unchecked(key, value)
+    }
+
+    /// [`Self::insert_primitive_prepared`] for callers (`dict_store_pure_key`)
+    /// that already perform the `MAINTAIN_TRACKING` check on the original
+    /// `&Value` operands outside the `IndexMap` insert.
+    #[inline]
+    pub(crate) fn insert_primitive_prepared_unchecked(
+        &mut self,
+        key: PyKey,
+        value: Value,
+    ) -> Option<Value> {
         debug_assert!(!matches!(key, PyKey::Object { .. }) && !pykey_contains_object(&key));
         let (entry_index, replaced) = self.entries.insert_full(key, value);
         if replaced.is_none() {
@@ -214,6 +335,7 @@ impl PyDict {
         self.python_hash_initial_table_size = 0;
         self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
         self.python_key_table_kind = DictKeyTableKind::Unicode;
+        self.gc.clear_pending_track();
         if changed {
             self.bump_structural_version();
         }
@@ -238,6 +360,7 @@ impl PyDict {
         self.python_hash_initial_table_size = 0;
         self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
         self.python_key_table_kind = DictKeyTableKind::Unicode;
+        self.gc.clear_pending_track();
         if changed {
             self.bump_structural_version();
         }
@@ -303,15 +426,22 @@ impl PyDict {
         let mut removed_keys = Vec::new();
         let mut removed_object_count = 0usize;
         let mut removed_dynamic_count = 0usize;
+        let mut needs_track = false;
+        let check_atomic = self.gc.needs_atomic_check();
         self.entries.retain(|key, value| {
             let retain = keep(key, value);
             if !retain {
                 removed_object_count += usize::from(matches!(key, PyKey::Object { .. }));
                 removed_dynamic_count += usize::from(pykey_contains_object(key));
                 removed_keys.push(key.clone());
+            } else if check_atomic && !needs_track && value_gc_may_be_tracked(value) {
+                needs_track = true;
             }
             retain
         });
+        if needs_track {
+            self.gc.mark_needs_track();
+        }
         if removed_keys.is_empty() {
             if !had_history {
                 self.python_hash_index = None;

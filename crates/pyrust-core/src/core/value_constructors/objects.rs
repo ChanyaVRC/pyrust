@@ -194,16 +194,28 @@ impl Value {
                 unicode_only,
             ))),
         };
-        fill(
-            Rc::get_mut(&mut body)
-                .expect("fresh dict body is uniquely owned")
-                .get_mut(),
-        )?;
-        gc_track(&body);
+        let dict = Rc::get_mut(&mut body)
+            .expect("fresh dict body is uniquely owned")
+            .get_mut();
+        fill(dict)?;
+        debug_assert!(!dict.gc.is_tracked());
+        if dict.gc.is_pending_track() {
+            dict.gc.clear_pending_to_untracked();
+            gc_track(&body);
+        } else {
+            gc_note_untracked_alloc(&dict.gc);
+        }
         Ok(Value::opaque(Opaque::Dict(body)))
     }
 
     pub fn dict(d: PyDict) -> Self {
+        if d.gc.needs_atomic_check() {
+            gc_note_untracked_alloc(&d.gc);
+            return Value::opaque(Opaque::Dict(Rc::new(RefCell::new(d))));
+        }
+        if d.gc.is_untracked_pending_track() {
+            d.gc.clear_pending_to_untracked();
+        }
         let body = Rc::new(RefCell::new(d));
         gc_track(&body);
         Value::opaque(Opaque::Dict(body))
