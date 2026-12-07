@@ -14,13 +14,11 @@
 // `TextIOWrapper`, `detect_encoding`, `Untokenizer`, ...), so patching them
 // behaves as in CPython.
 //
-// Namespace differences that are deliberate: CPython's module also binds `re`,
-// `functools`, `itertools`, the regular-expression building blocks of the old
-// pure-Python tokenizer (`Whitespace`, `PseudoToken`, `endpats`, ...), `cookie_re`
-// / `blank_re` (compiled with `re`), `_tokenize`, `main` and the private
-// `_generate_tokens_from_c_tokenizer`.  Binding them would import the
-// pure-Python `re` on every `import tokenize` (over 150 ms in a debug build);
-// the PEP 263 cookie is matched by a small native scanner instead.
+// Namespace note: `cookie_re`, `blank_re`, `_compile`, `re`, `functools`,
+// `_itertools`, and all 34 CPython 3.12.3 regex constants/tables plus
+// `group`/`any`/`maybe`/`_all_string_prefixes`/`_transform_msg` are bound on
+// module load for full CPython 3.12.3 parity; `detect_encoding()` still uses
+// the fast native PEP 263 scanner.
 //
 // Reference: <https://docs.python.org/3.12/library/tokenize.html>
 
@@ -38,7 +36,7 @@ use crate::interpreter::{
     ExpandedCallArg, Interpreter, class_is_builtin_exception_subclass, instantiate_exception,
     lookup_exc_class, render_value_repr,
 };
-use crate::value::{PyClass, PyModule, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, PyModule, PySet, Value, ValueKind};
 
 #[path = "tokenize/encoding.rs"]
 mod encoding;
@@ -115,6 +113,9 @@ const SIG_DETECT_ENCODING: Sig = sig("detect_encoding", &["readline"], 0);
 const SIG_OPEN: Sig = sig("open", &["filename"], 0);
 const SIG_UNTOKENIZE: Sig = sig("untokenize", &["iterable"], 0);
 const SIG_GET_NORMAL_NAME: Sig = sig("_get_normal_name", &["orig_enc"], 0);
+const SIG_ALL_STRING_PREFIXES: Sig = sig("_all_string_prefixes", &[], 0);
+const SIG_COMPILE: Sig = sig("_compile", &["expr"], 0);
+const SIG_TRANSFORM_MSG: Sig = sig("_transform_msg", &["msg"], 0);
 const SIG_MAIN: Sig = sig("main", &[], 0);
 const SIG_TOKEN_INFO_REPR: Sig = sig("TokenInfo.__repr__", &["self"], 0);
 const SIG_UT_INIT: Sig = sig("Untokenizer.__init__", &["self"], 0);
@@ -322,10 +323,71 @@ pub(crate) fn lex_error_for(lexer: &lexer::StatefulLexer, err: lexer::LexError) 
 // Module wiring
 // ---------------------------------------------------------------------------
 
+/// The 25 valid Python string prefixes matching CPython 3.12.3's
+/// `tokenize._all_string_prefixes()`.
+const ALL_STRING_PREFIXES: [&str; 25] = [
+    "", "b", "B", "r", "R", "u", "U", "f", "F", "br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB",
+    "fr", "fR", "Fr", "FR", "rf", "rF", "Rf", "RF",
+];
+
+fn regex_group_strs(choices: &[&str]) -> String {
+    let mut out = String::from("(");
+    for (idx, choice) in choices.iter().enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        out.push_str(choice);
+    }
+    out.push(')');
+    out
+}
+
+fn regex_any_strs(choices: &[&str]) -> String {
+    let mut out = regex_group_strs(choices);
+    out.push('*');
+    out
+}
+
+fn regex_maybe_strs(choices: &[&str]) -> String {
+    let mut out = regex_group_strs(choices);
+    out.push('?');
+    out
+}
+
+/// Check that a `*choices` call has no keyword arguments and join as
+/// `'(' + '|'.join(choices) + ')'`, matching CPython's `group(*choices)`.
+fn py_group(fn_name: &str, args: &[ExpandedCallArg]) -> Result<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        if let Some(kw) = &arg.name {
+            return Err(type_error(format!(
+                "{fn_name}() got an unexpected keyword argument '{kw}'"
+            )));
+        }
+        let Some(s) = arg.value.as_str() else {
+            return Err(type_error(format!(
+                "sequence item {idx}: expected str instance, {} found",
+                pyrust_core::error_type_name(&arg.value)
+            )));
+        };
+        parts.push(s);
+    }
+    Ok(regex_group_strs(&parts))
+}
+
+fn all_string_prefixes_set() -> Value {
+    let mut set = PySet::default();
+    for prefix in ALL_STRING_PREFIXES {
+        set.insert(PyKey::str_from(prefix));
+    }
+    Value::set(set)
+}
+
 /// Wire what the CPython source gets from its imports and class statements:
 /// the `from token import *` names, `__all__`, the `collections.namedtuple`
 /// base of `TokenInfo`, and the `codecs` / `io` / `sys` / `collections` /
-/// `builtins.open` module globals.
+/// `re` / `functools` / `itertools` / `builtins.open` module globals plus all
+/// CPython 3.12.3 regex constants and tables.
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
@@ -344,7 +406,7 @@ pub(crate) fn post_load_init(
     let exact = interp.get_attr(&token, "EXACT_TOKEN_TYPES")?;
     module
         .borrow_mut()
-        .insert_attr("EXACT_TOKEN_TYPES".to_string(), exact);
+        .insert_attr("EXACT_TOKEN_TYPES".to_string(), exact.clone());
     // __all__ = token.__all__ + ["tokenize", ...]
     exported.extend(EXTRA_ALL.iter().map(Value::string));
     module
@@ -352,10 +414,14 @@ pub(crate) fn post_load_init(
         .insert_attr("__all__".to_string(), Value::list(exported));
 
     // from builtins import open as _builtin_open; from codecs import lookup,
-    // BOM_UTF8; from io import TextIOWrapper; import collections, sys
+    // BOM_UTF8; from io import TextIOWrapper; import collections, functools,
+    // itertools as _itertools, re, sys
     let codecs = interp.load_module("codecs")?;
     let io = interp.load_module("io")?;
     let collections = interp.load_module("collections")?;
+    let functools = interp.load_module("functools")?;
+    let itertools = interp.load_module("itertools")?;
+    let re_mod = interp.load_module("re")?;
     let sys = interp.load_module("sys")?;
     let lookup = interp.get_attr(&codecs, "lookup")?;
     let bom = interp.get_attr(&codecs, "BOM_UTF8")?;
@@ -364,6 +430,9 @@ pub(crate) fn post_load_init(
         ("lookup", lookup),
         ("BOM_UTF8", bom),
         ("collections", collections.clone()),
+        ("functools", functools.clone()),
+        ("_itertools", itertools),
+        ("re", re_mod.clone()),
         ("sys", sys),
     ] {
         module.borrow_mut().insert_attr(name.to_string(), value);
@@ -375,6 +444,180 @@ pub(crate) fn post_load_init(
         module
             .borrow_mut()
             .insert_attr("TextIOWrapper".to_string(), text_io_wrapper);
+    }
+
+    // cookie_re & blank_re
+    let re_compile = interp.get_attr(&re_mod, "compile")?;
+    let re_ascii = interp.get_attr(&re_mod, "ASCII")?;
+    let cookie_re = call_pos(
+        interp,
+        re_compile.clone(),
+        &[
+            Value::string(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)"),
+            re_ascii.clone(),
+        ],
+    )?;
+    let blank_re = call_pos(
+        interp,
+        re_compile,
+        &[
+            Value::bytes(br"^[ \t\f]*(?:[#\r\n]|$)".to_vec()),
+            re_ascii,
+        ],
+    )?;
+    {
+        let mut m = module.borrow_mut();
+        m.insert_attr("cookie_re".to_string(), cookie_re);
+        m.insert_attr("blank_re".to_string(), blank_re);
+    }
+
+    // @functools.lru_cache def _compile(expr): return re.compile(expr, re.UNICODE)
+    let raw_compile = module.borrow().get_attr_value("_compile");
+    if let Some(raw_compile) = raw_compile {
+        let lru_cache = interp.get_attr(&functools, "lru_cache")?;
+        let cached = call_pos(interp, lru_cache, &[raw_compile])?;
+        module
+            .borrow_mut()
+            .insert_attr("_compile".to_string(), cached);
+    }
+
+    // CPython 3.12.3 Lib/tokenize.py regex constants and tables
+    let whitespace = r"[ \f\t]*";
+    let comment = r"#[^\r\n]*";
+    let ignore = format!(
+        "{whitespace}{}{}",
+        regex_any_strs(&[&format!(r"\\\r?\n{whitespace}")]),
+        regex_maybe_strs(&[comment])
+    );
+    let name_re = r"\w+";
+
+    let hexnumber = r"0[xX](?:_?[0-9a-fA-F])+";
+    let binnumber = r"0[bB](?:_?[01])+";
+    let octnumber = r"0[oO](?:_?[0-7])+";
+    let decnumber = r"(?:0(?:_?0)*|[1-9](?:_?[0-9])*)";
+    let intnumber = regex_group_strs(&[hexnumber, binnumber, octnumber, decnumber]);
+    let exponent = r"[eE][-+]?[0-9](?:_?[0-9])*";
+    let pointfloat = format!(
+        "{}{}",
+        regex_group_strs(&[
+            r"[0-9](?:_?[0-9])*\.(?:[0-9](?:_?[0-9])*)?",
+            r"\.[0-9](?:_?[0-9])*",
+        ]),
+        regex_maybe_strs(&[exponent])
+    );
+    let expfloat = format!(r"[0-9](?:_?[0-9])*{exponent}");
+    let floatnumber = regex_group_strs(&[&pointfloat, &expfloat]);
+    let imagnumber = regex_group_strs(&[r"[0-9](?:_?[0-9])*[jJ]", &format!(r"{floatnumber}[jJ]")]);
+    let number = regex_group_strs(&[&imagnumber, &floatnumber, &intnumber]);
+
+    let string_prefix = regex_group_strs(&ALL_STRING_PREFIXES);
+    let single = r"[^'\\]*(?:\\.[^'\\]*)*'";
+    let double = r#"[^"\\]*(?:\\.[^"\\]*)*""#;
+    let single3 = r"[^'\\]*(?:(?:\\.|'(?!''))[^'\\]*)*'''";
+    let double3 = r#"[^"\\]*(?:(?:\\.|"(?!""))[^"\\]*)*""""#;
+    let triple = regex_group_strs(&[
+        &format!("{string_prefix}'''"),
+        &format!(r#"{string_prefix}""""#),
+    ]);
+    let string_re = regex_group_strs(&[
+        &format!(r"{string_prefix}'[^\n'\\]*(?:\\.[^\n'\\]*)*'"),
+        &format!(r#"{string_prefix}"[^\n"\\]*(?:\\.[^\n"\\]*)*""#),
+    ]);
+
+    // Special = group(*map(re.escape, sorted(EXACT_TOKEN_TYPES, reverse=True)))
+    let mut exact_keys: Vec<String> = interp
+        .collect_iterable(&exact)?
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    exact_keys.sort_by(|a, b| b.cmp(a));
+    let re_escape = interp.get_attr(&re_mod, "escape")?;
+    let mut escaped_ops: Vec<String> = Vec::with_capacity(exact_keys.len());
+    for op in &exact_keys {
+        let esc = call_pos(interp, re_escape.clone(), &[Value::string(op.as_str())])?;
+        if let Some(s) = esc.as_str() {
+            escaped_ops.push(s.to_string());
+        }
+    }
+    let escaped_refs: Vec<&str> = escaped_ops.iter().map(String::as_str).collect();
+    let special = regex_group_strs(&escaped_refs);
+    let funny = regex_group_strs(&[r"\r?\n", &special]);
+
+    let plain_token = regex_group_strs(&[&number, &funny, &string_re, name_re]);
+    let token_re = format!("{ignore}{plain_token}");
+
+    let cont_str = regex_group_strs(&[
+        &format!(
+            r"{string_prefix}'[^\n'\\]*(?:\\.[^\n'\\]*)*{}",
+            regex_group_strs(&["'", r"\\\r?\n"])
+        ),
+        &format!(
+            r#"{string_prefix}"[^\n"\\]*(?:\\.[^\n"\\]*)*{}"#,
+            regex_group_strs(&["\"", r"\\\r?\n"])
+        ),
+    ]);
+    let pseudo_extras = regex_group_strs(&[r"\\\r?\n|\Z", comment, &triple]);
+    let pseudo_token = format!(
+        "{whitespace}{}",
+        regex_group_strs(&[&pseudo_extras, &number, &funny, &cont_str, name_re])
+    );
+
+    let mut endpats = PyDict::default();
+    let mut single_quoted = PySet::default();
+    let mut triple_quoted = PySet::default();
+    for prefix in ALL_STRING_PREFIXES {
+        let sq = format!("{prefix}'");
+        let dq = format!("{prefix}\"");
+        let sq3 = format!("{prefix}'''");
+        let dq3 = format!("{prefix}\"\"\"");
+        endpats.insert(PyKey::str_from(&sq), Value::string(single));
+        endpats.insert(PyKey::str_from(&dq), Value::string(double));
+        endpats.insert(PyKey::str_from(&sq3), Value::string(single3));
+        endpats.insert(PyKey::str_from(&dq3), Value::string(double3));
+        single_quoted.insert(PyKey::str_from(&dq));
+        single_quoted.insert(PyKey::str_from(&sq));
+        triple_quoted.insert(PyKey::str_from(&dq3));
+        triple_quoted.insert(PyKey::str_from(&sq3));
+    }
+
+    {
+        let mut m = module.borrow_mut();
+        for (k, v) in [
+            ("Whitespace", Value::string(whitespace)),
+            ("Comment", Value::string(comment)),
+            ("Ignore", Value::string(ignore)),
+            ("Name", Value::string(name_re)),
+            ("Hexnumber", Value::string(hexnumber)),
+            ("Binnumber", Value::string(binnumber)),
+            ("Octnumber", Value::string(octnumber)),
+            ("Decnumber", Value::string(decnumber)),
+            ("Intnumber", Value::string(intnumber)),
+            ("Exponent", Value::string(exponent)),
+            ("Pointfloat", Value::string(pointfloat)),
+            ("Expfloat", Value::string(expfloat)),
+            ("Floatnumber", Value::string(floatnumber)),
+            ("Imagnumber", Value::string(imagnumber)),
+            ("Number", Value::string(number)),
+            ("StringPrefix", Value::string(string_prefix)),
+            ("Single", Value::string(single)),
+            ("Double", Value::string(double)),
+            ("Single3", Value::string(single3)),
+            ("Double3", Value::string(double3)),
+            ("Triple", Value::string(triple)),
+            ("String", Value::string(string_re)),
+            ("Special", Value::string(special)),
+            ("Funny", Value::string(funny)),
+            ("PlainToken", Value::string(plain_token)),
+            ("Token", Value::string(token_re)),
+            ("ContStr", Value::string(cont_str)),
+            ("PseudoExtras", Value::string(pseudo_extras)),
+            ("PseudoToken", Value::string(pseudo_token)),
+            ("endpats", Value::dict(endpats)),
+            ("single_quoted", Value::set(single_quoted)),
+            ("triple_quoted", Value::set(triple_quoted)),
+        ] {
+            m.insert_attr(k.to_string(), v);
+        }
     }
 
     // class TokenInfo(collections.namedtuple('TokenInfo', 'type string start end line')):
@@ -616,6 +859,51 @@ pyrust_module! {
         "__author__" => Value::string(AUTHOR),
         "__credits__" => Value::string(CREDITS),
         "tabsize" => Value::int(8),
+    }
+
+    fn group(args) -> Result<Value> {
+        let _ = _interp;
+        Ok(Value::string(py_group("group", args)?))
+    }
+
+    fn any(args) -> Result<Value> {
+        let _ = _interp;
+        let mut s = py_group("any", args)?;
+        s.push('*');
+        Ok(Value::string(s))
+    }
+
+    fn maybe(args) -> Result<Value> {
+        let _ = _interp;
+        let mut s = py_group("maybe", args)?;
+        s.push('?');
+        Ok(Value::string(s))
+    }
+
+    fn _all_string_prefixes(args) -> Result<Value> {
+        let _ = _interp;
+        args::bind(&SIG_ALL_STRING_PREFIXES, args)?;
+        Ok(all_string_prefixes_set())
+    }
+
+    fn _compile(args) -> Result<Value> {
+        let mut b = args::bind(&SIG_COMPILE, args)?;
+        let expr = b.take_or_none(0);
+        let re_mod = module_global(_interp, "re")?;
+        let re_compile = _interp.get_attr(&re_mod, "compile")?;
+        let re_unicode = _interp.get_attr(&re_mod, "UNICODE")?;
+        call_pos(_interp, re_compile, &[expr, re_unicode])
+    }
+
+    fn _transform_msg(args) -> Result<Value> {
+        let mut b = args::bind(&SIG_TRANSFORM_MSG, args)?;
+        let msg = b.take_or_none(0);
+        let needle = Value::string("unterminated triple-quoted string literal");
+        let contains = binary(_interp, &needle, BinaryOp::In, &msg)?;
+        if truthy(_interp, &contains)? {
+            return Ok(Value::string("EOF in multi-line string"));
+        }
+        Ok(msg)
     }
 
     fn _get_normal_name(args) -> Result<Value> {
