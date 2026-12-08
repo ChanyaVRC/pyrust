@@ -32,6 +32,35 @@ const STRING_LOCAL_HEADER: &[u8; 4] = b"PK\x03\x04";
 const COMPRESS_STORED: u16 = 0;
 const COMPRESS_DEFLATED: u16 = 8;
 
+/// Translation table for CP437 filenames (exact 256-character CPython 3.12.3
+/// `zipimport.cp437_table`).
+const CP437_TABLE: &str = concat!(
+    "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f",
+    "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f",
+    " !\"#$%&'()*+,-./",
+    "0123456789:;<=>?",
+    "@ABCDEFGHIJKLMNO",
+    "PQRSTUVWXYZ[\\]^_",
+    "`abcdefghijklmno",
+    "pqrstuvwxyz{|}~\x7f",
+    "\u{00c7}\u{00fc}\u{00e9}\u{00e2}\u{00e4}\u{00e0}\u{00e5}\u{00e7}",
+    "\u{00ea}\u{00eb}\u{00e8}\u{00ef}\u{00ee}\u{00ec}\u{00c4}\u{00c5}",
+    "\u{00c9}\u{00e6}\u{00c6}\u{00f4}\u{00f6}\u{00f2}\u{00fb}\u{00f9}",
+    "\u{00ff}\u{00d6}\u{00dc}\u{00a2}\u{00a3}\u{00a5}\u{20a7}\u{0192}",
+    "\u{00e1}\u{00ed}\u{00f3}\u{00fa}\u{00f1}\u{00d1}\u{00aa}\u{00ba}",
+    "\u{00bf}\u{2310}\u{00ac}\u{00bd}\u{00bc}\u{00a1}\u{00ab}\u{00bb}",
+    "\u{2591}\u{2592}\u{2593}\u{2502}\u{2524}\u{2561}\u{2562}\u{2556}",
+    "\u{2555}\u{2563}\u{2551}\u{2557}\u{255d}\u{255c}\u{255b}\u{2510}",
+    "\u{2514}\u{2534}\u{252c}\u{251c}\u{2500}\u{253c}\u{255e}\u{255f}",
+    "\u{255a}\u{2554}\u{2569}\u{2566}\u{2560}\u{2550}\u{256c}\u{2567}",
+    "\u{2568}\u{2564}\u{2565}\u{2559}\u{2558}\u{2552}\u{2553}\u{256b}",
+    "\u{256a}\u{2518}\u{250c}\u{2588}\u{2584}\u{258c}\u{2590}\u{2580}",
+    "\u{03b1}\u{00df}\u{0393}\u{03c0}\u{03a3}\u{03c3}\u{00b5}\u{03c4}",
+    "\u{03a6}\u{0398}\u{03a9}\u{03b4}\u{221e}\u{03c6}\u{03b5}\u{2229}",
+    "\u{2261}\u{00b1}\u{2265}\u{2264}\u{2320}\u{2321}\u{00f7}\u{2248}",
+    "\u{00b0}\u{2219}\u{00b7}\u{221a}\u{207f}\u{00b2}\u{25a0}\u{00a0}",
+);
+
 /// Metadata for a single file inside a ZIP archive's Central Directory.
 #[derive(Debug, Clone)]
 pub(crate) struct ZipTocEntry {
@@ -337,6 +366,26 @@ fn make_files_dict(archive: &str, toc: &IndexMap<String, ZipTocEntry>) -> Value 
     Value::dict(d)
 }
 
+fn update_zip_directory_cache(
+    interp: &mut Interpreter,
+    archive: &str,
+    toc: Option<&IndexMap<String, ZipTocEntry>>,
+) {
+    if let Ok(mod_val) = interp.load_module("zipimport")
+        && let Ok(cache) = interp.get_attr(&mod_val, "_zip_directory_cache")
+    {
+        match toc {
+            Some(toc) => {
+                let files = make_files_dict(archive, toc);
+                let _ = cache.dict_insert(PyKey::str_from(archive), files);
+            }
+            None => {
+                let _ = cache.dict_shift_remove(&PyKey::str_from(archive));
+            }
+        }
+    }
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -348,6 +397,30 @@ pyrust_module! {
         "STRING_END_ARCHIVE" => Value::bytes(STRING_END_ARCHIVE.to_vec()),
         "path_sep" => Value::string(MAIN_SEPARATOR.to_string()),
         "alt_path_sep" => if cfg!(windows) { Value::string("/") } else { Value::none() },
+        "cp437_table" => Value::string(CP437_TABLE),
+        "_zip_directory_cache" => Value::dict(PyDict::default()),
+        "_zip_searchorder" => Value::tuple(vec![
+            Value::tuple(vec![
+                Value::string(format!("{MAIN_SEPARATOR}__init__.pyc")),
+                Value::bool_(true),
+                Value::bool_(true),
+            ]),
+            Value::tuple(vec![
+                Value::string(format!("{MAIN_SEPARATOR}__init__.py")),
+                Value::bool_(false),
+                Value::bool_(true),
+            ]),
+            Value::tuple(vec![
+                Value::string(".pyc"),
+                Value::bool_(true),
+                Value::bool_(false),
+            ]),
+            Value::tuple(vec![
+                Value::string(".py"),
+                Value::bool_(false),
+                Value::bool_(false),
+            ]),
+        ]),
     }
 
     exception ZipImportError(ImportError);
@@ -376,6 +449,7 @@ pyrust_module! {
             };
             let toc = read_archive_toc(&archive)
                 .map_err(|e| raise_zip_import_error(_interp, format!("{e}: {archive:?}")))?;
+            update_zip_directory_cache(_interp, &archive, Some(&toc));
             set_state(
                 self_val.0,
                 ZipImporterState {
@@ -651,9 +725,172 @@ pyrust_module! {
             Ok(Value::bool_(m.is_package))
         }
 
-        fn invalidate_caches(#[state_mut] st: &mut ZipImporterState) -> Result<Value> {
-            if let Ok(toc) = read_archive_toc(&st.archive) {
-                st.toc = toc;
+        fn load_module(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fullname: PyStr<'_>,
+        ) -> Result<Value> {
+            if let Ok(warnings_mod) = _interp.load_module("warnings")
+                && let Ok(warn_fn) = _interp.get_attr(&warnings_mod, "warn")
+            {
+                let dep_warn = crate::interpreter::lookup_exc_class("DeprecationWarning")
+                    .map(Value::py_class)
+                    .unwrap_or_else(Value::none);
+                let _ = _interp.call_function_expanded(
+                    warn_fn,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::string(
+                                "zipimport.zipimporter.load_module() is deprecated and slated for removal in Python 3.12; use exec_module() instead",
+                            ),
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: dep_warn,
+                        },
+                    ],
+                );
+            }
+            let (archive, matched) = with_state(self_val.0, |st| {
+                Ok((st.archive.clone(), find_module_in_toc(st, &fullname.0)))
+            })?;
+            let Some(m) = matched else {
+                return Err(raise_zip_import_error(
+                    _interp,
+                    format!("can't find module {:?}", fullname.0),
+                ));
+            };
+            let code = compile_zip_entry(_interp, &archive, &m)?;
+            let modpath = format_zip_entry_filename(&archive, &m.entry.zip_name);
+
+            let sys_mod = _interp.load_module("sys")?;
+            let sys_modules = _interp.get_attr(&sys_mod, "modules")?;
+            let types_mod = _interp.load_module("types")?;
+            let mod_type = _interp.get_attr(&types_mod, "ModuleType")?;
+
+            let existing = sys_modules
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from(&fullname.0)).cloned());
+            let mod_obj = match existing {
+                Some(ref v) if matches!(v.kind(), ValueKind::PyModule(_)) => v.clone(),
+                _ => {
+                    let created = _interp.call_function_expanded(
+                        mod_type,
+                        &[ExpandedCallArg {
+                            name: None,
+                            value: Value::string(&fullname.0),
+                        }],
+                    )?;
+                    sys_modules.dict_insert(PyKey::str_from(&fullname.0), created.clone())?;
+                    created
+                }
+            };
+
+            let exec_res = (|| -> Result<()> {
+                _interp.assign_attr(mod_obj.clone(), "__loader__", self_val.0.clone())?;
+                _interp.assign_attr(mod_obj.clone(), "__file__", Value::string(&modpath))?;
+                if m.is_package {
+                    let pkg_dir = PathBuf::from(&modpath)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| archive.clone());
+                    _interp.assign_attr(
+                        mod_obj.clone(),
+                        "__path__",
+                        Value::list(vec![Value::string(pkg_dir)]),
+                    )?;
+                    _interp.assign_attr(
+                        mod_obj.clone(),
+                        "__package__",
+                        Value::string(&fullname.0),
+                    )?;
+                } else {
+                    let pkg = fullname
+                        .0
+                        .rsplit_once('.')
+                        .map(|(p, _)| p)
+                        .unwrap_or("");
+                    _interp.assign_attr(mod_obj.clone(), "__package__", Value::string(pkg))?;
+                }
+                let mod_dict = _interp.get_attr(&mod_obj, "__dict__")?;
+                _interp.call_function_expanded(
+                    Value::builtin_function("exec"),
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: code,
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: mod_dict,
+                        },
+                    ],
+                )?;
+                Ok(())
+            })();
+
+            if let Err(err) = exec_res {
+                let _ = sys_modules.dict_shift_remove(&PyKey::str_from(&fullname.0));
+                return Err(err);
+            }
+
+            let loaded = sys_modules
+                .as_dict()
+                .and_then(|d| d.get(&PyKey::str_from(&fullname.0)).cloned())
+                .ok_or_else(|| {
+                    PyError::import_error(
+                        "ImportError",
+                        format!("Loaded module {:?} not found in sys.modules", fullname.0),
+                        Some(fullname.0.to_string()),
+                    )
+                })?;
+            Ok(loaded)
+        }
+
+        fn get_resource_reader(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fullname: PyStr<'_>,
+        ) -> Result<Value> {
+            let is_pkg = with_state(self_val.0, |st| {
+                Ok(find_module_in_toc(st, &fullname.0).is_some_and(|m| m.is_package))
+            })?;
+            if !is_pkg {
+                return Ok(Value::none());
+            }
+            let readers_mod = _interp.load_module("importlib.readers")?;
+            let zip_reader_cls = _interp.get_attr(&readers_mod, "ZipReader")?;
+            _interp.call_function_expanded(
+                zip_reader_cls,
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: self_val.0.clone(),
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::string(fullname.0),
+                    },
+                ],
+            )
+        }
+
+        fn invalidate_caches(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let archive = with_state(self_val.0, |st| Ok(st.archive.clone()))?;
+            match read_archive_toc(&archive) {
+                Ok(toc) => {
+                    update_zip_directory_cache(_interp, &archive, Some(&toc));
+                    with_state_mut(self_val.0, |st| {
+                        st.toc = toc;
+                        Ok(())
+                    })?;
+                }
+                Err(_) => {
+                    update_zip_directory_cache(_interp, &archive, None);
+                    with_state_mut(self_val.0, |st| {
+                        st.toc.clear();
+                        Ok(())
+                    })?;
+                }
             }
             Ok(Value::none())
         }

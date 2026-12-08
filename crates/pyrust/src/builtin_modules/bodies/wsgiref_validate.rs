@@ -1,19 +1,50 @@
 // `wsgiref.validate` module — 100% native-Rust Python 3.12 PEP 3333 WSGI
 // compliance validator using PyRust's expanded macro toolkit (`pyrust_module!`,
-// `class`, `#[native_state]`, `#[varargs]`, `#[varkwargs]`).
+// `exception`, `class`, `#[native_state]`, `#[varargs]`, `#[varkwargs]`).
 //
-// Provides `validator(application)` along with `InputWrapper`, `ErrorWrapper`,
+// Provides `validator`, `WSGIWarning`, `assert_`, `check_string_type`,
+// `check_environ`, `check_input`, `check_errors`, `check_status`,
+// `check_headers`, `check_content_type`, `check_exc_info`, `check_iterator`,
+// `header_re`, `bad_header_value_re`, `InputWrapper`, `ErrorWrapper`,
 // `WriteWrapper`, `IteratorWrapper`, and `PartialIteratorWrapper`.
 //
 // Reference: <https://docs.python.org/3/library/wsgiref.html#module-wsgiref.validate>
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyValue, PyValueRef};
-use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
-use crate::value::{PyKey, Value, ValueKind};
+use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, value_type_name_str};
+use crate::value::{PyKey, PyModule, Value, ValueKind};
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    if let Ok(re_mod) = interp.load_module("re")
+        && let Ok(compile_fn) = interp.get_attr(&re_mod, "compile")
+    {
+        if let Ok(header_re) = call_pos(
+            interp,
+            compile_fn.clone(),
+            &[Value::string(r"^[a-zA-Z][a-zA-Z0-9\-_]*$")],
+        ) {
+            module
+                .borrow_mut()
+                .insert_attr("header_re".to_string(), header_re);
+        }
+        if let Ok(bad_val_re) = call_pos(interp, compile_fn, &[Value::string(r"[\000-\037]")]) {
+            module
+                .borrow_mut()
+                .insert_attr("bad_header_value_re".to_string(), bad_val_re);
+        }
+    }
+    Ok(())
+}
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
     let expanded: Vec<ExpandedCallArg> = args
@@ -34,6 +65,14 @@ fn val_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
     interp.get_attr(&m, name)
 }
 
+fn warn_wsgi(interp: &mut Interpreter, msg: String) -> Result<()> {
+    let warnings_mod = interp.load_module("warnings")?;
+    let warn_fn = interp.get_attr(&warnings_mod, "warn")?;
+    let wsgi_warning = val_attr(interp, "WSGIWarning")?;
+    call_pos(interp, warn_fn, &[Value::string(msg), wsgi_warning])?;
+    Ok(())
+}
+
 fn assert_cond(cond: bool, msg: impl Into<String>) -> Result<()> {
     if !cond {
         return Err(PyError::named("AssertionError", msg.into()));
@@ -41,17 +80,16 @@ fn assert_cond(cond: bool, msg: impl Into<String>) -> Result<()> {
     Ok(())
 }
 
-fn check_string_type(val: &Value, title: &str) -> Result<String> {
+fn check_string_type_impl(interp: &mut Interpreter, val: &Value, title: &str) -> Result<String> {
     match val.kind() {
         ValueKind::Str(s) => Ok(s.to_string()),
-        _ => Err(PyError::named(
-            "AssertionError",
-            format!(
-                "{title} must be of type str (not {} of type {})",
-                val.as_str().unwrap_or("<object>"),
-                value_type_name_str(val)
-            ),
-        )),
+        _ => {
+            let repr = render_value_repr(interp, val)?;
+            Err(PyError::named(
+                "AssertionError",
+                format!("{title} must be of type str (got {repr})"),
+            ))
+        }
     }
 }
 
@@ -66,140 +104,243 @@ fn check_bytes_type(val: &Value, title: &str) -> Result<()> {
 }
 
 fn is_valid_header_name(name: &str) -> bool {
-    if name.is_empty() || name.ends_with('_') || name.ends_with('-') {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
         return false;
     }
-    name.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!'))
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn is_bad_header_value(val: &str) -> bool {
-    val.bytes().any(|b| b < 32 || b == 127)
+fn find_bad_header_value_char(val: &str) -> Option<char> {
+    val.chars().find(|&c| (c as u32) <= 0o37)
 }
 
-fn check_status(status: &Value) -> Result<()> {
-    let s = check_string_type(status, "Status")?;
+fn check_status_impl(interp: &mut Interpreter, status: &Value) -> Result<()> {
+    let s = check_string_type_impl(interp, status, "Status")?;
+    let status_code = s
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| PyError::named("IndexError", "list index out of range".to_string()))?;
     assert_cond(
-        s.len() >= 5,
-        format!("Status must be at least 5 characters: {s:?}"),
-    )?;
-    let (code_str, reason) = s.split_once(' ').ok_or_else(|| {
-        PyError::named(
-            "AssertionError",
-            format!("Status must contain a space: {s:?}"),
-        )
-    })?;
-    assert_cond(
-        code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()),
-        format!("Status code must be 3 digits: {code_str:?}"),
-    )?;
-    let code: i32 = code_str.parse().unwrap_or(0);
-    assert_cond(code >= 100, format!("Status code must be >= 100: {code}"))?;
-    assert_cond(
-        !reason.is_empty(),
-        format!("Status message must not be empty: {s:?}"),
-    )?;
-    assert_cond(
-        !is_bad_header_value(reason),
-        format!("Bad characters in status message: {s:?}"),
-    )?;
-    Ok(())
-}
-
-fn check_headers(interp: &mut Interpreter, headers: &Value) -> Result<()> {
-    assert_cond(
-        matches!(headers.kind(), ValueKind::List(_)),
+        status_code.len() == 3,
         format!(
-            "Headers ({}) must be of type list",
-            value_type_name_str(headers)
+            "Status codes must be three characters: {}",
+            render_value_repr(interp, &Value::string(status_code))?
         ),
     )?;
-    let util = interp.load_module("wsgiref.util")?;
-    let is_hbh = interp.get_attr(&util, "is_hop_by_hop")?;
-    let items = interp.collect_iterable(headers)?;
-    for item in items {
-        assert_cond(
-            matches!(item.kind(), ValueKind::Tuple(_)),
+    let int_val = call_pos(
+        interp,
+        Value::builtin_function("int"),
+        &[Value::string(status_code)],
+    )?;
+    let status_int = int_val.as_int().unwrap_or(0);
+    assert_cond(
+        status_int >= 100,
+        format!("Status code is invalid: {status_int}"),
+    )?;
+    if s.len() < 4 || s.as_bytes()[3] != b' ' {
+        let s_repr = render_value_repr(interp, &Value::string(&s))?;
+        warn_wsgi(
+            interp,
             format!(
-                "Individual headers ({}) must be of type tuple",
-                value_type_name_str(&item)
+                "The status string ({s_repr}) should be a three-digit integer followed by a single space and a status explanation"
             ),
-        )?;
-        let pair = interp.collect_iterable(&item)?;
-        assert_cond(
-            pair.len() == 2,
-            format!("Header tuple must have length 2, got {}", pair.len()),
-        )?;
-        let name = check_string_type(&pair[0], "Header name")?;
-        let val = check_string_type(&pair[1], "Header value")?;
-        assert_cond(
-            !name.eq_ignore_ascii_case("status"),
-            "The Status header cannot be used; it conflicts with CGI script, and HTTP status is not given through headers",
-        )?;
-        assert_cond(
-            !name.contains('\n') && !name.contains(':'),
-            format!("Header names may not contain ':' or '\\n': {name:?}"),
-        )?;
-        assert_cond(
-            is_valid_header_name(&name),
-            format!("Bad header name: {name:?}"),
-        )?;
-        assert_cond(
-            !is_bad_header_value(&val),
-            format!("Bad header value: {val:?} (bad char in header {name:?})"),
-        )?;
-        let bad = call_pos(interp, is_hbh.clone(), &[Value::string(&name)])?;
-        assert_cond(
-            !interp.truthy_value(&bad)?,
-            format!("Hop-by-hop headers are not allowed: {name:?}"),
         )?;
     }
     Ok(())
 }
 
-fn check_content_type(interp: &mut Interpreter, status: &str, headers: &Value) -> Result<()> {
-    let code: i32 = status
-        .split(' ')
-        .next()
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(200);
-    let no_message_body = (100..200).contains(&code) || code == 204 || code == 304;
-    let items = interp.collect_iterable(headers)?;
-    let mut has_ct = false;
-    for item in items {
-        let pair = interp.collect_iterable(&item)?;
-        if pair.len() == 2
-            && let Some(k) = pair[0].as_str()
-            && k.eq_ignore_ascii_case("content-type")
-        {
-            has_ct = true;
-            if no_message_body {
-                return Err(PyError::named(
-                    "AssertionError",
-                    format!(
-                        "Content-Type header found in a {code} response, which must not return content."
-                    ),
-                ));
-            }
-        }
-    }
-    if !no_message_body && !has_ct {
+fn check_headers_impl(interp: &mut Interpreter, headers: &Value) -> Result<()> {
+    if !matches!(headers.kind(), ValueKind::List(_)) {
+        let h_repr = render_value_repr(interp, headers)?;
         return Err(PyError::named(
             "AssertionError",
-            "No Content-Type header found in headers",
+            format!(
+                "Headers ({h_repr}) must be of type list: <class '{}'>",
+                value_type_name_str(headers)
+            ),
+        ));
+    }
+    let items = interp.collect_iterable(headers)?;
+    for item in items {
+        if !matches!(item.kind(), ValueKind::Tuple(_)) {
+            let item_repr = render_value_repr(interp, &item)?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!(
+                    "Individual headers ({item_repr}) must be of type tuple: <class '{}'>",
+                    value_type_name_str(&item)
+                ),
+            ));
+        }
+        let pair = interp.collect_iterable(&item)?;
+        assert_cond(pair.len() == 2, "")?;
+        let name = check_string_type_impl(interp, &pair[0], "Header name")?;
+        let val = check_string_type_impl(interp, &pair[1], "Header value")?;
+        if name.eq_ignore_ascii_case("status") {
+            let v_repr = render_value_repr(interp, &pair[1])?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!(
+                    "The Status header cannot be used; it conflicts with CGI script, and HTTP status is not given through headers (value: {v_repr})."
+                ),
+            ));
+        }
+        if name.contains('\n') || name.contains(':') {
+            let n_repr = render_value_repr(interp, &pair[0])?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("Header names may not contain ':' or '\\n': {n_repr}"),
+            ));
+        }
+        if !is_valid_header_name(&name) {
+            let n_repr = render_value_repr(interp, &pair[0])?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("Bad header name: {n_repr}"),
+            ));
+        }
+        if name.ends_with('-') || name.ends_with('_') {
+            let n_repr = render_value_repr(interp, &pair[0])?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("Names may not end in '-' or '_': {n_repr}"),
+            ));
+        }
+        if let Some(bad_ch) = find_bad_header_value_char(&val) {
+            let v_repr = render_value_repr(interp, &pair[1])?;
+            let c_repr = render_value_repr(interp, &Value::string(bad_ch.to_string()))?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("Bad header value: {v_repr} (bad char: {c_repr})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_content_type_impl(
+    interp: &mut Interpreter,
+    status: &Value,
+    headers: &Value,
+) -> Result<()> {
+    let s = check_string_type_impl(interp, status, "Status")?;
+    let status_code = s
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| PyError::named("IndexError", "list index out of range".to_string()))?;
+    let code = call_pos(
+        interp,
+        Value::builtin_function("int"),
+        &[Value::string(status_code)],
+    )?
+    .as_int()
+    .unwrap_or(0);
+    let no_message_body = code == 204 || code == 304;
+    let items = interp.collect_iterable(headers)?;
+    for item in items {
+        let pair = interp.collect_iterable(&item)?;
+        if pair.len() != 2 {
+            return Err(PyError::named(
+                "ValueError",
+                format!(
+                    "not enough values to unpack (expected 2, got {})",
+                    pair.len()
+                ),
+            ));
+        }
+        let name = check_string_type_impl(interp, &pair[0], "Header name")?;
+        if name.eq_ignore_ascii_case("content-type") {
+            if !no_message_body {
+                return Ok(());
+            }
+            return Err(PyError::named(
+                "AssertionError",
+                format!(
+                    "Content-Type header found in a {code} response, which must not return content."
+                ),
+            ));
+        }
+    }
+    if !no_message_body {
+        let h_str = interp.render_value_as_str(headers)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!("No Content-Type header found in headers ({h_str})"),
         ));
     }
     Ok(())
 }
 
-fn check_environ(interp: &mut Interpreter, environ: &Value) -> Result<()> {
-    assert_cond(
-        matches!(environ.kind(), ValueKind::Dict(_)),
+fn check_exc_info_impl(interp: &mut Interpreter, exc_info: &Value) -> Result<()> {
+    if exc_info.is_none() || matches!(exc_info.kind(), ValueKind::Tuple(_)) {
+        return Ok(());
+    }
+    let ei_repr = render_value_repr(interp, exc_info)?;
+    Err(PyError::named(
+        "AssertionError",
         format!(
-            "Environment is not of the right type: {} (environment: dict required)",
-            value_type_name_str(environ)
+            "exc_info ({ei_repr}) is not a tuple: <class '{}'>",
+            value_type_name_str(exc_info)
         ),
+    ))
+}
+
+fn check_input_impl(interp: &mut Interpreter, wsgi_input: &Value) -> Result<()> {
+    for attr in ["read", "readline", "readlines", "__iter__"] {
+        if interp.get_attr(wsgi_input, attr).is_err() {
+            let repr = render_value_repr(interp, wsgi_input)?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("wsgi.input ({repr}) doesn't have the attribute {attr}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_errors_impl(interp: &mut Interpreter, wsgi_errors: &Value) -> Result<()> {
+    for attr in ["flush", "write", "writelines"] {
+        if interp.get_attr(wsgi_errors, attr).is_err() {
+            let repr = render_value_repr(interp, wsgi_errors)?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("wsgi.errors ({repr}) doesn't have the attribute {attr}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_iterator_impl(interp: &mut Interpreter, iterator: &Value) -> Result<()> {
+    let builtins = interp.load_module("builtins")?;
+    let str_cls = interp.get_attr(&builtins, "str")?;
+    let bytes_cls = interp.get_attr(&builtins, "bytes")?;
+    let is_str_or_bytes = call_pos(
+        interp,
+        Value::builtin_function("isinstance"),
+        &[iterator.clone(), Value::tuple(vec![str_cls, bytes_cls])],
     )?;
+    assert_cond(
+        !interp.truthy_value(&is_str_or_bytes)?,
+        "You should not return a string as your application iterator, instead return a single-item list containing a bytestring.",
+    )
+}
+
+fn check_environ_impl(interp: &mut Interpreter, environ: &Value) -> Result<()> {
+    if !matches!(environ.kind(), ValueKind::Dict(_)) {
+        let env_repr = render_value_repr(interp, environ)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!(
+                "Environment is not of the right type: <class '{}'> (environment: {env_repr})",
+                value_type_name_str(environ)
+            ),
+        ));
+    }
     let dict = environ.as_dict().unwrap();
     for key in [
         "REQUEST_METHOD",
@@ -214,7 +355,7 @@ fn check_environ(interp: &mut Interpreter, environ: &Value) -> Result<()> {
     ] {
         assert_cond(
             dict.get(&PyKey::str_from(key)).is_some(),
-            format!("Environment missing required key: {key:?}"),
+            format!("Environment missing required key: '{key}'"),
         )?;
     }
     for key in ["HTTP_CONTENT_TYPE", "HTTP_CONTENT_LENGTH"] {
@@ -226,90 +367,140 @@ fn check_environ(interp: &mut Interpreter, environ: &Value) -> Result<()> {
             ),
         )?;
     }
-    if dict.get(&PyKey::str_from("QUERY_STRING")).is_none() {
-        // CPython warns rather than asserts; acceptable.
-    }
-    for (k, v) in dict.iter() {
-        let PyKey::Str(sv) = k else {
-            return Err(PyError::named(
-                "AssertionError",
-                "Environment contains non-string key",
-            ));
-        };
-        let ks = sv.as_str().unwrap_or_default();
-        if !ks.contains('.') {
-            check_string_type(v, &format!("Environment variable {ks}"))?;
+    let missing_qs = dict.get(&PyKey::str_from("QUERY_STRING")).is_none();
+    let entries: Vec<(String, Value)> = {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let PyKey::Str(sv) = k else {
+                return Err(PyError::named(
+                    "AssertionError",
+                    "Environment contains non-string key",
+                ));
+            };
+            out.push((sv.as_str().unwrap_or_default().to_string(), v.clone()));
         }
-    }
-    let ver = dict.get(&PyKey::str_from("wsgi.version")).unwrap();
-    assert_cond(
-        matches!(ver.kind(), ValueKind::Tuple(_)),
-        "wsgi.version should be a tuple",
-    )?;
-    let ver_items = interp.collect_iterable(ver)?;
-    assert_cond(ver_items.len() == 2, "wsgi.version should be a 2-tuple")?;
-    let scheme = dict
-        .get(&PyKey::str_from("wsgi.url_scheme"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert_cond(
-        scheme == "http" || scheme == "https",
-        format!("wsgi.url_scheme unknown: {scheme:?}"),
-    )?;
-
+        out
+    };
+    let ver = dict.get(&PyKey::str_from("wsgi.version")).cloned().unwrap();
+    let scheme_opt = dict.get(&PyKey::str_from("wsgi.url_scheme")).cloned();
+    let wsgi_input = dict.get(&PyKey::str_from("wsgi.input")).cloned().unwrap();
+    let wsgi_errors = dict.get(&PyKey::str_from("wsgi.errors")).cloned().unwrap();
     let req_method = dict
         .get(&PyKey::str_from("REQUEST_METHOD"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert_cond(
-        !req_method.is_empty(),
-        "REQUEST_METHOD must be a non-empty string",
-    )?;
+        .cloned()
+        .unwrap();
+    let script_name = dict.get(&PyKey::str_from("SCRIPT_NAME")).cloned();
+    let path_info = dict.get(&PyKey::str_from("PATH_INFO")).cloned();
+    let content_length = dict.get(&PyKey::str_from("CONTENT_LENGTH")).cloned();
+    let has_path_info = path_info.is_some();
+    drop(dict);
 
-    let sn = dict
-        .get(&PyKey::str_from("SCRIPT_NAME"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let pi = dict
-        .get(&PyKey::str_from("PATH_INFO"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if !sn.is_empty() {
-        assert_cond(
-            sn.starts_with('/'),
-            format!("SCRIPT_NAME doesn't start with '/': {sn:?}"),
+    if missing_qs {
+        warn_wsgi(
+            interp,
+            "QUERY_STRING is not in the WSGI environment; the cgi module will use sys.argv when this variable is missing, so application errors are more likely".to_string(),
         )?;
     }
-    if !pi.is_empty() {
-        assert_cond(
-            pi.starts_with('/'),
-            format!("PATH_INFO doesn't start with '/': {pi:?}"),
-        )?;
+
+    for (ks, v) in &entries {
+        if ks.contains('.') {
+            continue;
+        }
+        if !matches!(v.kind(), ValueKind::Str(_)) {
+            let v_repr = render_value_repr(interp, v)?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!(
+                    "Environmental variable {ks} is not a string: <class '{}'> (value: {v_repr})",
+                    value_type_name_str(v)
+                ),
+            ));
+        }
     }
-    if let Some(cl) = dict.get(&PyKey::str_from("CONTENT_LENGTH"))
-        && let Some(cls) = cl.as_str()
-        && !cls.is_empty()
+
+    if !matches!(ver.kind(), ValueKind::Tuple(_)) {
+        let ver_repr = render_value_repr(interp, &ver)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!("wsgi.version should be a tuple ({ver_repr})"),
+        ));
+    }
+
+    let scheme_val =
+        scheme_opt.ok_or_else(|| PyError::named("KeyError", "'wsgi.url_scheme'".to_string()))?;
+    let scheme_ok = matches!(scheme_val.as_str(), Some("http" | "https"));
+    if !scheme_ok {
+        let s_repr = render_value_repr(interp, &scheme_val)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!("wsgi.url_scheme unknown: {s_repr}"),
+        ));
+    }
+
+    check_input_impl(interp, &wsgi_input)?;
+    check_errors_impl(interp, &wsgi_errors)?;
+
+    let rm_str = req_method.as_str().unwrap_or("");
+    if !matches!(
+        rm_str,
+        "GET" | "HEAD" | "POST" | "OPTIONS" | "PATCH" | "PUT" | "DELETE" | "TRACE"
+    ) {
+        let rm_repr = render_value_repr(interp, &req_method)?;
+        warn_wsgi(interp, format!("Unknown REQUEST_METHOD: {rm_repr}"))?;
+    }
+
+    if let Some(ref sn) = script_name
+        && interp.truthy_value(sn)?
+        && !sn.as_str().is_some_and(|s| s.starts_with('/'))
     {
+        let sn_repr = render_value_repr(interp, sn)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!("SCRIPT_NAME doesn't start with /: {sn_repr}"),
+        ));
+    }
+    if let Some(ref pi) = path_info
+        && interp.truthy_value(pi)?
+        && !pi.as_str().is_some_and(|s| s.starts_with('/'))
+    {
+        let pi_repr = render_value_repr(interp, pi)?;
+        return Err(PyError::named(
+            "AssertionError",
+            format!("PATH_INFO doesn't start with /: {pi_repr}"),
+        ));
+    }
+    if let Some(ref cl) = content_length
+        && interp.truthy_value(cl)?
+    {
+        let cl_int = call_pos(
+            interp,
+            Value::builtin_function("int"),
+            std::slice::from_ref(cl),
+        )?;
+        let nonneg = cl_int.as_int().is_some_and(|n| n >= 0);
+        if !nonneg {
+            let cl_repr = render_value_repr(interp, cl)?;
+            return Err(PyError::named(
+                "AssertionError",
+                format!("Invalid CONTENT_LENGTH: {cl_repr}"),
+            ));
+        }
+    }
+    let sn_truthy = match script_name {
+        Some(ref sn) => interp.truthy_value(sn)?,
+        None => false,
+    };
+    if !sn_truthy {
         assert_cond(
-            cls.parse::<i64>().is_ok_and(|n| n >= 0),
-            format!("Invalid CONTENT_LENGTH: {cls:?}"),
+            has_path_info,
+            "One of SCRIPT_NAME or PATH_INFO are required (PATH_INFO should at least be '/' if SCRIPT_NAME is empty)",
         )?;
     }
-    if let Some(inp) = dict.get(&PyKey::str_from("wsgi.input")) {
-        for attr in ["read", "readline", "readlines", "__iter__"] {
-            assert_cond(
-                interp.get_attr(inp, attr).is_ok(),
-                format!("wsgi.input doesn't have the attribute {attr}"),
-            )?;
-        }
-    }
-    if let Some(err) = dict.get(&PyKey::str_from("wsgi.errors")) {
-        for attr in ["flush", "write", "writelines"] {
-            assert_cond(
-                interp.get_attr(err, attr).is_ok(),
-                format!("wsgi.errors doesn't have the attribute {attr}"),
-            )?;
-        }
+    if script_name.as_ref().and_then(Value::as_str) == Some("/") {
+        return Err(PyError::named(
+            "AssertionError",
+            "SCRIPT_NAME cannot be '/'; it should instead be '', and PATH_INFO should be '/'",
+        ));
     }
     Ok(())
 }
@@ -337,6 +528,65 @@ struct IteratorWrapperState {
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![Value::string("validator")]),
+    }
+
+    exception WSGIWarning(Warning);
+
+    fn assert_(cond: PyValue, #[varargs] args: &[Value]) -> Result<Value> {
+        if !_interp.truthy_value(&cond.0)? {
+            let exc_cls = crate::interpreter::lookup_exc_class("AssertionError")
+                .map(Value::py_class)
+                .unwrap_or_else(|| Value::builtin_function("AssertionError"));
+            let exc = call_pos(_interp, exc_cls, args)?;
+            return Err(PyError::raised(exc));
+        }
+        Ok(Value::none())
+    }
+
+    fn check_string_type(value: PyValue, title: PyValue) -> Result<Value> {
+        let title_str = _interp.render_value_as_str(&title.0)?;
+        check_string_type_impl(_interp, &value.0, &title_str)?;
+        Ok(value.0)
+    }
+
+    fn check_environ(environ: PyValue) -> Result<Value> {
+        check_environ_impl(_interp, &environ.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_input(wsgi_input: PyValue) -> Result<Value> {
+        check_input_impl(_interp, &wsgi_input.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_errors(wsgi_errors: PyValue) -> Result<Value> {
+        check_errors_impl(_interp, &wsgi_errors.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_status(status: PyValue) -> Result<Value> {
+        check_status_impl(_interp, &status.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_headers(headers: PyValue) -> Result<Value> {
+        check_headers_impl(_interp, &headers.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_content_type(status: PyValue, headers: PyValue) -> Result<Value> {
+        check_content_type_impl(_interp, &status.0, &headers.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_exc_info(exc_info: PyValue) -> Result<Value> {
+        check_exc_info_impl(_interp, &exc_info.0)?;
+        Ok(Value::none())
+    }
+
+    fn check_iterator(iterator: PyValue) -> Result<Value> {
+        check_iterator_impl(_interp, &iterator.0)?;
+        Ok(Value::none())
     }
 
     class InputWrapper {
@@ -417,7 +667,7 @@ pyrust_module! {
         }
 
         fn write(#[positional_only] self_val: PyValueRef<'_>, s: PyValue) -> Result<Value> {
-            check_string_type(&s.0, "errors.write() argument")?;
+            check_string_type_impl(_interp, &s.0, "errors.write() argument")?;
             let errs = _interp.get_attr(self_val.0, "errors")?;
             call_method(_interp, &errs, "write", &[s.0])?;
             Ok(Value::none())
@@ -502,7 +752,7 @@ pyrust_module! {
             )?;
             let status = &args[0];
             let headers = &args[1];
-            let exc_info = args.get(2).filter(|v| !v.is_none());
+            let exc_info = args.get(2).cloned().unwrap_or_else(Value::none);
 
             let (orig, started) = with_state(self_val.0, |st| {
                 Ok((
@@ -510,25 +760,11 @@ pyrust_module! {
                     st.start_response_started.clone(),
                 ))
             })?;
-            let already_started = _interp.truthy_value(&started)?;
-            if already_started && exc_info.is_none() {
-                return Err(PyError::named(
-                    "AssertionError",
-                    "start_response() called a second time without exc_info",
-                ));
-            }
-            if let Some(ei) = exc_info {
-                assert_cond(
-                    matches!(ei.kind(), ValueKind::Tuple(_)),
-                    "exc_info must be a tuple",
-                )?;
-                let parts = _interp.collect_iterable(ei)?;
-                assert_cond(parts.len() == 3, "exc_info must be a 3-tuple")?;
-            }
-            check_status(status)?;
-            check_headers(_interp, headers)?;
-            check_content_type(_interp, status.as_str().unwrap_or(""), headers)?;
-            call_method(_interp, &started, "append", &[Value::bool_(true)])?;
+            check_status_impl(_interp, status)?;
+            check_headers_impl(_interp, headers)?;
+            check_content_type_impl(_interp, status, headers)?;
+            check_exc_info_impl(_interp, &exc_info)?;
+            call_method(_interp, &started, "append", &[Value::none()])?;
 
             let writer = call_pos(_interp, orig, args)?;
             let ww_cls = val_attr(_interp, "WriteWrapper")?;
@@ -640,7 +876,7 @@ pyrust_module! {
             )?;
             let environ = &args[0];
             let start_response = &args[1];
-            check_environ(_interp, environ)?;
+            check_environ_impl(_interp, environ)?;
 
             // Wrap wsgi.input and wsgi.errors in validating wrappers.
             let inp = environ
@@ -665,10 +901,10 @@ pyrust_module! {
             let app = with_state(self_val.0, |st| Ok(st.application.clone()))?;
             let iterator = call_pos(_interp, app, &[environ.clone(), wrapped_sr])?;
             assert_cond(
-                !iterator.is_none()
-                    && !matches!(iterator.kind(), ValueKind::Str(_) | ValueKind::Bytes(_)),
+                !iterator.is_none() && !matches!(iterator.kind(), ValueKind::Bool(false)),
                 "The application must return an iterator, if only an empty list",
             )?;
+            check_iterator_impl(_interp, &iterator)?;
             let iter_cls = val_attr(_interp, "IteratorWrapper")?;
             call_pos(_interp, iter_cls, &[iterator, started])
         }

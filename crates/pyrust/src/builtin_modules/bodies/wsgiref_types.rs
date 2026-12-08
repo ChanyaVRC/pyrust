@@ -35,7 +35,13 @@ pub(crate) fn post_load_init(
     if let Ok(proto) = interp.get_attr(&typing_mod, "Protocol")
         && let ValueKind::PyClass(proto_rc) = proto.kind()
     {
-        for cls_name in ["StartResponse", "InputStream", "ErrorStream", "FileWrapper"] {
+        for cls_name in [
+            "StartResponse",
+            "InputStream",
+            "ErrorStream",
+            "_Readable",
+            "FileWrapper",
+        ] {
             if let Some(cval) = module.borrow().attrs.get(cls_name).cloned()
                 && let ValueKind::PyClass(c_rc) = cval.kind()
             {
@@ -55,6 +61,30 @@ pub(crate) fn post_load_init(
     let dict_cls = interp.get_attr(&builtins, "dict")?;
     let str_cls = interp.get_attr(&builtins, "str")?;
     let bytes_cls = interp.get_attr(&builtins, "bytes")?;
+    let tuple_cls = interp.get_attr(&builtins, "tuple")?;
+    let type_cls = interp.get_attr(&builtins, "type")?;
+    let base_exc_cls = interp.get_attr(&builtins, "BaseException")?;
+    let types_mod = interp.load_module("types")?;
+    let tb_type = interp.get_attr(&types_mod, "TracebackType")?;
+
+    let exc_type_arg = interp
+        .eval_index(&type_cls, base_exc_cls.clone())
+        .unwrap_or_else(|_| type_cls.clone());
+    let exc_info = interp
+        .eval_index(
+            &tuple_cls,
+            Value::tuple(vec![exc_type_arg, base_exc_cls, tb_type]),
+        )
+        .unwrap_or_else(|_| tuple_cls.clone());
+    let none_triple = interp
+        .eval_index(
+            &tuple_cls,
+            Value::tuple(vec![Value::none(), Value::none(), Value::none()]),
+        )
+        .unwrap_or_else(|_| tuple_cls.clone());
+    let opt_exc_info = interp
+        .eval_binary(exc_info.clone(), crate::ast::BinaryOp::BitOr, none_triple)
+        .unwrap_or_else(|_| exc_info.clone());
 
     let wsgi_env = interp
         .eval_index(&dict_cls, Value::tuple(vec![str_cls, any_val]))
@@ -80,6 +110,8 @@ pub(crate) fn post_load_init(
     let _ = call_pos;
 
     let mut m = module.borrow_mut();
+    m.attrs.insert("_ExcInfo".to_string(), exc_info);
+    m.attrs.insert("_OptExcInfo".to_string(), opt_exc_info);
     m.attrs.insert("WSGIEnvironment".to_string(), wsgi_env);
     m.attrs.insert("WSGIApplication".to_string(), wsgi_app);
     Ok(())
@@ -113,14 +145,55 @@ pyrust_module! {
     class InputStream {
         fn read(
             #[positional_only] _self: PyValueRef<'_>,
-            #[default(OptionalArg::Omitted)] _size: OptValueRef<'_>,
+            #[positional_only] #[default(OptionalArg::Omitted)] _size: OptValueRef<'_>,
         ) -> Result<Value> {
-            Ok(Value::bytes(Vec::new()))
+            Ok(Value::none())
+        }
+
+        fn readline(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] #[default(OptionalArg::Omitted)] _size: OptValueRef<'_>,
+        ) -> Result<Value> {
+            Ok(Value::none())
+        }
+
+        fn readlines(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] #[default(OptionalArg::Omitted)] _hint: OptValueRef<'_>,
+        ) -> Result<Value> {
+            Ok(Value::none())
+        }
+
+        fn __iter__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::none())
         }
     }
 
     class ErrorStream {
         fn flush(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::none())
+        }
+
+        fn write(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] _s: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::none())
+        }
+
+        fn writelines(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] _seq: PyValue,
+        ) -> Result<Value> {
+            Ok(Value::none())
+        }
+    }
+
+    class _Readable {
+        fn read(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] #[default(OptionalArg::Omitted)] _size: OptValueRef<'_>,
+        ) -> Result<Value> {
             Ok(Value::none())
         }
     }

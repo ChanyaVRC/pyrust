@@ -16,8 +16,11 @@ use crate::interpreter::builtin_args::{
 use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, values_are_identical};
 use crate::value::{PyDict, Value};
 
-// inspect.CO_GENERATOR (0x20) | CO_COROUTINE (0x80) | CO_ASYNC_GENERATOR (0x200)
-const GENERATOR_AND_COROUTINE_FLAGS: i64 = 0x20 | 0x80 | 0x200;
+// inspect.CO_GENERATOR (0x20), CO_COROUTINE (0x80), CO_ASYNC_GENERATOR (0x200)
+const CO_GENERATOR: i64 = 0x20;
+const CO_COROUTINE: i64 = 0x80;
+const CO_ASYNC_GENERATOR: i64 = 0x200;
+const GENERATOR_AND_COROUTINE_FLAGS: i64 = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR;
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
     let expanded: Vec<ExpandedCallArg> = args
@@ -229,6 +232,9 @@ pyrust_module! {
             Value::string("Bdb"),
             Value::string("Breakpoint"),
         ]),
+        "CO_GENERATOR" => Value::int(CO_GENERATOR),
+        "CO_COROUTINE" => Value::int(CO_COROUTINE),
+        "CO_ASYNC_GENERATOR" => Value::int(CO_ASYNC_GENERATOR),
         "GENERATOR_AND_COROUTINE_FLAGS" => Value::int(GENERATOR_AND_COROUTINE_FLAGS),
     }
 
