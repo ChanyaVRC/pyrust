@@ -76,6 +76,21 @@ AST_SAFE_MODULES = frozenset(
     }
 )
 
+# Keys whose CPython 3.12.3 docstring varies between Windows and POSIX and is
+# already provided with `#[cfg(unix)]` / `#[cfg(windows)]` in per-module
+# `native_callable_doc` providers.  Omitting them keeps the generated blob
+# 100% OS-independent and lets the platform-conditional native table answer.
+OS_SPECIFIC_KEYS = frozenset(
+    {
+        "locale.getpreferredencoding",
+        "shutil.disk_usage",
+        "subprocess.Popen.kill",
+        "subprocess.Popen.terminate",
+        "urllib.request.getproxies",
+        "urllib.request.proxy_bypass",
+    }
+)
+
 MODULE_DUNDER_SKIP = frozenset(
     {
         "__builtins__",
@@ -308,6 +323,9 @@ def collect_docstrings(repo_root: pathlib.Path) -> dict[str, str]:
                 # Capture structseq classes exposed via singleton instances
                 # (e.g. `sys.version_info`, `sys.flags`, `sys.float_info`, ...).
                 record_class(entries, mod_name, type(val).__name__, type(val))
+
+    for key in OS_SPECIFIC_KEYS:
+        entries.pop(key, None)
 
     return entries
 

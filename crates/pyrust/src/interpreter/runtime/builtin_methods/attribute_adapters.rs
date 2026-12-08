@@ -42,8 +42,9 @@ fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'stat
 
 /// `__doc__` of the builtin registered as `registry_key`: CPython 3.12.3's
 /// generated builtin table (#3887), else the generated stdlib docstring table
-/// (#3989), else per-module native metadata.  `None` when none knows the
-/// callable.
+/// (#3989), else per-module native metadata (which also supplies platform-
+/// specific `#[cfg(unix)]`/`#[cfg(windows)]` docstrings intentionally omitted
+/// from the OS-independent blob).  `None` when none knows the callable.
 #[cold]
 fn registered_doc(registry_key: &str) -> Option<Option<&'static str>> {
     pyrust_builtins::builtin_doc::for_key(registry_key)
