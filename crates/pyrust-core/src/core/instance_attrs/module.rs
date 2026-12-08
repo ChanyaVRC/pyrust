@@ -463,6 +463,12 @@ impl PyModule {
     /// tracking: each such mutation advances `mutation_state`, and
     /// equality-based caches stay enabled while it is only read (#3593).
     pub fn attach_live_namespace_with_dunders(&mut self) -> Value {
+        self.attach_live_namespace_with_dunders_doc(Value::none())
+    }
+
+    /// Same as [`Self::attach_live_namespace_with_dunders`], seeding `__doc__`
+    /// with `default_doc` when the module has not stored or tombstoned its own.
+    pub fn attach_live_namespace_with_dunders_doc(&mut self, default_doc: Value) -> Value {
         debug_assert!(self.filesystem_namespace.is_none());
         self.materialize_lazy_attrs();
         if let Some(namespace) = self.live_namespace.as_ref() {
@@ -478,7 +484,7 @@ impl PyModule {
             dict.insert(PyKey::str_from("__name__"), Value::string(&self.name));
         }
         if is_live("__doc__") {
-            dict.insert(PyKey::str_from("__doc__"), Value::none());
+            dict.insert(PyKey::str_from("__doc__"), default_doc);
         }
         if is_live("__package__") {
             dict.insert(PyKey::str_from("__package__"), Value::string(String::new()));

@@ -42,7 +42,7 @@ const PER_INTERPRETER: Slot = Slot::Eager(Value::none);
 /// `list(vars(sys))` starts the way CPython's does.
 const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("__name__", Slot::Eager(|| Value::string(MODULE_NAME))),
-    ("__doc__", Slot::Eager(Value::none)),
+    ("__doc__", Slot::Deferred),
     ("__package__", Slot::Eager(|| Value::string(""))),
     ("__loader__", Slot::Eager(Value::none)),
     ("__spec__", Slot::Eager(Value::none)),
@@ -156,6 +156,25 @@ pub(crate) fn deferred_slot_builds() -> usize {
 /// once per slot and module object.
 fn resolve_deferred(name: &str) -> Option<Value> {
     let value = match name {
+        "__doc__" => {
+            #[cfg(windows)]
+            {
+                crate::stdlib_doc::module_doc(MODULE_NAME).map_or_else(Value::none, Value::string)
+            }
+            #[cfg(not(windows))]
+            {
+                // CPython's `Python/sysmodule.c` appends these three Windows-only
+                // lines to `sys_doc` under `#ifdef MS_WINDOWS`; omit them on
+                // non-Windows platforms so `sys.__doc__` matches verbatim on
+                // every OS.
+                const WIN_ONLY_BLOCK: &str = "dllhandle -- [Windows only] integer handle of the Python DLL\n\
+winver -- [Windows only] version number of the Python DLL\n\
+_enablelegacywindowsfsencoding -- [Windows only]\n";
+                crate::stdlib_doc::module_doc(MODULE_NAME).map_or_else(Value::none, |doc| {
+                    Value::string(doc.replace(WIN_ONLY_BLOCK, ""))
+                })
+            }
+        }
         "version_info" => version_info::make_version_info(),
         // Replaced by the importing interpreter's configuration before the
         // module is published (`set_deferred_attr`); this default only serves
@@ -240,7 +259,8 @@ mod tests {
         }
     }
 
-    const DEFERRED_NAMES: [&str; 10] = [
+    const DEFERRED_NAMES: [&str; 11] = [
+        "__doc__",
         "version_info",
         "flags",
         "float_info",

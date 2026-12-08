@@ -192,6 +192,35 @@ impl Interpreter {
                     None => Value::none(),
                 });
             }
+            if name == "__doc__" {
+                let meta_doc = metaclass_dunder(&class, "__doc__");
+                if meta_doc
+                    .as_ref()
+                    .is_none_or(|meta_val| !is_data_descriptor_with_get(meta_val))
+                {
+                    let (mod_name, qualname, short_name) = {
+                        let borrowed = class.borrow();
+                        let mod_name = borrowed
+                            .attrs
+                            .get("__module__")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        (mod_name, borrowed.qualname.clone(), borrowed.name.clone())
+                    };
+                    if let Some(mod_name) = mod_name
+                        && let Some(doc) =
+                            crate::stdlib_doc::lookup_class(&mod_name, &qualname, &short_name)
+                    {
+                        return Ok(Value::string(doc));
+                    }
+                    // CPython never inherits `cls.__doc__` through a class's
+                    // base MRO: every type has its own `__doc__` slot (`None`
+                    // when unset), falling through only to a custom metaclass.
+                    if meta_doc.is_none() {
+                        return Ok(Value::none());
+                    }
+                }
+            }
         }
         // Issue #2081: a *data* descriptor on the metaclass shadows a same-named
         // attribute in the class's own dict.  CPython's `type.__getattribute__`
