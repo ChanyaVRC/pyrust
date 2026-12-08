@@ -302,11 +302,13 @@ macro_rules! pyrust_builtin_modules {
                 "urllib.robotparser" => return urllib_robotparser::post_load_init(interp, module),
                 "dis" => return dis::post_load_init(interp, module),
                 "traceback" => return traceback::post_load_init(interp, module),
+                "imghdr" => return imghdr::post_load_init(interp, module),
                 "inspect" => return inspect::post_load_init(interp, module),
                 "subprocess" => return subprocess::post_load_init(interp, module),
                 "threading" => return threading::post_load_init(interp, module),
                 "queue" => return queue::post_load_init(interp, module),
                 "_socket" => return _socket::post_load_init(interp, module),
+                "sndhdr" => return sndhdr::post_load_init(interp, module),
                 "socket" => return socket::post_load_init(interp, module),
                 "ipaddress" => return ipaddress::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
@@ -677,12 +679,14 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
         .or_else(|| urllib_request::native_doc(registry_key))
         .or_else(|| dis::native_doc(registry_key))
         .or_else(|| traceback::native_doc(registry_key))
+        .or_else(|| imghdr::native_doc(registry_key))
         .or_else(|| inspect::native_doc(registry_key))
         .or_else(|| subprocess::native_doc(registry_key))
         .or_else(|| threading::native_doc(registry_key))
         .or_else(|| queue::native_doc(registry_key))
         .or_else(|| _queue::native_doc(registry_key))
         .or_else(|| _socket::native_doc(registry_key))
+        .or_else(|| sndhdr::native_doc(registry_key))
         .or_else(|| socket::native_doc(registry_key))
         .or_else(|| socketserver::native_doc(registry_key))
         .or_else(|| pkgutil::native_doc(registry_key))
@@ -940,6 +944,9 @@ pyrust_builtin_modules! {
     // `format_exception`, `format_exc`, `extract_tb`, `extract_stack`, …)
     // implemented 100% natively in Rust; no Python-source injection.
     traceback,
+    // `imghdr` (issue #3997): PEP 594 legacy image header detection module
+    // implemented natively in Rust.
+    imghdr,
     // `inspect` (issues #3152, #3696): live-object introspection predicates,
     // PEP 362 `Signature`/`Parameter`/`BoundArguments`, frame/stack/closure/
     // generator inspection, and source/docstring helpers implemented 100%
@@ -1182,6 +1189,9 @@ pyrust_builtin_modules! {
     // all four are 100% native Rust (no Python injection).
     ipaddress,
     _socket,
+    // `sndhdr` (issue #3997): PEP 594 legacy sound header detection module
+    // implemented natively in Rust.
+    sndhdr,
     socket,
     selectors,
     // `socketserver` (issues #3223, #3595): Python 3.12 generic socket server
