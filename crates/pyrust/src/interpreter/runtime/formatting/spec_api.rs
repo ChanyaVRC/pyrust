@@ -5,28 +5,30 @@
 /// Implements the [Python format-spec mini-language][docs]:
 ///
 /// ```text
-/// [[fill]align][sign][#][0][width][grouping][.precision][type]
+/// [[fill]align][sign][z][#][0][width][grouping][.precision][type]
 /// ```
 ///
 /// Supported components for the built-in numeric / string types:
-/// - **fill / align** (`<`, `>`, `^`, `=`) with any single fill character
+/// - **fill / align** (`<`, `>`, `^`, `=`) with any single Unicode codepoint
+///   (including non-ASCII characters and lone surrogates)
 /// - **sign** (`+`, `-`, ` `)
-/// - **alternate form** `#` for `b`, `o`, `x`, `X` (and float types)
+/// - **negative-zero coercion** `z` (PEP 682) for float and complex
+/// - **alternate form** `#` for `b`, `o`, `x`, `X` (and float / complex types)
 /// - **zero-pad** `0` (implies sign-aware `=` alignment)
 /// - **width** (decimal integer)
 /// - **grouping** `,` (comma) or `_` (underscore)
-/// - **precision** `.N` for floats and strings
+/// - **precision** `.N` for floats, complex, and strings
 /// - **type** `b`, `c`, `d`, `e`, `E`, `f`, `F`, `g`, `G`, `n`, `o`, `s`, `x`, `X`, `%`
 ///
-/// Complex values support the bare width / fill / align spec (matching
-/// CPython's `format(1+2j, ">10")` -> `"    (1+2j)"`) but do not yet accept
-/// numeric type codes (`e`/`f`/`g`) or sign / precision / grouping / `#` /
-/// `0` — those will raise ValueError.
+/// Complex values support the float presentation types (`e`, `E`, `f`, `F`,
+/// `g`, `G`, `n`) as well as no explicit type, along with sign, `z`, `#`,
+/// grouping, precision, and width / fill / align (`<`, `>`, `^`); zero-padding
+/// (`0`) and `=` alignment raise `ValueError`, matching CPython 3.12.
 ///
-/// Not yet implemented: locale-aware grouping (`n` and float `n` types),
-/// Complex with explicit numeric type codes, and non-ASCII fill characters
-/// in nested f-string specs round-trip through `str.format` as bytes rather
-/// than chars.  These gaps mirror documented pyrust limitations.
+/// The `n` presentation type is supported for `int`, `float`, and `complex`
+/// using C/POSIX-locale behavior (`d` for integers, `g` for floats and
+/// complex, rejecting explicit `,`/`_` grouping); locale-sensitive grouping
+/// configured via `locale.setlocale` is not consulted.
 ///
 /// [docs]: https://docs.python.org/3/library/string.html#format-specification-mini-language
 pub(crate) fn apply_format_spec(value: &Value, spec: &str) -> Result<Value> {

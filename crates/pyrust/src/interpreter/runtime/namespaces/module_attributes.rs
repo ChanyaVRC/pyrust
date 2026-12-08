@@ -288,7 +288,8 @@ impl Interpreter {
         //                 `materialize_native_module_spec` above, so these
         //                 `None`s only answer for a module that never had
         //                 one (a failed build or a plain `PyModule`).
-        //   __doc__     — None; pyrust does not store module docstrings.
+        //   __doc__     — None fallback when the module did not set `__doc__`
+        //                 in its attrs map.
         // Note: __file__ is intentionally absent.  CPython 3.12 raises
         // AttributeError for `sys.__file__`; builtin modules have no
         // file path to report.

@@ -540,12 +540,10 @@ fn builtin_method_names(type_name: &str) -> Vec<String> {
     for d in protocol_dunder_names(type_name) {
         out.push(d.to_string());
     }
-    // Issue #2490: float/complex expose `real`/`imag` read-only properties
-    // (intercepted in `get_attr`). Class/static methods already came from the
-    // provider metadata above. CPython also advertises
-    // `__int__`/`__float__` (float) and `__complex__`
-    // (complex), but those slots are not yet resolvable on pyrust instances —
-    // omitting them keeps `dir()` in lock-step with `hasattr`.
+    // Issue #2490: int/slice/float/complex expose read-only data descriptors
+    // (intercepted in `get_attr`). Class/static methods came from the provider
+    // metadata above, and protocol dunders (including `__int__`/`__float__`
+    // and `__complex__`) came from `protocol_dunder_names`.
     if type_name == "int" {
         for n in ["real", "imag", "numerator", "denominator"] {
             out.push(n.to_string());

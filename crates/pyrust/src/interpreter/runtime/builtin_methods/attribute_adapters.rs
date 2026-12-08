@@ -723,13 +723,13 @@ impl Interpreter {
                 )),
             }
         } else if func_name == "property" && matches!(name, "__get__" | "__set__" | "__delete__") {
-            // Issue #1835: the `property` type token (a BuiltinFunction
-            // in pyrust, since `property` is not yet a real PyClass)
-            // exposes the descriptor protocol so that
-            // `hasattr(property, "__get__")` is True like CPython.  The
-            // wrapper is bound to an empty property; this serves
-            // introspection (`hasattr`/`getattr`) — calling it unbound
-            // from the type object is not a supported path.
+            // Issue #1835: legacy `BuiltinFunction("property")` type-token
+            // compatibility fallback (`property` itself is now a real PyClass
+            // via `BuiltinTypeClass::Property`) — exposes the descriptor
+            // protocol so `hasattr(property, "__get__")` is True like CPython.
+            // The wrapper is bound to an empty property; this serves
+            // introspection (`hasattr`/`getattr`) — calling it unbound from
+            // the type object is not a supported path.
             use pyrust_builtins::property::PropertyMethodKind as K;
             let kind = match name {
                 "__get__" => K::Get,

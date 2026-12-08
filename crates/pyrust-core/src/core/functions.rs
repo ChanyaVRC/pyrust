@@ -136,9 +136,9 @@ pub struct UserFunction {
     /// `Value::none()` (distinct from `unset`), and `f.__module__ = v` writes
     /// `v`.  Read through `module_value()`, never `module.borrow()` directly.
     pub module: RefCell<Value>,
-    /// `f.__doc__` — the function's docstring, or `None` if absent.
-    /// pyrust does not yet extract docstrings at compile time, so this is always
-    /// `None` at construction time.  User code may assign any value;
+    /// `f.__doc__` — the function's docstring, or `None` if absent (or stripped
+    /// under `optimize >= 2`).  Populated at function creation time from the
+    /// compiled `FnProto::docstring`.  User code may assign any value;
     /// `del f.__doc__` resets it to `None`.
     pub doc: RefCell<Value>,
     /// Arbitrary dynamic attributes set by user code (`f.x = v`).

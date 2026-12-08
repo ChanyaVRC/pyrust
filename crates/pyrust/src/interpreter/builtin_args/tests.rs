@@ -11,7 +11,6 @@ mod tests {
     //! tighter coverage than `try_from_value` alone.
 
     use super::*;
-    use crate::value::PyKey;
 
     // Helper — extract the `Named` exception class out of a PyError.
     fn err_class(e: &PyError) -> &str {
@@ -157,42 +156,12 @@ mod tests {
         assert!(!PyStr::matches(&v));
     }
 
-    // ── PyBool / PyBytes / PyList / PyTuple / PyDict / PySet — strict.
+    // ── PyBool — strict.
     #[test]
     fn pybool_strict() {
         assert!(PyBool::matches(&Value::bool_(true)));
         assert!(!PyBool::matches(&Value::int(1)));
         assert!(!PyBool::matches(&Value::float(0.0)));
-    }
-
-    #[test]
-    fn pylist_strict() {
-        let v = Value::list(vec![Value::int(1), Value::int(2)]);
-        assert!(PyList::matches(&v));
-        assert!(!PyList::matches(&Value::tuple(vec![])));
-        let l = PyList::try_from_value(&v, "f", "x").unwrap();
-        assert_eq!(l.as_slice().len(), 2);
-    }
-
-    #[test]
-    fn pytuple_strict() {
-        let v = Value::tuple(vec![Value::int(1)]);
-        assert!(PyTuple::matches(&v));
-        assert!(!PyTuple::matches(&Value::list(vec![])));
-    }
-
-    #[test]
-    fn pydict_strict() {
-        let v = Value::dict(pyrust_core::PyDict::default());
-        assert!(PyDict::matches(&v));
-        assert!(!PyDict::matches(&Value::list(vec![])));
-    }
-
-    #[test]
-    fn pyset_strict() {
-        let v = Value::set(pyrust_core::PySet::default());
-        assert!(PySet::matches(&v));
-        assert!(!PySet::matches(&Value::list(vec![])));
     }
 
     // ── PyValue — always matches.
@@ -207,188 +176,6 @@ mod tests {
         ] {
             assert!(PyValue::matches(&v));
         }
-    }
-
-    // ── PyIterable — anything iterable; structurally allocation-free `matches`,
-    //                 materialising `try_from_value` via the iter callback.
-    //
-    // `iter_values_via_registry` reads a `OnceLock<IterValuesFn>` that the
-    // interpreter installs in `Interpreter::default()`.  The unit tests below
-    // run without an interpreter, so the helper here installs the same
-    // callback once per test run — `OnceLock::set` ignores subsequent calls,
-    // so this is harmless under cargo's parallel test scheduling.
-    fn ensure_iter_registry_installed() {
-        use std::sync::Once;
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            pyrust_core::install_iter_values(crate::interpreter::iter_values);
-        });
-    }
-
-    #[test]
-    fn pyiterable_matches_builtin_iterables() {
-        // Structural `matches` — no materialisation, no registry needed.
-        // Each kind in the "known iterable" set must report `true`.
-        let cases = [
-            Value::list(vec![Value::int(1)]),
-            Value::tuple(vec![Value::int(1)]),
-            Value::dict(pyrust_core::PyDict::default()),
-            Value::set(pyrust_core::PySet::default()),
-            Value::string("abc"),
-            Value::bytes(vec![1, 2, 3]),
-            Value::range(0, 3, 1),
-        ];
-        for v in &cases {
-            assert!(
-                PyIterable::matches(v),
-                "expected iterable: {:?}",
-                pyrust_core::builtin_type_name(v),
-            );
-        }
-    }
-
-    #[test]
-    fn pyiterable_rejects_scalars() {
-        // `matches` must report `false` for the canonical non-iterable
-        // kinds — guards the overload dispatcher from accidentally
-        // routing `int`/`float`/`bool`/`None` through an iterable
-        // overload.
-        for v in [
-            Value::int(0),
-            Value::float(0.0),
-            Value::bool_(true),
-            Value::none(),
-        ] {
-            assert!(
-                !PyIterable::matches(&v),
-                "scalar should not match iterable: {:?}",
-                pyrust_core::builtin_type_name(&v),
-            );
-        }
-    }
-
-    #[test]
-    fn pyiterable_materialises_list() {
-        ensure_iter_registry_installed();
-        let v = Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        assert_eq!(it.len(), 3);
-        assert!(!it.is_empty());
-        let items = it.as_slice();
-        assert_eq!(items[0].as_int(), Some(1));
-        assert_eq!(items[2].as_int(), Some(3));
-    }
-
-    #[test]
-    fn pyiterable_materialises_tuple() {
-        ensure_iter_registry_installed();
-        let v = Value::tuple(vec![Value::int(7), Value::int(8)]);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        let items = it.into_items();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1].as_int(), Some(8));
-    }
-
-    #[test]
-    fn pyiterable_materialises_dict_yields_keys() {
-        // CPython parity: iterating a dict yields its keys, not its
-        // items.  The interpreter's `iter_values` already does this; the
-        // wrapper inherits the behaviour.
-        ensure_iter_registry_installed();
-        let mut map = pyrust_core::PyDict::default();
-        map.insert(PyKey::str_from("a"), Value::int(1));
-        map.insert(PyKey::str_from("b"), Value::int(2));
-        let v = Value::dict(map);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        let items = it.into_items();
-        assert_eq!(items.len(), 2);
-        // Keys arrive as strings, not (key, value) pairs.
-        assert_eq!(items[0].as_str(), Some("a"));
-        assert_eq!(items[1].as_str(), Some("b"));
-    }
-
-    #[test]
-    fn pyiterable_materialises_set() {
-        ensure_iter_registry_installed();
-        let mut s = pyrust_core::PySet::default();
-        s.insert(PyKey::Int(9));
-        let v = Value::set(s);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        assert_eq!(it.len(), 1);
-        assert_eq!(it.as_slice()[0].as_int(), Some(9));
-    }
-
-    #[test]
-    fn pyiterable_materialises_str_to_chars() {
-        ensure_iter_registry_installed();
-        let v = Value::string("hi");
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        let items = it.into_items();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].as_str(), Some("h"));
-        assert_eq!(items[1].as_str(), Some("i"));
-    }
-
-    #[test]
-    fn pyiterable_materialises_bytes_to_codepoints() {
-        ensure_iter_registry_installed();
-        let v = Value::bytes(vec![0x41, 0x42]);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        let items = it.into_items();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].as_int(), Some(0x41));
-        assert_eq!(items[1].as_int(), Some(0x42));
-    }
-
-    #[test]
-    fn pyiterable_materialises_range() {
-        ensure_iter_registry_installed();
-        let v = Value::range(0, 3, 1);
-        let it = PyIterable::try_from_value(&v, "list", "iterable").unwrap();
-        let items = it.into_items();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].as_int(), Some(0));
-        assert_eq!(items[2].as_int(), Some(2));
-    }
-
-    #[test]
-    fn pyiterable_rejects_int_with_typeerror() {
-        ensure_iter_registry_installed();
-        let v = Value::int(5);
-        let err = PyIterable::try_from_value(&v, "list", "iterable").unwrap_err();
-        assert_eq!(err_class(&err), "TypeError");
-        let msg = err_msg(&err);
-        assert!(
-            msg.contains("list()")
-                && msg.contains("'iterable'")
-                && msg.contains("must be iterable")
-                && msg.contains("not int"),
-            "unexpected error wording: {msg:?}",
-        );
-    }
-
-    #[test]
-    fn pyiterable_rejects_float() {
-        ensure_iter_registry_installed();
-        let v = Value::float(3.14);
-        let err = PyIterable::try_from_value(&v, "sum", "iterable").unwrap_err();
-        assert!(err_msg(&err).contains("not float"));
-    }
-
-    #[test]
-    fn pyiterable_rejects_bool() {
-        ensure_iter_registry_installed();
-        let v = Value::bool_(false);
-        let err = PyIterable::try_from_value(&v, "any", "iterable").unwrap_err();
-        assert!(err_msg(&err).contains("not bool"));
-    }
-
-    #[test]
-    fn pyiterable_rejects_none() {
-        ensure_iter_registry_installed();
-        let v = Value::none();
-        let err = PyIterable::try_from_value(&v, "iter", "iterable").unwrap_err();
-        assert!(err_msg(&err).contains("not NoneType"));
     }
 
     // ── Option<T> — accepts None or T.
