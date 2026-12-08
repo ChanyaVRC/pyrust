@@ -452,7 +452,7 @@ fn child_exec(interp: &mut Interpreter, plan: &ForkExecPlan) -> ! {
         unsafe { libc::_exit(255) };
     }
 
-    let mut saved_errno: i32 = libc::ENOENT;
+    let mut saved_errno: i32 = 0;
     for exec_cstr in &plan.exec_storage {
         // SAFETY: `exec_cstr`, `argv_ptrs`, and optional `env_ptrs` are valid
         // NUL-terminated arrays prepared before `fork()`.
@@ -468,11 +468,12 @@ fn child_exec(interp: &mut Interpreter, plan: &ForkExecPlan) -> ! {
         let err = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOENT);
-        if err != libc::ENOENT && err != libc::ENOTDIR && saved_errno == libc::ENOENT {
-            saved_errno = err;
-        } else if saved_errno == libc::ENOENT {
+        if err != libc::ENOENT && err != libc::ENOTDIR && saved_errno == 0 {
             saved_errno = err;
         }
+    }
+    if saved_errno == 0 {
+        saved_errno = libc::ENOENT;
     }
 
     write_errpipe(plan.errpipe_write, b"OSError", saved_errno, b"noexec");
