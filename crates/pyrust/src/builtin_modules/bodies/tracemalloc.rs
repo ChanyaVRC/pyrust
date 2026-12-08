@@ -9,18 +9,38 @@
 //
 // Reference: <https://docs.python.org/3.12/library/tracemalloc.html>
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::macros::link_class_bases;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     FromValue, OptValueRef, OptionalArg, PyBool, PyIndex, PyStr, PyValue, PyValueRef,
 };
 use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, value_type_name_str};
-use crate::value::{Value, ValueKind};
+use crate::value::{PyModule, Value, ValueKind};
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    // Wire `Traceback` to inherit from `collections.abc.Sequence`, matching
+    // CPython 3.12's `class Traceback(Sequence)`.
+    if let Ok(cabc) = interp.load_module("collections.abc")
+        && let Ok(seq_cls) = interp.get_attr(&cabc, "Sequence")
+        && let Some(tb_val) = module.borrow().attrs.get("Traceback").cloned()
+        && let (ValueKind::PyClass(tb_rc), ValueKind::PyClass(seq_rc)) =
+            (tb_val.kind(), seq_cls.kind())
+    {
+        link_class_bases(tb_rc, vec![Rc::clone(seq_rc)]);
+    }
+    Ok(())
+}
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
@@ -489,6 +509,63 @@ fn group_traces(traces: &[TraceState], key_type: &str, cumulative: bool) -> Resu
     Ok(groups)
 }
 
+fn normalize_seq_index(
+    interp: &mut Interpreter,
+    val: &Value,
+    len: usize,
+    fn_name: &str,
+    param_name: &str,
+) -> Result<usize> {
+    let idx = PyIndex::try_from_value_with_interp(interp, val, fn_name, param_name)?;
+    let clamped = match idx.as_i64() {
+        Some(v) => {
+            if v < 0 {
+                (len as i128 + i128::from(v)).max(0) as usize
+            } else {
+                (v as usize).min(len)
+            }
+        }
+        None => {
+            // BigInt outside i64 range: negative clamps to 0, positive to len.
+            if idx.to_bigint().sign() == pyrust_core::PyBigIntSign::Minus {
+                0
+            } else {
+                len
+            }
+        }
+    };
+    Ok(clamped)
+}
+
+fn frame_matches_value(
+    interp: &mut Interpreter,
+    frame: &(String, i64),
+    target: &Value,
+) -> Result<bool> {
+    if crate::builtin_modules::macros::native_state::has_native_state::<FrameState>(target) {
+        return crate::builtin_modules::macros::native_state::with_native_state::<FrameState, _>(
+            target,
+            "Frame",
+            |fs| Ok(fs.filename == frame.0 && fs.lineno == frame.1),
+        );
+    }
+    let frame_obj = make_frame_obj(interp, &frame.0, frame.1)?;
+    interp.values_richcompare_eq(&frame_obj, target)
+}
+
+fn filter_inclusive(interp: &mut Interpreter, filter_val: &Value, fallback: bool) -> Result<bool> {
+    match interp.get_attr(filter_val, "inclusive") {
+        Ok(v) => interp.truthy_value(&v),
+        Err(_) => Ok(fallback),
+    }
+}
+
+fn filter_matches_trace_with_inclusive(st: &FilterState, inclusive: bool, tr: &TraceState) -> bool {
+    let mut adjusted = st.clone();
+    adjusted.inclusive = inclusive;
+    filter_matches_trace(&adjusted, tr)
+}
+
 fn compare_frames_ord(a: &[(String, i64)], b: &[(String, i64)]) -> Ordering {
     a.cmp(b)
 }
@@ -496,6 +573,7 @@ fn compare_frames_ord(a: &[(String, i64)], b: &[(String, i64)]) -> Ordering {
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
+            Value::string("BaseFilter"),
             Value::string("DomainFilter"),
             Value::string("Filter"),
             Value::string("Frame"),
@@ -862,6 +940,44 @@ pyrust_module! {
             } else {
                 Ok(Value::string(format!("<Traceback {tuple_repr}>")))
             }
+        }
+
+        fn count(#[positional_only] self_val: PyValueRef<'_>, value: PyValue) -> Result<Value> {
+            let frames = with_state(self_val.0, |st| Ok(st.frames.clone()))?;
+            let mut n: i64 = 0;
+            for frame in &frames {
+                if frame_matches_value(_interp, frame, &value.0)? {
+                    n += 1;
+                }
+            }
+            Ok(Value::int(n))
+        }
+
+        fn index(
+            #[positional_only] self_val: PyValueRef<'_>,
+            value: PyValue,
+            #[default(OptionalArg::Omitted)] start: OptValueRef<'_>,
+            #[default(OptionalArg::Omitted)] stop: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let frames = with_state(self_val.0, |st| Ok(st.frames.clone()))?;
+            let len = frames.len();
+            let lo = match start.as_value() {
+                None => 0,
+                Some(v) => normalize_seq_index(_interp, v, len, "index", "start")?,
+            };
+            let hi = match stop.as_value() {
+                None => len,
+                Some(v) if v.is_none() => len,
+                Some(v) => normalize_seq_index(_interp, v, len, "index", "stop")?,
+            };
+            if lo < hi {
+                for (i, frame) in frames.iter().enumerate().take(hi).skip(lo) {
+                    if frame_matches_value(_interp, frame, &value.0)? {
+                        return Ok(Value::int(i as i64));
+                    }
+                }
+            }
+            Err(PyError::named("ValueError", ""))
         }
 
         fn format(
@@ -1237,20 +1353,39 @@ pyrust_module! {
         }
     }
 
-    // ── DomainFilter & Filter ────────────────────────────────────────────────
+    // ── BaseFilter, DomainFilter & Filter ────────────────────────────────────
 
-    #[native_state(FilterState)]
-    class DomainFilter {
+    class BaseFilter {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
-            inclusive: PyBool,
+            inclusive: PyValue,
+        ) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "inclusive", inclusive.0)?;
+            Ok(Value::none())
+        }
+
+        fn _match(
+            #[positional_only] _self: PyValueRef<'_>,
+            _trace: PyValue,
+        ) -> Result<Value> {
+            Err(PyError::named("NotImplementedError", ""))
+        }
+    }
+
+    #[native_state(FilterState)]
+    class DomainFilter("BaseFilter") {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            inclusive: PyValue,
             domain: PyIndex,
         ) -> Result<Value> {
             let dom = domain.expect_i64("DomainFilter", "domain")?;
+            let inc_bool = _interp.truthy_value(&inclusive.0)?;
+            _interp.assign_attr(self_val.0.clone(), "inclusive", inclusive.0)?;
             set_state(
                 self_val.0,
                 FilterState {
-                    inclusive: inclusive.0,
+                    inclusive: inc_bool,
                     domain: Some(dom),
                     filename_pattern: None,
                     norm_pattern: None,
@@ -1262,11 +1397,6 @@ pyrust_module! {
         }
 
         #[getter]
-        fn inclusive(#[state] st: &FilterState) -> Result<Value> {
-            Ok(Value::bool_(st.inclusive))
-        }
-
-        #[getter]
         fn domain(#[state] st: &FilterState) -> Result<Value> {
             Ok(match st.domain {
                 Some(d) => Value::int(d),
@@ -1274,22 +1404,28 @@ pyrust_module! {
             })
         }
 
-        fn _match(#[state] st: &FilterState, trace: PyValue) -> Result<Value> {
+        fn _match(
+            #[positional_only] self_val: PyValueRef<'_>,
+            trace: PyValue,
+        ) -> Result<Value> {
+            let st = with_state(self_val.0, |s| Ok(s.clone()))?;
+            let inc = filter_inclusive(_interp, self_val.0, st.inclusive)?;
             let tr = extract_raw_trace(_interp, &trace.0)?;
-            Ok(Value::bool_(filter_matches_trace(st, &tr)))
+            Ok(Value::bool_(filter_matches_trace_with_inclusive(&st, inc, &tr)))
         }
     }
 
     #[native_state(FilterState)]
-    class Filter("DomainFilter") {
+    class Filter("BaseFilter") {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
-            inclusive: PyBool,
+            inclusive: PyValue,
             filename_pattern: PyStr<'_>,
             #[default(OptionalArg::Omitted)] lineno: OptValueRef<'_>,
             #[default(false.into())] all_frames: PyBool,
             #[default(OptionalArg::Omitted)] domain: OptValueRef<'_>,
         ) -> Result<Value> {
+            let inc_bool = _interp.truthy_value(&inclusive.0)?;
             let lineno_opt = match lineno.as_value() {
                 None => None,
                 Some(v) if v.is_none() => None,
@@ -1308,10 +1444,26 @@ pyrust_module! {
             };
             let pat = filename_pattern.0.into_owned();
             let norm = normalize_path(&pat);
+            _interp.assign_attr(self_val.0.clone(), "inclusive", inclusive.0)?;
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "lineno",
+                lineno_opt.map(Value::int).unwrap_or_else(Value::none),
+            )?;
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "all_frames",
+                Value::bool_(all_frames.0),
+            )?;
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "domain",
+                domain_opt.map(Value::int).unwrap_or_else(Value::none),
+            )?;
             set_state(
                 self_val.0,
                 FilterState {
-                    inclusive: inclusive.0,
+                    inclusive: inc_bool,
                     domain: domain_opt,
                     filename_pattern: Some(pat),
                     norm_pattern: Some(norm),
@@ -1324,20 +1476,7 @@ pyrust_module! {
 
         #[getter]
         fn filename_pattern(#[state] st: &FilterState) -> Result<Value> {
-            Ok(Value::string(st.filename_pattern.as_deref().unwrap_or("")))
-        }
-
-        #[getter]
-        fn lineno(#[state] st: &FilterState) -> Result<Value> {
-            Ok(match st.lineno {
-                Some(n) => Value::int(n),
-                None => Value::none(),
-            })
-        }
-
-        #[getter]
-        fn all_frames(#[state] st: &FilterState) -> Result<Value> {
-            Ok(Value::bool_(st.all_frames))
+            Ok(Value::string(st.norm_pattern.as_deref().unwrap_or("")))
         }
 
         fn _match_frame_impl(
@@ -1350,28 +1489,40 @@ pyrust_module! {
         }
 
         fn _match_frame(
-            #[state] st: &FilterState,
+            #[positional_only] self_val: PyValueRef<'_>,
             filename: PyStr<'_>,
             lineno: PyIndex,
         ) -> Result<Value> {
+            let st = with_state(self_val.0, |s| Ok(s.clone()))?;
+            let inc = filter_inclusive(_interp, self_val.0, st.inclusive)?;
             let l = lineno.expect_i64("_match_frame", "lineno")?;
             Ok(Value::bool_(
-                filter_matches_frame_impl(st, &filename.0, l) ^ (!st.inclusive),
+                filter_matches_frame_impl(&st, &filename.0, l) ^ (!inc),
             ))
         }
 
-        fn _match_traceback(#[state] st: &FilterState, traceback: PyValue) -> Result<Value> {
+        fn _match_traceback(
+            #[positional_only] self_val: PyValueRef<'_>,
+            traceback: PyValue,
+        ) -> Result<Value> {
+            let mut st = with_state(self_val.0, |s| Ok(s.clone()))?;
+            st.inclusive = filter_inclusive(_interp, self_val.0, st.inclusive)?;
             let items = _interp.collect_iterable(&traceback.0)?;
             let mut frames = Vec::with_capacity(items.len());
             for item in &items {
                 frames.push(extract_frame_pair(_interp, item)?);
             }
-            Ok(Value::bool_(filter_matches_traceback(st, &frames)))
+            Ok(Value::bool_(filter_matches_traceback(&st, &frames)))
         }
 
-        fn _match(#[state] st: &FilterState, trace: PyValue) -> Result<Value> {
+        fn _match(
+            #[positional_only] self_val: PyValueRef<'_>,
+            trace: PyValue,
+        ) -> Result<Value> {
+            let st = with_state(self_val.0, |s| Ok(s.clone()))?;
+            let inc = filter_inclusive(_interp, self_val.0, st.inclusive)?;
             let tr = extract_raw_trace(_interp, &trace.0)?;
-            Ok(Value::bool_(filter_matches_trace(st, &tr)))
+            Ok(Value::bool_(filter_matches_trace_with_inclusive(&st, inc, &tr)))
         }
     }
 
@@ -1458,49 +1609,78 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             filters: PyValue,
         ) -> Result<Value> {
-            if !matches!(
-                filters.0.kind(),
-                ValueKind::List(_) | ValueKind::Tuple(_)
-            ) {
-                return Err(PyError::named(
+            let filter_vals = _interp.collect_iterable(&filters.0).map_err(|_| {
+                PyError::named(
                     "TypeError",
                     format!(
                         "filters must be a list of filters, not {}",
                         value_type_name_str(&filters.0)
                     ),
-                ));
+                )
+            })?;
+            enum CompiledFilter {
+                Native(FilterState),
+                Custom(Value),
             }
-            let filter_vals = _interp.collect_iterable(&filters.0)?;
-            let mut inc = Vec::new();
-            let mut exc = Vec::new();
+            let mut inc: Vec<CompiledFilter> = Vec::new();
+            let mut exc: Vec<CompiledFilter> = Vec::new();
             for fv in &filter_vals {
-                if !crate::builtin_modules::macros::native_state::has_native_state::<FilterState>(fv) {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "filter must be a DomainFilter or Filter, not {}",
-                            value_type_name_str(fv)
-                        ),
-                    ));
-                }
-                let fs = crate::builtin_modules::macros::native_state::with_native_state::<FilterState, _>(
-                    fv,
-                    "Filter",
-                    |s| Ok(s.clone()),
-                )?;
-                if fs.inclusive {
-                    inc.push(fs);
+                let inc_val = _interp.get_attr(fv, "inclusive")?;
+                let is_inc = _interp.truthy_value(&inc_val)?;
+                let compiled = if crate::builtin_modules::macros::native_state::has_native_state::<
+                    FilterState,
+                >(fv)
+                {
+                    let mut fs =
+                        crate::builtin_modules::macros::native_state::with_native_state::<
+                            FilterState,
+                            _,
+                        >(fv, "Filter", |s| Ok(s.clone()))?;
+                    fs.inclusive = is_inc;
+                    CompiledFilter::Native(fs)
                 } else {
-                    exc.push(fs);
+                    CompiledFilter::Custom(fv.clone())
+                };
+                if is_inc {
+                    inc.push(compiled);
+                } else {
+                    exc.push(compiled);
                 }
             }
             let (traces, limit) =
                 with_state(self_val.0, |st| Ok((st.traces.clone(), st.traceback_limit)))?;
+            let eval_filter =
+                |interp: &mut Interpreter, cf: &CompiledFilter, tr: &TraceState| -> Result<bool> {
+                    match cf {
+                        CompiledFilter::Native(fs) => Ok(filter_matches_trace(fs, tr)),
+                        CompiledFilter::Custom(obj) => {
+                            let match_fn = interp.get_attr(obj, "_match")?;
+                            let raw = trace_to_raw_tuple(tr);
+                            let res = call_pos(interp, match_fn, &[raw])?;
+                            interp.truthy_value(&res)
+                        }
+                    }
+                };
             let mut kept = Vec::new();
             for tr in traces {
-                let included = inc.is_empty() || inc.iter().any(|f| filter_matches_trace(f, &tr));
-                let excluded = exc.iter().any(|f| !filter_matches_trace(f, &tr));
-                if included && !excluded {
+                let mut included = inc.is_empty();
+                for f in &inc {
+                    if eval_filter(_interp, f, &tr)? {
+                        included = true;
+                        break;
+                    }
+                }
+                if !included {
+                    continue;
+                }
+                let mut excluded = false;
+                for f in &exc {
+                    if !eval_filter(_interp, f, &tr)? {
+                        excluded = true;
+                        break;
+                    }
+                }
+                if !excluded {
                     kept.push(trace_to_raw_tuple(&tr));
                 }
             }

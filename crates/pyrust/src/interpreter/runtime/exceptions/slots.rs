@@ -115,9 +115,15 @@ pub(super) fn finalize_blocking_io_constructor(
             .insert_slot("args", Value::tuple(args.to_vec()));
         instance.attrs.insert_slot("filename", Value::none());
         instance.attrs.insert_slot("filename2", Value::none());
-        instance
-            .attrs
-            .insert_slot("characters_written", characters_written);
+        // CPython stores `Py_ssize_t written = -1` as the unset sentinel for
+        // `OSError.characters_written`, so passing `-1` leaves the attribute unset.
+        if matches!(characters_written.kind(), ValueKind::Int(-1)) {
+            instance.attrs.shift_remove_slot("characters_written");
+        } else {
+            instance
+                .attrs
+                .insert_slot("characters_written", characters_written);
+        }
     } else if args[2].is_none() {
         // `filename=None` is the one inherited-filename case for which CPython
         // keeps the complete constructor tuple and ignores a fifth filename2.

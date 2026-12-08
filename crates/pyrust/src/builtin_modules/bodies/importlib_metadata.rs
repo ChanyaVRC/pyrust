@@ -597,6 +597,33 @@ pub(crate) fn post_load_init(
             .insert_attr("MetaPathFinder".to_string(), mpf.clone());
     }
 
+    // Attach CPython 3.12 class attributes `EntryPoint.dist = None` and
+    // `EntryPoint.pattern = re.compile(...)`.
+    let ep_opt = module.borrow().attrs.get("EntryPoint").cloned();
+    if let Some(ep_cls) = ep_opt
+        && let ValueKind::PyClass(ep_rc) = ep_cls.kind()
+    {
+        ep_rc
+            .borrow_mut()
+            .attrs
+            .insert("dist".to_string(), Value::none());
+        if let Ok(re_mod) = interp.load_module("re")
+            && let Ok(compile_fn) = interp.get_attr(&re_mod, "compile")
+            && let Ok(pattern) = call_pos(
+                interp,
+                compile_fn,
+                &[Value::string(
+                    r"(?P<module>[\w.]+)\s*(:\s*(?P<attr>[\w.]+)\s*)?((?P<extras>\[.*\])\s*)?$",
+                )],
+            )
+        {
+            ep_rc
+                .borrow_mut()
+                .attrs
+                .insert("pattern".to_string(), pattern);
+        }
+    }
+
     // Remove private helper bindings from the public module dict.
     {
         let mut m = module.borrow_mut();
@@ -844,8 +871,12 @@ pyrust_module! {
             _interp.assign_attr(self_val.0.clone(), "name", Value::string(name.0))?;
             _interp.assign_attr(self_val.0.clone(), "value", Value::string(value.0))?;
             _interp.assign_attr(self_val.0.clone(), "group", Value::string(group.0))?;
-            _interp.assign_attr(self_val.0.clone(), "dist", Value::none())?;
             Ok(Value::none())
+        }
+
+        fn _for(#[positional_only] self_val: PyValueRef<'_>, dist: PyValue) -> Result<Value> {
+            _interp.assign_attr(self_val.0.clone(), "dist", dist.0)?;
+            Ok(self_val.0.clone())
         }
 
         #[getter]
