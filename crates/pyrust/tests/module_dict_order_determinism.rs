@@ -542,11 +542,17 @@ fn star_import_binding_order_is_identical_across_processes() {
 const WINDOWS_PROBE: &str = r#"
 import asyncio.windows_events
 import asyncio.windows_utils
+import msilib.schema
+import msilib.sequence
+import msilib.text
 import multiprocessing.popen_spawn_win32
-for name in ["_overlapped", "_winapi", "msvcrt", "nt", "winreg", "winsound"]:
+for name in ["_msi", "_overlapped", "_winapi", "msilib", "msvcrt", "nt", "winreg", "winsound"]:
     print(name, list(vars(__import__(name))))
 print("asyncio.windows_events", list(vars(asyncio.windows_events)))
 print("asyncio.windows_utils", list(vars(asyncio.windows_utils)))
+print("msilib.schema", list(vars(msilib.schema)))
+print("msilib.sequence", list(vars(msilib.sequence)))
+print("msilib.text", list(vars(msilib.text)))
 print("multiprocessing.popen_spawn_win32", list(vars(multiprocessing.popen_spawn_win32)))
 "#;
 
