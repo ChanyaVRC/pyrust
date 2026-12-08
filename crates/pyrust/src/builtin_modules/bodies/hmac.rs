@@ -577,11 +577,9 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     let ValueKind::PyClass(class_rc) = class.kind() else {
         return;
     };
-    class_rc.borrow_mut().slots = Some(
-        ["block_size", "digest_size"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+    crate::builtin_modules::macros::install_class_slots(
+        class_rc,
+        &["_hmac", "_inner", "_outer", "block_size", "digest_size"],
     );
     // A `@property` bound in a class body knows its name.
     let name_prop = class_rc.borrow().attrs.get("name").cloned();

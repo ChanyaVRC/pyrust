@@ -1819,3 +1819,499 @@ fn print_cli_usage(interp: &mut Interpreter, argv0: &str) -> Result<()> {
     );
     py_print(interp, &[Value::string(msg)])
 }
+
+const PYDOC_FALLBACK_CSS: &str = "body { background-color: #f0f0f8; font-family: sans-serif; }\n";
+
+fn html_format_multicolumn(
+    interp: &mut Interpreter,
+    items: &[String],
+    href_prefix: &str,
+    href_suffix: &str,
+) -> String {
+    let cols = 4usize;
+    let rows = items.len().div_ceil(cols);
+    let mut out = String::from("<table class=\"multicolumn\"><tr>");
+    for col in 0..cols {
+        out.push_str("<td class=\"multicolumn\">");
+        for row in 0..rows {
+            let idx = cols * row + col;
+            if idx < items.len() {
+                let name = &items[idx];
+                let esc = html_escape_rs(name);
+                let _ = interp;
+                out.push_str(&format!(
+                    "<a href=\"{href_prefix}{esc}{href_suffix}\">{esc}</a><br>\n"
+                ));
+            }
+        }
+        out.push_str("</td>");
+    }
+    out.push_str("</tr></table>");
+    out
+}
+
+fn html_index_page(interp: &mut Interpreter, html_obj: &Value) -> Result<(String, String)> {
+    let heading_v = call_method(
+        interp,
+        html_obj,
+        "heading",
+        &[Value::string(
+            "<strong class=\"title\">Index of Modules</strong>",
+        )],
+    )?;
+    let mut contents = py_str(interp, &heading_v)?;
+    let sys_mod = interp.load_module("sys")?;
+    let builtins_val = interp.get_attr(&sys_mod, "builtin_module_names")?;
+    let mut names: Vec<String> = interp
+        .collect_iterable(&builtins_val)?
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .filter(|n| n != "__main__")
+        .collect();
+    names.sort();
+    let grid = html_format_multicolumn(interp, &names, "", ".html");
+    let sec = call_method(
+        interp,
+        html_obj,
+        "bigsection",
+        &[
+            Value::string("Built-in Modules"),
+            Value::string("index"),
+            Value::string(grid),
+        ],
+    )?;
+    contents.push_str(&py_str(interp, &sec)?);
+    Ok(("Index of Modules".to_string(), contents))
+}
+
+fn html_topics_page(interp: &mut Interpreter, html_obj: &Value) -> Result<(String, String)> {
+    let heading_v = call_method(
+        interp,
+        html_obj,
+        "heading",
+        &[Value::string("<strong class=\"title\">INDEX</strong>")],
+    )?;
+    let helper_cls = pydoc_attr(interp, "Helper")?;
+    let topics_dict = interp.get_attr(&helper_cls, "topics")?;
+    let keys_v = call_method(interp, &topics_dict, "keys", &[])?;
+    let mut names: Vec<String> = interp
+        .collect_iterable(&keys_v)?
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    let grid = html_format_multicolumn(interp, &names, "topic?key=", "");
+    let sec = call_method(
+        interp,
+        html_obj,
+        "bigsection",
+        &[
+            Value::string("Topics"),
+            Value::string("index"),
+            Value::string(grid),
+        ],
+    )?;
+    Ok((
+        "Topics".to_string(),
+        format!("{}{}", py_str(interp, &heading_v)?, py_str(interp, &sec)?),
+    ))
+}
+
+fn html_keywords_page(interp: &mut Interpreter, html_obj: &Value) -> Result<(String, String)> {
+    let heading_v = call_method(
+        interp,
+        html_obj,
+        "heading",
+        &[Value::string("<strong class=\"title\">INDEX</strong>")],
+    )?;
+    let helper_cls = pydoc_attr(interp, "Helper")?;
+    let kw_dict = interp.get_attr(&helper_cls, "keywords")?;
+    let keys_v = call_method(interp, &kw_dict, "keys", &[])?;
+    let mut names: Vec<String> = interp
+        .collect_iterable(&keys_v)?
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    let grid = html_format_multicolumn(interp, &names, "topic?key=", "");
+    let sec = call_method(
+        interp,
+        html_obj,
+        "bigsection",
+        &[
+            Value::string("Keywords"),
+            Value::string("index"),
+            Value::string(grid),
+        ],
+    )?;
+    Ok((
+        "Keywords".to_string(),
+        format!("{}{}", py_str(interp, &heading_v)?, py_str(interp, &sec)?),
+    ))
+}
+
+fn html_topic_page(
+    interp: &mut Interpreter,
+    html_obj: &Value,
+    topic: &str,
+) -> Result<(String, String)> {
+    let io_mod = interp.load_module("io")?;
+    let sio_cls = interp.get_attr(&io_mod, "StringIO")?;
+    let buf = call_pos(interp, sio_cls, &[])?;
+    let helper_cls = pydoc_attr(interp, "Helper")?;
+    let htmlhelp = call_pos(interp, helper_cls, &[buf.clone(), buf])?;
+    let pair = call_method(interp, &htmlhelp, "_gettopic", &[Value::string(topic)])?;
+    let parts = interp.collect_iterable(&pair)?;
+    let contents_raw = parts
+        .first()
+        .map(|v| py_str(interp, v))
+        .transpose()?
+        .unwrap_or_default();
+    let xrefs_raw = parts
+        .get(1)
+        .map(|v| py_str(interp, v))
+        .transpose()?
+        .unwrap_or_default();
+    let kw_dict = interp.get_attr(&htmlhelp, "keywords")?;
+    let is_kw = kw_dict
+        .as_dict()
+        .is_some_and(|d| d.contains_key(&PyKey::str_from(topic)));
+    let title = if is_kw { "KEYWORD" } else { "TOPIC" };
+    let heading_v = call_method(
+        interp,
+        html_obj,
+        "heading",
+        &[Value::string(format!(
+            "<strong class=\"title\">{title}</strong>"
+        ))],
+    )?;
+    let marked = call_method(interp, html_obj, "markup", &[Value::string(contents_raw)])?;
+    let pre = format!("<pre>{}</pre>", py_str(interp, &marked)?);
+    let body_sec = call_method(
+        interp,
+        html_obj,
+        "bigsection",
+        &[
+            Value::string(topic),
+            Value::string("index"),
+            Value::string(pre),
+        ],
+    )?;
+    let mut xrefs_html = String::new();
+    if !xrefs_raw.trim().is_empty() {
+        let mut xrefs: Vec<String> = xrefs_raw.split_whitespace().map(str::to_owned).collect();
+        xrefs.sort();
+        let grid = html_format_multicolumn(interp, &xrefs, "topic?key=", "");
+        let xr_sec = call_method(
+            interp,
+            html_obj,
+            "section",
+            &[
+                Value::string("Related help topics: "),
+                Value::string("index"),
+                Value::string(grid),
+            ],
+        )?;
+        xrefs_html = py_str(interp, &xr_sec)?;
+    }
+    Ok((
+        format!("{title} {topic}"),
+        format!(
+            "{}{}{xrefs_html}",
+            py_str(interp, &heading_v)?,
+            py_str(interp, &body_sec)?
+        ),
+    ))
+}
+
+fn html_getobj_page(
+    interp: &mut Interpreter,
+    html_obj: &Value,
+    url: &str,
+) -> Result<(String, String)> {
+    let obj = locate_impl(interp, url, true)?;
+    if obj.is_none() && url != "None" {
+        return Err(PyError::named("ValueError", "could not find object"));
+    }
+    let title = describe_impl(interp, &obj)?;
+    let doc_v = call_method(interp, html_obj, "document", &[obj, Value::string(url)])?;
+    Ok((title, py_str(interp, &doc_v)?))
+}
+
+fn html_error_page(
+    interp: &mut Interpreter,
+    html_obj: &Value,
+    url: &str,
+    err: PyError,
+) -> Result<(String, String)> {
+    let heading_v = call_method(
+        interp,
+        html_obj,
+        "heading",
+        &[Value::string("<strong class=\"title\">Error</strong>")],
+    )?;
+    let exc_val = interp.materialize_pyerror(err)?;
+    let exc_cls = value_class(&exc_val);
+    let lines = if let Ok(tb_mod) = interp.load_module("traceback")
+        && let Ok(fmt_fn) = interp.get_attr(&tb_mod, "format_exception_only")
+        && let Ok(list_v) = call_pos(interp, fmt_fn, &[exc_cls, exc_val.clone()])
+        && let Ok(items) = interp.collect_iterable(&list_v)
+    {
+        items
+            .iter()
+            .filter_map(|v| py_str(interp, v).ok())
+            .map(|s| html_escape_rs(&s))
+            .collect::<Vec<_>>()
+            .join("<br>")
+    } else {
+        html_escape_rs(&py_str(interp, &exc_val).unwrap_or_default())
+    };
+    let sec = call_method(
+        interp,
+        html_obj,
+        "bigsection",
+        &[
+            Value::string(url),
+            Value::string("error"),
+            Value::string(lines),
+        ],
+    )?;
+    Ok((
+        format!("Error - {url}"),
+        format!("{}{}", py_str(interp, &heading_v)?, py_str(interp, &sec)?),
+    ))
+}
+
+fn url_handler_impl(interp: &mut Interpreter, url: &str, content_type: &str) -> Result<Value> {
+    let clean_url = url.strip_prefix('/').unwrap_or(url);
+    if content_type == "text/css" {
+        return Ok(Value::string(PYDOC_FALLBACK_CSS));
+    }
+    if content_type != "text/html" {
+        let ct_repr = py_repr(interp, &Value::string(content_type))?;
+        return Err(PyError::named(
+            "TypeError",
+            format!("unknown content type {ct_repr} for url {clean_url}"),
+        ));
+    }
+    let html_obj = pydoc_attr(interp, "html")?;
+    let complete_url = clean_url;
+    let route = clean_url.strip_suffix(".html").unwrap_or(clean_url);
+    let page_res: Result<(String, String)> = (|| {
+        if route.is_empty() || route == "index" {
+            html_index_page(interp, &html_obj)
+        } else if route == "topics" {
+            html_topics_page(interp, &html_obj)
+        } else if route == "keywords" {
+            html_keywords_page(interp, &html_obj)
+        } else if let Some((op, target)) = route.split_once('=') {
+            match op {
+                "search?key" => {
+                    let heading_v = call_method(
+                        interp,
+                        &html_obj,
+                        "heading",
+                        &[Value::string(
+                            "<strong class=\"title\">Search Results</strong>",
+                        )],
+                    )?;
+                    let sec = call_method(
+                        interp,
+                        &html_obj,
+                        "bigsection",
+                        &[
+                            Value::string(format!("key = {target}")),
+                            Value::string("index"),
+                            Value::string(""),
+                        ],
+                    )?;
+                    Ok((
+                        "Search Results".to_string(),
+                        format!("{}{}", py_str(interp, &heading_v)?, py_str(interp, &sec)?),
+                    ))
+                }
+                "topic?key" => match html_topic_page(interp, &html_obj, target) {
+                    Ok(v) => Ok(v),
+                    Err(ref e) if is_exc_err(interp, e, "ValueError") => {
+                        html_getobj_page(interp, &html_obj, target)
+                    }
+                    Err(e) => Err(e),
+                },
+                "get?key" => {
+                    if target.is_empty() || target == "index" {
+                        html_index_page(interp, &html_obj)
+                    } else {
+                        match html_getobj_page(interp, &html_obj, target) {
+                            Ok(v) => Ok(v),
+                            Err(ref e) if is_exc_err(interp, e, "ValueError") => {
+                                html_topic_page(interp, &html_obj, target)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                _ => Err(PyError::named("ValueError", "bad pydoc url")),
+            }
+        } else {
+            html_getobj_page(interp, &html_obj, route)
+        }
+    })();
+
+    let (title, content) = match page_res {
+        Ok(pair) => pair,
+        Err(err) if is_exc_err(interp, &err, "Exception") => {
+            html_error_page(interp, &html_obj, complete_url, err)?
+        }
+        Err(err) => return Err(err),
+    };
+    call_method(
+        interp,
+        &html_obj,
+        "page",
+        &[Value::string(title), Value::string(content)],
+    )
+}
+
+fn ensure_server_classes_linked(interp: &mut Interpreter) -> Result<PydocServerClasses> {
+    let classes = PYDOC_SERVER_CLASSES
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| PyError::runtime("pydoc server classes not initialized".to_string()))?;
+    let http_server = interp.load_module("http.server")?;
+    let base_handler = interp.get_attr(&http_server, "BaseHTTPRequestHandler")?;
+    let base_server = interp.get_attr(&http_server, "HTTPServer")?;
+    let threading_mod = interp.load_module("threading")?;
+    let thread_cls = interp.get_attr(&threading_mod, "Thread")?;
+
+    if classes.doc_handler.borrow().base.is_none()
+        && let ValueKind::PyClass(bh) = base_handler.kind()
+    {
+        crate::builtin_modules::macros::link_class_bases(&classes.doc_handler, vec![Rc::clone(bh)]);
+    }
+    if classes.doc_server.borrow().base.is_none()
+        && let ValueKind::PyClass(bs) = base_server.kind()
+    {
+        crate::builtin_modules::macros::link_class_bases(&classes.doc_server, vec![Rc::clone(bs)]);
+    }
+    if classes.server_thread.borrow().base.is_none()
+        && let ValueKind::PyClass(tc) = thread_cls.kind()
+    {
+        crate::builtin_modules::macros::link_class_bases(
+            &classes.server_thread,
+            vec![Rc::clone(tc)],
+        );
+    }
+    Ok(classes)
+}
+
+fn start_server_impl(
+    interp: &mut Interpreter,
+    urlhandler: Value,
+    hostname: &str,
+    port: Value,
+) -> Result<Value> {
+    let classes = ensure_server_classes_linked(interp)?;
+    let thread = call_pos(
+        interp,
+        Value::py_class(classes.server_thread),
+        &[urlhandler, Value::string(hostname), port],
+    )?;
+    call_method(interp, &thread, "start", &[])?;
+    let time_mod = interp.load_module("time")?;
+    let sleep_fn = interp.get_attr(&time_mod, "sleep")?;
+    loop {
+        let err = interp.get_attr(&thread, "error")?;
+        let serving = interp.get_attr(&thread, "serving")?;
+        if interp.truthy_value(&err)? || interp.truthy_value(&serving)? {
+            break;
+        }
+        if let Ok(alive) = call_method(interp, &thread, "is_alive", &[])
+            && !interp.truthy_value(&alive)?
+        {
+            break;
+        }
+        call_pos(interp, sleep_fn.clone(), &[Value::float(0.01)])?;
+    }
+    Ok(thread)
+}
+
+fn browse_impl(
+    interp: &mut Interpreter,
+    port: Value,
+    open_browser: bool,
+    hostname: &str,
+) -> Result<()> {
+    let webbrowser = interp.load_module("webbrowser")?;
+    let start_fn = pydoc_attr(interp, "_start_server")?;
+    let url_handler = pydoc_attr(interp, "_url_handler")?;
+    let serverthread = call_pos(
+        interp,
+        start_fn,
+        &[url_handler, Value::string(hostname), port],
+    )?;
+    let error = interp.get_attr(&serverthread, "error")?;
+    if interp.truthy_value(&error)? {
+        py_print(interp, &[error])?;
+        return Ok(());
+    }
+    let serving = interp.get_attr(&serverthread, "serving")?;
+    if !interp.truthy_value(&serving)? {
+        return Ok(());
+    }
+    let server_help_msg = "Server commands: [b]rowser, [q]uit";
+    if open_browser {
+        let url = interp.get_attr(&serverthread, "url")?;
+        let open_fn = interp.get_attr(&webbrowser, "open")?;
+        call_pos(interp, open_fn, &[url])?;
+    }
+    let loop_res: Result<()> = (|| {
+        let url = interp.get_attr(&serverthread, "url")?;
+        py_print(interp, &[Value::string("Server ready at"), url])?;
+        py_print(interp, &[Value::string(server_help_msg)])?;
+        loop {
+            let still_serving = interp.get_attr(&serverthread, "serving")?;
+            if !interp.truthy_value(&still_serving)? {
+                break;
+            }
+            let builtins = interp.load_module("builtins")?;
+            let input_fn = interp.get_attr(&builtins, "input")?;
+            let raw_cmd = match call_pos(interp, input_fn, &[Value::string("server> ")]) {
+                Ok(v) => v,
+                Err(ref err)
+                    if is_exc_err(interp, err, "KeyboardInterrupt")
+                        || is_exc_err(interp, err, "EOFError") =>
+                {
+                    py_print(interp, &[])?;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let cmd = py_str(interp, &raw_cmd)?.to_lowercase();
+            if cmd == "q" {
+                break;
+            } else if cmd == "b" {
+                let url = interp.get_attr(&serverthread, "url")?;
+                let open_fn = interp.get_attr(&webbrowser, "open")?;
+                call_pos(interp, open_fn, &[url])?;
+            } else {
+                py_print(interp, &[Value::string(server_help_msg)])?;
+            }
+        }
+        Ok(())
+    })();
+
+    let still_serving = interp
+        .get_attr(&serverthread, "serving")
+        .ok()
+        .and_then(|v| interp.truthy_value(&v).ok())
+        .unwrap_or(false);
+    if still_serving {
+        let stop_res = call_method(interp, &serverthread, "stop", &[]);
+        let print_res = py_print(interp, &[Value::string("Server stopped")]);
+        loop_res?;
+        stop_res?;
+        print_res?;
+    } else {
+        loop_res?;
+    }
+    Ok(())
+}

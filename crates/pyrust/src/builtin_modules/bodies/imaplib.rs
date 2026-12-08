@@ -21,6 +21,7 @@ use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
 const IMAP4_PORT_VAL: i64 = 143;
 const IMAP4_SSL_PORT_VAL: i64 = 993;
 const MAXLINE_VAL: i64 = 1_000_000;
+const DEFAULT_BUFFER_SIZE_VAL: i64 = 8192;
 const CRLF_BYTES: &[u8] = b"\r\n";
 
 const MONTHS: [&str; 13] = [
@@ -804,6 +805,7 @@ pyrust_module! {
             Value::string("IMAP4"),
         ]),
         "_MAXLINE" => Value::int(MAXLINE_VAL),
+        "DEFAULT_BUFFER_SIZE" => Value::int(DEFAULT_BUFFER_SIZE_VAL),
         "HAVE_SSL" => Value::bool_(true),
     }
 
@@ -2224,7 +2226,17 @@ pyrust_module! {
             }
 
             data.extend_from_slice(CRLF_BYTES);
-            if let Err(err) = call_method(_interp, self_val.0, "send", &[Value::bytes(data)]) {
+            let data_val = Value::bytes(data);
+            let debug = get_int_attr(_interp, self_val.0, "debug", 0).unwrap_or(0);
+            if let Ok(repr_data) = render_value_repr(_interp, &data_val) {
+                let entry = Value::string(format!("> {repr_data}"));
+                if debug >= 4 {
+                    let _ = call_method(_interp, self_val.0, "_mesg", &[entry]);
+                } else {
+                    let _ = call_method(_interp, self_val.0, "_log", &[entry]);
+                }
+            }
+            if let Err(err) = call_method(_interp, self_val.0, "send", &[data_val]) {
                 if is_os_error(_interp, &err) {
                     return Err(raise_self_exc(
                         _interp,
@@ -2578,7 +2590,17 @@ pyrust_module! {
                     Value::string(format!("socket error: unterminated line: {r}")),
                 ));
             }
-            Ok(Value::bytes(line[..line.len() - 2].to_vec()))
+            let trimmed = Value::bytes(line[..line.len() - 2].to_vec());
+            let debug = get_int_attr(_interp, self_val.0, "debug", 0).unwrap_or(0);
+            if let Ok(repr_line) = render_value_repr(_interp, &trimmed) {
+                let entry = Value::string(format!("< {repr_line}"));
+                if debug >= 4 {
+                    let _ = call_method(_interp, self_val.0, "_mesg", &[entry]);
+                } else {
+                    let _ = call_method(_interp, self_val.0, "_log", &[entry]);
+                }
+            }
+            Ok(trimmed)
         }
 
         fn _new_tag(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -2636,6 +2658,119 @@ pyrust_module! {
             }
             let data = call_method(_interp, &ur, "pop", &[Value::string(&*name.0)])?;
             Ok(Value::tuple(vec![typ.0, data]))
+        }
+
+        fn _mesg(
+            #[positional_only] _self: PyValueRef<'_>,
+            s: PyValue,
+            #[default(OptionalArg::Omitted)] secs: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let time_mod = _interp.load_module("time")?;
+            let secs_val = match secs.as_value() {
+                Some(v) if !v.is_none() => v.clone(),
+                _ => call_method(_interp, &time_mod, "time", &[])?,
+            };
+            let secs_f = match secs_val.kind() {
+                ValueKind::Float(f) => f,
+                ValueKind::Int(n) => n as f64,
+                _ => {
+                    let fv = call_pos(
+                        _interp,
+                        Value::builtin_function("float"),
+                        std::slice::from_ref(&secs_val),
+                    )?;
+                    fv.as_float().unwrap_or(0.0)
+                }
+            };
+            let local = call_method(_interp, &time_mod, "localtime", &[secs_val])?;
+            let tm_val = call_method(
+                _interp,
+                &time_mod,
+                "strftime",
+                &[Value::string("%M:%S"), local],
+            )?;
+            let tm = value_to_str(_interp, &tm_val)?;
+            let centis = ((secs_f * 100.0).rem_euclid(100.0)) as i64;
+            let s_str = value_to_str(_interp, &s.0)?;
+            let line = format!("  {tm}.{centis:02} {s_str}\n");
+            let sys_mod = _interp.load_module("sys")?;
+            let stderr = _interp.get_attr(&sys_mod, "stderr")?;
+            call_method(_interp, &stderr, "write", &[Value::string(line)])?;
+            if let Ok(flush) = _interp.get_attr(&stderr, "flush") {
+                let _ = call_pos(_interp, flush, &[]);
+            }
+            Ok(Value::none())
+        }
+
+        fn _dump_ur(
+            #[positional_only] self_val: PyValueRef<'_>,
+            untagged_resp_dict: PyValue,
+        ) -> Result<Value> {
+            if !_interp.truthy_value(&untagged_resp_dict.0)? {
+                return Ok(Value::none());
+            }
+            let items_view = call_method(_interp, &untagged_resp_dict.0, "items", &[])?;
+            let pairs = _interp.collect_iterable(&items_view)?;
+            let mut parts = Vec::with_capacity(pairs.len());
+            for pair in pairs {
+                let elems = _interp.collect_iterable(&pair)?;
+                if elems.len() == 2 {
+                    let k = value_to_str(_interp, &elems[0])?;
+                    let v = render_value_repr(_interp, &elems[1])?;
+                    parts.push(format!("{k}: {v}"));
+                }
+            }
+            let msg = format!("untagged responses dump:{}", parts.join("\n\t\t"));
+            call_method(_interp, self_val.0, "_mesg", &[Value::string(msg)])?;
+            Ok(Value::none())
+        }
+
+        fn _log(#[positional_only] self_val: PyValueRef<'_>, line: PyValue) -> Result<Value> {
+            let time_mod = _interp.load_module("time")?;
+            let now = call_method(_interp, &time_mod, "time", &[])?;
+            let cmd_log = _interp.get_attr(self_val.0, "_cmd_log")?;
+            let idx = get_int_attr(_interp, self_val.0, "_cmd_log_idx", 0)?;
+            let log_len = get_int_attr(_interp, self_val.0, "_cmd_log_len", 10)?;
+            let entry = Value::tuple(vec![line.0, now]);
+            call_method(_interp, &cmd_log, "__setitem__", &[Value::int(idx), entry])?;
+            let next_idx = if idx + 1 >= log_len { 0 } else { idx + 1 };
+            _interp.assign_attr(self_val.0.clone(), "_cmd_log_idx", Value::int(next_idx))?;
+            Ok(Value::none())
+        }
+
+        fn print_log(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let cmd_log = _interp.get_attr(self_val.0, "_cmd_log")?;
+            let log_count = call_pos(
+                _interp,
+                Value::builtin_function("len"),
+                std::slice::from_ref(&cmd_log),
+            )?
+            .as_int()
+            .unwrap_or(0);
+            call_method(
+                _interp,
+                self_val.0,
+                "_mesg",
+                &[Value::string(format!(
+                    "last {log_count} IMAP4 interactions:"
+                ))],
+            )?;
+            let mut i = get_int_attr(_interp, self_val.0, "_cmd_log_idx", 0)?;
+            let log_len = get_int_attr(_interp, self_val.0, "_cmd_log_len", 10)?;
+            let mut n = log_len;
+            while n > 0 {
+                if let Ok(entry) = py_getitem(_interp, &cmd_log, Value::int(i))
+                    && let Ok(args) = _interp.collect_iterable(&entry)
+                {
+                    let _ = call_method(_interp, self_val.0, "_mesg", &args);
+                }
+                i += 1;
+                if i >= log_len {
+                    i = 0;
+                }
+                n -= 1;
+            }
+            Ok(Value::none())
         }
     }
 

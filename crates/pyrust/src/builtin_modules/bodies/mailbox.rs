@@ -2300,6 +2300,33 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn next(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let iter = match _interp.get_attr(self_val.0, "_onetime_keys") {
+                Ok(it) => it,
+                Err(ref e) if e.class_name_is("AttributeError") => {
+                    let iterkeys = _interp.get_attr(self_val.0, "iterkeys")?;
+                    let it = call_pos(_interp, iterkeys, &[])?;
+                    _interp.assign_attr(self_val.0.clone(), "_onetime_keys", it.clone())?;
+                    it
+                }
+                Err(e) => return Err(e),
+            };
+            let next_fn = Value::builtin_function("next");
+            loop {
+                let key = match call_pos(_interp, next_fn.clone(), std::slice::from_ref(&iter)) {
+                    Ok(k) => k,
+                    Err(ref e) if e.class_name_is("StopIteration") => return Ok(Value::none()),
+                    Err(e) => return Err(e),
+                };
+                let getitem = _interp.get_attr(self_val.0, "__getitem__")?;
+                match call_pos(_interp, getitem, &[key]) {
+                    Ok(msg) => return Ok(msg),
+                    Err(ref e) if e.class_name_is("KeyError") => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         fn list_folders(#[state] st: &MaildirState) -> Result<Value> {
             let mut result = Vec::new();
             let entries = fs::read_dir(&st.path)

@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::_pickle::opcodes::DEFAULT_PROTOCOL;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyStr, PyValue, PyValueRef,
@@ -114,6 +115,7 @@ pyrust_module! {
             Value::string("DbfilenameShelf"),
             Value::string("open"),
         ]),
+        "DEFAULT_PROTOCOL" => Value::int(DEFAULT_PROTOCOL),
     }
 
     class _ClosedDict {
@@ -195,8 +197,13 @@ pyrust_module! {
             let proto = match protocol.as_value() {
                 Some(v) if !v.is_none() => v.clone(),
                 _ => {
-                    let pickle_mod = _interp.load_module("pickle")?;
-                    _interp.get_attr(&pickle_mod, "DEFAULT_PROTOCOL")?
+                    if let Ok(shelve_mod) = _interp.load_module("shelve")
+                        && let Ok(def_proto) = _interp.get_attr(&shelve_mod, "DEFAULT_PROTOCOL")
+                    {
+                        def_proto
+                    } else {
+                        Value::int(DEFAULT_PROTOCOL)
+                    }
                 }
             };
             _interp.assign_attr(self_val.0.clone(), "dict", dict.0)?;

@@ -14,8 +14,8 @@
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::builtin_args::{PyStr, PyValue};
-use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::interpreter::builtin_args::PyValue;
+use crate::interpreter::{ExpandedCallArg, Interpreter, render_instance_str, values_are_identical};
 use crate::value::{Value, ValueKind};
 
 fn write_and_flush(interp: &mut Interpreter, stream: &Value, text: &str) -> Result<()> {
@@ -33,7 +33,12 @@ fn write_and_flush(interp: &mut Interpreter, stream: &Value, text: &str) -> Resu
     Ok(())
 }
 
-fn is_default_stdin(stdin: &Value) -> bool {
+fn is_default_stdin(interp: &mut Interpreter, sys_mod: &Value, stdin: &Value) -> bool {
+    if let Ok(dunder_stdin) = interp.get_attr(sys_mod, "__stdin__")
+        && !values_are_identical(stdin, &dunder_stdin)
+    {
+        return false;
+    }
     matches!(
         pyrust_builtins::file::default_stdio_kind(stdin),
         Some(pyrust_builtins::file::StdioKind::Stdin)
@@ -157,18 +162,32 @@ fn emit_getpass_warning(interp: &mut Interpreter) -> Result<()> {
     Ok(())
 }
 
-fn fallback_getpass_impl(
-    interp: &mut Interpreter,
-    prompt: &str,
-    stream: &Value,
-    stdin: &Value,
-) -> Result<Value> {
-    emit_getpass_warning(interp)?;
-    write_and_flush(interp, stream, "Warning: Password input may be echoed.\n")?;
-    if !prompt.is_empty() {
-        write_and_flush(interp, stream, prompt)?;
+fn resolve_stream(interp: &mut Interpreter, sys_mod: &Value, stream: &Value) -> Result<Value> {
+    if stream.is_none() || !interp.truthy_value(stream)? {
+        interp.get_attr(sys_mod, "stderr")
+    } else {
+        Ok(stream.clone())
     }
-    let readline_fn = interp.get_attr(stdin, "readline")?;
+}
+
+fn raw_input_impl(
+    interp: &mut Interpreter,
+    prompt: &Value,
+    stream: &Value,
+    input: &Value,
+) -> Result<Value> {
+    let sys_mod = interp.load_module("sys")?;
+    let out_stream = resolve_stream(interp, &sys_mod, stream)?;
+    let in_stream = if input.is_none() || !interp.truthy_value(input)? {
+        interp.get_attr(&sys_mod, "stdin")?
+    } else {
+        input.clone()
+    };
+    let prompt_str = render_instance_str(interp, prompt)?;
+    if !prompt_str.is_empty() {
+        write_and_flush(interp, &out_stream, &prompt_str)?;
+    }
+    let readline_fn = interp.get_attr(&in_stream, "readline")?;
     let line_val = interp.call_function_expanded(readline_fn, &[])?;
     let line_str = match line_val.kind() {
         ValueKind::Str(s) => s.to_string(),
@@ -191,6 +210,63 @@ fn fallback_getpass_impl(
     Ok(Value::string(trimmed))
 }
 
+fn fallback_getpass_impl(
+    interp: &mut Interpreter,
+    prompt: &Value,
+    stream: &Value,
+) -> Result<Value> {
+    emit_getpass_warning(interp)?;
+    let sys_mod = interp.load_module("sys")?;
+    let out_stream = resolve_stream(interp, &sys_mod, stream)?;
+    write_and_flush(
+        interp,
+        &out_stream,
+        "Warning: Password input may be echoed.\n",
+    )?;
+    raw_input_impl(interp, prompt, &out_stream, &Value::none())
+}
+
+fn call_fallback_getpass(interp: &mut Interpreter, prompt: Value, stream: Value) -> Result<Value> {
+    if let Ok(getpass_mod) = interp.load_module("getpass")
+        && let Ok(fallback_fn) = interp.get_attr(&getpass_mod, "fallback_getpass")
+    {
+        return interp.call_function_expanded(
+            fallback_fn,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: prompt,
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: stream,
+                },
+            ],
+        );
+    }
+    fallback_getpass_impl(interp, &prompt, &stream)
+}
+
+/// Bind `getpass.getpass` to the platform-appropriate implementation
+/// (`win_getpass` on Windows, `unix_getpass` on Unix, `fallback_getpass`
+/// otherwise), matching CPython 3.12.3's `Lib/getpass.py`.
+pub(crate) fn prepare_module(module: &Value) {
+    let ValueKind::PyModule(mod_rc) = module.kind() else {
+        return;
+    };
+    #[cfg(windows)]
+    let target = "win_getpass";
+    #[cfg(all(unix, not(windows)))]
+    let target = "unix_getpass";
+    #[cfg(not(any(windows, unix)))]
+    let target = "fallback_getpass";
+
+    let bound = mod_rc.borrow().attrs.get(target).cloned();
+    if let Some(func) = bound {
+        mod_rc.borrow_mut().insert_attr("getpass".to_string(), func);
+    }
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -203,23 +279,68 @@ pyrust_module! {
     /// Warning raised when password input may be echoed.
     exception GetPassWarning(UserWarning);
 
-    /// Prompt for a password, with echo turned off when possible.
-    fn getpass(
-        #[default("Password: ".into())] prompt: PyStr<'_>,
-        #[default(None)] stream: Option<PyValue>,
+    /// Prompt for a password, with echo turned off, using Unix termios.
+    fn unix_getpass(
+        #[default(PyValue(Value::string("Password: ")))] prompt: PyValue,
+        #[default(PyValue(Value::none()))] stream: PyValue,
     ) -> Result<Value> {
         let sys_mod = _interp.load_module("sys")?;
         let stdin = _interp.get_attr(&sys_mod, "stdin")?;
-        let out_stream = match stream {
-            Some(v) => v.0,
-            None => _interp.get_attr(&sys_mod, "stderr")?,
-        };
-        if is_default_stdin(&stdin)
-            && let Some(pw) = try_read_tty_password(_interp, &out_stream, &prompt)?
+        #[cfg(unix)]
         {
-            return Ok(Value::string(pw));
+            let out_stream = resolve_stream(_interp, &sys_mod, &stream.0)?;
+            if is_default_stdin(_interp, &sys_mod, &stdin) {
+                let prompt_str = render_instance_str(_interp, &prompt.0)?;
+                if let Some(pw) = try_read_tty_password(_interp, &out_stream, &prompt_str)? {
+                    return Ok(Value::string(pw));
+                }
+            }
+            let passwd = call_fallback_getpass(_interp, prompt.0, stream.0)?;
+            let _ = write_and_flush(_interp, &out_stream, "\n");
+            Ok(passwd)
         }
-        fallback_getpass_impl(_interp, &prompt, &out_stream, &stdin)
+        #[cfg(not(unix))]
+        {
+            let _ = (&sys_mod, &stdin);
+            call_fallback_getpass(_interp, prompt.0, stream.0)
+        }
+    }
+
+    /// Prompt for password with echo off, using Windows console control.
+    fn win_getpass(
+        #[default(PyValue(Value::string("Password: ")))] prompt: PyValue,
+        #[default(PyValue(Value::none()))] stream: PyValue,
+    ) -> Result<Value> {
+        let sys_mod = _interp.load_module("sys")?;
+        let stdin = _interp.get_attr(&sys_mod, "stdin")?;
+        #[cfg(windows)]
+        if is_default_stdin(_interp, &sys_mod, &stdin) {
+            let out_stream = resolve_stream(_interp, &sys_mod, &stream.0)?;
+            let prompt_str = render_instance_str(_interp, &prompt.0)?;
+            if let Some(pw) = try_read_tty_password(_interp, &out_stream, &prompt_str)? {
+                return Ok(Value::string(pw));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (&sys_mod, &stdin);
+        call_fallback_getpass(_interp, prompt.0, stream.0)
+    }
+
+    /// Fallback password prompt that warns that input may be echoed.
+    fn fallback_getpass(
+        #[default(PyValue(Value::string("Password: ")))] prompt: PyValue,
+        #[default(PyValue(Value::none()))] stream: PyValue,
+    ) -> Result<Value> {
+        fallback_getpass_impl(_interp, &prompt.0, &stream.0)
+    }
+
+    /// Internal helper to read a raw line without readline history.
+    fn _raw_input(
+        #[default(PyValue(Value::string("")))] prompt: PyValue,
+        #[default(PyValue(Value::none()))] stream: PyValue,
+        #[default(PyValue(Value::none()))] input: PyValue,
+    ) -> Result<Value> {
+        raw_input_impl(_interp, &prompt.0, &stream.0, &input.0)
     }
 
     /// Return the login name of the current user.
