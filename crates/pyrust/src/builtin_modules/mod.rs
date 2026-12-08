@@ -595,6 +595,8 @@ macro_rules! pyrust_builtin_modules {
                 }
                 "_py_abc" => return _py_abc::post_load_init(interp, module),
                 "_pylong" => return _pylong::post_load_init(interp, module),
+                "cgi" => return cgi::post_load_init(interp, module),
+                "cgitb" => return cgitb::post_load_init(interp, module),
                 _ => {}
             }
             if asyncio_submodules::post_load_init(name, interp, module)? {
@@ -1617,6 +1619,9 @@ pyrust_builtin_modules! {
     // Pure-Python reference modules implemented natively in Rust (#3974).
     _py_abc,
     _pylong,
+    // PEP 594 legacy stdlib modules implemented natively in Rust (#3995).
+    cgi,
+    cgitb,
 }
 
 pub(crate) use concurrent_futures_base as bodies_helpers_cf_base;
