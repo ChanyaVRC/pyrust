@@ -3,6 +3,7 @@
 //
 // Reference: <https://docs.python.org/3/library/pydoc.html>
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -17,7 +18,7 @@ use crate::interpreter::{
     primitive_class_by_name, render_instance_str, render_value_repr, type_class_singleton,
     value_class, value_type_name_str, values_are_identical,
 };
-use crate::value::{PyDict, PyKey, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, Value, ValueKind};
 
 include!("pydoc/tables.rs");
 include!("pydoc/helpers.rs");
@@ -27,6 +28,17 @@ struct PagerWrapperState {
     kind: String,
     cmd: String,
     use_plain: bool,
+}
+
+#[derive(Clone)]
+struct PydocServerClasses {
+    doc_handler: Rc<RefCell<PyClass>>,
+    doc_server: Rc<RefCell<PyClass>>,
+    server_thread: Rc<RefCell<PyClass>>,
+}
+
+pyrust_core::gil_local! {
+    static PYDOC_SERVER_CLASSES: RefCell<Option<PydocServerClasses>> = const { RefCell::new(None) };
 }
 
 /// Wire cross-module bases (`TextRepr`/`HTMLRepr` -> `reprlib.Repr`),
@@ -182,6 +194,25 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
         && let Ok(inst) = call_pos(interp, c, &[])
     {
         mod_rc.borrow_mut().insert_attr("help".to_string(), inst);
+    }
+
+    // 7. Extract and hide internal HTTP browse-server classes (bases are linked
+    //    lazily in `_start_server` so `import pydoc` never imports `http.server`
+    //    or `threading` eagerly).
+    let doc_handler = mod_rc.borrow_mut().attrs.shift_remove("_DocHandler");
+    let doc_server = mod_rc.borrow_mut().attrs.shift_remove("_DocServer");
+    let server_thread = mod_rc.borrow_mut().attrs.shift_remove("_ServerThread");
+    if let (Some(dh), Some(ds), Some(st)) = (doc_handler, doc_server, server_thread)
+        && let (ValueKind::PyClass(dh_cls), ValueKind::PyClass(ds_cls), ValueKind::PyClass(st_cls)) =
+            (dh.kind(), ds.kind(), st.kind())
+    {
+        PYDOC_SERVER_CLASSES.with(|slot| {
+            *slot.borrow_mut() = Some(PydocServerClasses {
+                doc_handler: Rc::clone(dh_cls),
+                doc_server: Rc::clone(ds_cls),
+                server_thread: Rc::clone(st_cls),
+            });
+        });
     }
 }
 
@@ -579,6 +610,231 @@ pyrust_module! {
     fn cli() -> Result<Value> {
         cli_impl(_interp)?;
         Ok(Value::none())
+    }
+
+    fn _url_handler(
+        url: PyStr<'_>,
+        #[default("text/html".into())] content_type: PyStr<'_>,
+    ) -> Result<Value> {
+        url_handler_impl(_interp, &url, &content_type)
+    }
+
+    fn _start_server(
+        urlhandler: PyValue,
+        hostname: PyStr<'_>,
+        port: PyValue,
+    ) -> Result<Value> {
+        start_server_impl(_interp, urlhandler.0, &hostname, port.0)
+    }
+
+    fn browse(
+        #[default(PyValue(Value::int(0)))] port: PyValue,
+        #[keyword_only]
+        #[default(PyValue(Value::bool_(true)))]
+        open_browser: PyValue,
+        #[keyword_only]
+        #[default("localhost".into())]
+        hostname: PyStr<'_>,
+    ) -> Result<Value> {
+        let open_flag = _interp.truthy_value(&open_browser.0)?;
+        browse_impl(_interp, port.0, open_flag, &hostname)?;
+        Ok(Value::none())
+    }
+
+    // ── Internal HTTP browse-server classes (hidden in prepare_module) ───────
+
+    class _DocHandler {
+        fn do_GET(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let path_val = _interp.get_attr(self_val.0, "path")?;
+            let path = py_str(_interp, &path_val)?;
+            let content_type = if path.ends_with(".css") {
+                "text/css"
+            } else {
+                "text/html"
+            };
+            call_method(_interp, self_val.0, "send_response", &[Value::int(200)])?;
+            call_method(
+                _interp,
+                self_val.0,
+                "send_header",
+                &[
+                    Value::string("Content-Type"),
+                    Value::string(format!("{content_type}; charset=UTF-8")),
+                ],
+            )?;
+            call_method(_interp, self_val.0, "end_headers", &[])?;
+            let server = _interp.get_attr(self_val.0, "server")?;
+            let urlhandler = _interp.get_attr(&server, "urlhandler")?;
+            let body_val = call_pos(
+                _interp,
+                urlhandler,
+                &[Value::string(path), Value::string(content_type)],
+            )?;
+            let encoded = call_method(&mut *_interp, &body_val, "encode", &[Value::string("utf-8")])?;
+            let wfile = _interp.get_attr(self_val.0, "wfile")?;
+            call_method(_interp, &wfile, "write", &[encoded])?;
+            Ok(Value::none())
+        }
+
+        fn log_message(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+        ) -> Result<Value> {
+            Ok(Value::none())
+        }
+    }
+
+    class _DocServer {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            host: PyStr<'_>,
+            port: PyValue,
+            callback: PyValue,
+            urlhandler: PyValue,
+        ) -> Result<Value> {
+            let host_val = Value::string(&*host);
+            let address = Value::tuple(vec![host_val.clone(), port.0]);
+            _interp.assign_attr(self_val.0.clone(), "host", host_val)?;
+            _interp.assign_attr(self_val.0.clone(), "address", address.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "callback", callback.0)?;
+            _interp.assign_attr(self_val.0.clone(), "urlhandler", urlhandler.0)?;
+            _interp.assign_attr(self_val.0.clone(), "quit", Value::bool_(false))?;
+            let handler_cls = PYDOC_SERVER_CLASSES
+                .with(|slot| slot.borrow().as_ref().map(|c| Rc::clone(&c.doc_handler)))
+                .ok_or_else(|| PyError::runtime("pydoc server classes not initialized".to_string()))?;
+            let http_server = _interp.load_module("http.server")?;
+            let base_cls = _interp.get_attr(&http_server, "HTTPServer")?;
+            let base_init = _interp.get_attr(&base_cls, "__init__")?;
+            call_pos(
+                _interp,
+                base_init,
+                &[self_val.0.clone(), address, Value::py_class(handler_cls)],
+            )?;
+            Ok(Value::none())
+        }
+
+        fn server_activate(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let http_server = _interp.load_module("http.server")?;
+            let base_cls = _interp.get_attr(&http_server, "HTTPServer")?;
+            let base_act = _interp.get_attr(&base_cls, "server_activate")?;
+            call_pos(_interp, base_act, std::slice::from_ref(self_val.0))?;
+            let cb = _interp.get_attr(self_val.0, "callback")?;
+            if _interp.truthy_value(&cb)? {
+                call_pos(_interp, cb, std::slice::from_ref(self_val.0))?;
+            }
+            Ok(Value::none())
+        }
+
+        fn serve_until_quit(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let select_mod = _interp.load_module("select")?;
+            let select_fn = _interp.get_attr(&select_mod, "select")?;
+            loop {
+                let quit_val = _interp.get_attr(self_val.0, "quit")?;
+                if _interp.truthy_value(&quit_val)? {
+                    break;
+                }
+                let sock = _interp.get_attr(self_val.0, "socket")?;
+                let fd = call_method(_interp, &sock, "fileno", &[])?;
+                let res = call_pos(
+                    _interp,
+                    select_fn.clone(),
+                    &[
+                        Value::list(vec![fd]),
+                        Value::list(Vec::new()),
+                        Value::list(Vec::new()),
+                        Value::float(0.05),
+                    ],
+                )?;
+                let parts = _interp.collect_iterable(&res)?;
+                if let Some(rd) = parts.first()
+                    && _interp.truthy_value(rd)?
+                {
+                    call_method(_interp, self_val.0, "handle_request", &[])?;
+                }
+            }
+            call_method(_interp, self_val.0, "server_close", &[])?;
+            Ok(Value::none())
+        }
+    }
+
+    class _ServerThread {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            urlhandler: PyValue,
+            host: PyStr<'_>,
+            port: PyValue,
+        ) -> Result<Value> {
+            let port_int = call_pos(_interp, Value::builtin_function("int"), &[port.0])?;
+            _interp.assign_attr(self_val.0.clone(), "urlhandler", urlhandler.0)?;
+            _interp.assign_attr(self_val.0.clone(), "host", Value::string(&*host))?;
+            _interp.assign_attr(self_val.0.clone(), "port", port_int)?;
+            let threading_mod = _interp.load_module("threading")?;
+            let thread_cls = _interp.get_attr(&threading_mod, "Thread")?;
+            let thread_init = _interp.get_attr(&thread_cls, "__init__")?;
+            call_pos(_interp, thread_init, std::slice::from_ref(self_val.0))?;
+            _interp.assign_attr(self_val.0.clone(), "serving", Value::bool_(false))?;
+            _interp.assign_attr(self_val.0.clone(), "error", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "docserver", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "url", Value::none())?;
+            Ok(Value::none())
+        }
+
+        fn run(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let step = (|| -> Result<()> {
+                let server_cls = PYDOC_SERVER_CLASSES
+                    .with(|slot| slot.borrow().as_ref().map(|c| Rc::clone(&c.doc_server)))
+                    .ok_or_else(|| PyError::runtime("pydoc server classes not initialized".to_string()))?;
+                let host = _interp.get_attr(self_val.0, "host")?;
+                let port = _interp.get_attr(self_val.0, "port")?;
+                let ready = _interp.get_attr(self_val.0, "ready")?;
+                let urlhandler = _interp.get_attr(self_val.0, "urlhandler")?;
+                let docsvr = call_pos(
+                    _interp,
+                    Value::py_class(server_cls),
+                    &[host, port, ready, urlhandler],
+                )?;
+                _interp.assign_attr(self_val.0.clone(), "docserver", docsvr.clone())?;
+                call_method(_interp, &docsvr, "serve_until_quit", &[])?;
+                Ok(())
+            })();
+            if let Err(err) = step {
+                if is_exc_err(_interp, &err, "Exception") {
+                    let exc_val = _interp.materialize_pyerror(err)?;
+                    _interp.assign_attr(self_val.0.clone(), "error", exc_val)?;
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(Value::none())
+        }
+
+        fn ready(#[positional_only] self_val: PyValueRef<'_>, server: PyValue) -> Result<Value> {
+            let host_val = _interp.get_attr(&server.0, "host")?;
+            let port_val = _interp.get_attr(&server.0, "server_port")?;
+            let host_s = py_str(_interp, &host_val)?;
+            let port_i = port_val.as_int().unwrap_or(0);
+            _interp.assign_attr(self_val.0.clone(), "serving", Value::bool_(true))?;
+            _interp.assign_attr(self_val.0.clone(), "host", host_val)?;
+            _interp.assign_attr(self_val.0.clone(), "port", port_val)?;
+            _interp.assign_attr(
+                self_val.0.clone(),
+                "url",
+                Value::string(format!("http://{host_s}:{port_i}/")),
+            )?;
+            Ok(Value::none())
+        }
+
+        fn stop(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let docsvr = _interp.get_attr(self_val.0, "docserver")?;
+            if !docsvr.is_none() {
+                _interp.assign_attr(docsvr, "quit", Value::bool_(true))?;
+            }
+            call_method(_interp, self_val.0, "join", &[])?;
+            _interp.assign_attr(self_val.0.clone(), "docserver", Value::none())?;
+            _interp.assign_attr(self_val.0.clone(), "serving", Value::bool_(false))?;
+            _interp.assign_attr(self_val.0.clone(), "url", Value::none())?;
+            Ok(Value::none())
+        }
     }
 
     // ── Internal callable for getpager() wrappers ────────────────────────────

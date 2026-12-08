@@ -16,11 +16,13 @@ use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
+use crate::ast::BinaryOp;
 use crate::builtin_modules::json::args;
 use crate::builtin_modules::json::scan::{self, Doc, PyScanGuard, ScanConfig, ScanError};
 use crate::builtin_modules::json::{docs, support};
 use crate::builtin_modules::macros::native_state::{has_native_state, with_native_state};
 use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::PyValueRef;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
@@ -296,13 +298,15 @@ pub(crate) fn post_load_init(
 ) -> Result<()> {
     let re_mod = interp.load_module("re")?;
     let compile_fn = interp.get_attr(&re_mod, "compile")?;
-    let flags = interp.get_attr(&re_mod, "VERBOSE")?.as_int().unwrap_or(0)
-        | interp.get_attr(&re_mod, "MULTILINE")?.as_int().unwrap_or(0)
-        | interp.get_attr(&re_mod, "DOTALL")?.as_int().unwrap_or(0);
+    let verbose = interp.get_attr(&re_mod, "VERBOSE")?;
+    let multiline = interp.get_attr(&re_mod, "MULTILINE")?;
+    let dotall = interp.get_attr(&re_mod, "DOTALL")?;
+    let flags = interp.eval_binary(verbose, BinaryOp::BitOr, multiline)?;
+    let flags = interp.eval_binary(flags, BinaryOp::BitOr, dotall)?;
     let number_re = support::call(
         interp,
         compile_fn,
-        &[Value::string(NUMBER_RE_PATTERN), Value::int(flags)],
+        &[Value::string(NUMBER_RE_PATTERN), flags],
     )?;
     let mut m = module.borrow_mut();
     let c_scanner = module_class(&m, "Scanner")?;
@@ -358,6 +362,78 @@ pyrust_module! {
 
         fn __call__(args) -> Result<Value> {
             c_scanner_call(_interp, args)
+        }
+
+        #[getter("strict")]
+        fn get_strict(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::bool_(c_scanner_config(self_val.0)?.strict))
+        }
+
+        #[setter("strict")]
+        fn set_strict(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
+        }
+
+        #[getter("object_hook")]
+        fn get_object_hook(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(c_scanner_config(self_val.0)?.object_hook)
+        }
+
+        #[setter("object_hook")]
+        fn set_object_hook(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
+        }
+
+        #[getter("object_pairs_hook")]
+        fn get_object_pairs_hook(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(c_scanner_config(self_val.0)?.object_pairs_hook)
+        }
+
+        #[setter("object_pairs_hook")]
+        fn set_object_pairs_hook(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
+        }
+
+        #[getter("parse_float")]
+        fn get_parse_float(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(c_scanner_config(self_val.0)?.parse_float)
+        }
+
+        #[setter("parse_float")]
+        fn set_parse_float(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
+        }
+
+        #[getter("parse_int")]
+        fn get_parse_int(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(c_scanner_config(self_val.0)?.parse_int)
+        }
+
+        #[setter("parse_int")]
+        fn set_parse_int(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
+        }
+
+        #[getter("parse_constant")]
+        fn get_parse_constant(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(c_scanner_config(self_val.0)?.parse_constant)
+        }
+
+        #[setter("parse_constant")]
+        fn set_parse_constant(_args) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("AttributeError", "readonly attribute"))
         }
     }
 
