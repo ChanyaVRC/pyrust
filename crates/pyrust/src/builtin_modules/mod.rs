@@ -290,6 +290,9 @@ macro_rules! pyrust_builtin_modules {
                 "sre_constants" => return sre_constants::post_load_init(interp, module),
                 "sre_parse" => return sre_parse::post_load_init(interp, module),
                 "sre_compile" => return sre_compile::post_load_init(interp, module),
+                "audioop" => return audioop::post_load_init(interp, module),
+                "aifc" => return aifc::post_load_init(interp, module),
+                "sunau" => return sunau::post_load_init(interp, module),
                 "difflib" => return difflib::post_load_init(interp, module),
                 "gettext" => return gettext::post_load_init(interp, module),
                 "locale" => return locale::post_load_init(interp, module),
@@ -1622,6 +1625,10 @@ pyrust_builtin_modules! {
     // PEP 594 legacy stdlib modules implemented natively in Rust (#3995).
     cgi,
     cgitb,
+    // PEP 594 legacy audio modules implemented natively in Rust (#3998).
+    audioop,
+    aifc,
+    sunau,
 }
 
 pub(crate) use concurrent_futures_base as bodies_helpers_cf_base;
