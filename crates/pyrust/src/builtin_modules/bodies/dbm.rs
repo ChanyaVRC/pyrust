@@ -139,7 +139,14 @@ pyrust_module! {
         let target_mod = match detected {
             None => {
                 if flag_str.contains('c') || flag_str.contains('n') {
-                    "dbm.dumb"
+                    #[cfg(unix)]
+                    {
+                        "dbm.gnu"
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        "dbm.dumb"
+                    }
                 } else {
                     return Err(raise_dbm_error(
                         _interp,
@@ -151,6 +158,10 @@ pyrust_module! {
                 return Err(raise_dbm_error(_interp, "db type could not be determined"));
             }
             Some("dbm.dumb") => "dbm.dumb",
+            #[cfg(unix)]
+            Some("dbm.gnu") => "dbm.gnu",
+            #[cfg(unix)]
+            Some("dbm.ndbm") => "dbm.ndbm",
             Some(other) => {
                 return Err(raise_dbm_error(
                     _interp,

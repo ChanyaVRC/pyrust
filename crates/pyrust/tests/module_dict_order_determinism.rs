@@ -486,20 +486,26 @@ fn assert_stable_across_runs(name: &str, source: &str) {
 
 #[cfg(unix)]
 const POSIX_PROBE: &str = r#"
+import asyncio.unix_events
 import curses.ascii
 import curses.has_key
 import curses.panel
 import curses.textpad
+import dbm.gnu
+import dbm.ndbm
 import multiprocessing.popen_fork
 import multiprocessing.popen_forkserver
 import multiprocessing.popen_spawn_posix
-names = ["_curses", "_curses_panel", "curses", "fcntl", "grp", "posix", "pty", "pwd", "readline", "resource", "syslog", "termios", "tty"]
+names = ["_curses", "_curses_panel", "_dbm", "_gdbm", "_posixshmem", "_posixsubprocess", "curses", "fcntl", "grp", "posix", "pty", "pwd", "readline", "resource", "syslog", "termios", "tty"]
 for name in names:
     print(name, list(vars(__import__(name))))
-for name, module in [("curses.ascii", curses.ascii),
+for name, module in [("asyncio.unix_events", asyncio.unix_events),
+                     ("curses.ascii", curses.ascii),
                      ("curses.has_key", curses.has_key),
                      ("curses.panel", curses.panel),
                      ("curses.textpad", curses.textpad),
+                     ("dbm.gnu", dbm.gnu),
+                     ("dbm.ndbm", dbm.ndbm),
                      ("multiprocessing.popen_fork", multiprocessing.popen_fork),
                      ("multiprocessing.popen_forkserver", multiprocessing.popen_forkserver),
                      ("multiprocessing.popen_spawn_posix", multiprocessing.popen_spawn_posix)]:

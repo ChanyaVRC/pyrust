@@ -57,6 +57,10 @@ pub(crate) fn prepare_builtin_module(name: &str, interpreter: &mut Interpreter, 
         "pydoc" => pydoc::prepare_module(interpreter, module),
         "gc" => gc::prepare_module(interpreter, module),
         "dbm.dumb" => dbm_dumb::prepare_module(interpreter, module),
+        #[cfg(unix)]
+        "_gdbm" => _gdbm::prepare_module(interpreter, module),
+        #[cfg(unix)]
+        "_dbm" => _dbm::prepare_module(interpreter, module),
         "dbm" => dbm::prepare_module(interpreter, module),
         "struct" => struct_mod::prepare_module(interpreter, module),
         "binascii" => binascii::prepare_module(interpreter, module),

@@ -499,6 +499,13 @@ macro_rules! pyrust_builtin_modules {
                 "asyncio.windows_utils" => {
                     return asyncio_windows_utils::post_load_init(interp, module);
                 }
+                "asyncio.unix_events" => {
+                    return asyncio_unix_events::post_load_init(interp, module);
+                }
+                #[cfg(unix)]
+                "dbm.gnu" => return dbm_gnu::post_load_init(interp, module),
+                #[cfg(unix)]
+                "dbm.ndbm" => return dbm_ndbm::post_load_init(interp, module),
                 "ftplib" => return ftplib::post_load_init(interp, module),
                 "smtplib" => return smtplib::post_load_init(interp, module),
                 "poplib" => return poplib::post_load_init(interp, module),
@@ -764,6 +771,11 @@ pyrust_builtin_modules! {
     // `ImportError('win32 only')` rather than `ModuleNotFoundError`.
     "asyncio.windows_events" as asyncio_windows_events,
     "asyncio.windows_utils" as asyncio_windows_utils,
+    // `asyncio.unix_events` (issue #3982): registered everywhere so Windows
+    // imports raise CPython's `ImportError('Signals are not really supported on Windows')`
+    // while Unix exposes `_UnixSelectorEventLoop`, child watchers, and
+    // `_UnixDefaultEventLoopPolicy`.
+    "asyncio.unix_events" as asyncio_unix_events,
     // `abc` (issues #2612, #3293): native Rust `ABCMeta`, `ABC`,
     // `abstractmethod`, … — no Python source is compiled at import.
     abc,
@@ -1448,13 +1460,25 @@ pyrust_builtin_modules! {
     // native-Rust Python 3.12 persistence and binary format stdlib modules
     // built with PyRust's expanded macro toolkit.
     "dbm.dumb" as dbm_dumb,
+    #[cfg(unix)]
+    _gdbm,
+    #[cfg(unix)]
+    "dbm.gnu" as dbm_gnu,
+    #[cfg(unix)]
+    _dbm,
+    #[cfg(unix)]
+    "dbm.ndbm" as dbm_ndbm,
     dbm,
     shelve,
     plistlib,
     wave,
-    // POSIX OS modules (issue #3261): 100% native-Rust Unix-only Python 3.12
+    // POSIX OS modules (issues #3261, #3982): 100% native-Rust Unix-only Python 3.12
     // stdlib modules gated with `#[cfg(unix)]` (raising `ModuleNotFoundError`
     // on Windows matching CPython 3.12).
+    #[cfg(unix)]
+    _posixsubprocess,
+    #[cfg(unix)]
+    _posixshmem,
     #[cfg(unix)]
     posix,
     #[cfg(unix)]
