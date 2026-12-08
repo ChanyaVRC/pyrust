@@ -31,29 +31,8 @@
 //! After the prelude, the user-written body sees typed locals (`path: PyStr`,
 //! `mode: PyStr`, etc.) and can call straightforwardly into native Rust APIs.
 //!
-//! # `PyIterable` — "anything iterable" argument
-//!
-//! [`PyIterable`] is the wrapper for builtins whose canonical signature
-//! is "anything iterable" — `list()`, `tuple()`, `set()`, `dict()`,
-//! `sum()`, `min()`, `max()`, `any()`, `all()`, `sorted()`,
-//! `reversed()`, `map()`, `filter()`, `zip()`, `enumerate()`, `iter()`,
-//! `next()`, etc.  It materialises the source into a `Vec<Value>` at
-//! `try_from_value` time (eager, matching the existing
-//! `pyrust_builtins::iter_helpers` shape).  A future lazy `PyIter<'a>`
-//! variant can be added if profiles show the materialisation cost
-//! matters.
-//!
-//! Materialisation routes through
-//! [`pyrust_core::iter_values_via_registry`], which the interpreter
-//! installs at startup ([`Interpreter::default`] in
-//! `crates/pyrust/src/interpreter.rs`).  That removes the need for an
-//! interpreter handle on the [`FromValue`] trait — the wrapper drains
-//! lists, tuples, dicts, sets, strings, bytes, ranges, generators,
-//! iterable `BuiltinObject`s, and user-class `PyInstance`s with
-//! `__iter__` via the same path the rest of the interpreter uses.
-//!
 //! Per-builtin migrations off the legacy `(args)` dialect are tracked
-//! under #400; landing the wrapper alone (this module) is #398.
+//! under #400.
 
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -83,7 +62,6 @@ pub(crate) type PositionalArgs<'a> = SmallVec<[&'a ExpandedCallArg; 4]>;
 
 include!("builtin_args/common.rs");
 include!("builtin_args/scalars.rs");
-include!("builtin_args/containers.rs");
 include!("builtin_args/iterables.rs");
 include!("builtin_args/protocols.rs");
 include!("builtin_args/optional.rs");

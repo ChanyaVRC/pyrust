@@ -4,10 +4,10 @@ fn format_float_value(
     type_char: Option<char>,
     type_name: &str,
 ) -> Result<String> {
-    // Complex numbers don't yet support the explicit float / int type codes
-    // here.  The bare-spec (no type char) path routes Complex through
-    // `format_complex_value` before reaching this function, so a Complex
-    // value here means the user supplied an unsupported type code.
+    // Supported complex format specs are routed through `format_complex_value`
+    // in `render_format_spec`, which formats each real/imaginary part as a
+    // float; a `Complex` reaching this function directly means an unsupported
+    // presentation type code.
     if matches!(value.kind(), ValueKind::Complex(_, _)) {
         let code = type_char.unwrap_or('\0');
         return Err(pyrust_core::value_err!(

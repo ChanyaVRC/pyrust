@@ -18,11 +18,9 @@ fn render_format_spec(value: &Value, fs: &FormatSpec, type_name: &str) -> Result
                 return format_int_value(value, fs, None, type_name);
             }
             ValueKind::Float(_) => return format_float_value(value, fs, None, type_name),
-            // Complex with no explicit type code: render via complex_repr
-            // (matching CPython's `format(1+2j)` -> "(1+2j)") and then apply
-            // width / align / fill to the resulting string.  The float
-            // format codes are rejected for Complex in format_float_value,
-            // so we must short-circuit here for the bare-spec case.
+            // Complex with no explicit type code: render repr-style components
+            // (matching CPython's `format(1+2j)` -> "(1+2j)") and apply
+            // width / align / fill to the assembled string.
             ValueKind::Complex(_, _) => return format_complex_value(value, fs),
             _ => {
                 // Anything else: fall back to str() then pad like a string.
