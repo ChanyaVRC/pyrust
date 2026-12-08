@@ -40,7 +40,8 @@ fn cached_sys(interpreter: &Interpreter) -> Rc<RefCell<PyModule>> {
     Rc::clone(module)
 }
 
-const DEFERRED_SYS_ATTRS: [&str; 10] = [
+const DEFERRED_SYS_ATTRS: [&str; 11] = [
+    "__doc__",
     "version_info",
     "flags",
     "float_info",

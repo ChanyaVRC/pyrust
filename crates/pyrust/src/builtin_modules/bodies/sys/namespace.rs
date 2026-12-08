@@ -42,7 +42,7 @@ const PER_INTERPRETER: Slot = Slot::Eager(Value::none);
 /// `list(vars(sys))` starts the way CPython's does.
 const STARTUP_SLOTS: &[(&str, Slot)] = &[
     ("__name__", Slot::Eager(|| Value::string(MODULE_NAME))),
-    ("__doc__", Slot::Eager(Value::none)),
+    ("__doc__", Slot::Deferred),
     ("__package__", Slot::Eager(|| Value::string(""))),
     ("__loader__", Slot::Eager(Value::none)),
     ("__spec__", Slot::Eager(Value::none)),
@@ -156,6 +156,9 @@ pub(crate) fn deferred_slot_builds() -> usize {
 /// once per slot and module object.
 fn resolve_deferred(name: &str) -> Option<Value> {
     let value = match name {
+        "__doc__" => {
+            crate::stdlib_doc::module_doc(MODULE_NAME).map_or_else(Value::none, Value::string)
+        }
         "version_info" => version_info::make_version_info(),
         // Replaced by the importing interpreter's configuration before the
         // module is published (`set_deferred_attr`); this default only serves
@@ -240,7 +243,8 @@ mod tests {
         }
     }
 
-    const DEFERRED_NAMES: [&str; 10] = [
+    const DEFERRED_NAMES: [&str; 11] = [
+        "__doc__",
         "version_info",
         "flags",
         "float_info",

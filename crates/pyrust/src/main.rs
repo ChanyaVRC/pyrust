@@ -9,6 +9,7 @@ mod lexer;
 mod mir;
 mod optimizer;
 mod parser;
+mod stdlib_doc;
 mod token;
 mod value;
 

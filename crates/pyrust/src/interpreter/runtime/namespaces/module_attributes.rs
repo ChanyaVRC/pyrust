@@ -297,14 +297,21 @@ impl Interpreter {
             "__name__" => return Ok(Value::string(mod_name)),
             "__package__" => return Ok(Value::string(Self::native_module_package(&mod_name))),
             "__loader__" | "__spec__" => return Ok(Value::none()),
-            "__doc__" => return Ok(Value::none()),
+            "__doc__" => {
+                return Ok(crate::stdlib_doc::module_doc(&mod_name)
+                    .map_or_else(Value::none, Value::string));
+            }
             "__dict__" => {
                 // Lazily upgrade this built-in module into one live Python
                 // dictionary (issue #2970), preserving PR #2969's five-slot
                 // CPython head and declaration-ordered body so `m.__dict__ is
                 // vars(m)` and mutations through `__dict__` are immediately
                 // visible through attribute access.
-                return Ok(module.borrow_mut().attach_live_namespace_with_dunders());
+                let default_doc = crate::stdlib_doc::module_doc(&mod_name)
+                    .map_or_else(Value::none, Value::string);
+                return Ok(module
+                    .borrow_mut()
+                    .attach_live_namespace_with_dunders_doc(default_doc));
             }
             _ => {}
         }

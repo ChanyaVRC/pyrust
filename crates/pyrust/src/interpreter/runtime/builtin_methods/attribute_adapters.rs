@@ -2,7 +2,8 @@
 
 /// `__doc__` of a native-Rust bound method (`Cmd().do_help`) or bound
 /// classmethod (`TarFile.open`): the docstring registered for the callable
-/// the receiver's class resolves `method_name` to.
+/// the receiver's class resolves `method_name` to, or CPython 3.12.3's
+/// generated stdlib docstring for the defining native class (#3989).
 fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'static str> {
     let class = match receiver.kind() {
         ValueKind::PyInstance(instance) => Rc::clone(&instance.borrow().class),
@@ -10,27 +11,46 @@ fn native_bound_method_doc(method_name: &str, receiver: &Value) -> Option<&'stat
         _ => return None,
     };
     let callable = lookup_class_attr(&class, method_name)?;
-    match callable.kind() {
-        ValueKind::BuiltinFunction(registry_key) => {
-            crate::builtin_registry::native_callable_doc(registry_key).flatten()
-        }
+    let from_callable = match callable.kind() {
+        ValueKind::BuiltinFunction(registry_key) => registered_doc(registry_key).flatten(),
         _ => pyrust_builtins::classmethod::with_class_method_any(&callable, |cm| {
             let ValueKind::BuiltinFunction(registry_key) = cm.wrapped.kind() else {
                 return None;
             };
-            crate::builtin_registry::native_callable_doc(registry_key).flatten()
+            registered_doc(registry_key).flatten()
         })
         .flatten(),
+    };
+    if from_callable.is_some() {
+        return from_callable;
     }
+    for base in c3_linearize_classes(&class) {
+        let borrowed = base.borrow();
+        if !borrowed.attrs.contains_key(method_name) {
+            continue;
+        }
+        let mod_name = borrowed.attrs.get("__module__").and_then(Value::as_str)?;
+        return crate::stdlib_doc::lookup_class_attr(
+            mod_name,
+            &borrowed.qualname,
+            &borrowed.name,
+            method_name,
+        );
+    }
+    None
 }
 
-/// `__doc__` of the builtin registered as `registry_key`: its registered
-/// native metadata, else CPython 3.12.3's generated docstring for that key
-/// (#3887).  `None` when neither knows the callable.
+/// `__doc__` of the builtin registered as `registry_key`: CPython 3.12.3's
+/// generated builtin table (#3887), else the generated stdlib docstring table
+/// (#3989), else per-module native metadata.  `None` when none knows the
+/// callable.
 #[cold]
 fn registered_doc(registry_key: &str) -> Option<Option<&'static str>> {
-    crate::builtin_registry::native_callable_doc(registry_key)
+    pyrust_builtins::builtin_doc::for_key(registry_key)
+        .filter(Option::is_some)
+        .or_else(|| crate::stdlib_doc::for_registry_key(registry_key).map(Some))
         .or_else(|| pyrust_builtins::builtin_doc::for_key(registry_key))
+        .or_else(|| crate::builtin_registry::native_callable_doc(registry_key))
 }
 
 /// `__doc__` of the native method `method_name` bound to `receiver`
@@ -861,6 +881,61 @@ impl Interpreter {
                 pyrust_builtins::native_builtin_callable::as_native_static_builtin(target)
             && let ValueKind::BuiltinFunction(registry_key) = native_call.wrapped.kind()
             && let Some(doc) = registered_doc(registry_key)
+        {
+            return Ok(doc.map_or_else(Value::none, Value::string));
+        }
+        if name == "__doc__"
+            && let Some(doc) = pyrust_builtins::classmethod::with_class_method_any(target, |cm| {
+                let ValueKind::BuiltinFunction(registry_key) = cm.wrapped.kind() else {
+                    return None;
+                };
+                registered_doc(registry_key)
+            })
+            .flatten()
+        {
+            return Ok(doc.map_or_else(Value::none, Value::string));
+        }
+        if name == "__doc__"
+            && let Some((wrapped, _)) = pyrust_builtins::classmethod::as_class_bound_any(target)
+        {
+            return self.get_attr(&wrapped, "__doc__");
+        }
+        if name == "__doc__"
+            && let Some((owning_class, method, callable)) =
+                pyrust_builtins::unbound_method_descriptor::as_unbound_method_descriptor(target)
+        {
+            if let Ok(doc) = self.get_attr(&callable, "__doc__")
+                && !doc.is_none()
+            {
+                return Ok(doc);
+            }
+            if let ValueKind::PyClass(class) = owning_class.kind() {
+                let (mod_name, qualname, short_name) = {
+                    let borrowed = class.borrow();
+                    let mod_name = borrowed
+                        .attrs
+                        .get("__module__")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (mod_name, borrowed.qualname.clone(), borrowed.name.clone())
+                };
+                if let Some(mod_name) = mod_name
+                    && let Some(doc) = crate::stdlib_doc::lookup_class_attr(
+                        &mod_name,
+                        &qualname,
+                        &short_name,
+                        &method,
+                    )
+                {
+                    return Ok(Value::string(doc));
+                }
+            }
+            return Ok(Value::none());
+        }
+        if name == "__doc__"
+            && let Some((fn_name, _)) =
+                pyrust_builtins::super_bound_builtin::as_super_bound_builtin(target)
+            && let Some(doc) = registered_doc(&fn_name)
         {
             return Ok(doc.map_or_else(Value::none, Value::string));
         }
