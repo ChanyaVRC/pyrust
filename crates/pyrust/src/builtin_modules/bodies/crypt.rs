@@ -266,8 +266,7 @@ mod imp {
 
         let ident_val = interp.get_attr(&method_val, "ident")?;
         let ident_str: Option<String> = match ident_val.kind() {
-            ValueKind::None => None,
-            ValueKind::Str(s) if s.is_empty() => None,
+            ValueKind::None | ValueKind::Str("") => None,
             ValueKind::Str(s) => Some(s.to_string()),
             _ => {
                 return Err(PyError::named(
