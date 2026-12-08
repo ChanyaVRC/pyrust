@@ -480,7 +480,15 @@ pyrust_module! {
             let cache = _interp.get_attr(self_val.0, "cache")?;
             call_method(_interp, &cache, "clear", &[])?;
             let dict = _interp.get_attr(self_val.0, "dict")?;
-            call_method(_interp, &dict, "clear", &[])?;
+            if let Ok(clear_fn) = _interp.get_attr(&dict, "clear") {
+                call_pos(_interp, clear_fn, &[])?;
+            } else {
+                let keys_val = call_method(_interp, &dict, "keys", &[])?;
+                let raw_keys = _interp.collect_iterable(&keys_val)?;
+                for key in raw_keys {
+                    crate::builtin_modules::operator::delitem_value(_interp, dict.clone(), key)?;
+                }
+            }
             Ok(Value::none())
         }
     }

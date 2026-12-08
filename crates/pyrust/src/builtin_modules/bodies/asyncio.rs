@@ -776,6 +776,30 @@ pub(crate) fn post_load_init(
         }
         crate::builtin_modules::asyncio_windows_events::bind_late_refs(interp, &windows_events);
     }
+    // 1d. Unix (#3982): `from .unix_events import *` — wire the Unix selector
+    //     loop, child watchers, and `_UnixDefaultEventLoopPolicy` before
+    //     `__all__` is built.
+    #[cfg(unix)]
+    let unix_events_mod = {
+        let unix_events = interp.load_module("asyncio.unix_events")?;
+        for name in [
+            "SelectorEventLoop",
+            "AbstractChildWatcher",
+            "SafeChildWatcher",
+            "FastChildWatcher",
+            "PidfdChildWatcher",
+            "MultiLoopChildWatcher",
+            "ThreadedChildWatcher",
+            "DefaultEventLoopPolicy",
+        ] {
+            let value = interp.get_attr(&unix_events, name)?;
+            module.borrow_mut().insert_attr(name.to_string(), value);
+        }
+        module
+            .borrow_mut()
+            .insert_attr("unix_events".to_string(), unix_events.clone());
+        unix_events
+    };
     // 2. Publish `__all__` as a Python tuple matching CPython 3.12.3,
     //    filtered to attributes actually present on `asyncio`.
     let all_tuple = {
@@ -800,6 +824,8 @@ pub(crate) fn post_load_init(
                 .insert_attr(attr_name.to_string(), submod);
         }
     }
+    #[cfg(unix)]
+    crate::builtin_modules::asyncio_unix_events::bind_late_refs(interp, &unix_events_mod);
     // 4. `_SelectorSocketTransport._sendfile_compatible = TRY_NATIVE`, and
     //    keep the helper classes that CPython only defines in submodules
     //    out of the `asyncio` namespace (the submodules copied them above).
@@ -7809,13 +7835,13 @@ pyrust_module! {
     }
 
     fn get_child_watcher() -> Result<Value> {
-        let _ = _interp;
-        Ok(Value::none())
+        let policy = asyncio_rt::get_event_loop_policy(_interp)?;
+        asyncio_rt::call_method(_interp, &policy, "get_child_watcher", &[])
     }
 
-    fn set_child_watcher(_watcher: PyValue) -> Result<Value> {
-        let _ = _interp;
-        Ok(Value::none())
+    fn set_child_watcher(watcher: PyValue) -> Result<Value> {
+        let policy = asyncio_rt::get_event_loop_policy(_interp)?;
+        asyncio_rt::call_method(_interp, &policy, "set_child_watcher", &[watcher.0])
     }
 
     // ── Internal Task / Timer / Executor Helpers ─────────────────────────────
