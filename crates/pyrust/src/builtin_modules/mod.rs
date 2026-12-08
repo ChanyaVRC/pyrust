@@ -310,6 +310,7 @@ macro_rules! pyrust_builtin_modules {
                 "socket" => return socket::post_load_init(interp, module),
                 "ipaddress" => return ipaddress::post_load_init(interp, module),
                 "socketserver" => return socketserver::post_load_init(interp, module),
+                "pipes" => return pipes::post_load_init(interp, module),
                 "pkgutil" => return pkgutil::post_load_init(interp, module),
                 "runpy" => return runpy::post_load_init(interp, module),
                 "rlcompleter" => return rlcompleter::post_load_init(interp, module),
@@ -320,6 +321,7 @@ macro_rules! pyrust_builtin_modules {
                 "_locale" => return _locale::post_load_init(interp, module),
                 "_signal" => return _signal::post_load_init(interp, module),
                 "signal" => return signal::post_load_init(interp, module),
+                "uu" => return uu::post_load_init(interp, module),
                 "uuid" => return uuid::post_load_init(interp, module),
                 "http" => return http::post_load_init(interp, module),
                 "http.client" => return http_client::post_load_init(interp, module),
@@ -431,6 +433,7 @@ macro_rules! pyrust_builtin_modules {
                 "wsgiref.validate" => return wsgiref_validate::post_load_init(interp, module),
                 "wsgiref.types" => return wsgiref_types::post_load_init(interp, module),
                 "tracemalloc" => return tracemalloc::post_load_init(interp, module),
+                "xdrlib" => return xdrlib::post_load_init(interp, module),
                 "xmlrpc.client" => return xmlrpc_client::post_load_init(interp, module),
                 "xmlrpc.server" => return xmlrpc_server::post_load_init(interp, module),
                 "ssl" => return ssl::post_load_init(interp, module),
@@ -463,6 +466,7 @@ macro_rules! pyrust_builtin_modules {
                 "email.mime.image" => return email_mime_image::post_load_init(interp, module),
                 "email.mime.message" => return email_mime_message::post_load_init(interp, module),
                 "mailbox" => return mailbox::post_load_init(interp, module),
+                "mailcap" => return mailcap::post_load_init(interp, module),
                 "pyexpat" => return pyexpat::post_load_init(interp, module),
                 "xml.parsers.expat" => return xml_parsers_expat::post_load_init(interp, module),
                 "xml.sax" => return xml_sax::post_load_init(interp, module),
@@ -492,6 +496,7 @@ macro_rules! pyrust_builtin_modules {
                 "xml.etree.cElementTree" => {
                     return xml_etree_celementtree::post_load_init(interp, module);
                 }
+                "chunk" => return chunk::post_load_init(interp, module),
                 "codecs" => return codecs::post_load_init(interp, module),
                 "asyncio" => return asyncio::post_load_init(interp, module),
                 "asyncio.__main__" => return asyncio_main::post_load_init(interp, module),
@@ -1002,9 +1007,13 @@ pyrust_builtin_modules! {
     // skipping/expectedFailure, cleanups, subTest, and `unittest.*` submodules)
     // in `unittest.rs` (+ `unittest/`).
     unittest,
+    // PEP 594 legacy module implemented 100% natively in Rust (#3996).
+    chunk,
     // `cmath` (issue #3185): native complex mathematical functions, constants,
     // and C99 Annex G branch-cut / special-value handling in `cmath.rs`.
     cmath,
+    // PEP 594 legacy module implemented 100% natively in Rust (#3996).
+    uu,
     // `uuid` (issues #3185, #3508): 100% native Rust in `bodies/uuid.rs` —
     // RFC 4122 `UUID` objects, `SafeUUID`, and the v1/v3/v4/v5 generators,
     // no Python injection.
@@ -1251,6 +1260,8 @@ pyrust_builtin_modules! {
     "email.parser" as email_parser,
     email,
     mailbox,
+    // PEP 594 legacy module implemented 100% natively in Rust (#3996).
+    mailcap,
     mimetypes,
     // `pyexpat`, `xml.parsers.expat`, `xml.sax.*`, `xml.dom.*`, and
     // `xml.etree.*` (issues #3210, #3260): 100% pure-Rust streaming XML/Expat
@@ -1353,6 +1364,8 @@ pyrust_builtin_modules! {
     // `linecache` (issues #3229, #3445): the whole CPython 3.12 source-line
     // cache implemented 100% natively in Rust (`linecache.rs`).
     linecache,
+    // PEP 594 legacy module implemented 100% natively in Rust (#3996).
+    pipes,
     // `pkgutil`, `runpy`, and `sysconfig` (issue #3229): Python 3.12 package
     // discovery/resolution utilities, module/script runner, and
     // build/install-scheme configuration interface.  `sysconfig` (issue #3521)
@@ -1472,6 +1485,8 @@ pyrust_builtin_modules! {
     "wsgiref.validate" as wsgiref_validate,
     "wsgiref.types" as wsgiref_types,
     wsgiref,
+    // PEP 594 legacy module implemented 100% natively in Rust (#3996).
+    xdrlib,
     "xmlrpc.client" as xmlrpc_client,
     "xmlrpc.server" as xmlrpc_server,
     xmlrpc,
