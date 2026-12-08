@@ -284,6 +284,45 @@ pub(crate) fn sha1_digest(data: &[u8]) -> Vec<u8> {
     state.digest()
 }
 
+/// Compute an MD5 digest over a sequence of byte chunks (`_crypt`).
+#[cfg(any(unix, test))]
+pub(crate) fn md5_digest_chunks(chunks: &[&[u8]]) -> [u8; 16] {
+    let mut state = md5::Md5::new();
+    for chunk in chunks {
+        state.update(chunk);
+    }
+    let out = state.finalize();
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// Compute a SHA-256 digest over a sequence of byte chunks (`_crypt`).
+#[cfg(any(unix, test))]
+pub(crate) fn sha256_digest_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+    let mut state = sha2::Sha256::new_256();
+    for chunk in chunks {
+        state.update(chunk);
+    }
+    let out = state.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// Compute a SHA-512 digest over a sequence of byte chunks (`_crypt`).
+#[cfg(any(unix, test))]
+pub(crate) fn sha512_digest_chunks(chunks: &[&[u8]]) -> [u8; 64] {
+    let mut state = sha2::Sha512::new_512();
+    for chunk in chunks {
+        state.update(chunk);
+    }
+    let out = state.finalize();
+    let mut arr = [0u8; 64];
+    arr.copy_from_slice(&out);
+    arr
+}
+
 // ── Buffer & integer extraction helpers ──────────────────────────────────────
 
 fn type_error(msg: impl Into<String>) -> PyError {
