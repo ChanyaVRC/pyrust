@@ -64,7 +64,12 @@ import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.process
 import concurrent.futures.thread
+import ctypes._aix
 import ctypes._endian
+import ctypes.macholib
+import ctypes.macholib.dyld
+import ctypes.macholib.dylib
+import ctypes.macholib.framework
 import ctypes.util
 import ctypes.wintypes
 import dbm.dumb
@@ -220,10 +225,10 @@ import zoneinfo._common
 import zoneinfo._tzpath
 import zoneinfo._zoneinfo
 import __future__
-names = ["_abc", "_ast", "_asyncio", "_bisect", "_blake2", "_bz2", "_codecs", "_collections", "_collections_abc",
+names = ["_abc", "_aix_support", "_ast", "_asyncio", "_bisect", "_blake2", "_bz2", "_codecs", "_collections", "_collections_abc",
          "_compat_pickle", "_compression", "_contextvars", "_csv", "_ctypes", "_datetime", "_decimal", "_elementtree",
          "_frozen_importlib", "_frozen_importlib_external", "_functools", "_hashlib", "_heapq", "_imp", "_io", "_json", "_locale", "_lsprof", "_lzma", "_markupbase", "_md5", "_multiprocessing",
-         "_opcode", "_operator", "_pickle", "_py_abc", "_pydatetime", "_pydecimal", "_pyio", "_pylong", "_queue", "_random", "_sha1", "_sha2", "_sha3", "_signal", "_sitebuiltins",
+         "_opcode", "_operator", "_osx_support", "_pickle", "_py_abc", "_pydatetime", "_pydecimal", "_pyio", "_pylong", "_queue", "_random", "_sha1", "_sha2", "_sha3", "_signal", "_sitebuiltins",
          "_socket", "_sqlite3", "_sre", "_ssl", "_stat", "_statistics", "_string", "_strptime", "_struct", "_symtable", "_thread",
          "_threading_local", "_tokenize", "_tracemalloc", "_typing", "_uuid", "_warnings", "_weakref", "_weakrefset", "_zoneinfo",
          "abc", "antigravity", "argparse", "array", "ast", "asyncio", "atexit", "base64", "bdb", "binascii", "bisect", "builtins",
@@ -273,7 +278,12 @@ for name, module in [("os.path", os.path),
                      ("concurrent.futures._base", concurrent.futures._base),
                      ("concurrent.futures.process", concurrent.futures.process),
                      ("concurrent.futures.thread", concurrent.futures.thread),
+                     ("ctypes._aix", ctypes._aix),
                      ("ctypes._endian", ctypes._endian),
+                     ("ctypes.macholib", ctypes.macholib),
+                     ("ctypes.macholib.dyld", ctypes.macholib.dyld),
+                     ("ctypes.macholib.dylib", ctypes.macholib.dylib),
+                     ("ctypes.macholib.framework", ctypes.macholib.framework),
                      ("ctypes.util", ctypes.util),
                      ("ctypes.wintypes", ctypes.wintypes),
                      ("dbm.dumb", dbm.dumb),

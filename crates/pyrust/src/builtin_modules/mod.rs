@@ -504,9 +504,21 @@ macro_rules! pyrust_builtin_modules {
                 "poplib" => return poplib::post_load_init(interp, module),
                 "imaplib" => return imaplib::post_load_init(interp, module),
                 "_ctypes" => return _ctypes::post_load_init(interp, module),
+                "ctypes._aix" => return ctypes_aix::post_load_init(interp, module),
                 "ctypes._endian" => return ctypes_endian::post_load_init(interp, module),
+                "ctypes.macholib.dylib" => {
+                    return ctypes_macholib_dylib::post_load_init(interp, module);
+                }
+                "ctypes.macholib.framework" => {
+                    return ctypes_macholib_framework::post_load_init(interp, module);
+                }
+                "ctypes.macholib.dyld" => {
+                    return ctypes_macholib_dyld::post_load_init(interp, module);
+                }
                 "ctypes" => return ctypes::post_load_init(interp, module),
                 "ctypes.wintypes" => return ctypes_wintypes::post_load_init(interp, module),
+                "_osx_support" => return _osx_support::post_load_init(interp, module),
+                "_aix_support" => return _aix_support::post_load_init(interp, module),
                 "concurrent.futures.thread" => {
                     return concurrent_futures_thread::post_load_init(interp, module);
                 }
@@ -1496,13 +1508,22 @@ pyrust_builtin_modules! {
     _winapi,
     #[cfg(windows)]
     _overlapped,
-    // `_ctypes`, `ctypes`, `ctypes._endian`, `ctypes.util`, and `ctypes.wintypes`
-    // (issue #3265): 100% native-Rust Python 3.12 FFI with zero C libffi dependency.
+    // `_ctypes`, `ctypes`, `ctypes._aix`, `ctypes._endian`, `ctypes.macholib.*`,
+    // `ctypes.util`, and `ctypes.wintypes`
+    // (issues #3265, #3983): 100% native-Rust Python 3.12 FFI with zero C libffi dependency.
     _ctypes,
+    "ctypes._aix" as ctypes_aix,
     "ctypes._endian" as ctypes_endian,
+    "ctypes.macholib.dylib" as ctypes_macholib_dylib,
+    "ctypes.macholib.framework" as ctypes_macholib_framework,
+    "ctypes.macholib.dyld" as ctypes_macholib_dyld,
+    "ctypes.macholib" as ctypes_macholib,
     "ctypes.util" as ctypes_util,
     "ctypes.wintypes" as ctypes_wintypes,
     ctypes,
+    // Cross-platform macOS and AIX build/linker helpers (issue #3983).
+    _osx_support,
+    _aix_support,
     // `concurrent` and `concurrent.futures` (`.{_base,thread,process}`)
     // (issue #3263): 100% native-Rust Python 3.12 thread-pool and process-pool
     // executors and futures built with PyRust's expanded macro toolkit.
