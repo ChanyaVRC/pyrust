@@ -68,6 +68,8 @@ import ctypes._endian
 import ctypes.util
 import ctypes.wintypes
 import dbm.dumb
+import email._encoded_words
+import email._header_value_parser
 import email.base64mime
 import email.charset
 import email.contentmanager
@@ -275,6 +277,8 @@ for name, module in [("os.path", os.path),
                      ("ctypes.util", ctypes.util),
                      ("ctypes.wintypes", ctypes.wintypes),
                      ("dbm.dumb", dbm.dumb),
+                     ("email._encoded_words", email._encoded_words),
+                     ("email._header_value_parser", email._header_value_parser),
                      ("email.base64mime", email.base64mime),
                      ("email.charset", email.charset),
                      ("email.contentmanager", email.contentmanager),
