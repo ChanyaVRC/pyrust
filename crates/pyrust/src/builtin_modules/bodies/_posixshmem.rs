@@ -10,6 +10,7 @@ use std::ffi::CString;
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
+use crate::interpreter::ExpandedCallArg;
 use crate::interpreter::builtin_args::{PyIndex, PyStr};
 use crate::value::Value;
 

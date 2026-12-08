@@ -19,6 +19,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::macros::native_state::set_native_state;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyIndex, PyPath, PyStr, PyValue, PyValueRef,
@@ -555,7 +556,7 @@ pyrust_module! {
             class: cls,
             attrs: InstanceAttrs::new(),
         })));
-        set_state(
+        set_native_state(
             &inst,
             GdbmState {
                 path,

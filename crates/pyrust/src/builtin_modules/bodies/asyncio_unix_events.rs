@@ -55,7 +55,7 @@ mod imp {
     use crate::builtin_modules::asyncio_rt;
     use crate::error::{PyError, Result};
     use crate::interpreter::builtin_args::{PyValue, PyValueRef};
-    use crate::interpreter::{Interpreter, lookup_exc_class};
+    use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
     use crate::value::{PyDict, PyModule, Value, ValueKind};
 
     const MODULE: &str = "asyncio.unix_events";
@@ -145,8 +145,10 @@ mod imp {
 
     fn is_main_thread(interp: &mut Interpreter) -> Result<bool> {
         let threading = interp.load_module("threading")?;
-        let cur = call(interp, ga(interp, &threading, "current_thread")?, &[])?;
-        let main = call(interp, ga(interp, &threading, "main_thread")?, &[])?;
+        let cur_fn = ga(interp, &threading, "current_thread")?;
+        let cur = call(interp, cur_fn, &[])?;
+        let main_fn = ga(interp, &threading, "main_thread")?;
+        let main = call(interp, main_fn, &[])?;
         Ok(asyncio_rt::same_object(&cur, &main))
     }
 
