@@ -257,6 +257,7 @@ macro_rules! pyrust_builtin_modules {
             match name {
                 "functools" => return functools::post_load_init(interp, module),
                 "os" => return os::post_load_init(interp, module),
+                "nntplib" => return nntplib::post_load_init(interp, module),
                 "numbers" => return numbers::post_load_init(interp, module),
                 "collections" => return collections::post_load_init(interp, module),
                 "enum" => return enum_mod::post_load_init(interp, module),
@@ -282,6 +283,7 @@ macro_rules! pyrust_builtin_modules {
                 "zipfile._path" => return zipfile_path::post_load_init(interp, module),
                 "zipfile._path.glob" => return zipfile_path_glob::post_load_init(interp, module),
                 "tarfile" => return tarfile::post_load_init(interp, module),
+                "telnetlib" => return telnetlib::post_load_init(interp, module),
                 "tomllib" => return tomllib::post_load_init(interp, module),
                 "tomllib._types" => return tomllib_types::post_load_init(interp, module),
                 "tomllib._re" => return tomllib_re::post_load_init(interp, module),
@@ -876,6 +878,9 @@ pyrust_builtin_modules! {
     // calendar conversions; `struct_time` is a native `pyrust_struct_seq!`
     // type (issue #3307) — no Python body.
     time,
+    // `telnetlib` (issue #3999): 100% native-Rust Python 3.12.3 PEP 594 legacy
+    // Telnet protocol module.
+    telnetlib,
     // `textwrap` (issues #2786, #3488): 100% native Rust in `textwrap.rs`
     // (+ `textwrap/`) — `TextWrapper`, `wrap`, `fill`, `shorten`, `dedent`,
     // `indent`; no Python-source injection.
@@ -1416,6 +1421,9 @@ pyrust_builtin_modules! {
     fileinput,
     filecmp,
     netrc,
+    // `nntplib` (issue #3999): 100% native-Rust Python 3.12.3 PEP 594 legacy
+    // NNTP protocol module.
+    nntplib,
     quopri,
     getopt,
     // `keyword`, `reprlib`, `sched`, `pickletools`, `optparse`, `this`, and
