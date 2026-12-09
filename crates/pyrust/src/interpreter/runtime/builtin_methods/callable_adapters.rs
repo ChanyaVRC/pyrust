@@ -93,6 +93,86 @@ pub(crate) fn bind_legacy_builtin_subclass_backing(
         .then(|| pyrust_builtins::bound_method::bound_method(method, backing))
 }
 
+/// Per-GIL-group cache for the 1-arg canonical `type(x)` zero-dispatch hot arm
+/// (issue #4029).
+///
+/// Stores the canonical `type` singleton pointer alongside cloned `Value`
+/// handles for the 7 hottest primitive classes (sharing the exact same
+/// `OpaqueSlot` and `Rc<RefCell<PyClass>>` as `PRIMITIVE_CLASS_VALUES`), so
+/// hot `type(x)` loops avoid per-call `gil_local!` slot/vtable lookups for
+/// both the `type` identity check and primitive class returns.
+struct DirectTypeCallCache {
+    type_class_ptr: usize,
+    int_val: Value,
+    str_val: Value,
+    bool_val: Value,
+    none_val: Value,
+    float_val: Value,
+    list_val: Value,
+    tuple_val: Value,
+}
+
+impl DirectTypeCallCache {
+    #[inline]
+    fn resolve_unary(&self, argument: &Value) -> Option<Value> {
+        if argument.is_unset() {
+            return None;
+        }
+        if argument.as_inline_int().is_some() {
+            return Some(self.int_val.clone());
+        }
+        if argument.is_str() {
+            return Some(self.str_val.clone());
+        }
+        if argument.is_bool() {
+            return Some(self.bool_val.clone());
+        }
+        if argument.is_none() {
+            return Some(self.none_val.clone());
+        }
+        if argument.is_float() {
+            return Some(self.float_val.clone());
+        }
+        if argument.is_list() {
+            return Some(self.list_val.clone());
+        }
+        if argument.is_heap_tuple() {
+            return Some(self.tuple_val.clone());
+        }
+        Some(value_class_slow(argument))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn value_class_slow(argument: &Value) -> Value {
+    value_class(argument)
+}
+
+// Thread-local justification:
+// (a) Why `gil_local!`: Caches the raw pointer identity of this GIL group's
+//     canonical `type` class singleton (`TYPE_CLASS`) and cloned `Value`
+//     handles for the 7 hottest primitive classes so the 1-arg `type(x)`
+//     zero-dispatch arm verifies exact pointer identity and returns cached
+//     primitive class `Value`s without per-call `gil_local!` slot/vtable
+//     lookups or `Rc` cloning (issue #4029).
+// (b) Multi-interpreter / multi-threaded impact: `gil_local!` shares the exact
+//     same `type` singleton pointer and primitive class `Value`s across Python
+//     threads under one GIL while isolating independent interpreters on
+//     separate OS threads.
+pyrust_core::gil_local! {
+    static DIRECT_TYPE_CALL_CACHE: DirectTypeCallCache = DirectTypeCallCache {
+        type_class_ptr: Rc::as_ptr(&type_class_singleton()) as usize,
+        int_val: value_class(&Value::int(0)),
+        str_val: value_class(&Value::string("")),
+        bool_val: value_class(&Value::bool_(false)),
+        none_val: value_class(&Value::none()),
+        float_val: value_class(&Value::float(0.0)),
+        list_val: value_class(&Value::list(Vec::new())),
+        tuple_val: value_class(&Value::tuple(Vec::new())),
+    };
+}
+
 impl Interpreter {
     /// Call a value resolved by a `CallMethod` opcode without exposing its
     /// concrete builtin representation to the fast-path domain.
@@ -179,6 +259,56 @@ impl Interpreter {
             "issubclass" => crate::interpreter::issubclass_fast(arg0, arg1).map(Value::bool_),
             _ => None,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_direct_type_call_cache_ptr() -> *const DirectTypeCallCache {
+        DIRECT_TYPE_CALL_CACHE.with(std::ptr::from_ref)
+    }
+
+    /// Direct zero-dispatch fast path for canonical 1-argument `type(x)` at
+    /// plain `Insn::Call` sites when `sys.setprofile` is inactive (issue #4029).
+    ///
+    /// Lazily caches the heap-pinned pointer to this GIL group's
+    /// [`DirectTypeCallCache`] in `cache_ptr` (owned by the active
+    /// `run_bytecode_inner_impl` frame) so hot loops verify strict pointer
+    /// identity and return cached primitive class `Value`s without per-call
+    /// `gil_local!` slot/vtable lookups or `call_builtin_cache` probes.
+    ///
+    /// Returns `None` for non-canonical classes or uninitialized register slots
+    /// so the caller falls through to canonical dispatch.
+    #[inline]
+    pub(super) fn try_direct_unary_type_call_cached(
+        cache_ptr: &mut *const (),
+        class_ptr: usize,
+        argument: &Value,
+    ) -> Option<Value> {
+        let ptr = *cache_ptr as *const DirectTypeCallCache;
+        let cache = if !ptr.is_null() {
+            // SAFETY: `ptr` was obtained from `DIRECT_TYPE_CALL_CACHE.with` in
+            // this same `run_bytecode_inner_impl` frame. `GilLocalKey` pins its
+            // `Box<dyn Any>` on the heap for the entire lifetime of
+            // `HotTlsOwner`, which outlives every VM frame on this interpreter.
+            unsafe { &*ptr }
+        } else {
+            let fresh = Self::init_direct_type_call_cache_ptr();
+            *cache_ptr = fresh as *const ();
+            // SAFETY: Same heap-pinned `GilLocalKey` lifetime guarantee.
+            unsafe { &*fresh }
+        };
+        if cache.type_class_ptr != class_ptr {
+            return None;
+        }
+        cache.resolve_unary(argument)
+    }
+
+    /// Stateless wrapper around [`Self::try_direct_unary_type_call_cached`] for
+    /// unit tests verifying strict canonical `type` pointer identity (#4029).
+    #[cfg(test)]
+    pub(super) fn try_direct_unary_type_call(class_ptr: usize, argument: &Value) -> Option<Value> {
+        let mut cache_ptr = std::ptr::null();
+        Self::try_direct_unary_type_call_cached(&mut cache_ptr, class_ptr, argument)
     }
 
     #[inline]

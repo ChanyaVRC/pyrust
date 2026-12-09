@@ -56,6 +56,7 @@ impl Interpreter {
         let tramp_base: usize = self.tramp_stack.len();
         let gen_base: usize = self.gen_drive_stack.len();
         let mut tramp_active_base: usize = usize::MAX;
+        let mut type_call_cache: *const () = std::ptr::null();
 
         'vm: loop {
             // Re-derive the active frame's `code` from `code_ptr` (updated on a
@@ -599,11 +600,17 @@ impl Interpreter {
                     enum CallFastCallee {
                         User(Rc<pyrust_core::UserFunction>),
                         Builtin(&'static str),
+                        PyClass(usize),
                         Other,
                     }
                     let fast_callee = match regs[*func_reg as usize].kind() {
                         ValueKind::UserFunction(f) => CallFastCallee::User(Rc::clone(f)),
                         ValueKind::BuiltinFunction(name) => CallFastCallee::Builtin(name),
+                        ValueKind::PyClass(class)
+                            if *argc == 1 && self.vm_hooks_flags & VM_HOOK_PROFILE == 0 =>
+                        {
+                            CallFastCallee::PyClass(Rc::as_ptr(class) as usize)
+                        }
                         _ => CallFastCallee::Other,
                     };
                     match fast_callee {
@@ -695,6 +702,20 @@ impl Interpreter {
                                     }
                                     NextCallOutcome::Generic => {}
                                 }
+                            }
+                        }
+                        CallFastCallee::PyClass(class_ptr) => {
+                            // Zero-dispatch fast path for canonical 1-arg `type(x)`
+                            // when `sys.setprofile` is inactive (#4029).
+                            if let Some(argument) = regs.get((*func_reg as usize) + 1)
+                                && let Some(result) = Self::try_direct_unary_type_call_cached(
+                                    &mut type_call_cache,
+                                    class_ptr,
+                                    argument,
+                                )
+                            {
+                                regs[*func_reg as usize] = result;
+                                continue 'vm;
                             }
                         }
                         CallFastCallee::Other => {}
