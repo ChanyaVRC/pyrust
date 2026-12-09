@@ -1112,6 +1112,43 @@ impl Interpreter {
                     regs[*dst as usize] =
                         vm_try!(self.exec_build_dict(&regs, *base, *n, *key_kind_hint, num_locals));
                 }
+                // Warm builders / formatting / `with` protocol lookup (#4025):
+                // promoted out of `exec_cold_insn` so they skip its two cold
+                // sub-dispatchers. Each calls the exact same out-of-line helper
+                // the cold arm used, with the same `pc` argument.
+                Insn::BuildList(dst, base, n) => {
+                    regs[*dst as usize] =
+                        vm_try!(Self::exec_build_list(&regs, *base, *n, num_locals));
+                    // U14e: the core list constructor cannot reach the
+                    // interpreter's hook byte, so poll for a due collection.
+                    self.poll_gc_due();
+                }
+                Insn::BuildTuple(dst, base, n) => {
+                    regs[*dst as usize] =
+                        vm_try!(Self::exec_build_tuple(&regs, *base, *n, num_locals));
+                }
+                Insn::BuildString(dst, base, n) => {
+                    regs[*dst as usize] =
+                        vm_try!(Self::exec_build_string(&regs, *base, *n, num_locals));
+                }
+                Insn::FormatValue(dst, src) => {
+                    regs[*dst as usize] = vm_try!(self.exec_format_value(&regs, *src, num_locals));
+                }
+                Insn::FormatValueSpec(dst, src, spec_r) => {
+                    regs[*dst as usize] = vm_try!(self.exec_format_value_spec(
+                        &regs,
+                        *src,
+                        *spec_r,
+                        code,
+                        pc - 1,
+                        num_locals
+                    ));
+                }
+                Insn::GetAttrForWith(dst, obj, name_idx, proto) => {
+                    vm_try!(self.exec_get_attr_for_with(
+                        &mut regs, *dst, *obj, *name_idx, *proto, code, pc, num_locals,
+                    ));
+                }
                 Insn::CheckLocal(reg, name_idx) => {
                     let name = pool_get!(code.names, *name_idx, "name");
                     vm_try!(self.check_local_binding(&regs[*reg as usize], name));
