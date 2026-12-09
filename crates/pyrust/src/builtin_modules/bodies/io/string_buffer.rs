@@ -3,10 +3,35 @@
 //! The `io` module facade owns Python argument validation and closed-stream
 //! errors. This module owns Unicode-character cursor semantics, the `newline`
 //! translation / line-splitting policy (CPython's `Modules/_io/stringio.c`), and
-//! mutations of the `_buf` / `_pos` / `_nl` / `_seen` instance state.
+//! the per-instance buffer state.
 //!
-//! Character cursors are resolved to byte offsets by counting codepoint lead
-//! bytes, never by decoding `char`s: the buffer may hold lone surrogates (e.g.
+//! # State layout (#4009)
+//!
+//! The text, its codepoint length, the `newline` mode, and the line endings
+//! seen so far live in a [`StringIoState`] attached with
+//! [`set_native_state`]: an invisible native slot, so nothing about it shows
+//! through `vars()`, `dir()`, or `hasattr()`. A missing state means `__new__`
+//! ran without `__init__` (CPython's `CHECK_INITIALIZED`).
+//!
+//! The character cursor stays in the `_pos` slot and the closed flag in the
+//! `_closed` slot: the stream helpers shared with `BytesIO`
+//! (`open_helpers`: `tell()`, `truncate()` without an argument, the closed
+//! checks) read them there, so each has exactly one home.
+//!
+//! # Linear-time cursor
+//!
+//! The buffer is UTF-8 (CESU-8 for lone surrogates), so a character cursor
+//! has to be resolved to a byte offset. The state memoises one
+//! `(codepoint, byte)` boundary pair (the end of the last read or write) and
+//! resolves a cursor from the nearest of the buffer start, that memo, and the
+//! buffer end. Sequential `readline()` / iteration / `read(k)` therefore cost
+//! O(line) and appends at EOF are amortised O(len), instead of re-walking
+//! (and, before #4009, copying) the whole buffer on every call. A buffer that
+//! has only ever held ASCII text skips the resolution entirely: there a
+//! character index *is* the byte index.
+//!
+//! Character cursors are resolved by counting codepoint lead bytes, never by
+//! decoding `char`s: the buffer may hold lone surrogates (e.g.
 //! `surrogateescape`-decoded text that `email` feeds through a StringIO), and
 //! a surrogate is not a valid `char` (#3315).
 
@@ -14,8 +39,9 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pyrust_core::{str_codepoint_count, str_codepoint_offset, str_codepoint_prefix};
+use pyrust_core::{str_codepoint_count, str_codepoint_offset};
 
+use crate::builtin_modules::macros::native_state::{SLOT_NAME, set_native_state};
 use crate::error::{PyError, Result};
 use crate::value::{PyInstance, Value, ValueKind};
 
@@ -60,32 +86,288 @@ impl Newline {
             Newline::CrLf => Value::string("\r\n"),
         }
     }
+}
 
-    fn from_value(value: Option<&Value>) -> Newline {
-        match value.map(Value::kind) {
-            Some(ValueKind::None) => Newline::Universal,
-            Some(ValueKind::Str(text)) => Newline::from_text(text).unwrap_or(Newline::Lf),
-            _ => Newline::Lf,
+const SEEN_LF: u8 = 1;
+const SEEN_CR: u8 = 2;
+const SEEN_CRLF: u8 = 4;
+
+/// Per-instance `StringIO` buffer state (see the module docs).
+pub(super) struct StringIoState {
+    /// The stream contents.
+    buf: String,
+    /// Codepoints in `buf`, maintained incrementally.
+    char_len: usize,
+    /// Every byte of `buf` is ASCII, so codepoint and byte indices coincide.
+    /// Writes only ever clear it; `truncate` and `__setstate__` recompute it.
+    ascii: bool,
+    /// Memoised boundary: codepoint `memo_char` starts at byte `memo_byte`.
+    /// Always a valid pair for the current `buf`.
+    memo_char: usize,
+    memo_byte: usize,
+    /// The `newline` mode the stream was created with.
+    newline: Newline,
+    /// `SEEN_*` bits: the line endings written so far.
+    seen: u8,
+}
+
+impl StringIoState {
+    fn new(newline: Newline) -> Self {
+        StringIoState {
+            buf: String::new(),
+            char_len: 0,
+            ascii: true,
+            memo_char: 0,
+            memo_byte: 0,
+            newline,
+            seen: 0,
         }
+    }
+
+    /// Replace the contents verbatim (`__setstate__`).
+    fn replace_buffer(&mut self, text: &str) {
+        self.buf.clear();
+        self.buf.push_str(text);
+        self.ascii = text.is_ascii();
+        self.char_len = if self.ascii {
+            text.len()
+        } else {
+            str_codepoint_count(text)
+        };
+        self.memo_char = 0;
+        self.memo_byte = 0;
+    }
+
+    #[inline]
+    fn remember(&mut self, char_pos: usize, byte_pos: usize) {
+        debug_assert!(char_pos <= self.char_len && byte_pos <= self.buf.len());
+        self.memo_char = char_pos;
+        self.memo_byte = byte_pos;
+    }
+
+    /// Byte offset of the codepoint boundary `index` (`<= char_len`),
+    /// walking from the nearest known boundary. Memoises the result.
+    fn byte_offset(&mut self, index: usize) -> usize {
+        debug_assert!(index <= self.char_len);
+        if self.ascii {
+            return index;
+        }
+        let (memo_char, memo_byte) = (self.memo_char, self.memo_byte);
+        let byte = if index >= memo_char {
+            let ahead = index - memo_char;
+            let to_end = self.char_len - index;
+            if to_end < ahead {
+                codepoint_offset_back(self.buf.as_bytes(), self.buf.len(), to_end)
+            } else {
+                memo_byte + str_codepoint_offset(&self.buf[memo_byte..], ahead)
+            }
+        } else {
+            let behind = memo_char - index;
+            if index < behind {
+                str_codepoint_offset(&self.buf, index)
+            } else {
+                codepoint_offset_back(self.buf.as_bytes(), memo_byte, behind)
+            }
+        };
+        self.remember(index, byte);
+        byte
+    }
+
+    /// Byte offset `count` codepoints past the boundary at byte `from`,
+    /// clamped to the end of the buffer.
+    #[inline]
+    fn advance(&self, from: usize, count: usize) -> usize {
+        if self.ascii {
+            from.saturating_add(count).min(self.buf.len())
+        } else {
+            from + str_codepoint_offset(&self.buf[from..], count)
+        }
+    }
+
+    /// `read(size)` from codepoint `start` (`<= char_len`): the byte range of
+    /// the text read and the codepoint the read ends at.
+    fn read_span(&mut self, start: usize, size: Option<usize>) -> (usize, usize, usize) {
+        let end = match size {
+            None => self.char_len,
+            Some(size) => start.saturating_add(size).min(self.char_len),
+        };
+        let start_byte = self.byte_offset(start);
+        let end_byte = if end == self.char_len {
+            self.buf.len()
+        } else {
+            self.advance(start_byte, end - start)
+        };
+        self.remember(end, end_byte);
+        (start_byte, end_byte, end)
+    }
+
+    /// The line starting at codepoint `start` (`<= char_len`), at most
+    /// `limit` codepoints long: its byte range and the codepoint it ends at.
+    fn line_span(&mut self, start: usize, limit: Option<usize>) -> (usize, usize, usize) {
+        let start_byte = self.byte_offset(start);
+        let (bytes, chars) = line_extent(&self.buf[start_byte..], self.ascii, limit, self.newline);
+        let end_byte = start_byte + bytes;
+        self.remember(start + chars, end_byte);
+        (start_byte, end_byte, start + chars)
+    }
+
+    /// Store `text` (ASCII iff `text_ascii`) at codepoint `pos`, overwriting
+    /// existing characters and NUL-padding a gap past EOF; `new_pos` is `pos`
+    /// plus the codepoints in `text`. On error nothing changes.
+    fn splice(&mut self, pos: usize, new_pos: usize, text: &str, text_ascii: bool) -> Result<()> {
+        let total = self.char_len;
+        if pos >= total {
+            // Append at (or NUL-pad up to and append past) EOF.
+            let pad = pos - total;
+            let capacity = self
+                .buf
+                .len()
+                .checked_add(pad)
+                .and_then(|size| size.checked_add(text.len()))
+                .ok_or_else(buffer_too_large)?;
+            check_capacity(capacity)?;
+            reserve(&mut self.buf, capacity)?;
+            self.buf.extend(std::iter::repeat_n('\0', pad));
+            self.buf.push_str(text);
+            self.char_len = new_pos;
+            self.ascii &= text_ascii;
+            self.remember(new_pos, self.buf.len());
+            return Ok(());
+        }
+        // Overwrite inside the buffer, possibly running past EOF.
+        let prefix_byte = self.byte_offset(pos);
+        let end = new_pos.min(total);
+        let end_byte = if end == total {
+            self.buf.len()
+        } else {
+            self.advance(prefix_byte, end - pos)
+        };
+        let capacity = prefix_byte
+            .checked_add(text.len())
+            .and_then(|size| size.checked_add(self.buf.len() - end_byte))
+            .ok_or_else(buffer_too_large)?;
+        check_capacity(capacity)?;
+        reserve(&mut self.buf, capacity)?;
+        self.buf.replace_range(prefix_byte..end_byte, text);
+        self.char_len = total.max(new_pos);
+        self.ascii &= text_ascii;
+        self.remember(new_pos, prefix_byte + text.len());
+        Ok(())
+    }
+
+    /// Cut the buffer to its first `size` codepoints (`size < char_len`).
+    fn truncate(&mut self, size: usize) {
+        let byte = self.byte_offset(size);
+        self.buf.truncate(byte);
+        // Like CPython's `resize_buffer`, release a mostly unused allocation.
+        if byte < self.buf.capacity() / 2 {
+            self.buf.shrink_to(byte);
+        }
+        self.char_len = size;
+        if !self.ascii {
+            self.ascii = self.buf.is_ascii();
+        }
+        self.remember(size, byte);
     }
 }
 
-const SEEN_LF: i64 = 1;
-const SEEN_CR: i64 = 2;
-const SEEN_CRLF: i64 = 4;
-
-fn newline_mode(inst: &Rc<RefCell<PyInstance>>) -> Newline {
-    Newline::from_value(inst.borrow().attrs.get_slot("_nl"))
+/// Byte offset `n` codepoints before the boundary at byte `end`. Counts
+/// codepoint lead bytes, so lone surrogates are single codepoints (#3315).
+fn codepoint_offset_back(bytes: &[u8], end: usize, n: usize) -> usize {
+    let mut i = end;
+    let mut remaining = n;
+    while remaining > 0 {
+        i -= 1;
+        if bytes[i] & 0xC0 != 0x80 {
+            remaining -= 1;
+        }
+    }
+    i
 }
 
-/// Reset the stream: empty buffer, cursor 0, open, nothing seen, `newline` mode.
-fn reset(inst: &Rc<RefCell<PyInstance>>, newline: Newline) {
-    let mut attrs = inst.borrow_mut();
-    attrs.attrs.insert_slot("_buf", Value::string(""));
-    attrs.attrs.insert_slot("_pos", Value::int(0));
-    attrs.attrs.insert_slot("_closed", Value::bool_(false));
-    attrs.attrs.insert_slot("_nl", newline.to_value());
-    attrs.attrs.insert_slot("_seen", Value::int(0));
+fn buffer_too_large() -> PyError {
+    PyError::named("OverflowError", "new buffer size too large".to_string())
+}
+
+fn position_too_large() -> PyError {
+    PyError::named("OverflowError", "new position too large".to_string())
+}
+
+fn check_capacity(capacity: usize) -> Result<()> {
+    if capacity > u32::MAX as usize {
+        return Err(buffer_too_large());
+    }
+    Ok(())
+}
+
+/// Grow `buf` to hold `capacity` bytes: amortised doubling, falling back to
+/// an exact reservation before reporting `MemoryError`.
+fn reserve(buf: &mut String, capacity: usize) -> Result<()> {
+    let additional = capacity.saturating_sub(buf.len());
+    if buf.capacity() - buf.len() >= additional {
+        return Ok(());
+    }
+    if buf.try_reserve(additional).is_ok() {
+        return Ok(());
+    }
+    buf.try_reserve_exact(additional)
+        .map_err(|_| PyError::named("MemoryError", String::new()))
+}
+
+/// CPython's `CHECK_INITIALIZED` error (`__new__` ran but `__init__` did not).
+fn uninitialized() -> PyError {
+    PyError::named(
+        "ValueError",
+        "I/O operation on uninitialized object".to_string(),
+    )
+}
+
+/// Run `f` on the native state of `inst`. A missing state is CPython's
+/// `CHECK_INITIALIZED` error. `f` never calls back into Python, so the state
+/// borrow cannot be re-entered.
+fn with_state<R>(
+    inst: &Rc<RefCell<PyInstance>>,
+    f: impl FnOnce(&mut StringIoState) -> R,
+) -> Result<R> {
+    let handle = {
+        let borrow = inst.borrow();
+        match borrow.attrs.get_slot(SLOT_NAME).map(Value::kind) {
+            Some(ValueKind::BuiltinObject { state, .. }) => Rc::clone(state),
+            _ => return Err(uninitialized()),
+        }
+    };
+    let mut guard = handle.try_borrow_mut().map_err(|_| {
+        PyError::named(
+            "RuntimeError",
+            "reentrant mutable borrow of 'StringIO' internal state".to_string(),
+        )
+    })?;
+    match guard.downcast_mut::<StringIoState>() {
+        Some(state) => Ok(f(state)),
+        None => Err(uninitialized()),
+    }
+}
+
+/// The `_pos` cursor clamped into the buffer, as CPython's overseek checks
+/// see it.
+fn clamp_start(position: i64, char_len: usize) -> usize {
+    usize::try_from(position)
+        .unwrap_or(usize::MAX)
+        .min(char_len)
+}
+
+/// Reset the stream: empty buffer, cursor 0, open, nothing seen, `newline`
+/// mode. A fresh state also detaches any state another instance shares.
+fn reset(inst: &Rc<RefCell<PyInstance>>, newline: Newline) -> Result<()> {
+    {
+        let mut attrs = inst.borrow_mut();
+        attrs.attrs.insert_slot("_pos", Value::int(0));
+        attrs.attrs.insert_slot("_closed", Value::bool_(false));
+    }
+    set_native_state(
+        &Value::py_instance(Rc::clone(inst)),
+        StringIoState::new(newline),
+    )
 }
 
 /// `StringIO.__init__` state set-up: the initial value goes through the same
@@ -95,7 +377,7 @@ pub(super) fn initialize(
     initial: &str,
     newline: Newline,
 ) -> Result<()> {
-    reset(inst, newline);
+    reset(inst, newline)?;
     write(inst, initial)?;
     set_pos(inst, 0);
     Ok(())
@@ -109,34 +391,25 @@ pub(super) fn restore(
     newline: Newline,
 ) -> Result<()> {
     initialize(inst, initial, newline)?;
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_buf", Value::string(initial));
-    Ok(())
+    with_state(inst, |state| state.replace_buffer(initial))
 }
 
 /// The `readnl` item of `__getstate__`.
-pub(super) fn newline_state(inst: &Rc<RefCell<PyInstance>>) -> Value {
-    newline_mode(inst).to_value()
+pub(super) fn newline_state(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
+    with_state(inst, |state| state.newline.to_value())
 }
 
 pub(super) fn is_initialized(inst: &Rc<RefCell<PyInstance>>) -> bool {
-    matches!(
-        inst.borrow().attrs.get_slot("_buf").map(Value::kind),
-        Some(ValueKind::Str(_))
-    )
+    with_state(inst, |_| ()).is_ok()
 }
 
 /// The `newlines` property: the line endings seen so far, in the order
 /// CPython's `IncrementalNewlineDecoder` reports them.
-pub(super) fn newlines(inst: &Rc<RefCell<PyInstance>>) -> Value {
-    if newline_mode(inst) != Newline::Universal && newline_mode(inst) != Newline::Untranslated {
-        return Value::none();
+pub(super) fn newlines(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
+    let (newline, seen) = with_state(inst, |state| (state.newline, state.seen))?;
+    if newline != Newline::Universal && newline != Newline::Untranslated {
+        return Ok(Value::none());
     }
-    let seen = match inst.borrow().attrs.get_slot("_seen").map(Value::kind) {
-        Some(ValueKind::Int(bits)) => bits,
-        _ => 0,
-    };
     let mut kinds = Vec::new();
     if seen & SEEN_CR != 0 {
         kinds.push(Value::string("\r"));
@@ -147,15 +420,16 @@ pub(super) fn newlines(inst: &Rc<RefCell<PyInstance>>) -> Value {
     if seen & SEEN_CRLF != 0 {
         kinds.push(Value::string("\r\n"));
     }
-    match kinds.len() {
+    Ok(match kinds.len() {
         0 => Value::none(),
         1 => kinds.remove(0),
         _ => Value::tuple(kinds),
-    }
+    })
 }
 
 /// What `write()` stores for `text`, and the line-ending bits it contained.
-fn translate_for_write(mode: Newline, text: &str) -> (Cow<'_, str>, i64) {
+/// Every rewrite maps ASCII to ASCII, so the result is ASCII iff `text` is.
+fn translate_for_write(mode: Newline, text: &str) -> (Cow<'_, str>, u8) {
     match mode {
         Newline::Lf => (Cow::Borrowed(text), 0),
         Newline::Cr => (replace_lf(text, "\r"), 0),
@@ -204,68 +478,70 @@ fn replace_lf<'a>(text: &'a str, with: &str) -> Cow<'a, str> {
     }
 }
 
-pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<String> {
-    match inst
-        .borrow()
-        .attrs
-        .get_slot("_buf")
-        .map(|value| value.kind())
-    {
-        Some(ValueKind::Str(buffer)) => Ok(buffer.to_string()),
-        _ => Err(uninitialized(fn_name)),
-    }
+/// `getvalue()` / the `value` item of `__getstate__`.
+pub(super) fn getvalue(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
+    with_state(inst, |state| Value::string(&state.buf))
 }
 
-/// CPython's `CHECK_INITIALIZED` error (`__new__` ran but `__init__` did not).
-fn uninitialized(_fn_name: &str) -> PyError {
-    PyError::named(
-        "ValueError",
-        "I/O operation on uninitialized object".to_string(),
-    )
-}
-
-fn character_len(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<usize> {
-    match inst
-        .borrow()
-        .attrs
-        .get_slot("_buf")
-        .map(|value| value.kind())
-    {
-        Some(ValueKind::Str(buffer)) => Ok(str_codepoint_count(buffer)),
-        _ => Err(uninitialized(fn_name)),
-    }
+fn character_len(inst: &Rc<RefCell<PyInstance>>) -> Result<usize> {
+    with_state(inst, |state| state.char_len)
 }
 
 /// Byte length of the line at the start of `window` (CPython's
 /// `_PyIO_find_line_ending`): through the line terminator, or all of `window`
-/// when it holds none. Every terminator is ASCII, so byte searches land on
-/// codepoint boundaries.
-fn line_end(window: &str, mode: Newline) -> usize {
-    let bytes = window.as_bytes();
-    let first = |needle: u8| {
-        bytes
-            .iter()
-            .position(|&b| b == needle)
-            .map_or(bytes.len(), |i| i + 1)
-    };
+/// when it holds none. Every terminator is ASCII, so the result is a
+/// codepoint boundary whenever it is not `window.len()`.
+fn line_end(window: &[u8], mode: Newline) -> usize {
+    let len = window.len();
     match mode {
         // The text was already translated on write: only `\n` is a terminator.
-        Newline::Universal | Newline::Lf => first(b'\n'),
-        Newline::Cr => first(b'\r'),
-        Newline::CrLf => bytes
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
-            .map_or(bytes.len(), |i| i + 2),
-        Newline::Untranslated => {
-            for (i, &b) in bytes.iter().enumerate() {
-                match b {
-                    b'\n' => return i + 1,
-                    b'\r' if bytes.get(i + 1) == Some(&b'\n') => return i + 2,
-                    b'\r' => return i + 1,
-                    _ => {}
+        Newline::Universal | Newline::Lf => memchr::memchr(b'\n', window).map_or(len, |i| i + 1),
+        Newline::Cr => memchr::memchr(b'\r', window).map_or(len, |i| i + 1),
+        Newline::CrLf => memchr::memmem::find(window, b"\r\n").map_or(len, |i| i + 2),
+        Newline::Untranslated => match memchr::memchr2(b'\n', b'\r', window) {
+            Some(i) if window[i] == b'\r' && window.get(i + 1) == Some(&b'\n') => i + 2,
+            Some(i) => i + 1,
+            None => len,
+        },
+    }
+}
+
+/// Byte and codepoint length of the line at the start of `rest`, cut to at
+/// most `limit` codepoints. Equals CPython's search of the `limit`-codepoint
+/// window (`_stringio_readline`), but only scans up to the first terminator,
+/// so it costs O(line) rather than O(limit) or O(rest).
+fn line_extent(rest: &str, ascii: bool, limit: Option<usize>, mode: Newline) -> (usize, usize) {
+    let bytes = rest.as_bytes();
+    match limit {
+        None => {
+            let end = line_end(bytes, mode);
+            let chars = if ascii {
+                end
+            } else {
+                str_codepoint_count(&rest[..end])
+            };
+            (end, chars)
+        }
+        Some(limit) if ascii => {
+            let end = line_end(&bytes[..limit.min(bytes.len())], mode);
+            (end, end)
+        }
+        Some(limit) => {
+            // The first `limit` codepoints fit in `4 * limit` bytes, so a
+            // terminator found in this prefix is the one CPython's window
+            // search would find if it lies within the window, and a cut
+            // through `\r\n` at `cap` lies past the window.
+            let cap = limit.saturating_mul(4).min(bytes.len());
+            let end = line_end(&bytes[..cap], mode);
+            if end < cap || cap == bytes.len() {
+                let chars = str_codepoint_count(&rest[..end]);
+                if chars <= limit {
+                    return (end, chars);
                 }
             }
-            bytes.len()
+            // The line runs past the window: `rest` holds at least `limit`
+            // codepoints and the result is exactly the window.
+            (str_codepoint_offset(rest, limit), limit)
         }
     }
 }
@@ -273,18 +549,14 @@ fn line_end(window: &str, mode: Newline) -> usize {
 pub(super) fn read(
     inst: &Rc<RefCell<PyInstance>>,
     size: Option<usize>,
-    fn_name: &str,
-) -> Result<String> {
-    let buffer = contents(inst, fn_name)?;
-    let total = str_codepoint_count(&buffer);
+    _fn_name: &str,
+) -> Result<Value> {
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let end = match size {
-        None => total,
-        Some(size) => start.saturating_add(size).min(total),
-    };
-    let rest = &buffer[str_codepoint_offset(&buffer, start)..];
-    let result = str_codepoint_prefix(rest, end - start).to_string();
+    let (result, end, total) = with_state(inst, |state| {
+        let total = state.char_len;
+        let (start_byte, end_byte, end) = state.read_span(clamp_start(position, total), size);
+        (Value::string(&state.buf[start_byte..end_byte]), end, total)
+    })?;
     if position <= total as i64 {
         set_pos(inst, end as i64);
     }
@@ -294,24 +566,18 @@ pub(super) fn read(
 pub(super) fn read_line(
     inst: &Rc<RefCell<PyInstance>>,
     size_limit: Option<usize>,
-    fn_name: &str,
-) -> Result<String> {
-    let buffer = contents(inst, fn_name)?;
-    let total = str_codepoint_count(&buffer);
+    _fn_name: &str,
+) -> Result<Value> {
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let rest = &buffer[str_codepoint_offset(&buffer, start)..];
-    let window = match size_limit {
-        Some(limit) => str_codepoint_prefix(rest, limit),
-        None => rest,
-    };
-    let line = &window[..line_end(window, newline_mode(inst))];
-    let count = str_codepoint_count(line);
-    let result = line.to_string();
+    let (line, end, total) = with_state(inst, |state| {
+        let total = state.char_len;
+        let (start_byte, end_byte, end) = state.line_span(clamp_start(position, total), size_limit);
+        (Value::string(&state.buf[start_byte..end_byte]), end, total)
+    })?;
     if position <= total as i64 {
-        set_pos(inst, (start + count) as i64);
+        set_pos(inst, end as i64);
     }
-    Ok(result)
+    Ok(line)
 }
 
 /// `readlines(hint)`: whole lines until their accumulated length would exceed
@@ -320,34 +586,35 @@ pub(super) fn read_line(
 pub(super) fn read_lines(
     inst: &Rc<RefCell<PyInstance>>,
     hint: i64,
-    fn_name: &str,
-) -> Result<Vec<String>> {
-    let buffer = contents(inst, fn_name)?;
-    let total = str_codepoint_count(&buffer);
+    _fn_name: &str,
+) -> Result<Vec<Value>> {
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let mode = newline_mode(inst);
-
-    let mut remaining = &buffer[str_codepoint_offset(&buffer, start)..];
-    let mut lines = Vec::new();
-    let mut consumed = 0usize;
-    let mut length = 0i64;
-    while !remaining.is_empty() {
-        let line = &remaining[..line_end(remaining, mode)];
-        let count = str_codepoint_count(line);
-        consumed += count;
-        lines.push(line.to_string());
-        remaining = &remaining[line.len()..];
-        if hint > 0 {
-            let count = i64::try_from(count).unwrap_or(i64::MAX);
-            if count > hint - length {
-                break;
+    let (lines, end, total) = with_state(inst, |state| {
+        let total = state.char_len;
+        let start = clamp_start(position, total);
+        let mut offset = state.byte_offset(start);
+        let mut end = start;
+        let mut lines = Vec::new();
+        let mut length = 0i64;
+        while offset < state.buf.len() {
+            let rest = &state.buf[offset..];
+            let (bytes, chars) = line_extent(rest, state.ascii, None, state.newline);
+            lines.push(Value::string(&rest[..bytes]));
+            offset += bytes;
+            end += chars;
+            if hint > 0 {
+                let chars = i64::try_from(chars).unwrap_or(i64::MAX);
+                if chars > hint - length {
+                    break;
+                }
+                length += chars;
             }
-            length += count;
         }
-    }
+        state.remember(end, offset);
+        (lines, end, total)
+    })?;
     if position <= total as i64 {
-        set_pos(inst, (start + consumed) as i64);
+        set_pos(inst, end as i64);
     }
     Ok(lines)
 }
@@ -356,177 +623,502 @@ pub(super) fn read_lines(
 /// seen, splice the result at the cursor, and return the length of the
 /// *input* text (not of what was stored).
 pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, text: &str) -> Result<usize> {
-    if !is_initialized(inst) {
-        return Err(uninitialized("write"));
-    }
-    // CPython leaves both the cursor and backing buffer untouched for an empty
-    // write, including when the cursor is positioned far beyond EOF.
-    if text.is_empty() {
-        return Ok(0);
-    }
-    let input_len = str_codepoint_count(text);
-    let (stored, seen) = translate_for_write(newline_mode(inst), text);
-    splice(inst, &stored)?;
-    if seen != 0 {
-        let mut attrs = inst.borrow_mut();
-        let bits = match attrs.attrs.get_slot("_seen").map(Value::kind) {
-            Some(ValueKind::Int(bits)) => bits,
-            _ => 0,
-        };
-        attrs.attrs.insert_slot("_seen", Value::int(bits | seen));
-    }
-    Ok(input_len)
-}
-
-/// Splice text at the current character cursor, overwriting existing
-/// characters, NUL-padding a gap past EOF, and advancing the cursor.
-fn splice(inst: &Rc<RefCell<PyInstance>>, text: &str) -> Result<()> {
-    let written_len = str_codepoint_count(text);
-    let written_len_i64 = i64::try_from(written_len)
-        .map_err(|_| PyError::named("OverflowError", "new position too large".to_string()))?;
     let pos_i64 = get_pos(inst);
-    let new_pos_i64 = pos_i64
-        .checked_add(written_len_i64)
-        .ok_or_else(|| PyError::named("OverflowError", "new position too large".to_string()))?;
-    let pos = usize::try_from(pos_i64)
-        .map_err(|_| PyError::named("OverflowError", "new position too large".to_string()))?;
-    let new_pos = usize::try_from(new_pos_i64)
-        .map_err(|_| PyError::named("OverflowError", "new position too large".to_string()))?;
-    let buffer = match inst
-        .borrow()
-        .attrs
-        .get_slot("_buf")
-        .map(|value| value.kind())
-    {
-        Some(ValueKind::Str(buffer)) => buffer.to_string(),
-        _ => String::new(),
-    };
-    let total = str_codepoint_count(&buffer);
-
-    // Resolve character cursor positions to byte offsets before allocating.
-    // StringIO indexes characters, while the Rust backing is UTF-8 bytes.
-    let mut prefix_byte = buffer.len();
-    let mut end_byte = buffer.len();
-    if pos <= total {
-        let end = new_pos.min(total);
-        prefix_byte = str_codepoint_offset(&buffer, pos);
-        end_byte = prefix_byte + str_codepoint_offset(&buffer[prefix_byte..], end - pos);
+    let written = with_state(inst, |state| -> Result<Option<(usize, i64)>> {
+        // CPython leaves both the cursor and backing buffer untouched for an
+        // empty write, including when the cursor is positioned far beyond EOF
+        // (but still rejects an uninitialized object first).
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let text_ascii = text.is_ascii();
+        let input_len = if text_ascii {
+            text.len()
+        } else {
+            str_codepoint_count(text)
+        };
+        let (stored, seen) = translate_for_write(state.newline, text);
+        let written_len = match &stored {
+            Cow::Borrowed(_) => input_len,
+            Cow::Owned(stored) if text_ascii => stored.len(),
+            Cow::Owned(stored) => str_codepoint_count(stored),
+        };
+        let written_len_i64 = i64::try_from(written_len).map_err(|_| position_too_large())?;
+        let new_pos_i64 = pos_i64
+            .checked_add(written_len_i64)
+            .ok_or_else(position_too_large)?;
+        let pos = usize::try_from(pos_i64).map_err(|_| position_too_large())?;
+        let new_pos = usize::try_from(new_pos_i64).map_err(|_| position_too_large())?;
+        state.splice(pos, new_pos, &stored, text_ascii)?;
+        state.seen |= seen;
+        Ok(Some((input_len, new_pos_i64)))
+    })??;
+    match written {
+        Some((input_len, new_pos)) => {
+            set_pos(inst, new_pos);
+            Ok(input_len)
+        }
+        None => Ok(0),
     }
-
-    let capacity = if pos > total {
-        buffer
-            .len()
-            .checked_add(pos - total)
-            .and_then(|size| size.checked_add(text.len()))
-    } else {
-        prefix_byte
-            .checked_add(text.len())
-            .and_then(|size| size.checked_add(buffer.len() - end_byte))
-    }
-    .ok_or_else(|| PyError::named("OverflowError", "new buffer size too large".to_string()))?;
-    if capacity > u32::MAX as usize {
-        return Err(PyError::named(
-            "OverflowError",
-            "new buffer size too large".to_string(),
-        ));
-    }
-    let mut new_buffer = String::new();
-    new_buffer
-        .try_reserve_exact(capacity)
-        .map_err(|_| PyError::named("MemoryError", String::new()))?;
-    if pos > total {
-        new_buffer.push_str(&buffer);
-        new_buffer.extend(std::iter::repeat_n('\0', pos - total));
-    } else {
-        new_buffer.push_str(&buffer[..prefix_byte]);
-    }
-    new_buffer.push_str(text);
-    if end_byte < buffer.len() {
-        new_buffer.push_str(&buffer[end_byte..]);
-    }
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_buf", Value::string(new_buffer));
-    set_pos(inst, new_pos_i64);
-    Ok(())
 }
 
+/// `StringIO.seek`, with `_io_StringIO_seek_impl`'s check order and wording
+/// (CPython reports a nonzero `whence=2` offset as "cur-relative" too).
 pub(super) fn seek(
     inst: &Rc<RefCell<PyInstance>>,
     offset: i64,
     whence: i64,
-    fn_name: &str,
+    _fn_name: &str,
 ) -> Result<i64> {
-    let char_len = i64::try_from(character_len(inst, fn_name)?)
-        .map_err(|_| PyError::named("OverflowError", "new position too large".to_string()))?;
+    let char_len = i64::try_from(character_len(inst)?).map_err(|_| position_too_large())?;
+    if !(0..=2).contains(&whence) {
+        return Err(PyError::named(
+            "ValueError",
+            format!("Invalid whence ({whence}, should be 0, 1 or 2)"),
+        ));
+    }
+    if whence == 0 && offset < 0 {
+        return Err(PyError::named(
+            "ValueError",
+            format!("Negative seek position {offset}"),
+        ));
+    }
+    if whence != 0 && offset != 0 {
+        return Err(PyError::named(
+            "OSError",
+            "Can't do nonzero cur-relative seeks".to_string(),
+        ));
+    }
     let new_pos = match whence {
-        0 => {
-            if offset < 0 {
-                return Err(PyError::named(
-                    "ValueError",
-                    format!("{fn_name}(): negative seek position {offset}"),
-                ));
-            }
-            offset
-        }
-        1 => {
-            if offset != 0 {
-                return Err(PyError::named(
-                    "OSError",
-                    "Can't do nonzero cur-relative seeks".to_string(),
-                ));
-            }
-            get_pos(inst)
-        }
-        2 => {
-            if offset != 0 {
-                return Err(PyError::named(
-                    "OSError",
-                    "Can't do nonzero end-relative seeks".to_string(),
-                ));
-            }
-            char_len
-        }
-        _ => {
-            return Err(PyError::named(
-                "ValueError",
-                format!("{fn_name}(): unsupported whence value {whence}"),
-            ));
-        }
+        0 => offset,
+        1 => get_pos(inst),
+        _ => char_len,
     };
-    let clamped = new_pos.max(0);
-    set_pos(inst, clamped);
-    Ok(clamped)
+    set_pos(inst, new_pos);
+    Ok(new_pos)
 }
 
-pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, fn_name: &str) -> Result<i64> {
-    let char_len = character_len(inst, fn_name)?;
-    if size < char_len as i64 {
-        let buffer = contents(inst, fn_name)?;
-        let new_len = usize::try_from(size).expect("truncate size is validated as non-negative");
-        let new_buffer = str_codepoint_prefix(&buffer, new_len).to_string();
-        inst.borrow_mut()
-            .attrs
-            .insert_slot("_buf", Value::string(new_buffer));
-    }
+pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, _fn_name: &str) -> Result<i64> {
+    with_state(inst, |state| {
+        if size < state.char_len as i64 {
+            let new_len =
+                usize::try_from(size).expect("truncate size is validated as non-negative");
+            state.truncate(new_len);
+        }
+    })?;
     // CPython reports the requested size even though truncating past EOF does
     // not extend an in-memory stream.
     Ok(size)
 }
 
-pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Option<String>> {
-    let buffer = contents(inst, fn_name)?;
-    let total = str_codepoint_count(&buffer);
-    let start = usize::try_from(get_pos(inst))
-        .unwrap_or(usize::MAX)
-        .min(total);
-    if start >= total {
-        return Ok(None);
+pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, _fn_name: &str) -> Result<Option<Value>> {
+    let position = get_pos(inst);
+    let line = with_state(inst, |state| {
+        let start = clamp_start(position, state.char_len);
+        if start >= state.char_len {
+            return None;
+        }
+        let (start_byte, end_byte, end) = state.line_span(start, None);
+        Some((Value::string(&state.buf[start_byte..end_byte]), end))
+    })?;
+    Ok(line.map(|(line, end)| {
+        set_pos(inst, end as i64);
+        line
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! `StringIoState` against a codepoint-array model of CPython's
+    //! `stringio.c` (UCS4 buffer, `_PyIO_find_line_ending` on the
+    //! `limit`-codepoint window). The Python-level glue is covered by the
+    //! `test_stringio_linear_cursor_4009.py` parity fixture.
+
+    use super::*;
+
+    const MODES: [Newline; 5] = [
+        Newline::Universal,
+        Newline::Untranslated,
+        Newline::Lf,
+        Newline::Cr,
+        Newline::CrLf,
+    ];
+
+    /// ASCII, `\r` / `\n`, NUL, 2/3/4-byte UTF-8, and lone surrogates.
+    const ALPHABET: [u32; 12] = [
+        'a' as u32,
+        'b' as u32,
+        '\n' as u32,
+        '\r' as u32,
+        '\r' as u32,
+        0,
+        0xE9,
+        0x20AC,
+        0x1F600,
+        0xD800,
+        0xDC00,
+        'z' as u32,
+    ];
+
+    fn encode(cps: &[u32]) -> String {
+        let mut out = String::new();
+        for &cp in cps {
+            pyrust_core::push_codepoint(&mut out, cp);
+        }
+        out
     }
 
-    let rest = &buffer[str_codepoint_offset(&buffer, start)..];
-    let line = &rest[..line_end(rest, newline_mode(inst))];
-    let count = str_codepoint_count(line);
-    set_pos(inst, (start + count) as i64);
-    Ok(Some(line.to_string()))
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// CPython's line search over a window of codepoints.
+    fn model_line_len(window: &[u32], mode: Newline) -> usize {
+        let find = |needle: u32| {
+            window
+                .iter()
+                .position(|&c| c == needle)
+                .map_or(window.len(), |i| i + 1)
+        };
+        match mode {
+            Newline::Universal | Newline::Lf => find('\n' as u32),
+            Newline::Cr => find('\r' as u32),
+            Newline::CrLf => window
+                .windows(2)
+                .position(|pair| pair == ['\r' as u32, '\n' as u32])
+                .map_or(window.len(), |i| i + 2),
+            Newline::Untranslated => {
+                for (i, &c) in window.iter().enumerate() {
+                    if c == '\n' as u32 {
+                        return i + 1;
+                    }
+                    if c == '\r' as u32 {
+                        return if window.get(i + 1) == Some(&('\n' as u32)) {
+                            i + 2
+                        } else {
+                            i + 1
+                        };
+                    }
+                }
+                window.len()
+            }
+        }
+    }
+
+    fn model_translate(mode: Newline, text: &[u32]) -> Vec<u32> {
+        let (cr, lf) = ('\r' as u32, '\n' as u32);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            let c = text[i];
+            match mode {
+                Newline::Universal if c == cr => {
+                    out.push(lf);
+                    if text.get(i + 1) == Some(&lf) {
+                        i += 1;
+                    }
+                }
+                Newline::Cr if c == lf => out.push(cr),
+                Newline::CrLf if c == lf => out.extend([cr, lf]),
+                _ => out.push(c),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The state plus the `_pos` glue of the module-level functions.
+    struct Real {
+        state: StringIoState,
+        pos: i64,
+    }
+
+    impl Real {
+        fn write(&mut self, text: &str) -> usize {
+            if text.is_empty() {
+                return 0;
+            }
+            let (stored, seen) = translate_for_write(self.state.newline, text);
+            let written = str_codepoint_count(&stored);
+            let pos = usize::try_from(self.pos).unwrap();
+            self.state
+                .splice(pos, pos + written, &stored, text.is_ascii())
+                .unwrap();
+            self.state.seen |= seen;
+            self.pos += written as i64;
+            str_codepoint_count(text)
+        }
+
+        fn finish(&mut self, end: usize, total: usize) {
+            if self.pos <= total as i64 {
+                self.pos = end as i64;
+            }
+        }
+
+        fn read(&mut self, size: Option<usize>) -> String {
+            let total = self.state.char_len;
+            let (a, b, end) = self.state.read_span(clamp_start(self.pos, total), size);
+            let out = self.state.buf[a..b].to_string();
+            self.finish(end, total);
+            out
+        }
+
+        fn readline(&mut self, limit: Option<usize>) -> String {
+            let total = self.state.char_len;
+            let (a, b, end) = self.state.line_span(clamp_start(self.pos, total), limit);
+            let out = self.state.buf[a..b].to_string();
+            self.finish(end, total);
+            out
+        }
+    }
+
+    struct Model {
+        cps: Vec<u32>,
+        pos: usize,
+        mode: Newline,
+    }
+
+    impl Model {
+        fn write(&mut self, text: &[u32]) {
+            if text.is_empty() {
+                return;
+            }
+            let stored = model_translate(self.mode, text);
+            if self.pos > self.cps.len() {
+                self.cps.resize(self.pos, 0);
+            }
+            let end = (self.pos + stored.len()).min(self.cps.len());
+            self.cps.splice(self.pos..end, stored.iter().copied());
+            self.pos += stored.len();
+        }
+
+        fn read(&mut self, size: Option<usize>) -> Vec<u32> {
+            if self.pos >= self.cps.len() {
+                return Vec::new();
+            }
+            let avail = self.cps.len() - self.pos;
+            let n = size.map_or(avail, |s| s.min(avail));
+            let out = self.cps[self.pos..self.pos + n].to_vec();
+            self.pos += n;
+            out
+        }
+
+        fn readline(&mut self, limit: Option<usize>) -> Vec<u32> {
+            if self.pos >= self.cps.len() {
+                return Vec::new();
+            }
+            let avail = self.cps.len() - self.pos;
+            let window = &self.cps[self.pos..self.pos + limit.map_or(avail, |l| l.min(avail))];
+            let n = model_line_len(window, self.mode);
+            let out = window[..n].to_vec();
+            self.pos += n;
+            out
+        }
+    }
+
+    fn random_text(rng: &mut Rng) -> Vec<u32> {
+        let len = rng.below(9);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+            .collect()
+    }
+
+    fn check(real: &Real, model: &Model, context: &str) {
+        assert_eq!(real.state.buf, encode(&model.cps), "{context}: buffer");
+        assert_eq!(real.state.char_len, model.cps.len(), "{context}: char_len");
+        assert_eq!(real.pos, model.pos as i64, "{context}: pos");
+        assert!(
+            real.state.memo_char <= real.state.char_len,
+            "{context}: memo"
+        );
+        assert_eq!(
+            real.state.memo_byte,
+            str_codepoint_offset(&real.state.buf, real.state.memo_char),
+            "{context}: memo pair"
+        );
+        if real.state.ascii {
+            assert!(real.state.buf.is_ascii(), "{context}: ascii flag");
+        }
+    }
+
+    #[test]
+    fn state_matches_codepoint_model_under_random_ops() {
+        for (seed, &mode) in MODES.iter().enumerate() {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed as u64 + 1));
+            let mut real = Real {
+                state: StringIoState::new(mode),
+                pos: 0,
+            };
+            let mut model = Model {
+                cps: Vec::new(),
+                pos: 0,
+                mode,
+            };
+            for step in 0..4000 {
+                let context = format!("mode {mode:?} step {step}");
+                match rng.below(8) {
+                    0 | 1 => {
+                        let text = random_text(&mut rng);
+                        real.write(&encode(&text));
+                        model.write(&text);
+                    }
+                    2 => {
+                        let len = model.cps.len();
+                        let target = rng.below(len + 4);
+                        real.pos = target as i64;
+                        model.pos = target;
+                    }
+                    3 => {
+                        let size = match rng.below(3) {
+                            0 => None,
+                            _ => Some(rng.below(7)),
+                        };
+                        let got = real.read(size);
+                        let want = model.read(size);
+                        assert_eq!(got, encode(&want), "{context}: read({size:?})");
+                    }
+                    4 | 5 => {
+                        let limit = match rng.below(3) {
+                            0 => None,
+                            1 => Some(rng.below(4)),
+                            _ => Some(rng.below(40)),
+                        };
+                        let got = real.readline(limit);
+                        let want = model.readline(limit);
+                        assert_eq!(got, encode(&want), "{context}: readline({limit:?})");
+                    }
+                    6 => {
+                        let size = rng.below(model.cps.len() + 3);
+                        if size < real.state.char_len {
+                            real.state.truncate(size);
+                        }
+                        model.cps.truncate(size);
+                    }
+                    _ => {
+                        // Back to the start now and then so the buffer stays
+                        // small and lines get re-read from cold memos.
+                        if rng.below(4) == 0 {
+                            real.pos = 0;
+                            model.pos = 0;
+                        }
+                    }
+                }
+                check(&real, &model, &context);
+            }
+        }
+    }
+
+    #[test]
+    fn line_extent_limit_never_scans_past_the_first_terminator() {
+        // A short first line in a huge rest with a huge limit stays O(line).
+        let mut text = String::from("\u{e9}\u{1F600}x\n");
+        text.push_str(&"\u{20AC}".repeat(1 << 16));
+        assert_eq!(
+            line_extent(&text, false, Some(usize::MAX), Newline::Lf),
+            (2 + 4 + 1 + 1, 4)
+        );
+        // A `\r\n` straddling the 4-byte-per-codepoint cap: CPython's window
+        // holds `limit` codepoints, so only `\r` belongs to the line.
+        assert_eq!(
+            line_extent("ab\r\ncd", false, Some(3), Newline::Untranslated),
+            (3, 3)
+        );
+        assert_eq!(
+            line_extent("ab\r\ncd", false, Some(3), Newline::CrLf),
+            (3, 3)
+        );
+        assert_eq!(
+            line_extent("\u{e9}\r\n", false, Some(2), Newline::CrLf),
+            (3, 2)
+        );
+        assert_eq!(
+            line_extent("\u{e9}\r\n", false, Some(0), Newline::Lf),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn cursor_resolution_counts_lone_surrogates_as_one_codepoint() {
+        let cps = [0xD800, 'a' as u32, 0x1F600, 0xDC00, '\n' as u32, 0xE9];
+        let text = encode(&cps);
+        let mut state = StringIoState::new(Newline::Lf);
+        state.replace_buffer(&text);
+        assert!(!state.ascii);
+        assert_eq!(state.char_len, cps.len());
+        // Forward from the memo, backward from the memo, backward from the end.
+        for &index in &[3, 1, 5, 2, 6, 0, 4] {
+            assert_eq!(
+                state.byte_offset(index),
+                str_codepoint_offset(&text, index),
+                "index {index}"
+            );
+        }
+        assert_eq!(
+            codepoint_offset_back(text.as_bytes(), text.len(), 2),
+            3 + 1 + 4 + 3
+        );
+    }
+
+    #[test]
+    fn ascii_flag_only_clears_on_write_and_recomputes_on_truncate() {
+        let mut state = StringIoState::new(Newline::Lf);
+        state.splice(0, 3, "abc", true).unwrap();
+        assert!(state.ascii);
+        state.splice(3, 4, "\u{e9}", false).unwrap();
+        assert!(!state.ascii);
+        // Overwriting the only non-ASCII character keeps the flag clear.
+        state.splice(3, 4, "d", true).unwrap();
+        assert!(!state.ascii);
+        state.truncate(3);
+        assert!(state.ascii);
+        assert_eq!(state.buf, "abc");
+    }
+
+    #[test]
+    fn overseek_write_pads_with_nul_and_append_is_amortised() {
+        let mut state = StringIoState::new(Newline::Lf);
+        state.splice(0, 2, "ab", true).unwrap();
+        state.splice(5, 6, "\u{1F600}", false).unwrap();
+        assert_eq!(state.buf, "ab\0\0\0\u{1F600}");
+        assert_eq!(state.char_len, 6);
+        assert_eq!((state.memo_char, state.memo_byte), (6, state.buf.len()));
+
+        let mut state = StringIoState::new(Newline::Lf);
+        let mut reallocations = 0;
+        let mut capacity = state.buf.capacity();
+        for i in 0..100_000 {
+            state.splice(i, i + 1, "x", true).unwrap();
+            if state.buf.capacity() != capacity {
+                reallocations += 1;
+                capacity = state.buf.capacity();
+            }
+        }
+        assert_eq!(state.char_len, 100_000);
+        assert!(reallocations < 40, "{reallocations} reallocations");
+    }
+
+    #[test]
+    fn oversized_buffers_raise_overflow_without_mutating() {
+        let mut state = StringIoState::new(Newline::Lf);
+        state.splice(0, 2, "ab", true).unwrap();
+        let pos = u32::MAX as usize;
+        let err = state.splice(pos, pos + 1, "x", true).unwrap_err();
+        assert!(
+            err.to_string().contains("new buffer size too large"),
+            "{err}"
+        );
+        assert_eq!(state.buf, "ab");
+        assert_eq!(state.char_len, 2);
+    }
 }
