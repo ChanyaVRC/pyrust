@@ -51,6 +51,12 @@ pub(super) enum BuiltinCallProbe {
     /// The callee is a bound built-in method matching this site's cached
     /// direct dispatch handle (issue #3678).
     BoundMethod(crate::interpreter::DirectBoundMethod),
+    /// The callee is a bound method of a native-class instance matching
+    /// this site's cached guarded route (issue #4024). The plain `Call` loop
+    /// hands it to `call_positional_cached`, so the frame-line and caller-line
+    /// bookkeeping is the generic call's own; the consumer re-validates the
+    /// route's receiver class and class stamp before dispatching.
+    BoundNativeMethod(Rc<crate::interpreter::DirectBoundNativeRoute>),
     ClassAfterPrimitiveMiss,
     /// The callee is the plain class this site cached a construction plan
     /// for. The consumer validates the plan's stamp immediately before use.
@@ -303,9 +309,14 @@ impl Interpreter {
                 match cache.get(call_site) {
                     Some(CallBuiltinCacheEntry::BoundMethod(entry))
                         if entry.state_ptr.as_ptr() == std::rc::Rc::as_ptr(state)
-                            || entry.handle.matches_bound_method(function) =>
+                            || entry
+                                .handle
+                                .matches_bound_method(function, entry.native.as_deref()) =>
                     {
-                        BuiltinCallProbe::BoundMethod(entry.handle)
+                        match &entry.native {
+                            None => BuiltinCallProbe::BoundMethod(entry.handle),
+                            Some(route) => BuiltinCallProbe::BoundNativeMethod(Rc::clone(route)),
+                        }
                     }
                     _ => {
                         if crate::interpreter::DirectBoundMethod::is_bound_builtin_method(function)
@@ -365,6 +376,9 @@ impl Interpreter {
                 } else {
                     self.call_direct_bound_method_expanded(handle, function, arguments)
                 }
+            }
+            BuiltinCallProbe::BoundNativeMethod(route) => {
+                self.call_cached_bound_native_method(code, call_site, &route, function, arguments)
             }
             BuiltinCallProbe::ClassAfterPrimitiveMiss => {
                 let ValueKind::PyClass(class) = function.kind() else {
@@ -532,36 +546,111 @@ impl Interpreter {
                 dispatch(self, arguments)
             }
             BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod) => {
-                if let Some(handle) = crate::interpreter::DirectBoundMethod::resolve(&function) {
-                    if let ValueKind::BuiltinObject { state, .. } = function.kind() {
-                        let state_ptr = std::rc::Rc::downgrade(state);
-                        if let Some(slot) = code.call_builtin_cache.borrow_mut().get_mut_or_init(
-                            &code.insns,
-                            call_site,
-                            crate::bytecode::is_call_builtin_cache_site,
-                            || CallBuiltinCacheEntry::Empty,
-                        ) {
-                            if let CallBuiltinCacheEntry::BoundMethod(existing) = slot {
-                                existing.state_ptr = state_ptr;
-                                existing.handle = handle;
-                            } else {
-                                *slot = CallBuiltinCacheEntry::BoundMethod(Box::new(
-                                    super::formatting::CallBoundMethodCacheEntry {
-                                        state_ptr,
-                                        handle,
-                                    },
-                                ));
-                            }
-                        }
-                    }
+                if let Some((handle, native)) =
+                    crate::interpreter::DirectBoundMethod::resolve(&function)
+                {
+                    Self::store_bound_method_site(
+                        code,
+                        call_site,
+                        &function,
+                        handle,
+                        native.clone(),
+                    );
                     if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
                         return self.call_function_expanded(function, arguments);
+                    }
+                    if let Some(route) = native {
+                        return self.call_cached_bound_native_method(
+                            code, call_site, &route, function, arguments,
+                        );
                     }
                     return self.call_direct_bound_method_expanded(handle, function, arguments);
                 }
                 self.call_function_expanded(function, arguments)
             }
         }
+    }
+
+    /// Record `handle` (with the guarded route of a `Native` handle) as this
+    /// site's bound built-in method entry, keyed by the weak identity of
+    /// `function`'s `BoundMethodState` (issues #3678, #4024).
+    fn store_bound_method_site(
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        function: &Value,
+        handle: crate::interpreter::DirectBoundMethod,
+        native: Option<Rc<crate::interpreter::DirectBoundNativeRoute>>,
+    ) {
+        let ValueKind::BuiltinObject { state, .. } = function.kind() else {
+            return;
+        };
+        let state_ptr = std::rc::Rc::downgrade(state);
+        if let Some(slot) = code.call_builtin_cache.borrow_mut().get_mut_or_init(
+            &code.insns,
+            call_site,
+            crate::bytecode::is_call_builtin_cache_site,
+            || CallBuiltinCacheEntry::Empty,
+        ) {
+            if let CallBuiltinCacheEntry::BoundMethod(existing) = slot {
+                existing.state_ptr = state_ptr;
+                existing.handle = handle;
+                existing.native = native;
+            } else {
+                *slot = CallBuiltinCacheEntry::BoundMethod(Box::new(
+                    super::formatting::CallBoundMethodCacheEntry {
+                        state_ptr,
+                        handle,
+                        native,
+                    },
+                ));
+            }
+        }
+    }
+
+    /// Call a bound native-class method (`m = sio.readline; m()`) through the
+    /// guarded route its probe token carried (#4024). The token already
+    /// holds the route, so the call-site cache is not read again; only a
+    /// route whose receiver class or class lookup changed re-resolves, and
+    /// the fresh decision is stored for the next call.
+    fn call_cached_bound_native_method(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        route: &crate::interpreter::DirectBoundNativeRoute,
+        function: Value,
+        arguments: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        // Armed `setprofile` (like settrace / monitoring) takes the generic
+        // call inside `call_direct_bound_native_method`.
+        match self.call_direct_bound_native_method(route, &function, arguments) {
+            Some(result) => result,
+            None => self
+                .call_bound_native_method_after_stale_route(code, call_site, function, arguments),
+        }
+    }
+
+    /// Re-resolve a site whose native route no longer matches its receiver
+    /// (`__class__` reassignment, a changed class lookup), store the fresh
+    /// decision, and complete this call through it.
+    #[cold]
+    #[inline(never)]
+    fn call_bound_native_method_after_stale_route(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        function: Value,
+        arguments: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        if let Some((handle, native)) = crate::interpreter::DirectBoundMethod::resolve(&function) {
+            Self::store_bound_method_site(code, call_site, &function, handle, native.clone());
+            if let Some(route) = native
+                && let Some(result) =
+                    self.call_direct_bound_native_method(&route, &function, arguments)
+            {
+                return result;
+            }
+        }
+        self.call_function_expanded(function, arguments)
     }
 
     /// Warm per-site hit on a bound built-in method at `Insn::Call` (#3678).

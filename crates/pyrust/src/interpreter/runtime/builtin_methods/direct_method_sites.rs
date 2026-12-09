@@ -252,6 +252,207 @@ fn is_interpreter_routed_builtin_method(name: &str) -> bool {
     )
 }
 
+/// Resolve the registry entry a bound native-class method call reaches when
+/// `call_instance_bound_method` re-resolves `unbound` on the receiver class
+/// and hands it to `invoke_class_method` (#4024).
+///
+/// Accepts exactly the `unbound` values for which that generic route ends in
+/// `registration.dispatch([receiver, *args])` with no receiver validation,
+/// backing unwrapping, or protocol routing of its own:
+/// - a registered `MethodDescriptor` (a `ModuleFunction` is called unbound,
+///   `call_protocol.rs:419-424`);
+/// - no canonical primitive owner (`descriptor_owner_tag()` and
+///   `canonical_builtin_descriptor_owner_tag()` both `None`, so
+///   `resolve_and_validate_builtin_method` validates nothing and no canonical
+///   protocol dunder is routed);
+/// - not a primitive builtin method (`"<int|str|list|...>.<name>"`), which
+///   `call_instance_bound_method` dispatches on the instance's backing value;
+/// - not a dunder, a legacy protocol sentinel, or an interpreter-routed key.
+fn resolve_bound_native_registration(
+    unbound: &Value,
+) -> Option<&'static crate::builtin_registry::BuiltinReg> {
+    let ValueKind::BuiltinFunction(name) = unbound.kind() else {
+        return None;
+    };
+    let name: &'static str = name;
+    let registration = crate::builtin_registry::lookup_registration(name)?;
+    let metadata = registration.metadata;
+    if metadata.kind != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+        || metadata.descriptor_owner_tag().is_some()
+        || crate::interpreter::canonical_builtin_descriptor_owner_tag(unbound, Some(registration))
+            .is_some()
+        || metadata.python_name().starts_with("__")
+        || legacy_builtin_protocol_method(name).is_some()
+        || is_interpreter_routed_builtin_method(name)
+        || name
+            .split_once('.')
+            .is_some_and(|(owner, _)| is_subclassable_builtin_type_name(owner))
+    {
+        return None;
+    }
+    Some(registration)
+}
+
+/// Receiver check of a [`DirectBoundNativeRoute`] at call time.
+enum NativeRouteGuard {
+    /// Same class allocation and class stamp: the resolved decision holds.
+    Valid(Value),
+    /// The receiver is not an instance of the resolved class (its
+    /// `__class__` was reassigned, or another receiver reached the site).
+    OtherClass,
+    /// Same class, but some class was mutated since the route was resolved.
+    Stale,
+}
+
+/// Per-site route for a bound method of a native `pyrust_module` class
+/// instance called at an `Insn::Call` site (`m = sio.readline; m()`,
+/// `ap = arr.append; ap(x)`, #4024).
+///
+/// A bound built-in method on a `PyInstance` stores only its name; every call
+/// re-resolves that name on the receiver's *current* class
+/// (`call_instance_bound_method`: `lookup_class_attr` then
+/// `invoke_class_method`).  This route memoizes the outcome of that lookup
+/// under the same invalidation contract as the `CallMethod` native-method
+/// cache: the receiver class allocation (held weakly, so a cached site never
+/// keeps a class alive and a freed address can never be reused while the
+/// route exists), the class `mutation_version`, and the global class epoch.
+/// Any class-attribute write or delete anywhere in the MRO bumps the epoch,
+/// so a matching stamp proves `lookup_class_attr` would return the same
+/// value.  A Python override patched onto the class after binding therefore
+/// still wins, exactly as on the generic path.
+///
+/// `registration` is `None` when that lookup does not end in a direct
+/// registry dispatch (a Python override, a primitive builtin method, a
+/// missing attribute, ...): the site then calls the bound method through the
+/// generic path, without re-probing the class on every call.
+pub(crate) struct DirectBoundNativeRoute {
+    /// The bound method's name (`BoundMethodState::name`).
+    method: Box<str>,
+    class_ptr: std::rc::Weak<RefCell<PyClass>>,
+    class_version: std::cell::Cell<u64>,
+    epoch: std::cell::Cell<u64>,
+    registration: Option<&'static crate::builtin_registry::BuiltinReg>,
+}
+
+impl std::fmt::Debug for DirectBoundNativeRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectBoundNativeRoute")
+            .field("method", &self.method)
+            .field("class_ptr", &self.class_ptr.as_ptr())
+            .field("class_version", &self.class_version.get())
+            .field("epoch", &self.epoch.get())
+            .field("registration", &self.registration.map(|reg| reg.name))
+            .finish()
+    }
+}
+
+impl DirectBoundNativeRoute {
+    /// Resolve the route for a bound method named `method` whose receiver is
+    /// a `PyInstance`.  Dunder names keep their dedicated generic routing.
+    fn resolve(method: &str, receiver: &Value) -> Option<Self> {
+        if method.starts_with("__") {
+            return None;
+        }
+        let ValueKind::PyInstance(instance) = receiver.kind() else {
+            return None;
+        };
+        let class = Rc::clone(&instance.try_borrow().ok()?.class);
+        let (class_version, epoch) =
+            pyrust_core::class_cache_stamp(class.try_borrow().ok()?.mutation_version.get())?;
+        // `lookup_class_attr` runs no Python code, so the stamp read above is
+        // the one this decision was derived under.
+        let registration = lookup_class_attr(&class, method)
+            .as_ref()
+            .and_then(resolve_bound_native_registration);
+        Some(Self {
+            method: method.into(),
+            class_ptr: Rc::downgrade(&class),
+            class_version: std::cell::Cell::new(class_version),
+            epoch: std::cell::Cell::new(epoch),
+            registration,
+        })
+    }
+
+    /// Whether `receiver` is an instance of the class this route was resolved
+    /// on.  The route's weak reference keeps that allocation reserved, so a
+    /// pointer match identifies the same live class.
+    #[inline(always)]
+    fn is_class_of(&self, receiver: &Value) -> bool {
+        let ValueKind::PyInstance(instance) = receiver.kind() else {
+            return false;
+        };
+        instance.try_borrow().is_ok_and(|instance| {
+            std::ptr::eq(Rc::as_ptr(&instance.class), self.class_ptr.as_ptr())
+        })
+    }
+
+    /// Re-validate the receiver class identity and class stamp, cloning the
+    /// receiver for dispatch when both still match.
+    #[inline(always)]
+    fn guard(&self, receiver: &Value) -> NativeRouteGuard {
+        let ValueKind::PyInstance(instance) = receiver.kind() else {
+            return NativeRouteGuard::OtherClass;
+        };
+        let Ok(borrowed) = instance.try_borrow() else {
+            return NativeRouteGuard::OtherClass;
+        };
+        if self.class_ptr.strong_count() == 0
+            || !std::ptr::eq(Rc::as_ptr(&borrowed.class), self.class_ptr.as_ptr())
+        {
+            return NativeRouteGuard::OtherClass;
+        }
+        let Ok(class) = borrowed.class.try_borrow() else {
+            return NativeRouteGuard::OtherClass;
+        };
+        if pyrust_core::class_cache_stamp_matches(
+            class.mutation_version.get(),
+            self.class_version.get(),
+            self.epoch.get(),
+        ) {
+            NativeRouteGuard::Valid(receiver.clone())
+        } else {
+            NativeRouteGuard::Stale
+        }
+    }
+
+    /// Re-stamp a stale route in place when re-resolving `self.method` on the
+    /// receiver's (unchanged) class yields the same decision.  Returns `false`
+    /// when the decision changed, so the site must store a fresh route.
+    fn refresh(&self, receiver: &Value) -> bool {
+        let ValueKind::PyInstance(instance) = receiver.kind() else {
+            return false;
+        };
+        let Ok(borrowed) = instance.try_borrow() else {
+            return false;
+        };
+        let class = Rc::clone(&borrowed.class);
+        drop(borrowed);
+        if !std::ptr::eq(Rc::as_ptr(&class), self.class_ptr.as_ptr()) {
+            return false;
+        }
+        let Some((class_version, epoch)) = class
+            .try_borrow()
+            .ok()
+            .and_then(|class| pyrust_core::class_cache_stamp(class.mutation_version.get()))
+        else {
+            return false;
+        };
+        let registration = lookup_class_attr(&class, &self.method)
+            .as_ref()
+            .and_then(resolve_bound_native_registration);
+        let unchanged = match (registration, self.registration) {
+            (Some(fresh), Some(cached)) => std::ptr::eq(fresh, cached),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            self.class_version.set(class_version);
+            self.epoch.set(epoch);
+        }
+        unchanged
+    }
+}
+
 /// Exact receiver kind for a direct zero-arg bound `__len__` call (`xs.__len__()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectLenKind {
@@ -309,15 +510,21 @@ enum DirectBoundMethodRoute {
     Container(DirectContainerMethod),
     Len(DirectLenKind),
     Deque(DirectDequeOp),
+    /// Bound method of a native-class (or other `PyInstance`) receiver
+    /// (#4024).  The guarded [`DirectBoundNativeRoute`] lives beside this
+    /// marker in the call-site cache entry, and the probe hands it out as its
+    /// own token, so this handle stays a small `Copy` value.
+    Native,
 }
 
 /// Pre-resolved compact opaque dispatch handle for a bound built-in method
 /// called at an `Insn::Call` site (`ap = out.append; ap(x)`,
-/// `f = xs.__len__; f()`, `da = dq.append; da(x)`, issue #3678).
+/// `f = xs.__len__; f()`, `da = dq.append; da(x)`, issue #3678;
+/// `m = sio.readline; m()`, issue #4024).
 ///
-/// Subclass `PyInstance` receivers (other than exact `collections.deque`) and
-/// explicit descriptor bindings (`target_descriptor.is_some()`) decline to
-/// resolve and stay on the generic path.
+/// Explicit descriptor bindings (`target_descriptor.is_some()`), dunder
+/// methods of `PyInstance` receivers, and non-`PyInstance` receivers without
+/// a typed route decline to resolve and stay on the generic path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirectBoundMethod(DirectBoundMethodRoute);
 
@@ -328,8 +535,10 @@ impl DirectBoundMethod {
         pyrust_builtins::bound_method::is_bound_method(value)
     }
 
-    /// Resolve a bound built-in method `Value` into a reusable direct handle.
-    pub(crate) fn resolve(function: &Value) -> Option<Self> {
+    /// Resolve a bound built-in method `Value` into a reusable direct handle,
+    /// paired with the guarded route a `Native` handle dispatches through
+    /// (`None` for the typed routes).
+    pub(crate) fn resolve(function: &Value) -> Option<(Self, Option<Rc<DirectBoundNativeRoute>>)> {
         pyrust_builtins::bound_method::with_bound_method(
             function,
             |method, receiver, target_descriptor| {
@@ -338,22 +547,25 @@ impl DirectBoundMethod {
                 }
                 if method == "__len__" {
                     return DirectLenKind::classify(receiver)
-                        .map(|k| Self(DirectBoundMethodRoute::Len(k)));
+                        .map(|k| (Self(DirectBoundMethodRoute::Len(k)), None));
                 }
                 if let Some(container) = DirectContainerMethod::resolve(receiver, method) {
-                    return Some(Self(DirectBoundMethodRoute::Container(container)));
+                    return Some((Self(DirectBoundMethodRoute::Container(container)), None));
                 }
                 if crate::interpreter::is_exact_deque_value(receiver) {
                     let op = match method {
-                        "append" => DirectDequeOp::Append,
-                        "appendleft" => DirectDequeOp::AppendLeft,
-                        "pop" => DirectDequeOp::Pop,
-                        "popleft" => DirectDequeOp::PopLeft,
-                        _ => return None,
+                        "append" => Some(DirectDequeOp::Append),
+                        "appendleft" => Some(DirectDequeOp::AppendLeft),
+                        "pop" => Some(DirectDequeOp::Pop),
+                        "popleft" => Some(DirectDequeOp::PopLeft),
+                        _ => None,
                     };
-                    return Some(Self(DirectBoundMethodRoute::Deque(op)));
+                    if let Some(op) = op {
+                        return Some((Self(DirectBoundMethodRoute::Deque(op)), None));
+                    }
                 }
-                None
+                DirectBoundNativeRoute::resolve(method, receiver)
+                    .map(|route| (Self(DirectBoundMethodRoute::Native), Some(Rc::new(route))))
             },
         )
         .flatten()
@@ -361,9 +573,15 @@ impl DirectBoundMethod {
 
     /// Whether a distinct bound-method `Value` at the same call site (e.g.
     /// `for xs in lists: ap = xs.append; ap(x)`) targets the exact same method
-    /// and receiver kind as this cached handle.
+    /// and receiver kind as this cached handle.  A `Native` handle matches
+    /// through its cached `native` route: same method name and the receiver
+    /// is an instance of the route's class.
     #[inline]
-    pub(crate) fn matches_bound_method(self, function: &Value) -> bool {
+    pub(crate) fn matches_bound_method(
+        self,
+        function: &Value,
+        native: Option<&DirectBoundNativeRoute>,
+    ) -> bool {
         pyrust_builtins::bound_method::with_bound_method(
             function,
             |method, receiver, target_descriptor| {
@@ -381,10 +599,22 @@ impl DirectBoundMethod {
                         method == op.method_name()
                             && crate::interpreter::is_exact_deque_value(receiver)
                     }
+                    DirectBoundMethodRoute::Native => native.is_some_and(|route| {
+                        *route.method == *method && route.is_class_of(receiver)
+                    }),
                 }
             },
         )
         .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+impl DirectBoundNativeRoute {
+    /// Whether this route dispatches to a registry entry (`false`: declined,
+    /// the site calls generically).
+    pub(crate) fn dispatches(&self) -> bool {
+        self.registration.is_some()
     }
 }
 
@@ -1016,7 +1246,11 @@ impl Interpreter {
                 };
                 self.call_direct_container_method(c, receiver, args)
             }
-            DirectBoundMethodRoute::Len(_) | DirectBoundMethodRoute::Deque(_) => {
+            // A `Native` handle dispatches through its cached route
+            // (`call_direct_bound_native_method`); without it, generically.
+            DirectBoundMethodRoute::Len(_)
+            | DirectBoundMethodRoute::Deque(_)
+            | DirectBoundMethodRoute::Native => {
                 self.call_direct_bound_method_generic(function, args)
             }
         }
@@ -1032,6 +1266,83 @@ impl Interpreter {
             .map(|value| ExpandedCallArg { name: None, value })
             .collect();
         self.call_function_expanded(function.clone(), &expanded)
+    }
+
+    /// Guarded call of the bound method `function` through its native route
+    /// (#4024).
+    ///
+    /// Equivalent to the generic call `call_function_expanded(function, args)`
+    /// (`call_bound_method_dispatch` → `call_instance_bound_method` →
+    /// `invoke_class_method`):
+    /// - keyword arguments, and any call while `sys.settrace` /
+    ///   `sys.setprofile` / `sys.monitoring` are armed, *are* that generic
+    ///   call;
+    /// - the receiver must still be an instance of the route's class with an
+    ///   unchanged class stamp, so `lookup_class_attr` would return the same
+    ///   value (a stale stamp on the same class is re-derived in place);
+    /// - a route whose lookup declined a direct dispatch calls generically;
+    /// - otherwise it calls the same registry entry with the same
+    ///   `[receiver, *args]`: the vectorcall entry for in-range positional
+    ///   arity (an out-of-range arity takes the generic path so arity errors
+    ///   are produced there), else the expanded `dispatch`, which is the
+    ///   generic path's own final call and reports its own errors.
+    ///
+    /// Returns `None`, having run nothing, when the receiver class or its
+    /// lookup decision changed and the call site must re-resolve.
+    pub(crate) fn call_direct_bound_native_method(
+        &mut self,
+        route: &DirectBoundNativeRoute,
+        function: &Value,
+        args: &[ExpandedCallArg],
+    ) -> Option<Result<Value>> {
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS != 0
+            || args.iter().any(|arg| arg.name.is_some())
+        {
+            return Some(self.call_function_expanded(function.clone(), args));
+        }
+        let guard = pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
+            match route.guard(receiver) {
+                NativeRouteGuard::Stale if route.refresh(receiver) => route.guard(receiver),
+                guard => guard,
+            }
+        });
+        let receiver = match guard {
+            Some(NativeRouteGuard::Valid(receiver)) => receiver,
+            Some(NativeRouteGuard::OtherClass | NativeRouteGuard::Stale) => return None,
+            None => return Some(self.call_function_expanded(function.clone(), args)),
+        };
+        let Some(registration) = route.registration else {
+            drop(receiver);
+            return Some(self.call_function_expanded(function.clone(), args));
+        };
+        let argc = args.len() + 1;
+        if let Some(fast) = registration.fast {
+            if !(usize::from(registration.min_arity)..=usize::from(registration.max_arity))
+                .contains(&argc)
+            {
+                drop(receiver);
+                return Some(self.call_function_expanded(function.clone(), args));
+            }
+            let mut combined: smallvec::SmallVec<[Value; 5]> = smallvec::SmallVec::new();
+            combined.push(receiver);
+            combined.extend(args.iter().map(|arg| arg.value.clone()));
+            return Some(fast(self, &combined));
+        }
+        // Same buffer discipline as `invoke_class_method`'s registry tail.
+        let mut combined = std::mem::take(&mut self.cold.invoke_arg_buf);
+        combined.clear();
+        combined.push(ExpandedCallArg {
+            name: None,
+            value: receiver,
+        });
+        combined.extend(args.iter().map(|arg| ExpandedCallArg {
+            name: None,
+            value: arg.value.clone(),
+        }));
+        let result = (registration.dispatch)(self, &combined);
+        combined.clear();
+        self.cold.invoke_arg_buf = combined;
+        Some(result)
     }
 
     /// Expanded-argument entry for `call_with_builtin_site_cache` (cold miss
@@ -1192,5 +1503,298 @@ assert m_poly_bytes(b"abc") == b"ABC"
                 "{poly_fn} should demote to Megamorphic after second receiver shape"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_bound_native_route_tests {
+    use super::{Interpreter, Value, ValueKind};
+    use crate::interpreter::CallBuiltinCacheEntry;
+
+    /// The bound-method handle cached at the first plain `Call` site of the
+    /// module-level function `fn_name`: `Some(Some(true))` for a dispatching
+    /// native route, `Some(Some(false))` for a declined one, `Some(None)` for
+    /// another bound route, `None` when the site holds no bound entry.
+    fn call_site_route(interp: &mut Interpreter, fn_name: &str) -> Option<Option<bool>> {
+        let func = interp
+            .lookup_name(fn_name)
+            .expect("lookup succeeds")
+            .unwrap_or_else(|| panic!("{fn_name} must be defined"));
+        let ValueKind::UserFunction(f) = func.kind() else {
+            panic!("{fn_name} must be a UserFunction");
+        };
+        let code = f
+            .precompiled_code
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+            .expect("FnCode");
+        let pc = code
+            .insns
+            .iter()
+            .position(|insn| matches!(insn, crate::bytecode::Insn::Call(..)))
+            .expect("plain Call site");
+        match code.call_builtin_cache.borrow().get(pc) {
+            Some(CallBuiltinCacheEntry::BoundMethod(entry)) => {
+                let route = entry.native.as_ref().map(|route| route.dispatches());
+                // The native route and its handle marker are stored together.
+                assert_eq!(
+                    route.is_some(),
+                    matches!(entry.handle.0, super::DirectBoundMethodRoute::Native)
+                );
+                Some(route)
+            }
+            _ => None,
+        }
+    }
+
+    fn run(interp: &mut Interpreter, source: &str) {
+        interp
+            .exec_source(source, None, None)
+            .unwrap_or_else(|err| panic!("probe script must execute: {err}"));
+    }
+
+    #[test]
+    fn native_bound_methods_resolve_guarded_routes() {
+        // The native route lives in the cache entry, not in the handle.
+        assert!(
+            std::mem::size_of::<super::DirectBoundMethod>() <= 8,
+            "DirectBoundMethod grew to {} B",
+            std::mem::size_of::<super::DirectBoundMethod>()
+        );
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import io, array, re, collections
+
+def call0(m):
+    return m()
+
+def call1(m, x):
+    return m(x)
+
+def call_search(m, s):
+    return m(s)
+
+def call_extend(m, xs):
+    return m(xs)
+
+def call_declined(m, x):
+    return m(x)
+
+class L(list):
+    pass
+
+sio = io.StringIO("a\nb\nc\nd\n")
+lines = [call0(sio.readline) for _ in range(3)]
+arr = array.array("i")
+for idx in range(3):
+    call1(arr.append, idx)
+pat = re.compile(r"\d+")
+spans = [call_search(pat.search, s).span() for s in ("a1", "bb22")]
+dq = collections.deque()
+for idx in range(2):
+    call_extend(dq.extend, [idx, idx])
+lst = L()
+for idx in range(3):
+    call_declined(lst.append, idx)
+assert lines == ["a\n", "b\n", "c\n"], lines
+assert arr.tolist() == [0, 1, 2], arr
+assert spans == [(1, 2), (2, 4)], spans
+assert list(dq) == [0, 0, 1, 1], dq
+assert list(lst) == [0, 1, 2], lst
+"#,
+        );
+        for fn_name in ["call0", "call1", "call_search", "call_extend"] {
+            assert_eq!(
+                call_site_route(&mut interp, fn_name),
+                Some(Some(true)),
+                "{fn_name} must cache a dispatching native route"
+            );
+        }
+        // `list.append` on a list subclass keeps its backing-value dispatch:
+        // the site caches a declined route that calls generically.
+        assert_eq!(
+            call_site_route(&mut interp, "call_declined"),
+            Some(Some(false))
+        );
+    }
+
+    #[test]
+    fn native_route_preserves_call_time_reresolution() {
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import io
+
+def call0(m):
+    return m()
+
+class S(io.StringIO):
+    pass
+
+class Other(io.StringIO):
+    pass
+
+class Override(io.StringIO):
+    def readline(self, *args):
+        return "override"
+
+s = S("x\ny\nz\nw\n")
+m = s.readline
+patched = [call0(m), call0(m)]
+S.readline = lambda self: "patched"
+patched.append(call0(m))
+del S.readline
+patched.append(call0(m))
+
+t = S("1\n2\n3\n4\n5\n")
+mt = t.readline
+swapped = [call0(mt)]
+t.__class__ = Other
+swapped.append(call0(mt))
+t.__class__ = Override
+swapped.append(call0(mt))
+t.__class__ = S
+swapped.append(call0(mt))
+
+u = S("u1\nu2\nu3\n")
+mu = u.readline
+restamped = [call0(mu)]
+S.unrelated = 1
+restamped.append(call0(mu))
+del S.unrelated
+restamped.append(call0(mu))
+
+# PyRust re-resolves a stored bound built-in method on the receiver's
+# current class at every call; the cached route must keep that behaviour
+# exactly (a patched override wins, the native method returns once the
+# override is deleted, and a `__class__` swap follows the new class).
+assert patched == ["x\n", "y\n", "patched", "z\n"], patched
+assert swapped == ["1\n", "2\n", "override", "3\n"], swapped
+assert restamped == ["u1\n", "u2\n", "u3\n"], restamped
+"#,
+        );
+        // The site ends on a dispatching native route again.
+        assert_eq!(call_site_route(&mut interp, "call0"), Some(Some(true)));
+    }
+
+    /// Every outcome (result, or exception type and exact message) of a bound
+    /// native method called at a cached `Call` site equals the uncached
+    /// `m(*args)` call, on the site-filling call and on the cached hit,
+    /// including arities and argument types whose wording differs from
+    /// CPython today.
+    #[test]
+    fn native_route_outcomes_match_uncached_call() {
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import io, array, re, collections
+
+def call0(m):
+    return m()
+
+def call1(m, a):
+    return m(a)
+
+def call2(m, a, b):
+    return m(a, b)
+
+def call3(m, a, b, c):
+    return m(a, b, c)
+
+def call4(m, a, b, c, d):
+    return m(a, b, c, d)
+
+SITES = [call0, call1, call2, call3, call4]
+
+def outcome(thunk):
+    try:
+        return ("ok", repr(thunk()))
+    except BaseException as exc:
+        return ("err", type(exc).__name__, str(exc))
+
+factories = {
+    "readline": lambda: io.StringIO("abc\ndef\n").readline,
+    "tell": lambda: io.StringIO("abc").tell,
+    "append": lambda: array.array("i").append,
+    "search": lambda: re.compile(r"\d+").search,
+    "rotate": lambda: collections.deque([1, 2, 3]).rotate,
+    "write": lambda: io.StringIO().write,
+    "seek": lambda: io.StringIO("abc").seek,
+}
+cases = [
+    ("readline", ()), ("readline", (1,)), ("readline", ("x",)),
+    ("readline", (1, 2)), ("readline", (1, 2, 3)),
+    ("tell", ()), ("tell", (1,)), ("tell", (1, 2)),
+    ("append", ()), ("append", (1,)), ("append", ("x",)),
+    ("append", (2**40,)), ("append", (1, 2)),
+    ("search", ()), ("search", ("a12",)), ("search", (12,)),
+    ("search", ("a12", 2)), ("search", ("a12", 0, 10)),
+    ("search", ("a12", 0, 10, 5)),
+    ("rotate", ()), ("rotate", ("x",)), ("rotate", (1, 2)),
+    ("write", ()), ("write", (5,)), ("write", ("s", "t")),
+    ("seek", ()), ("seek", (1,)), ("seek", (1, 0)), ("seek", (1, 0, 0)),
+]
+mismatches = []
+for name, args in cases:
+    expected = outcome(lambda: factories[name]()(*args))
+    # The first call fills the site, the second hits the cached route.
+    for attempt in range(2):
+        m = factories[name]()
+        got = outcome(lambda: SITES[len(args)](m, *args))
+        if got != expected:
+            mismatches.append((name, args, attempt, got, expected))
+assert not mismatches, mismatches
+"#,
+        );
+        for fn_name in ["call0", "call1", "call2", "call3", "call4"] {
+            assert_eq!(
+                call_site_route(&mut interp, fn_name),
+                Some(Some(true)),
+                "{fn_name} must end on a dispatching native route"
+            );
+        }
+    }
+
+    #[test]
+    fn native_route_handle_matches_same_class_only() {
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import io
+
+class A(io.StringIO):
+    pass
+
+a1 = A("p\n")
+a2 = A("q\n")
+b = io.StringIO("r\n")
+m_a1 = a1.readline
+m_a2 = a2.readline
+m_a_tell = a1.tell
+m_b = b.readline
+"#,
+        );
+        let get = |interp: &mut Interpreter, name: &str| -> Value {
+            interp
+                .lookup_name(name)
+                .expect("lookup succeeds")
+                .unwrap_or_else(|| panic!("{name} must be defined"))
+        };
+        let m_a1 = get(&mut interp, "m_a1");
+        let (handle, native) =
+            super::DirectBoundMethod::resolve(&m_a1).expect("native route for A.readline");
+        let native = native.expect("A.readline resolves a native route");
+        assert!(native.dispatches());
+        let native = Some(&*native);
+        assert!(handle.matches_bound_method(&get(&mut interp, "m_a2"), native));
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_a_tell"), native));
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_b"), native));
+        // Without its cached route a `Native` handle never matches.
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_a2"), None));
     }
 }

@@ -159,6 +159,10 @@ pub(crate) struct CallBoundMethodCacheEntry {
     /// preventing ABA reuse without extending the receiver's lifetime.
     pub(crate) state_ptr: std::rc::Weak<std::cell::RefCell<Box<dyn std::any::Any>>>,
     pub(crate) handle: crate::interpreter::DirectBoundMethod,
+    /// Guarded route of a `Native` handle (bound method of a native-class
+    /// instance, issue #4024); `None` for the typed handles. Kept beside the
+    /// handle so the handle stays a small `Copy` probe token.
+    pub(crate) native: Option<std::rc::Rc<crate::interpreter::DirectBoundNativeRoute>>,
 }
 
 /// Per-call-site inline cache for a registered built-in callee, so hot calls
