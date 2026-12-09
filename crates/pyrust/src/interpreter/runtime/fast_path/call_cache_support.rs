@@ -901,11 +901,37 @@ mod type_one_arg_vectorcall_tests {
     fn type_one_arg_populates_vectorcall_fast_entry() {
         let type_cls = crate::interpreter::type_class_singleton();
         let type_val = Value::py_class(Rc::clone(&type_cls));
+        let int_cls = crate::interpreter::primitive_class_by_name("int").expect("int class");
         let code = make_call_code(1);
 
-        let first = run_site(&code, type_val.clone(), vec![Value::int(42)])
-            .expect("cold type(42) must succeed");
-        let int_cls = crate::interpreter::primitive_class_by_name("int").expect("int class");
+        // Zero-dispatch 1-arg `type(x)` with hooks clear (#4029): holding an
+        // exclusive borrow of `call_builtin_cache` proves `Insn::Call(0, 1)`
+        // returns `int` without probing or populating the per-PC call cache.
+        {
+            let _exclusive_cache_borrow = code.call_builtin_cache.borrow_mut();
+            let direct = run_site(&code, type_val.clone(), vec![Value::int(42)])
+                .expect("zero-dispatch type(42) must succeed without touching call_builtin_cache");
+            assert!(matches!(direct.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, &int_cls)));
+        }
+        assert!(code.call_builtin_cache.borrow().get(0).is_none());
+
+        // The cached fallback path (`call_positional_cached`) must still
+        // populate the 1-arg vectorcall fast entry for `type`.
+        let mut warm_interp = Interpreter::default();
+        let mut warm_regs = vec![type_val.clone(), Value::int(42)];
+        let mut warm_slice = unsafe { RegSlice::from_raw(warm_regs.as_mut_ptr(), warm_regs.len()) };
+        let first = warm_interp
+            .call_positional_cached(
+                &mut warm_slice,
+                code.num_locals,
+                0,
+                1,
+                type_val.clone(),
+                &code,
+                0,
+                super::PositionalCallCacheProbe::Unprobed,
+            )
+            .expect("cached fallback type(42) must succeed");
         assert!(matches!(first.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, &int_cls)));
 
         match code.call_builtin_cache.borrow().get(0) {
@@ -943,8 +969,35 @@ mod type_one_arg_vectorcall_tests {
         let type_cls = crate::interpreter::type_class_singleton();
         let type_val = Value::py_class(Rc::clone(&type_cls));
         let code = make_call_code(1);
-        run_site(&code, type_val.clone(), vec![Value::none()])
-            .expect("warm-up type(None) must succeed");
+
+        // Zero-dispatch 1-arg `type(None)` succeeds without populating the cache,
+        // while an unset argument register falls through to raise UnboundLocalError.
+        let direct_none = run_site(&code, type_val.clone(), vec![Value::none()])
+            .expect("zero-dispatch type(None) must succeed");
+        let none_cls =
+            crate::interpreter::primitive_class_by_name("NoneType").expect("NoneType class");
+        assert!(matches!(direct_none.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, &none_cls)));
+        let unset_err = run_site(&code, type_val.clone(), vec![Value::unset()])
+            .expect_err("type(<unset>) must fall through and raise NameError");
+        assert!(unset_err.class_name_is("NameError"));
+
+        // Populate the per-PC cache via `call_positional_cached` so every
+        // `probe_builtin_vectorcall` guard below is exercised on a warm entry.
+        let mut warm_interp = Interpreter::default();
+        let mut warm_regs = vec![type_val.clone(), Value::none()];
+        let mut warm_slice = unsafe { RegSlice::from_raw(warm_regs.as_mut_ptr(), warm_regs.len()) };
+        warm_interp
+            .call_positional_cached(
+                &mut warm_slice,
+                code.num_locals,
+                0,
+                1,
+                type_val.clone(),
+                &code,
+                0,
+                super::PositionalCallCacheProbe::Unprobed,
+            )
+            .expect("warm-up cached type(None) must succeed");
 
         assert!(matches!(
             Interpreter::probe_builtin_vectorcall(&code, 0, &type_val, &[]),
@@ -987,7 +1040,16 @@ mod type_one_arg_vectorcall_tests {
             Some(Rc::clone(&type_cls)),
             indexmap::IndexMap::new(),
         );
-        let sub_meta_val = Value::py_class(Rc::new(std::cell::RefCell::new(sub_meta)));
+        let sub_meta_rc = Rc::new(std::cell::RefCell::new(sub_meta));
+        assert!(
+            Interpreter::try_direct_unary_type_call(
+                Rc::as_ptr(&sub_meta_rc) as usize,
+                &Value::int(1),
+            )
+            .is_none(),
+            "type subclass must miss the canonical 1-arg type(x) zero-dispatch arm"
+        );
+        let sub_meta_val = Value::py_class(sub_meta_rc);
         assert!(matches!(
             Interpreter::probe_builtin_vectorcall(&code, 0, &sub_meta_val, &[Value::int(1)]),
             BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::Class)
