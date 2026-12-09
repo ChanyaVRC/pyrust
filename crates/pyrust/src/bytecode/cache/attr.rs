@@ -168,6 +168,48 @@ pub struct PropertyGetCacheEntry {
     pub fget: pyrust_core::WeakValueCache,
 }
 
+/// Boxed payload for [`AttrCacheEntry::NativePropertyGet`] (#4015).
+///
+/// Holds the registry dispatch entry that generic lookup ends in for a native
+/// `#[getter]` property (`io.StringIO.closed`, `datetime.date.year`, …):
+/// `call_builtin_function_value` runs the property's `fget` method descriptor
+/// (`Cls.prop.__get__`, or a plain method such as `io.StringIO.closed`) on a
+/// `PyInstance` receiver as exactly `dispatch([receiver])`.
+///
+/// Both object identities are weak.  `property` is the property object's
+/// state cell and `fget` the `PropertyState::fget` slot allocation observed at
+/// fill.  The class guards keep the property object itself in place, but
+/// `property.__init__` replaces its accessors in place without a class
+/// mutation, so a hit also requires the property to still hold that `fget`
+/// slot.  A weak slot handle keeps the address reserved (no ABA) without
+/// keeping the getter alive or adding a strong reference that the cycle
+/// collector would see.
+#[derive(Clone)]
+pub struct NativePropertyGetCacheEntry {
+    pub class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    pub class_version: u64,
+    pub epoch: u64,
+    pub dispatch: crate::builtin_registry::BuiltinDispatchFn,
+    pub property: std::rc::Weak<std::cell::RefCell<Box<dyn std::any::Any>>>,
+    pub fget: std::rc::Weak<Value>,
+}
+
+impl NativePropertyGetCacheEntry {
+    /// The cached dispatch entry while the property still holds the `fget`
+    /// slot observed at fill; `None` (a miss) once `property.__init__`
+    /// replaced the accessors, the cycle collector cleared them, or the
+    /// property is gone.
+    #[inline(always)]
+    pub(crate) fn current_dispatch(&self) -> Option<crate::builtin_registry::BuiltinDispatchFn> {
+        let state = self.property.upgrade()?;
+        let borrowed = state.try_borrow().ok()?;
+        let property = borrowed.downcast_ref::<pyrust_builtins::property::PropertyState>()?;
+        let current = property.partial_slot.is_none()
+            && std::ptr::eq(std::rc::Rc::as_ptr(&property.fget), self.fget.as_ptr());
+        current.then_some(self.dispatch)
+    }
+}
+
 /// Boxed payload for [`AttrCacheEntry::TupleItem`].
 #[derive(Clone)]
 pub struct TupleItemCacheEntry {
@@ -377,6 +419,16 @@ pub enum AttrCacheEntry {
     /// Replacing / deleting the property, or adding `__getattribute__` /
     /// `__getattr__`, bumps the class version / epoch and invalidates the entry.
     PropertyGet(Box<PropertyGetCacheEntry>),
+    /// Monomorphic native `#[getter]` property read cache (#4015).  Filled
+    /// when a `GetAttr` site on a `PyInstance` resolves to an exact built-in
+    /// `property` whose `fget` is a registered method descriptor (`__get__` or
+    /// non-dunder) with no canonical primitive owner, and the class has no
+    /// custom `__getattribute__` / `__getattr__`.  A hit (same class pointer +
+    /// version + epoch, the property still holding the observed `fget`, and no
+    /// trace / profile / `sys.monitoring` hook armed) calls the registry
+    /// dispatch entry with the receiver, exactly the call the slow path ends
+    /// in, skipping the MRO walk, descriptor dispatch and registry lookup.
+    NativePropertyGet(Box<NativePropertyGetCacheEntry>),
     /// Monomorphic tuple item descriptor read cache (the field accessors of a
     /// `namedtuple` class).  Filled when a `GetAttr` site on a `PyInstance`
     /// resolves to a registered tuple item descriptor
@@ -494,6 +546,7 @@ impl AttrCacheEntry {
             Self::SetInstanceAttr { entry } => (&entry.class_ptr, Instance),
             Self::SlotAttr(entry) | Self::SetSlotAttr(entry) => (&entry.class_ptr, Instance),
             Self::PropertyGet(entry) => (&entry.class_ptr, Instance),
+            Self::NativePropertyGet(entry) => (&entry.class_ptr, Instance),
             Self::TupleItem(entry) => (&entry.class_ptr, Instance),
             Self::NativeClassMethod(entry) => (&entry.class_ptr, Class),
             Self::ClassObjAttr(entry) => (&entry.class_ptr, Class),
@@ -576,6 +629,26 @@ impl AttrCacheEntry {
             class_version,
             epoch,
             value,
+        }))
+    }
+
+    /// Native `#[getter]` property read entry (#4015) for instances of
+    /// `class`, from the attribute domain's approved plan.
+    pub(crate) fn native_property_get(
+        class: &std::rc::Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        class_version: u64,
+        epoch: u64,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        property: std::rc::Weak<std::cell::RefCell<Box<dyn std::any::Any>>>,
+        fget: std::rc::Weak<Value>,
+    ) -> Self {
+        Self::NativePropertyGet(Box::new(NativePropertyGetCacheEntry {
+            class_ptr: std::rc::Rc::downgrade(class),
+            class_version,
+            epoch,
+            dispatch,
+            property,
+            fget,
         }))
     }
 
@@ -674,6 +747,15 @@ impl std::fmt::Debug for AttrCacheEntry {
                 write!(
                     f,
                     "PropertyGet({:?}, v{}, e{})",
+                    entry.class_ptr.as_ptr(),
+                    entry.class_version,
+                    entry.epoch
+                )
+            }
+            AttrCacheEntry::NativePropertyGet(entry) => {
+                write!(
+                    f,
+                    "NativePropertyGet({:?}, v{}, e{})",
                     entry.class_ptr.as_ptr(),
                     entry.class_version,
                     entry.epoch

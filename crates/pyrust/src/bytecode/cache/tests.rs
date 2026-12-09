@@ -1389,9 +1389,185 @@ fn attr_site_kind(interp: &mut crate::interpreter::Interpreter, name: &str) -> &
         Some(AttrCacheEntry::PolyAttr(_)) => "poly",
         Some(AttrCacheEntry::PolySetAttr(_)) => "poly-set",
         Some(AttrCacheEntry::ClassAttr(_)) => "class",
+        Some(AttrCacheEntry::PropertyGet(_)) => "property",
+        Some(AttrCacheEntry::NativePropertyGet(_)) => "native-property",
         Some(AttrCacheEntry::Megamorphic { .. }) => "megamorphic",
         Some(other) => panic!("unexpected attr cache entry {other:?}"),
     }
+}
+
+/// Issue #4015: a `GetAttr` site reading a native getter property (a
+/// `#[getter]` or `io`'s property-wrapped `closed` method) caches the
+/// getter's registry dispatch; class mutation (override, delete) and an
+/// in-place `property.__init__` invalidate it, and a class with `__getattr__`
+/// never fills it.
+#[test]
+fn native_getter_sites_cache_registry_dispatch_and_invalidate() {
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+import datetime
+import io
+
+class Sub(io.StringIO):
+    pass
+
+class Hooked(io.StringIO):
+    def __getattr__(self, name):
+        return "fallback:" + name
+
+def read_year(d):
+    return d.year
+def read_closed(o):
+    return o.closed
+def read_hooked(o):
+    return o.closed
+def read_override(o):
+    return o.closed
+def read_deleted(o):
+    return o.closed
+def read_reinit(o):
+    return o.closed
+
+d = datetime.date(2024, 1, 2)
+for _ in range(4):
+    assert read_year(d) == 2024
+
+s = io.StringIO()
+for _ in range(4):
+    assert read_closed(s) is False
+s.close()
+assert read_closed(s) is True
+
+h = Hooked()
+for _ in range(4):
+    assert read_hooked(h) is False
+
+sub = Sub()
+for _ in range(4):
+    assert read_override(sub) is False
+Sub.closed = property(lambda self: "overridden")
+for _ in range(4):
+    assert read_override(sub) == "overridden"
+
+for _ in range(4):
+    assert read_deleted(sub) == "overridden"
+del Sub.closed
+for _ in range(4):
+    assert read_deleted(sub) is False
+
+r = io.StringIO()
+for _ in range(4):
+    assert read_reinit(r) is False
+prop = vars(io.StringIO)["closed"]
+original = prop.fget
+property.__init__(prop, lambda self: "reinit")
+try:
+    reinit_seen = read_reinit(r)
+finally:
+    property.__init__(prop, original)
+assert reinit_seen == "reinit", reinit_seen
+for _ in range(4):
+    assert read_reinit(r) is False
+"#,
+            None,
+            None,
+        )
+        .expect("native getter cache probe script must execute");
+
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_year"),
+        "native-property",
+        "a pyrust_module! #[getter] (`date.year.__get__`) caches its dispatch"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_closed"),
+        "native-property",
+        "a plain native method wrapped in a property (`StringIO.closed`) caches"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_hooked"),
+        "empty",
+        "a class with __getattr__ must never cache a native getter"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_override"),
+        "property",
+        "overriding the native getter refills as a Python property"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_deleted"),
+        "native-property",
+        "deleting the override refills the inherited native getter"
+    );
+    assert_eq!(
+        attr_site_kind(&mut interp, "read_reinit"),
+        "native-property"
+    );
+}
+
+fn native_getter_stub(
+    _interp: &mut crate::interpreter::Interpreter,
+    _args: &[crate::interpreter::ExpandedCallArg],
+) -> crate::error::Result<Value> {
+    Ok(Value::none())
+}
+
+/// Issue #4015: the native getter payload is boxed (the enum stays within its
+/// 32-byte budget), holds the class, the property and its `fget` slot only
+/// weakly, and stops validating once `property.__init__` swaps the getter.
+#[test]
+fn native_property_get_entry_is_boxed_weak_and_tracks_fget_slot() {
+    let class = Rc::new(RefCell::new(PyClass::new("N", "N", None, IndexMap::new())));
+    let prop = pyrust_builtins::property::property(
+        Value::builtin_function("len"),
+        Value::none(),
+        Value::none(),
+    );
+    let pyrust_core::ValueKind::BuiltinObject { state, .. } = prop.kind() else {
+        panic!("a property is a builtin object");
+    };
+    let property = Rc::downgrade(state);
+    let fget = pyrust_builtins::property::with_property(&prop, |s| Rc::downgrade(&s.fget))
+        .expect("full property");
+    let entry =
+        AttrCacheEntry::native_property_get(&class, 2, 5, native_getter_stub, property, fget);
+    assert!(format!("{entry:?}").starts_with("NativePropertyGet("));
+    assert!(matches!(
+        entry.mono_class(),
+        Some((_, super::AttrCacheReceiver::Instance))
+    ));
+    let AttrCacheEntry::NativePropertyGet(payload) = &entry else {
+        unreachable!()
+    };
+    assert_eq!((payload.class_version, payload.epoch), (2, 5));
+    assert!(payload.current_dispatch().is_some());
+    // The cache never owns the class, the property or the getter.
+    assert_eq!(Rc::strong_count(&class), 1);
+    assert_eq!(payload.fget.strong_count(), 1);
+
+    // `property.__init__` replaces the accessors in place without any class
+    // mutation: the old `fget` slot dies (its address stays reserved) and the
+    // entry stops validating.
+    assert!(pyrust_builtins::property::reinit_property(
+        &prop,
+        Value::builtin_function("len"),
+        Value::none(),
+        Value::none(),
+        None,
+    ));
+    assert_eq!(payload.fget.strong_count(), 0);
+    assert!(payload.current_dispatch().is_none());
+
+    drop(prop);
+    assert!(payload.property.upgrade().is_none());
+    assert!(payload.current_dispatch().is_none());
+    let old_ptr = Rc::as_ptr(&class);
+    drop(class);
+    assert!(payload.class_ptr.upgrade().is_none());
+    assert_eq!(payload.class_ptr.as_ptr(), old_ptr);
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
 }
 
 /// Issue #3674: a second live class grows instance-dict / slot sites to a

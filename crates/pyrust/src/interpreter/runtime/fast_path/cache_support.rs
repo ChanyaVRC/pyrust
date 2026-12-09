@@ -161,7 +161,8 @@ fn attr_site_transition(
 /// Cache-fill for the `GetAttr` inline cache, called from `exec_get_attr`'s
 /// slow-path Miss arm. `#[inline(always)]` keeps cache maintenance adjacent to
 /// the hot opcode path (a `#[cold]` out-of-line split was measured to regress
-/// bound-method calls). Fills instance/class/native-classmethod shapes, grows
+/// bound-method calls). Fills instance/class/native-classmethod/property and
+/// native `#[getter]` property (#4015) shapes, grows
 /// instance-dict / slot sites to two classes, deopts other polymorphic or
 /// unsupported class-descriptor sites to `Megamorphic`, and resets stale
 /// same-class entries for revalidation (see [`attr_site_transition`]).
@@ -269,6 +270,18 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                         fget,
                     }))
                 }
+                ReadAttributeCachePlan::NativeProperty {
+                    dispatch,
+                    property,
+                    fget,
+                } => AttrCacheEntry::native_property_get(
+                    &inst.class,
+                    class_version,
+                    epoch,
+                    dispatch,
+                    property,
+                    fget,
+                ),
                 ReadAttributeCachePlan::TupleItem(index) => {
                     AttrCacheEntry::TupleItem(Box::new(TupleItemCacheEntry {
                         class_ptr,
