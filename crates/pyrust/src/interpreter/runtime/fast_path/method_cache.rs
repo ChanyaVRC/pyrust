@@ -440,6 +440,65 @@ impl Interpreter {
         drop(inst);
         Some((f, recv))
     }
+
+    /// Resolved form of `Insn::LoadSpecialForWith` (#4033): the plain Python
+    /// function a `with` statement's `__enter__` / `__exit__` load would bind
+    /// to `R[obj]`.
+    ///
+    /// The guards are exactly the `GetAttr` `ClassAttr` hit's (a user instance
+    /// of the cached class, class stamp unchanged, no instance-dict shadow of
+    /// the name), and the hit is taken only where that path would bind a
+    /// `Regular` function into a bound method. Returns the cached function
+    /// value itself (no allocation). `None` leaves the caller on the generic
+    /// `GetAttrForWith` path with nothing observed or mutated.
+    #[inline]
+    pub(super) fn resolve_special_method_cached(
+        regs: &RegSlice,
+        obj: crate::bytecode::Reg,
+        name_idx: u16,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+    ) -> Option<Value> {
+        use crate::bytecode::AttrCacheEntry;
+        let inst_rc = regs[obj as usize].as_some()?.as_py_instance_rc()?;
+        let cache = code.attr_cache.borrow();
+        let Some(AttrCacheEntry::ClassAttr(entry)) = cache.get(site_pc) else {
+            return None;
+        };
+        let name = code.names.get(name_idx as usize)?;
+        let inst = inst_rc.borrow();
+        let hit = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+            && !inst.attrs.contains_key(name.as_str())
+            && pyrust_core::class_cache_stamp_matches(
+                inst.class.borrow().mutation_version.get(),
+                entry.class_version,
+                entry.epoch,
+            );
+        drop(inst);
+        if !hit {
+            return None;
+        }
+        let function = entry.value.upgrade()?;
+        let regular = matches!(
+            function.kind(),
+            ValueKind::UserFunction(f) if matches!(f.kind, pyrust_core::UserFunctionKind::Regular)
+        );
+        regular.then_some(function)
+    }
+
+    /// The function a resolved `Insn::LoadSpecialForWith` left in `R[method]`
+    /// (its receiver is `R[func]`), or `None` for the generic form, whose
+    /// `R[method]` is `None`.
+    #[inline(always)]
+    pub(super) fn resolved_special_method(
+        regs: &RegSlice,
+        method: crate::bytecode::Reg,
+    ) -> Option<Rc<UserFunction>> {
+        match regs[method as usize].as_some()?.kind() {
+            ValueKind::UserFunction(function) => Some(Rc::clone(function)),
+            _ => None,
+        }
+    }
 }
 
 /// Typed dispatch target recovered from a warm per-site built-in method cache
@@ -588,5 +647,144 @@ impl Interpreter {
             || crate::bytecode::BuiltinMethodCacheEntry::Empty,
             entry,
         );
+    }
+}
+
+#[cfg(test)]
+mod with_special_method_tests {
+    // #4033: the fused `with` special-method load resolves only a plain Python
+    // function found on an unshadowed class. Python-visible behaviour is
+    // pinned by `tests/cases/runtime/test_with_method_fusion_4033.py`; these
+    // tests pin the route choice and that instance-dict `__enter__` /
+    // `__exit__` overrides keep pyrust's existing generic-route behaviour.
+    use super::{Interpreter, RegSlice, Value, ValueKind};
+    use crate::bytecode::{FnCode, Insn};
+
+    fn run(source: &str) -> Interpreter {
+        let mut interpreter = Interpreter::default();
+        let tokens = crate::lexer::Lexer::new(source).unwrap().into_tokens();
+        let program = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        interpreter.exec_program(&program, false).unwrap();
+        interpreter
+    }
+
+    fn global(interpreter: &Interpreter, name: &str) -> Value {
+        interpreter
+            .lookup_name(name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("global {name} must be bound"))
+    }
+
+    fn strings(items: &[&str]) -> Value {
+        Value::list(items.iter().map(|s| Value::string(*s)).collect())
+    }
+
+    const CM: &str = "\
+class CM:
+    def __enter__(self):
+        return 'class-enter'
+    def __exit__(self, t, v, tb):
+        return False
+def use(cm):
+    with cm as v:
+        return v
+";
+
+    #[test]
+    fn instance_dict_special_methods_keep_the_generic_route() {
+        let source = format!(
+            "{CM}\
+def boom(cm):
+    with cm:
+        raise KeyError('k')
+    return 'suppressed'
+plain = CM()
+warm = [use(plain) for _ in range(5)]
+over = CM()
+over.__enter__ = lambda: 'instance-enter'
+over.__exit__ = lambda t, v, tb: True
+overridden = [use(over) for _ in range(3)]
+after = [use(plain) for _ in range(3)]
+suppressed = [boom(over) for _ in range(3)]
+"
+        );
+        let interpreter = run(&source);
+        assert_eq!(global(&interpreter, "warm"), strings(&["class-enter"; 5]));
+        assert_eq!(
+            global(&interpreter, "overridden"),
+            strings(&["instance-enter"; 3])
+        );
+        assert_eq!(global(&interpreter, "after"), strings(&["class-enter"; 3]));
+        assert_eq!(
+            global(&interpreter, "suppressed"),
+            strings(&["suppressed"; 3])
+        );
+    }
+
+    #[test]
+    fn fused_load_resolves_only_unshadowed_plain_functions() {
+        let source = format!(
+            "{CM}\
+plain = CM()
+for _ in range(5):
+    use(plain)
+over = CM()
+over.__enter__ = lambda: 'instance-enter'
+over.__exit__ = lambda t, v, tb: True
+"
+        );
+        let interpreter = run(&source);
+        let function = global(&interpreter, "use");
+        let ValueKind::UserFunction(function) = function.kind() else {
+            panic!("use must be a Python function");
+        };
+        let code = function
+            .precompiled_code
+            .as_deref()
+            .and_then(|code| code.downcast_ref::<FnCode>())
+            .expect("a Python function carries its bytecode");
+        let sites: Vec<(usize, crate::bytecode::Reg, u16)> = code
+            .insns
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, insn)| match insn {
+                Insn::LoadSpecialForWith { obj, name_idx, .. } => Some((pc, *obj, *name_idx)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sites.len(), 3, "enter, normal exit and exceptional exit");
+
+        let resolve = |receiver: &Value| -> Vec<Option<String>> {
+            sites
+                .iter()
+                .map(|&(pc, obj, name_idx)| {
+                    let mut slots = vec![Value::none(); code.num_regs as usize];
+                    slots[obj as usize] = receiver.clone();
+                    // SAFETY: `slots` outlives `regs` and is not otherwise accessed.
+                    let regs = unsafe { RegSlice::from_raw(slots.as_mut_ptr(), slots.len()) };
+                    let resolved =
+                        Interpreter::resolve_special_method_cached(&regs, obj, name_idx, code, pc);
+                    resolved.map(|value| match value.kind() {
+                        ValueKind::UserFunction(f) => f.name.to_string(),
+                        _ => panic!("the fused load resolves only Python functions"),
+                    })
+                })
+                .collect()
+        };
+        // The warm loop never raised, so the exceptional-exit site stays cold.
+        let plain = resolve(&global(&interpreter, "plain"));
+        assert_eq!(
+            plain,
+            [
+                Some("__enter__".to_string()),
+                Some("__exit__".to_string()),
+                None
+            ]
+        );
+        // An instance-dict `__enter__` / `__exit__` shadows the class method:
+        // the fused load declines and the generic `GetAttrForWith` path runs.
+        assert_eq!(resolve(&global(&interpreter, "over")), [None, None, None]);
+        // A non-instance receiver never resolves.
+        assert_eq!(resolve(&Value::int(1)), [None, None, None]);
     }
 }

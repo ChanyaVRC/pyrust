@@ -978,6 +978,24 @@ impl Interpreter {
             Insn::Call(func, argc) | Insn::CallMemo(func, argc) => {
                 CallShape::Direct(reg(*func)?, first_of(func + 1, usize::from(*argc)))
             }
+            // Fused `with` special-method call (#4033): the callable the unfused
+            // `Call` saw. A resolved load (only possible when a hook was armed
+            // after it ran) left the function and its receiver; rebind them.
+            Insn::CallSpecialForWith { func, method, argc } => {
+                let receiver = reg(*func)?;
+                let callable = match (
+                    regs.get(*method as usize)
+                        .and_then(Value::as_some)
+                        .map(Value::kind),
+                    receiver.as_some().and_then(Value::as_py_instance_rc),
+                ) {
+                    (Some(ValueKind::UserFunction(function)), Some(instance)) => {
+                        Value::bound_method(Rc::clone(function), Rc::clone(instance))
+                    }
+                    _ => receiver,
+                };
+                CallShape::Direct(callable, first_of(func + 1, usize::from(*argc)))
+            }
             Insn::CallKw { func, total, .. } => {
                 CallShape::Direct(reg(*func)?, first_of(func + 1, usize::from(*total)))
             }

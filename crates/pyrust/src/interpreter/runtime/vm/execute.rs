@@ -1015,6 +1015,59 @@ impl Interpreter {
                     regs[desc.dst as usize] = vm_try!(r);
                 }
 
+                // Fused synchronous `with` `__enter__` / `__exit__` (#4033).
+                Insn::LoadSpecialForWith {
+                    dst,
+                    method,
+                    obj,
+                    name_idx,
+                    proto,
+                } => {
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+                        && let Some(function) = Self::resolve_special_method_cached(
+                            &regs,
+                            *obj,
+                            *name_idx,
+                            code,
+                            pc - 1,
+                        )
+                    {
+                        regs[*dst as usize] = regs[*obj as usize].clone();
+                        regs[*method as usize] = function;
+                        continue 'vm;
+                    }
+                    vm_try!(self.exec_get_attr_for_with(
+                        &mut regs, *dst, *obj, *name_idx, *proto, code, pc, num_locals,
+                    ));
+                    regs[*method as usize] = Value::none();
+                }
+                Insn::CallSpecialForWith { func, method, argc } => {
+                    let resolved = Self::resolved_special_method(&regs, *method);
+                    if let Some(function) = &resolved
+                        && vm_tramp_arity_may_fit(
+                            function.trampoline_arity.get(),
+                            (*argc as usize) + 1,
+                        )
+                    {
+                        let receiver = regs[*func as usize].clone();
+                        tramp_finish!(self.vm_tramp_try_method(
+                            *func,
+                            function,
+                            receiver,
+                            *func + 1,
+                            *argc,
+                            &mut unwind_state!(),
+                        ));
+                    }
+                    tramp_finish!(self.vm_exec_call_special_generic(
+                        code,
+                        *func,
+                        resolved,
+                        *argc,
+                        &mut unwind_state!(),
+                    ));
+                }
+
                 // ── Hot returns, append, yield & iteration ───────────────
                 Insn::Return(src) => tramp_return!(vm_try!(vm_read(&regs, *src, num_locals))),
                 Insn::ReturnNone => tramp_return!(Value::none()),

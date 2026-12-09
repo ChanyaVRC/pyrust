@@ -34,6 +34,7 @@ fn writable_dst(insn: &Insn, descs: &[InsnDesc]) -> Option<u32> {
         | Call(r, _)
         | CallMemo(r, _)
         | CallKw { func: r, .. }
+        | CallSpecialForWith { func: r, .. }
         | BuildList(r, _, _)
         | BuildListReserve(r, _)
         | BuildDictReserve(r, _)
@@ -53,8 +54,9 @@ fn writable_dst(insn: &Insn, descs: &[InsnDesc]) -> Option<u32> {
         CallMethodExpanded(desc_idx) => {
             Some(descs[*desc_idx as usize].as_call_method_expanded().dst)
         }
-        // `LoadSuperMethod` writes two registers and so, like `Unpack`, has no
-        // single destination: callers that kill facts handle it explicitly.
+        // `LoadSuperMethod` and `LoadSpecialForWith` write two registers and
+        // so, like `Unpack`, have no single destination: callers that kill
+        // facts handle them explicitly.
         CallSuperMethod(desc_idx) => Some(descs[*desc_idx as usize].as_call_super_method().dst),
         CallMethod { dst, .. }
         | Concat { dst, .. }
@@ -111,6 +113,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | Call(r, _)
         | CallMemo(r, _)
         | CallKw { func: r, .. }
+        | CallSpecialForWith { func: r, .. }
         | Move(r, _)
         | DeleteLocal(r, _, _) => f(*r),
         CallInlineBinOp(desc_idx, _) => f(descs[*desc_idx as usize].as_call_inline_binop().dst),
@@ -124,6 +127,10 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
             f(*recv);
         }
         CallSuperMethod(desc_idx) => f(descs[*desc_idx as usize].as_call_super_method().dst),
+        LoadSpecialForWith { dst, method, .. } => {
+            f(*dst);
+            f(*method);
+        }
         MatchExceptStar(desc_idx, _) => {
             let desc = descs[*desc_idx as usize].as_match_except_star();
             f(desc.src_group); // src_group is updated to remaining

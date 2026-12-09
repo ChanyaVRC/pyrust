@@ -59,6 +59,8 @@ fn insn_anchor_by_discriminant(insn: &Insn) -> bool {
             | Insn::CallMethodKw(..)
             | Insn::LoadSuperMethod { .. }
             | Insn::CallSuperMethod(..)
+            | Insn::LoadSpecialForWith { .. }
+            | Insn::CallSpecialForWith { .. }
             | Insn::RaiseValue(_)
             | Insn::RaiseExceptStarResidual(_)
             | Insn::RaiseFrom(..)

@@ -72,10 +72,16 @@ pub enum MirOp {
     /// Subscript write `obj[key] = val`.
     SetItem { obj: Val, key: Val, val: Val },
     /// Positional call `callee(args...)` (`is_memo` preserves `CallMemo`).
+    ///
+    /// `special_method` is `Some(method)` for a fused `with` special-method
+    /// call (`Insn::CallSpecialForWith`, #4033): `callee` is then the
+    /// receiver slot `LoadSpecialForWith` filled, and the call reads `method`
+    /// too. Never set together with `is_memo`.
     Call {
         callee: Val,
         args: Vec<Val>,
         is_memo: bool,
+        special_method: Option<Val>,
     },
     /// Construct a tuple from SSA values.
     BuildTuple(Vec<Val>),
@@ -337,10 +343,18 @@ macro_rules! for_each_op_use {
                 ($f)(key);
                 ($f)(val);
             }
-            MirOp::Call { callee, args, .. } => {
+            MirOp::Call {
+                callee,
+                args,
+                special_method,
+                ..
+            } => {
                 ($f)(callee);
                 for a in args {
                     ($f)(a);
+                }
+                if let Some(method) = special_method {
+                    ($f)(method);
                 }
             }
             MirOp::BuildTuple(elems) | MirOp::BuildList(elems) => {

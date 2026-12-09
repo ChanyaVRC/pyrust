@@ -19,6 +19,8 @@ pub(crate) fn is_attr_cache_site(insn: &Insn) -> bool {
         insn,
         Insn::GetAttr(..)
             | Insn::GetAttrForWith(..)
+            // Both forms read (resolved) or fill (generic) the `GetAttr` entry.
+            | Insn::LoadSpecialForWith { .. }
             | Insn::SetAttr(..)
             | Insn::CallMethod { .. }
             | Insn::CallMethodKw(..)
@@ -38,6 +40,8 @@ pub(crate) fn is_call_builtin_cache_site(insn: &Insn) -> bool {
             | Insn::CallKw { .. }
             // Generic form: a zero-argument `Call` of the loaded `super`.
             | Insn::LoadSuperMethod { .. }
+            // Generic form: a plain `Call` of the loaded special method.
+            | Insn::CallSpecialForWith { .. }
     )
 }
 

@@ -446,6 +446,28 @@ pub enum Insn {
     ///   5 = `async for` `__anext__`  — "'async for' received an object from
     ///        __aiter__ that does not implement __anext__: X"
     GetAttrForWith(Reg, Reg, u16, u8),
+    /// First half of a fused synchronous `with` special-method call (#4033):
+    /// the `__enter__` / `__exit__` load that [`Insn::GetAttrForWith`] would
+    /// make, without allocating the bound method.
+    ///
+    /// - Resolved: when frame-event hooks are off, `R[obj]` is a user instance,
+    ///   and this site's attribute cache holds a valid class-attribute entry
+    ///   for `names[name_idx]` (same class, class stamp unchanged, no
+    ///   instance-dict shadow) that is a plain Python function, then `R[dst]`
+    ///   = `R[obj]` (the receiver) and `R[method]` = that function.
+    /// - Generic: otherwise exactly `GetAttrForWith(dst, obj, name_idx,
+    ///   proto)` (`proto` is 0 for `__enter__`, 1 for `__exit__`) and
+    ///   `R[method]` = `None`.
+    ///
+    /// `R[method]` holds a Python function only in the resolved form, which is
+    /// how the paired [`Insn::CallSpecialForWith`] tells the two apart.
+    LoadSpecialForWith {
+        dst: Reg,
+        method: Reg,
+        obj: Reg,
+        name_idx: u16,
+        proto: u8,
+    },
     /// R[obj].names[name_idx] = R[val]
     SetAttr(Reg, u16, Reg),
     /// del R[obj].names[name_idx]
@@ -713,6 +735,15 @@ pub enum Insn {
     /// R[func].names[name_idx](R[args_base .. args_base + nargs])`, identical
     /// to `CallMethod` on the `super` object.
     CallSuperMethod(DescIdx),
+    /// Second half of a fused synchronous `with` special-method call (#4033),
+    /// paired with [`Insn::LoadSpecialForWith`] whose `dst` is `func`.
+    ///
+    /// Resolved form (`R[method]` is a Python function): `R[func] =
+    /// R[method](R[func], R[func + 1 .. func + 1 + argc])`, the call the bound
+    /// method would make. Generic form: exactly `Call(func, argc)`.
+    ///
+    /// `argc` is 0 (`__enter__()`) or 3 (`__exit__(type, value, traceback)`).
+    CallSpecialForWith { func: Reg, method: Reg, argc: u8 },
     /// return R[src]
     Return(Reg),
     /// return None

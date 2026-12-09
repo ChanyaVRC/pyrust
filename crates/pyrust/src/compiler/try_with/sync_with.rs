@@ -25,17 +25,26 @@ impl Compiler {
         let ctx_reg = self.compile_expr(expr);
 
         // VAR = ctx.__enter__()
-        // Use GetAttrForWith so AttributeError is converted to TypeError (#1656).
+        // The fused load converts AttributeError to TypeError exactly like
+        // GetAttrForWith (#1656), and a plain Python `__enter__` is called
+        // without allocating a bound method (#4033).
         let enter_name_idx = self.intern_name("__enter__");
         let enter_reg = self.alloc_temp();
-        self.emit(Insn::GetAttrForWith(
-            enter_reg,
-            ctx_reg,
-            enter_name_idx,
-            0, // sync with: __enter__
-        ));
+        let enter_method = self.alloc_temp();
+        self.emit(Insn::LoadSpecialForWith {
+            dst: enter_reg,
+            method: enter_method,
+            obj: ctx_reg,
+            name_idx: enter_name_idx,
+            proto: 0, // sync with: __enter__
+        });
         // Call __enter__() with no args: result goes to enter_reg
-        self.emit(Insn::Call(enter_reg, 0));
+        self.emit(Insn::CallSpecialForWith {
+            func: enter_reg,
+            method: enter_method,
+            argc: 0,
+        });
+        self.free_temp(enter_method);
 
         // Bind alias if present
         if let Some(tgt) = alias {
@@ -107,9 +116,10 @@ impl Compiler {
         self.set_lineno(with_header_lineno);
         let exc_tmp = self.alloc_temp();
         self.emit(Insn::LoadExc(exc_tmp));
-        // ctx.__exit__(type, exc, None)
+        // ctx.__exit__(type, exc, tb): the call window `exit_frame2 ..= +3`
+        // plus the fused load's method register at `+4` (#4033).
         let exit_frame2 = self.next_temp;
-        if exit_frame2.checked_add(4).is_none() {
+        if exit_frame2.checked_add(5).is_none() {
             self.failed = true;
             if self.error_msg.is_none() {
                 self.error_msg =
@@ -117,23 +127,29 @@ impl Compiler {
             }
             return;
         }
-        self.next_temp = exit_frame2 + 4;
-        if exit_frame2 + 3 > self.max_reg {
-            self.max_reg = exit_frame2 + 3;
+        self.next_temp = exit_frame2 + 5;
+        if exit_frame2 + 4 > self.max_reg {
+            self.max_reg = exit_frame2 + 4;
         }
+        let exit_method = exit_frame2 + 4;
         let class_name_idx = self.intern_name("__class__");
-        self.emit(Insn::GetAttrForWith(
-            exit_frame2,
-            ctx_reg,
-            exit_name_idx,
-            1, // sync with: __exit__
-        ));
+        self.emit(Insn::LoadSpecialForWith {
+            dst: exit_frame2,
+            method: exit_method,
+            obj: ctx_reg,
+            name_idx: exit_name_idx,
+            proto: 1, // sync with: __exit__
+        });
         self.emit(Insn::GetAttr(exit_frame2 + 1, exc_tmp, class_name_idx)); // exc_type
         self.emit(Insn::Move(exit_frame2 + 2, exc_tmp));
         // traceback: the real `__traceback__` of the in-flight exception (#2359),
         // materialised from its deferred placeholder.
         self.emit(Insn::LoadExcTraceback(exit_frame2 + 3, exc_tmp));
-        self.emit(Insn::Call(exit_frame2, 3));
+        self.emit(Insn::CallSpecialForWith {
+            func: exit_frame2,
+            method: exit_method,
+            argc: 3,
+        });
         let suppress_reg = exit_frame2;
         self.next_temp = exit_frame2 + 1;
         // If __exit__ returned truthy, suppress exception (EndExcept + skip re-raise)

@@ -125,6 +125,7 @@ impl BytecodeEmitter<'_> {
                 callee,
                 args,
                 is_memo,
+                special_method,
             } => {
                 self.emit_call(
                     block,
@@ -134,6 +135,7 @@ impl BytecodeEmitter<'_> {
                     *callee,
                     args,
                     *is_memo,
+                    *special_method,
                     dst_reg,
                     coalesced_target,
                     pending_override,
@@ -192,6 +194,7 @@ impl BytecodeEmitter<'_> {
         callee: Val,
         args: &[Val],
         is_memo: bool,
+        special_method: Option<Val>,
         dst_reg: Reg,
         coalesced_target: Option<Reg>,
         pending_override: &mut Option<(Val, Reg)>,
@@ -229,7 +232,16 @@ impl BytecodeEmitter<'_> {
             b
         };
 
-        let call_insn = if is_memo {
+        // The special method's own register lies below `scratch_base` and
+        // outside the window (it is live at the call alongside every window
+        // value), so neither window path above can clobber it.
+        let call_insn = if let Some(method) = special_method {
+            Insn::CallSpecialForWith {
+                func: base,
+                method: self.reg_of(method),
+                argc,
+            }
+        } else if is_memo {
             Insn::CallMemo(base, argc)
         } else {
             Insn::Call(base, argc)

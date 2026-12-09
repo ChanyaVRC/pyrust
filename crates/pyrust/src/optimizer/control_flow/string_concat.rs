@@ -73,6 +73,10 @@ fn apply_str_regs_transfer(
             str_regs.remove(func);
             str_regs.remove(recv);
         }
+        Insn::LoadSpecialForWith { dst, method, .. } => {
+            str_regs.remove(dst);
+            str_regs.remove(method);
+        }
         // Any other instruction that writes a register clears its string-ness.
         other => {
             if let Some(dst) = writable_dst(other, descs) {

@@ -225,9 +225,13 @@ pub fn format_mir_fn(func: &MirFn) -> String {
                     callee,
                     args,
                     is_memo,
+                    special_method,
                 } => {
                     let tag = if *is_memo { "call_memo" } else { "call" };
                     let _ = write!(out, "{tag} {}({})", fmt_val(*callee), fmt_vals(args));
+                    if let Some(method) = special_method {
+                        let _ = write!(out, " special={}", fmt_val(*method));
+                    }
                 }
                 MirOp::BuildTuple(elems) => {
                     let _ = write!(out, "build_tuple ({})", fmt_vals(elems));
