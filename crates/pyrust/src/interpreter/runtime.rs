@@ -199,10 +199,10 @@ mod builtin_methods {
     include!("runtime/builtin_methods.rs");
 }
 pub(crate) use builtin_methods::{
-    DirectBoundMethod, DirectContainerMethod, DirectNativeMethod, NativeClassMethodCachePlan,
-    adapt_builtin_subclass_method, bind_builtin_attribute, bind_builtin_class_special,
-    bind_cached_native_class_method, bind_descriptor_type_slot, builtin_callable_metadata,
-    builtin_callable_presentation, default_instance_state, dir_names,
+    DirectBoundMethod, DirectBoundNativeRoute, DirectContainerMethod, DirectNativeMethod,
+    NativeClassMethodCachePlan, adapt_builtin_subclass_method, bind_builtin_attribute,
+    bind_builtin_class_special, bind_cached_native_class_method, bind_descriptor_type_slot,
+    builtin_callable_metadata, builtin_callable_presentation, default_instance_state, dir_names,
     install_classmethod_generic_alias, install_native_class_getitem, is_builtin_callable_adapter,
     is_builtin_class_getitem_sentinel, is_class_bound_any_callable, is_descriptor_type_method,
     is_descriptor_type_registry_name, is_object_protocol_method,

@@ -505,15 +505,16 @@ impl DirectLenKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum DirectBoundMethodRoute {
     Container(DirectContainerMethod),
     Len(DirectLenKind),
     Deque(DirectDequeOp),
-    /// Bound method of a native-class (or other `PyInstance`) receiver,
-    /// guarded per call (#4024).  Shared with the call-site cache entry, so a
-    /// probe hands it out with one non-atomic reference-count bump.
-    Native(Rc<DirectBoundNativeRoute>),
+    /// Bound method of a native-class (or other `PyInstance`) receiver
+    /// (#4024).  The guarded [`DirectBoundNativeRoute`] lives beside this
+    /// marker in the call-site cache entry, and the probe hands it out as its
+    /// own token, so this handle stays a small `Copy` value.
+    Native,
 }
 
 /// Pre-resolved compact opaque dispatch handle for a bound built-in method
@@ -524,7 +525,7 @@ enum DirectBoundMethodRoute {
 /// Explicit descriptor bindings (`target_descriptor.is_some()`), dunder
 /// methods of `PyInstance` receivers, and non-`PyInstance` receivers without
 /// a typed route decline to resolve and stay on the generic path.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DirectBoundMethod(DirectBoundMethodRoute);
 
 impl DirectBoundMethod {
@@ -534,8 +535,10 @@ impl DirectBoundMethod {
         pyrust_builtins::bound_method::is_bound_method(value)
     }
 
-    /// Resolve a bound built-in method `Value` into a reusable direct handle.
-    pub(crate) fn resolve(function: &Value) -> Option<Self> {
+    /// Resolve a bound built-in method `Value` into a reusable direct handle,
+    /// paired with the guarded route a `Native` handle dispatches through
+    /// (`None` for the typed routes).
+    pub(crate) fn resolve(function: &Value) -> Option<(Self, Option<Rc<DirectBoundNativeRoute>>)> {
         pyrust_builtins::bound_method::with_bound_method(
             function,
             |method, receiver, target_descriptor| {
@@ -544,10 +547,10 @@ impl DirectBoundMethod {
                 }
                 if method == "__len__" {
                     return DirectLenKind::classify(receiver)
-                        .map(|k| Self(DirectBoundMethodRoute::Len(k)));
+                        .map(|k| (Self(DirectBoundMethodRoute::Len(k)), None));
                 }
                 if let Some(container) = DirectContainerMethod::resolve(receiver, method) {
-                    return Some(Self(DirectBoundMethodRoute::Container(container)));
+                    return Some((Self(DirectBoundMethodRoute::Container(container)), None));
                 }
                 if crate::interpreter::is_exact_deque_value(receiver) {
                     let op = match method {
@@ -558,50 +561,47 @@ impl DirectBoundMethod {
                         _ => None,
                     };
                     if let Some(op) = op {
-                        return Some(Self(DirectBoundMethodRoute::Deque(op)));
+                        return Some((Self(DirectBoundMethodRoute::Deque(op)), None));
                     }
                 }
                 DirectBoundNativeRoute::resolve(method, receiver)
-                    .map(|route| Self(DirectBoundMethodRoute::Native(Rc::new(route))))
+                    .map(|route| (Self(DirectBoundMethodRoute::Native), Some(Rc::new(route))))
             },
         )
         .flatten()
     }
 
-    /// The guarded native route this handle carries, if any (#4024).
-    #[inline(always)]
-    pub(crate) fn native_route(&self) -> Option<&DirectBoundNativeRoute> {
-        match &self.0 {
-            DirectBoundMethodRoute::Native(route) => Some(&**route),
-            _ => None,
-        }
-    }
-
     /// Whether a distinct bound-method `Value` at the same call site (e.g.
     /// `for xs in lists: ap = xs.append; ap(x)`) targets the exact same method
-    /// and receiver kind (native routes: receiver class) as this cached handle.
+    /// and receiver kind as this cached handle.  A `Native` handle matches
+    /// through its cached `native` route: same method name and the receiver
+    /// is an instance of the route's class.
     #[inline]
-    pub(crate) fn matches_bound_method(&self, function: &Value) -> bool {
+    pub(crate) fn matches_bound_method(
+        self,
+        function: &Value,
+        native: Option<&DirectBoundNativeRoute>,
+    ) -> bool {
         pyrust_builtins::bound_method::with_bound_method(
             function,
             |method, receiver, target_descriptor| {
                 if target_descriptor.is_some() {
                     return false;
                 }
-                match &self.0 {
+                match self.0 {
                     DirectBoundMethodRoute::Container(handle) => {
                         method == handle.method_name() && handle.receiver_matches(Some(receiver))
                     }
                     DirectBoundMethodRoute::Len(kind) => {
-                        method == "__len__" && DirectLenKind::classify(receiver) == Some(*kind)
+                        method == "__len__" && DirectLenKind::classify(receiver) == Some(kind)
                     }
                     DirectBoundMethodRoute::Deque(op) => {
                         method == op.method_name()
                             && crate::interpreter::is_exact_deque_value(receiver)
                     }
-                    DirectBoundMethodRoute::Native(route) => {
+                    DirectBoundMethodRoute::Native => native.is_some_and(|route| {
                         *route.method == *method && route.is_class_of(receiver)
-                    }
+                    }),
                 }
             },
         )
@@ -610,12 +610,11 @@ impl DirectBoundMethod {
 }
 
 #[cfg(test)]
-impl DirectBoundMethod {
-    /// `Some(true)` for a dispatching native route, `Some(false)` for a
-    /// declined (generic) native route, `None` for other routes.
-    pub(crate) fn native_route_dispatches(&self) -> Option<bool> {
-        self.native_route()
-            .map(|route| route.registration.is_some())
+impl DirectBoundNativeRoute {
+    /// Whether this route dispatches to a registry entry (`false`: declined,
+    /// the site calls generically).
+    pub(crate) fn dispatches(&self) -> bool {
+        self.registration.is_some()
     }
 }
 
@@ -1149,29 +1148,29 @@ impl Interpreter {
     /// `appendleft`/`pop`/`popleft`, #3678).
     #[inline(always)]
     pub(crate) fn try_call_direct_bound_method_fast(
-        handle: &DirectBoundMethod,
+        handle: DirectBoundMethod,
         function: &Value,
         args: &[Value],
     ) -> Result<Option<Value>> {
         match pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
-            match (&handle.0, args) {
+            match (handle.0, args) {
                 (DirectBoundMethodRoute::Container(c), [arg]) if !arg.is_unset() => {
-                    Self::try_call_direct_container_method_1arg_direct(*c, receiver, arg)
+                    Self::try_call_direct_container_method_1arg_direct(c, receiver, arg)
                 }
                 (DirectBoundMethodRoute::Len(kind), []) => Ok(kind.try_len(receiver)),
                 (DirectBoundMethodRoute::Container(c), []) => {
-                    Self::try_call_direct_container_method_0arg(*c, receiver)
+                    Self::try_call_direct_container_method_0arg(c, receiver)
                 }
                 (DirectBoundMethodRoute::Container(c), [arg0, arg1])
                     if !arg0.is_unset() && !arg1.is_unset() =>
                 {
-                    Self::try_call_direct_container_method_2arg_ref(*c, receiver, arg0, arg1)
+                    Self::try_call_direct_container_method_2arg_ref(c, receiver, arg0, arg1)
                 }
                 (DirectBoundMethodRoute::Deque(op), []) => {
-                    Self::try_call_direct_deque_op_0arg(*op, receiver)
+                    Self::try_call_direct_deque_op_0arg(op, receiver)
                 }
                 (DirectBoundMethodRoute::Deque(op), [arg]) if !arg.is_unset() => {
-                    Ok(Self::try_call_direct_deque_op_1arg(*op, receiver, arg))
+                    Ok(Self::try_call_direct_deque_op_1arg(op, receiver, arg))
                 }
                 _ => Ok(None),
             }
@@ -1235,54 +1234,49 @@ impl Interpreter {
     /// `BoundMethodState` borrow before running user code.
     pub(crate) fn call_direct_bound_method_slow(
         &mut self,
-        handle: &DirectBoundMethod,
+        handle: DirectBoundMethod,
         function: &Value,
         args: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
-        match &handle.0 {
+        match handle.0 {
             DirectBoundMethodRoute::Container(c) => {
                 let Some(receiver) = pyrust_builtins::bound_method::clone_bound_receiver(function)
                 else {
-                    return self.call_direct_bound_method_generic(function, &args);
+                    return self.call_direct_bound_method_generic(function, args);
                 };
-                self.call_direct_container_method(*c, receiver, args)
+                self.call_direct_container_method(c, receiver, args)
             }
-            DirectBoundMethodRoute::Len(_) | DirectBoundMethodRoute::Deque(_) => {
-                self.call_direct_bound_method_generic(function, &args)
-            }
-            DirectBoundMethodRoute::Native(route) => {
-                match self.call_direct_bound_native_method(route, function, &args) {
-                    Some(result) => result,
-                    None => self.call_direct_bound_method_generic(function, &args),
-                }
+            // A `Native` handle dispatches through its cached route
+            // (`call_direct_bound_native_method`); without it, generically.
+            DirectBoundMethodRoute::Len(_)
+            | DirectBoundMethodRoute::Deque(_)
+            | DirectBoundMethodRoute::Native => {
+                self.call_direct_bound_method_generic(function, args)
             }
         }
     }
 
-    /// Call a bound built-in method through the generic callable router with
-    /// positional `args` (the uncached `Insn::Call` behaviour).
-    pub(crate) fn call_direct_bound_method_generic(
+    fn call_direct_bound_method_generic(
         &mut self,
         function: &Value,
-        args: &[Value],
+        args: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
-        let expanded: ExpandedArgBuf = args
-            .iter()
-            .map(|value| ExpandedCallArg {
-                name: None,
-                value: value.clone(),
-            })
+        let expanded: Vec<ExpandedCallArg> = args
+            .into_iter()
+            .map(|value| ExpandedCallArg { name: None, value })
             .collect();
         self.call_function_expanded(function.clone(), &expanded)
     }
 
-    /// Guarded call through a native bound-method route (#4024).
+    /// Guarded call of the bound method `function` through its native route
+    /// (#4024).
     ///
-    /// Equivalent to calling the bound method through the generic router
+    /// Equivalent to the generic call `call_function_expanded(function, args)`
     /// (`call_bound_method_dispatch` → `call_instance_bound_method` →
-    /// `invoke_class_method`) with positional `args`:
-    /// - while `sys.settrace` / `sys.setprofile` / `sys.monitoring` are armed,
-    ///   it *is* that generic call;
+    /// `invoke_class_method`):
+    /// - keyword arguments, and any call while `sys.settrace` /
+    ///   `sys.setprofile` / `sys.monitoring` are armed, *are* that generic
+    ///   call;
     /// - the receiver must still be an instance of the route's class with an
     ///   unchanged class stamp, so `lookup_class_attr` would return the same
     ///   value (a stale stamp on the same class is re-derived in place);
@@ -1294,15 +1288,17 @@ impl Interpreter {
     ///   generic path's own final call and reports its own errors.
     ///
     /// Returns `None`, having run nothing, when the receiver class or its
-    /// lookup decision changed and the site must re-resolve.
+    /// lookup decision changed and the call site must re-resolve.
     pub(crate) fn call_direct_bound_native_method(
         &mut self,
         route: &DirectBoundNativeRoute,
         function: &Value,
-        args: &[Value],
+        args: &[ExpandedCallArg],
     ) -> Option<Result<Value>> {
-        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS != 0 {
-            return Some(self.call_direct_bound_method_generic(function, args));
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS != 0
+            || args.iter().any(|arg| arg.name.is_some())
+        {
+            return Some(self.call_function_expanded(function.clone(), args));
         }
         let guard = pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
             match route.guard(receiver) {
@@ -1313,11 +1309,11 @@ impl Interpreter {
         let receiver = match guard {
             Some(NativeRouteGuard::Valid(receiver)) => receiver,
             Some(NativeRouteGuard::OtherClass | NativeRouteGuard::Stale) => return None,
-            None => return Some(self.call_direct_bound_method_generic(function, args)),
+            None => return Some(self.call_function_expanded(function.clone(), args)),
         };
         let Some(registration) = route.registration else {
             drop(receiver);
-            return Some(self.call_direct_bound_method_generic(function, args));
+            return Some(self.call_function_expanded(function.clone(), args));
         };
         let argc = args.len() + 1;
         if let Some(fast) = registration.fast {
@@ -1325,11 +1321,11 @@ impl Interpreter {
                 .contains(&argc)
             {
                 drop(receiver);
-                return Some(self.call_direct_bound_method_generic(function, args));
+                return Some(self.call_function_expanded(function.clone(), args));
             }
             let mut combined: smallvec::SmallVec<[Value; 5]> = smallvec::SmallVec::new();
             combined.push(receiver);
-            combined.extend(args.iter().cloned());
+            combined.extend(args.iter().map(|arg| arg.value.clone()));
             return Some(fast(self, &combined));
         }
         // Same buffer discipline as `invoke_class_method`'s registry tail.
@@ -1339,9 +1335,9 @@ impl Interpreter {
             name: None,
             value: receiver,
         });
-        combined.extend(args.iter().map(|value| ExpandedCallArg {
+        combined.extend(args.iter().map(|arg| ExpandedCallArg {
             name: None,
-            value: value.clone(),
+            value: arg.value.clone(),
         }));
         let result = (registration.dispatch)(self, &combined);
         combined.clear();
@@ -1362,10 +1358,10 @@ impl Interpreter {
         }
         let pos: smallvec::SmallVec<[Value; 4]> =
             args.iter().map(|arg| arg.value.clone()).collect();
-        if let Some(result) = Self::try_call_direct_bound_method_fast(&handle, &function, &pos)? {
+        if let Some(result) = Self::try_call_direct_bound_method_fast(handle, &function, &pos)? {
             return Ok(result);
         }
-        self.call_direct_bound_method_slow(&handle, &function, pos)
+        self.call_direct_bound_method_slow(handle, &function, pos)
     }
 }
 
@@ -1539,7 +1535,13 @@ mod direct_bound_native_route_tests {
             .expect("plain Call site");
         match code.call_builtin_cache.borrow().get(pc) {
             Some(CallBuiltinCacheEntry::BoundMethod(entry)) => {
-                Some(entry.handle.native_route_dispatches())
+                let route = entry.native.as_ref().map(|route| route.dispatches());
+                // The native route and its handle marker are stored together.
+                assert_eq!(
+                    route.is_some(),
+                    matches!(entry.handle.0, super::DirectBoundMethodRoute::Native)
+                );
+                Some(route)
             }
             _ => None,
         }
@@ -1553,8 +1555,9 @@ mod direct_bound_native_route_tests {
 
     #[test]
     fn native_bound_methods_resolve_guarded_routes() {
+        // The native route lives in the cache entry, not in the handle.
         assert!(
-            std::mem::size_of::<super::DirectBoundMethod>() <= 16,
+            std::mem::size_of::<super::DirectBoundMethod>() <= 8,
             "DirectBoundMethod grew to {} B",
             std::mem::size_of::<super::DirectBoundMethod>()
         );
@@ -1783,10 +1786,15 @@ m_b = b.readline
                 .unwrap_or_else(|| panic!("{name} must be defined"))
         };
         let m_a1 = get(&mut interp, "m_a1");
-        let handle = super::DirectBoundMethod::resolve(&m_a1).expect("native route for A.readline");
-        assert_eq!(handle.native_route_dispatches(), Some(true));
-        assert!(handle.matches_bound_method(&get(&mut interp, "m_a2")));
-        assert!(!handle.matches_bound_method(&get(&mut interp, "m_a_tell")));
-        assert!(!handle.matches_bound_method(&get(&mut interp, "m_b")));
+        let (handle, native) =
+            super::DirectBoundMethod::resolve(&m_a1).expect("native route for A.readline");
+        let native = native.expect("A.readline resolves a native route");
+        assert!(native.dispatches());
+        let native = Some(&*native);
+        assert!(handle.matches_bound_method(&get(&mut interp, "m_a2"), native));
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_a_tell"), native));
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_b"), native));
+        // Without its cached route a `Native` handle never matches.
+        assert!(!handle.matches_bound_method(&get(&mut interp, "m_a2"), None));
     }
 }

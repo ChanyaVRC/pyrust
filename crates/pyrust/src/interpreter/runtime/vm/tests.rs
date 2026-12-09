@@ -3056,11 +3056,9 @@ f()
 
     #[test]
     fn bound_builtin_method_call_site_populates_and_hits_cache() {
-        // 16 B since #4024: the native route holds an `Rc` to its guarded
-        // per-site state; the probe token below still fits in 16 B.
         assert!(
-            std::mem::size_of::<crate::interpreter::DirectBoundMethod>() <= 16,
-            "DirectBoundMethod must stay <= 16 B (got {})",
+            std::mem::size_of::<crate::interpreter::DirectBoundMethod>() <= 8,
+            "DirectBoundMethod must stay <= 8 B (got {})",
             std::mem::size_of::<crate::interpreter::DirectBoundMethod>()
         );
         assert!(
