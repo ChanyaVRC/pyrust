@@ -143,9 +143,11 @@ impl Interpreter {
         }
 
         if is_module_scope && !regs[register as usize].is_unset() {
-            self.env
-                .borrow()
-                .record_namespace_binding_order_delete(name);
+            let env_ref = self.env.borrow();
+            env_ref.record_namespace_binding_order_delete(name);
+            if name == "__builtins__" {
+                env_ref.invalidate_namespace_builtins_capture();
+            }
         }
         let deleted = std::mem::replace(&mut regs[register as usize], Value::unset());
         if (!is_module_scope || !self.globals_exposed_for_environment(&self.env))
@@ -308,6 +310,9 @@ impl Interpreter {
             }
         }
         let from_env = root.borrow_mut().namespace_values_mut().remove(name);
+        if name == "__builtins__" {
+            root.borrow().invalidate_namespace_builtins_capture();
+        }
         let locals = self
             .explicit_locals_for_environment(&self.env)
             .unwrap_or_else(|| self.active_globals_dict());
@@ -492,6 +497,9 @@ impl Interpreter {
             me.borrow()
                 .record_namespace_binding_order_delete(name.as_str());
             let from_env = me.borrow_mut().namespace_values_mut().remove(name.as_str());
+            if name.as_str() == "__builtins__" {
+                me.borrow().invalidate_namespace_builtins_capture();
+            }
             let from_dict = globals
                 .dict_shift_remove(&PyKey::str_from(name.as_str()))
                 .ok()
@@ -548,6 +556,9 @@ impl Interpreter {
                 .borrow_mut()
                 .namespace_values_mut()
                 .remove(name.as_str());
+            if is_module_scope && name.as_str() == "__builtins__" {
+                self.env.borrow().invalidate_namespace_builtins_capture();
+            }
             let from_dict = globals.and_then(|globals| {
                 globals
                     .dict_shift_remove(&PyKey::str_from(name.as_str()))

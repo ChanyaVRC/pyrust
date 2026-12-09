@@ -49,7 +49,7 @@ pub use class_epoch::{
 };
 pub use cycle_guards::{CycleGuard, enter_repr_cycle_guard};
 pub use environment::{
-    CellSlot, EnvRef, EnvValues, Environment, EnvironmentStorage, NameSet,
+    BuiltinsCaptureCache, CellSlot, EnvRef, EnvValues, Environment, EnvironmentStorage, NameSet,
     NamespaceFastLocalCacheSource, NamespaceMirrorGuard, NamespaceStoreOutcome, NamespaceStoreSlot,
     namespace_name_interest_mask,
 };

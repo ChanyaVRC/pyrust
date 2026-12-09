@@ -385,6 +385,7 @@ impl Compiler {
             is_memo_pure: false,
             annotation_keys: SmallVec::new(),
             docstring: None,
+            docstring_value: std::cell::OnceCell::new(),
             class_kwarg_names: SmallVec::new(),
             closure_capture_map,
         });

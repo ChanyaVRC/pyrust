@@ -180,6 +180,14 @@ impl Environment {
                 },
                 Err(_) => outcome = GcTraverse::Opaque,
             }
+            match self.root_namespace.cached_custom_builtins.try_borrow() {
+                Ok(cached) => {
+                    if let Some(value) = cached.as_ref() {
+                        visitor.value(value);
+                    }
+                }
+                Err(_) => outcome = GcTraverse::Opaque,
+            }
         }
         if let Some(provider) = self.class_annotation.as_deref() {
             match provider {
@@ -217,11 +225,24 @@ impl Environment {
         } else {
             None
         };
+        let detached_builtins = if detached_parent.is_none() {
+            self.root_namespace
+                .builtins_capture_state
+                .set(BUILTINS_CAPTURE_UNCACHED);
+            self.root_namespace
+                .cached_custom_builtins
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut cached| cached.take())
+        } else {
+            None
+        };
         let detached_annotation = self.class_annotation.take();
         (
             detached_values,
             detached_parent,
             detached_globals,
+            detached_builtins,
             detached_annotation,
         )
     }
@@ -272,10 +293,72 @@ impl Environment {
 
     #[inline]
     pub fn record_namespace_env_binding(&self, name: &str) {
+        if name == "__builtins__" {
+            self.root_namespace.invalidate_builtins_capture();
+        }
         self.root_namespace.env_binding_interest.set(
             self.root_namespace.env_binding_interest.get() | namespace_name_interest_mask(name),
         );
         self.root_namespace.recompute_sync_fast_check_mask();
+    }
+
+    /// Fast-path probe of this root namespace's memoized `MakeFunction`
+    /// `__builtins__` capture without walking the lexical parent chain (#4014).
+    #[inline(always)]
+    pub fn cached_builtins_capture(&self) -> BuiltinsCaptureCache {
+        match self.root_namespace.builtins_capture_state.get() {
+            BUILTINS_CAPTURE_CANONICAL => BuiltinsCaptureCache::Canonical,
+            BUILTINS_CAPTURE_CUSTOM => {
+                if let Some(val) = self.root_namespace.cached_custom_builtins.borrow().as_ref() {
+                    BuiltinsCaptureCache::Custom(val.clone())
+                } else {
+                    BuiltinsCaptureCache::Miss
+                }
+            }
+            _ => BuiltinsCaptureCache::Miss,
+        }
+    }
+
+    /// Memoize the resolved `MakeFunction` `__builtins__` capture on this root
+    /// namespace when every mutation path to `"__builtins__"` is tracked (#4014).
+    ///
+    /// Authoritative namespaces (`globals()` escaped or explicit `exec`/`eval`)
+    /// are cached only when `globals` is a `PyDict` registered in
+    /// `NAMESPACE_ALIAS_OWNERS`; non-dict custom mappings remain uncached.
+    pub fn cache_builtins_capture(&self, captured: Option<Value>) {
+        let root = &*self.root_namespace;
+        if root.builtins_key_epoch.get() == u64::MAX {
+            return;
+        }
+        if root.mapping_authoritative() && !root.globals_alias_registered.get() {
+            return;
+        }
+        match captured {
+            None => {
+                let displaced = root.cached_custom_builtins.borrow_mut().take();
+                root.builtins_capture_state.set(BUILTINS_CAPTURE_CANONICAL);
+                drop(displaced);
+            }
+            Some(val) => {
+                let displaced = root.cached_custom_builtins.borrow_mut().replace(val);
+                root.builtins_capture_state.set(BUILTINS_CAPTURE_CUSTOM);
+                drop(displaced);
+            }
+        }
+        root.recompute_sync_fast_check_mask();
+    }
+
+    /// Invalidate this root namespace's memoized `__builtins__` capture and
+    /// advance its `builtins_key_epoch` (#4014).
+    #[inline]
+    pub fn invalidate_namespace_builtins_capture(&self) {
+        self.root_namespace.invalidate_builtins_capture();
+    }
+
+    /// Current `"__builtins__"` mutation epoch for this root namespace.
+    #[inline]
+    pub fn namespace_builtins_key_epoch(&self) -> u64 {
+        self.root_namespace.builtins_key_epoch.get()
     }
 
     #[inline]

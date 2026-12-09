@@ -276,11 +276,29 @@ impl Interpreter {
     /// Snapshot `globals["__builtins__"]` from `env`'s defining root at
     /// function-creation time, matching CPython's `_PyEval_BuiltinsFromGlobals`.
     /// Returns `None` when the root uses the canonical `builtins` module.
+    ///
+    /// Fast path (#4014): probes the root namespace's memoized capture state
+    /// directly through `env.root_namespace` (skipping the parent walk,
+    /// `live_mirrors()` allocation, `"__builtins__"` lookup, and TLS check)
+    /// whenever `"__builtins__"` has not changed since the last capture.
     #[inline]
     pub(crate) fn capture_function_builtins_for_env(
         &self,
         env: &pyrust_core::EnvRef,
     ) -> Option<Value> {
+        let cached = env.borrow().cached_builtins_capture();
+        match cached {
+            pyrust_core::BuiltinsCaptureCache::Canonical => None,
+            pyrust_core::BuiltinsCaptureCache::Custom(val) => Some(val),
+            pyrust_core::BuiltinsCaptureCache::Miss => {
+                self.capture_function_builtins_for_env_slow(env)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_function_builtins_for_env_slow(&self, env: &pyrust_core::EnvRef) -> Option<Value> {
         let root = crate::interpreter::module_env(env);
         let root_ref = root.borrow();
         let candidate = if root_ref.namespace_mapping_authoritative() {
@@ -293,7 +311,9 @@ impl Interpreter {
                 .namespace_fastlocal_value("__builtins__")
                 .or_else(|| root_ref.namespace_values().get("__builtins__").cloned())
         };
-        candidate.and_then(Self::capture_custom_builtins_val)
+        let captured = candidate.and_then(Self::capture_custom_builtins_val);
+        root_ref.cache_builtins_capture(captured.clone());
+        captured
     }
 
     /// Resolve `f.__builtins__` with CPython 3.12.3 semantics (#3959):

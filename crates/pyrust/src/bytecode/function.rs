@@ -107,6 +107,11 @@ pub struct FnProto {
     /// `co_consts[0]` / `__doc__` extraction.  `None` when no docstring
     /// is present.
     pub docstring: Option<String>,
+    /// Shared docstring `Value` materialized once per `FnProto` and cloned via
+    /// an O(1) refcount bump in `MakeFunction` (#4014), avoiding per-closure
+    /// `String` allocation and matching CPython's `mk().__doc__ is mk().__doc__`
+    /// identity.
+    pub docstring_value: std::cell::OnceCell<pyrust_core::Value>,
     /// PEP 487 keyword argument names from the class header (e.g. `key` in
     /// `class Foo(Base, key=val)`).  Parallel to the kwarg value registers in
     /// `MakeClass` (`kwarg_base..kwarg_base+kwarg_n`).  Empty for functions.
@@ -117,6 +122,21 @@ pub struct FnProto {
     /// `MakeFunction` / `MakeClass` time (1-to-1 parallel with
     /// `self.code.free_var_slots()`).
     pub closure_capture_map: SmallVec<[CaptureSource; 4]>,
+}
+
+impl FnProto {
+    /// Return the shared docstring `Value` for `MakeFunction` (`Value::none()`
+    /// when no docstring is present). Materializes the `Value` once per
+    /// `FnProto` so repeated closures share the same `str` object (#4014).
+    #[inline]
+    pub fn docstring_value(&self) -> pyrust_core::Value {
+        let Some(doc) = self.docstring.as_ref() else {
+            return pyrust_core::Value::none();
+        };
+        self.docstring_value
+            .get_or_init(|| pyrust_core::Value::string(doc.clone()))
+            .clone()
+    }
 }
 
 /// Resolve each parameter's static bind target once at compile time

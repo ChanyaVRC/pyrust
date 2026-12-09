@@ -262,6 +262,7 @@ impl Compiler {
             is_memo_pure,
             annotation_keys,
             docstring: fn_docstring,
+            docstring_value: std::cell::OnceCell::new(),
             class_kwarg_names: SmallVec::new(),
             closure_capture_map,
         });

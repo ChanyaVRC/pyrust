@@ -265,3 +265,43 @@ fn get_type_hints_evaluates_annotations_of_builtins_module_classes() {
         assert!(global_is_true(&interpreter, "ok"));
     });
 }
+
+/// Issue #4014: `-OO` strips function docstrings to `None` on every repeated
+/// closure creation, while normal mode shares one docstring `Value` per
+/// `FnProto` without letting per-function mutations leak to siblings.
+#[test]
+fn make_function_docstring_sharing_and_oo_stripping_4014() {
+    on_fresh_runtime_thread(|| {
+        let src = "\
+def mk():
+    def inner():
+        'a long docstring shared across closures in issue 4014'
+        return 1
+    return inner
+
+f1 = mk()
+f2 = mk()
+same_identity = f1.__doc__ is f2.__doc__
+doc_is_none = f1.__doc__ is None and f2.__doc__ is None
+f1.__doc__ = 'edited'
+sibling_intact = f2.__doc__ == mk().__doc__ and f2.__doc__ is mk().__doc__
+";
+        let normal = run_program(src);
+        assert!(global_is_true(&normal, "same_identity"));
+        assert!(!global_is_true(&normal, "doc_is_none"));
+        assert!(global_is_true(&normal, "sibling_intact"));
+
+        let tokens = Lexer::new(src).unwrap().into_tokens();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        let mut oo_interp = Interpreter::default();
+        let config = RuntimeConfig {
+            optimize: 2,
+            ..Default::default()
+        };
+        oo_interp.set_runtime_config(config);
+        oo_interp.exec_program(&program, false).unwrap();
+        assert!(global_is_true(&oo_interp, "doc_is_none"));
+        assert!(global_is_true(&oo_interp, "same_identity"));
+    });
+}
