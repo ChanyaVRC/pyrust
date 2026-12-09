@@ -118,16 +118,14 @@ pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size = parse_optional_size(user, fn_name)?;
-    Ok(Value::string(string_buffer::read(&inst, size, fn_name)?))
+    string_buffer::read(&inst, size, fn_name)
 }
 
 pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size_limit = parse_optional_size(user, fn_name)?;
-    Ok(Value::string(string_buffer::read_line(
-        &inst, size_limit, fn_name,
-    )?))
+    string_buffer::read_line(&inst, size_limit, fn_name)
 }
 
 /// `readlines(hint=-1)`: `None` or `hint <= 0` reads everything. A non-integer
@@ -159,18 +157,16 @@ pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value
     let inst = open_self_dot(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let hint = parse_hint(user)?;
-    let lines = string_buffer::read_lines(&inst, hint, fn_name)?
-        .into_iter()
-        .map(Value::string)
-        .collect();
-    Ok(Value::list(lines))
+    Ok(Value::list(string_buffer::read_lines(
+        &inst, hint, fn_name,
+    )?))
 }
 
 pub(super) fn write(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self(args, fn_name)?;
     require_one_arg(args, fn_name)?;
-    let s = match args[1].value.kind() {
-        ValueKind::Str(s) => s.to_string(),
+    let n_written = match args[1].value.kind() {
+        ValueKind::Str(s) => string_buffer::write(&inst, s)?,
         _ => {
             return Err(PyError::named(
                 "TypeError",
@@ -178,14 +174,13 @@ pub(super) fn write(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
             ));
         }
     };
-    let n_written = string_buffer::write(&inst, &s)?;
     Ok(Value::int(n_written as i64))
 }
 
 pub(super) fn getvalue(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    Ok(Value::string(string_buffer::contents(&inst, fn_name)?))
+    string_buffer::getvalue(&inst)
 }
 
 pub(super) fn seek(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -243,7 +238,7 @@ pub(super) fn flush(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self(args, fn_name)?;
     match string_buffer::next_line(&inst, fn_name)? {
-        Some(line) => Ok(Value::string(line)),
+        Some(line) => Ok(line),
         None => Err(PyError::named("StopIteration", String::new())),
     }
 }
@@ -275,7 +270,7 @@ fn open_initialized(args: &[ExpandedCallArg], fn_name: &str) -> Result<Rc<RefCel
 /// was created with `newline=None` or `newline=''`.
 pub(super) fn get_newlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_initialized(args, fn_name)?;
-    Ok(string_buffer::newlines(&inst))
+    string_buffer::newlines(&inst)
 }
 
 /// `StringIO.line_buffering`: always `False`.
@@ -309,7 +304,7 @@ pub(super) fn getstate(
 ) -> Result<Value> {
     let inst = open_initialized(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    let value = string_buffer::contents(&inst, fn_name)?;
+    let value = string_buffer::getvalue(&inst)?;
     let position = super::get_pos(&inst);
     let this = Value::py_instance(Rc::clone(&inst));
     let dict = interp.get_attr(&this, "__dict__")?;
@@ -320,8 +315,8 @@ pub(super) fn getstate(
         crate::builtin_modules::asyncio_rt::call_method(interp, &dict, "copy", &[])?
     };
     Ok(Value::tuple(vec![
-        Value::string(value),
-        string_buffer::newline_state(&inst),
+        value,
+        string_buffer::newline_state(&inst)?,
         Value::int(position),
         dict,
     ]))
