@@ -20,6 +20,10 @@ pub(crate) mod macros;
 pub(crate) mod asyncio_rt;
 pub(crate) mod asyncio_submodules;
 pub(crate) mod cli_support;
+#[cfg(any(unix, test))]
+pub(crate) mod crypt_engine;
+#[cfg(any(unix, test))]
+pub(crate) mod crypt_tables;
 pub(crate) mod ctypes_rt;
 #[cfg(any(unix, test))]
 pub(crate) mod curses_engine;
@@ -547,12 +551,19 @@ macro_rules! pyrust_builtin_modules {
                 }
                 "venv" => return venv::post_load_init(interp, module),
                 "webbrowser" => return webbrowser::post_load_init(interp, module),
+                "crypt" => return crypt::post_load_init(interp, module),
                 #[cfg(unix)]
                 "curses" => return curses::post_load_init(interp, module),
                 #[cfg(unix)]
                 "curses.has_key" => return curses_has_key::post_load_init(interp, module),
                 #[cfg(unix)]
                 "curses.panel" => return curses_panel::post_load_init(interp, module),
+                #[cfg(unix)]
+                "nis" => return nis::post_load_init(interp, module),
+                #[cfg(unix)]
+                "ossaudiodev" => return ossaudiodev::post_load_init(interp, module),
+                #[cfg(unix)]
+                "spwd" => return spwd::post_load_init(interp, module),
                 "multiprocessing.util" => {
                     return multiprocessing_util::post_load_init(interp, module);
                 }
@@ -1541,6 +1552,16 @@ pyrust_builtin_modules! {
     resource,
     #[cfg(unix)]
     syslog,
+    // PEP 594 legacy Unix stdlib modules implemented natively in Rust (#4000).
+    #[cfg(unix)]
+    _crypt,
+    crypt,
+    #[cfg(unix)]
+    nis,
+    #[cfg(unix)]
+    ossaudiodev,
+    #[cfg(unix)]
+    spwd,
     // `ftplib`, `smtplib`, `poplib`, and `imaplib` (issue #3258): 100% native-Rust
     // Python 3.12 internet protocol client modules built over `socket` and `ssl`
     // using PyRust's expanded macro toolkit.

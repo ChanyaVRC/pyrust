@@ -506,7 +506,7 @@ import dbm.ndbm
 import multiprocessing.popen_fork
 import multiprocessing.popen_forkserver
 import multiprocessing.popen_spawn_posix
-names = ["_curses", "_curses_panel", "_dbm", "_gdbm", "_posixshmem", "_posixsubprocess", "curses", "fcntl", "grp", "posix", "pty", "pwd", "readline", "resource", "syslog", "termios", "tty"]
+names = ["_crypt", "_curses", "_curses_panel", "_dbm", "_gdbm", "_posixshmem", "_posixsubprocess", "crypt", "curses", "fcntl", "grp", "nis", "ossaudiodev", "posix", "pty", "pwd", "readline", "resource", "spwd", "syslog", "termios", "tty"]
 for name in names:
     print(name, list(vars(__import__(name))))
 for name, module in [("asyncio.unix_events", asyncio.unix_events),
