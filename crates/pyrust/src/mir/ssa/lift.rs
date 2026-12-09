@@ -181,11 +181,33 @@ impl BlockBuilder<'_, '_> {
                         callee,
                         args,
                         is_memo,
+                        special_method: None,
                     },
                     ln,
                     sp,
                 );
                 self.write_reg(*base, v, ln, sp);
+            }
+            // Fused `with` special-method call (#4033): a plain call window,
+            // so lowering keeps `Call`'s in-place window reuse.
+            Insn::CallSpecialForWith { func, method, argc } => {
+                let callee = self.read_reg(*func, ln, sp);
+                let mut args = Vec::with_capacity(*argc as usize);
+                for i in 0..(*argc as u32) {
+                    args.push(self.read_reg(*func + 1 + i, ln, sp));
+                }
+                let method = self.read_reg(*method, ln, sp);
+                let v = self.emit_def(
+                    MirOp::Call {
+                        callee,
+                        args,
+                        is_memo: false,
+                        special_method: Some(method),
+                    },
+                    ln,
+                    sp,
+                );
+                self.write_reg(*func, v, ln, sp);
             }
             Insn::BuildTuple(dst, base, n_elems) | Insn::BuildList(dst, base, n_elems) => {
                 let mut elems = Vec::with_capacity(*n_elems as usize);

@@ -366,6 +366,13 @@ macro_rules! dispatch_insn_operands {
             Call(base, argc) | CallMemo(base, argc) => {
                 $v.call_window(base, *argc as u32 + 1);
             }
+            // Fused `with` special-method call (#4033): the plain call window
+            // (receiver slot plus arguments) and the loaded method. SSA lifting
+            // turns it into a `MirOp::Call` carrying the method.
+            CallSpecialForWith { func, method, argc } => {
+                $v.call_window(func, *argc as u32 + 1);
+                $v.read_reg(method);
+            }
             CallKw { func, total, .. } => {
                 $v.call_window(func, *total as u32 + 1);
             }
@@ -450,6 +457,17 @@ macro_rules! dispatch_insn_operands {
                 $v.read_reg(callee);
                 $v.write_reg(func);
                 $v.write_reg(recv);
+            }
+            // Fused `with` special-method load (#4033): reads the context
+            // manager and defines the method and the receiver slot. The method
+            // is defined first so linear scan hands it the lower register,
+            // leaving the receiver free to head the call's argument window.
+            LoadSpecialForWith {
+                dst, method, obj, ..
+            } => {
+                $v.read_reg(obj);
+                $v.write_reg(method);
+                $v.write_reg(dst);
             }
             CallSuperMethod(_) => {
                 let Some(InsnDesc::CallSuperMethod(CallSuperMethodDesc {

@@ -430,6 +430,24 @@ fn insn_reg_access(
                 RegAccess::None
             }
         }
+        Insn::LoadSpecialForWith {
+            dst, method, obj, ..
+        } => {
+            if *obj == target {
+                RegAccess::Reads
+            } else if *dst == target || *method == target {
+                RegAccess::WritesOnly
+            } else {
+                RegAccess::None
+            }
+        }
+        Insn::CallSpecialForWith { func, method, argc } => {
+            if *method == target || reg_in_range(target, *func, 1 + u32::from(*argc)) {
+                RegAccess::Reads
+            } else {
+                RegAccess::None
+            }
+        }
         Insn::MatchClassPositional(desc_idx) => {
             let d = code.descs[*desc_idx as usize].as_match_class_positional();
             if d.subj == target || d.cls == target {
@@ -2257,13 +2275,18 @@ fn analyze_trace_jump(
     let exc_ctx_pops = push_ctx_depth[current_pc].saturating_sub(push_ctx_depth[target_pc]);
 
     // (c) `with` / `async with` bodies (whose exception handler begins with
+    //     the `__exit__` load `LoadSpecialForWith { proto: 1, .. }` (#4033) or
     //     `GetAttrForWith(..., 1 | 4)` for `__exit__` / `__aexit__`).
     if !code.exc_table.is_empty() {
         for &(h, ..) in &handler_entries {
             let scan_end = (h + 5).min(n);
-            let is_with_handler = insns[h..scan_end]
-                .iter()
-                .any(|insn| matches!(insn, Insn::GetAttrForWith(_, _, _, 1 | 4)));
+            let is_with_handler = insns[h..scan_end].iter().any(|insn| {
+                matches!(
+                    insn,
+                    Insn::GetAttrForWith(_, _, _, 1 | 4)
+                        | Insn::LoadSpecialForWith { proto: 1, .. }
+                )
+            });
             if !is_with_handler {
                 continue;
             }

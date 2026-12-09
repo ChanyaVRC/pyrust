@@ -217,6 +217,21 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
                 callee: s(&copies, callee),
                 name_idx,
             },
+            // Only the context manager is a pure read; `dst` / `method` are the
+            // two registers this instruction defines (#4033).
+            Insn::LoadSpecialForWith {
+                dst,
+                method,
+                obj,
+                name_idx,
+                proto,
+            } => Insn::LoadSpecialForWith {
+                dst,
+                method,
+                obj: s(&copies, obj),
+                name_idx,
+                proto,
+            },
             Insn::StoreGlobal(n, src) => Insn::StoreGlobal(n, s(&copies, src)),
             Insn::StoreCell(n, src) => Insn::StoreCell(n, s(&copies, src)),
             Insn::SyncModuleGlobal(reg, name_idx) => {
@@ -284,6 +299,10 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
         // LoadSuperMethod writes both `func` and `recv`.
         if let Insn::LoadSuperMethod { func, recv, .. } = &insn {
             copies.retain(|k, v| *k != *func && *v != *func && *k != *recv && *v != *recv);
+        }
+        // LoadSpecialForWith writes both `dst` and `method`.
+        if let Insn::LoadSpecialForWith { dst, method, .. } = &insn {
+            copies.retain(|k, v| *k != *dst && *v != *dst && *k != *method && *v != *method);
         }
         // LoadConst writes dst (not in writable_dst so handled here).
         if let Insn::LoadConst(dst, _) = &insn {

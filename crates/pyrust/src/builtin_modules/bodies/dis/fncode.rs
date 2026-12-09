@@ -839,6 +839,29 @@ pub(super) fn decode_insn(
                 ),
             }
         }
+        Insn::LoadSpecialForWith {
+            dst,
+            method,
+            obj,
+            name_idx,
+            proto: _,
+        } => {
+            let name = lookup_name(fncode, *name_idx);
+            DecodedInsn {
+                opname: "LOAD_SPECIAL_WITH",
+                opcode: 117,
+                arg: Some(i64::from(*name_idx)),
+                argval: Value::string(&name),
+                argrepr: format!("r{obj}.{name} -> r{dst}, r{method}"),
+            }
+        }
+        Insn::CallSpecialForWith { func, method, argc } => DecodedInsn {
+            opname: "CALL_SPECIAL_WITH",
+            opcode: 118,
+            arg: Some(i64::from(*argc)),
+            argval: Value::int(i64::from(*argc)),
+            argrepr: format!("r{method}(r{func}, {argc} args) -> r{func}"),
+        },
         Insn::Return(src) => DecodedInsn {
             opname: "RETURN_VALUE",
             opcode: 54,

@@ -193,6 +193,11 @@ fn insn_reads_reg(insn: &Insn, descs: &[InsnDesc], r: u32) -> bool {
                 || desc.recv == r
                 || (r >= desc.args_base && r < desc.args_base + desc.nargs as u32)
         }
+        // Fused `with` special-method call (#4033).
+        LoadSpecialForWith { obj, .. } => *obj == r,
+        CallSpecialForWith { func, method, argc } => {
+            *method == r || (r >= *func && r <= *func + *argc as u32)
+        }
         CallMethodExpanded(desc_idx) => {
             let desc = descs[*desc_idx as usize].as_call_method_expanded();
             desc.obj == r || desc.pos_list == r || desc.kw_dict == r
@@ -458,6 +463,13 @@ fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
             for r in desc.args_base..desc.args_base + desc.nargs as u32 {
                 f(r);
             }
+        }
+        LoadSpecialForWith { obj, .. } => f(*obj),
+        CallSpecialForWith { func, method, argc } => {
+            for r in *func..=(*func + *argc as u32) {
+                f(r);
+            }
+            f(*method);
         }
         CallMethodExpanded(desc_idx) => {
             let desc = descs[*desc_idx as usize].as_call_method_expanded();

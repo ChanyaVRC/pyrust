@@ -542,6 +542,247 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Generic form of `Insn::CallSpecialForWith` (#4033): exactly the plain
+    /// `Insn::Call(func_reg, argc)` arm, reporting like a trampoline entry so
+    /// the dispatch loop finishes it with `tramp_finish!` (a non-trampolined
+    /// call's result is already in `R[func_reg]` on `Fallback`).
+    ///
+    /// `resolved` is the function a resolved `LoadSpecialForWith` loaded when
+    /// the inline trampoline entry declined (a `try` around the call, a
+    /// generator, `*args`, ...): it is first bound to its receiver in
+    /// `R[func_reg]`, giving the bound method `GetAttrForWith` would have
+    /// produced, so the call that follows is the one the unfused pair made.
+    /// A resolved `*args` method first tries the variadic trampoline with the
+    /// receiver, the step that bound method's route would take, so a hit
+    /// still allocates no `BoundMethod`.
+    ///
+    /// The compiler emits `argc` 0 (`__enter__`) or 3 (`__exit__`), so the
+    /// `Call` arm's one- and two-argument builtin, `next(...)`, and `type(x)`
+    /// shortcuts never apply and are left out; every other step is the `Call`
+    /// arm's, in its order. Out of line so the dispatch loop keeps one inline
+    /// copy of the plain-call ladder.
+    #[inline(never)]
+    fn vm_exec_call_special_generic(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func_reg: crate::bytecode::Reg,
+        resolved: Option<Rc<pyrust_core::UserFunction>>,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        debug_assert!(
+            argc != 1 && argc != 2,
+            "CallSpecialForWith carries __enter__ (0) or __exit__ (3) arguments"
+        );
+        let num_locals = *st.num_locals;
+        let call_site_pc = st.pc.wrapping_sub(1);
+        let func = func_reg as usize;
+        if let Some(function) = resolved {
+            let receiver = st.regs[func]
+                .as_some()
+                .and_then(Value::as_py_instance_rc)
+                .map(Rc::clone);
+            debug_assert!(
+                receiver.is_some(),
+                "a resolved LoadSpecialForWith leaves its receiver in R[func]"
+            );
+            if let Some(receiver) = receiver {
+                // A `*args` special method (`def __exit__(self, *a)`) never
+                // fits the fixed-arity trampoline; the bound-method route
+                // below would enter the variadic trampoline with this same
+                // receiver, so enter it first and skip the `BoundMethod`.
+                if Self::has_variadic_param(&function) {
+                    let recv = Value::py_instance(Rc::clone(&receiver));
+                    match self.vm_tramp_try_variadic(
+                        func_reg,
+                        &function,
+                        Some(recv),
+                        func_reg + 1,
+                        argc,
+                        st,
+                    )? {
+                        TrampEnter::Fallback(()) => {}
+                        entered => return Ok(entered),
+                    }
+                }
+                st.regs[func] = Value::bound_method(function, receiver);
+            }
+        }
+        if st.regs[func].is_unset() {
+            if let Err(err) = vm_read(st.regs, func_reg, num_locals) {
+                return Ok(TrampEnter::VmErr(err));
+            }
+            unreachable!();
+        }
+        let user_function = match st.regs[func].kind() {
+            ValueKind::UserFunction(f) => Some(Rc::clone(f)),
+            _ => None,
+        };
+        if let Some(f) = user_function {
+            let f = match self.vm_tramp_try_user_fn(func_reg, argc, f, st)? {
+                TrampEnter::Fallback(f) => f,
+                TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                TrampEnter::UnwindErr(err) => return Ok(TrampEnter::UnwindErr(err)),
+                TrampEnter::VmErr(err) => return Ok(TrampEnter::VmErr(err)),
+            };
+            if Self::has_variadic_param(&f) {
+                match self.vm_tramp_try_variadic(func_reg, &f, None, func_reg + 1, argc, st)? {
+                    TrampEnter::Fallback(()) => {}
+                    entered => return Ok(entered),
+                }
+            }
+            let result = if Self::is_varargs_positional_callee(&f) {
+                self.call_varargs_positional_from_regs(
+                    st.regs,
+                    num_locals,
+                    func_reg,
+                    argc,
+                    &f,
+                    None,
+                    code,
+                    call_site_pc,
+                )
+            } else {
+                self.call_positional_cached(
+                    st.regs,
+                    num_locals,
+                    func_reg,
+                    argc,
+                    Value::user_function(f),
+                    code,
+                    call_site_pc,
+                    PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
+                )
+            };
+            return Ok(Self::vm_store_special_call_result(st, func, result));
+        }
+        let probe = {
+            let function = &st.regs[func];
+            let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
+            let argument_base = func + 1;
+            let argument_end = argument_base + argc as usize;
+            match Self::probe_builtin_vectorcall(
+                code,
+                call_site_pc,
+                function,
+                &(**st.regs)[argument_base..argument_end],
+            ) {
+                BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
+                    PlainCallProbe::Fast(dispatch)
+                }
+                BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
+                    PlainCallProbe::BoundMethod(handle)
+                }
+                cache_probe => PlainCallProbe::Slow {
+                    function: function.clone(),
+                    cache_probe: if profile_disabled {
+                        cache_probe
+                    } else {
+                        BuiltinCallProbe::Uncacheable
+                    },
+                },
+            }
+        };
+        let (func_val, cache_probe) = match probe {
+            PlainCallProbe::Fast(dispatch) => {
+                let base = func + 1;
+                let result = dispatch(self, &(**st.regs)[base..(base + argc as usize)]);
+                return Ok(Self::vm_store_special_call_result(st, func, result));
+            }
+            PlainCallProbe::BoundMethod(handle) => {
+                let result = self.exec_bound_builtin_method_hit(
+                    st.regs,
+                    num_locals,
+                    func_reg,
+                    argc,
+                    handle,
+                    code,
+                    call_site_pc,
+                );
+                return Ok(Self::vm_store_special_call_result(st, func, result));
+            }
+            PlainCallProbe::Slow {
+                function,
+                cache_probe,
+            } => (function, cache_probe),
+        };
+        if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
+            && vm_tramp_arity_may_fit(function.trampoline_arity.get(), (argc as usize) + 1)
+        {
+            let f = Rc::clone(function);
+            let recv = Value::py_instance(Rc::clone(receiver));
+            match self.vm_tramp_try_method(func_reg, &f, recv, func_reg + 1, argc, st)? {
+                TrampEnter::Fallback(()) => {}
+                entered => return Ok(entered),
+            }
+        }
+        if let BuiltinCallProbe::PlainClass(plan) = &cache_probe
+            && !plan.is_allocation_only()
+            && let ValueKind::PyClass(class) = func_val.kind()
+        {
+            match self.vm_tramp_try_plain_class_init(func_reg, argc, class, plan, st)? {
+                TrampEnter::Fallback(()) => {}
+                entered => return Ok(entered),
+            }
+        }
+        if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
+            && Self::has_variadic_param(function)
+        {
+            let f = Rc::clone(function);
+            let recv = Value::py_instance(Rc::clone(receiver));
+            match self.vm_tramp_try_variadic(func_reg, &f, Some(recv), func_reg + 1, argc, st)? {
+                TrampEnter::Fallback(()) => {}
+                entered => return Ok(entered),
+            }
+        }
+        if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
+            && Self::is_varargs_positional_callee(function)
+        {
+            let f = Rc::clone(function);
+            let recv = Value::py_instance(Rc::clone(receiver));
+            let result = self.call_varargs_positional_from_regs(
+                st.regs,
+                num_locals,
+                func_reg,
+                argc,
+                &f,
+                Some(&recv),
+                code,
+                call_site_pc,
+            );
+            return Ok(Self::vm_store_special_call_result(st, func, result));
+        }
+        let result = self.call_positional_cached(
+            st.regs,
+            num_locals,
+            func_reg,
+            argc,
+            func_val,
+            code,
+            call_site_pc,
+            PositionalCallCacheProbe::Probed(cache_probe),
+        );
+        Ok(Self::vm_store_special_call_result(st, func, result))
+    }
+
+    /// Store a finished `CallSpecialForWith` call's result in `R[func]`, or
+    /// hand its error to the dispatch loop's `vm_try!` path, exactly where the
+    /// plain `Call` arm writes or raises it.
+    #[inline(always)]
+    fn vm_store_special_call_result(
+        st: &mut UnwindState,
+        func: usize,
+        result: Result<Value>,
+    ) -> TrampEnter<()> {
+        match result {
+            Ok(value) => {
+                st.regs[func] = value;
+                TrampEnter::Fallback(())
+            }
+            Err(err) => TrampEnter::VmErr(err),
+        }
+    }
+
     fn exec_import_from_attr(
         &mut self,
         regs: &RegSlice,
