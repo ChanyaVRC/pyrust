@@ -605,6 +605,16 @@ macro_rules! pyrust_builtin_modules {
                 "_pylong" => return _pylong::post_load_init(interp, module),
                 "cgi" => return cgi::post_load_init(interp, module),
                 "cgitb" => return cgitb::post_load_init(interp, module),
+                #[cfg(windows)]
+                "_msi" => return _msi::post_load_init(interp, module),
+                #[cfg(windows)]
+                "msilib" => return msilib::post_load_init(interp, module),
+                #[cfg(windows)]
+                "msilib.schema" => return msilib_schema::post_load_init(interp, module),
+                #[cfg(windows)]
+                "msilib.sequence" => return msilib_sequence::post_load_init(interp, module),
+                #[cfg(windows)]
+                "msilib.text" => return msilib_text::post_load_init(interp, module),
                 _ => {}
             }
             if asyncio_submodules::post_load_init(name, interp, module)? {
@@ -1644,6 +1654,17 @@ pyrust_builtin_modules! {
     audioop,
     aifc,
     sunau,
+    // PEP 594 legacy Windows MSI modules implemented natively in Rust (#4001).
+    #[cfg(windows)]
+    _msi,
+    #[cfg(windows)]
+    "msilib.schema" as msilib_schema,
+    #[cfg(windows)]
+    "msilib.sequence" as msilib_sequence,
+    #[cfg(windows)]
+    "msilib.text" as msilib_text,
+    #[cfg(windows)]
+    msilib,
 }
 
 pub(crate) use concurrent_futures_base as bodies_helpers_cf_base;
