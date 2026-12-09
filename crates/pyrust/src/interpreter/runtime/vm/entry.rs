@@ -594,17 +594,32 @@ impl Interpreter {
         let gen_regs_ptr = unsafe { std::ptr::NonNull::new_unchecked(gframe.regs.as_mut_ptr()) };
         let gen_regs_len = gframe.regs.len();
         let gen_cells_slice = CellSlice::from_slice(&gframe.cells);
+        // Every resume pushes one frame view and one `GenDriveFrame` (#4028).
+        // Reserving both slots first leaves no call between building each
+        // value and storing it, so neither goes through a stack temporary:
+        // `Vec::push` kept the value live across its grow check and copied
+        // the ~230-byte `GenDriveFrame` with an out-of-line `memcpy`, about a
+        // sixth of a `for x in gen():` step.
+        self.vm_frame_views.reserve(1);
+        self.gen_drive_stack.reserve(1);
         // Publish the generator's frame view (mirrors `resume_generator_with_exc`).
         // `gframe` is a `Box<GeneratorFrame>` whose heap allocation is stable
         // across the move into `GenDriveFrame::gframe` below (only the box
         // pointer moves), so the pointer remains valid while this view is on
         // the stack (issues #2445/#2471/#3159).
-        self.vm_frame_views.push(VmFrameView::generator_frame(
+        let view = VmFrameView::generator_frame(
             gen_regs_ptr,
             gen_regs_len,
             gen_cells_slice,
             std::ptr::NonNull::from(&*gframe),
-        ));
+        );
+        // SAFETY: `reserve(1)` above guarantees a spare slot at `len()`, and
+        // the slot is published only after it holds the fully built view.
+        unsafe {
+            let len = self.vm_frame_views.len();
+            self.vm_frame_views.as_mut_ptr().add(len).write(view);
+            self.vm_frame_views.set_len(len + 1);
+        }
         // SAFETY: `gframe` lives inside `GenDriveFrame::gframe` on
         // `gen_drive_stack` for the entire drive (until `Yield`, `YieldFrom`,
         // return, or unwind restores `saved_code_ptr`), keeping `gframe.code`
@@ -622,27 +637,38 @@ impl Interpreter {
             smallvec::smallvec![None; gen_iters_len]
         };
         let tramp_floor = self.tramp_stack.len();
-        self.gen_drive_stack.push(GenDriveFrame {
-            _depth_guard: depth_guard,
-            state_rc,
-            gframe,
-            saved_regs: std::mem::replace(st.regs, unsafe {
-                RegSlice::from_raw(gen_regs_ptr.as_ptr(), gen_regs_len)
-            }),
-            saved_cells: std::mem::replace(st.cells, gen_cells_slice),
-            saved_pc: *st.pc,
-            exit_pc,
-            call_default: Value::unset(),
-            dst,
-            saved_base: *st.tramp_active_base,
-            saved_code_ptr: *st.code_ptr,
-            saved_num_locals: *st.num_locals,
-            saved_env: std::mem::replace(&mut self.env, gen_env),
-            saved_iters: std::mem::replace(st.iters, gen_iters),
-            saved_iter_cache: std::mem::replace(st.iter_next_cache, gen_iter_cache),
-            saved_exc_handlers: std::mem::replace(st.exc_handlers, gen_exc_handlers),
-            tramp_floor,
-        });
+        let gen_regs = unsafe { RegSlice::from_raw(gen_regs_ptr.as_ptr(), gen_regs_len) };
+        // Save the consumer onto `gen_drive_stack`, one field at a time into
+        // the slot reserved above (#4028). Every field is written exactly once
+        // ([`gen_drive_frame_fields`] lists them all and stops compiling when
+        // one is added), and nothing between the writes can unwind.
+        // SAFETY: the slot at `len()` is spare capacity, written in full
+        // before `set_len` publishes it.
+        unsafe {
+            use std::ptr::addr_of_mut;
+            let len = self.gen_drive_stack.len();
+            let frame = self.gen_drive_stack.as_mut_ptr().add(len);
+            addr_of_mut!((*frame)._depth_guard).write(depth_guard);
+            addr_of_mut!((*frame).state_rc).write(state_rc);
+            addr_of_mut!((*frame).gframe).write(gframe);
+            addr_of_mut!((*frame).saved_regs).write(std::mem::replace(st.regs, gen_regs));
+            addr_of_mut!((*frame).saved_cells).write(std::mem::replace(st.cells, gen_cells_slice));
+            addr_of_mut!((*frame).saved_pc).write(*st.pc);
+            addr_of_mut!((*frame).exit_pc).write(exit_pc);
+            addr_of_mut!((*frame).call_default).write(Value::unset());
+            addr_of_mut!((*frame).dst).write(dst);
+            addr_of_mut!((*frame).saved_base).write(*st.tramp_active_base);
+            addr_of_mut!((*frame).saved_code_ptr).write(*st.code_ptr);
+            addr_of_mut!((*frame).saved_num_locals).write(*st.num_locals);
+            addr_of_mut!((*frame).saved_env).write(std::mem::replace(&mut self.env, gen_env));
+            addr_of_mut!((*frame).saved_iters).write(std::mem::replace(st.iters, gen_iters));
+            addr_of_mut!((*frame).saved_iter_cache)
+                .write(std::mem::replace(st.iter_next_cache, gen_iter_cache));
+            addr_of_mut!((*frame).saved_exc_handlers)
+                .write(std::mem::replace(st.exc_handlers, gen_exc_handlers));
+            addr_of_mut!((*frame).tramp_floor).write(tramp_floor);
+            self.gen_drive_stack.set_len(len + 1);
+        }
         // Rebind the dispatch state to the generator.  `regs` / `iters` /
         // `iter_next_cache` / `exc_handlers` were swapped in place above.
         *st.code_ptr = gen_code_ptr;
@@ -650,6 +676,62 @@ impl Interpreter {
         *st.tramp_active_base = usize::MAX;
         *st.pc = gen_pc;
         Ok(())
+    }
+
+    /// Pop the top [`GenDriveFrame`] when its generator yields or returns
+    /// (#4028), reading it out of its slot field by field. `Vec::pop` moved
+    /// the whole ~230-byte frame through an out-of-line `memcpy` on every
+    /// switch back to the consumer, which then took the fields apart anyway.
+    #[inline(always)]
+    fn vm_gen_drive_pop(&mut self) -> GenDriveFrame {
+        let len = self
+            .gen_drive_stack
+            .len()
+            .checked_sub(1)
+            .expect("vm_gen_drive_pop on an empty gen_drive_stack");
+        // SAFETY: the slot at `len` is the initialized top frame. `set_len`
+        // hands its ownership to the reads below, and the struct literal
+        // names every field, so each one is moved out exactly once.
+        unsafe {
+            use std::ptr::{addr_of, read};
+            self.gen_drive_stack.set_len(len);
+            let top = self.gen_drive_stack.as_ptr().add(len);
+            GenDriveFrame {
+                _depth_guard: read(addr_of!((*top)._depth_guard)),
+                state_rc: read(addr_of!((*top).state_rc)),
+                gframe: read(addr_of!((*top).gframe)),
+                saved_regs: read(addr_of!((*top).saved_regs)),
+                saved_cells: read(addr_of!((*top).saved_cells)),
+                saved_pc: read(addr_of!((*top).saved_pc)),
+                exit_pc: read(addr_of!((*top).exit_pc)),
+                call_default: read(addr_of!((*top).call_default)),
+                dst: read(addr_of!((*top).dst)),
+                saved_base: read(addr_of!((*top).saved_base)),
+                saved_code_ptr: read(addr_of!((*top).saved_code_ptr)),
+                saved_num_locals: read(addr_of!((*top).saved_num_locals)),
+                saved_env: read(addr_of!((*top).saved_env)),
+                saved_iters: read(addr_of!((*top).saved_iters)),
+                saved_iter_cache: read(addr_of!((*top).saved_iter_cache)),
+                saved_exc_handlers: read(addr_of!((*top).saved_exc_handlers)),
+                tramp_floor: read(addr_of!((*top).tramp_floor)),
+            }
+        }
+    }
+
+    /// Pop the frame view `vm_enter_gen_drive` published for the generator
+    /// that is now switching back to its consumer (#4028). A generator view
+    /// owns nothing (raw register, cell and frame pointers), so it is
+    /// forgotten instead of going through the out-of-line `VmFrameView` drop
+    /// glue; any other view is dropped as usual.
+    #[inline(always)]
+    fn vm_gen_drive_pop_frame_view(&mut self) {
+        if let Some(view) = self.vm_frame_views.pop() {
+            if view.gen_frame().is_some() {
+                std::mem::forget(view);
+            } else {
+                drop(view);
+            }
+        }
     }
 
     /// Unwind active trampolined frames on the error path, interleaving the call
@@ -1095,4 +1177,31 @@ impl Drop for CollectSinkScope<'_> {
     fn drop(&mut self) {
         self.interp.cold.collect_sink = self.previous;
     }
+}
+
+/// The fields `Interpreter::vm_enter_gen_drive` writes one by one into a
+/// reserved `gen_drive_stack` slot (#4028). This exhaustive pattern stops
+/// compiling when a `GenDriveFrame` field is added or renamed, so that write
+/// list cannot silently leave one uninitialized.
+#[allow(dead_code)]
+fn gen_drive_frame_fields(frame: GenDriveFrame) {
+    let GenDriveFrame {
+        _depth_guard,
+        state_rc: _,
+        gframe: _,
+        saved_regs: _,
+        saved_cells: _,
+        saved_pc: _,
+        exit_pc: _,
+        call_default: _,
+        dst: _,
+        saved_base: _,
+        saved_code_ptr: _,
+        saved_num_locals: _,
+        saved_env: _,
+        saved_iters: _,
+        saved_iter_cache: _,
+        saved_exc_handlers: _,
+        tramp_floor: _,
+    } = frame;
 }

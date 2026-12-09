@@ -1790,7 +1790,7 @@ impl Interpreter {
     /// exhausted, restore its consumer, and jump to the `ForIter` exit PC.
     #[inline(always)]
     fn vm_gen_drive_return(&mut self, value: Value, st: &mut UnwindState) {
-        let mut gd = self.gen_drive_stack.pop().unwrap();
+        let mut gd = self.vm_gen_drive_pop();
         if gd.exit_pc == GEN_DRIVE_EXIT_CALL {
             self.vm_gen_drive_call_return(gd, value, st);
             return;
@@ -1798,7 +1798,7 @@ impl Interpreter {
         gd.gframe.done = true;
         gd.gframe.last_return_value = Some(value);
         self.sync_top_generator_frame_cache_if_present();
-        self.vm_frame_views.pop();
+        self.vm_gen_drive_pop_frame_view();
         *st.regs = gd.saved_regs;
         *st.cells = gd.saved_cells;
         *st.pc = gd.exit_pc;
@@ -1834,7 +1834,7 @@ impl Interpreter {
         gd.gframe.done = true;
         gd.gframe.last_return_value = Some(value.clone());
         self.sync_top_generator_frame_cache_if_present();
-        self.vm_frame_views.pop();
+        self.vm_gen_drive_pop_frame_view();
         *st.regs = gd.saved_regs;
         *st.cells = gd.saved_cells;
         *st.pc = gd.saved_pc;
@@ -1964,7 +1964,7 @@ impl Interpreter {
         suspended_pc: u32,
         st: &mut UnwindState,
     ) {
-        let mut gd = self.gen_drive_stack.pop().unwrap();
+        let mut gd = self.vm_gen_drive_pop();
         gd.gframe.pc = resume_pc;
         gd.gframe.iters = std::mem::take(st.iters);
         gd.gframe
@@ -1974,7 +1974,7 @@ impl Interpreter {
         // `generator.throw()` reports its line.
         gd.gframe.suspended_pc = suspended_pc;
         self.sync_top_generator_frame_cache_if_present();
-        self.vm_frame_views.pop();
+        self.vm_gen_drive_pop_frame_view();
         let dst_reg = gd.dst as usize;
         *st.regs = gd.saved_regs;
         *st.cells = gd.saved_cells;
