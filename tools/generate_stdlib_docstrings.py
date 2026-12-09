@@ -18,10 +18,26 @@ Design
   that cannot be imported on the generator's host OS (e.g. `curses`, `tty`,
   `pty`, `asyncio.unix_events` on Windows), extracts docstrings statically via
   `ast.parse` on CPython 3.12.3's `Lib/` source tree with zero side effects.
-* Deduplicates identical docstrings, sorts keys lexicographically by UTF-8
-  bytes, packs into the compact `PRDOC1` binary layout, and compresses with
-  deterministic raw DEFLATE (RFC 1951, `wbits=-15`, level 9 — no mtime/OS
-  header so regeneration is byte-for-byte reproducible).
+* Sorts keys lexicographically by UTF-8 bytes and packs them into the
+  two-level chunked `PRDOC2` layout (issue #4010): an uncompressed header and
+  chunk index `(first_key, comp_off, comp_len, raw_len)`, followed by
+  independently raw-DEFLATEd chunks (RFC 1951, `wbits=-15`, level 9 — no
+  mtime/OS header so regeneration is byte-for-byte reproducible).  Chunks are
+  cut at the shallowest key-prefix boundary (module/package edge) inside a
+  16-32 KiB raw window and deduplicate identical docstrings per chunk, so the
+  runtime only inflates the one chunk containing a looked-up key.
+
+Maintenance modes (all deterministic, no CPython introspection needed):
+
+    python tools/generate_stdlib_docstrings.py --digest  <blob.bin>
+    python tools/generate_stdlib_docstrings.py --repack  <old.bin> <new.bin>
+    python tools/generate_stdlib_docstrings.py --verify  <a.bin> <b.bin>
+
+`--digest` prints the entry count and SHA-256 of the sorted `(key, doc)`
+stream (`u32le len | key | u32le len | doc` per entry) of either a legacy
+monolithic `PRDOC1` blob or a chunked `PRDOC2` blob; `--repack` re-emits any
+blob as `PRDOC2` without regenerating from CPython; `--verify` proves two blobs
+hold exactly the same mapping.
 """
 
 import ast
@@ -39,7 +55,14 @@ os.environ["BROWSER"] = ""
 
 assert sys.version_info[:3] == (3, 12, 3), f"Expected CPython 3.12.3, got {sys.version}"
 
-MAGIC = b"PRDOC1\0\0"
+MAGIC_V1 = b"PRDOC1\0\0"  # legacy monolithic blob (#3989)
+MAGIC = b"PRDOC2\0\0"  # two-level chunked blob (#4010)
+
+# Raw (pre-DEFLATE) chunk size window.  A chunk is closed once it would exceed
+# CHUNK_MAX_RAW; the cut lands on the shallowest key-prefix boundary found at
+# or beyond CHUNK_MIN_RAW so chunks follow module/package edges when possible.
+CHUNK_MIN_RAW = 16 * 1024
+CHUNK_MAX_RAW = 32 * 1024
 
 # Modules that must NEVER be imported at runtime during generation (GUI,
 # browser, stdout side-effects, or non-stdlib / already-covered modules).
@@ -330,44 +353,73 @@ def collect_docstrings(repo_root: pathlib.Path) -> dict[str, str]:
     return entries
 
 
-def pack_blob(entries: dict[str, str]) -> bytes:
-    """Pack sorted `(key, doc)` pairs into deterministic raw-DEFLATE `PRDOC1`."""
-    sorted_keys = sorted(entries.keys(), key=lambda s: s.encode("utf-8"))
+def _chunk_prefix_depth(prev_key: bytes, key: bytes) -> int:
+    """Number of leading dotted components shared by two adjacent sorted keys
+    (lower means a shallower, i.e. more module-like, boundary)."""
+    depth = 0
+    for a, b in zip(prev_key.split(b"."), key.split(b".")):
+        if a != b:
+            break
+        depth += 1
+    return depth
 
-    # Deduplicate docstrings in first-seen sorted-key order so docstrings from
-    # the same module remain adjacent for better DEFLATE compression.
-    doc_to_idx: dict[str, int] = {}
+
+def _split_chunks(rows: list[tuple[bytes, bytes]]) -> list[list[tuple[bytes, bytes]]]:
+    """Cut sorted `(key, doc)` rows into chunks of <= CHUNK_MAX_RAW bytes."""
+    chunks: list[list[tuple[bytes, bytes]]] = []
+    cur: list[tuple[bytes, bytes]] = []
+    sizes: list[int] = []  # cumulative undeduped raw size after each row of `cur`
+
+    def cost(row: tuple[bytes, bytes]) -> int:
+        return len(row[0]) + len(row[1]) + 8
+
+    for row in rows:
+        total = (sizes[-1] if sizes else 0) + cost(row)
+        if cur and total > CHUNK_MAX_RAW:
+            # Candidate cut positions k (cur[:k] | cur[k:]) with enough raw
+            # bytes in the head; choose the shallowest prefix boundary, latest
+            # on ties.  Fall back to cutting right here.
+            best = len(cur)
+            best_depth = None
+            for k in range(1, len(cur)):
+                if sizes[k - 1] < CHUNK_MIN_RAW:
+                    continue
+                depth = _chunk_prefix_depth(cur[k - 1][0], cur[k][0])
+                if best_depth is None or depth <= best_depth:
+                    best, best_depth = k, depth
+            chunks.append(cur[:best])
+            cur = cur[best:]
+            base = sizes[best - 1] if best else 0
+            sizes = [x - base for x in sizes[best:]]
+        cur.append(row)
+        sizes.append((sizes[-1] if sizes else 0) + cost(row))
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _pack_chunk(rows: list[tuple[bytes, bytes]]) -> bytes:
+    """Raw (uncompressed) chunk payload: per-chunk dedupe, sorted keys."""
+    doc_to_idx: dict[bytes, int] = {}
     unique_docs: list[bytes] = []
     entry_rows: list[tuple[bytes, int]] = []
-
-    for key in sorted_keys:
-        doc = entries[key]
-        idx = doc_to_idx.get(doc)
+    for kb, db in rows:
+        idx = doc_to_idx.get(db)
         if idx is None:
             idx = len(unique_docs)
-            doc_to_idx[doc] = idx
-            unique_docs.append(doc.encode("utf-8"))
-        kb = key.encode("utf-8")
+            doc_to_idx[db] = idx
+            unique_docs.append(db)
         if len(kb) > 0xFFFF:
-            raise ValueError(f"Key exceeds u16 length: {key!r}")
+            raise ValueError(f"Key exceeds u16 length: {kb!r}")
         entry_rows.append((kb, idx))
-
     if len(unique_docs) > 0xFFFF:
-        raise ValueError(f"Unique docstring count exceeds u16: {len(unique_docs)}")
+        raise ValueError(f"Unique docstring count in chunk exceeds u16: {len(unique_docs)}")
 
     docs_blob = b"".join(unique_docs)
     keys_blob = b"".join(kb for kb, _ in entry_rows)
-
     buf = bytearray()
-    buf.extend(MAGIC)
     buf.extend(
-        struct.pack(
-            "<IIII",
-            len(unique_docs),
-            len(docs_blob),
-            len(entry_rows),
-            len(keys_blob),
-        )
+        struct.pack("<IIII", len(unique_docs), len(docs_blob), len(entry_rows), len(keys_blob))
     )
     for db in unique_docs:
         buf.extend(struct.pack("<I", len(db)))
@@ -375,27 +427,163 @@ def pack_blob(entries: dict[str, str]) -> bytes:
         buf.extend(struct.pack("<HH", len(kb), idx))
     buf.extend(docs_blob)
     buf.extend(keys_blob)
+    return bytes(buf)
 
-    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
-    return compressor.compress(bytes(buf)) + compressor.flush()
+
+def pack_blob(entries: dict[str, str]) -> bytes:
+    """Pack `(key, doc)` pairs into the chunked `PRDOC2` layout.
+
+    Layout (little endian):
+      magic[8] | u32 chunk_count | u32 entry_count | u32 index_len
+      index: chunk_count x (u32 comp_off, u32 comp_len, u32 raw_len,
+                            u16 first_key_len, first_key bytes)
+      data:  concatenated independent raw-DEFLATE chunks; `comp_off` is
+             relative to the first byte after the index.
+    """
+    rows = sorted(
+        ((k.encode("utf-8"), v.encode("utf-8")) for k, v in entries.items()),
+        key=lambda r: r[0],
+    )
+    chunks = _split_chunks(rows)
+
+    index = bytearray()
+    data = bytearray()
+    for chunk_rows in chunks:
+        raw = _pack_chunk(chunk_rows)
+        compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+        comp = compressor.compress(raw) + compressor.flush()
+        first_key = chunk_rows[0][0]
+        index.extend(struct.pack("<IIIH", len(data), len(comp), len(raw), len(first_key)))
+        index.extend(first_key)
+        data.extend(comp)
+
+    header = MAGIC + struct.pack("<III", len(chunks), len(rows), len(index))
+    return bytes(header) + bytes(index) + bytes(data)
+
+
+def _unpack_chunk_rows(raw: bytes) -> list[tuple[bytes, bytes]]:
+    num_docs, docs_len, num_entries, keys_len = struct.unpack_from("<IIII", raw, 0)
+    cursor = 16
+    doc_lens = struct.unpack_from(f"<{num_docs}I", raw, cursor)
+    cursor += 4 * num_docs
+    ent = struct.unpack_from("<" + "HH" * num_entries, raw, cursor)
+    cursor += 4 * num_entries
+    docs_blob = raw[cursor : cursor + docs_len]
+    keys_blob = raw[cursor + docs_len : cursor + docs_len + keys_len]
+    assert cursor + docs_len + keys_len == len(raw), "trailing/missing chunk bytes"
+    docs: list[bytes] = []
+    off = 0
+    for n in doc_lens:
+        docs.append(docs_blob[off : off + n])
+        off += n
+    assert off == docs_len
+    rows = []
+    koff = 0
+    for i in range(num_entries):
+        klen, didx = ent[2 * i], ent[2 * i + 1]
+        rows.append((keys_blob[koff : koff + klen], docs[didx]))
+        koff += klen
+    assert koff == keys_len
+    return rows
+
+
+def unpack_blob(blob: bytes) -> list[tuple[bytes, bytes]]:
+    """Decode a `PRDOC1` or `PRDOC2` blob into sorted `(key, doc)` byte rows."""
+    if blob[:8] != MAGIC:
+        # Legacy `PRDOC1` blobs are one raw-DEFLATE stream whose payload starts
+        # with the magic (the magic itself is compressed).
+        raw = zlib.decompress(blob, -15)
+        if raw[:8] != MAGIC_V1:
+            raise ValueError(f"unknown docstrings blob magic {blob[:8]!r}")
+        return _unpack_chunk_rows(raw[8:])
+    chunk_count, entry_count, index_len = struct.unpack_from("<III", blob, 8)
+    cursor = 20
+    index_end = cursor + index_len
+    base = index_end
+    rows: list[tuple[bytes, bytes]] = []
+    prev_end = 0
+    for _ in range(chunk_count):
+        comp_off, comp_len, raw_len, fk_len = struct.unpack_from("<IIIH", blob, cursor)
+        cursor += 14
+        first_key = blob[cursor : cursor + fk_len]
+        cursor += fk_len
+        assert comp_off == prev_end, "chunks must be contiguous"
+        prev_end = comp_off + comp_len
+        raw = zlib.decompress(blob[base + comp_off : base + prev_end], -15)
+        assert len(raw) == raw_len
+        chunk_rows = _unpack_chunk_rows(raw)
+        assert chunk_rows[0][0] == first_key, "first_key mismatch"
+        rows.extend(chunk_rows)
+    assert cursor == index_end and base + prev_end == len(blob)
+    assert len(rows) == entry_count
+    return rows
+
+
+def digest_rows(rows: list[tuple[bytes, bytes]]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for kb, db in rows:
+        h.update(struct.pack("<I", len(kb)))
+        h.update(kb)
+        h.update(struct.pack("<I", len(db)))
+        h.update(db)
+    return h.hexdigest()
+
+
+def check_sorted(rows: list[tuple[bytes, bytes]]) -> None:
+    for a, b in zip(rows, rows[1:]):
+        if not a[0] < b[0]:
+            raise AssertionError(f"keys not strictly sorted: {a[0]!r} !< {b[0]!r}")
+
+
+def load_rows(path: str) -> list[tuple[bytes, bytes]]:
+    rows = unpack_blob(pathlib.Path(path).read_bytes())
+    check_sorted(rows)
+    return rows
+
+
+def report(path: str, rows: list[tuple[bytes, bytes]]) -> None:
+    size = pathlib.Path(path).stat().st_size
+    unique = len({d for _, d in rows})
+    print(
+        f"{path}: {size:,} bytes, {len(rows):,} entries, {unique:,} unique docs, "
+        f"sha256={digest_rows(rows)}"
+    )
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} <output.bin>")
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--digest":
+        report(args[1], load_rows(args[1]))
+        return
+    if len(args) == 3 and args[0] == "--repack":
+        rows = load_rows(args[1])
+        out = pack_blob({k.decode("utf-8"): v.decode("utf-8") for k, v in rows})
+        pathlib.Path(args[2]).write_bytes(out)
+        report(args[2], load_rows(args[2]))
+        return
+    if len(args) == 3 and args[0] == "--verify":
+        a, b = load_rows(args[1]), load_rows(args[2])
+        if a != b:
+            sys.exit("MISMATCH: blobs hold different (key, doc) mappings")
+        report(args[1], a)
+        report(args[2], b)
+        print("OK: identical (key, doc) mappings")
+        return
+    if len(args) != 1 or args[0].startswith("--"):
+        sys.exit(
+            f"usage: {sys.argv[0]} <output.bin> | --digest <blob> | "
+            "--repack <old> <new> | --verify <a> <b>"
+        )
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    output = pathlib.Path(sys.argv[1])
+    output = pathlib.Path(args[0])
     output.parent.mkdir(parents=True, exist_ok=True)
 
     entries = collect_docstrings(repo_root)
     compressed = pack_blob(entries)
     output.write_bytes(compressed)
-
-    unique_count = len(set(entries.values()))
-    print(
-        f"Wrote {output} ({len(compressed):,} bytes compressed, "
-        f"{len(entries):,} entries, {unique_count:,} unique docstrings)"
-    )
+    report(str(output), load_rows(str(output)))
 
 
 if __name__ == "__main__":
