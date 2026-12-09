@@ -64,11 +64,6 @@ impl Interpreter {
             Insn::LoadClassDeref(dst, cell_idx) => {
                 regs[*dst as usize] = self.load_class_deref(code, cells, *cell_idx)?;
             }
-            Insn::GetAttrForWith(dst, obj, name_idx, proto) => {
-                self.exec_get_attr_for_with(
-                    regs, *dst, *obj, *name_idx, *proto, code, pc, num_locals,
-                )?;
-            }
             Insn::ImportFromAttr(dst, mod_reg, name_idx) => {
                 regs[*dst as usize] =
                     self.exec_import_from_attr(regs, *mod_reg, *name_idx, code, num_locals)?;
@@ -141,10 +136,6 @@ impl Interpreter {
             // The tracked-container builders poll for a due automatic
             // collection (U14e): the core constructors that track them cannot
             // reach the interpreter's hook byte.
-            Insn::BuildList(dst, base, n) => {
-                regs[*dst as usize] = Self::exec_build_list(regs, *base, *n, num_locals)?;
-                self.poll_gc_due();
-            }
             Insn::BuildListReserve(dst, src) => {
                 regs[*dst as usize] = Self::exec_build_list_reserve(regs, *src, num_locals)?;
                 self.poll_gc_due();
@@ -152,19 +143,6 @@ impl Interpreter {
             Insn::BuildDictReserve(dst, src) => {
                 regs[*dst as usize] = Self::exec_build_dict_reserve(regs, *src, num_locals)?;
                 self.poll_gc_due();
-            }
-            Insn::BuildTuple(dst, base, n) => {
-                regs[*dst as usize] = Self::exec_build_tuple(regs, *base, *n, num_locals)?;
-            }
-            Insn::BuildString(dst, base, n) => {
-                regs[*dst as usize] = build_string_fast(regs, *base, *n, num_locals)?;
-            }
-            Insn::FormatValue(dst, src) => {
-                regs[*dst as usize] = self.exec_format_value(regs, *src, num_locals)?;
-            }
-            Insn::FormatValueSpec(dst, src, spec_r) => {
-                regs[*dst as usize] =
-                    self.exec_format_value_spec(regs, *src, *spec_r, code, pc - 1, num_locals)?;
             }
             Insn::BuildSlice(dst, base) => {
                 regs[*dst as usize] = Self::exec_build_slice(regs, *base, num_locals)?;
@@ -277,6 +255,7 @@ impl Interpreter {
         Ok(ColdInsnOutcome::Continue)
     }
 
+    #[inline(never)]
     fn exec_build_list(
         regs: &RegSlice,
         base: crate::bytecode::Reg,
@@ -315,6 +294,17 @@ impl Interpreter {
         })
     }
 
+    #[inline(never)]
+    fn exec_build_string(
+        regs: &RegSlice,
+        base: crate::bytecode::Reg,
+        n: u8,
+        num_locals: crate::bytecode::Reg,
+    ) -> Result<Value> {
+        build_string_fast(regs, base, n, num_locals)
+    }
+
+    #[inline(never)]
     fn exec_build_tuple(
         regs: &RegSlice,
         base: crate::bytecode::Reg,
@@ -337,6 +327,7 @@ impl Interpreter {
         Ok(Value::tuple(items))
     }
 
+    #[inline(never)]
     fn exec_format_value(
         &mut self,
         regs: &RegSlice,
@@ -347,6 +338,7 @@ impl Interpreter {
         self.format_value_default(&val)
     }
 
+    #[inline(never)]
     fn exec_format_value_spec(
         &mut self,
         regs: &RegSlice,
@@ -525,6 +517,7 @@ impl Interpreter {
     /// becomes the protocol's `TypeError`, exactly as before; an unset `obj`
     /// register still reports its own error.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn exec_get_attr_for_with(
         &mut self,
         regs: &mut RegSlice,
