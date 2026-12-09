@@ -15,34 +15,76 @@ fn loop_advance_result(result: Result<Value>) -> LoopIteratorAdvance {
     }
 }
 
-/// Resolve `class.__next__` for a `for` loop's user-class iterator through
-/// the loop slot's one-entry cache, refilling it on a miss (first step, or a
-/// class mutated since: `It.__next__ = ...` bumps its version).
-#[inline]
-fn resolve_loop_next_method(
+/// Validate an [`IterNextCacheEntry`] against a live `class` and its current
+/// `mutation_version` without bumping `Rc` refcounts (`Weak::strong_count() > 0`
+/// guarantees the cached `RcBox` is still alive, preventing address-reuse ABA).
+#[inline(always)]
+fn iter_next_cache_entry_matches(
+    entry: &IterNextCacheEntry,
     class: &Rc<RefCell<pyrust_core::PyClass>>,
-    cached_next: &mut Option<Box<IterNextCacheEntry>>,
-) -> Option<Value> {
-    let class_version = class.borrow().mutation_version.get();
-    if let Some(entry) = cached_next.as_deref()
-        && entry
-            .class
-            .upgrade()
-            .is_some_and(|cached| Rc::ptr_eq(&cached, class))
+    class_version: u64,
+) -> bool {
+    entry.class.strong_count() > 0
+        && std::ptr::eq(entry.class.as_ptr(), Rc::as_ptr(class))
         && pyrust_core::class_cache_stamp_matches(class_version, entry.class_version, entry.epoch)
+}
+
+/// Resolve an unbound `__next__` class attribute into a direct native dispatch
+/// pointer when `invoke_class_method` (`helpers/call_protocol.rs:332,388-579`)
+/// is provably identical to calling the registry entry directly with `[self]`:
+///
+/// - `call_protocol.rs:341-387`: skipped (`BuiltinFunction`, not a wrapper or
+///   `UserFunction`).
+/// - `call_protocol.rs:135-152`: `lookup_registration` succeeds and
+///   `canonical_builtin_descriptor_owner_tag` is `None`, so no canonical
+///   primitive receiver validation (`153-185`) runs.
+/// - `call_protocol.rs:405-425`: `MethodDescriptor` skips the `ModuleFunction`
+///   unbound call arm (`419-424`, which drops `self` and emits profile hooks).
+/// - `call_protocol.rs:432-488`: neither canonical nor legacy protocol dunder.
+/// - `call_protocol.rs:493-525`: not an interpreter-routed builtin method.
+/// - `call_protocol.rs:545-579`: dispatches `registration.dispatch(interp, &[self])`
+///   directly (or `registration.fast(interp, &[self])` when 1-arg positional
+///   vectorcall is generated with identical semantics).
+#[inline]
+fn resolve_direct_native_next(method: &Value) -> Option<DirectNativeNext> {
+    let registration = crate::interpreter::DirectNativeMethod::resolve_next_registration(method)?;
+    if let Some(fast) = registration.fast
+        && registration.min_arity <= 1
+        && 1 <= registration.max_arity
     {
-        return entry.method.clone();
+        Some(DirectNativeNext::Fast(fast))
+    } else {
+        Some(DirectNativeNext::Expanded(registration.dispatch))
     }
+}
+
+/// Populate `cached_next` on a cache miss (first step, or after a class/MRO
+/// mutation bumped `mutation_version` / global `class_epoch`).
+#[inline]
+fn refill_loop_next_cache(
+    class: &Rc<RefCell<pyrust_core::PyClass>>,
+    class_version: u64,
+    cached_next: &mut Option<Box<IterNextCacheEntry>>,
+) -> (Option<Value>, Option<DirectNativeNext>) {
     let method = lookup_class_attr(class, "__next__");
+    let native_next = method.as_ref().and_then(resolve_direct_native_next);
     *cached_next = pyrust_core::class_cache_stamp(class_version).map(|(class_version, epoch)| {
         Box::new(IterNextCacheEntry {
             class: Rc::downgrade(class),
             class_version,
             epoch,
             method: method.clone(),
+            native_next,
         })
     });
-    method
+    (method, native_next)
+}
+
+/// Resolved target produced by a fast cache hit in `advance_loop_iterator_slow`
+/// before releasing the `PyInstance` borrow.
+enum CachedLoopNextHit {
+    Native(DirectNativeNext),
+    Slow(Option<Value>),
 }
 
 /// The plain Python function a `for` loop over the user-class instance
@@ -61,10 +103,26 @@ pub(crate) fn loop_iterator_plain_next(
     let ValueKind::PyInstance(instance) = iterator.kind() else {
         return None;
     };
-    let class = Rc::clone(&instance.borrow().class);
-    let method = resolve_loop_next_method(&class, cached_next)?;
-    match method.kind() {
-        ValueKind::UserFunction(f) if f.kind == pyrust_core::UserFunctionKind::Regular => {
+    let inst = instance.borrow();
+    let class = &inst.class;
+    let class_version = class.borrow().mutation_version.get();
+    if let Some(entry) = cached_next.as_deref()
+        && iter_next_cache_entry_matches(entry, class, class_version)
+    {
+        return match entry.method.as_ref().map(Value::kind) {
+            Some(ValueKind::UserFunction(f))
+                if f.kind == pyrust_core::UserFunctionKind::Regular =>
+            {
+                Some(Rc::clone(f))
+            }
+            _ => None,
+        };
+    }
+    let class = Rc::clone(class);
+    drop(inst);
+    let (method, _) = refill_loop_next_cache(&class, class_version, cached_next);
+    match method.as_ref().map(Value::kind) {
+        Some(ValueKind::UserFunction(f)) if f.kind == pyrust_core::UserFunctionKind::Regular => {
             Some(Rc::clone(f))
         }
         _ => None,
@@ -72,6 +130,26 @@ pub(crate) fn loop_iterator_plain_next(
 }
 
 impl Interpreter {
+    #[inline(always)]
+    fn dispatch_direct_native_next(
+        &mut self,
+        native: DirectNativeNext,
+        iterator: &Value,
+    ) -> LoopIteratorAdvance {
+        match native {
+            DirectNativeNext::Fast(fast) => {
+                loop_advance_result(fast(self, std::slice::from_ref(iterator)))
+            }
+            DirectNativeNext::Expanded(dispatch) => {
+                let arg = [ExpandedCallArg {
+                    name: None,
+                    value: iterator.clone(),
+                }];
+                loop_advance_result(dispatch(self, &arg))
+            }
+        }
+    }
+
     /// Advance an iterator stored in `IterState::UserDefined`.
     ///
     /// The VM owns the loop slot and generator-frame switch. This method owns
@@ -106,13 +184,57 @@ impl Interpreter {
     ) -> LoopIteratorAdvance {
         match iterator.kind() {
             ValueKind::PyInstance(instance) => {
-                let instance = Rc::clone(instance);
+                let frame_hooks_clear =
+                    self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS == 0;
+                // Short borrow of `instance`: validate the cache entry and copy
+                // out the `DirectNativeNext` handle (or clone the method on the
+                // non-native/hooked fallback) before releasing the borrow, since
+                // native `__next__` implementations mutably borrow `instance`.
+                let hit = {
+                    let inst = instance.borrow();
+                    let class = &inst.class;
+                    let class_version = class.borrow().mutation_version.get();
+                    if let Some(entry) = cached_next.as_deref()
+                        && iter_next_cache_entry_matches(entry, class, class_version)
+                    {
+                        if frame_hooks_clear && let Some(native) = entry.native_next {
+                            Some(CachedLoopNextHit::Native(native))
+                        } else {
+                            Some(CachedLoopNextHit::Slow(entry.method.clone()))
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match hit {
+                    Some(CachedLoopNextHit::Native(native)) => {
+                        return self.dispatch_direct_native_next(native, iterator);
+                    }
+                    Some(CachedLoopNextHit::Slow(Some(method))) => {
+                        return loop_advance_result(invoke_class_method(
+                            self,
+                            method,
+                            iterator.clone(),
+                            &[],
+                        ));
+                    }
+                    Some(CachedLoopNextHit::Slow(None)) => {
+                        return LoopIteratorAdvance::NotIterator;
+                    }
+                    None => {}
+                }
                 let class = Rc::clone(&instance.borrow().class);
-                match resolve_loop_next_method(&class, cached_next) {
+                let class_version = class.borrow().mutation_version.get();
+                let (method, native_next) =
+                    refill_loop_next_cache(&class, class_version, cached_next);
+                if frame_hooks_clear && let Some(native) = native_next {
+                    return self.dispatch_direct_native_next(native, iterator);
+                }
+                match method {
                     Some(method) => loop_advance_result(invoke_class_method(
                         self,
                         method,
-                        Value::py_instance(instance),
+                        iterator.clone(),
                         &[],
                     )),
                     None => LoopIteratorAdvance::NotIterator,
@@ -342,4 +464,206 @@ fn generator_already_executing() -> LoopIteratorAdvance {
         "ValueError",
         "generator already executing".to_string()
     ))
+}
+
+#[cfg(test)]
+mod native_next_cache_tests {
+    use super::{
+        DirectNativeNext, Interpreter, IterNextCacheEntry, LoopIteratorAdvance, Value,
+        is_stop_iteration_error, loop_iterator_plain_next,
+    };
+
+    fn global(interp: &Interpreter, name: &str) -> Value {
+        interp
+            .lookup_name(name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("global {name} must be bound"))
+    }
+
+    #[test]
+    fn native_iterators_populate_direct_next_and_non_descriptors_do_not() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+import array, csv, io, itertools
+
+arr_it = iter(array.array('i', [10, 20]))
+sio_it = io.StringIO("a\nb\n")
+csv_it = csv.reader(["x,y", "1,2"])
+cnt_it = itertools.count(5)
+
+class SubIOOverride(io.StringIO):
+    def __next__(self):
+        return "py:" + super().__next__()
+
+class SubIOInherit(io.StringIO):
+    pass
+
+class ModFuncNext:
+    def __iter__(self):
+        return self
+    __next__ = len
+
+class PrimMethodNext:
+    def __iter__(self):
+        return self
+    __next__ = str.upper
+
+class PrimDunderNext:
+    def __iter__(self):
+        return self
+    __next__ = list.__len__
+
+class StaticNext:
+    def __iter__(self):
+        return self
+    @staticmethod
+    def __next__():
+        raise StopIteration
+
+sub_override = SubIOOverride("hello\n")
+sub_inherit = SubIOInherit("line1\nline2\n")
+mod_func = ModFuncNext()
+prim_method = PrimMethodNext()
+prim_dunder = PrimDunderNext()
+static_next = StaticNext()
+"#,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Native iterators populate `native_next`: `csv.reader.__next__` is a
+        // typed 1-arg descriptor (`Fast`), while legacy-dialect native `__next__`
+        // entries populate `Expanded`.
+        let mut csv_cache: Option<Box<IterNextCacheEntry>> = None;
+        let csv_it = global(&interp, "csv_it");
+        assert!(loop_iterator_plain_next(&csv_it, &mut csv_cache).is_none());
+        assert!(matches!(
+            csv_cache.as_deref().and_then(|e| e.native_next),
+            Some(DirectNativeNext::Fast(_))
+        ));
+
+        for name in ["arr_it", "sio_it", "cnt_it", "sub_inherit"] {
+            let mut cache: Option<Box<IterNextCacheEntry>> = None;
+            let it = global(&interp, name);
+            assert!(loop_iterator_plain_next(&it, &mut cache).is_none());
+            assert!(
+                matches!(
+                    cache.as_deref().and_then(|e| e.native_next),
+                    Some(DirectNativeNext::Expanded(_))
+                ),
+                "{name} should cache DirectNativeNext::Expanded"
+            );
+        }
+
+        // Python overrides, ModuleFunctions, canonical primitive descriptors,
+        // and staticmethod wrappers must NEVER populate `native_next`.
+        for name in [
+            "sub_override",
+            "mod_func",
+            "prim_method",
+            "prim_dunder",
+            "static_next",
+        ] {
+            let mut cache: Option<Box<IterNextCacheEntry>> = None;
+            let it = global(&interp, name);
+            let _ = loop_iterator_plain_next(&it, &mut cache);
+            assert!(
+                cache.as_deref().and_then(|e| e.native_next).is_none(),
+                "{name} must NOT cache DirectNativeNext"
+            );
+        }
+    }
+
+    #[test]
+    fn subclass_mutation_invalidates_cached_native_next_and_hooks_fall_back() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+import io
+
+class SubIO(io.StringIO):
+    pass
+
+s = SubIO("one\ntwo\nthree\nfour\n")
+"#,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let s = global(&interp, "s");
+        let mut cache: Option<Box<IterNextCacheEntry>> = None;
+
+        // Step 1: fills cache with inherited native `StringIO.__next__`.
+        let first = interp.advance_loop_iterator(&s, &mut cache);
+        assert!(matches!(first, LoopIteratorAdvance::Item(ref v) if v.as_str() == Some("one\n")));
+        assert!(cache.as_deref().and_then(|e| e.native_next).is_some());
+
+        // Step 2: with `VM_HOOK_PROFILE` armed, must fall back to slow path
+        // and still advance identically.
+        let saved_flags = interp.vm_hooks_flags;
+        interp.vm_hooks_flags |= crate::interpreter::execution::VM_HOOK_PROFILE;
+        let second = interp.advance_loop_iterator(&s, &mut cache);
+        interp.vm_hooks_flags = saved_flags;
+        assert!(matches!(second, LoopIteratorAdvance::Item(ref v) if v.as_str() == Some("two\n")));
+
+        // Patch `SubIO.__next__` to a Python function: cache must invalidate
+        // and drop `native_next` on the very next step.
+        interp
+            .exec_source(
+                "SubIO.__next__ = lambda self: 'patched:' + io.StringIO.__next__(self)\n",
+                None,
+                None,
+            )
+            .unwrap();
+        let third = interp.advance_loop_iterator(&s, &mut cache);
+        assert!(
+            matches!(third, LoopIteratorAdvance::Item(ref v) if v.as_str() == Some("patched:three\n"))
+        );
+        assert!(cache.as_deref().and_then(|e| e.native_next).is_none());
+
+        // Delete the override: cache must refresh back to native `__next__`.
+        interp
+            .exec_source("del SubIO.__next__\n", None, None)
+            .unwrap();
+        let fourth = interp.advance_loop_iterator(&s, &mut cache);
+        assert!(matches!(fourth, LoopIteratorAdvance::Item(ref v) if v.as_str() == Some("four\n")));
+        assert!(cache.as_deref().and_then(|e| e.native_next).is_some());
+
+        // Exhaustion reports StopIteration cleanly.
+        let end = interp.advance_loop_iterator(&s, &mut cache);
+        assert!(matches!(end, LoopIteratorAdvance::Error(ref e) if is_stop_iteration_error(e)));
+    }
+
+    #[test]
+    fn patching_native_class_next_mid_loop_preserves_pyrust_behavior() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+import io
+
+orig_next = io.StringIO.__next__
+s = io.StringIO("a\nb\nc\nd\n")
+out = []
+try:
+    for idx, line in enumerate(s):
+        out.append(line.strip())
+        if idx == 0:
+            io.StringIO.__next__ = lambda self: "native-patched:" + orig_next(self)
+        elif idx == 2:
+            io.StringIO.__next__ = orig_next
+finally:
+    io.StringIO.__next__ = orig_next
+assert out == ["a", "native-patched:b", "native-patched:c", "d"], out
+"#,
+                None,
+                None,
+            )
+            .unwrap();
+    }
 }

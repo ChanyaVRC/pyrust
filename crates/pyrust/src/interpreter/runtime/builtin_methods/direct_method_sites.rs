@@ -200,6 +200,42 @@ impl DirectNativeMethod {
             deque_op,
         })
     }
+
+    /// Resolve an unbound native `MethodDescriptor` `__next__` slot for direct
+    /// single-receiver dispatch in `ForIter` (#4016).
+    ///
+    /// Unlike [`Self::resolve`], this permits `"__next__"` while keeping every
+    /// `invoke_class_method` equivalence guard (`call_protocol.rs:388-579`):
+    /// - registered `MethodDescriptor` (never `ModuleFunction`, which
+    ///   `call_protocol.rs:419-424` invokes unbound via `call_function_expanded`),
+    /// - no canonical primitive owner (`descriptor_owner_tag()` and
+    ///   `canonical_builtin_descriptor_owner_tag()` both `None`, so
+    ///   `call_protocol.rs:150-185` and `432-446` perform no receiver or
+    ///   canonical-protocol routing),
+    /// - not a legacy protocol sentinel (`call_protocol.rs:447-488`),
+    /// - not an interpreter-routed builtin method (`call_protocol.rs:493-525`).
+    pub(crate) fn resolve_next_registration(
+        unbound: &Value,
+    ) -> Option<&'static crate::builtin_registry::BuiltinReg> {
+        let ValueKind::BuiltinFunction(name) = unbound.kind() else {
+            return None;
+        };
+        let registration = crate::builtin_registry::lookup_registration(name)?;
+        let metadata = registration.metadata;
+        if metadata.kind != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+            || metadata.descriptor_owner_tag().is_some()
+            || crate::interpreter::canonical_builtin_descriptor_owner_tag(
+                unbound,
+                Some(registration),
+            )
+            .is_some()
+            || legacy_builtin_protocol_method(name).is_some()
+            || is_interpreter_routed_builtin_method(name)
+        {
+            return None;
+        }
+        Some(registration)
+    }
 }
 
 /// Built-in method keys that `invoke_class_method` routes to an interpreter
