@@ -516,6 +516,11 @@ impl PendingPathImporterEntry {
     }
 }
 
+/// Boxed list of startup-deferred `sys.path_importer_cache` entries kept out
+/// of line so [`SharedFeatureStates`] stays within its 128-byte budget.
+#[derive(Default)]
+struct PendingDefaultFinders(Vec<PendingPathImporterEntry>);
+
 /// Process-wide optional runtime feature states (issue #3296).
 ///
 /// Root interpreters own an independent container. Filesystem-import children
@@ -536,7 +541,7 @@ pub(crate) struct SharedFeatureStates {
     /// Ordered `sys.path_importer_cache` entries deferred during startup probes
     /// while `sys` still carries `has_deferred_init()` (issue #4013). Boxed so
     /// `SharedFeatureStates` stays within its 128-byte compactness budget.
-    pending_default_finders: Cell<Option<Box<Vec<PendingPathImporterEntry>>>>,
+    pending_default_finders: Cell<Option<Box<PendingDefaultFinders>>>,
     /// Set once pending startup finders have been materialized (or
     /// `sys.path_importer_cache` has been observed/rebound), making
     /// materialization one-shot and keeping any captured dict reference live.
@@ -735,6 +740,7 @@ impl SharedFeatureStates {
     ) -> Option<PendingPathImporterEntry> {
         let entries = self.pending_default_finders.take()?;
         let found = entries
+            .0
             .iter()
             .find(|entry| entry.cache_key() == cache_key)
             .cloned();
@@ -743,15 +749,13 @@ impl SharedFeatureStates {
     }
 
     pub(crate) fn record_pending_default_finder(&self, entry: PendingPathImporterEntry) {
-        let mut entries = self
-            .pending_default_finders
-            .take()
-            .unwrap_or_else(|| Box::new(Vec::new()));
+        let mut entries = self.pending_default_finders.take().unwrap_or_default();
         if !entries
+            .0
             .iter()
             .any(|existing| existing.cache_key() == entry.cache_key())
         {
-            entries.push(entry);
+            entries.0.push(entry);
         }
         self.pending_default_finders.set(Some(entries));
     }
@@ -759,7 +763,7 @@ impl SharedFeatureStates {
     pub(crate) fn take_pending_default_finders(&self) -> Vec<PendingPathImporterEntry> {
         self.pending_default_finders
             .take()
-            .map_or_else(Vec::new, |boxed| *boxed)
+            .map_or_else(Vec::new, |boxed| boxed.0)
     }
 
     /// Names of the feature slots that have been materialized (tests only).
