@@ -52,11 +52,97 @@ enum PathEntryFinderLookup {
     /// A finder returned by a `sys.path_hooks` callable or cached in
     /// `sys.path_importer_cache`.
     Finder(Value),
+    /// A directory entry deferred in `pending_default_finders` while startup
+    /// hooks are still deferred; probed via `stat` on misses and materialized
+    /// into a real default `FileFinder` when a candidate exists (issue #4013).
+    PendingDefaultFileFinder { cache_key: String, dir: PathBuf },
     /// Entry explicitly mapped to `None` in `sys.path_importer_cache` (or
     /// rejected by all `sys.path_hooks` and not a filesystem directory).
     CachedNone,
     /// No hook claimed this entry; fall back to default filesystem lookup.
     DefaultFilesystem,
+}
+
+/// Platform extension suffixes matching `_imp.extension_suffixes()` /
+/// `importlib.machinery.EXTENSION_SUFFIXES`, kept local to avoid crossing the
+/// runtime -> builtin_modules ownership boundary.
+fn default_extension_suffixes() -> &'static [&'static str] {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        &[".cp312-win_amd64.pyd", ".pyd"]
+    }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        &[".cp312-win_arm64.pyd", ".pyd"]
+    }
+    #[cfg(all(windows, target_arch = "x86"))]
+    {
+        &[".cp312-win32.pyd", ".pyd"]
+    }
+    #[cfg(all(
+        windows,
+        not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86"))
+    ))]
+    {
+        &[".pyd"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[".cpython-312-darwin.so", ".abi3.so", ".so"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        &[".cpython-312-x86_64-linux-gnu.so", ".abi3.so", ".so"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+    {
+        &[".cpython-312-aarch64-linux-gnu.so", ".abi3.so", ".so"]
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    ))]
+    {
+        &[".abi3.so", ".so"]
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        &[".so"]
+    }
+}
+
+/// Fast `stat`-only check for whether a default `FileFinder` on `dir` could
+/// possibly return a spec for `leaf_name` (regular package, PEP 420 namespace
+/// portion, source `.py`/`.pyw`, sourceless `.pyc`, or extension module).
+///
+/// A `false` result guarantees `FileFinder.find_spec` would return `None`,
+/// letting startup probes (`sitecustomize`, `usercustomize`) skip initializing
+/// `importlib.machinery` altogether (issue #4013).
+fn has_default_file_finder_candidate(dir: &std::path::Path, leaf_name: &str) -> bool {
+    if dir.join(leaf_name).is_dir() {
+        return true;
+    }
+    if dir.join(format!("{leaf_name}.py")).is_file() {
+        return true;
+    }
+    #[cfg(windows)]
+    if dir.join(format!("{leaf_name}.pyw")).is_file() {
+        return true;
+    }
+    if dir.join(format!("{leaf_name}.pyc")).is_file() {
+        return true;
+    }
+    for suffix in default_extension_suffixes() {
+        if dir.join(format!("{leaf_name}{suffix}")).is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Locate a filesystem package (`<dir>/<leaf>/__init__.py`) or module
@@ -603,39 +689,60 @@ impl Interpreter {
 
         // Not cached yet — consult `sys.path_hooks` (or the deferred default
         // `FileFinder` path hook when startup hooks are still deferred so
-        // `zipimport` stays lazily unloaded for directory/missing entries).
-        let store_in_cache =
-            |interp: &mut Self, cache_obj: &Value, key: &str, val: Value| -> Result<()> {
-                let is_dict = matches!(cache_obj.kind(), ValueKind::Dict(_));
-                if is_dict {
-                    cache_obj.dict_insert(PyKey::str_from(key), val)?;
-                } else if let Ok(setitem) = interp.get_attr(cache_obj, "__setitem__") {
-                    interp.call_function_expanded(
-                        setitem,
-                        &[
-                            ExpandedCallArg {
-                                name: None,
-                                value: Value::string(key),
-                            },
-                            ExpandedCallArg {
-                                name: None,
-                                value: val,
-                            },
-                        ],
-                    )?;
-                }
-                Ok(())
-            };
-
+        // `zipimport` and `importlib.machinery` stay lazily unloaded for
+        // directory/missing entries; issues #3293, #4013).
         if startup_hook_deferred {
+            if !self.features().default_finders_materialized() && !self.relax_case_env_active() {
+                if let Some(pending) = self.features().pending_default_finder_lookup(&cache_key) {
+                    return Ok(match pending {
+                        crate::interpreter::PendingPathImporterEntry::DefaultFileFinder {
+                            cache_key,
+                            resolved_dir,
+                        } => {
+                            let dir = PathBuf::from(resolved_dir.as_deref().unwrap_or(&cache_key));
+                            PathEntryFinderLookup::PendingDefaultFileFinder { cache_key, dir }
+                        }
+                        crate::interpreter::PendingPathImporterEntry::None(_) => {
+                            PathEntryFinderLookup::CachedNone
+                        }
+                    });
+                }
+                let path_probe = std::path::Path::new(&cache_key);
+                if path_probe.is_dir() {
+                    let resolved_dir = if cache_key == "." {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    } else if !path_probe.is_absolute() {
+                        std::path::absolute(path_probe)
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    let dir = PathBuf::from(resolved_dir.as_deref().unwrap_or(&cache_key));
+                    self.features().record_pending_default_finder(
+                        crate::interpreter::PendingPathImporterEntry::DefaultFileFinder {
+                            cache_key: cache_key.clone(),
+                            resolved_dir,
+                        },
+                    );
+                    return Ok(PathEntryFinderLookup::PendingDefaultFileFinder { cache_key, dir });
+                }
+                self.features().record_pending_default_finder(
+                    crate::interpreter::PendingPathImporterEntry::None(cache_key),
+                );
+                return Ok(PathEntryFinderLookup::CachedNone);
+            }
+
             let path_probe = std::path::Path::new(&cache_key);
             if path_probe.is_dir()
                 && let Ok(finder) = self.build_default_file_finder(&cache_key)
             {
-                store_in_cache(self, &cache, &cache_key, finder.clone())?;
+                self.store_path_importer_cache_entry(&cache, &cache_key, finder.clone())?;
                 return Ok(PathEntryFinderLookup::Finder(finder));
             }
-            store_in_cache(self, &cache, &cache_key, Value::none())?;
+            self.store_path_importer_cache_entry(&cache, &cache_key, Value::none())?;
             return Ok(PathEntryFinderLookup::CachedNone);
         }
 
@@ -645,7 +752,7 @@ impl Interpreter {
                 _ => self.collect_iterable(h)?,
             },
             _ => {
-                store_in_cache(self, &cache, &cache_key, Value::none())?;
+                self.store_path_importer_cache_entry(&cache, &cache_key, Value::none())?;
                 return Ok(PathEntryFinderLookup::CachedNone);
             }
         };
@@ -659,7 +766,7 @@ impl Interpreter {
                 }],
             ) {
                 Ok(finder) => {
-                    store_in_cache(self, &cache, &cache_key, finder.clone())?;
+                    self.store_path_importer_cache_entry(&cache, &cache_key, finder.clone())?;
                     if finder.is_none() {
                         return Ok(PathEntryFinderLookup::CachedNone);
                     }
@@ -676,8 +783,92 @@ impl Interpreter {
 
         // All hooks rejected this entry with `ImportError` (or `sys.path_hooks`
         // is empty). Cache `None`, matching CPython 3.12's `PathFinder`.
-        store_in_cache(self, &cache, &cache_key, Value::none())?;
+        self.store_path_importer_cache_entry(&cache, &cache_key, Value::none())?;
         Ok(PathEntryFinderLookup::CachedNone)
+    }
+
+    /// True when `PYTHONCASEOK` relaxes filename casing on Windows/macOS
+    /// (mirroring `importlib._bootstrap_external._relax_case()`).
+    fn relax_case_env_active(&self) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.cold.runtime_config.ignore_environment == 0
+                && std::env::var_os("PYTHONCASEOK").is_some()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    /// Insert `key -> val` into `sys.path_importer_cache` (fast path for
+    /// `dict`, `__setitem__` fallback for custom mappings).
+    fn store_path_importer_cache_entry(
+        &mut self,
+        cache_obj: &Value,
+        key: &str,
+        val: Value,
+    ) -> Result<()> {
+        if matches!(cache_obj.kind(), ValueKind::Dict(_)) {
+            cache_obj.dict_insert(PyKey::str_from(key), val)?;
+        } else if let Ok(setitem) = self.get_attr(cache_obj, "__setitem__") {
+            self.call_function_expanded(
+                setitem,
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::string(key),
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: val,
+                    },
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One-shot, order-preserving materialization of all startup-deferred
+    /// default `FileFinder` / `None` entries into `sys.path_importer_cache`
+    /// (issue #4013).
+    ///
+    /// Pending directory entries are always built via [`Self::build_default_file_finder`]
+    /// — never re-run through `sys.path_hooks` — because CPython already probed
+    /// and cached them during `site` before user code could mutate `sys.path_hooks`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_pending_default_finders(&mut self) -> Result<()> {
+        if self.features().default_finders_materialized() {
+            return Ok(());
+        }
+        self.features().set_default_finders_materialized(true);
+        let pending = self.features().take_pending_default_finders();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let Some(cache) = self.cached_sys_attr("path_importer_cache") else {
+            return Ok(());
+        };
+        for entry in pending {
+            match entry {
+                crate::interpreter::PendingPathImporterEntry::DefaultFileFinder {
+                    cache_key,
+                    resolved_dir,
+                } => {
+                    let dir = resolved_dir.as_deref().unwrap_or(&cache_key);
+                    let val = match self.build_default_file_finder(dir) {
+                        Ok(finder) => finder,
+                        Err(_) => Value::none(),
+                    };
+                    self.store_path_importer_cache_entry(&cache, &cache_key, val)?;
+                }
+                crate::interpreter::PendingPathImporterEntry::None(cache_key) => {
+                    self.store_path_importer_cache_entry(&cache, &cache_key, Value::none())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Build a `FileFinder(directory, *supported_file_loaders)` via
@@ -1952,8 +2143,32 @@ impl Interpreter {
             let Some(entry_str) = self.coerce_search_path_entry(entry_val)? else {
                 continue;
             };
-            match self.lookup_path_hook_finder(&entry_str)? {
-                PathEntryFinderLookup::CachedNone => continue,
+            let lookup = match self.lookup_path_hook_finder(&entry_str)? {
+                PathEntryFinderLookup::PendingDefaultFileFinder { cache_key, dir } => {
+                    if !has_default_file_finder_candidate(&dir, leaf_name) {
+                        continue;
+                    }
+                    self.materialize_pending_default_finders()?;
+                    match self
+                        .cached_sys_attr("path_importer_cache")
+                        .and_then(|cache| {
+                            if matches!(cache.kind(), ValueKind::Dict(_)) {
+                                cache
+                                    .dict_with(|d| d.get(&PyKey::str_from(&cache_key)).cloned())
+                                    .flatten()
+                            } else {
+                                None
+                            }
+                        }) {
+                        Some(finder) if !finder.is_none() => PathEntryFinderLookup::Finder(finder),
+                        _ => PathEntryFinderLookup::CachedNone,
+                    }
+                }
+                other => other,
+            };
+            match lookup {
+                PathEntryFinderLookup::CachedNone
+                | PathEntryFinderLookup::PendingDefaultFileFinder { .. } => continue,
                 PathEntryFinderLookup::Finder(finder) => {
                     let find_spec_fn = match self.get_attr(&finder, "find_spec") {
                         Ok(f) => f,

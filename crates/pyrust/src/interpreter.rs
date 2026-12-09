@@ -488,6 +488,36 @@ fn lazy_slot_peek_mut<T>(slot: &LazySlot<T>) -> Option<RefMut<'_, T>> {
 /// tracing, `sys` trace/profile hooks, audit hooks) observe the uninitialized
 /// slot as the CPython default without allocating it.
 ///
+/// Entry recorded in [`SharedFeatureStates::pending_default_finders`] while
+/// startup path hooks are still deferred and `sys.path_importer_cache` has not
+/// yet been materialized (issue #4013).
+///
+/// Recording both directories (default `FileFinder`s) and non-directories
+/// (`None`) preserves exact CPython insertion order in
+/// `sys.path_importer_cache` when materialized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingPathImporterEntry {
+    DefaultFileFinder {
+        cache_key: String,
+        /// Absolute directory resolved at probe time when `cache_key` was
+        /// relative or `"."`, so a later `os.chdir` before materialization
+        /// cannot shift `FileFinder.path`. `None` when `cache_key` is already
+        /// absolute.
+        resolved_dir: Option<String>,
+    },
+    None(String),
+}
+
+impl PendingPathImporterEntry {
+    pub(crate) fn cache_key(&self) -> &str {
+        match self {
+            Self::DefaultFileFinder { cache_key, .. } | Self::None(cache_key) => cache_key,
+        }
+    }
+}
+
+/// Process-wide optional runtime feature states (issue #3296).
+///
 /// Root interpreters own an independent container. Filesystem-import children
 /// and spawned Python threads clone the `Rc`, so state that is lazily created
 /// after they were spawned is still shared with the parent interpreter.
@@ -498,11 +528,19 @@ pub(crate) struct SharedFeatureStates {
     faulthandler: LazySlot<FaulthandlerRuntimeState>,
     monitoring: LazySlot<MonitoringRuntimeState>,
     warnings: std::cell::OnceCell<Box<crate::builtin_modules::warnings::WarningsState>>,
-    atexit: RefCell<Option<Vec<Option<AtexitCallback>>>>,
+    atexit: LazySlot<Vec<Option<AtexitCallback>>>,
     sys: LazySlot<SysRuntimeState>,
     /// Fast single-byte flag mirroring `!sys.audit_hooks.is_empty()` so normal
     /// execution with no audit hooks pays one byte load and zero allocations.
     has_audit_hooks: Cell<bool>,
+    /// Ordered `sys.path_importer_cache` entries deferred during startup probes
+    /// while `sys` still carries `has_deferred_init()` (issue #4013). Boxed so
+    /// `SharedFeatureStates` stays within its 128-byte compactness budget.
+    pending_default_finders: Cell<Option<Box<Vec<PendingPathImporterEntry>>>>,
+    /// Set once pending startup finders have been materialized (or
+    /// `sys.path_importer_cache` has been observed/rebound), making
+    /// materialization one-shot and keeping any captured dict reference live.
+    default_finders_materialized: Cell<bool>,
 }
 
 impl SharedFeatureStates {
@@ -600,19 +638,19 @@ impl SharedFeatureStates {
     // ── atexit ──────────────────────────────────────────────────────────────
     #[inline]
     pub(crate) fn atexit_mut(&self) -> RefMut<'_, Vec<Option<AtexitCallback>>> {
-        RefMut::map(self.atexit.borrow_mut(), |s| s.get_or_insert_with(Vec::new))
+        lazy_slot_mut(&self.atexit)
     }
 
     /// Already-registered callback slots, without allocating the table.
     #[inline]
     pub(crate) fn atexit_peek(&self) -> Option<Ref<'_, Vec<Option<AtexitCallback>>>> {
-        Ref::filter_map(self.atexit.borrow(), Option::as_ref).ok()
+        lazy_slot_peek(&self.atexit)
     }
 
     /// Number of registered callback slots; `0` without allocating.
     #[inline]
     pub(crate) fn atexit_len(&self) -> usize {
-        self.atexit.borrow().as_ref().map_or(0, Vec::len)
+        self.atexit.borrow().as_deref().map_or(0, Vec::len)
     }
 
     /// Take the callback at `index` (leaving a tombstone), if any.
@@ -620,7 +658,7 @@ impl SharedFeatureStates {
     pub(crate) fn atexit_take(&self, index: usize) -> Option<AtexitCallback> {
         self.atexit
             .borrow_mut()
-            .as_mut()
+            .as_deref_mut()
             .and_then(|state| state.get_mut(index))
             .and_then(Option::take)
     }
@@ -628,7 +666,7 @@ impl SharedFeatureStates {
     /// Drop every registered callback slot (no-op when none were registered).
     #[inline]
     pub(crate) fn atexit_clear(&self) {
-        if let Some(state) = self.atexit.borrow_mut().as_mut() {
+        if let Some(state) = self.atexit.borrow_mut().as_deref_mut() {
             state.clear();
         }
     }
@@ -678,6 +716,50 @@ impl SharedFeatureStates {
         if let Some(state) = self.sys.borrow_mut().as_deref_mut() {
             f(state);
         }
+    }
+
+    // ── deferred startup FileFinder cache (issue #4013) ─────────────────────
+    #[inline]
+    pub(crate) fn default_finders_materialized(&self) -> bool {
+        self.default_finders_materialized.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_default_finders_materialized(&self, value: bool) {
+        self.default_finders_materialized.set(value);
+    }
+
+    pub(crate) fn pending_default_finder_lookup(
+        &self,
+        cache_key: &str,
+    ) -> Option<PendingPathImporterEntry> {
+        let entries = self.pending_default_finders.take()?;
+        let found = entries
+            .iter()
+            .find(|entry| entry.cache_key() == cache_key)
+            .cloned();
+        self.pending_default_finders.set(Some(entries));
+        found
+    }
+
+    pub(crate) fn record_pending_default_finder(&self, entry: PendingPathImporterEntry) {
+        let mut entries = self
+            .pending_default_finders
+            .take()
+            .unwrap_or_else(|| Box::new(Vec::new()));
+        if !entries
+            .iter()
+            .any(|existing| existing.cache_key() == entry.cache_key())
+        {
+            entries.push(entry);
+        }
+        self.pending_default_finders.set(Some(entries));
+    }
+
+    pub(crate) fn take_pending_default_finders(&self) -> Vec<PendingPathImporterEntry> {
+        self.pending_default_finders
+            .take()
+            .map_or_else(Vec::new, |boxed| *boxed)
     }
 
     /// Names of the feature slots that have been materialized (tests only).
