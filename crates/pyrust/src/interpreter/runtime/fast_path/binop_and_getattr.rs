@@ -395,6 +395,9 @@ impl Interpreter {
             /// released before `fget` runs, because the getter may re-enter code
             /// that fills or invalidates this very cache.
             Property(Rc<pyrust_core::UserFunction>, Value),
+            /// Native `#[getter]` property hit (#4015): like `Property`, the
+            /// getter runs after the cache borrow is released.
+            NativeProperty(crate::builtin_registry::BuiltinDispatchFn, Value),
             Miss,
         }
         let fast = {
@@ -505,6 +508,37 @@ impl Interpreter {
                     .map_or(AttrFastResult::Miss, |(fget, receiver)| {
                         AttrFastResult::Property(fget, receiver)
                     }),
+                // Native `#[getter]` property read (#4015): the `PropertyGet`
+                // class guards plus the property still holding the `fget`
+                // observed at fill.  The slow path brackets the getter with
+                // `c_call` / `c_return` profile events, so while any frame-event
+                // hook (trace, profile, `sys.monitoring`) is armed it runs
+                // instead and the event stream stays exact.
+                Some(AttrCacheEntry::NativePropertyGet(entry)) => {
+                    match regs[obj as usize].as_py_instance_rc() {
+                        Some(inst_rc) if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 => {
+                            let inst = inst_rc.borrow();
+                            let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
+                            let stamp_ok = pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            );
+                            drop(inst);
+                            match (same_class && stamp_ok)
+                                .then(|| entry.current_dispatch())
+                                .flatten()
+                            {
+                                Some(dispatch) => AttrFastResult::NativeProperty(
+                                    dispatch,
+                                    regs[obj as usize].clone(),
+                                ),
+                                None => AttrFastResult::Miss,
+                            }
+                        }
+                        _ => AttrFastResult::Miss,
+                    }
+                }
                 // Tuple item descriptor read (`namedtuple` fields): a data
                 // descriptor whose `__get__` is `instance[index]` on the tuple
                 // storage.  A non-tuple receiver or an out-of-range index
@@ -660,6 +694,18 @@ impl Interpreter {
                 Ok(None)
             }
             AttrFastResult::Property(fget, receiver) => Ok(Some((fget, receiver))),
+            // Exactly the call `call_builtin_function_value` makes for the
+            // getter with no profiler set; an error propagates unchanged.
+            AttrFastResult::NativeProperty(dispatch, receiver) => {
+                regs[dst as usize] = dispatch(
+                    self,
+                    &[ExpandedCallArg {
+                        name: None,
+                        value: receiver,
+                    }],
+                )?;
+                Ok(None)
+            }
             AttrFastResult::Miss => {
                 let name = code.names.get(name_idx as usize).ok_or_else(|| {
                     PyError::runtime(format!(

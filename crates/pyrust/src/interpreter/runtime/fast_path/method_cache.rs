@@ -115,6 +115,7 @@ impl Interpreter {
                 | AttrCacheEntry::SetInstanceAttr { .. }
                 | AttrCacheEntry::SetSlotAttr(_)
                 | AttrCacheEntry::PropertyGet(_)
+                | AttrCacheEntry::NativePropertyGet(_)
                 | AttrCacheEntry::TupleItem(_)
                 | AttrCacheEntry::PolyAttr(_)
                 | AttrCacheEntry::PolySetAttr(_),

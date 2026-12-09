@@ -42,6 +42,79 @@ fn plain_property_getter(class: &Rc<RefCell<PyClass>>, class_attr: &Value) -> Op
     Some(fget)
 }
 
+/// Classify `class_attr` (`class.<name>`, an MRO entry) as a native
+/// `#[getter]` property for the `GetAttr` inline cache (#4015).
+///
+/// `pyrust_module!` installs each `#[getter]` as an exact built-in `property`
+/// whose `fget` is the method descriptor `Cls.prop.__get__`; `io` also wraps
+/// the plain `StringIO.closed` / `BytesIO.closed` methods in a `property`.
+/// Generic lookup reads either through `get_attr_instance_raw` ->
+/// `call_descriptor_get` -> `call_function_expanded` ->
+/// `call_builtin_function_value`, which for a `PyInstance` receiver ends in
+/// exactly `dispatch([receiver])`, bracketed by `c_call` / `c_return` events
+/// while a profiler is set (the hit declines whenever a frame-event hook is
+/// armed).  Admitted only when:
+///
+/// * the property is full (not a `.setter` / `.getter` / `.deleter` partial);
+/// * `fget` is a registered method descriptor with no canonical primitive
+///   owner whose Python name is `__get__` or not a dunder at all.  That
+///   leaves out `call_builtin_function_value`'s `object.*` native-iterator
+///   arity adapter, its protocol-dunder adapter, and descriptor-type methods.
+///   `DirectNativeMethod::resolve` cannot be reused: it rejects every dunder,
+///   `__get__` included, and the names `invoke_class_method` routes to an
+///   interpreter adapter, because a `CallMethod` goes through that routing,
+///   which a property read never reaches;
+/// * the class has no `__getattr__`: an `AttributeError` raised by the getter
+///   must fall back to it.  A custom `__getattribute__` was rejected by the
+///   caller;
+/// * the name is not `__doc__`: `get_attr` turns an `AttributeError` from that
+///   read into the class docstring fallback.
+///
+/// Adding `__getattr__` / `__getattribute__`, or replacing / deleting the
+/// property anywhere along the MRO, bumps `mutation_version` / the class
+/// epoch; an in-place `property.__init__` is caught by the entry's `fget` slot
+/// check.
+fn native_property_getter_plan(
+    class: &Rc<RefCell<PyClass>>,
+    name: &str,
+    class_attr: &Value,
+) -> Option<ReadAttributeCachePlan> {
+    if name == "__doc__" {
+        return None;
+    }
+    let (fget_slot, fget) = pyrust_builtins::property::with_property(class_attr, |state| {
+        state
+            .partial_slot
+            .is_none()
+            .then(|| (Rc::downgrade(&state.fget), Value::clone(&state.fget)))
+    })??;
+    let property = match class_attr.kind() {
+        ValueKind::BuiltinObject { state, .. } => Rc::downgrade(state),
+        _ => return None,
+    };
+    let fget_name: &'static str = match fget.kind() {
+        ValueKind::BuiltinFunction(fget_name) => fget_name,
+        _ => return None,
+    };
+    let registration = crate::builtin_registry::lookup_registration(fget_name)?;
+    let metadata = registration.metadata;
+    let python_name = metadata.python_name();
+    if metadata.kind != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+        || metadata.descriptor_owner_tag().is_some()
+        || (python_name.starts_with("__") && python_name != "__get__")
+        || fget_name.starts_with("object.")
+        || is_descriptor_type_registry_name(fget_name)
+        || lookup_class_attr(class, "__getattr__").is_some()
+    {
+        return None;
+    }
+    Some(ReadAttributeCachePlan::NativeProperty {
+        dispatch: registration.dispatch,
+        property,
+        fget: fget_slot,
+    })
+}
+
 /// Resolution shape that a `GetAttr` inline cache may safely retain.
 pub(crate) enum ReadAttributeCachePlan {
     Uncacheable,
@@ -52,6 +125,17 @@ pub(crate) enum ReadAttributeCachePlan {
     /// Exact built-in `property` with a plain Python-function getter (`fget`),
     /// issue #3382.
     Property(Value),
+    /// Exact built-in `property` whose `fget` is a native getter method
+    /// descriptor (#4015): a hit runs `dispatch([receiver])` while the
+    /// property still holds the `fget` slot observed here.
+    NativeProperty {
+        /// Registry dispatch entry of the property's native `fget`.
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        /// The property object's state cell.
+        property: std::rc::Weak<RefCell<Box<dyn std::any::Any>>>,
+        /// The property's `fget` slot allocation at classification time.
+        fget: std::rc::Weak<Value>,
+    },
     /// Registered tuple item descriptor reading `instance[index]`.
     TupleItem(usize),
     /// `Cls.name` on a plain-`type` class resolving to a plain value or a
@@ -281,17 +365,21 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
 
     // `property` is a data descriptor, so it wins over the instance `__dict__`
     // and a hit never needs to probe `inst.attrs`.  Only an exact built-in
-    // property with a regular Python-function getter is admitted, and only on
-    // classes without a `__getattr__` hook (an `AttributeError` raised by `fget`
-    // would otherwise have to fall back to it).
+    // property with a regular Python-function getter or a native getter
+    // method descriptor is admitted, and only on classes without a
+    // `__getattr__` hook (an `AttributeError` raised by `fget` would otherwise
+    // have to fall back to it).
     if !matches!(
         name,
         "real" | "imag" | "numerator" | "denominator" | "__traceback__"
-    ) && let Some(fget) = class_attr
-        .as_ref()
-        .and_then(|class_attr| plain_property_getter(&instance.class, class_attr))
+    ) && let Some(class_attr) = class_attr.as_ref()
     {
-        return ReadAttributeCachePlan::Property(fget);
+        if let Some(fget) = plain_property_getter(&instance.class, class_attr) {
+            return ReadAttributeCachePlan::Property(fget);
+        }
+        if let Some(plan) = native_property_getter_plan(&instance.class, name, class_attr) {
+            return plan;
+        }
     }
 
     if instance.attrs.contains_key(name) {
