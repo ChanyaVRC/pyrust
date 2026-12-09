@@ -11,6 +11,23 @@ pub(crate) type ItersBuf = smallvec::SmallVec<[Option<IterState>; 1]>;
 /// across generator drive-cycle frame swaps (#2906).
 pub(crate) type IterCacheBuf = smallvec::SmallVec<[Option<Box<IterNextCacheEntry>>; 4]>;
 
+/// Pre-resolved direct dispatch target for a native-class `__next__`
+/// `MethodDescriptor` cached inside [`IterNextCacheEntry`] (#4016).
+///
+/// Only populated when `invoke_class_method` (`helpers/call_protocol.rs:388-579`)
+/// is provably equivalent to invoking the registry entry directly with the sole
+/// `PyInstance` receiver and no extra arguments.
+#[derive(Clone, Copy)]
+pub(crate) enum DirectNativeNext {
+    /// Typed 1-argument positional vectorcall (`BuiltinReg::fast` with
+    /// `min_arity <= 1 <= max_arity`): avoids cloning the receiver `Value` and
+    /// staging an `ExpandedCallArg`.
+    Fast(crate::builtin_registry::BuiltinFastDispatchFn),
+    /// General registry dispatch (`BuiltinReg::dispatch`): invoked with a
+    /// stack-allocated 1-element `[ExpandedCallArg { name: None, value }]`.
+    Expanded(crate::builtin_registry::BuiltinDispatchFn),
+}
+
 /// A `ForIter` cache entry for a user iterator's unbound `__next__` method.
 ///
 /// The method is reusable only while the iterator keeps the same class and no
@@ -22,6 +39,7 @@ pub(crate) struct IterNextCacheEntry {
     pub(crate) class_version: u64,
     pub(crate) epoch: u64,
     pub(crate) method: Option<Value>,
+    pub(crate) native_next: Option<DirectNativeNext>,
 }
 
 /// Boxed payload for [`IterState::BigRange`] so the uncommon arbitrary-
