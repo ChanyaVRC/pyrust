@@ -86,12 +86,14 @@ pub(crate) fn prepare_builtin_module(name: &str, interpreter: &mut Interpreter, 
 /// runs it unconditionally (the import system needs its effect).
 ///
 /// For `sys` the step publishes the import system the way CPython presents it
-/// at startup: `zipimport` in `sys.modules` and `zipimport.zipimporter` in
-/// `sys.path_hooks`.  Those are observable only through the two attributes
-/// themselves or through the namespace dictionary that holds them.
+/// at startup: `zipimport` in `sys.modules`, `[zipimporter, FileFinder.path_hook]`
+/// in `sys.path_hooks`, and any startup-probed default `FileFinder` / `None`
+/// entries in `sys.path_importer_cache`.  Observing `path_importer_cache` alone
+/// materializes those deferred cache entries without forcing `zipimport` to
+/// load (issues #3293, #4013).
 ///
-/// The marker is cleared before the step runs: the step imports modules, and
-/// a re-entrant observation must see the step as already taken rather than
+/// The marker is cleared before the full step runs: the step imports modules,
+/// and a re-entrant observation must see the step as already taken rather than
 /// recurse into it.
 pub(crate) fn post_load_deferred(
     interpreter: &mut Interpreter,
@@ -105,11 +107,15 @@ pub(crate) fn post_load_deferred(
     if !is_sys {
         return Ok(());
     }
+    if observed == Some("path_importer_cache") {
+        return interpreter.materialize_pending_default_finders();
+    }
     if observed.is_some_and(|attribute| !matches!(attribute, "path_hooks" | "modules" | "__dict__"))
     {
         return Ok(());
     }
     module.borrow().set_deferred_init(false);
+    interpreter.materialize_pending_default_finders()?;
     install_startup_path_hooks(interpreter, module)
 }
 

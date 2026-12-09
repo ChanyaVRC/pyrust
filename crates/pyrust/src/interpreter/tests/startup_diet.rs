@@ -120,7 +120,114 @@ fn default_cli_startup_compiles_no_python_and_defers_zipimport_and_sys() {
             );
         }
         assert!(!module_is_loaded(&interpreter, "zipimport"));
+        assert!(!module_is_loaded(&interpreter, "importlib.machinery"));
+        assert!(!module_is_loaded(
+            &interpreter,
+            "_frozen_importlib_external"
+        ));
+        assert!(!module_is_loaded(&interpreter, "_frozen_importlib"));
         assert_sys_is_untouched(&interpreter);
+    });
+}
+
+#[test]
+fn default_cli_startup_defers_filefinder_and_materializes_in_order() {
+    on_fresh_runtime_thread(|| {
+        let root = std::env::temp_dir().join(format!(
+            "pyrust_startup_diet_4013_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let dir_a = root.join("dir_a");
+        let missing_b = root.join("missing_b");
+        let dir_c = root.join("dir_c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let literal = |path: &std::path::Path| format!("{:?}", path.to_string_lossy());
+
+        let mut interpreter = Interpreter::default();
+        interpreter.set_runtime_config(crate::interpreter::RuntimeConfig {
+            python_path: vec![
+                dir_a.to_string_lossy().into_owned(),
+                missing_b.to_string_lossy().into_owned(),
+                dir_c.to_string_lossy().into_owned(),
+            ],
+            ..crate::interpreter::RuntimeConfig::default()
+        });
+        interpreter
+            .initialize_cli_startup()
+            .expect("CLI startup must succeed");
+        run_source(&mut interpreter, "pass\n");
+
+        // Startup `sitecustomize`/`usercustomize` misses must NOT initialize
+        // `importlib.machinery`, `_frozen_importlib_external`, or `zipimport`.
+        assert!(!module_is_loaded(&interpreter, "importlib.machinery"));
+        assert!(!module_is_loaded(
+            &interpreter,
+            "_frozen_importlib_external"
+        ));
+        assert!(!module_is_loaded(&interpreter, "_frozen_importlib"));
+        assert!(!module_is_loaded(&interpreter, "zipimport"));
+        assert!(!interpreter.features().default_finders_materialized());
+        assert_sys_is_untouched(&interpreter);
+
+        // Observing `sys.path_importer_cache` materializes all deferred entries
+        // in exact probe order without forcing `zipimport` to load.
+        run_source(
+            &mut interpreter,
+            &format!(
+                "import sys\n\
+                 targets = [{dir_a}, {missing_b}, {dir_c}]\n\
+                 items = [(k, type(v).__name__) for k, v in sys.path_importer_cache.items() if k in targets]\n\
+                 ok = items == [({dir_a}, 'FileFinder'), ({missing_b}, 'NoneType'), ({dir_c}, 'FileFinder')]\n",
+                dir_a = literal(&dir_a),
+                missing_b = literal(&missing_b),
+                dir_c = literal(&dir_c),
+            ),
+        );
+        assert!(global_is_true(&interpreter, "ok"));
+        assert!(interpreter.features().default_finders_materialized());
+        assert!(!module_is_loaded(&interpreter, "zipimport"));
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn rebinding_path_importer_cache_clears_pending_default_finders() {
+    on_fresh_runtime_thread(|| {
+        let root = std::env::temp_dir().join(format!(
+            "pyrust_startup_diet_rebind_4013_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let dir_a = root.join("dir_a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+
+        let mut interpreter = Interpreter::default();
+        interpreter.set_runtime_config(crate::interpreter::RuntimeConfig {
+            python_path: vec![dir_a.to_string_lossy().into_owned()],
+            ..crate::interpreter::RuntimeConfig::default()
+        });
+        interpreter
+            .initialize_cli_startup()
+            .expect("CLI startup must succeed");
+        assert!(!interpreter.features().default_finders_materialized());
+
+        run_source(
+            &mut interpreter,
+            "import sys\n\
+             sys.path_importer_cache = {}\n\
+             empty = sys.path_importer_cache == {}\n",
+        );
+        assert!(global_is_true(&interpreter, "empty"));
+        assert!(interpreter.features().default_finders_materialized());
+        assert!(
+            interpreter
+                .features()
+                .take_pending_default_finders()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     });
 }
 
