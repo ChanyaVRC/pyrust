@@ -305,7 +305,7 @@ impl Interpreter {
                         if entry.state_ptr.as_ptr() == std::rc::Rc::as_ptr(state)
                             || entry.handle.matches_bound_method(function) =>
                     {
-                        BuiltinCallProbe::BoundMethod(entry.handle)
+                        BuiltinCallProbe::BoundMethod(entry.handle.clone())
                     }
                     _ => {
                         if crate::interpreter::DirectBoundMethod::is_bound_builtin_method(function)
@@ -533,33 +533,45 @@ impl Interpreter {
             }
             BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::BoundMethod) => {
                 if let Some(handle) = crate::interpreter::DirectBoundMethod::resolve(&function) {
-                    if let ValueKind::BuiltinObject { state, .. } = function.kind() {
-                        let state_ptr = std::rc::Rc::downgrade(state);
-                        if let Some(slot) = code.call_builtin_cache.borrow_mut().get_mut_or_init(
-                            &code.insns,
-                            call_site,
-                            crate::bytecode::is_call_builtin_cache_site,
-                            || CallBuiltinCacheEntry::Empty,
-                        ) {
-                            if let CallBuiltinCacheEntry::BoundMethod(existing) = slot {
-                                existing.state_ptr = state_ptr;
-                                existing.handle = handle;
-                            } else {
-                                *slot = CallBuiltinCacheEntry::BoundMethod(Box::new(
-                                    super::formatting::CallBoundMethodCacheEntry {
-                                        state_ptr,
-                                        handle,
-                                    },
-                                ));
-                            }
-                        }
-                    }
+                    Self::store_bound_method_site(code, call_site, &function, &handle);
                     if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
                         return self.call_function_expanded(function, arguments);
                     }
                     return self.call_direct_bound_method_expanded(handle, function, arguments);
                 }
                 self.call_function_expanded(function, arguments)
+            }
+        }
+    }
+
+    /// Record `handle` as this site's bound built-in method entry, keyed by
+    /// the weak identity of `function`'s `BoundMethodState` (issue #3678).
+    fn store_bound_method_site(
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+        function: &Value,
+        handle: &crate::interpreter::DirectBoundMethod,
+    ) {
+        let ValueKind::BuiltinObject { state, .. } = function.kind() else {
+            return;
+        };
+        let state_ptr = std::rc::Rc::downgrade(state);
+        if let Some(slot) = code.call_builtin_cache.borrow_mut().get_mut_or_init(
+            &code.insns,
+            call_site,
+            crate::bytecode::is_call_builtin_cache_site,
+            || CallBuiltinCacheEntry::Empty,
+        ) {
+            if let CallBuiltinCacheEntry::BoundMethod(existing) = slot {
+                existing.state_ptr = state_ptr;
+                existing.handle = handle.clone();
+            } else {
+                *slot = CallBuiltinCacheEntry::BoundMethod(Box::new(
+                    super::formatting::CallBoundMethodCacheEntry {
+                        state_ptr,
+                        handle: handle.clone(),
+                    },
+                ));
             }
         }
     }
@@ -579,18 +591,98 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
+        if handle.native_route().is_some() {
+            return self.exec_bound_native_method_hit(
+                regs,
+                num_locals,
+                func_reg,
+                argc,
+                &handle,
+                code,
+                call_site_pc,
+            );
+        }
         let args_base = (func_reg + 1) as usize;
         let args_end = args_base + argc as usize;
         let function = &regs[func_reg as usize];
         if let Some(result) = Self::try_call_direct_bound_method_fast(
-            handle,
+            &handle,
             function,
             &(**regs)[args_base..args_end],
         )? {
             return Ok(result);
         }
         let args = Self::read_call_method_args(regs, func_reg + 1, argc, num_locals)?;
-        self.exec_bound_builtin_method_slow(regs, function, args, handle, code, call_site_pc)
+        self.exec_bound_builtin_method_slow(regs, function, args, &handle, code, call_site_pc)
+    }
+
+    /// Warm per-site hit on a bound native-class method (`m = sio.readline;
+    /// m()`, #4024).  Runs exactly the bookkeeping the generic positional
+    /// call performs around a bound built-in method (frame-line publishing
+    /// and the call-site line for frames the native body creates), then the
+    /// guarded route.  A route whose receiver class or class lookup changed
+    /// is re-resolved and stored before this call proceeds.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_native_method_hit(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        handle: &crate::interpreter::DirectBoundMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let args_base = (func_reg + 1) as usize;
+        let args = &(**regs)[args_base..args_base + argc as usize];
+        if args.iter().any(Value::is_unset) {
+            // Raise the unbound-register error exactly as the generic read.
+            Self::read_call_method_args(regs, func_reg + 1, argc, num_locals)?;
+        }
+        let function = &regs[func_reg as usize];
+        let Some(route) = handle.native_route() else {
+            unreachable!("caller selected a native bound-method route");
+        };
+        Self::publish_frame_line_for_builtin(function, code, call_site_pc);
+        let cur_line = code.line_at(call_site_pc);
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = match self.call_direct_bound_native_method(route, function, args) {
+            Some(result) => result,
+            None => self.call_bound_method_after_stale_route(function, args, code, call_site_pc),
+        };
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        result
+    }
+
+    /// Re-resolve a site whose native route no longer matches its receiver
+    /// (`__class__` reassignment, a changed class lookup), store the fresh
+    /// handle, and complete this call through it.
+    #[cold]
+    #[inline(never)]
+    fn call_bound_method_after_stale_route(
+        &mut self,
+        function: &Value,
+        args: &[Value],
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let Some(fresh) = crate::interpreter::DirectBoundMethod::resolve(function) else {
+            return self.call_direct_bound_method_generic(function, args);
+        };
+        Self::store_bound_method_site(code, call_site_pc, function, &fresh);
+        if let Some(route) = fresh.native_route()
+            && let Some(result) = self.call_direct_bound_native_method(route, function, args)
+        {
+            return result;
+        }
+        self.call_direct_bound_method_generic(function, args)
     }
 
     #[cold]
@@ -600,7 +692,7 @@ impl Interpreter {
         regs: &RegSlice,
         function: &Value,
         args: smallvec::SmallVec<[Value; 4]>,
-        handle: crate::interpreter::DirectBoundMethod,
+        handle: &crate::interpreter::DirectBoundMethod,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
