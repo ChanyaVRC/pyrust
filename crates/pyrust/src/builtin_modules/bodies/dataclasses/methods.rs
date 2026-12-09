@@ -167,21 +167,66 @@ pub(super) struct ClassSpec {
     pub(super) init_writes: RefCell<Option<Rc<InitWrites>>>,
 }
 
+/// Compact per-field plan entry used by the side-effect-free fast path in
+/// [`init_body`] (#4021), packing slot, default, store kind, and pre-interned
+/// key into one contiguous slice.
+struct FastInitField {
+    /// Bound-argument slot index, or `u16::MAX` when no argument binds this
+    /// field (e.g. slotted `field(init=False, default=...)`).
+    slot: u16,
+    /// Fallback default value (`Value::unset()` when the field has no default).
+    default: Value,
+    /// Direct store target (`FieldStore::Dict` or `FieldStore::Slot`).
+    store: FieldStore,
+    /// Pre-interned attribute key (`pyrust_core::intern_attr_key`).
+    key: Rc<str>,
+    /// Whether `key` is the canonical thread-interned allocation.
+    key_interned: bool,
+    /// Predicted entry index in `InstanceAttrs::entries`.
+    hint: std::cell::Cell<u16>,
+}
+
+/// Precomputed keyed-store metadata for one field in [`InitWrites`] (#4021).
+pub(super) struct InitFieldKey {
+    /// Pre-interned attribute key (`pyrust_core::intern_attr_key`).
+    pub(super) key: Rc<str>,
+    /// Whether `key` is the canonical thread-interned allocation, allowing
+    /// pointer-only (`Rc::ptr_eq`) matching in `insert_hinted_keyed`.
+    pub(super) key_interned: bool,
+    /// Predicted entry index in `InstanceAttrs::entries`.
+    pub(super) hint: std::cell::Cell<u16>,
+}
+
 /// How a generated `__init__` stores each of its regular fields on an
 /// instance whose class is exactly `class`, valid while the class version and
-/// the global class epoch match the stamp (issue #3566).
+/// the global class epoch match the stamp (issue #3566, #4021).
 ///
 /// It stands in for the `SetAttr` write caches the bytecode of CPython's
 /// generated `__init__` gets: each entry is the `attributes` domain's typed
 /// classification of `self.<name> = value` (or, for a frozen class,
-/// `object.__setattr__(self, '<name>', value)`), and the method-call cache of
-/// `self.__post_init__(...)`.
+/// `object.__setattr__(self, '<name>', value)`), pre-interned keyed-store
+/// metadata, and the method-call cache of `self.__post_init__(...)`.
 pub(super) struct InitWrites {
     class: Weak<RefCell<crate::value::PyClass>>,
     version: u64,
     epoch: u64,
     /// One entry per [`InitSpec::fields`] element (`InitVar`s: `Generic`).
     pub(super) stores: Vec<FieldStore>,
+    /// Pre-interned field keys and index hints, aligned 1:1 with `stores`.
+    pub(super) keys: Vec<InitFieldKey>,
+    /// Contiguous fast-path field table, populated when `all_direct_no_factory`
+    /// is true and slot indices fit in `u16` (omitting skipped `init=False`
+    /// non-slotted fields).
+    fast_fields: Vec<FastInitField>,
+    /// Number of `FieldStore::Dict` fields that `__init__` stores on a fresh
+    /// instance, used for initial inline capacity reservation.
+    pub(super) dict_field_count: usize,
+    /// Capacity reservation hint passed to `insert_hinted_keyed`.
+    pub(super) reserve_hint: std::cell::Cell<u16>,
+    /// True when every field has no `default_factory` and stores directly via
+    /// `FieldStore::Dict` or `FieldStore::Slot` (excluding `InitVar`s and any
+    /// `FieldStore::Generic`), so field initialization cannot run Python code.
+    pub(super) all_direct_no_factory: bool,
     /// The plain Python function `self.__post_init__` binds while no
     /// instance attribute shadows it; `None`: the generic lookup.  Weak: the
     /// stamp proves it is still stored on the class.
@@ -234,13 +279,15 @@ pub(super) fn init_writes(
     } else {
         None
     };
-    let stores = init
-        .fields
-        .iter()
-        .map(|field| {
-            if field.initvar {
-                return FieldStore::Generic;
-            }
+    let mut stores = Vec::with_capacity(init.fields.len());
+    let mut keys = Vec::with_capacity(init.fields.len());
+    let mut dict_field_count = 0usize;
+    let mut all_direct_no_factory =
+        init.params.len().saturating_add(init.kwonly.len()) < usize::from(u16::MAX);
+    for field in &init.fields {
+        let store = if field.initvar {
+            FieldStore::Generic
+        } else {
             match crate::interpreter::instance_write_attribute_plan(
                 Rc::clone(class),
                 &field.name,
@@ -252,17 +299,115 @@ pub(super) fn init_writes(
                 }
                 crate::interpreter::WriteAttributeCachePlan::Uncacheable => FieldStore::Generic,
             }
-        })
-        .collect();
+        };
+        if field.factory.is_some() || matches!(store, FieldStore::Generic) {
+            all_direct_no_factory = false;
+        }
+        let key = pyrust_core::intern_attr_key(&field.name);
+        let key_interned = Rc::ptr_eq(&key, &pyrust_core::intern_attr_key(&field.name));
+        let will_store_dict = matches!(store, FieldStore::Dict)
+            && (field.init || field.factory.is_some() || (init.slots && field.default.is_some()));
+        let hint_idx = if will_store_dict {
+            let idx = dict_field_count;
+            dict_field_count += 1;
+            u16::try_from(idx).unwrap_or(u16::MAX)
+        } else {
+            u16::try_from(dict_field_count).unwrap_or(u16::MAX)
+        };
+        stores.push(store);
+        keys.push(InitFieldKey {
+            key,
+            key_interned,
+            hint: std::cell::Cell::new(hint_idx),
+        });
+    }
+    let fast_fields = if all_direct_no_factory {
+        init.fields
+            .iter()
+            .zip(&stores)
+            .zip(&keys)
+            .filter_map(|((field, &store), key_info)| {
+                if !field.init && !(init.slots && field.default.is_some()) {
+                    return None;
+                }
+                let slot = if field.init {
+                    field
+                        .slot
+                        .and_then(|s| u16::try_from(s).ok())
+                        .unwrap_or(u16::MAX)
+                } else {
+                    u16::MAX
+                };
+                Some(FastInitField {
+                    slot,
+                    default: field.default.clone().unwrap_or_else(Value::unset),
+                    store,
+                    key: Rc::clone(&key_info.key),
+                    key_interned: key_info.key_interned,
+                    hint: std::cell::Cell::new(key_info.hint.get()),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let reserve_hint = std::cell::Cell::new(dict_field_count.clamp(4, 64) as u16);
     let writes = Rc::new(InitWrites {
         class: Rc::downgrade(class),
         version,
         epoch,
         stores,
+        keys,
+        fast_fields,
+        dict_field_count,
+        reserve_hint,
+        all_direct_no_factory,
         post_init,
     });
     *spec.init_writes.borrow_mut() = Some(Rc::clone(&writes));
     Some(writes)
+}
+
+/// Fast-path lookup of [`InitWrites`] for a `PyInstance` without cloning its
+/// class `Rc` on cache hits.
+#[inline]
+fn cached_init_writes(
+    this: &Value,
+    instance: &Rc<RefCell<PyInstance>>,
+    spec: &ClassSpec,
+    init: &InitSpec,
+) -> Option<Rc<InitWrites>> {
+    {
+        let inst = instance.borrow();
+        if let Some(writes) = spec.init_writes.borrow().as_ref()
+            && writes.holds_for(&inst.class)
+        {
+            return Some(Rc::clone(writes));
+        }
+    }
+    let class = Rc::clone(&instance.borrow().class);
+    init_writes(this, &class, spec, init)
+}
+
+/// Store a field into `attrs` using pre-interned keys and initial capacity
+/// reservation (#4021), preserving exact `InstanceAttrs::insert` semantics
+/// including dict-backed `MAINTAIN_TRACKING`.
+#[inline(always)]
+fn store_dict_keyed(
+    attrs: &mut pyrust_core::InstanceAttrs,
+    key: &Rc<str>,
+    key_interned: bool,
+    hint: &std::cell::Cell<u16>,
+    value: Value,
+    dict_field_count: usize,
+    reserve_hint: &std::cell::Cell<u16>,
+) -> Option<Value> {
+    if !attrs.is_dict_backed() && attrs.inline_len() == 0 {
+        attrs.append_first_inline_keyed(key, value, dict_field_count);
+        None
+    } else {
+        attrs.insert_hinted_keyed(key, key_interned, value, hint, reserve_hint)
+    }
 }
 
 /// `(class, class version, class epoch)`: as of that stamp, every regular
@@ -829,7 +974,108 @@ pub(super) fn install_init_planner() {
 
 /// The body of a generated `__init__` on `this`, with `param(slot)` the
 /// argument bound to parameter slot `slot` (`None`: not passed).
+#[inline]
 fn init_body(
+    interp: &mut Interpreter,
+    spec: &ClassSpec,
+    init: &InitSpec,
+    this: &Value,
+    mut param: impl FnMut(usize) -> Option<Value>,
+) -> Result<()> {
+    // Fast path (#4021): when `this` is a `PyInstance` whose cached `InitWrites`
+    // holds and every field is a direct Dict/Slot store with no `default_factory`
+    // or `InitVar`, no Python code can execute between field stores. Hoist
+    // `holds_for` and `instance.borrow_mut()` once across all fields, and defer
+    // dropping any displaced values until after the borrow ends.
+    if let ValueKind::PyInstance(instance) = this.kind() {
+        let mut displaced: Vec<Value> = Vec::new();
+        let mut fast_done = false;
+        let mut post_init_call: Option<Option<Rc<UserFunction>>> = None;
+        {
+            let writes_ref = spec.init_writes.borrow();
+            if let Some(writes) = writes_ref.as_ref()
+                && writes.all_direct_no_factory
+            {
+                let mut inst = instance.borrow_mut();
+                if writes.holds_for(&inst.class) {
+                    let attrs = &mut inst.attrs;
+                    let dict_cap = writes.dict_field_count;
+                    for field in &writes.fast_fields {
+                        let value = if field.slot != u16::MAX {
+                            param(usize::from(field.slot)).unwrap_or_else(|| field.default.clone())
+                        } else {
+                            field.default.clone()
+                        };
+                        if value.is_unset() {
+                            continue;
+                        }
+                        let old = match field.store {
+                            FieldStore::Dict => store_dict_keyed(
+                                attrs,
+                                &field.key,
+                                field.key_interned,
+                                &field.hint,
+                                value,
+                                dict_cap,
+                                &writes.reserve_hint,
+                            ),
+                            FieldStore::Slot(slot) => attrs.insert_member_slot(slot, value),
+                            FieldStore::Generic => {
+                                unreachable!("all_direct_no_factory excludes FieldStore::Generic")
+                            }
+                        };
+                        if let Some(old) = old {
+                            displaced.push(old);
+                        }
+                    }
+                    if init.has_post_init {
+                        let cached = (!inst.attrs.contains_key("__post_init__"))
+                            .then(|| writes.post_init.as_ref()?.upgrade())
+                            .flatten();
+                        post_init_call = Some(cached);
+                    }
+                    fast_done = true;
+                }
+            }
+        }
+        if !displaced.is_empty() {
+            drop(displaced);
+        }
+        if fast_done {
+            if let Some(cached) = post_init_call {
+                return call_fast_post_init(interp, this, cached);
+            }
+            return Ok(());
+        }
+    }
+
+    init_body_slow(interp, spec, init, this, param)
+}
+
+#[cold]
+#[inline(never)]
+fn call_fast_post_init(
+    interp: &mut Interpreter,
+    this: &Value,
+    cached: Option<Rc<UserFunction>>,
+) -> Result<()> {
+    match cached {
+        Some(function) => {
+            interp.call_user_function_expanded(function, &[], std::slice::from_ref(this))?;
+        }
+        None => {
+            call_method(interp, this, "__post_init__", &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// General body of a generated `__init__` for cold cache misses, classes with
+/// `default_factory` / `InitVar` / custom `__setattr__` / data descriptors, or
+/// non-`PyInstance` receivers.
+#[cold]
+#[inline(never)]
+fn init_body_slow(
     interp: &mut Interpreter,
     spec: &ClassSpec,
     init: &InitSpec,
@@ -839,11 +1085,15 @@ fn init_body(
     let mut generation: Option<Rc<super::support::Generation>> = None;
     let writes = match this.kind() {
         ValueKind::PyInstance(instance) => {
-            let class = Rc::clone(&instance.borrow().class);
-            init_writes(this, &class, spec, init).map(|writes| (Rc::clone(instance), writes))
+            cached_init_writes(this, instance, spec, init).map(|writes| (instance, writes))
         }
         _ => None,
     };
+    // `cached_init_writes` just validated `holds_for`, so hoist the check
+    // across side-effect-free runs and only re-validate after arbitrary Python
+    // code (`default_factory` or a generic store via `__setattr__`/descriptor).
+    let mut plan_valid = writes.is_some();
+    let mut needs_recheck = false;
     let mut initvar_args = Vec::new();
     for (index, field) in init.fields.iter().enumerate() {
         let param = field.slot.and_then(&mut param);
@@ -854,7 +1104,11 @@ fn init_body(
             };
             match param {
                 Some(value) if !value.is_identical_to(&sentinel.has_default_factory) => Some(value),
-                _ => Some(call(interp, factory.clone(), &[])?),
+                _ => {
+                    let v = call(interp, factory.clone(), &[])?;
+                    needs_recheck = true;
+                    Some(v)
+                }
             }
         } else if field.init {
             param.or_else(|| field.default.clone())
@@ -879,37 +1133,56 @@ fn init_body(
         let Some(value) = value else {
             continue;
         };
-        // A default factory may have run arbitrary code, so the plan is
-        // re-validated against the instance's current class at every store.
-        let store = writes
-            .as_ref()
-            .map_or(FieldStore::Generic, |(instance, writes)| {
-                if writes.holds_for(&instance.borrow().class) {
-                    writes.stores[index]
-                } else {
-                    FieldStore::Generic
-                }
-            });
+        if needs_recheck {
+            if let Some((instance, writes)) = &writes {
+                plan_valid = writes.holds_for(&instance.borrow().class);
+            }
+            needs_recheck = false;
+        }
+        let store = match (plan_valid, &writes) {
+            (true, Some((_, writes))) => writes.stores[index],
+            _ => FieldStore::Generic,
+        };
         match (store, &writes) {
-            (FieldStore::Dict, Some((instance, _))) => {
+            (FieldStore::Dict, Some((instance, writes))) => {
                 // The displaced value is dropped after the borrow ends.
-                let old = instance.borrow_mut().attrs.insert(&field.name, value);
+                let key_info = &writes.keys[index];
+                let old = store_dict_keyed(
+                    &mut instance.borrow_mut().attrs,
+                    &key_info.key,
+                    key_info.key_interned,
+                    &key_info.hint,
+                    value,
+                    writes.dict_field_count,
+                    &writes.reserve_hint,
+                );
                 drop(old);
             }
             (FieldStore::Slot(slot), Some((instance, _))) => {
                 let old = instance.borrow_mut().attrs.insert_member_slot(slot, value);
                 drop(old);
             }
-            _ if init.frozen => object_setattr(interp, this, &field.name, value)?,
-            _ => set_attr(interp, this, &field.name, value)?,
+            _ if init.frozen => {
+                object_setattr(interp, this, &field.name, value)?;
+                needs_recheck = true;
+            }
+            _ => {
+                set_attr(interp, this, &field.name, value)?;
+                needs_recheck = true;
+            }
         }
     }
     if init.has_post_init {
         // The method-call cache of `self.__post_init__(...)`: a plain Python
         // function on the class, no instance attribute shadowing it.
         let cached = writes.as_ref().and_then(|(instance, writes)| {
-            let instance = instance.borrow();
-            (writes.holds_for(&instance.class) && !instance.attrs.contains_key("__post_init__"))
+            let inst = instance.borrow();
+            let valid = if needs_recheck {
+                writes.holds_for(&inst.class)
+            } else {
+                plan_valid
+            };
+            (valid && !inst.attrs.contains_key("__post_init__"))
                 .then(|| writes.post_init.as_ref()?.upgrade())
                 .flatten()
         });
