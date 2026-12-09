@@ -147,6 +147,22 @@ impl Interpreter {
                 None => Ok(ForIterUserOutcome::Exhausted),
             };
         }
+        // `for x in gen():` (#4028): a plain generator the trampoline can carry
+        // resumes on it straight away. The call-drive classifier accepts only
+        // generators the generic classification below would also hand back as
+        // `DriveGenerator`, so this skips steps that are no-ops for them: the
+        // Python-class `__next__` probe (`None` for a generator), saving and
+        // restoring the captured traceback frames (classifying raises nothing,
+        // so the restore put back what the save took) and the generic
+        // dispatch. A finished, running or handler-carrying generator, and
+        // every other iterator, keeps the generic path.
+        if is_plain_generator_value(iterator)
+            && let GeneratorCallDrive::Drive(state) = classify_generator_call_drive(iterator, None)
+        {
+            return Ok(ForIterUserOutcome::Enter(ForIterFrame::DriveGenerator(
+                state,
+            )));
+        }
         if let Some(function) =
             crate::interpreter::iteration::loop_iterator_plain_next(iterator, cached_next)
         {
