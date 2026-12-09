@@ -50,15 +50,43 @@ fn fresh_root_namespace_id() -> u64 {
 /// False positives cause only an extra cold-map synchronization; the two bits
 /// ensure that a recorded name can never be missed by a later precomputed
 /// module-write mask.
-pub fn namespace_name_interest_mask(name: &str) -> u64 {
+pub const fn namespace_name_interest_mask(name: &str) -> u64 {
+    let bytes = name.as_bytes();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in name.as_bytes() {
-        hash ^= u64::from(byte);
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
     }
     let first = hash & 63;
     let second = hash.rotate_right(29) & 63;
     (1_u64 << first) | (1_u64 << second)
+}
+
+/// Precomputed Bloom mask for `"__builtins__"`, used by `SyncModuleGlobal` and
+/// cached `StoreGlobal` writes to invalidate the memoized `MakeFunction`
+/// `__builtins__` capture in one bitmask test (#4014).
+const BUILTINS_NAME_MASK: u64 = namespace_name_interest_mask("__builtins__");
+
+/// Memoization state for `capture_function_builtins_for_env` on a root
+/// namespace (#4014).
+const BUILTINS_CAPTURE_UNCACHED: u8 = 0;
+const BUILTINS_CAPTURE_CANONICAL: u8 = 1;
+const BUILTINS_CAPTURE_CUSTOM: u8 = 2;
+
+/// Fast-path probe result for a root namespace's memoized `__builtins__`
+/// capture (#4014).
+#[derive(Debug, Clone)]
+pub enum BuiltinsCaptureCache {
+    /// No valid cached entry: caller must run the full uncached lookup.
+    Miss,
+    /// `globals["__builtins__"]` is the canonical per-thread `builtins` module
+    /// (or absent), so `MakeFunction` needs no per-function override.
+    Canonical,
+    /// `globals["__builtins__"]` is a non-canonical custom value to attach to
+    /// the created function.
+    Custom(Value),
 }
 
 #[derive(Debug)]
@@ -119,6 +147,7 @@ impl Drop for NamespaceMirrorGuard {
         if active.len() != old_len {
             root.active_mirror_count
                 .set(root.active_mirror_count.get().saturating_sub(1));
+            root.invalidate_builtins_capture();
             root.recompute_sync_fast_check_mask();
             root.fastlocal_mirror_epoch
                 .set(root.fastlocal_mirror_epoch.get().saturating_add(1));
@@ -235,6 +264,18 @@ struct RootNamespaceState {
     /// Lazily allocated live binding-order journal, populated only when
     /// `has_binding_order` is true and cleared once the globals dict escapes.
     binding_order: RefCell<Option<Box<IndexSet<String, FxBuildHasher>>>>,
+    /// True once this root's `globals` dictionary is registered in
+    /// `NAMESPACE_ALIAS_OWNERS` so storage-boundary dict mutations notify it.
+    globals_alias_registered: Cell<bool>,
+    /// Monotonic epoch bumped whenever `"__builtins__"` in this root namespace
+    /// may have changed (`u64::MAX` is an uncacheable saturation sentinel).
+    builtins_key_epoch: Cell<u64>,
+    /// Memoized `MakeFunction` `__builtins__` capture state
+    /// (`BUILTINS_CAPTURE_UNCACHED` / `CANONICAL` / `CUSTOM`, #4014).
+    builtins_capture_state: Cell<u8>,
+    /// Cached custom `__builtins__` value when `builtins_capture_state == CUSTOM`.
+    /// Cleared immediately on invalidation and traversed/cleared by cyclic GC.
+    cached_custom_builtins: RefCell<Option<Value>>,
 }
 
 impl RootNamespaceState {
@@ -262,6 +303,45 @@ impl RootNamespaceState {
             filesystem_module_mutation: RefCell::new(None),
             has_binding_order: Cell::new(false),
             binding_order: RefCell::new(None),
+            globals_alias_registered: Cell::new(false),
+            builtins_key_epoch: Cell::new(0),
+            builtins_capture_state: Cell::new(BUILTINS_CAPTURE_UNCACHED),
+            cached_custom_builtins: RefCell::new(None),
+        }
+    }
+
+    /// Invalidate the memoized `MakeFunction` `__builtins__` capture and bump
+    /// `builtins_key_epoch` (#4014). Drops any previously cached custom value
+    /// outside the `RefCell` borrow.
+    #[inline]
+    fn invalidate_builtins_capture(&self) {
+        self.builtins_key_epoch
+            .set(Self::next_generation(self.builtins_key_epoch.get()));
+        if self
+            .builtins_capture_state
+            .replace(BUILTINS_CAPTURE_UNCACHED)
+            == BUILTINS_CAPTURE_CUSTOM
+        {
+            let displaced = self
+                .cached_custom_builtins
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut cached| cached.take());
+            drop(displaced);
+        }
+    }
+
+    /// Whether `candidate` is this root's `globals` dictionary (distinct from
+    /// `candidate_is_authoritative_locals`, which returns `false` for `globals`
+    /// when an explicit `exec(src, g, l)` supplies a separate `locals` mapping).
+    fn candidate_is_globals(&self, candidate: &Rc<RefCell<PyDict>>) -> bool {
+        let provider = self.globals_provider.borrow();
+        match provider.as_ref() {
+            Some(NamespaceGlobalsProvider::Normal(globals))
+            | Some(NamespaceGlobalsProvider::Explicit { globals, .. }) => globals
+                .get_dict_rc()
+                .is_some_and(|globals| Rc::ptr_eq(globals, candidate)),
+            None => false,
         }
     }
 
@@ -282,9 +362,15 @@ impl RootNamespaceState {
         {
             u64::MAX
         } else {
+            let builtins_mask = if self.builtins_capture_state.get() != BUILTINS_CAPTURE_UNCACHED {
+                BUILTINS_NAME_MASK
+            } else {
+                0
+            };
             self.fallback_cache_interest.get()
                 | self.value_cache_interest.get()
                 | self.env_binding_interest.get()
+                | builtins_mask
         };
         self.sync_fast_check_mask.set(mask);
     }
@@ -365,6 +451,9 @@ impl RootNamespaceState {
     }
 
     fn synchronize_alias_key_mutation(&self, candidate: &Rc<RefCell<PyDict>>, name: &str) {
+        if name == "__builtins__" && self.candidate_is_globals(candidate) {
+            self.invalidate_builtins_capture();
+        }
         if self.owner_write.get() || !self.candidate_is_authoritative_locals(candidate) {
             return;
         }
@@ -393,6 +482,9 @@ impl RootNamespaceState {
     }
 
     fn synchronize_alias_full_mutation(&self, candidate: &Rc<RefCell<PyDict>>) {
+        if self.candidate_is_globals(candidate) {
+            self.invalidate_builtins_capture();
+        }
         if !self.candidate_is_authoritative_locals(candidate) {
             return;
         }
@@ -464,9 +556,9 @@ fn namespace_dict_identity(dict: &Rc<RefCell<PyDict>>) -> usize {
     Rc::as_ptr(dict) as usize
 }
 
-fn register_namespace_alias(root: &Rc<RootNamespaceState>, value: &Value) {
+fn register_namespace_alias(root: &Rc<RootNamespaceState>, value: &Value) -> bool {
     let Some(dict) = value.get_dict_rc() else {
-        return;
+        return false;
     };
     let identity = namespace_dict_identity(dict);
     NAMESPACE_ALIAS_OWNERS.with(|owners| {
@@ -493,6 +585,7 @@ fn register_namespace_alias(root: &Rc<RootNamespaceState>, value: &Value) {
         }
     }
     HAS_NAMESPACE_ALIASES.with(|active| active.set(true));
+    true
 }
 
 #[inline]

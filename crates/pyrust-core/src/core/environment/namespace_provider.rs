@@ -12,6 +12,9 @@ impl Environment {
     /// needed via a compact bitmask.
     #[inline]
     pub fn prepare_namespace_module_write_flags(&self, name_mask: u64) -> u8 {
+        if (name_mask & BUILTINS_NAME_MASK) == BUILTINS_NAME_MASK {
+            self.root_namespace.invalidate_builtins_capture();
+        }
         let fallback_cache_interested =
             self.root_namespace.fallback_cache_interest.get() & name_mask == name_mask;
         let value_cache_interested =
@@ -148,13 +151,17 @@ impl Environment {
     /// Explicit providers are permanently uncached: their dictionaries are the
     /// whole namespace, so every lookup reads them directly.
     pub fn configure_explicit_namespace(&self, globals: Value, locals: Option<Value>) {
-        register_namespace_alias(&self.root_namespace, &globals);
+        let globals_tracked = register_namespace_alias(&self.root_namespace, &globals);
         if let Some(locals) = &locals {
             register_namespace_alias(&self.root_namespace, locals);
         }
         *self.root_namespace.globals_provider.borrow_mut() =
             Some(NamespaceGlobalsProvider::Explicit { globals, locals });
+        self.root_namespace
+            .globals_alias_registered
+            .set(globals_tracked);
         self.root_namespace.cache_disabled.set(true);
+        self.root_namespace.invalidate_builtins_capture();
         self.root_namespace.recompute_sync_fast_check_mask();
     }
 
@@ -187,6 +194,7 @@ impl Environment {
         let (globals, _, explicit) = self.root_namespace.globals_provider_snapshot();
         if !explicit && !self.root_namespace.globals_exposed.replace(true) {
             self.root_namespace.bump_structure_version();
+            self.root_namespace.invalidate_builtins_capture();
         }
         self.root_namespace.recompute_sync_fast_check_mask();
         if let Some(module_mutation) = self
@@ -203,7 +211,11 @@ impl Environment {
     /// Activate storage-level mutation tracking after a normal globals dict's
     /// first exposure snapshot is complete.
     pub fn activate_namespace_globals_alias(&self, globals: &Value) {
-        register_namespace_alias(&self.root_namespace, globals);
+        let globals_tracked = register_namespace_alias(&self.root_namespace, globals);
+        self.root_namespace
+            .globals_alias_registered
+            .set(globals_tracked);
+        self.root_namespace.invalidate_builtins_capture();
         // Once the live dict is authoritative it tracks insertion and deletion
         // order natively, so drop any pre-exposure binding-order journal.
         self.root_namespace.has_binding_order.set(false);
@@ -235,6 +247,9 @@ impl Environment {
         value: Value,
     ) -> Option<Value> {
         let root = &*self.root_namespace;
+        if name == "__builtins__" {
+            root.invalidate_builtins_capture();
+        }
         let owner = !root.cache_disabled.get();
         // A normal provider whose mapping no other root aliases has nobody to
         // notify about an in-place replacement.

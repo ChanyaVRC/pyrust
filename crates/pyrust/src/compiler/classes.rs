@@ -228,6 +228,7 @@ impl Compiler {
             is_memo_pure: false,
             annotation_keys: SmallVec::new(),
             docstring: class_docstring,
+            docstring_value: std::cell::OnceCell::new(),
             class_kwarg_names: keywords.iter().map(|(k, _)| *k).collect(),
             closure_capture_map,
         });

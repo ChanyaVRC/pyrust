@@ -1327,4 +1327,158 @@ mod tests {
             std::mem::size_of::<super::EnvValues>()
         );
     }
+
+    #[test]
+    fn builtins_capture_cache_invalidates_across_all_mutation_paths() {
+        let root = Environment::new(None);
+        let child = Environment::new(Some(Rc::clone(&root)));
+        assert!(matches!(
+            child.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // Caching canonical on root is immediately visible from child without walking parent.
+        root.borrow().cache_builtins_capture(None);
+        assert!(matches!(
+            child.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Canonical
+        ));
+        // SyncModuleGlobal pre-check must overlap `__builtins__` while cached.
+        let builtins_mask = super::namespace_name_interest_mask("__builtins__");
+        assert!(
+            root.borrow()
+                .needs_namespace_module_write_sync(builtins_mask)
+        );
+
+        // 1. SyncModuleGlobal write of `__builtins__` invalidates cache and bumps epoch.
+        let epoch0 = root.borrow().namespace_builtins_key_epoch();
+        let _ = root
+            .borrow()
+            .prepare_namespace_module_write_flags(builtins_mask);
+        assert!(root.borrow().namespace_builtins_key_epoch() > epoch0);
+        assert!(matches!(
+            child.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 2. Caching custom value + invalidation via record_namespace_env_binding("__builtins__").
+        let custom1 = Value::dict(PyDict::default());
+        root.borrow().cache_builtins_capture(Some(custom1.clone()));
+        match child.borrow().cached_builtins_capture() {
+            super::BuiltinsCaptureCache::Custom(val) => assert!(val.is_identical_to(&custom1)),
+            other => panic!("expected Custom, got {other:?}"),
+        }
+        let epoch1 = root.borrow().namespace_builtins_key_epoch();
+        root.borrow().record_namespace_env_binding("unrelated");
+        assert_eq!(root.borrow().namespace_builtins_key_epoch(), epoch1);
+        root.borrow().record_namespace_env_binding("__builtins__");
+        assert!(root.borrow().namespace_builtins_key_epoch() > epoch1);
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 3. Cached StoreGlobal in-place overwrite of `__builtins__` invalidates cache.
+        root.borrow_mut()
+            .namespace_values_mut()
+            .insert("__builtins__", custom1.clone());
+        let slot = root
+            .borrow()
+            .namespace_store_slot("__builtins__")
+            .expect("slot for __builtins__");
+        root.borrow().cache_builtins_capture(Some(custom1.clone()));
+        let custom2 = Value::dict(PyDict::default());
+        let _outcome = root
+            .borrow_mut()
+            .overwrite_namespace_store_slot(&slot, "__builtins__", builtins_mask, &custom2)
+            .expect("overwrite accepted");
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 4. Authoritative exposed namespace: un-aliased stays uncached; aliased caches and invalidates on dict ops.
+        let globals = root.borrow().expose_namespace_globals();
+        root.borrow().cache_builtins_capture(None);
+        assert!(
+            matches!(
+                root.borrow().cached_builtins_capture(),
+                super::BuiltinsCaptureCache::Miss
+            ),
+            "authoritative namespace must stay uncached before alias activation"
+        );
+        root.borrow().activate_namespace_globals_alias(&globals);
+        root.borrow().cache_builtins_capture(None);
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Canonical
+        ));
+        // Unrelated dict key mutation keeps cache warm.
+        globals
+            .dict_insert(PyKey::str_from("other"), Value::int(1))
+            .unwrap();
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Canonical
+        ));
+        // `__builtins__` dict key mutation invalidates immediately.
+        globals
+            .dict_insert(PyKey::str_from("__builtins__"), custom2.clone())
+            .unwrap();
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 5. Explicit exec(src, g, l) with separate globals and locals: mutating g['__builtins__']
+        //    and g.clear() must invalidate even though candidate_is_authoritative_locals(g) is false.
+        let explicit_root = Environment::new(None);
+        let exp_g = Value::dict(PyDict::default());
+        let exp_l = Value::dict(PyDict::default());
+        explicit_root
+            .borrow()
+            .configure_explicit_namespace(exp_g.clone(), Some(exp_l.clone()));
+        explicit_root
+            .borrow()
+            .cache_builtins_capture(Some(custom1.clone()));
+        assert!(matches!(
+            explicit_root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Custom(_)
+        ));
+        exp_g
+            .dict_insert(PyKey::str_from("__builtins__"), custom2.clone())
+            .unwrap();
+        assert!(matches!(
+            explicit_root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+        explicit_root
+            .borrow()
+            .cache_builtins_capture(Some(custom2.clone()));
+        exp_g.dict_clear().unwrap();
+        assert!(matches!(
+            explicit_root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 6. Non-dict authoritative globals falls back to uncached.
+        let non_dict_root = Environment::new(None);
+        non_dict_root
+            .borrow()
+            .configure_explicit_namespace(Value::int(0), None);
+        non_dict_root.borrow().cache_builtins_capture(None);
+        assert!(matches!(
+            non_dict_root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 7. GC clear detaches cached custom builtins cleanly.
+        let gc_root = Environment::new(None);
+        gc_root.borrow().cache_builtins_capture(Some(custom1));
+        let _detached = gc_root.borrow_mut().gc_clear_detached();
+        assert!(matches!(
+            gc_root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+    }
 }

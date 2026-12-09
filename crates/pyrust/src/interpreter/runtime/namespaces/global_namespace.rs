@@ -52,6 +52,9 @@ impl GlobalNamespace {
             root.record_namespace_env_binding(name);
             root.namespace_values_mut().insert(name, value);
         } else {
+            if name == "__builtins__" {
+                root.invalidate_namespace_builtins_capture();
+            }
             root.namespace_values_mut().remove(name);
         }
     }

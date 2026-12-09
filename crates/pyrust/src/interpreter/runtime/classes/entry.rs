@@ -35,7 +35,7 @@ impl Interpreter {
         let param_spec = Rc::clone(&proto.param_spec);
         let annotation_keys = proto.annotation_keys.clone();
         let is_memo_pure = proto.is_memo_pure;
-        let proto_doc = proto.docstring.as_ref().map(|s| Value::string(s.clone()));
+        let proto_doc = proto.docstring_value();
         let mut closure_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]> =
             smallvec::SmallVec::with_capacity(proto.closure_capture_map.len());
         if !proto.closure_capture_map.is_empty() {
@@ -118,7 +118,7 @@ impl Interpreter {
             // the (universal) never-reassigned case carries no per-closure heap
             // `String`; `module_value()` materialises `"__main__"` on read.
             module: std::cell::RefCell::new(Value::unset()),
-            doc: std::cell::RefCell::new(proto_doc.unwrap_or_else(Value::none)),
+            doc: std::cell::RefCell::new(proto_doc),
             attrs: std::cell::RefCell::new(None),
             annotations: std::cell::RefCell::new(annotations),
             // #2395: no per-object `__defaults__` / `__kwdefaults__` override
