@@ -128,6 +128,50 @@ fn min_max_sequence_fast(value: &Value, is_max: bool) -> Option<Result<Value>> {
     None
 }
 
+/// Allocation-free reduction for `min(a, b, ...)` / `max(a, b, ...)` with two
+/// or more positional arguments and no keywords (CPython `min_max`'s
+/// `PyTuple_GET_SIZE(args) > 1` shape: the arguments *are* the iterable).
+///
+/// Keeps CPython's exact comparison shape: each later argument is compared
+/// against the current best as `candidate OP best` (`>` for `max`, `<` for
+/// `min`), strictly, so the first extreme wins ties, and the first comparison
+/// error propagates immediately.  Only two exact pairs bypass the generic
+/// comparator, both with the same result as their rich comparison:
+/// inline `i48` ints (never `bool`, wide ints or subclasses) and exact
+/// floats (IEEE `>` / `<`: NaN on either side never replaces the best, `-0.0`
+/// and `0.0` compare equal).  Every other pair, including int/float mixes,
+/// goes through one boolean rich comparison (`eval_binary`), so user `__lt__` / `__gt__` overrides,
+/// reflected fallbacks and `TypeError` wording are untouched.
+#[inline]
+fn min_max_positional(
+    interp: &mut crate::Interpreter,
+    args: &[ExpandedCallArg],
+    is_max: bool,
+) -> Result<Value> {
+    let mut best = &args[0].value;
+    for arg in &args[1..] {
+        let candidate = &arg.value;
+        let take = if let (Some(c), Some(b)) = (candidate.as_inline_int(), best.as_inline_int()) {
+            if is_max { c > b } else { c < b }
+        } else if let (Some(c), Some(b)) = (candidate.as_float(), best.as_float()) {
+            if is_max { c > b } else { c < b }
+        } else {
+            // CPython: `PyObject_RichCompareBool(item, best, op)` — exactly one
+            // `item OP best` rich comparison (forward dunder, then the
+            // reflected one on `NotImplemented`) and a truthiness test.  The
+            // three-way `min_max_compare` would add a second `best OP item`
+            // probe whenever the first answer is false.
+            let op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
+            let result = interp.eval_binary(candidate.clone(), op, best.clone())?;
+            interp.truthy_value(&result)?
+        };
+        if take {
+            best = candidate;
+        }
+    }
+    Ok(best.clone())
+}
+
 fn min_max_impl(
     interp: &mut crate::Interpreter,
     args: &[ExpandedCallArg],
@@ -139,6 +183,9 @@ fn min_max_impl(
         && let Some(output) = min_max_sequence_fast(&args[0].value, is_max)
     {
         return output;
+    }
+    if args.len() >= 2 && args.iter().all(|arg| arg.name.is_none()) {
+        return min_max_positional(interp, args, is_max);
     }
     let positional: Vec<&ExpandedCallArg> = args.iter().filter(|arg| arg.name.is_none()).collect();
     if positional.is_empty() {
