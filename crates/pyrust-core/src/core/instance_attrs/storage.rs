@@ -661,9 +661,11 @@ impl InstanceAttrs {
 
     /// Inline fast path for the first attribute store on an empty inline
     /// `InstanceAttrs`: reserves `max(4, reserve_cap)` once and appends the
-    /// pre-interned key with zero lookup or TLS interning (#3924).
+    /// pre-interned key with zero lookup or TLS interning (#3924, #4021).
+    ///
+    /// Callers must ensure `!self.is_dict_backed()` and `self.inline_len() == 0`.
     #[inline(always)]
-    fn append_first_inline_keyed(&mut self, key: &Rc<str>, value: Value, reserve_cap: usize) {
+    pub fn append_first_inline_keyed(&mut self, key: &Rc<str>, value: Value, reserve_cap: usize) {
         debug_assert!(!self.is_dict_backed());
         debug_assert!(self.entries.is_empty());
         debug_assert!(self.aux.as_ref().is_none_or(|aux| aux.index.is_none()));
