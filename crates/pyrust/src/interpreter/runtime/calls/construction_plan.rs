@@ -182,26 +182,28 @@ pub(crate) struct PlainClassPlan {
     /// A `Cell` so a re-resolution that reaches the same facts (an unrelated
     /// class was mutated) refreshes the stamp without reallocating the plan.
     stamp: std::cell::Cell<(u64, u64)>,
-    /// `None` when `__init__` resolves to `object.__init__`: construction is
-    /// allocation only and any argument is an error, unless the shape is
-    /// [`PlainClassShape::NativeNew`].
-    init: Option<PlainClassInit>,
     /// Some class in the MRO defines `__del__`, so each construction is
     /// offered to the finalizer bookkeeping (#3341 / #3353).
     has_finalizer: bool,
-    /// What a construction allocates.
+    /// What a construction allocates and which constructor body (if any) runs.
     shape: PlainClassShape,
 }
 
-/// The allocation a [`PlainClassPlan`] performs.
+/// The allocation and constructor body a [`PlainClassPlan`] performs.
+///
+/// Folding the mutually exclusive shape and `__init__` payload into one enum
+/// keeps [`PlainClassPlan`] within a single 64-byte cache line, makes
+/// [`PlainClassPlan::is_allocation_only`] a single discriminant check, and
+/// lets `construct_plain_class` dispatch in one `match`.
 ///
 /// Not `PartialEq`: [`PlainClassShape::NativeNew`] carries a function
 /// pointer, whose address is not a reliable identity; compare with
 /// [`PlainClassShape::same_facts`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum PlainClassShape {
-    /// An ordinary instance: bare allocation plus the plan's `__init__`.
-    Instance,
+    /// Bare allocation only: `__new__` is `object.__new__` and `__init__` is
+    /// `object.__init__` (any argument is an error).
+    AllocationOnly,
     /// A built-in exception class, or a subclass that adds neither a
     /// constructor nor a finalizer, whose instances carry only
     /// `BaseException`'s own state: the positional arguments become `args`
@@ -214,6 +216,24 @@ enum PlainClassShape {
     /// `None` when empty) (issue #3918).  Such a plan never has an
     /// `__init__` or a finalizer.
     StopIterationLayout,
+    /// An ordinary instance allocation followed by an ordinary Python
+    /// `__init__` function.
+    PythonInit {
+        function: std::rc::Weak<UserFunction>,
+        /// Parameter count (including `self`) when every parameter is a plain
+        /// positional-or-keyword one, so an all-positional call binds each
+        /// argument (and any trailing default) straight into its register.
+        /// `u32::MAX` when the signature has `*args`, `**kwargs`, or
+        /// keyword-only parameters (or does not fit in `u32`) and always
+        /// needs the general binder.
+        positional_parameter_count: u32,
+    },
+    /// An ordinary instance allocation followed by a native `__init__` whose
+    /// owner supplied a [`NativeInitPlan`] (e.g. `@dataclass`, issue #3566).
+    NativeInit {
+        function: std::rc::Weak<UserFunction>,
+        native: Rc<dyn NativeInitPlan>,
+    },
     /// A class whose `__new__` resolves to a registered native built-in
     /// (`datetime.date.__new__`, ...) and whose `__init__` resolves to
     /// `object.__init__` (or to nothing): construction is that `__new__`'s
@@ -234,34 +254,29 @@ impl PlainClassShape {
     /// compares unequal for the same function costs one plan reallocation,
     /// and one that compares equal is the same code.
     #[inline]
-    fn same_facts(self, other: Self) -> bool {
+    fn same_facts(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Instance, Self::Instance)
+            (Self::AllocationOnly, Self::AllocationOnly)
             | (Self::BaseLayoutException, Self::BaseLayoutException)
             | (Self::StopIterationLayout, Self::StopIterationLayout) => true,
+            (
+                Self::PythonInit {
+                    function: current, ..
+                },
+                Self::PythonInit { function: new, .. },
+            )
+            | (
+                Self::NativeInit {
+                    function: current, ..
+                },
+                Self::NativeInit { function: new, .. },
+            ) => current.ptr_eq(new),
             (Self::NativeNew { dispatch: current }, Self::NativeNew { dispatch: new }) => {
-                std::ptr::fn_addr_eq(current, new)
+                std::ptr::fn_addr_eq(*current, *new)
             }
             _ => false,
         }
     }
-}
-
-/// The resolved `__init__` of a [`PlainClassPlan`]: an ordinary Python
-/// function, or a native function whose owner supplied a
-/// [`NativeInitPlan`] for it.
-#[derive(Debug)]
-struct PlainClassInit {
-    function: std::rc::Weak<UserFunction>,
-    /// Parameter count (including `self`) when every parameter is a plain
-    /// positional-or-keyword one, so an all-positional call binds each
-    /// argument (and any trailing default) straight into its register.
-    /// `usize::MAX` when the signature has `*args`, `**kwargs`, or
-    /// keyword-only parameters and always needs the general binder.
-    positional_parameter_count: usize,
-    /// The native `__init__` body (issue #3566); `None` for a Python
-    /// function.
-    native: Option<Rc<dyn NativeInitPlan>>,
 }
 
 /// A native `__init__` that a [`PlainClassPlan`] runs directly on the
@@ -401,7 +416,12 @@ impl PlainClassPlan {
     /// no native `__new__` runs (issue #4059).
     #[inline]
     pub(crate) fn is_allocation_only(&self) -> bool {
-        self.init.is_none() && !matches!(self.shape, PlainClassShape::NativeNew { .. })
+        matches!(
+            self.shape,
+            PlainClassShape::AllocationOnly
+                | PlainClassShape::BaseLayoutException
+                | PlainClassShape::StopIterationLayout
+        )
     }
 
     /// The plan constructs a built-in exception that carries only
@@ -445,12 +465,17 @@ impl PlainClassPlan {
     /// decides whether the function itself is eligible.
     #[inline]
     pub(crate) fn trampoline_init(&self) -> Option<Rc<UserFunction>> {
-        let init = self.init.as_ref()?;
-        if init.native.is_some() || init.positional_parameter_count == usize::MAX {
+        let PlainClassShape::PythonInit {
+            function,
+            positional_parameter_count,
+        } = &self.shape
+        else {
+            return None;
+        };
+        if *positional_parameter_count == u32::MAX {
             return None;
         }
-        debug_assert!(matches!(self.shape, PlainClassShape::Instance));
-        init.function.upgrade()
+        function.upgrade()
     }
 
     /// The ordinary-function `__init__` of the plan, whatever its signature
@@ -460,21 +485,20 @@ impl PlainClassPlan {
     /// `__init__` is native.
     #[inline]
     pub(crate) fn python_init(&self) -> Option<Rc<UserFunction>> {
-        let init = self.init.as_ref()?;
-        if init.native.is_some() {
+        let PlainClassShape::PythonInit { function, .. } = &self.shape else {
             return None;
-        }
-        debug_assert!(matches!(self.shape, PlainClassShape::Instance));
-        init.function.upgrade()
+        };
+        function.upgrade()
     }
 
     /// The native `__init__` of the plan and its [`NativeInitPlan`]
     /// (issue #3592), or `None` when it is not native.
     #[inline]
     pub(crate) fn native_init(&self) -> Option<(Rc<dyn NativeInitPlan>, Rc<UserFunction>)> {
-        let init = self.init.as_ref()?;
-        let native = init.native.as_ref()?;
-        let func = init.function.upgrade()?;
+        let PlainClassShape::NativeInit { function, native } = &self.shape else {
+            return None;
+        };
+        let func = function.upgrade()?;
         if func.code_rebound.get() {
             return None;
         }
@@ -492,15 +516,7 @@ impl PlainClassPlan {
     /// of a new plan allocation.  Returns `false` when the facts changed.
     #[inline]
     pub(crate) fn refresh_from(&self, fresh: &PlainClassPlan) -> bool {
-        let same_init = match (&self.init, &fresh.init) {
-            (None, None) => true,
-            (Some(current), Some(new)) => current.function.ptr_eq(&new.function),
-            _ => false,
-        };
-        if !same_init
-            || self.has_finalizer != fresh.has_finalizer
-            || !self.shape.same_facts(fresh.shape)
-        {
+        if self.has_finalizer != fresh.has_finalizer || !self.shape.same_facts(&fresh.shape) {
             return false;
         }
         self.stamp.set(fresh.stamp.get());
@@ -608,7 +624,6 @@ impl Interpreter {
         Some(PlainClassPlan {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
-            init: None,
             has_finalizer: false,
             shape,
         })
@@ -671,20 +686,19 @@ impl Interpreter {
             return Some(PlainClassPlan {
                 class: Rc::downgrade(class),
                 stamp: std::cell::Cell::new(stamp),
-                init: None,
                 has_finalizer: false,
                 shape: PlainClassShape::NativeNew { dispatch },
             });
         }
-        let init = match init_val {
-            None => None,
+        let shape = match init_val {
+            None => PlainClassShape::AllocationOnly,
             Some(value)
                 if crate::interpreter::value_is_canonical_slot(
                     &value,
                     crate::interpreter::CanonicalSlot::ObjectInit,
                 ) =>
             {
-                None
+                PlainClassShape::AllocationOnly
             }
             Some(value) => match value.kind() {
                 ValueKind::UserFunction(function)
@@ -694,26 +708,25 @@ impl Interpreter {
                         .params
                         .iter()
                         .any(|param| param.is_args || param.is_kwargs || param.is_keyword_only);
-                    Some(PlainClassInit {
+                    let positional_parameter_count = if simple_signature {
+                        u32::try_from(function.params.len()).unwrap_or(u32::MAX)
+                    } else {
+                        u32::MAX
+                    };
+                    PlainClassShape::PythonInit {
                         function: Rc::downgrade(function),
-                        positional_parameter_count: if simple_signature {
-                            function.params.len()
-                        } else {
-                            usize::MAX
-                        },
-                        native: None,
-                    })
+                        positional_parameter_count,
+                    }
                 }
                 // A native `__init__` whose owner plans it (a generated
                 // `@dataclass` `__init__`, issue #3566).
                 ValueKind::BuiltinFunction(_) => {
                     let native = native_init_plan(&value)?;
                     let function = value.as_function_rc()?;
-                    Some(PlainClassInit {
+                    PlainClassShape::NativeInit {
                         function: Rc::downgrade(function),
-                        positional_parameter_count: usize::MAX,
-                        native: Some(native),
-                    })
+                        native,
+                    }
                 }
                 // Descriptors, classmethod / staticmethod slots, other
                 // builtins, and non-callables keep the shared
@@ -724,9 +737,8 @@ impl Interpreter {
         Some(PlainClassPlan {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
-            init,
             has_finalizer,
-            shape: PlainClassShape::Instance,
+            shape,
         })
     }
 }
@@ -895,10 +907,10 @@ mod construction_identity_tests {
 
     #[test]
     fn plain_class_plan_stays_compact() {
-        // The native `__new__` dispatch widens the shape to a tagged pointer;
-        // the plan itself must stay within two words of that.
-        assert_eq!(std::mem::size_of::<super::PlainClassShape>(), 16);
-        assert!(std::mem::size_of::<super::PlainClassPlan>() <= 80);
+        // Folding `init` and `shape` into a single enum keeps `PlainClassPlan`
+        // within a single 64-byte cache line.
+        assert!(std::mem::size_of::<super::PlainClassShape>() <= 32);
+        assert!(std::mem::size_of::<super::PlainClassPlan>() <= 64);
     }
 
     #[test]

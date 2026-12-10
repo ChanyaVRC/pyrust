@@ -121,14 +121,17 @@ impl Interpreter {
                 }
             }
         }
-        let (exception, pending) = match plan.shape {
+        let (exception, pending) = match &plan.shape {
             PlainClassShape::BaseLayoutException => {
                 instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
             }
             PlainClassShape::StopIterationLayout => {
                 instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
             }
-            PlainClassShape::Instance | PlainClassShape::NativeNew { .. } => {
+            PlainClassShape::AllocationOnly
+            | PlainClassShape::PythonInit { .. }
+            | PlainClassShape::NativeInit { .. }
+            | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_from_regs requires an exception plan")
             }
         };
@@ -144,14 +147,17 @@ impl Interpreter {
         plan: &PlainClassPlan,
         args: &[ExpandedCallArg],
     ) -> Value {
-        let (exception, pending) = match plan.shape {
+        let (exception, pending) = match &plan.shape {
             PlainClassShape::BaseLayoutException => {
                 instantiate_base_layout_exception_expanded(Rc::clone(class), args)
             }
             PlainClassShape::StopIterationLayout => {
                 instantiate_stop_iteration_exception_expanded(Rc::clone(class), args)
             }
-            PlainClassShape::Instance | PlainClassShape::NativeNew { .. } => {
+            PlainClassShape::AllocationOnly
+            | PlainClassShape::PythonInit { .. }
+            | PlainClassShape::NativeInit { .. }
+            | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_expanded requires an exception plan")
             }
         };
@@ -167,60 +173,69 @@ impl Interpreter {
         plan: &PlainClassPlan,
         args: &[ExpandedCallArg],
     ) -> Result<Value> {
-        if plan.is_exception_layout() {
-            // The generic path owns the keyword-argument diagnostic.
-            if args.iter().any(|arg| arg.name.is_some()) {
-                return self.call_class_expanded(Rc::clone(class), args);
+        match &plan.shape {
+            PlainClassShape::NativeInit { function, native } => {
+                let Some(function) = function.upgrade() else {
+                    // A current stamp keeps the function stored on a live class, so
+                    // this is unreachable; resolving afresh is always correct.
+                    return self.call_class_expanded(Rc::clone(class), args);
+                };
+                // A profiler observes the native call itself; the generic path
+                // owns that event.
+                if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
+                    return self.call_class_expanded(Rc::clone(class), args);
+                }
+                let instance = self.allocate_plain_instance(class, plan);
+                native.run(self, &function, &instance, args)?;
+                Ok(instance)
             }
-            return Ok(self.construct_planned_exception_expanded(class, plan, args));
+            PlainClassShape::NativeNew { dispatch } => {
+                self.construct_native_new_class(class, plan, *dispatch, args)
+            }
+            PlainClassShape::PythonInit {
+                function,
+                positional_parameter_count,
+            } => {
+                let Some(function) = function.upgrade() else {
+                    return self.call_class_expanded(Rc::clone(class), args);
+                };
+                let instance = self.allocate_plain_instance(class, plan);
+                let result = match self.call_plain_init_positional(
+                    &function,
+                    *positional_parameter_count,
+                    &instance,
+                    args,
+                ) {
+                    Some(result) => result?,
+                    None => self.call_user_function_expanded(
+                        function,
+                        args,
+                        std::slice::from_ref(&instance),
+                    )?,
+                };
+                if !result.is_none() {
+                    return Err(pyrust_core::type_err!(&format!(
+                        "__init__() should return None, not '{}'",
+                        pyrust_core::builtin_type_name(&result),
+                    )));
+                }
+                Ok(instance)
+            }
+            PlainClassShape::AllocationOnly => {
+                if !args.is_empty() {
+                    // `object.__new__` rejects the excess arguments (#2323).
+                    return self.call_class_expanded(Rc::clone(class), args);
+                }
+                Ok(self.allocate_plain_instance(class, plan))
+            }
+            PlainClassShape::BaseLayoutException | PlainClassShape::StopIterationLayout => {
+                // The generic path owns the keyword-argument diagnostic.
+                if args.iter().any(|arg| arg.name.is_some()) {
+                    return self.call_class_expanded(Rc::clone(class), args);
+                }
+                Ok(self.construct_planned_exception_expanded(class, plan, args))
+            }
         }
-        let Some(init) = &plan.init else {
-            // A native `__new__` plan has no `__init__` either (issue #4059);
-            // testing it only here keeps the `__init__` arms below untouched.
-            if let PlainClassShape::NativeNew { dispatch } = plan.shape {
-                return self.construct_native_new_class(class, plan, dispatch, args);
-            }
-            if !args.is_empty() {
-                // `object.__new__` rejects the excess arguments (#2323).
-                return self.call_class_expanded(Rc::clone(class), args);
-            }
-            return Ok(self.allocate_plain_instance(class, plan));
-        };
-        let Some(function) = init.function.upgrade() else {
-            // A current stamp keeps the function stored on a live class, so
-            // this is unreachable; resolving afresh is always correct.
-            return self.call_class_expanded(Rc::clone(class), args);
-        };
-        if let Some(native) = &init.native {
-            // A profiler observes the native call itself; the generic path
-            // owns that event.
-            if self.vm_hooks_flags & VM_HOOK_PROFILE != 0 {
-                return self.call_class_expanded(Rc::clone(class), args);
-            }
-            let instance = self.allocate_plain_instance(class, plan);
-            native.run(self, &function, &instance, args)?;
-            return Ok(instance);
-        }
-
-        let instance = self.allocate_plain_instance(class, plan);
-        let result = match self.call_plain_init_positional(
-            &function,
-            init.positional_parameter_count,
-            &instance,
-            args,
-        ) {
-            Some(result) => result?,
-            None => {
-                self.call_user_function_expanded(function, args, std::slice::from_ref(&instance))?
-            }
-        };
-        if !result.is_none() {
-            return Err(pyrust_core::type_err!(&format!(
-                "__init__() should return None, not '{}'",
-                pyrust_core::builtin_type_name(&result),
-            )));
-        }
-        Ok(instance)
     }
 
     /// Construct `class` through its planned native `__new__` (issue #4059):
@@ -289,14 +304,14 @@ impl Interpreter {
     fn call_plain_init_positional(
         &mut self,
         function: &Rc<UserFunction>,
-        positional_parameter_count: usize,
+        positional_parameter_count: u32,
         instance: &Value,
         args: &[ExpandedCallArg],
     ) -> Option<Result<Value>> {
         let supplied = args.len() + 1;
-        // `usize::MAX` marks a signature that always needs the general binder.
-        if positional_parameter_count == usize::MAX
-            || supplied > positional_parameter_count
+        // `u32::MAX` marks a signature that always needs the general binder.
+        if positional_parameter_count == u32::MAX
+            || supplied > positional_parameter_count as usize
             || args.iter().any(|arg| arg.name.is_some())
         {
             return None;
@@ -317,7 +332,7 @@ impl Interpreter {
                     arg.value.clone(),
                 )?;
             }
-            for index in supplied..positional_parameter_count {
+            for index in supplied..positional_parameter_count as usize {
                 // Override-aware, so a reassigned `__defaults__` is honoured.
                 let Some(default) = function.positional_default(index) else {
                     return Ok(false);
