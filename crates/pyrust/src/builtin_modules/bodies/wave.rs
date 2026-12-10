@@ -445,6 +445,15 @@ pyrust_module! {
             }
         }
 
+        fn initfp(
+            #[positional_only] self_val: PyValueRef<'_>,
+            file: PyValue,
+        ) -> Result<Value> {
+            let state = WaveReadState::parse_from_file(_interp, file.0, None)?;
+            set_state(self_val.0, state)?;
+            Ok(Value::none())
+        }
+
         fn __enter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             Ok(self_val.0.clone())
         }
@@ -617,6 +626,15 @@ pyrust_module! {
         ) -> Result<Value> {
             let (fp, opened) = open_if_path(_interp, f.0, "wb")?;
             set_state(self_val.0, WaveWriteState::new(fp, opened))?;
+            Ok(Value::none())
+        }
+
+        fn initfp(
+            #[positional_only] self_val: PyValueRef<'_>,
+            file: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            set_state(self_val.0, WaveWriteState::new(file.0, None))?;
             Ok(Value::none())
         }
 

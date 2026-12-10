@@ -245,6 +245,11 @@ mod exports {
             Ok(platform_info::make_windows_version())
         }
 
+        #[cfg(windows)]
+        fn _enablelegacywindowsfsencoding(args) -> Result<Value> {
+            introspection::enablelegacywindowsfsencoding(args, FN_NAME)
+        }
+
         // ── sys.monitoring (PEP 669) callables ───────────────────────────────────
 
         #[py_name = "monitoring.use_tool_id"]

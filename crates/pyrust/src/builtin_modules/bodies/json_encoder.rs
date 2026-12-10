@@ -19,10 +19,11 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::json::args::{self, Sig};
 use crate::builtin_modules::json::{docs, encode, support};
-use crate::error::Result;
-use crate::interpreter::builtin_args::PyStr;
+use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
+use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::{PyIndex, PyStr, PyValue, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
+use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyKey, PyModule, Value, ValueKind};
 
 struct PristineEncoderClass {
     class: Rc<RefCell<PyClass>>,
@@ -361,11 +362,169 @@ fn encoder_encode(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Re
     support::join_chunks(&items)
 }
 
+struct CEncoderState {
+    markers: Value,
+    default: Value,
+    encoder: Value,
+    indent: Value,
+    key_separator: Value,
+    item_separator: Value,
+    sort_keys: Value,
+    skipkeys: Value,
+    allow_nan: bool,
+}
+
+fn c_encoder_new(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut positional: Vec<&Value> = Vec::with_capacity(call_args.len());
+    for arg in call_args {
+        if let Some(name) = &arg.name {
+            return Err(PyError::named(
+                "TypeError",
+                format!("_json.Encoder() takes no keyword arguments (got '{name}')"),
+            ));
+        }
+        positional.push(&arg.value);
+    }
+    if positional.len() != 10 {
+        let given = positional.len().saturating_sub(1);
+        return Err(PyError::named(
+            "TypeError",
+            format!("function takes exactly 9 arguments ({given} given)"),
+        ));
+    }
+    let cls_rc = match positional[0].kind() {
+        ValueKind::PyClass(rc) => Rc::clone(rc),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                "_json.Encoder.__new__(X): X is not a type object",
+            ));
+        }
+    };
+    let markers = positional[1].clone();
+    let default = positional[2].clone();
+    let encoder = positional[3].clone();
+    let indent = positional[4].clone();
+    let key_separator = positional[5].clone();
+    let item_separator = positional[6].clone();
+    let sort_keys = Value::bool_(interp.truthy_value(positional[7])?);
+    let skipkeys = Value::bool_(interp.truthy_value(positional[8])?);
+    let allow_nan = interp.truthy_value(positional[9])?;
+
+    if !markers.is_none() && !matches!(markers.kind(), ValueKind::Dict(_)) {
+        return Err(PyError::named(
+            "TypeError",
+            "make_encoder() argument 1 must be dict or None",
+        ));
+    }
+    if !matches!(key_separator.kind(), ValueKind::Str(_)) {
+        return Err(PyError::named(
+            "TypeError",
+            "make_encoder() argument 5 must be str",
+        ));
+    }
+    if !matches!(item_separator.kind(), ValueKind::Str(_)) {
+        return Err(PyError::named(
+            "TypeError",
+            "make_encoder() argument 6 must be str",
+        ));
+    }
+
+    let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+        class: cls_rc,
+        attrs: InstanceAttrs::new(),
+    })));
+    set_native_state(
+        &inst,
+        CEncoderState {
+            markers,
+            default,
+            encoder,
+            indent,
+            key_separator,
+            item_separator,
+            sort_keys,
+            skipkeys,
+            allow_nan,
+        },
+    )?;
+    Ok(inst)
+}
+
+fn c_encoder_call(
+    interp: &mut Interpreter,
+    self_val: &Value,
+    obj: &Value,
+    _current_indent_level: i64,
+) -> Result<Value> {
+    let (
+        markers,
+        default_fn,
+        encoder_fn,
+        key_sep_val,
+        item_sep_val,
+        sort_keys_val,
+        skipkeys_val,
+        allow_nan,
+    ) = with_native_state::<CEncoderState, _>(self_val, "Encoder", |st| {
+        Ok((
+            st.markers.clone(),
+            st.default.clone(),
+            st.encoder.clone(),
+            st.key_separator.clone(),
+            st.item_separator.clone(),
+            st.sort_keys.clone(),
+            st.skipkeys.clone(),
+            st.allow_nan,
+        ))
+    })?;
+    let sort_keys = interp.truthy_value(&sort_keys_val)?;
+    let skipkeys = interp.truthy_value(&skipkeys_val)?;
+
+    let key_separator = key_sep_val
+        .as_str()
+        .ok_or_else(|| PyError::named("TypeError", "key_separator must be str"))?;
+    let item_separator = item_sep_val
+        .as_str()
+        .ok_or_else(|| PyError::named("TypeError", "item_separator must be str"))?;
+
+    let ensure_ascii = match interp.get_attr(&encoder_fn, "__name__") {
+        Ok(name_val) => !matches!(
+            name_val.as_str(),
+            Some("encode_basestring" | "py_encode_basestring")
+        ),
+        Err(_) => true,
+    };
+
+    let opts = encode::Options {
+        check_circular: !markers.is_none(),
+        default_fn,
+        ensure_ascii,
+        allow_nan,
+        sort_keys,
+        skipkeys,
+    };
+    let text = encode::encode_one_shot(interp, &opts, key_separator, item_separator, obj)?;
+    Ok(Value::tuple(vec![Value::string(text)]))
+}
+
 pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
     let re_mod = interp.load_module("re")?;
+    let compile_fn = interp.get_attr(&re_mod, "compile")?;
+    let escape_re = support::call(
+        interp,
+        compile_fn.clone(),
+        &[Value::string(r#"[\x00-\x1f\\"\b\f\n\r\t]"#)],
+    )?;
+    let escape_ascii_re = support::call(
+        interp,
+        compile_fn.clone(),
+        &[Value::string(r#"([\\"]|[^\ -~])"#)],
+    )?;
+    let has_utf8_re = support::call(interp, compile_fn, &[Value::bytes(b"[\x80-\xff]".to_vec())])?;
     let mut m = module.borrow_mut();
     // `from _json import encode_basestring as c_encode_basestring`, then
     // `encode_basestring = (c_encode_basestring or py_encode_basestring)`.
@@ -377,11 +536,29 @@ pub(crate) fn post_load_init(
             m.insert_attr(alias.to_string(), value);
         }
     }
+    if let Some(enc_val) = m.attrs.shift_remove("Encoder") {
+        if let ValueKind::PyClass(enc_cls) = enc_val.kind() {
+            let mut class = enc_cls.borrow_mut();
+            class
+                .attrs
+                .insert("__module__".to_string(), Value::string("_json"));
+            class.error_name = Some("_json.Encoder");
+            class.bump_mutation_version();
+        }
+        m.insert_attr("c_make_encoder".to_string(), enc_val);
+    }
     m.insert_attr("re".to_string(), re_mod);
+    m.insert_attr("ESCAPE".to_string(), escape_re);
+    m.insert_attr("ESCAPE_ASCII".to_string(), escape_ascii_re);
+    m.insert_attr("HAS_UTF8".to_string(), has_utf8_re);
     let order = [
         "re",
         "c_encode_basestring_ascii",
         "c_encode_basestring",
+        "c_make_encoder",
+        "ESCAPE",
+        "ESCAPE_ASCII",
+        "HAS_UTF8",
         "ESCAPE_DCT",
         "INFINITY",
         "py_encode_basestring",
@@ -474,6 +651,66 @@ pyrust_module! {
                 None => false,
             };
             encode::iterencode(_interp, &this, o, one_shot)
+        }
+    }
+
+    #[native_state(CEncoderState)]
+    class Encoder {
+        constants {
+            "__doc__" => Value::string("_iterencode(obj, _current_indent_level) -> iterable"),
+        }
+
+        fn __new__(args) -> Result<Value> {
+            c_encoder_new(_interp, args)
+        }
+
+        #[getter]
+        fn markers(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.markers.clone())
+        }
+
+        #[getter]
+        fn default(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.default.clone())
+        }
+
+        #[getter]
+        fn encoder(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.encoder.clone())
+        }
+
+        #[getter]
+        fn indent(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.indent.clone())
+        }
+
+        #[getter]
+        fn key_separator(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.key_separator.clone())
+        }
+
+        #[getter]
+        fn item_separator(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.item_separator.clone())
+        }
+
+        #[getter]
+        fn sort_keys(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.sort_keys.clone())
+        }
+
+        #[getter]
+        fn skipkeys(#[state] st: &CEncoderState) -> Result<Value> {
+            Ok(st.skipkeys.clone())
+        }
+
+        fn __call__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] obj: PyValue,
+            #[positional_only] _current_indent_level: PyIndex,
+        ) -> Result<Value> {
+            let level = _current_indent_level.expect_i64("_iterencode", "_current_indent_level")?;
+            c_encoder_call(_interp, self_val.0, &obj.0, level)
         }
     }
 }

@@ -318,6 +318,9 @@ pyrust_module! {
         "DEFAULT_SOAP_LOGGING_PORT" => Value::int(DEFAULT_SOAP_LOGGING_PORT),
         "SYSLOG_UDP_PORT" => Value::int(SYSLOG_UDP_PORT),
         "SYSLOG_TCP_PORT" => Value::int(SYSLOG_TCP_PORT),
+        "ST_DEV" => Value::int(2),
+        "ST_INO" => Value::int(1),
+        "ST_MTIME" => Value::int(8),
     }
 
     // ── BaseRotatingHandler ──────────────────────────────────────────────────

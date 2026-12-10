@@ -20,6 +20,7 @@ use pyrust_derive::pyrust_module;
 use crate::ast::BinaryOp;
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
 use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::{PyValue, PyValueRef};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, builtin_data_backing, class_is_subclass_of, lookup_exc_class,
     render_value_repr, value_type_name_str,
@@ -1079,6 +1080,42 @@ pyrust_module! {
     class XMLParser {
         fn __init__(args) -> Result<Value> {
             parser::xml_parser_init(_interp, args)
+        }
+
+        #[getter]
+        fn entity(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            parser::xml_parser_get_entity(self_val.0)
+        }
+
+        #[setter("entity")]
+        fn set_entity(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            parser::xml_parser_set_entity(self_val.0, val.0)
+        }
+
+        #[getter]
+        fn target(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            parser::xml_parser_get_target(self_val.0)
+        }
+
+        #[setter("target")]
+        fn set_target(
+            #[positional_only] self_val: PyValueRef<'_>,
+            val: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            parser::xml_parser_set_target(self_val.0, val.0)
+        }
+
+        #[getter]
+        fn version(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::string("Expat 2.6.0"))
         }
 
         fn feed(args) -> Result<Value> {

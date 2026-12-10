@@ -621,6 +621,10 @@ macro_rules! pyrust_builtin_modules {
                 "_pylong" => return _pylong::post_load_init(interp, module),
                 "cgi" => return cgi::post_load_init(interp, module),
                 "cgitb" => return cgitb::post_load_init(interp, module),
+                "wsgiref.headers" => return wsgiref_headers::post_load_init(interp, module),
+                "concurrent.futures._base" => {
+                    return concurrent_futures_base::post_load_init(interp, module);
+                }
                 #[cfg(windows)]
                 "_msi" => return _msi::post_load_init(interp, module),
                 #[cfg(windows)]

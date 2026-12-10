@@ -1100,6 +1100,7 @@ pyrust_module! {
         Err(PyError::raised(exc))
     }
 
+    #[slots("value")]
     class State {
         constants {
             "INITIAL" => Value::int(0),
@@ -2210,6 +2211,14 @@ pyrust_module! {
 
         fn __str__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             proxy_callmethod(_interp, self_val.0, "__str__", &[], &[])
+        }
+
+        fn __deepcopy__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            _memo: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let getvalue = _interp.get_attr(self_val.0, "_getvalue")?;
+            call_pos(_interp, getvalue, &[])
         }
     }
 

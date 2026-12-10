@@ -7045,6 +7045,19 @@ pyrust_module! {
             asyncio_rt::future_set_result_if_pending(_interp, &fut, Value::none())?;
             Ok(Value::none())
         }
+
+        fn data_received(
+            #[positional_only] _self: PyValueRef<'_>,
+            _data: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::none())
+        }
+
+        fn eof_received(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(Value::none())
+        }
     }
 
     #[native_state(ProcessState)]

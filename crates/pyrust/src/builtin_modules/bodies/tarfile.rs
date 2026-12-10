@@ -936,6 +936,22 @@ pyrust_module! {
             stream::exfile_closed(self_val.0)
         }
 
+        #[getter]
+        fn raw(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            stream::exfile_raw(self_val.0)
+        }
+
+        #[getter]
+        fn name(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            stream::exfile_name(_interp, self_val.0)
+        }
+
+        #[getter]
+        fn mode(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            stream::exfile_mode(_interp, self_val.0)
+        }
+
         fn close(args) -> Result<Value> {
             stream::exfile_close(_interp, args)
         }

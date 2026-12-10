@@ -406,6 +406,7 @@ pub mod _json {
                 "json.encoder",
                 "c_encode_basestring_ascii",
             ),
+            ("make_encoder", "json.encoder", "c_make_encoder"),
             ("make_scanner", "json.scanner", "c_make_scanner"),
             ("scanstring", "json.decoder", "c_scanstring"),
         ] {
@@ -527,7 +528,7 @@ pub mod _hashlib {
         interp: &mut Interpreter,
         module: &Rc<RefCell<PyModule>>,
     ) -> Result<()> {
-        copy_selected_from(interp, "hashlib", &["new", "pbkdf2_hmac"], module)?;
+        copy_selected_from(interp, "hashlib", &["new", "pbkdf2_hmac", "scrypt"], module)?;
         copy_aliases_from(
             interp,
             "hashlib",
@@ -980,12 +981,6 @@ define_reexport_shims! {
         }
     },
 
-    _tokenize {
-        init(interp, module) {
-            copy_all_from(interp, "tokenize", module)
-        }
-    },
-
     _zoneinfo {
         init(interp, module) {
             copy_selected_from(interp, "zoneinfo", &["ZoneInfo"], module)
@@ -1187,6 +1182,282 @@ macro_rules! register_shim_dispatch {
             }
         }
     };
+}
+
+pub mod _tokenize {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state_mut};
+    use crate::builtin_modules::tokenize::lexer::{
+        LexError, LexToken, StatefulLexer, TOK_COMMENT, TOK_ENDMARKER, TOK_NEWLINE, TOK_NL,
+    };
+    use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyBool, PyValue, PyValueRef};
+    use crate::value::{InstanceAttrs, PyInstance};
+
+    pyrust_module_identity!("_tokenize");
+
+    struct TokenizerIterState {
+        readline: Value,
+        extra_tokens: bool,
+        encoding: Option<String>,
+        lexer: StatefulLexer,
+        pending: VecDeque<LexToken>,
+        deferred: Option<LexError>,
+        finished: bool,
+    }
+
+    fn lex_err_to_py(err: LexError) -> PyError {
+        match err {
+            LexError::TokenError { msg, line, col } => {
+                PyError::named("SyntaxError", format!("{msg} (line {line}, col {col})"))
+            }
+            LexError::IndentationError { msg, .. } => PyError::named("IndentationError", msg),
+            LexError::TabError { msg, .. } => PyError::named("TabError", msg),
+        }
+    }
+
+    fn read_next_line(
+        interp: &mut Interpreter,
+        readline: &Value,
+        encoding: Option<&str>,
+    ) -> Result<Option<String>> {
+        let raw = interp.call_function_expanded(readline.clone(), &[])?;
+        match encoding {
+            Some(enc) => match raw.kind() {
+                ValueKind::Bytes(b) => {
+                    if b.is_empty() {
+                        return Ok(None);
+                    }
+                    let decode_fn = interp.get_attr(&raw, "decode")?;
+                    let decoded = interp.call_function_expanded(
+                        decode_fn,
+                        &[ExpandedCallArg {
+                            name: None,
+                            value: Value::string(enc),
+                        }],
+                    )?;
+                    Ok(Some(decoded.as_str().unwrap_or_default().to_string()))
+                }
+                _ => Err(PyError::named(
+                    "TypeError",
+                    "readline() returned a non-bytes object",
+                )),
+            },
+            None => match raw.kind() {
+                ValueKind::Str(s) => {
+                    if s.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(s.to_string()))
+                    }
+                }
+                _ => Err(PyError::named(
+                    "TypeError",
+                    "readline() returned a non-string object",
+                )),
+            },
+        }
+    }
+
+    fn token_to_tuple(tok: LexToken, extra_tokens: bool, last_line: u32) -> Value {
+        if extra_tokens {
+            Value::tuple(vec![
+                Value::int(tok.tok_type),
+                Value::string(tok.string),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.start_line)),
+                    Value::int(i64::from(tok.start_col)),
+                ]),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.end_line)),
+                    Value::int(i64::from(tok.end_col)),
+                ]),
+                Value::string(tok.line),
+            ])
+        } else if tok.tok_type == TOK_NEWLINE {
+            Value::tuple(vec![
+                Value::int(TOK_NEWLINE),
+                Value::string(""),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.start_line)),
+                    Value::int(i64::from(tok.start_col)),
+                ]),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.start_line)),
+                    Value::int(i64::from(tok.start_col)),
+                ]),
+                Value::string(tok.line),
+            ])
+        } else if tok.tok_type == TOK_ENDMARKER {
+            Value::tuple(vec![
+                Value::int(TOK_ENDMARKER),
+                Value::string(""),
+                Value::tuple(vec![Value::int(i64::from(last_line)), Value::int(-1)]),
+                Value::tuple(vec![Value::int(i64::from(last_line)), Value::int(-1)]),
+                Value::string(""),
+            ])
+        } else {
+            Value::tuple(vec![
+                Value::int(tok.exact_type),
+                Value::string(tok.string),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.start_line)),
+                    Value::int(i64::from(tok.start_col)),
+                ]),
+                Value::tuple(vec![
+                    Value::int(i64::from(tok.end_line)),
+                    Value::int(i64::from(tok.end_col)),
+                ]),
+                Value::string(tok.line),
+            ])
+        }
+    }
+
+    pyrust_module! {
+        constants {
+            "__doc__" => Value::string("Tokenizer iterator implemented in native Rust."),
+        }
+
+        #[native_state(TokenizerIterState)]
+        class TokenizerIter {
+            fn __new__(
+                #[positional_only] cls: PyValueRef<'_>,
+                #[positional_only] source: PyValue,
+                #[keyword_only] extra_tokens: PyBool,
+                #[keyword_only]
+                #[default(OptionalArg::Omitted)]
+                encoding: OptValueRef<'_>,
+            ) -> Result<Value> {
+                let _ = _interp;
+                let cls_rc = match cls.0.kind() {
+                    ValueKind::PyClass(rc) => Rc::clone(rc),
+                    _ => {
+                        return Err(PyError::named(
+                            "TypeError",
+                            "_tokenize.TokenizerIter.__new__(X): X is not a type object",
+                        ));
+                    }
+                };
+                let enc = match encoding.as_value() {
+                    None => None,
+                    Some(v) if v.is_none() => None,
+                    Some(v) => match v.as_str() {
+                        Some(s) => Some(s.to_string()),
+                        None => {
+                            return Err(PyError::named(
+                                "TypeError",
+                                "encoding must be str or None",
+                            ));
+                        }
+                    },
+                };
+                let inst = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+                    class: cls_rc,
+                    attrs: InstanceAttrs::new(),
+                })));
+                set_native_state(
+                    &inst,
+                    TokenizerIterState {
+                        readline: source.0,
+                        extra_tokens: extra_tokens.0,
+                        encoding: enc,
+                        lexer: StatefulLexer::for_tokenize(),
+                        pending: VecDeque::new(),
+                        deferred: None,
+                        finished: false,
+                    },
+                )?;
+                Ok(inst)
+            }
+
+            fn __iter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+                let _ = _interp;
+                Ok(self_val.0.clone())
+            }
+
+            fn __next__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+                enum NextStep {
+                    Yield(Value),
+                    NeedMore,
+                    Done,
+                    Error(PyError),
+                }
+                loop {
+                    let action = with_native_state_mut::<TokenizerIterState, _>(
+                        self_val.0,
+                        "TokenizerIter",
+                        |st| {
+                            while let Some(tok) = st.pending.pop_front() {
+                                if !st.extra_tokens
+                                    && matches!(tok.tok_type, TOK_COMMENT | TOK_NL)
+                                {
+                                    continue;
+                                }
+                                let last_line = st.lexer.line_number();
+                                return Ok(NextStep::Yield(token_to_tuple(
+                                    tok,
+                                    st.extra_tokens,
+                                    last_line,
+                                )));
+                            }
+                            if let Some(err) = st.deferred.take() {
+                                st.finished = true;
+                                return Ok(NextStep::Error(lex_err_to_py(err)));
+                            }
+                            if st.finished {
+                                return Ok(NextStep::Done);
+                            }
+                            Ok(NextStep::NeedMore)
+                        },
+                    )?;
+                    match action {
+                        NextStep::Done => return Err(PyError::named("StopIteration", "")),
+                        NextStep::Yield(val) => return Ok(val),
+                        NextStep::Error(e) => return Err(e),
+                        NextStep::NeedMore => {}
+                    }
+                    let (readline, encoding) = with_native_state_mut::<TokenizerIterState, _>(
+                        self_val.0,
+                        "TokenizerIter",
+                        |st| Ok((st.readline.clone(), st.encoding.clone())),
+                    )?;
+                    let line = read_next_line(_interp, &readline, encoding.as_deref())?;
+                    with_native_state_mut::<TokenizerIterState, _>(
+                        self_val.0,
+                        "TokenizerIter",
+                        |st| {
+                            let produced = match line {
+                                Some(text) => st.lexer.feed_line(&text),
+                                None => {
+                                    st.finished = true;
+                                    st.lexer.finish()
+                                }
+                            };
+                            match produced {
+                                Ok(tokens) => {
+                                    st.pending.extend(tokens);
+                                    st.deferred = st.lexer.take_deferred_error();
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    st.finished = true;
+                                    Err(lex_err_to_py(err))
+                                }
+                            }
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn init_shim(
+        _interp: &mut Interpreter,
+        _module: &Rc<RefCell<PyModule>>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 register_shim_dispatch!(

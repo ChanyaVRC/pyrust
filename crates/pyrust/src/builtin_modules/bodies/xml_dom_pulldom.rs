@@ -102,6 +102,10 @@ pyrust_module! {
     }
 
     class PullDOM {
+        constants {
+            "document" => Value::none(),
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] documentFactory: OptValueRef<'_>,
@@ -131,6 +135,33 @@ pyrust_module! {
         fn clear(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             _interp.assign_attr(self_val.0.clone(), "document", Value::none())?;
             Ok(Value::none())
+        }
+
+        #[py_name = "buildDocument"]
+        fn build_document(
+            #[positional_only] self_val: PyValueRef<'_>,
+            uri: PyValue,
+            tagname: PyValue,
+        ) -> Result<Value> {
+            let df = _interp.get_attr(self_val.0, "documentFactory")?;
+            let factory = if df.is_none() {
+                let md = _interp.load_module("xml.dom.minidom")?;
+                call_method(_interp, &md, "getDOMImplementation", &[])?
+            } else {
+                df
+            };
+            let node = call_method(
+                _interp,
+                &factory,
+                "createDocument",
+                &[uri.0, tagname.0, Value::none()],
+            )?;
+            _interp.assign_attr(self_val.0.clone(), "document", node.clone())?;
+            let stack = _interp.get_attr(self_val.0, "elementStack")?;
+            call_method(_interp, &stack, "append", std::slice::from_ref(&node))?;
+            push_event(_interp, self_val.0, "START_DOCUMENT", node.clone())?;
+            _interp.assign_attr(self_val.0.clone(), "pending_events", Value::none())?;
+            _interp.get_attr(&node, "firstChild")
         }
 
         #[py_name = "startPrefixMapping"]

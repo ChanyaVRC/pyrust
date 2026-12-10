@@ -8,6 +8,7 @@
 //
 // Reference: <https://docs.python.org/3.12/library/concurrent.futures.html>
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,7 +28,7 @@ use crate::interpreter::{
     ExpandedCallArg, Interpreter, current_thread_is_daemon_worker, lookup_exc_class,
     render_value_repr, value_type_name_str,
 };
-use crate::value::{Value, ValueKind};
+use crate::value::{PyModule, Value, ValueKind};
 
 pub(crate) const FIRST_COMPLETED: &str = "FIRST_COMPLETED";
 pub(crate) const FIRST_EXCEPTION: &str = "FIRST_EXCEPTION";
@@ -504,6 +505,25 @@ fn cancel_remaining_futures(interp: &mut Interpreter, futures: &mut VecDeque<Val
             let _ = call_pos(interp, cancel_fn, &[]);
         }
     }
+}
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let logging_mod = interp.load_module("logging")?;
+    let get_logger = interp.get_attr(&logging_mod, "getLogger")?;
+    let logger = interp.call_function_expanded(
+        get_logger,
+        &[ExpandedCallArg {
+            name: None,
+            value: Value::string("concurrent.futures"),
+        }],
+    )?;
+    module
+        .borrow_mut()
+        .insert_attr("LOGGER".to_string(), logger);
+    Ok(())
 }
 
 pyrust_module! {

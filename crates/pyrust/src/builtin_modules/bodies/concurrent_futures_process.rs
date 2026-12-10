@@ -766,6 +766,10 @@ fn track_executor_for_exit(
 }
 
 pyrust_module! {
+    constants {
+        "EXTRA_QUEUED_CALLS" => Value::int(1),
+    }
+
     /// Interpreter-exit hook: finish the pending work of executors that were
     /// never shut down (CPython's `concurrent.futures.process._python_exit`).
     fn _python_exit() -> Result<Value> {

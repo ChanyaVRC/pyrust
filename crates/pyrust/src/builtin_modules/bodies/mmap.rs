@@ -1061,6 +1061,24 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn __delitem__(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] key: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            if pyrust_builtins::slice::slice_fields(&key.0).is_some() {
+                Err(PyError::named(
+                    "TypeError",
+                    "mmap object doesn't support slice deletion",
+                ))
+            } else {
+                Err(PyError::named(
+                    "TypeError",
+                    "mmap doesn't support item deletion",
+                ))
+            }
+        }
+
         /// PEP 688 buffer protocol exporter: exposes live zero-copy `memoryview`.
         fn __buffer__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -1083,6 +1101,30 @@ pyrust_module! {
                     st.access.is_readonly(),
                 )
             })
+        }
+
+        fn __release_buffer__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] buffer: PyValue,
+        ) -> Result<Value> {
+            if !pyrust_builtins::memoryview::is_memoryview(&buffer.0) {
+                return Err(PyError::named("TypeError", "expected a memoryview object"));
+            }
+            if pyrust_builtins::memoryview::is_released(&buffer.0) {
+                return Err(PyError::named(
+                    "ValueError",
+                    "memoryview's buffer has already been released",
+                ));
+            }
+            let owner = pyrust_builtins::memoryview::getattr_checked(&buffer.0, "obj")?;
+            if !owner.is_some_and(|o| o.is_identical_to(self_val.0)) {
+                return Err(PyError::named(
+                    "ValueError",
+                    "memoryview's buffer is not this object",
+                ));
+            }
+            crate::interpreter::release_memoryview_with_interp(_interp, &buffer.0)?;
+            Ok(Value::none())
         }
 
         fn __repr__(#[state] st: &MmapState) -> Result<Value> {
