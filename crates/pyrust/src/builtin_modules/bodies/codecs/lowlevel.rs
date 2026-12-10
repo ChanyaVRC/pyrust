@@ -8,7 +8,7 @@ use crate::interpreter::{Interpreter, value_type_name_str};
 use crate::value::{PyDict, PyKey, Value, ValueKind};
 use pyrust_core::{cesu8_codepoints, cesu8_encode_codepoint};
 
-use super::errors::{invoke_decode_error, invoke_encode_error};
+use super::errors::{invoke_decode_error, invoke_encode_error, invoke_encode_error_aligned};
 use super::support::{
     call_method, call_pos, call_with_kw, codepoints_to_string, extract_bytes_like, extract_int,
     extract_str, is_big_endian_host, make_unicode_decode_error, make_unicode_encode_error,
@@ -22,32 +22,6 @@ pub(super) const BOM_UTF32_LE_BYTES: &[u8] = b"\xff\xfe\x00\x00";
 pub(super) const BOM_UTF32_BE_BYTES: &[u8] = b"\x00\x00\xfe\xff";
 
 // ── ASCII ────────────────────────────────────────────────────────────────────
-
-fn ascii_encode_strict(s: &str) -> Result<Vec<u8>> {
-    if s.is_ascii() {
-        return Ok(s.as_bytes().to_vec());
-    }
-    let cps: Vec<u32> = cesu8_codepoints(s).collect();
-    let mut out = Vec::with_capacity(cps.len());
-    for (i, &cp) in cps.iter().enumerate() {
-        if cp < 0x80 {
-            out.push(cp as u8);
-        } else {
-            let mut j = i + 1;
-            while j < cps.len() && cps[j] >= 0x80 {
-                j += 1;
-            }
-            return Err(PyError::raised(make_unicode_encode_error(
-                "ascii",
-                s,
-                i,
-                j,
-                "ordinal not in range(128)",
-            )?));
-        }
-    }
-    Ok(out)
-}
 
 pub(super) fn ascii_encode_impl(
     interp: &mut Interpreter,
@@ -77,8 +51,14 @@ pub(super) fn ascii_encode_impl(
                 j += 1;
             }
             let exc = make_unicode_encode_error("ascii", &s, i, j, "ordinal not in range(128)")?;
-            let (rep, next_i) =
-                invoke_encode_error(interp, errors, exc, n, |_, sub| ascii_encode_strict(sub))?;
+            let exc_orig = exc.clone();
+            let (rep, next_i) = invoke_encode_error(interp, errors, exc, n, |_, sub| {
+                if sub.is_ascii() {
+                    Ok(sub.as_bytes().to_vec())
+                } else {
+                    Err(PyError::raised(exc_orig))
+                }
+            })?;
             out.extend_from_slice(&rep);
             i = next_i;
         }
@@ -117,32 +97,6 @@ pub(super) fn ascii_decode_impl(
 
 // ── Latin-1 / ISO-8859-1 ─────────────────────────────────────────────────────
 
-fn latin1_encode_strict(s: &str) -> Result<Vec<u8>> {
-    if s.is_ascii() {
-        return Ok(s.as_bytes().to_vec());
-    }
-    let cps: Vec<u32> = cesu8_codepoints(s).collect();
-    let mut out = Vec::with_capacity(cps.len());
-    for (i, &cp) in cps.iter().enumerate() {
-        if cp < 0x100 {
-            out.push(cp as u8);
-        } else {
-            let mut j = i + 1;
-            while j < cps.len() && cps[j] >= 0x100 {
-                j += 1;
-            }
-            return Err(PyError::raised(make_unicode_encode_error(
-                "latin-1",
-                s,
-                i,
-                j,
-                "ordinal not in range(256)",
-            )?));
-        }
-    }
-    Ok(out)
-}
-
 pub(super) fn latin_1_encode_impl(
     interp: &mut Interpreter,
     input: &Value,
@@ -171,8 +125,18 @@ pub(super) fn latin_1_encode_impl(
                 j += 1;
             }
             let exc = make_unicode_encode_error("latin-1", &s, i, j, "ordinal not in range(256)")?;
-            let (rep, next_i) =
-                invoke_encode_error(interp, errors, exc, n, |_, sub| latin1_encode_strict(sub))?;
+            let exc_orig = exc.clone();
+            let (rep, next_i) = invoke_encode_error(interp, errors, exc, n, |_, sub| {
+                let mut sub_out = Vec::with_capacity(sub.len());
+                for sub_cp in cesu8_codepoints(sub) {
+                    if sub_cp < 0x100 {
+                        sub_out.push(sub_cp as u8);
+                    } else {
+                        return Err(PyError::raised(exc_orig));
+                    }
+                }
+                Ok(sub_out)
+            })?;
             out.extend_from_slice(&rep);
             i = next_i;
         }
@@ -188,33 +152,6 @@ pub(super) fn latin_1_decode_impl(interp: &mut Interpreter, input: &Value) -> Re
 }
 
 // ── UTF-8 ────────────────────────────────────────────────────────────────────
-
-fn utf8_encode_strict(s: &str) -> Result<Vec<u8>> {
-    if !s.as_bytes().contains(&0xED) {
-        return Ok(s.as_bytes().to_vec());
-    }
-    let cps: Vec<u32> = cesu8_codepoints(s).collect();
-    let mut out = Vec::with_capacity(s.len());
-    let mut buf = [0u8; 4];
-    for (i, &cp) in cps.iter().enumerate() {
-        if let Some(ch) = char::from_u32(cp) {
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        } else {
-            let mut j = i + 1;
-            while j < cps.len() && (0xD800..=0xDFFF).contains(&cps[j]) {
-                j += 1;
-            }
-            return Err(PyError::raised(make_unicode_encode_error(
-                "utf-8",
-                s,
-                i,
-                j,
-                "surrogates not allowed",
-            )?));
-        }
-    }
-    Ok(out)
-}
 
 pub(super) fn utf_8_encode_impl(
     interp: &mut Interpreter,
@@ -248,8 +185,22 @@ pub(super) fn utf_8_encode_impl(
                 j += 1;
             }
             let exc = make_unicode_encode_error("utf-8", &s, i, j, "surrogates not allowed")?;
-            let (rep, next_i) =
-                invoke_encode_error(interp, errors, exc, n, |_, sub| utf8_encode_strict(sub))?;
+            let exc_orig = exc.clone();
+            let (rep, next_i) = invoke_encode_error(interp, errors, exc, n, |_, sub| {
+                if !sub.as_bytes().contains(&0xED) {
+                    return Ok(sub.as_bytes().to_vec());
+                }
+                let mut sub_out = Vec::with_capacity(sub.len());
+                let mut sub_buf = [0u8; 4];
+                for sub_cp in cesu8_codepoints(sub) {
+                    if let Some(ch) = char::from_u32(sub_cp) {
+                        sub_out.extend_from_slice(ch.encode_utf8(&mut sub_buf).as_bytes());
+                    } else {
+                        return Err(PyError::raised(exc_orig));
+                    }
+                }
+                Ok(sub_out)
+            })?;
             out.extend_from_slice(&rep);
             i = next_i;
         }
@@ -555,22 +506,18 @@ pub(super) fn utf_16_encode_impl(
                 j += 1;
             }
             let exc = make_unicode_encode_error(codec_name, &s, i, j, "surrogates not allowed")?;
-            let (rep, next_i) = invoke_encode_error(interp, errors, exc, n, |_, sub| {
-                let mut sub_out = Vec::new();
-                for sub_cp in cesu8_codepoints(sub) {
-                    if (0xD800..=0xDFFF).contains(&sub_cp) {
-                        return Err(PyError::raised(make_unicode_encode_error(
-                            codec_name,
-                            sub,
-                            0,
-                            1,
-                            "surrogates not allowed",
-                        )?));
+            let exc_orig = exc.clone();
+            let (rep, next_i) =
+                invoke_encode_error_aligned(interp, errors, exc, n, 2, |_, sub| {
+                    let mut sub_out = Vec::new();
+                    for sub_cp in cesu8_codepoints(sub) {
+                        if (0xD800..=0xDFFF).contains(&sub_cp) {
+                            return Err(PyError::raised(exc_orig));
+                        }
+                        encode_utf16_cp(sub_cp, big_endian, &mut sub_out);
                     }
-                    encode_utf16_cp(sub_cp, big_endian, &mut sub_out);
-                }
-                Ok(sub_out)
-            })?;
+                    Ok(sub_out)
+                })?;
             out.extend_from_slice(&rep);
             i = next_i;
         }
@@ -645,7 +592,13 @@ pub(super) fn utf_16_ex_decode_raw(
                 out.push(char::from_u32(cp).expect("valid surrogate pair"));
                 i += 4;
             } else {
-                let exc = make_unicode_decode_error(codec_name, raw, i, i + 2, "illegal encoding")?;
+                let exc = make_unicode_decode_error(
+                    codec_name,
+                    raw,
+                    i,
+                    i + 2,
+                    "illegal UTF-16 surrogate",
+                )?;
                 let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
                 out.push_str(&rep);
                 i = next_i;
@@ -732,26 +685,22 @@ pub(super) fn utf_32_encode_impl(
                 j += 1;
             }
             let exc = make_unicode_encode_error(codec_name, &s, i, j, "surrogates not allowed")?;
-            let (rep, next_i) = invoke_encode_error(interp, errors, exc, n, |_, sub| {
-                let mut sub_out = Vec::new();
-                for sub_cp in cesu8_codepoints(sub) {
-                    if (0xD800..=0xDFFF).contains(&sub_cp) {
-                        return Err(PyError::raised(make_unicode_encode_error(
-                            codec_name,
-                            sub,
-                            0,
-                            1,
-                            "surrogates not allowed",
-                        )?));
+            let exc_orig = exc.clone();
+            let (rep, next_i) =
+                invoke_encode_error_aligned(interp, errors, exc, n, 4, |_, sub| {
+                    let mut sub_out = Vec::new();
+                    for sub_cp in cesu8_codepoints(sub) {
+                        if (0xD800..=0xDFFF).contains(&sub_cp) {
+                            return Err(PyError::raised(exc_orig));
+                        }
+                        sub_out.extend_from_slice(&if big_endian {
+                            sub_cp.to_be_bytes()
+                        } else {
+                            sub_cp.to_le_bytes()
+                        });
                     }
-                    sub_out.extend_from_slice(&if big_endian {
-                        sub_cp.to_be_bytes()
-                    } else {
-                        sub_cp.to_le_bytes()
-                    });
-                }
-                Ok(sub_out)
-            })?;
+                    Ok(sub_out)
+                })?;
             out.extend_from_slice(&rep);
             i = next_i;
         }
@@ -868,48 +817,290 @@ pub(super) fn utf_32_decode_impl(
 
 // ── unicode_escape / raw_unicode_escape / utf_7 ──────────────────────────────
 
-fn decode_builtin_with_custom_errors(
+fn parse_hex_escape_digits(
+    bytes: &[u8],
+    start: usize,
+    count: usize,
+) -> std::result::Result<u32, usize> {
+    let mut v: u32 = 0;
+    for k in 0..count {
+        match bytes.get(start + k).and_then(|b| (*b as char).to_digit(16)) {
+            Some(d) => v = (v << 4) | d,
+            None => return Err(k),
+        }
+    }
+    Ok(v)
+}
+
+fn unicode_escape_decode_raw(interp: &mut Interpreter, raw: &[u8], errors: &str) -> Result<String> {
+    let n = raw.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if raw[i] != b'\\' {
+            pyrust_core::push_codepoint(&mut out, u32::from(raw[i]));
+            i += 1;
+            continue;
+        }
+        let esc_start = i;
+        let Some(&c) = raw.get(i + 1) else {
+            let exc = make_unicode_decode_error(
+                "unicodeescape",
+                raw,
+                esc_start,
+                esc_start + 1,
+                "\\ at end of string",
+            )?;
+            let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+            out.push_str(&rep);
+            i = next_i;
+            continue;
+        };
+        match c {
+            b'\n' => i += 2,
+            b'\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            b'\'' => {
+                out.push('\'');
+                i += 2;
+            }
+            b'"' => {
+                out.push('"');
+                i += 2;
+            }
+            b'a' => {
+                out.push('\x07');
+                i += 2;
+            }
+            b'b' => {
+                out.push('\x08');
+                i += 2;
+            }
+            b'f' => {
+                out.push('\x0C');
+                i += 2;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            b't' => {
+                out.push('\t');
+                i += 2;
+            }
+            b'v' => {
+                out.push('\x0B');
+                i += 2;
+            }
+            b'0'..=b'7' => {
+                let mut val: u32 = 0;
+                let mut k = i + 1;
+                let mut count = 0;
+                while k < n && count < 3 && (b'0'..=b'7').contains(&raw[k]) {
+                    val = val * 8 + u32::from(raw[k] - b'0');
+                    k += 1;
+                    count += 1;
+                }
+                pyrust_core::push_codepoint(&mut out, val);
+                i = k;
+            }
+            b'x' => match parse_hex_escape_digits(raw, i + 2, 2) {
+                Ok(cp) => {
+                    pyrust_core::push_codepoint(&mut out, cp);
+                    i += 4;
+                }
+                Err(consumed) => {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        i + 2 + consumed,
+                        "truncated \\xXX escape",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                }
+            },
+            b'u' => match parse_hex_escape_digits(raw, i + 2, 4) {
+                Ok(cp) => {
+                    pyrust_core::push_codepoint(&mut out, cp);
+                    i += 6;
+                }
+                Err(consumed) => {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        i + 2 + consumed,
+                        "truncated \\uXXXX escape",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                }
+            },
+            b'U' => match parse_hex_escape_digits(raw, i + 2, 8) {
+                Ok(cp) if cp <= 0x10FFFF => {
+                    pyrust_core::push_codepoint(&mut out, cp);
+                    i += 10;
+                }
+                Ok(_) => {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        esc_start + 10,
+                        "illegal Unicode character",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                }
+                Err(consumed) => {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        i + 2 + consumed,
+                        "truncated \\UXXXXXXXX escape",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                }
+            },
+            b'N' => {
+                if raw.get(i + 2) != Some(&b'{') {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        esc_start + 2,
+                        "malformed \\N character escape",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                    continue;
+                }
+                let Some(rel) = raw[i + 3..].iter().position(|&b| b == b'}') else {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        n,
+                        "malformed \\N character escape",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                    continue;
+                };
+                let name_end = i + 3 + rel;
+                let found = std::str::from_utf8(&raw[i + 3..name_end])
+                    .ok()
+                    .and_then(crate::builtin_modules::unicodedata::unicode15_lookup);
+                if let Some(ch) = found {
+                    out.push(ch);
+                    i = name_end + 1;
+                } else {
+                    let exc = make_unicode_decode_error(
+                        "unicodeescape",
+                        raw,
+                        esc_start,
+                        name_end + 1,
+                        "unknown Unicode character name",
+                    )?;
+                    let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                    out.push_str(&rep);
+                    i = next_i;
+                }
+            }
+            _ => {
+                out.push('\\');
+                pyrust_core::push_codepoint(&mut out, u32::from(c));
+                i += 2;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn raw_unicode_escape_decode_raw(
     interp: &mut Interpreter,
     raw: &[u8],
-    builtin_enc: &str,
-    err_codec_name: &str,
     errors: &str,
 ) -> Result<String> {
-    if let Ok(val) = pyrust_builtins::bytes::decode_bytes(raw, builtin_enc, "strict") {
-        return Ok(extract_str(&val).unwrap_or_default());
-    }
     let n = raw.len();
-    let mut out = String::new();
-    let mut pos = 0usize;
-    while pos < n {
-        match pyrust_builtins::bytes::decode_bytes(&raw[pos..], builtin_enc, "strict") {
-            Ok(val) => {
-                out.push_str(&extract_str(&val).unwrap_or_default());
-                break;
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if raw[i] != b'\\' {
+            pyrust_core::push_codepoint(&mut out, u32::from(raw[i]));
+            i += 1;
+            continue;
+        }
+        let bs_start = i;
+        let mut j = i;
+        while j < n && raw[j] == b'\\' {
+            j += 1;
+        }
+        let bs_count = j - bs_start;
+        let next = raw.get(j).copied();
+        let is_escape = bs_count % 2 == 1 && matches!(next, Some(b'u') | Some(b'U'));
+        if !is_escape {
+            for _ in 0..bs_count {
+                out.push('\\');
             }
-            Err(err) => {
-                if let pyrust_core::PyErrorKind::UnicodeDecodeError {
-                    start, end, reason, ..
-                } = err.kind()
-                {
-                    let abs_start = pos + *start;
-                    let abs_end = pos + *end;
-                    if *start > 0 {
-                        let prefix = pyrust_builtins::bytes::decode_bytes(
-                            &raw[pos..abs_start],
-                            builtin_enc,
-                            "strict",
-                        )?;
-                        out.push_str(&extract_str(&prefix).unwrap_or_default());
-                    }
-                    let full_exc =
-                        make_unicode_decode_error(err_codec_name, raw, abs_start, abs_end, reason)?;
-                    let (rep, next_pos) = invoke_decode_error(interp, errors, full_exc, n)?;
-                    out.push_str(&rep);
-                    pos = next_pos;
+            i = j;
+            continue;
+        }
+        for _ in 0..(bs_count - 1) {
+            out.push('\\');
+        }
+        let kind = next.unwrap();
+        let digits = if kind == b'u' { 4 } else { 8 };
+        let esc_start = j - 1;
+        match parse_hex_escape_digits(raw, j + 1, digits) {
+            Ok(cp) if cp <= 0x10FFFF => {
+                pyrust_core::push_codepoint(&mut out, cp);
+                i = j + 1 + digits;
+            }
+            Ok(_) => {
+                let exc = make_unicode_decode_error(
+                    "rawunicodeescape",
+                    raw,
+                    esc_start,
+                    j + 1 + digits,
+                    "\\Uxxxxxxxx out of range",
+                )?;
+                let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                out.push_str(&rep);
+                i = next_i;
+            }
+            Err(consumed) => {
+                let reason = if kind == b'u' {
+                    "truncated \\uXXXX escape"
                 } else {
-                    return Err(err);
-                }
+                    "truncated \\UXXXXXXXX escape"
+                };
+                let exc = make_unicode_decode_error(
+                    "rawunicodeescape",
+                    raw,
+                    esc_start,
+                    j + 1 + consumed,
+                    reason,
+                )?;
+                let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                out.push_str(&rep);
+                i = next_i;
             }
         }
     }
@@ -930,8 +1121,7 @@ pub(super) fn unicode_escape_decode_impl(
 ) -> Result<Value> {
     let raw = extract_bytes_like(interp, input)?;
     let n = raw.len();
-    let text =
-        decode_builtin_with_custom_errors(interp, &raw, "unicode-escape", "unicodeescape", errors)?;
+    let text = unicode_escape_decode_raw(interp, &raw, errors)?;
     Ok(Value::tuple(vec![
         Value::string(text),
         Value::int(n as i64),
@@ -952,13 +1142,7 @@ pub(super) fn raw_unicode_escape_decode_impl(
 ) -> Result<Value> {
     let raw = extract_bytes_like(interp, input)?;
     let n = raw.len();
-    let text = decode_builtin_with_custom_errors(
-        interp,
-        &raw,
-        "raw-unicode-escape",
-        "rawunicodeescape",
-        errors,
-    )?;
+    let text = raw_unicode_escape_decode_raw(interp, &raw, errors)?;
     Ok(Value::tuple(vec![
         Value::string(text),
         Value::int(n as i64),
@@ -972,8 +1156,151 @@ pub(super) fn utf_7_encode_impl(input: &Value) -> Result<Value> {
     Ok(Value::tuple(vec![encoded, Value::int(char_len as i64)]))
 }
 
+fn utf7_b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some(u32::from(b - b'A')),
+        b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+        b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 fn is_utf7_b64(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
+    utf7_b64_val(b).is_some()
+}
+
+fn utf7_push_units(units: &[u16], out: &mut String) {
+    let mut k = 0usize;
+    while k < units.len() {
+        let u = units[k];
+        if (0xD800..=0xDBFF).contains(&u)
+            && let Some(&low) = units.get(k + 1)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            let cp = 0x10000 + ((u32::from(u) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+            pyrust_core::push_codepoint(out, cp);
+            k += 2;
+            continue;
+        }
+        pyrust_core::push_codepoint(out, u32::from(u));
+        k += 1;
+    }
+}
+
+fn utf_7_decode_raw(interp: &mut Interpreter, raw: &[u8], errors: &str) -> Result<String> {
+    let n = raw.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let b = raw[i];
+        if b != b'+' {
+            if b >= 0x80 {
+                let exc = make_unicode_decode_error(
+                    "utf7",
+                    raw,
+                    i,
+                    i + 1,
+                    "unexpected special character",
+                )?;
+                let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                out.push_str(&rep);
+                i = next_i;
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
+            continue;
+        }
+        let section_start = i;
+        i += 1;
+        if i == n {
+            // Bare '+' at EOF produces nothing (matches CPython).
+            break;
+        }
+        if raw[i] == b'-' {
+            out.push('+');
+            i += 1;
+            continue;
+        }
+        if utf7_b64_val(raw[i]).is_none() {
+            let exc = make_unicode_decode_error(
+                "utf7",
+                raw,
+                section_start,
+                i + 1,
+                "ill-formed sequence",
+            )?;
+            let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+            out.push_str(&rep);
+            i = next_i;
+            continue;
+        }
+        let mut acc: u32 = 0;
+        let mut nbits: u32 = 0;
+        let mut units: Vec<u16> = Vec::new();
+        while i < n
+            && let Some(v) = utf7_b64_val(raw[i])
+        {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 16 {
+                nbits -= 16;
+                units.push(((acc >> nbits) & 0xFFFF) as u16);
+            }
+            i += 1;
+        }
+        utf7_push_units(&units, &mut out);
+        let nonzero_pad = nbits > 0 && (acc & ((1u32 << nbits) - 1)) != 0;
+        if i == n {
+            if nbits >= 6 || nonzero_pad {
+                let exc = make_unicode_decode_error(
+                    "utf7",
+                    raw,
+                    section_start,
+                    n,
+                    "unterminated shift sequence",
+                )?;
+                let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+                out.push_str(&rep);
+                i = next_i;
+            }
+            continue;
+        }
+        if nbits >= 6 {
+            let exc = make_unicode_decode_error(
+                "utf7",
+                raw,
+                section_start,
+                i + 1,
+                "partial character in shift sequence",
+            )?;
+            let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+            out.push_str(&rep);
+            i = next_i;
+            continue;
+        }
+        if nonzero_pad {
+            let exc = make_unicode_decode_error(
+                "utf7",
+                raw,
+                section_start,
+                i + 1,
+                "non-zero padding bits in shift sequence",
+            )?;
+            let (rep, next_i) = invoke_decode_error(interp, errors, exc, n)?;
+            out.push_str(&rep);
+            i = next_i;
+            continue;
+        }
+        if raw[i] == b'-' {
+            i += 1;
+        }
+        // Otherwise leave `i` pointing at the terminating byte so the outer
+        // loop processes it as a direct (or invalid >= 0x80) byte.
+    }
+    Ok(out)
 }
 
 /// Find the byte offset up to which UTF-7 can be decoded when `final_flag == false`.
@@ -1022,11 +1349,7 @@ pub(super) fn utf_7_decode_impl(
         utf7_partial_limit(&raw)
     };
     let slice = &raw[..limit];
-    if matches!(errors, "strict" | "ignore" | "replace") {
-        let decoded = pyrust_builtins::bytes::decode_bytes(slice, "utf-7", errors)?;
-        return Ok(Value::tuple(vec![decoded, Value::int(limit as i64)]));
-    }
-    let text = decode_builtin_with_custom_errors(interp, slice, "utf-7", "utf7", errors)?;
+    let text = utf_7_decode_raw(interp, slice, errors)?;
     Ok(Value::tuple(vec![
         Value::string(text),
         Value::int(limit as i64),

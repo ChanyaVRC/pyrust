@@ -258,7 +258,7 @@ pub fn encode_str_to_bytes(source: &str, encoding: &str, errors: &str) -> Result
             }
             encode_utf_surrogate_aware(
                 source,
-                "utf-8-sig",
+                "utf-8",
                 b"\xef\xbb\xbf",
                 |cp, out| {
                     let c = char::from_u32(cp).expect("non-surrogate codepoint is a valid char");

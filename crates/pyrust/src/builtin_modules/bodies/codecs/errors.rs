@@ -2,13 +2,14 @@
 //! registry (`register_error`, `lookup_error`).
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{Interpreter, value_type_name_str};
+use crate::interpreter::builtin_args::{FromValue, PyIndex};
+use crate::interpreter::{Interpreter, builtin_data_backing, value_type_name_str};
 use crate::value::{Value, ValueKind};
 use pyrust_core::{cesu8_codepoints, cesu8_encode_codepoint};
 
 use super::support::{
     as_pair, call_pos, codepoints_to_string, escape_codepoint, extract_bytes_like,
-    extract_exc_span, extract_int, extract_str, is_big_endian_host, is_callable, isinstance_exc,
+    extract_exc_span, extract_str, is_big_endian_host, is_callable, isinstance_exc,
     lookup_error_exc, normalize_encoding, type_error, with_state, with_state_mut,
 };
 
@@ -417,6 +418,44 @@ pub(super) fn lookup_error_impl(name: Value) -> Result<Value> {
     lookup_error_by_name(&name_str)
 }
 
+/// Extract an exact `bytes` or `bytes`-subclass buffer (not `bytearray`).
+fn extract_exact_bytes(val: &Value) -> Option<Vec<u8>> {
+    if let ValueKind::Bytes(rc) = val.kind() {
+        return Some(rc.as_ref().clone());
+    }
+    if let Some(backing) = builtin_data_backing(val)
+        && let ValueKind::Bytes(rc) = backing.kind()
+    {
+        return Some(rc.as_ref().clone());
+    }
+    None
+}
+
+/// Convert a codec error handler's returned position via `__index__` /
+/// `PyNumber_AsSsize_t`, applying negative-index adjustment and bounds checks
+/// matching CPython 3.12.3.
+fn parse_handler_pos(interp: &mut Interpreter, pos_val: &Value, obj_len: usize) -> Result<usize> {
+    let idx = PyIndex::try_from_value_with_interp(interp, pos_val, "codecs", "position")?;
+    let Some(raw_pos) = idx.as_isize() else {
+        return Err(PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C ssize_t",
+        ));
+    };
+    let len_i128 = obj_len as i128;
+    let mut new_pos = raw_pos as i128;
+    if new_pos < 0 {
+        new_pos += len_i128;
+    }
+    if new_pos < 0 || new_pos > len_i128 {
+        return Err(PyError::named(
+            "IndexError",
+            format!("position {new_pos} from error handler out of bounds"),
+        ));
+    }
+    Ok(new_pos as usize)
+}
+
 /// Invoke an encoding error handler and validate its `(str/bytes, int)` return
 /// value.
 pub(super) fn invoke_encode_error(
@@ -426,56 +465,42 @@ pub(super) fn invoke_encode_error(
     obj_len: usize,
     encode_str_fn: impl FnOnce(&mut Interpreter, &str) -> Result<Vec<u8>>,
 ) -> Result<(Vec<u8>, usize)> {
-    invoke_encode_error_msg(interp, errors, exc, obj_len, None, encode_str_fn)
+    invoke_encode_error_aligned(interp, errors, exc, obj_len, 1, encode_str_fn)
 }
 
-/// [`invoke_encode_error`] with a fixed `TypeError` message for an invalid
-/// handler result (the multibyte codecs always say `(str, int)`).
-pub(super) fn invoke_encode_error_msg(
+/// Invoke an encoding error handler, enforcing that a raw `bytes` replacement
+/// has a length divisible by `bytes_align` (2 for UTF-16, 4 for UTF-32;
+/// unaligned raw bytes re-raise the original exception, matching CPython).
+pub(super) fn invoke_encode_error_aligned(
     interp: &mut Interpreter,
     errors: &str,
     exc: Value,
     obj_len: usize,
-    fixed_msg: Option<&str>,
+    bytes_align: usize,
     encode_str_fn: impl FnOnce(&mut Interpreter, &str) -> Result<Vec<u8>>,
 ) -> Result<(Vec<u8>, usize)> {
+    let exc_orig = exc.clone();
     let handler = lookup_error_by_name(errors)?;
     let res = call_pos(interp, handler, &[exc])?;
     let Some((rep, pos_val)) = as_pair(&res) else {
-        return Err(type_error(fixed_msg.unwrap_or(
+        return Err(type_error(
             "encoding error handler must return (str/bytes, int) tuple",
-        )));
-    };
-    let Some(mut new_pos) = extract_int(&pos_val) else {
-        return Err(type_error(fixed_msg.unwrap_or(
-            "encoding error handler must return (str/bytes, int) tuple",
-        )));
-    };
-    let len_i64 = obj_len as i64;
-    if new_pos < 0 {
-        new_pos += len_i64;
-    }
-    if new_pos < 0 || new_pos > len_i64 {
-        return Err(PyError::named(
-            "IndexError",
-            format!("position {new_pos} from error handler out of bounds"),
         ));
-    }
-    let pos = new_pos as usize;
-    if let ValueKind::Bytes(rc) = rep.kind() {
-        return Ok((rc.as_ref().clone(), pos));
+    };
+    let pos = parse_handler_pos(interp, &pos_val, obj_len)?;
+    if let Some(raw) = extract_exact_bytes(&rep) {
+        if bytes_align > 1 && !raw.len().is_multiple_of(bytes_align) {
+            return Err(PyError::raised(exc_orig));
+        }
+        return Ok((raw, pos));
     }
     if let Some(s) = extract_str(&rep) {
         let encoded = encode_str_fn(interp, &s)?;
         return Ok((encoded, pos));
     }
-    Err(type_error(match fixed_msg {
-        Some(msg) => msg.to_string(),
-        None => format!(
-            "encoding error handler must return (str/bytes, int) tuple, not {}",
-            value_type_name_str(&rep)
-        ),
-    }))
+    Err(type_error(
+        "encoding error handler must return (str/bytes, int) tuple",
+    ))
 }
 
 /// Invoke a decoding error handler and validate its `(str, int)` return value.
@@ -497,20 +522,6 @@ pub(super) fn invoke_decode_error(
             "decoding error handler must return (str, int) tuple",
         ));
     };
-    let Some(mut new_pos) = extract_int(&pos_val) else {
-        return Err(type_error(
-            "decoding error handler must return (str, int) tuple",
-        ));
-    };
-    let len_i64 = obj_len as i64;
-    if new_pos < 0 {
-        new_pos += len_i64;
-    }
-    if new_pos < 0 || new_pos > len_i64 {
-        return Err(PyError::named(
-            "IndexError",
-            format!("position {new_pos} from error handler out of bounds"),
-        ));
-    }
-    Ok((rep_str, new_pos as usize))
+    let pos = parse_handler_pos(interp, &pos_val, obj_len)?;
+    Ok((rep_str, pos))
 }
