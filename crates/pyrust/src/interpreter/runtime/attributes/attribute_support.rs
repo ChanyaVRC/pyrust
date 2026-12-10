@@ -26,39 +26,55 @@ struct InstanceLayoutAdditions {
 /// no ancestor provides a weakref slot. Builtin `object`, built-in exceptions,
 /// and variable-sized immutable builtins (`int`, `str`, `bytes`, `tuple`) do
 /// not provide weakref slots.
-pub(crate) fn class_supports_weakref(class: &Rc<RefCell<PyClass>>) -> bool {
-    fn has_non_weakrefable_varsize_base(cls: &Rc<RefCell<PyClass>>) -> bool {
-        let (tag, base, extra) = {
-            let b = cls.borrow();
-            (b.canonical_tag, b.base.clone(), b.extra_bases.clone())
-        };
-        if matches!(
-            tag,
-            Some(
-                pyrust_core::CanonicalClassTag::Int
-                    | pyrust_core::CanonicalClassTag::Bool
-                    | pyrust_core::CanonicalClassTag::Str
-                    | pyrust_core::CanonicalClassTag::Bytes
-                    | pyrust_core::CanonicalClassTag::Tuple
-            )
-        ) {
-            return true;
-        }
-        base.as_ref().is_some_and(has_non_weakrefable_varsize_base)
-            || extra.iter().any(has_non_weakrefable_varsize_base)
+pub(crate) fn has_non_weakrefable_varsize_base(cls: &Rc<RefCell<PyClass>>) -> bool {
+    let (tag, base, extra) = {
+        let b = cls.borrow();
+        (b.canonical_tag, b.base.clone(), b.extra_bases.clone())
+    };
+    if matches!(
+        tag,
+        Some(
+            pyrust_core::CanonicalClassTag::Int
+                | pyrust_core::CanonicalClassTag::Bool
+                | pyrust_core::CanonicalClassTag::Str
+                | pyrust_core::CanonicalClassTag::Bytes
+                | pyrust_core::CanonicalClassTag::Tuple
+        )
+    ) {
+        return true;
     }
+    base.as_ref().is_some_and(has_non_weakrefable_varsize_base)
+        || extra.iter().any(has_non_weakrefable_varsize_base)
+}
+
+pub(crate) fn class_supports_weakref(class: &Rc<RefCell<PyClass>>) -> bool {
     if has_non_weakrefable_varsize_base(class) {
         return false;
     }
     class_layout_features(class).1
 }
 
+/// Return `(has_dict, has_weakref)` inherited from `class`'s direct bases.
+pub(crate) fn inherited_layout_features(class: &Rc<RefCell<PyClass>>) -> (bool, bool) {
+    let (base, extra_bases) = {
+        let borrowed = class.borrow();
+        (borrowed.base.clone(), borrowed.extra_bases.clone())
+    };
+    base.iter()
+        .chain(extra_bases.iter())
+        .map(class_layout_features)
+        .fold((false, false), |(dict, weak), (base_dict, base_weak)| {
+            (dict || base_dict, weak || base_weak)
+        })
+}
+
 fn class_layout_features(class: &Rc<RefCell<PyClass>>) -> (bool, bool) {
-    let (tag, builtin_exception, slots, base, extra_bases) = {
+    let (tag, builtin_exception, error_name, slots, base, extra_bases) = {
         let borrowed = class.borrow();
         (
             borrowed.canonical_tag,
             borrowed.builtin_exception_name,
+            borrowed.error_name,
             borrowed.slots.clone(),
             borrowed.base.clone(),
             borrowed.extra_bases.clone(),
@@ -67,9 +83,18 @@ fn class_layout_features(class: &Rc<RefCell<PyClass>>) -> (bool, bool) {
     if tag == Some(pyrust_core::CanonicalClassTag::Object) {
         return (false, false);
     }
-    // BaseException has a native instance dict but no weakref slot. Every
-    // built-in exception subclass inherits that layout.
-    if builtin_exception.is_some() {
+    // BaseException has a native instance dict but no weakref slot. Among
+    // built-in exceptions, CPython's `ExceptionGroup` is a heap type with a
+    // `__weakref__` slot, while every other built-in exception has `(true, false)`.
+    if let Some(exc_name) = builtin_exception {
+        return (true, exc_name == "ExceptionGroup");
+    }
+    // `types.ModuleType` provides both `__dict__` and weakref slots.
+    if crate::interpreter::is_module_type_class(class) {
+        return (true, true);
+    }
+    // `types.SimpleNamespace` provides `__dict__` (member_descriptor), no weakref slot.
+    if error_name == Some("types.SimpleNamespace") {
         return (true, false);
     }
     // Other canonical/native builtins are layout anchors. Their user

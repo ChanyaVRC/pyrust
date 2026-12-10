@@ -25,6 +25,32 @@ pyrust_struct_seq! {
 }
 
 #[cfg(windows)]
+pyrust_struct_seq! {
+    pub(crate) uname_result in "nt" {
+        fields: [sysname, nodename, release, version, machine],
+    }
+}
+
+#[cfg(windows)]
+pyrust_struct_seq! {
+    pub(crate) statvfs_result in "os" {
+        fields: [
+            f_bsize,
+            f_frsize,
+            f_blocks,
+            f_bfree,
+            f_bavail,
+            f_files,
+            f_ffree,
+            f_favail,
+            f_flag,
+            f_namemax,
+        ],
+        extra_fields: [f_fsid],
+    }
+}
+
+#[cfg(windows)]
 const STAT_RESULT_N_FIELDS: usize = 20;
 #[cfg(target_os = "macos")]
 const STAT_RESULT_N_FIELDS: usize = 22;

@@ -140,6 +140,18 @@ impl Interpreter {
             "classmethod_descriptor" => {
                 pyrust_builtins::classmethod::is_native_class_method_descriptor(&self_val)
             }
+            "method-wrapper" => crate::interpreter::attributes::is_method_wrapper_value(&self_val),
+            "builtin_function_or_method" => {
+                crate::interpreter::attributes::is_builtin_function_or_method_value(&self_val)
+            }
+            "module" => match self_val.kind() {
+                ValueKind::PyModule(_) => true,
+                ValueKind::PyInstance(inst) => class_is_subclass_of(
+                    &inst.borrow().class,
+                    &crate::interpreter::module_type_singleton(),
+                ),
+                _ => false,
+            },
             "types.GenericAlias" => {
                 let backing =
                     effective_builtin_receiver(&self_val, &[]).unwrap_or_else(|| self_val.clone());
@@ -405,7 +417,29 @@ impl Interpreter {
                     .collect();
                 self.call_function_descr_get(self_val, &forwarded)
             }
-            ("method" | "types.GenericAlias", "__hash__") => {
+            ("module", "__dir__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "module.__dir__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let dict = self.get_attr(&self_val, "__dict__")?;
+                let list_fn =
+                    crate::builtin_registry::lookup("list").expect("list must be in the registry");
+                list_fn(
+                    self,
+                    &[ExpandedCallArg {
+                        name: None,
+                        value: dict,
+                    }],
+                )
+            }
+            (
+                "method" | "method-wrapper" | "builtin_function_or_method" | "types.GenericAlias",
+                "__hash__",
+            ) => {
                 reject_kw()?;
                 if !pos.is_empty() {
                     return Err(pyrust_core::type_err!(
@@ -417,7 +451,11 @@ impl Interpreter {
                 Ok(Value::int(h))
             }
             (
-                "method" | "types.GenericAlias" | "types.UnionType",
+                "method"
+                | "method-wrapper"
+                | "builtin_function_or_method"
+                | "types.GenericAlias"
+                | "types.UnionType",
                 "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__",
             ) => {
                 reject_kw()?;
@@ -433,6 +471,12 @@ impl Interpreter {
                 }
                 let same_family = match owner {
                     "method" => crate::interpreter::attributes::is_method_value(&other),
+                    "method-wrapper" => {
+                        crate::interpreter::attributes::is_method_wrapper_value(&other)
+                    }
+                    "builtin_function_or_method" => {
+                        crate::interpreter::attributes::is_builtin_function_or_method_value(&other)
+                    }
                     "types.GenericAlias" => {
                         let b = effective_builtin_receiver(&other, &[])
                             .unwrap_or_else(|| other.clone());
@@ -468,6 +512,41 @@ impl Interpreter {
                     getattr_fn,
                     Value::tuple(vec![receiver, func_name]),
                 ]))
+            }
+            ("method-wrapper", "__reduce__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "method-wrapper.__reduce__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                let receiver = self.get_attr(&self_val, "__self__")?;
+                let attr_name = self.get_attr(&self_val, "__name__")?;
+                let getattr_fn = Value::builtin_function("getattr");
+                Ok(Value::tuple(vec![
+                    getattr_fn,
+                    Value::tuple(vec![receiver, attr_name]),
+                ]))
+            }
+            ("builtin_function_or_method", "__reduce__") => {
+                reject_kw()?;
+                if !pos.is_empty() {
+                    return Err(pyrust_core::type_err!(
+                        "builtin_function_or_method.__reduce__() takes no arguments ({} given)",
+                        pos.len()
+                    ));
+                }
+                if let Some((method_name, receiver)) =
+                    pyrust_builtins::bound_method::as_bound_method(&self_val)
+                {
+                    let getattr_fn = Value::builtin_function("getattr");
+                    return Ok(Value::tuple(vec![
+                        getattr_fn,
+                        Value::tuple(vec![receiver, Value::string(method_name.as_str())]),
+                    ]));
+                }
+                self.get_attr(&self_val, "__name__")
             }
             ("method_descriptor" | "member_descriptor" | "wrapper_descriptor", "__reduce__") => {
                 reject_kw()?;
@@ -1349,6 +1428,9 @@ impl Interpreter {
                             | "getset_descriptor"
                             | "wrapper_descriptor"
                             | "classmethod_descriptor"
+                            | "method-wrapper"
+                            | "builtin_function_or_method"
+                            | "module"
                             | "types.GenericAlias"
                             | "types.UnionType"
                     )

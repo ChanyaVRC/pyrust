@@ -316,6 +316,47 @@ impl Interpreter {
                     crate::builtin_registry::lookup("iter").expect("iter must be in the registry");
                 return dispatch(self, &[arg]);
             }
+            "__buffer__" if matches!(&*type_name, "bytes" | "bytearray") => {
+                let flags = args.pop().unwrap();
+                let key = if &*type_name == "bytes" {
+                    "bytes.__buffer__"
+                } else {
+                    "bytearray.__buffer__"
+                };
+                let dispatch = crate::builtin_registry::lookup(key)
+                    .unwrap_or_else(|| panic!("{key} must be in the registry"));
+                return dispatch(
+                    self,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: receiver,
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: flags,
+                        },
+                    ],
+                );
+            }
+            "__release_buffer__" if &*type_name == "bytearray" => {
+                let view = args.pop().unwrap();
+                let dispatch = crate::builtin_registry::lookup("bytearray.__release_buffer__")
+                    .expect("bytearray.__release_buffer__ must be in the registry");
+                return dispatch(
+                    self,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: receiver,
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: view,
+                        },
+                    ],
+                );
+            }
             "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__" => {
                 let other = args.pop().unwrap();
                 return self.dispatch_richcmp_protocol_dunder(method, receiver, other);

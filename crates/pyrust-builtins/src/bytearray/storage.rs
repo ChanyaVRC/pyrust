@@ -28,6 +28,15 @@ pub(super) fn call_storage_method(
     args: &[Value],
 ) -> Result<Option<Value>> {
     match method {
+        "__alloc__" => {
+            let data = data_rc.borrow();
+            let allocated = if data.is_empty() && data.capacity() == 0 {
+                0
+            } else {
+                data.capacity().max(data.len() + 1)
+            };
+            Ok(Some(Value::int(allocated as i64)))
+        }
         "append" => {
             let byte_val = args.first().ok_or_else(|| {
                 PyError::named(

@@ -180,7 +180,10 @@ pub(crate) fn post_load_init(
     ];
     let method_new = take_helper(module, "_http_method_new")?;
     body.push((key("__new__"), static_of(interp, method_new)?));
-    body.push((key("__repr__"), take_helper(module, "HTTPMethod.__repr__")?));
+    body.push((
+        key("__repr__"),
+        Value::fresh_builtin_function("http.HTTPMethod.__repr__"),
+    ));
     for &(name, value, description) in docs::METHODS {
         body.push((
             key(name),

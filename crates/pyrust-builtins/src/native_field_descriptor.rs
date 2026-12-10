@@ -89,6 +89,19 @@ pub enum NativeFieldDomain {
     /// `types.ClassMethodDescriptorType` (`__objclass__`, `__name__`,
     /// `__qualname__`, `__doc__`, `__text_signature__`).
     ClassMethodDescriptor,
+    /// `types.MethodWrapperType` (`__self__`, `__doc__`, `__name__`,
+    /// `__qualname__`, `__objclass__`, `__text_signature__`).
+    MethodWrapper,
+    /// `types.BuiltinFunctionType` (`__module__`, `__doc__`, `__name__`,
+    /// `__qualname__`, `__self__`, `__text_signature__`).
+    BuiltinFunctionOrMethod,
+    /// `types.ModuleType` (`__dict__`, `__annotations__`).
+    Module,
+    /// `types.SimpleNamespace` (`__dict__`).
+    SimpleNamespace,
+    /// Heap-class instance layout descriptors (`__dict__`, `__weakref__`)
+    /// installed on user-defined classes and `ExceptionGroup`.
+    InstanceLayout,
     /// `types.GenericAlias` (`__origin__`, `__args__`, `__unpacked__`,
     /// `__parameters__`, `__typing_unpacked_tuple_args__`).
     GenericAlias,
@@ -201,14 +214,22 @@ impl BuiltinTypeOps for NativeFieldDescriptorOps {
         let Some(s) = borrow.downcast_ref::<NativeFieldDescriptorState>() else {
             return String::from("<native field descriptor>");
         };
+        let owner_display: std::borrow::Cow<'static, str> = if !s.owner_name.is_empty() {
+            std::borrow::Cow::Borrowed(s.owner_name)
+        } else {
+            s.owner
+                .upgrade()
+                .map(|cls| std::borrow::Cow::Owned(cls.borrow().name.clone()))
+                .unwrap_or(std::borrow::Cow::Borrowed("?"))
+        };
         match self.kind {
             NativeFieldKind::Member => {
-                format!("<member '{}' of '{}' objects>", s.attr_name, s.owner_name)
+                format!("<member '{}' of '{}' objects>", s.attr_name, owner_display)
             }
             NativeFieldKind::Getset => {
                 format!(
                     "<attribute '{}' of '{}' objects>",
-                    s.attr_name, s.owner_name
+                    s.attr_name, owner_display
                 )
             }
         }
@@ -369,6 +390,21 @@ pub fn native_field_owner_class(value: &Value) -> Option<Rc<RefCell<PyClass>>> {
     let borrow = state.borrow();
     let s = borrow.downcast_ref::<NativeFieldDescriptorState>()?;
     s.owner.upgrade()
+}
+
+/// Display name for the owning class of a native field descriptor: returns
+/// `info.owner_name` when static, or falls back to the live owner class's
+/// `__name__` for dynamically-created user classes.
+pub fn native_field_owner_display_name(
+    value: &Value,
+    info: &NativeFieldInfo,
+) -> std::borrow::Cow<'static, str> {
+    if !info.owner_name.is_empty() {
+        return std::borrow::Cow::Borrowed(info.owner_name);
+    }
+    native_field_owner_class(value)
+        .map(|cls| std::borrow::Cow::Owned(cls.borrow().name.clone()))
+        .unwrap_or(std::borrow::Cow::Borrowed("?"))
 }
 
 /// Return the optional `(getter, setter)` callbacks of a `Custom` native field descriptor.

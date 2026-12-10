@@ -417,6 +417,77 @@ const CLASSMETHOD_DESCRIPTOR_NATIVE_FIELDS:
     ),
 ];
 
+/// CPython 3.12.3 `types.MethodWrapperType` class-level member and getset descriptors.
+const METHOD_WRAPPER_NATIVE_FIELDS: &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] =
+    &[
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__self__",
+            None,
+        ),
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__doc__",
+            None,
+        ),
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__name__",
+            None,
+        ),
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__qualname__",
+            None,
+        ),
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__objclass__",
+            None,
+        ),
+        pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::MethodWrapper,
+            "__text_signature__",
+            None,
+        ),
+    ];
+
+/// CPython 3.12.3 `types.BuiltinFunctionType` (`builtin_function_or_method`)
+/// class-level member and getset descriptors.
+const BUILTIN_FUNCTION_OR_METHOD_NATIVE_FIELDS:
+    &[pyrust_builtins::native_field_descriptor::NativeFieldSpec] = &[
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::member(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__module__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__doc__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__name__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__qualname__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__self__",
+        None,
+    ),
+    pyrust_builtins::native_field_descriptor::NativeFieldSpec::getset(
+        pyrust_builtins::native_field_descriptor::NativeFieldDomain::BuiltinFunctionOrMethod,
+        "__text_signature__",
+        None,
+    ),
+];
+
 fn opaque_type_native_fields(
     kind: OpaqueTypeClass,
 ) -> &'static [pyrust_builtins::native_field_descriptor::NativeFieldSpec] {
@@ -433,8 +504,9 @@ fn opaque_type_native_fields(
         OpaqueTypeClass::GetSetDescriptor => GETSET_DESCRIPTOR_NATIVE_FIELDS,
         OpaqueTypeClass::WrapperDescriptor => WRAPPER_DESCRIPTOR_NATIVE_FIELDS,
         OpaqueTypeClass::ClassMethodDescriptor => CLASSMETHOD_DESCRIPTOR_NATIVE_FIELDS,
+        OpaqueTypeClass::MethodWrapper => METHOD_WRAPPER_NATIVE_FIELDS,
+        OpaqueTypeClass::BuiltinFunctionOrMethod => BUILTIN_FUNCTION_OR_METHOD_NATIVE_FIELDS,
         OpaqueTypeClass::UnionType => pyrust_builtins::union_type::NATIVE_FIELDS,
-        _ => &[],
     }
 }
 
@@ -606,6 +678,43 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
                 attrs.insert(method.to_string(), Value::builtin_function(descriptor));
             }
         }
+        OpaqueTypeClass::MethodWrapper => {
+            for (method, descriptor) in [
+                ("__repr__", "method-wrapper.__repr__"),
+                ("__hash__", "method-wrapper.__hash__"),
+                ("__call__", "method-wrapper.__call__"),
+                ("__getattribute__", "method-wrapper.__getattribute__"),
+                ("__lt__", "method-wrapper.__lt__"),
+                ("__le__", "method-wrapper.__le__"),
+                ("__eq__", "method-wrapper.__eq__"),
+                ("__ne__", "method-wrapper.__ne__"),
+                ("__gt__", "method-wrapper.__gt__"),
+                ("__ge__", "method-wrapper.__ge__"),
+                ("__reduce__", "method-wrapper.__reduce__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
+        OpaqueTypeClass::BuiltinFunctionOrMethod => {
+            for (method, descriptor) in [
+                ("__repr__", "builtin_function_or_method.__repr__"),
+                ("__hash__", "builtin_function_or_method.__hash__"),
+                ("__call__", "builtin_function_or_method.__call__"),
+                (
+                    "__getattribute__",
+                    "builtin_function_or_method.__getattribute__",
+                ),
+                ("__lt__", "builtin_function_or_method.__lt__"),
+                ("__le__", "builtin_function_or_method.__le__"),
+                ("__eq__", "builtin_function_or_method.__eq__"),
+                ("__ne__", "builtin_function_or_method.__ne__"),
+                ("__gt__", "builtin_function_or_method.__gt__"),
+                ("__ge__", "builtin_function_or_method.__ge__"),
+                ("__reduce__", "builtin_function_or_method.__reduce__"),
+            ] {
+                attrs.insert(method.to_string(), Value::builtin_function(descriptor));
+            }
+        }
         OpaqueTypeClass::UnionType => {
             attrs.insert("__module__".to_string(), Value::string("types"));
             attrs.insert(
@@ -629,7 +738,6 @@ fn build_opaque_type_class(kind: OpaqueTypeClass) -> Rc<RefCell<PyClass>> {
                 attrs.insert(method.to_string(), Value::builtin_function(descriptor));
             }
         }
-        _ => {}
     }
     let name = kind.class_name();
     let mut class = PyClass::new(name, name, Some(Rc::clone(&object)), attrs);

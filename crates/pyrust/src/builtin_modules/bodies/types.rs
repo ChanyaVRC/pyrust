@@ -1371,7 +1371,17 @@ pub(crate) fn post_load_init(
     if let Some(value) = namespace
         && let ValueKind::PyClass(class) = value.kind()
     {
-        class.borrow_mut().error_name = Some("types.SimpleNamespace");
+        let dict_desc = pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain(
+            pyrust_builtins::native_field_descriptor::NativeFieldKind::Member,
+            pyrust_builtins::native_field_descriptor::NativeFieldDomain::SimpleNamespace,
+            "__dict__",
+            "types.SimpleNamespace",
+            class,
+            None,
+        );
+        let mut cls_mut = class.borrow_mut();
+        cls_mut.error_name = Some("types.SimpleNamespace");
+        cls_mut.attrs.insert("__dict__".to_string(), dict_desc);
     }
     let wrapper = module.borrow().get_attr_value(COROUTINE_WRAPPER_CLASS);
     if let Some(value) = wrapper
@@ -1383,18 +1393,5 @@ pub(crate) fn post_load_init(
         .borrow_mut()
         .attrs
         .shift_remove(COROUTINE_WRAPPER_CLASS);
-    // The `UnionType.__or__`-style slot bodies are registry-only entries
-    // bound through the `types.UnionType` class, not module attributes.
-    let dotted: Vec<String> = module
-        .borrow()
-        .attrs_snapshot()
-        .keys()
-        .filter(|name| name.contains('.'))
-        .cloned()
-        .collect();
-    let mut borrow = module.borrow_mut();
-    for name in dotted {
-        borrow.remove_attr(&name);
-    }
     Ok(())
 }
