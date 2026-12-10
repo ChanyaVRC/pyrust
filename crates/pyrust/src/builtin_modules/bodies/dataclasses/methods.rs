@@ -410,16 +410,68 @@ fn store_dict_keyed(
     }
 }
 
-/// `(class, class version, class epoch)`: as of that stamp, every regular
-/// field of a [`ClassSpec`] reads straight from the instance `__dict__` on
-/// instances of `class`.
-pub(super) type PlainStamp = (Weak<RefCell<crate::value::PyClass>>, u64, u64);
+/// Precomputed plain-read strategy for one field in [`ClassSpec::compare_fields`].
+enum EqFieldRead {
+    /// Plain instance `__dict__` lookup with an inline-entry index hint.
+    Dict(std::cell::Cell<u16>),
+    /// `member_descriptor.__get__` for a `__slots__` member owned by an ancestor.
+    Slot(pyrust_core::MemberSlotId),
+}
+
+/// Cached plain-read classification of a [`ClassSpec`] for instances whose
+/// exact class is `class`, valid while `version` and `epoch` match (#4063).
+pub(super) struct PlainStamp {
+    class: Weak<RefCell<crate::value::PyClass>>,
+    version: u64,
+    epoch: u64,
+    /// Every regular field in `spec.frozen_fields` reads straight from the
+    /// instance `__dict__` (the [`reads_plainly`] contract used by
+    /// `field_tuple`, `same_class`, and `hash_method`).
+    dict_plain: bool,
+    /// `class` has default `object.__getattribute__`, no custom `__class__`
+    /// override, is not a built-in exception subclass, has no canonical builtin
+    /// tag, and every field in `spec.compare_fields` reads plainly via
+    /// `eq_fields`.
+    eq_plain: bool,
+    /// Per-field read plan aligned 1:1 with `spec.compare_fields` when
+    /// `eq_plain` is true.
+    eq_fields: Vec<EqFieldRead>,
+}
+
+impl PlainStamp {
+    #[inline]
+    fn holds_for_ptr_version(
+        &self,
+        class_ptr: *const RefCell<crate::value::PyClass>,
+        version: u64,
+    ) -> bool {
+        self.class.as_ptr() == class_ptr
+            && pyrust_core::class_cache_stamp_matches(version, self.version, self.epoch)
+    }
+}
 
 struct Entry {
     function: Weak<UserFunction>,
     method: Method,
     spec: Rc<ClassSpec>,
 }
+
+/// ABA-safe class-stamp cache entry for resolving `Method::Eq` specs (#4063).
+///
+/// Holding `class` as a `Weak` keeps its `RcBox` allocation pinned for as long
+/// as the slot holds it, so a live `PyClass` pointer matching `class.as_ptr()`
+/// is guaranteed to be the exact same class allocation.  `version` and `epoch`
+/// invalidate on any class or MRO mutation (including `__bases__` writes) and
+/// refuse saturated stamps; `spec` is held weakly so cached entries never
+/// retain classes or field defaults past collection.
+struct EqSpecCacheEntry {
+    class: Weak<RefCell<crate::value::PyClass>>,
+    version: u64,
+    epoch: u64,
+    spec: Weak<ClassSpec>,
+}
+
+const EQ_SPEC_CACHE_SLOTS: usize = 8;
 
 // Per-interpreter state (`gil_local!`):
 // (a) Why: a generated method is a native function object shared by no
@@ -433,6 +485,48 @@ struct Entry {
 pyrust_core::gil_local! {
     static GENERATED: RefCell<HashMap<usize, Entry>> = RefCell::new(HashMap::new());
     static PRUNE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(64) };
+    static EQ_SPEC_CACHE: RefCell<[Option<EqSpecCacheEntry>; EQ_SPEC_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; EQ_SPEC_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn eq_spec_cache_slot(class_ptr: usize) -> usize {
+    ((class_ptr >> 5) ^ (class_ptr >> 12)) & (EQ_SPEC_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn cached_eq_spec(
+    class_ptr: *const RefCell<crate::value::PyClass>,
+    version: u64,
+) -> Option<Rc<ClassSpec>> {
+    let slot = eq_spec_cache_slot(class_ptr as usize);
+    EQ_SPEC_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache[slot].as_ref()?;
+        if entry.class.as_ptr() == class_ptr
+            && pyrust_core::class_cache_stamp_matches(version, entry.version, entry.epoch)
+        {
+            entry.spec.upgrade()
+        } else {
+            None
+        }
+    })
+}
+
+fn store_eq_spec_cache(class: &ClassRc, spec: &Rc<ClassSpec>) {
+    let version = class.borrow().mutation_version.get();
+    let Some((version, epoch)) = pyrust_core::class_cache_stamp(version) else {
+        return;
+    };
+    let slot = eq_spec_cache_slot(Rc::as_ptr(class) as usize);
+    EQ_SPEC_CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = Some(EqSpecCacheEntry {
+            class: Rc::downgrade(class),
+            version,
+            epoch,
+            spec: Rc::downgrade(spec),
+        });
+    });
 }
 
 fn register(function: &Rc<UserFunction>, method: Method, spec: &Rc<ClassSpec>) {
@@ -692,43 +786,108 @@ fn bind_plain(
     bind_method(function, sig, args)
 }
 
-/// Whether `this.<field>` on an instance of `class` is a plain read of the
-/// instance `__dict__` for every regular field of `spec`: no custom
-/// `__getattribute__`, no built-in exception slots, and no class attribute of
-/// a field's name other than an immutable scalar default (which cannot be a
-/// data descriptor).  The answer is cached on the spec against the class
-/// version and the global class epoch; it stands in for the attribute caches
-/// the bytecode of CPython's generated methods gets.
-fn reads_plainly(class: &ClassRc, spec: &ClassSpec) -> bool {
+#[inline]
+fn is_plain_scalar(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::None
+            | ValueKind::Bool(_)
+            | ValueKind::Int(_)
+            | ValueKind::BigInt(_)
+            | ValueKind::Float(_)
+            | ValueKind::Str(_)
+    )
+}
+
+/// Recompute and cache [`PlainStamp`] for `(class, spec)` when the cached
+/// stamp is missing or stale.  Returns `dict_plain`.
+#[cold]
+#[inline(never)]
+fn refresh_plain_stamp(class: &ClassRc, spec: &ClassSpec) -> bool {
     let version = class.borrow().mutation_version.get();
-    if let Some((cached, v, e)) = spec.plain_reads.borrow().as_ref()
-        && cached.as_ptr() == Rc::as_ptr(class)
-        && pyrust_core::class_cache_stamp_matches(version, *v, *e)
-    {
-        return true;
-    }
-    let scalar = |value: &Value| {
-        matches!(
-            value.kind(),
-            ValueKind::None
-                | ValueKind::Bool(_)
-                | ValueKind::Int(_)
-                | ValueKind::BigInt(_)
-                | ValueKind::Float(_)
-                | ValueKind::Str(_)
-        )
-    };
-    let plain = lookup_class_attr(class, "__getattribute__")
+    let base_plain = lookup_class_attr(class, "__getattribute__")
         .is_none_or(|value| !is_custom_getattribute(&value))
-        && !class_is_builtin_exception_subclass(class, "BaseException")
+        && lookup_class_attr(class, "__class__").is_none()
+        && !class_is_builtin_exception_subclass(class, "BaseException");
+    let dict_plain = base_plain
         && spec.frozen_fields.iter().all(|name| {
             !(name.starts_with("__") && name.ends_with("__"))
-                && lookup_class_attr(class, name).is_none_or(|value| scalar(&value))
+                && lookup_class_attr(class, name).is_none_or(|value| is_plain_scalar(&value))
         });
-    if plain && let Some((v, e)) = pyrust_core::class_cache_stamp(version) {
-        *spec.plain_reads.borrow_mut() = Some((Rc::downgrade(class), v, e));
+    let (eq_plain, eq_fields) = if base_plain && class.borrow().canonical_tag.is_none() {
+        let mut fields = Vec::with_capacity(spec.compare_fields.len());
+        let mut ok = true;
+        for (idx, name) in spec.compare_fields.iter().enumerate() {
+            if name.starts_with("__") && name.ends_with("__") {
+                ok = false;
+                break;
+            }
+            match lookup_class_attr(class, name) {
+                None => {
+                    fields.push(EqFieldRead::Dict(std::cell::Cell::new(
+                        u16::try_from(idx).unwrap_or(u16::MAX),
+                    )));
+                }
+                Some(attr) if is_plain_scalar(&attr) => {
+                    fields.push(EqFieldRead::Dict(std::cell::Cell::new(
+                        u16::try_from(idx).unwrap_or(u16::MAX),
+                    )));
+                }
+                Some(attr) => {
+                    if let Some(info) =
+                        pyrust_builtins::member_descriptor::as_member_descriptor_full(&attr)
+                        && info.owner.as_ref().is_some_and(|owner| {
+                            crate::interpreter::class_is_subclass_of(class, owner)
+                        })
+                    {
+                        fields.push(EqFieldRead::Slot(info.slot_id));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            (true, fields)
+        } else {
+            (false, Vec::new())
+        }
+    } else {
+        (false, Vec::new())
+    };
+    if let Some((v, e)) = pyrust_core::class_cache_stamp(version) {
+        *spec.plain_reads.borrow_mut() = Some(PlainStamp {
+            class: Rc::downgrade(class),
+            version: v,
+            epoch: e,
+            dict_plain,
+            eq_plain,
+            eq_fields,
+        });
+    } else {
+        *spec.plain_reads.borrow_mut() = None;
     }
-    plain
+    dict_plain
+}
+
+/// Whether `this.<field>` on an instance of `class` is a plain read of the
+/// instance `__dict__` for every regular field of `spec`: no custom
+/// `__getattribute__`, no custom `__class__` override, no built-in exception
+/// slots, and no class attribute of a field's name other than an immutable
+/// scalar default (which cannot be a data descriptor).  The answer is cached
+/// on the spec against the class version and the global class epoch; it stands
+/// in for the attribute caches the bytecode of CPython's generated methods
+/// gets.
+fn reads_plainly(class: &ClassRc, spec: &ClassSpec) -> bool {
+    let class_ptr = Rc::as_ptr(class);
+    let version = class.borrow().mutation_version.get();
+    if let Some(stamp) = spec.plain_reads.borrow().as_ref()
+        && stamp.holds_for_ptr_version(class_ptr, version)
+    {
+        return stamp.dict_plain;
+    }
+    refresh_plain_stamp(class, spec)
 }
 
 /// The instance behind `value` when its fields read plainly.
@@ -1264,6 +1423,295 @@ pub(super) fn repr_inner_method(
 // __eq__ and the ordering methods
 // ---------------------------------------------------------------------------
 
+/// Inline scalar/identity fast check matching `PyObject_RichCompareBool(a, b, Py_EQ)`.
+///
+/// Returns `Some(true)` for identical values (including shared NaNs and
+/// identical instances) or equal pure scalars, `Some(false)` for unequal pure
+/// scalars (including distinct NaNs), and `None` when Python equality dispatch
+/// may be required.
+#[inline(always)]
+fn try_eq_field_inline(a: &Value, b: &Value) -> Option<bool> {
+    if a.scalar_bits_equal(b) {
+        return Some(true);
+    }
+    if a.cannot_user_eq() {
+        if a == b {
+            return Some(true);
+        }
+        if b.cannot_user_eq() {
+            return Some(false);
+        }
+        return None;
+    }
+    if a.is_identical_to(b) {
+        return Some(true);
+    }
+    None
+}
+
+#[inline(always)]
+fn read_eq_field_ref<'a>(
+    attrs: &'a pyrust_core::InstanceAttrs,
+    name: &str,
+    read: &EqFieldRead,
+) -> Option<&'a Value> {
+    match read {
+        EqFieldRead::Dict(hint) => attrs.get_hinted(name, hint),
+        EqFieldRead::Slot(slot_id) => attrs.get_member_slot(*slot_id),
+    }
+}
+
+enum EqFastOutcome {
+    /// Decided purely on the borrow-only fast path (`bool` or `NotImplemented`).
+    Done(Value),
+    /// Both sides are plain instances of the same class; every remaining
+    /// compare field from the first non-scalar pair onward was snapshotted
+    /// in `(self.f_k, ...)` then `(other.f_k, ...)` order before dropping all
+    /// borrows.
+    CompareSnapshots(
+        smallvec::SmallVec<[Value; 8]>,
+        smallvec::SmallVec<[Value; 8]>,
+    ),
+    /// Same class already proven without side effects, but at least one field
+    /// was absent from inline/slot storage (e.g., deleted attribute, class
+    /// default, or dict-backed instance).
+    FallbackSameClass,
+    /// Non-plain class, cross-class `PyInstance`/`PyClass`/`BuiltinObject`,
+    /// or saturated class epoch.
+    FallbackFull,
+}
+
+/// Borrow-only plain probe and snapshot builder for generated `@dataclass.__eq__` (#4063).
+///
+/// All `RefCell` borrows on `self_inst`, `other`, and `spec.plain_reads` are
+/// released before this function returns, so downstream Python `__eq__` calls
+/// or fallback `get_attr` lookups never observe active borrows.
+fn eq_plain_probe(
+    self_inst: &Rc<RefCell<PyInstance>>,
+    other: &Value,
+    spec: &ClassSpec,
+    self_class_ptr: *const RefCell<crate::value::PyClass>,
+    self_version: u64,
+) -> EqFastOutcome {
+    let stamp_ref = spec.plain_reads.borrow();
+    let Some(stamp) = stamp_ref.as_ref() else {
+        return EqFastOutcome::FallbackFull;
+    };
+    if !stamp.holds_for_ptr_version(self_class_ptr, self_version) || !stamp.eq_plain {
+        return EqFastOutcome::FallbackFull;
+    }
+    let ValueKind::PyInstance(other_inst) = other.kind() else {
+        return if !matches!(
+            other.kind(),
+            ValueKind::PyClass(_) | ValueKind::BuiltinObject { .. }
+        ) {
+            EqFastOutcome::Done(Value::not_implemented())
+        } else {
+            EqFastOutcome::FallbackFull
+        };
+    };
+
+    let names = &spec.compare_fields;
+    let reads = &stamp.eq_fields;
+
+    // Fast path for `a == a` (same instance): still verify every field exists
+    // so deleted attributes raise `AttributeError` identically to CPython.
+    if Rc::ptr_eq(self_inst, other_inst) {
+        if names.is_empty() {
+            return EqFastOutcome::Done(Value::bool_(true));
+        }
+        let a_inst = self_inst.borrow();
+        for (name, read) in names.iter().zip(reads.iter()) {
+            if read_eq_field_ref(&a_inst.attrs, name, read).is_none() {
+                return EqFastOutcome::FallbackSameClass;
+            }
+        }
+        return EqFastOutcome::Done(Value::bool_(true));
+    }
+
+    let a_inst = self_inst.borrow();
+    let b_inst = other_inst.borrow();
+    if !Rc::ptr_eq(&a_inst.class, &b_inst.class) {
+        return EqFastOutcome::FallbackFull;
+    }
+    if names.is_empty() {
+        return EqFastOutcome::Done(Value::bool_(true));
+    }
+
+    // Borrow-only pass: verify EVERY field exists on both sides (preserving
+    // CPython's tuple-construction AttributeError semantics even when an
+    // earlier field is unequal) while resolving pure-scalar / identical pairs
+    // with zero Value clones.
+    let mut scalar_unequal = false;
+    let mut first_dispatch_idx: Option<usize> = None;
+    for (idx, (name, read)) in names.iter().zip(reads.iter()).enumerate() {
+        let Some(av) = read_eq_field_ref(&a_inst.attrs, name, read) else {
+            return EqFastOutcome::FallbackSameClass;
+        };
+        let Some(bv) = read_eq_field_ref(&b_inst.attrs, name, read) else {
+            return EqFastOutcome::FallbackSameClass;
+        };
+        if !scalar_unequal && first_dispatch_idx.is_none() {
+            match try_eq_field_inline(av, bv) {
+                Some(true) => {}
+                Some(false) => scalar_unequal = true,
+                None => first_dispatch_idx = Some(idx),
+            }
+        }
+    }
+
+    if scalar_unequal {
+        return EqFastOutcome::Done(Value::bool_(false));
+    }
+    let Some(start) = first_dispatch_idx else {
+        return EqFastOutcome::Done(Value::bool_(true));
+    };
+
+    // Snapshot all remaining fields of `self`, then all remaining fields of
+    // `other`, into stack-allocated `SmallVec<[Value; 8]>` buffers before
+    // dropping borrows and invoking any field `__eq__`.
+    let rem = names.len() - start;
+    let mut mine = smallvec::SmallVec::<[Value; 8]>::with_capacity(rem);
+    let mut theirs = smallvec::SmallVec::<[Value; 8]>::with_capacity(rem);
+    for (name, read) in names[start..].iter().zip(reads[start..].iter()) {
+        let Some(av) = read_eq_field_ref(&a_inst.attrs, name, read) else {
+            return EqFastOutcome::FallbackSameClass;
+        };
+        mine.push(av.clone());
+    }
+    for (name, read) in names[start..].iter().zip(reads[start..].iter()) {
+        let Some(bv) = read_eq_field_ref(&b_inst.attrs, name, read) else {
+            return EqFastOutcome::FallbackSameClass;
+        };
+        theirs.push(bv.clone());
+    }
+    EqFastOutcome::CompareSnapshots(mine, theirs)
+}
+
+#[cold]
+#[inline(never)]
+fn eq_fallback_same_class(
+    interp: &mut Interpreter,
+    this: &Value,
+    other: &Value,
+    spec: &ClassSpec,
+) -> Result<Value> {
+    let mine = field_tuple(interp, this, &spec.compare_fields, spec)?;
+    let theirs = field_tuple(interp, other, &spec.compare_fields, spec)?;
+    binary(interp, &mine, BinaryOp::Eq, &theirs)
+}
+
+#[cold]
+#[inline(never)]
+fn eq_fallback_full(
+    interp: &mut Interpreter,
+    this: &Value,
+    other: &Value,
+    spec: &ClassSpec,
+) -> Result<Value> {
+    if !same_class(interp, this, other, spec)? {
+        return Ok(Value::not_implemented());
+    }
+    eq_fallback_same_class(interp, this, other, spec)
+}
+
+fn eq_fast_instance(
+    interp: &mut Interpreter,
+    this: &Value,
+    self_inst: &Rc<RefCell<PyInstance>>,
+    other: &Value,
+    spec: &ClassSpec,
+    self_class_ptr: *const RefCell<crate::value::PyClass>,
+    self_version: u64,
+) -> Result<Value> {
+    let needs_refresh = !spec
+        .plain_reads
+        .borrow()
+        .as_ref()
+        .is_some_and(|stamp| stamp.holds_for_ptr_version(self_class_ptr, self_version));
+    if needs_refresh {
+        let class = Rc::clone(&self_inst.borrow().class);
+        refresh_plain_stamp(&class, spec);
+    }
+
+    match eq_plain_probe(self_inst, other, spec, self_class_ptr, self_version) {
+        EqFastOutcome::Done(value) => Ok(value),
+        EqFastOutcome::CompareSnapshots(mine, theirs) => {
+            interp.with_comparison_pair(this, other, |interp| {
+                for (a, b) in mine.iter().zip(theirs.iter()) {
+                    if let Some(equal) = try_eq_field_inline(a, b) {
+                        if !equal {
+                            return Ok(Value::bool_(false));
+                        }
+                        continue;
+                    }
+                    if !interp.values_richcompare_eq(a, b)? {
+                        return Ok(Value::bool_(false));
+                    }
+                }
+                Ok(Value::bool_(true))
+            })
+        }
+        EqFastOutcome::FallbackSameClass => eq_fallback_same_class(interp, this, other, spec),
+        EqFastOutcome::FallbackFull => eq_fallback_full(interp, this, other, spec),
+    }
+}
+
+/// Fast path for generated `@dataclass.__eq__` (#4063): 2-positional binder,
+/// ABA-safe class-stamp spec cache, single plain-read check, and tuple-free
+/// `SmallVec<[Value; 8]>` snapshot compare.
+fn eq_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    if args.len() == 2 && args[0].name.is_none() && args[1].name.is_none() {
+        let this = &args[0].value;
+        let other = &args[1].value;
+        if let ValueKind::PyInstance(self_inst) = this.kind() {
+            let (class_ptr, version, cached_spec) = {
+                let inst = self_inst.borrow();
+                let class_ptr = Rc::as_ptr(&inst.class);
+                let version = inst.class.borrow().mutation_version.get();
+                let cached = cached_eq_spec(class_ptr, version);
+                (class_ptr, version, cached)
+            };
+            let (class_ptr, version, spec) = match cached_spec {
+                Some(spec) => (class_ptr, version, spec),
+                None => {
+                    let (_, spec) = resolve(interp, this, Method::Eq)?;
+                    let (class, class_ptr, version) = {
+                        let inst = self_inst.borrow();
+                        let ptr = Rc::as_ptr(&inst.class);
+                        let ver = inst.class.borrow().mutation_version.get();
+                        (Rc::clone(&inst.class), ptr, ver)
+                    };
+                    store_eq_spec_cache(&class, &spec);
+                    (class_ptr, version, spec)
+                }
+            };
+            return eq_fast_instance(interp, this, self_inst, other, &spec, class_ptr, version);
+        }
+        let (_, spec) = resolve(interp, this, Method::Eq)?;
+        return eq_fallback_full(interp, this, other, &spec);
+    }
+
+    // Arity mismatch or keyword arguments: delegate to `bind_plain` so every
+    // error type and diagnostic wording matches the generic path verbatim.
+    let this = receiver(args);
+    let (function, spec) = resolve(interp, &this, Method::Eq)?;
+    let mut bound = bind_plain(&function, &["self", "other"], args)?;
+    let this = bound.or_none(0);
+    let other = bound.or_none(1);
+    if let ValueKind::PyInstance(self_inst) = this.kind() {
+        let (class_ptr, version) = {
+            let inst = self_inst.borrow();
+            (
+                Rc::as_ptr(&inst.class),
+                inst.class.borrow().mutation_version.get(),
+            )
+        };
+        return eq_fast_instance(interp, &this, self_inst, &other, &spec, class_ptr, version);
+    }
+    eq_fallback_full(interp, &this, &other, &spec)
+}
+
 /// `if other.__class__ is self.__class__: return self_tuple <op> other_tuple`
 /// / `return NotImplemented`.
 pub(super) fn compare_method(
@@ -1271,6 +1719,9 @@ pub(super) fn compare_method(
     args: &[ExpandedCallArg],
     method: Method,
 ) -> Result<Value> {
+    if method == Method::Eq {
+        return eq_method(interp, args);
+    }
     let this = receiver(args);
     let (function, spec) = resolve(interp, &this, method)?;
     let mut bound = bind_plain(&function, &["self", "other"], args)?;
