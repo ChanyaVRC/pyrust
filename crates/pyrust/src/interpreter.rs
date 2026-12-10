@@ -1138,6 +1138,9 @@ pub struct RuntimeConfig {
     pub bytes_warning: i64,
     pub quiet: i64,
     pub hash_randomization: i64,
+    /// Explicit `PYTHONHASHSEED` (`config->hash_seed`); `None` selects a fresh
+    /// random secret.  `Some(0)` disables randomization (all-zero secret).
+    pub hash_seed: Option<u32>,
     pub isolated: i64,
     pub dev_mode: bool,
     pub utf8_mode: i64,
@@ -1189,6 +1192,7 @@ impl Default for RuntimeConfig {
             bytes_warning: 0,
             quiet: 0,
             hash_randomization: 1,
+            hash_seed: None,
             isolated: 0,
             dev_mode: false,
             utf8_mode: 0,

@@ -430,16 +430,6 @@ fn py_hash_frozenset_items(items: &PySet) -> i64 {
     if result == -1 { 590923713 } else { result }
 }
 
-#[inline]
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(1099511628211u64);
-    }
-    h
-}
-
 /// Compute the CPython-compatible hash for a `PyKey`.
 ///
 /// This replicates the hash semantics that CPython applies at the C level for
@@ -448,8 +438,9 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 ///
 /// - `Int` / `Bool`: Mersenne-prime reduction (`v % (2^61-1)`), -1 mapped to -2.
 /// - `Float`: integer-valued floats hash identically to the corresponding `Int`.
-/// - `Str`: FNV-1a (matches pyrust's `hash_value` str arm; CPython uses SipHash
-///   with a random seed so str-element frozenset hashes differ from CPython).
+/// - `Str` / `Bytes`: CPython's per-process keyed SipHash-1-3 ([`py_hash_str`] /
+///   [`py_hash_bytes`], #4051), so they match `hash(value)` and, under a fixed
+///   `PYTHONHASHSEED`, CPython itself.
 /// - `None`: stable per-process value via [`py_hash_none`].
 /// - `Tuple`: CPython 3.12 xxHash-based tuplehash (Python 3.8+ algorithm):
 ///   `acc = PRIME5; for each item: acc = rotl31(acc + hash*PRIME2)*PRIME1; acc += n^(PRIME5^3527539)`.
@@ -462,7 +453,7 @@ pub fn py_hash_pykey(key: &PyKey) -> i64 {
         PyKey::Bool(b) => *b as i64,
         PyKey::BigInt(n) => pykey_hash_bigint(n),
         PyKey::Float(bits) => py_hash_float_bits(*bits),
-        PyKey::Str(s) => fnv1a_bytes(s.as_str().unwrap_or("").as_bytes()) as i64,
+        PyKey::Str(s) => py_hash_str(s.as_str().unwrap_or("")),
         PyKey::None => py_hash_none(),
         PyKey::Ellipsis => py_hash_ellipsis(),
         PyKey::NotImplemented => py_hash_not_implemented(),
@@ -494,12 +485,9 @@ pub fn py_hash_pykey(key: &PyKey) -> i64 {
             acc as i64
         }
         PyKey::FrozenSet(key) => key.py_hash(),
-        PyKey::Bytes(b) => {
-            // FNV-1a over the raw byte content — matches the hash_value Bytes
-            // arm in builtins.rs so that py_hash_pykey(key) == hash(value).
-            let result = fnv1a_bytes(b.as_ref()) as i64;
-            if result == -1 { -2 } else { result }
-        }
+        // Same keyed SipHash-1-3 as the `hash_value` Bytes arm, so that
+        // `py_hash_pykey(key) == hash(value)`.
+        PyKey::Bytes(b) => py_hash_bytes(b.as_ref()),
         // A real-valued complex must report the *float* hash: CPython's
         // `hash(1+0j) == hash(1.0) == hash(1)`.  Delegating (rather than
         // relying on `py_hash_complex(re, 0.0)` reducing to the same number)

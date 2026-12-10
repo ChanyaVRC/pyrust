@@ -2,7 +2,8 @@
 /// CPython's semantics:
 /// - numeric types use their integer value (so `hash(True) == hash(1)`
 ///   and `hash(1.0) == hash(1)`);
-/// - strings use an FNV-1a-style byte hash;
+/// - `str` / `bytes` use CPython's per-process keyed SipHash-1-3
+///   (`PYTHONHASHSEED`, #4051);
 /// - tuples use the CPython 3.12 xxHash-based formula (issue #892);
 /// - mutable containers (list / dict / set) raise `TypeError`.
 fn hash_value(value: &Value) -> Result<i64> {
@@ -18,25 +19,10 @@ fn hash_value(value: &Value) -> Result<i64> {
         // BigInt arrives only when the value doesn't fit in i64 (|n| > i64::MAX).
         ValueKind::BigInt(n) => Ok(bigint_hash(n)),
         ValueKind::Float(v) => Ok(py_hash_float(v)),
-        ValueKind::Str(s) => {
-            let mut h: u64 = 14695981039346656037u64;
-            for b in s.bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(1099511628211u64);
-            }
-            Ok(h as i64)
-        }
-        ValueKind::Bytes(rc) => {
-            // FNV-1a over the raw byte content, matching PyKey::Bytes hashing
-            // so that py_hash_pykey(v.to_key()) == hash(v) for bytes values.
-            let mut h: u64 = 14695981039346656037u64;
-            for b in rc.iter() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(1099511628211u64);
-            }
-            let result = h as i64;
-            Ok(if result == -1 { -2 } else { result })
-        }
+        ValueKind::Str(s) => Ok(pyrust_core::py_hash_str(s)),
+        // Same keyed SipHash-1-3 as PyKey::Bytes, so that
+        // py_hash_pykey(v.to_key()) == hash(v) for bytes values.
+        ValueKind::Bytes(rc) => Ok(pyrust_core::py_hash_bytes(rc)),
         ValueKind::None => Ok(pyrust_core::py_hash_none()),
         ValueKind::NotImplemented => Ok(pyrust_core::py_hash_not_implemented()),
         ValueKind::Ellipsis => Ok(pyrust_core::py_hash_ellipsis()),
@@ -362,13 +348,7 @@ pub(crate) fn hash_value_with_interp(
             // (so e.g. `hash(memoryview(bytearray(b'a')).toreadonly())` raises
             // `TypeError: unhashable type: 'bytearray'`).
             let _ = hash_value_with_interp(interp, &obj)?;
-            let mut h: u64 = 14695981039346656037u64;
-            for b in bytes.iter() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(1099511628211u64);
-            }
-            let result = h as i64;
-            Ok(if result == -1 { -2 } else { result })
+            Ok(pyrust_core::py_hash_bytes(&bytes))
         }
         ValueKind::Tuple(items) => {
             // Fast path: if no element at any depth requires the slow path

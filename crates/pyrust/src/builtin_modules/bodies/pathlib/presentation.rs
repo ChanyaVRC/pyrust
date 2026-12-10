@@ -12,7 +12,7 @@ use super::class_registry::{
 };
 use super::lexical::{expect_no_args, parse_path};
 
-/// FNV-1a hash of a string, matching `PyKey::Str`'s hash algorithm.
+/// FNV-1a hash of a string; process-independent, unlike the seeded SipHash\n/// that PyKey::Str uses (path hashes are not tied to PYTHONHASHSEED).
 fn fnv1a_hash(value: &str) -> i64 {
     let mut hash: u64 = 14695981039346656037;
     for byte in value.bytes() {
