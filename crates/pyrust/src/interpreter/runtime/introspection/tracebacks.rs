@@ -1260,7 +1260,11 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
 
 #[cfg(test)]
 mod parked_traceback_handle_tests {
-    use super::*;
+    use super::{
+        CatchFrameLocals, DEFERRED_TRACEBACK_OPS, DeferredTracebackState, Interpreter,
+        ParkedTracebackHandle, Rc, TracebackCatchCodeSnapshot, Value, VmFrameCache, VmFrameView,
+        borrow_deferred_traceback_state, borrow_deferred_traceback_state_mut,
+    };
 
     fn module_state(interp: &Interpreter, lineno: i64) -> DeferredTracebackState {
         DeferredTracebackState {
