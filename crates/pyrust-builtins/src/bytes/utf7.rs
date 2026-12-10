@@ -86,14 +86,43 @@ fn decode_utf7(bytes: &[u8], errors: &str) -> Result<Value> {
             i += 1;
             continue;
         }
-        // `+` begins a shifted section.  `+-` is a literal `+`.
-        if bytes.get(i + 1) == Some(&b'-') {
-            cps.push('+' as u32);
-            i += 2;
-            continue;
-        }
+        // `+` begins a shifted section.  `+-` is a literal `+`; bare `+` at EOF
+        // produces nothing; `+` followed by a non-base64, non-`-` byte is an
+        // ill-formed sequence (matches CPython's `unicode_decode_utf7`).
         let section_start = i;
         i += 1;
+        if i == bytes.len() {
+            break;
+        }
+        if bytes[i] == b'-' {
+            cps.push('+' as u32);
+            i += 1;
+            continue;
+        }
+        if utf7_base64_value(bytes[i]).is_none() {
+            let end = i + 1;
+            match errors {
+                "strict" => {
+                    return Err(PyError::new(pyrust_core::PyErrorKind::UnicodeDecodeError {
+                        encoding: "utf7".to_string(),
+                        object: bytes.to_vec(),
+                        start: section_start,
+                        end,
+                        reason: "ill-formed sequence".to_string(),
+                    }));
+                }
+                "ignore" => {}
+                "replace" => cps.push(0xFFFD),
+                other => {
+                    return Err(PyError::named(
+                        "LookupError",
+                        format!("unknown error handler name '{other}'"),
+                    ));
+                }
+            }
+            i = end;
+            continue;
+        }
         let mut b64: Vec<u8> = Vec::new();
         while i < bytes.len() && utf7_base64_value(bytes[i]).is_some() {
             b64.push(bytes[i]);
@@ -103,11 +132,10 @@ fn decode_utf7(bytes: &[u8], errors: &str) -> Result<Value> {
         // Combine UTF-16 units (surrogate pairs → scalar; lone surrogate kept).
         utf7_units_to_codepoints(&units, &mut cps);
         if let Some(reason) = err {
-            // CPython's error span includes a terminating '-' if present.
-            let end = if bytes.get(i) == Some(&b'-') {
-                i + 1
+            let (end, reason) = if i == bytes.len() {
+                (bytes.len(), "unterminated shift sequence")
             } else {
-                i
+                (i + 1, reason)
             };
             match errors {
                 "strict" => {
@@ -128,6 +156,8 @@ fn decode_utf7(bytes: &[u8], errors: &str) -> Result<Value> {
                     ));
                 }
             }
+            i = end;
+            continue;
         }
         // Consume a terminating `-` if present (explicit shift-out).
         if bytes.get(i) == Some(&b'-') {

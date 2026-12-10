@@ -186,6 +186,22 @@ pub fn is_unknown_encoding_error(err: &PyError, encoding: &str) -> bool {
     )
 }
 
+/// True when `err` is the built-in codec tables' `LookupError: unknown error
+/// handler name '<errors>'` — i.e. the error handler name is not handled by the
+/// interpreter-free fast path and the interpreter should retry through the
+/// `codecs` registry (`codecs.lookup_error(errors)`).
+pub fn is_unknown_error_handler_error(err: &PyError, errors: &str) -> bool {
+    matches!(
+        err.kind(),
+        pyrust_core::PyErrorKind::Named(cls, msg)
+            if cls.as_ref() == "LookupError"
+                && msg
+                    .strip_prefix("unknown error handler name '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    == Some(errors)
+    )
+}
+
 /// The `(encoding, errors)` pair of a `bytes.decode()` / `bytearray.decode()`
 /// call whose arguments `bytes_decode` already validated.  Used only on the
 /// cold registry-fallback path, so it does not re-validate.

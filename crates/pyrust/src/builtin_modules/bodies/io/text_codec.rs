@@ -223,9 +223,7 @@ impl TextDecoder {
                         // SAFETY: ASCII is valid UTF-8.
                         unsafe { String::from_utf8_unchecked(input.to_vec()) }
                     } else {
-                        decoded_text(&pyrust_builtins::bytes::decode_bytes(
-                            input, "ascii", errors,
-                        )?)
+                        decoded_text(&interp.decode_bytes_via_codecs(input, "ascii", errors)?)
                     }
                 }
                 _ => {
@@ -245,9 +243,9 @@ impl TextDecoder {
                     let body = &joined[..joined.len() - keep];
                     let text = match std::str::from_utf8(body) {
                         Ok(text) => text.to_string(),
-                        Err(_) => decoded_text(&pyrust_builtins::bytes::decode_bytes(
-                            body, "utf-8", errors,
-                        )?),
+                        Err(_) => {
+                            decoded_text(&interp.decode_bytes_via_codecs(body, "utf-8", errors)?)
+                        }
                     };
                     *pending = joined[joined.len() - keep..].to_vec();
                     text
@@ -470,7 +468,7 @@ impl TextEncoder {
                 "encode",
                 &[Value::string(name), errors.clone()],
             )?,
-            None => pyrust_builtins::string::encode_str_to_bytes(text, name, &errors_text)?,
+            None => interp.encode_str_via_codecs(text, name, &errors_text)?,
         };
         match encoded.kind() {
             ValueKind::Bytes(bytes) => Ok(bytes.as_slice().to_vec()),

@@ -13,7 +13,7 @@
 // know ever get here, so the common encodings keep their fast path.
 impl Interpreter {
     /// `source.encode(encoding, errors)`: the native table first, then the
-    /// codec registry for names it does not know.
+    /// codec registry for names or error handlers it does not know.
     pub(crate) fn encode_str_via_codecs(
         &mut self,
         source: &str,
@@ -21,7 +21,10 @@ impl Interpreter {
         errors: &str,
     ) -> Result<Value> {
         match pyrust_builtins::string::encode_str_to_bytes(source, encoding, errors) {
-            Err(e) if pyrust_builtins::bytes::is_unknown_encoding_error(&e, encoding) => {
+            Err(e)
+                if pyrust_builtins::bytes::is_unknown_encoding_error(&e, encoding)
+                    || pyrust_builtins::bytes::is_unknown_error_handler_error(&e, errors) =>
+            {
                 self.encode_text_via_registry(Value::string(source), encoding, errors)
             }
             other => other,
@@ -29,7 +32,7 @@ impl Interpreter {
     }
 
     /// `data.decode(encoding, errors)`: the native table first, then the
-    /// codec registry for names it does not know.
+    /// codec registry for names or error handlers it does not know.
     pub(crate) fn decode_bytes_via_codecs(
         &mut self,
         data: &[u8],
@@ -37,14 +40,17 @@ impl Interpreter {
         errors: &str,
     ) -> Result<Value> {
         match pyrust_builtins::bytes::decode_bytes(data, encoding, errors) {
-            Err(e) if pyrust_builtins::bytes::is_unknown_encoding_error(&e, encoding) => {
+            Err(e)
+                if pyrust_builtins::bytes::is_unknown_encoding_error(&e, encoding)
+                    || pyrust_builtins::bytes::is_unknown_error_handler_error(&e, errors) =>
+            {
                 self.decode_bytes_via_registry(data, encoding, errors)
             }
             other => other,
         }
     }
 
-    /// `str.encode()` for an encoding the native table rejected as unknown.
+    /// `str.encode()` for an encoding or error handler the native table rejected.
     pub(crate) fn str_encode_registry_fallback(
         &mut self,
         err: PyError,
@@ -56,19 +62,21 @@ impl Interpreter {
             Some(ValueKind::Str(s)) => s,
             Some(_) => return Err(err),
         };
-        if !pyrust_builtins::bytes::is_unknown_encoding_error(&err, encoding) {
-            return Err(err);
-        }
         let errors = match args.get(1).map(Value::kind) {
             None => "strict",
             Some(ValueKind::Str(s)) => s,
             Some(_) => return Err(err),
         };
+        if !pyrust_builtins::bytes::is_unknown_encoding_error(&err, encoding)
+            && !pyrust_builtins::bytes::is_unknown_error_handler_error(&err, errors)
+        {
+            return Err(err);
+        }
         self.encode_text_via_registry(receiver.clone(), encoding, errors)
     }
 
-    /// `bytes.decode()` / `bytearray.decode()` for an encoding the native
-    /// table rejected as unknown.  `data` is the receiver's byte content.
+    /// `bytes.decode()` / `bytearray.decode()` for an encoding or error handler
+    /// the native table rejected.  `data` is the receiver's byte content.
     pub(crate) fn bytes_decode_registry_fallback(
         &mut self,
         err: PyError,
@@ -77,7 +85,9 @@ impl Interpreter {
         kw: &PyDict,
     ) -> Result<Value> {
         let (encoding, errors) = pyrust_builtins::bytes::decode_call_codec_names(args, kw);
-        if !pyrust_builtins::bytes::is_unknown_encoding_error(&err, encoding) {
+        if !pyrust_builtins::bytes::is_unknown_encoding_error(&err, encoding)
+            && !pyrust_builtins::bytes::is_unknown_error_handler_error(&err, errors)
+        {
             return Err(err);
         }
         self.decode_bytes_via_registry(data, encoding, errors)
