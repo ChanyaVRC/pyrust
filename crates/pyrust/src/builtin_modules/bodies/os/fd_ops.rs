@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 #[cfg(not(windows))]
-use std::io::Read;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::error::{PyError, Result};
@@ -75,9 +77,171 @@ pub(super) const SEEK_END: i64 = 2;
 
 /// On Unix, entries are keyed by their real OS `RawFd` (`file.as_raw_fd()`) so
 /// `FD_TABLE` never collides with fds created by `open()` or stdio (0/1/2).
-/// On Windows, entries are allocated small integers starting at 3.
+/// On Windows, entries are allocated small integers starting at 3, plus any
+/// standard descriptor 0/1/2 redirected via `os.dup2`.
 static FD_TABLE: LazyLock<Mutex<HashMap<i64, std::fs::File>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Bitmask of standard descriptors (bit 0 = stdin, 1 = stdout, 2 = stderr)
+/// explicitly closed via `os.close` / `os.closerange` on Windows.
+#[cfg(windows)]
+static CLOSED_STD_FDS: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(windows)]
+fn std_handle_id(fd: i64) -> Option<windows_sys::Win32::System::Console::STD_HANDLE> {
+    use windows_sys::Win32::System::Console::{
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    match fd {
+        0 => Some(STD_INPUT_HANDLE),
+        1 => Some(STD_OUTPUT_HANDLE),
+        2 => Some(STD_ERROR_HANDLE),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_std_fd_closed(fd: i64) -> bool {
+    (0..=2).contains(&fd) && (CLOSED_STD_FDS.load(Ordering::Acquire) & (1_u8 << fd)) != 0
+}
+
+#[cfg(windows)]
+fn set_std_fd_closed(fd: i64, closed: bool) {
+    if (0..=2).contains(&fd) {
+        let mask = 1_u8 << fd;
+        if closed {
+            CLOSED_STD_FDS.fetch_or(mask, Ordering::Release);
+        } else {
+            CLOSED_STD_FDS.fetch_and(!mask, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn duplicate_win_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    inheritable: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut dup: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle;
+    // `handle` is an open Win32 handle; `dup` receives the duplicated handle.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(
+            proc,
+            handle,
+            proc,
+            &mut dup,
+            0,
+            i32::from(inheritable),
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `DuplicateHandle` succeeded and returned an owned handle in `dup`.
+    Ok(unsafe { std::fs::File::from_raw_handle(dup) })
+}
+
+#[cfg(windows)]
+fn read_win_handle(handle: windows_sys::Win32::Foundation::HANDLE, n: i64) -> Result<Value> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE, ERROR_NO_DATA, GetLastError,
+    };
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+    let to_read = (n as usize).min(u32::MAX as usize);
+    let mut buf = vec![0u8; to_read];
+    let mut bytes_read: u32 = 0;
+    // SAFETY: `handle` is open for the duration of this call and `buf` has length `to_read`.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            to_read as u32,
+            &mut bytes_read,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the error set by `ReadFile`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_BROKEN_PIPE {
+            return Ok(Value::bytes(Vec::new()));
+        }
+        if err == ERROR_NO_DATA {
+            return Err(PyError::new(crate::error::PyErrorKind::OsError {
+                class_name: "BlockingIOError",
+                errno: 11,
+                strerror: "Resource temporarily unavailable".to_string(),
+                filename: None,
+                filename2: None,
+                winerror: None,
+            }));
+        }
+        if err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE {
+            return Err(ebadf_py_error());
+        }
+        return Err(PyError::from_crt_io_error(
+            &std::io::Error::from_raw_os_error(err as i32),
+            None,
+        ));
+    }
+    buf.truncate(bytes_read as usize);
+    Ok(Value::bytes(buf))
+}
+
+#[cfg(windows)]
+fn write_win_handle(handle: windows_sys::Win32::Foundation::HANDLE, bytes: &[u8]) -> Result<Value> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, GetLastError, NO_ERROR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType, WriteFile};
+
+    if bytes.is_empty() {
+        // Validate handle before returning 0, matching UCRT `_write(fd, buf, 0)`.
+        // SAFETY: `GetFileType` safely probes whether `handle` is valid.
+        let file_type = unsafe { GetFileType(handle) };
+        if file_type == FILE_TYPE_UNKNOWN {
+            // SAFETY: reads error from the immediately preceding `GetFileType`.
+            let err = unsafe { GetLastError() };
+            if err != NO_ERROR {
+                return Err(ebadf_py_error());
+            }
+        }
+        return Ok(Value::int(0));
+    }
+
+    let to_write = bytes.len().min(u32::MAX as usize) as u32;
+    let mut written: u32 = 0;
+    // SAFETY: `handle` is open for the duration of this call and `bytes` has length >= `to_write`.
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            bytes.as_ptr(),
+            to_write,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the error set by `WriteFile`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE {
+            return Err(ebadf_py_error());
+        }
+        return Err(PyError::from_crt_io_error(
+            &std::io::Error::from_raw_os_error(err as i32),
+            None,
+        ));
+    }
+    Ok(Value::int(written as i64))
+}
 
 pub(crate) fn ebadf_error() -> std::io::Error {
     #[cfg(unix)]
@@ -126,7 +290,8 @@ pub(crate) fn register_fd(file: std::fs::File) -> i64 {
     }
 }
 
-/// Duplicate an open `std::fs::File` registered in the descriptor table.
+/// Duplicate an open `std::fs::File` registered in the descriptor table,
+/// opened by path, or referring to standard descriptors 0/1/2.
 pub(crate) fn clone_fd(fd: i64) -> std::io::Result<std::fs::File> {
     let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(file) = table.get(&fd) {
@@ -148,7 +313,20 @@ pub(crate) fn clone_fd(fd: i64) -> std::io::Result<std::fs::File> {
         // SAFETY: `dup_raw` is a fresh owned fd.
         Ok(unsafe { std::fs::File::from_raw_fd(dup_raw) })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if fd < 0 {
+            return Err(ebadf_error());
+        }
+        if let Some(res) = pyrust_builtins::file::try_clone_file_by_fd(fd) {
+            return res;
+        }
+        if let Some(raw_h) = lookup_borrowed_std_win_handle(fd) {
+            return duplicate_win_handle(raw_h as windows_sys::Win32::Foundation::HANDLE, false);
+        }
+        Err(ebadf_error())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(ebadf_error())
     }
@@ -156,29 +334,85 @@ pub(crate) fn clone_fd(fd: i64) -> std::io::Result<std::fs::File> {
 
 /// Remove and drop an fd from the descriptor table, returning `EBADF` if absent.
 pub(crate) fn close_fd_raw(fd: i64) -> std::io::Result<()> {
-    let file = {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle};
+
         let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-        table.remove(&fd)
-    };
-    if file.is_some() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        if fd < 0 || fd > i32::MAX as i64 {
-            return Err(ebadf_error());
+        if let Some(file) = table.remove(&fd) {
+            if let Some(std_id) = std_handle_id(fd) {
+                set_std_fd_closed(fd, true);
+                // Reset the process standard handle before closing `file` so
+                // `GetStdHandle` never returns a dangling handle.
+                // SAFETY: `std_id` is a valid STD_*_HANDLE constant.
+                unsafe { SetStdHandle(std_id, INVALID_HANDLE_VALUE) };
+            }
+            drop(table);
+            drop(file);
+            return Ok(());
         }
-        // SAFETY: closing a raw OS fd not in FD_TABLE; returns -1/EBADF if invalid.
-        let rc = unsafe { libc::close(fd as libc::c_int) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+        if let Some(std_id) = std_handle_id(fd) {
+            if is_std_fd_closed(fd) {
+                return Err(ebadf_error());
+            }
+            // SAFETY: `std_id` is a valid STD_*_HANDLE constant.
+            let h = unsafe { GetStdHandle(std_id) };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return Err(ebadf_error());
+            }
+            // Avoid closing an original process handle that another open std fd
+            // still aliases (e.g. `2>&1` sharing one pipe/console handle).
+            let aliased = (0_i64..=2).filter(|&other| other != fd).any(|other| {
+                if let Some(f) = table.get(&other) {
+                    std::ptr::eq(f.as_raw_handle(), h)
+                } else if !is_std_fd_closed(other) {
+                    let other_id = std_handle_id(other).unwrap();
+                    // SAFETY: `other_id` is a valid STD_*_HANDLE constant.
+                    unsafe { GetStdHandle(other_id) == h }
+                } else {
+                    false
+                }
+            });
+            set_std_fd_closed(fd, true);
+            // SAFETY: `std_id` is a valid STD_*_HANDLE constant.
+            unsafe { SetStdHandle(std_id, INVALID_HANDLE_VALUE) };
+            drop(table);
+            if !aliased {
+                // SAFETY: `h` is a non-null, non-aliased handle removed from std handles.
+                unsafe { CloseHandle(h) };
+            }
+            return Ok(());
         }
-    }
-    #[cfg(not(unix))]
-    {
         Err(ebadf_error())
+    }
+    #[cfg(not(windows))]
+    {
+        let file = {
+            let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            table.remove(&fd)
+        };
+        if file.is_some() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            if fd < 0 || fd > i32::MAX as i64 {
+                return Err(ebadf_error());
+            }
+            // SAFETY: closing a raw OS fd not in FD_TABLE; returns -1/EBADF if invalid.
+            let rc = unsafe { libc::close(fd as libc::c_int) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(ebadf_error())
+        }
     }
 }
 
@@ -229,28 +463,18 @@ pub(crate) fn metadata_for_fd(fd: i64) -> std::io::Result<std::fs::Metadata> {
 
 /// Return an `os.stat_result` for an open fd (with real Windows `st_ino`/`st_dev`).
 pub(crate) fn fstat_fd_result(fd: i64) -> Result<Value> {
-    {
-        let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = table.get(&fd) {
-            let meta = file
-                .metadata()
-                .map_err(|e| PyError::from_io_error(&e, None))?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::AsRawHandle;
-                return Ok(super::result_types::make_stat_result_for_win_handle(
-                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
-                    &meta,
-                ));
-            }
-            #[cfg(not(windows))]
-            {
-                return Ok(make_stat_result(&meta));
-            }
-        }
-    }
     #[cfg(windows)]
     {
+        {
+            let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(file) = table.get(&fd) {
+                use std::os::windows::io::AsRawHandle;
+                return super::result_types::stat_result_from_borrowed_win_handle(
+                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                )
+                .map_err(|e| PyError::from_io_error(&e, None));
+            }
+        }
         if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
             return super::result_types::stat_result_from_borrowed_win_handle(
                 raw_h as windows_sys::Win32::Foundation::HANDLE,
@@ -261,6 +485,15 @@ pub(crate) fn fstat_fd_result(fd: i64) -> Result<Value> {
     }
     #[cfg(not(windows))]
     {
+        {
+            let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(file) = table.get(&fd) {
+                let meta = file
+                    .metadata()
+                    .map_err(|e| PyError::from_io_error(&e, None))?;
+                return Ok(make_stat_result(&meta));
+            }
+        }
         let meta = metadata_for_fd(fd).map_err(|e| PyError::from_io_error(&e, None))?;
         Ok(make_stat_result(&meta))
     }
@@ -289,20 +522,14 @@ pub(crate) fn lookup_win_handle(fd: i64) -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn lookup_borrowed_win_handle(fd: i64) -> Option<isize> {
+fn lookup_borrowed_std_win_handle(fd: i64) -> Option<isize> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    if let Some(h) = pyrust_builtins::file::lookup_open_file_raw_handle(fd) {
-        return Some(h);
+    use windows_sys::Win32::System::Console::GetStdHandle;
+
+    let std_id = std_handle_id(fd)?;
+    if is_std_fd_closed(fd) {
+        return None;
     }
-    let std_id = match fd {
-        0 => STD_INPUT_HANDLE,
-        1 => STD_OUTPUT_HANDLE,
-        2 => STD_ERROR_HANDLE,
-        _ => return None,
-    };
     // SAFETY: `GetStdHandle` returns either a standard handle, NULL, or INVALID_HANDLE_VALUE.
     let h = unsafe { GetStdHandle(std_id) };
     if h.is_null() || h == INVALID_HANDLE_VALUE {
@@ -310,6 +537,14 @@ fn lookup_borrowed_win_handle(fd: i64) -> Option<isize> {
     } else {
         Some(h as isize)
     }
+}
+
+#[cfg(windows)]
+fn lookup_borrowed_win_handle(fd: i64) -> Option<isize> {
+    if let Some(h) = pyrust_builtins::file::lookup_open_file_raw_handle(fd) {
+        return Some(h);
+    }
+    lookup_borrowed_std_win_handle(fd)
 }
 
 // ── Platform inheritable / blocking helpers ──────────────────────────────────
@@ -531,56 +766,25 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
     if n < 0 {
         return Err(PyError::named("OSError", "Invalid argument".to_string()));
     }
-    let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(file) = table.get_mut(&fd) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::{
-                ERROR_BROKEN_PIPE, ERROR_NO_DATA, GetLastError, HANDLE,
-            };
-            use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
 
-            let to_read = (n as usize).min(u32::MAX as usize);
-            let mut buf = vec![0u8; to_read];
-            let mut bytes_read: u32 = 0;
-            let handle = file.as_raw_handle() as HANDLE;
-            // SAFETY: `handle` is held alive by `FD_TABLE` and `buf` has length `to_read`.
-            let ok = unsafe {
-                ReadFile(
-                    handle,
-                    buf.as_mut_ptr(),
-                    to_read as u32,
-                    &mut bytes_read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                // SAFETY: `GetLastError` reads the error set by `ReadFile`.
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE {
-                    return Ok(Value::bytes(Vec::new()));
-                }
-                if err == ERROR_NO_DATA {
-                    return Err(PyError::new(crate::error::PyErrorKind::OsError {
-                        class_name: "BlockingIOError",
-                        errno: 11,
-                        strerror: "Resource temporarily unavailable".to_string(),
-                        filename: None,
-                        filename2: None,
-                        winerror: None,
-                    }));
-                }
-                return Err(PyError::from_io_error(
-                    &std::io::Error::from_raw_os_error(err as i32),
-                    None,
-                ));
-            }
-            buf.truncate(bytes_read as usize);
-            return Ok(Value::bytes(buf));
+        let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = table.get(&fd) {
+            return read_win_handle(file.as_raw_handle() as HANDLE, n);
         }
-        #[cfg(not(windows))]
-        {
+        drop(table);
+        if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
+            return read_win_handle(raw_h as HANDLE, n);
+        }
+        Err(ebadf_py_error())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = table.get_mut(&fd) {
             let mut buf = vec![0u8; n as usize];
             let count = file
                 .read(&mut buf)
@@ -588,59 +792,77 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
             buf.truncate(count);
             return Ok(Value::bytes(buf));
         }
-    }
-    drop(table);
-    #[cfg(unix)]
-    {
-        if fd < 0 || fd > i32::MAX as i64 {
-            return Err(PyError::from_io_error(&ebadf_error(), None));
+        drop(table);
+        #[cfg(unix)]
+        {
+            if fd < 0 || fd > i32::MAX as i64 {
+                return Err(PyError::from_io_error(&ebadf_error(), None));
+            }
+            let mut buf = vec![0u8; n as usize];
+            // SAFETY: `buf` is valid for `n` bytes.
+            let rc = unsafe { libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len()) };
+            if rc < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+            buf.truncate(rc as usize);
+            Ok(Value::bytes(buf))
         }
-        let mut buf = vec![0u8; n as usize];
-        // SAFETY: `buf` is valid for `n` bytes.
-        let rc = unsafe { libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len()) };
-        if rc < 0 {
-            return Err(PyError::from_io_error(
-                &std::io::Error::last_os_error(),
-                None,
-            ));
+        #[cfg(not(unix))]
+        {
+            Err(ebadf_py_error())
         }
-        buf.truncate(rc as usize);
-        Ok(Value::bytes(buf))
-    }
-    #[cfg(not(unix))]
-    {
-        Err(ebadf_py_error())
     }
 }
 
 pub(super) fn write_fd(fd: i64, data: PyBytesLike<'_>) -> Result<Value> {
     let bytes = data.as_bytes();
-    let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(file) = table.get_mut(&fd) {
-        let written = file
-            .write(bytes)
-            .map_err(|e| PyError::from_io_error(&e, None))?;
-        return Ok(Value::int(written as i64));
-    }
-    drop(table);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        if fd < 0 || fd > i32::MAX as i64 {
-            return Err(PyError::from_io_error(&ebadf_error(), None));
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+
+        let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = table.get(&fd) {
+            return write_win_handle(file.as_raw_handle() as HANDLE, bytes);
         }
-        // SAFETY: `bytes` is valid for `bytes.len()` bytes.
-        let rc = unsafe { libc::write(fd as libc::c_int, bytes.as_ptr().cast(), bytes.len()) };
-        if rc < 0 {
-            return Err(PyError::from_io_error(
-                &std::io::Error::last_os_error(),
-                None,
-            ));
+        drop(table);
+        if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
+            return write_win_handle(raw_h as HANDLE, bytes);
         }
-        Ok(Value::int(rc as i64))
-    }
-    #[cfg(not(unix))]
-    {
         Err(ebadf_py_error())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = table.get_mut(&fd) {
+            let written = file
+                .write(bytes)
+                .map_err(|e| PyError::from_io_error(&e, None))?;
+            return Ok(Value::int(written as i64));
+        }
+        drop(table);
+        #[cfg(unix)]
+        {
+            if fd < 0 || fd > i32::MAX as i64 {
+                return Err(PyError::from_io_error(&ebadf_error(), None));
+            }
+            // SAFETY: `bytes` is valid for `bytes.len()` bytes.
+            let rc = unsafe { libc::write(fd as libc::c_int, bytes.as_ptr().cast(), bytes.len()) };
+            if rc < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+            Ok(Value::int(rc as i64))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(ebadf_py_error())
+        }
     }
 }
 
@@ -668,27 +890,76 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
         return Err(ebadf_py_error());
     }
     if fd == fd2 {
-        // Verify fd is valid, then update its inheritable flag.
+        #[cfg(target_os = "linux")]
+        if !inheritable {
+            // CPython 3.12 uses `dup3(fd, fd2, O_CLOEXEC)` on Linux when
+            // `inheritable=False`, which fails with `EINVAL` when `fd == fd2`.
+            if fd > i32::MAX as i64 {
+                return Err(ebadf_py_error());
+            }
+            // SAFETY: `dup3` with `fd == fd2` safely returns -1 with EINVAL.
+            let rc = unsafe { libc::dup3(fd as libc::c_int, fd2 as libc::c_int, libc::O_CLOEXEC) };
+            if rc < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+            return Ok(Value::int(rc as i64));
+        }
+        // Verify fd is valid; per PEP 446, only `inheritable=False` updates it.
         let _ = get_inheritable(fd)?;
-        set_inheritable(fd, inheritable)?;
+        if !inheritable {
+            set_inheritable(fd, false)?;
+        }
         return Ok(Value::int(fd2));
     }
     #[cfg(unix)]
     {
-        use std::os::unix::io::FromRawFd;
-        // Drop any tracked File at fd2 first so Rust doesn't double-close later.
-        {
-            let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-            table.remove(&fd2);
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+        if fd > i32::MAX as i64 || fd2 > i32::MAX as i64 {
+            return Err(ebadf_py_error());
         }
-        // SAFETY: `dup2` duplicates `fd` onto `fd2`, atomically closing old `fd2`.
-        let res = unsafe { libc::dup2(fd as libc::c_int, fd2 as libc::c_int) };
-        if res < 0 {
+        // Validate `fd` before modifying `FD_TABLE` so an invalid source never
+        // disturbs `fd2`.
+        // SAFETY: `fcntl(F_GETFD)` safely checks whether `fd` is open.
+        if unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFD) } < 0 {
             return Err(PyError::from_io_error(
                 &std::io::Error::last_os_error(),
                 None,
             ));
         }
+        // Detach any tracked `File` at `fd2` without closing it yet; `dup2`/`dup3`
+        // closes old `fd2` atomically, and on error we put it back.
+        let old_file = {
+            let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            table.remove(&fd2)
+        };
+        #[cfg(target_os = "linux")]
+        let res = if !inheritable {
+            // SAFETY: `dup3` atomically duplicates `fd` onto `fd2` with `O_CLOEXEC`.
+            unsafe { libc::dup3(fd as libc::c_int, fd2 as libc::c_int, libc::O_CLOEXEC) }
+        } else {
+            // SAFETY: `dup2` duplicates `fd` onto `fd2`, atomically closing old `fd2`.
+            unsafe { libc::dup2(fd as libc::c_int, fd2 as libc::c_int) }
+        };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `dup2` duplicates `fd` onto `fd2`, atomically closing old `fd2`.
+        let res = unsafe { libc::dup2(fd as libc::c_int, fd2 as libc::c_int) };
+        if res < 0 {
+            let err = std::io::Error::last_os_error();
+            if let Some(old) = old_file {
+                let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+                table.insert(fd2, old);
+            }
+            return Err(PyError::from_io_error(&err, None));
+        }
+        if let Some(old) = old_file {
+            // The kernel already closed the old descriptor at `fd2`; do not let
+            // `Drop` close the newly installed descriptor.
+            let _ = old.into_raw_fd();
+        }
+        #[cfg(not(target_os = "linux"))]
         set_fd_inheritable_raw(res, inheritable).map_err(|e| PyError::from_io_error(&e, None))?;
         if res >= 3 {
             // SAFETY: `res` is a newly created descriptor at `fd2`.
@@ -698,17 +969,34 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
         }
         Ok(Value::int(res as i64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Console::SetStdHandle;
+
+        let cloned = clone_fd(fd).map_err(|e| PyError::from_crt_io_error(&e, None))?;
+        let new_handle = cloned.as_raw_handle() as HANDLE;
+        let _ = set_handle_inheritable_raw(new_handle, inheritable);
+        let old_file = {
+            let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(std_id) = std_handle_id(fd2) {
+                // Update the process standard handle BEFORE dropping any prior
+                // `FD_TABLE` entry so `GetStdHandle` / `std::io::stdout()`
+                // immediately routes to the redirected handle and never dangles.
+                // SAFETY: `std_id` is a valid STD_*_HANDLE constant and
+                // `new_handle` stays alive inside `FD_TABLE`.
+                unsafe { SetStdHandle(std_id, new_handle) };
+                set_std_fd_closed(fd2, false);
+            }
+            table.insert(fd2, cloned)
+        };
+        drop(old_file);
+        Ok(Value::int(fd2))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let cloned = clone_fd(fd).map_err(|e| PyError::from_crt_io_error(&e, None))?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            let _ = set_handle_inheritable_raw(
-                cloned.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
-                inheritable,
-            );
-        }
         let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         table.insert(fd2, cloned);
         Ok(Value::int(fd2))
@@ -754,7 +1042,7 @@ pub(super) fn lseek(fd: i64, pos: i64, whence: i64) -> Result<Value> {
     if let Some(file) = table.get_mut(&fd) {
         let new_pos = file
             .seek(seek_from)
-            .map_err(|e| PyError::from_io_error(&e, None))?;
+            .map_err(|e| PyError::from_crt_io_error(&e, None))?;
         return Ok(Value::int(new_pos as i64));
     }
     drop(table);
@@ -774,7 +1062,23 @@ pub(super) fn lseek(fd: i64, pos: i64, whence: i64) -> Result<Value> {
         }
         Ok(Value::int(rc as i64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
+            use std::mem::ManuallyDrop;
+            use std::os::windows::io::FromRawHandle;
+            // SAFETY: `ManuallyDrop` ensures we never close the borrowed handle.
+            let mut borrowed = ManuallyDrop::new(unsafe {
+                std::fs::File::from_raw_handle(raw_h as *mut std::ffi::c_void)
+            });
+            let new_pos = borrowed
+                .seek(seek_from)
+                .map_err(|e| PyError::from_crt_io_error(&e, None))?;
+            return Ok(Value::int(new_pos as i64));
+        }
+        Err(ebadf_py_error())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(ebadf_py_error())
     }
@@ -789,7 +1093,7 @@ pub(super) fn fsync(fd: i64) -> Result<Value> {
         let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = table.get(&fd) {
             file.sync_all()
-                .map_err(|e| PyError::from_io_error(&e, None))?;
+                .map_err(|e| PyError::from_crt_io_error(&e, None))?;
             return Ok(Value::none());
         }
     }
@@ -807,7 +1111,23 @@ pub(super) fn fsync(fd: i64) -> Result<Value> {
         }
         Ok(Value::none())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
+            use std::mem::ManuallyDrop;
+            use std::os::windows::io::FromRawHandle;
+            // SAFETY: `ManuallyDrop` ensures we never close the borrowed handle.
+            let borrowed = ManuallyDrop::new(unsafe {
+                std::fs::File::from_raw_handle(raw_h as *mut std::ffi::c_void)
+            });
+            borrowed
+                .sync_all()
+                .map_err(|e| PyError::from_crt_io_error(&e, None))?;
+            return Ok(Value::none());
+        }
+        Err(ebadf_py_error())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(ebadf_py_error())
     }
@@ -821,7 +1141,7 @@ pub(super) fn ftruncate(fd: i64, length: i64) -> Result<Value> {
         let table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = table.get(&fd) {
             file.set_len(length as u64)
-                .map_err(|e| PyError::from_io_error(&e, None))?;
+                .map_err(|e| PyError::from_crt_io_error(&e, None))?;
             return Ok(Value::none());
         }
     }
@@ -839,7 +1159,23 @@ pub(super) fn ftruncate(fd: i64, length: i64) -> Result<Value> {
         }
         Ok(Value::none())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(raw_h) = lookup_borrowed_win_handle(fd) {
+            use std::mem::ManuallyDrop;
+            use std::os::windows::io::FromRawHandle;
+            // SAFETY: `ManuallyDrop` ensures we never close the borrowed handle.
+            let borrowed = ManuallyDrop::new(unsafe {
+                std::fs::File::from_raw_handle(raw_h as *mut std::ffi::c_void)
+            });
+            borrowed
+                .set_len(length as u64)
+                .map_err(|e| PyError::from_crt_io_error(&e, None))?;
+            return Ok(Value::none());
+        }
+        Err(ebadf_py_error())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(ebadf_py_error())
     }
@@ -945,6 +1281,18 @@ pub(super) fn closerange(fd_low: i64, fd_high: i64) -> Result<Value> {
             .copied()
             .filter(|&k| k >= fd_low && k < fd_high)
             .collect();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Console::SetStdHandle;
+            for &k in &keys {
+                if let Some(std_id) = std_handle_id(k) {
+                    set_std_fd_closed(k, true);
+                    // SAFETY: `std_id` is a valid STD_*_HANDLE constant.
+                    unsafe { SetStdHandle(std_id, INVALID_HANDLE_VALUE) };
+                }
+            }
+        }
         keys.into_iter().filter_map(|k| table.remove(&k)).collect()
     };
     drop(to_drop);
@@ -953,12 +1301,12 @@ pub(super) fn closerange(fd_low: i64, fd_high: i64) -> Result<Value> {
 
 pub(super) fn get_inheritable(fd: i64) -> Result<Value> {
     if fd < 0 {
-        return Err(PyError::from_io_error(&ebadf_error(), None));
+        return Err(ebadf_py_error());
     }
     #[cfg(unix)]
     {
         if fd > i32::MAX as i64 {
-            return Err(PyError::from_io_error(&ebadf_error(), None));
+            return Err(ebadf_py_error());
         }
         let inheritable = get_fd_inheritable_raw(fd as libc::c_int)
             .map_err(|e| PyError::from_io_error(&e, None))?;
@@ -976,28 +1324,28 @@ pub(super) fn get_inheritable(fd: i64) -> Result<Value> {
                 drop(table);
                 match lookup_borrowed_win_handle(fd) {
                     Some(h) => h as HANDLE,
-                    None => return Err(PyError::from_io_error(&ebadf_error(), None)),
+                    None => return Err(ebadf_py_error()),
                 }
             }
         };
         let inheritable =
-            get_handle_inheritable_raw(handle).map_err(|e| PyError::from_io_error(&e, None))?;
+            get_handle_inheritable_raw(handle).map_err(|e| PyError::from_crt_io_error(&e, None))?;
         Ok(Value::bool_(inheritable))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
 pub(super) fn set_inheritable(fd: i64, inheritable: bool) -> Result<Value> {
     if fd < 0 {
-        return Err(PyError::from_io_error(&ebadf_error(), None));
+        return Err(ebadf_py_error());
     }
     #[cfg(unix)]
     {
         if fd > i32::MAX as i64 {
-            return Err(PyError::from_io_error(&ebadf_error(), None));
+            return Err(ebadf_py_error());
         }
         set_fd_inheritable_raw(fd as libc::c_int, inheritable)
             .map_err(|e| PyError::from_io_error(&e, None))?;
@@ -1015,18 +1363,18 @@ pub(super) fn set_inheritable(fd: i64, inheritable: bool) -> Result<Value> {
                 drop(table);
                 match lookup_borrowed_win_handle(fd) {
                     Some(h) => h as HANDLE,
-                    None => return Err(PyError::from_io_error(&ebadf_error(), None)),
+                    None => return Err(ebadf_py_error()),
                 }
             }
         };
         set_handle_inheritable_raw(handle, inheritable)
-            .map_err(|e| PyError::from_io_error(&e, None))?;
+            .map_err(|e| PyError::from_crt_io_error(&e, None))?;
         Ok(Value::none())
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = inheritable;
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 

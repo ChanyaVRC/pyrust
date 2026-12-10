@@ -767,25 +767,76 @@ pub(super) fn make_stat_result_for_path(
 }
 
 #[cfg(windows)]
-pub(super) fn make_stat_result_for_win_handle(
-    raw_handle: windows_sys::Win32::Foundation::HANDLE,
-    metadata: &std::fs::Metadata,
-) -> Value {
-    let ids = win_handle_file_ids(raw_handle);
-    build_stat_result_with_ids(metadata, ids)
+fn make_win_device_stat_result(mode: i64) -> Value {
+    STAT_RESULT_CLASS.with(|class| {
+        let visible = vec![
+            Value::int(mode),
+            Value::int(0),
+            Value::int(0),
+            Value::int(0),
+            Value::int(0),
+            Value::int(0),
+            Value::int(0),
+            Value::float(0.0),
+            Value::float(0.0),
+            Value::float(0.0),
+        ];
+        make_result_instance(
+            Rc::clone(class),
+            visible.clone(),
+            [
+                ("st_mode", visible[0].clone()),
+                ("st_ino", visible[1].clone()),
+                ("st_dev", visible[2].clone()),
+                ("st_nlink", visible[3].clone()),
+                ("st_uid", visible[4].clone()),
+                ("st_gid", visible[5].clone()),
+                ("st_size", visible[6].clone()),
+                ("st_atime", visible[7].clone()),
+                ("st_mtime", visible[8].clone()),
+                ("st_ctime", visible[9].clone()),
+                ("st_atime_ns", Value::int(0)),
+                ("st_mtime_ns", Value::int(0)),
+                ("st_ctime_ns", Value::int(0)),
+                ("st_birthtime", Value::float(0.0)),
+                ("st_birthtime_ns", Value::int(0)),
+                ("st_file_attributes", Value::int(0)),
+                ("st_reparse_tag", Value::int(0)),
+            ],
+        )
+    })
 }
 
-/// Build an `os.stat_result` directly from a Windows `HANDLE` via
-/// `GetFileInformationByHandle` (used when we have a borrowed handle from
-/// `open(path).fileno()` or stdio).
+/// Build an `os.stat_result` directly from a Windows `HANDLE` via `GetFileType`
+/// and `GetFileInformationByHandle` (supports disk files, pipes, and console /
+/// character devices, matching CPython 3.12's `_Py_fstat_noraise`).
 #[cfg(windows)]
 pub(super) fn stat_result_from_borrowed_win_handle(
     raw_handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> std::io::Result<Value> {
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_CHAR, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
+        GetFileInformationByHandle, GetFileType,
     };
+
+    // SAFETY: `raw_handle` is a live Win32 handle.
+    let file_type = unsafe { GetFileType(raw_handle) };
+    match file_type {
+        FILE_TYPE_PIPE => return Ok(make_win_device_stat_result(0o010000)),
+        FILE_TYPE_CHAR => return Ok(make_win_device_stat_result(0o020000)),
+        FILE_TYPE_UNKNOWN => {
+            // SAFETY: reads error set by the immediately preceding `GetFileType`.
+            let err = unsafe { GetLastError() };
+            if err != NO_ERROR {
+                return Err(std::io::Error::from_raw_os_error(err as i32));
+            }
+            return Ok(make_win_device_stat_result(0));
+        }
+        _ => {}
+    }
+
     fn filetime_to_unix(ft: windows_sys::Win32::Foundation::FILETIME) -> (f64, i64) {
         const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
         let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
