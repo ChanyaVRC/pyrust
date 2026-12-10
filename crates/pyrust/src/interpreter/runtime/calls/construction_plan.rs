@@ -152,7 +152,7 @@ fn resolve_construction_plan_cached(class: &Rc<RefCell<PyClass>>) -> Option<Cons
 /// - for an ordinary class: `__new__` resolves to `object.__new__` and its
 ///   slot was never wrapped (#1143 / #2335), and `__init__` resolves to
 ///   `object.__init__`, to an ordinary Python function, or to a native
-///   function with a [`NativeInitPlan`] (#3566),
+///   function with a [`NativeInitPlan`] (#3566, #4082),
 /// - for a class with a native `__new__` ([`PlainClassShape::NativeNew`],
 ///   issue #4059): that `__new__` is a registered built-in other than
 ///   `object.__new__`, its slot was never wrapped, `__init__` resolves to
@@ -228,8 +228,10 @@ enum PlainClassShape {
         /// needs the general binder.
         positional_parameter_count: u32,
     },
-    /// An ordinary instance allocation followed by a native `__init__` whose
-    /// owner supplied a [`NativeInitPlan`] (e.g. `@dataclass`, issue #3566).
+    /// An ordinary instance allocation followed by a native `__init__` run
+    /// through a [`NativeInitPlan`]: its owner's (e.g. `@dataclass`, issue
+    /// #3566) or the generic registry one ([`RegistryNativeInit`], issue
+    /// #4082).
     NativeInit {
         function: std::rc::Weak<UserFunction>,
         native: Rc<dyn NativeInitPlan>,
@@ -362,8 +364,9 @@ pub(crate) fn install_native_init_planner(registry_name: &'static str, planner: 
     }
 }
 
-/// The [`NativeInitPlan`] of the native `__init__` `value`, if its owner
-/// installed a planner for it.
+/// The [`NativeInitPlan`] of the native `__init__` `value`: its owner's
+/// planner when one is installed for its registry name (whose `None` keeps
+/// the generic path), else the generic [`RegistryNativeInit`] (issue #4082).
 fn native_init_plan(value: &Value) -> Option<Rc<dyn NativeInitPlan>> {
     let ValueKind::BuiltinFunction(name) = value.kind() else {
         return None;
@@ -374,8 +377,148 @@ fn native_init_plan(value: &Value) -> Option<Rc<dyn NativeInitPlan>> {
         .ok()?
         .iter()
         .find(|(registered, _)| *registered == name)
-        .map(|(_, planner)| *planner)?;
-    planner(function)
+        .map(|(_, planner)| *planner);
+    match planner {
+        Some(planner) => planner(function),
+        None => RegistryNativeInit::resolve(value).map(|plan| Rc::new(plan) as Rc<_>),
+    }
+}
+
+/// The generic [`NativeInitPlan`] of a registered native `__init__` that no
+/// owner planner covers (`io.BytesIO`, `io.StringIO`, ..., issue #4082).
+///
+/// Resolved only for a `MethodDescriptor` that `invoke_class_method` would
+/// call as `dispatch([instance, *args])` with no routing of its own
+/// ([`crate::interpreter::DirectNativeMethod::resolve_init_registration`]),
+/// so running that `dispatch` on the freshly allocated instance is the
+/// generic `instantiate_normal_instance` `__init__` step minus the per-call
+/// registry lookup.  The registry entry is keyed by the function's immutable
+/// name, so the plan holds no reference to the class or the function.
+#[derive(Debug)]
+struct RegistryNativeInit {
+    dispatch: crate::builtin_registry::BuiltinDispatchFn,
+}
+
+impl RegistryNativeInit {
+    fn resolve(value: &Value) -> Option<Self> {
+        crate::interpreter::DirectNativeMethod::resolve_init_registration(value).map(
+            |registration| Self {
+                dispatch: registration.dispatch,
+            },
+        )
+    }
+
+    /// Call `dispatch` with `combined` (`[instance, *args]`), borrowing the
+    /// shared invoke buffer exactly as `invoke_class_method` does: it is
+    /// taken here, so a construction nested in `dispatch` (an argument's
+    /// `__index__`, `__str__`, buffer export, ...) finds it empty and uses
+    /// its own, and it is put back whether `dispatch` returned or raised.
+    #[inline]
+    fn dispatch_with_receiver(
+        &self,
+        interp: &mut Interpreter,
+        fill: impl FnOnce(&mut ExpandedArgBuf),
+    ) -> Result<()> {
+        let mut combined = std::mem::take(&mut interp.cold.invoke_arg_buf);
+        combined.clear();
+        fill(&mut combined);
+        let result = (self.dispatch)(interp, &combined);
+        combined.clear();
+        interp.cold.invoke_arg_buf = combined;
+        init_result_is_none(result?)
+    }
+
+    /// The generic `__init__` step itself, for a call while a profiler or a
+    /// `sys.monitoring` tool is armed: those observe the generic path.
+    #[cold]
+    #[inline(never)]
+    fn run_generic(
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<()> {
+        let method = Value::user_function(Rc::clone(function));
+        init_result_is_none(invoke_class_method(interp, method, instance.clone(), args)?)
+    }
+}
+
+impl NativeInitPlan for RegistryNativeInit {
+    fn run(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<()> {
+        if interp.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR) != 0 {
+            return Self::run_generic(interp, function, instance, args);
+        }
+        self.dispatch_with_receiver(interp, |combined| {
+            combined.push(ExpandedCallArg {
+                name: None,
+                value: instance.clone(),
+            });
+            combined.extend(args.iter().cloned());
+        })
+    }
+
+    /// [`Self::run`] with the keyword arguments named in place in the
+    /// shared buffer, so a keyword construction builds no intermediate
+    /// argument list.
+    fn run_keywords(
+        &self,
+        interp: &mut Interpreter,
+        function: &Rc<UserFunction>,
+        instance: &Value,
+        positional: &[Value],
+        kwnames: &[Value],
+        kwvalues: &[Value],
+    ) -> Result<()> {
+        if interp.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR) != 0 {
+            let args = expanded_keyword_args(positional, kwnames, kwvalues);
+            return Self::run_generic(interp, function, instance, &args);
+        }
+        debug_assert_eq!(kwnames.len(), kwvalues.len());
+        self.dispatch_with_receiver(interp, |combined| {
+            combined.push(ExpandedCallArg {
+                name: None,
+                value: instance.clone(),
+            });
+            combined.extend(positional.iter().map(|value| ExpandedCallArg {
+                name: None,
+                value: value.clone(),
+            }));
+            combined.extend(
+                kwnames
+                    .iter()
+                    .zip(kwvalues)
+                    .map(|(name, value)| ExpandedCallArg {
+                        name: Some(name.as_str().unwrap_or_default().to_string()),
+                        value: value.clone(),
+                    }),
+            );
+        })
+    }
+}
+
+/// `type.__call__`'s check of an `__init__` result: anything but `None` is
+/// the generic construction's `TypeError`, with its exact wording.
+#[inline]
+fn init_result_is_none(result: Value) -> Result<()> {
+    if result.is_none() {
+        return Ok(());
+    }
+    Err(init_result_not_none_error(&result))
+}
+
+#[cold]
+#[inline(never)]
+fn init_result_not_none_error(result: &Value) -> PyError {
+    pyrust_core::type_err!(&format!(
+        "__init__() should return None, not '{}'",
+        pyrust_core::builtin_type_name(result),
+    ))
 }
 
 /// The registry dispatch of the native `__new__` `value` (issue #4059):
@@ -718,8 +861,10 @@ impl Interpreter {
                         positional_parameter_count,
                     }
                 }
-                // A native `__init__` whose owner plans it (a generated
-                // `@dataclass` `__init__`, issue #3566).
+                // A native `__init__` its owner plans (a generated
+                // `@dataclass` `__init__`, issue #3566), or a registered
+                // method descriptor the generic registry plan calls
+                // directly (`io.BytesIO.__init__`, issue #4082).
                 ValueKind::BuiltinFunction(_) => {
                     let native = native_init_plan(&value)?;
                     let function = value.as_function_rc()?;
@@ -903,6 +1048,140 @@ mod construction_identity_tests {
         let delta_plan = interp.resolve_plain_class_plan(&timedelta).unwrap();
         assert!(date_plan.refresh_from(&date_again));
         assert!(!date_plan.refresh_from(&delta_plan));
+    }
+
+    #[test]
+    fn registry_native_init_plan_admits_only_invoke_equivalent_descriptors() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "import io, collections\n\
+                 BytesIO = io.BytesIO\n\
+                 StringIO = io.StringIO\n\
+                 class B(io.BytesIO): pass\n\
+                 class S(io.StringIO): pass\n\
+                 class Leaf(B): pass\n\
+                 class Tell(io.BytesIO):\n    __init__ = io.BytesIO.tell\n\
+                 class BDel(io.BytesIO):\n    def __del__(self): pass\n\
+                 class PyInit(io.BytesIO):\n    def __init__(self, *a): pass\n\
+                 class BNew(io.BytesIO):\n    def __new__(cls, *a): return object.__new__(cls)\n\
+                 class Meta(type(io.BytesIO)):\n    def __call__(cls, *a): return super().__call__(*a)\n\
+                 class BMeta(io.BytesIO, metaclass=Meta): pass\n\
+                 class Static:\n    __init__ = staticmethod(print)\n\
+                 class Len:\n    __init__ = len\n",
+                None,
+                None,
+            )
+            .unwrap();
+        for name in ["BytesIO", "StringIO", "B", "S", "Leaf", "Tell", "BDel"] {
+            let class = class_named(&mut interp, name);
+            let plan = interp
+                .resolve_plain_class_plan(&class)
+                .unwrap_or_else(|| panic!("{name} has no construction plan"));
+            assert!(
+                plan.native_init().is_some(),
+                "{name} is not a native-init plan"
+            );
+            assert!(!plan.is_allocation_only(), "{name} would skip its __init__");
+            assert!(!plan.is_native_new());
+            assert!(plan.python_init().is_none());
+            assert!(plan.trampoline_init().is_none());
+        }
+        let bdel = class_named(&mut interp, "BDel");
+        assert!(
+            interp
+                .resolve_plain_class_plan(&bdel)
+                .unwrap()
+                .has_finalizer()
+        );
+        let pyinit = class_named(&mut interp, "PyInit");
+        let plan = interp.resolve_plain_class_plan(&pyinit).unwrap();
+        assert!(plan.python_init().is_some() && plan.native_init().is_none());
+        // A Python `__new__`, a metaclass `__call__`, a `staticmethod`
+        // wrapper and a module function in `__init__` all stay generic.
+        for name in ["BNew", "BMeta", "Static", "Len"] {
+            let class = class_named(&mut interp, name);
+            assert!(
+                interp.resolve_plain_class_plan(&class).is_none(),
+                "{name} must keep the generic construction path"
+            );
+        }
+        // The same native `__init__` refreshes a stale plan in place.
+        let b = class_named(&mut interp, "B");
+        let first = interp.resolve_plain_class_plan(&b).unwrap();
+        let again = interp.resolve_plain_class_plan(&b).unwrap();
+        let tell = interp
+            .resolve_plain_class_plan(&class_named(&mut interp, "Tell"))
+            .unwrap();
+        assert!(first.refresh_from(&again));
+        assert!(!first.refresh_from(&tell));
+    }
+
+    fn registry_init_raising(
+        interp: &mut Interpreter,
+        args: &[super::ExpandedCallArg],
+    ) -> super::Result<super::Value> {
+        // The caller's buffer is taken while the native `__init__` runs.
+        assert!(interp.cold.invoke_arg_buf.capacity() < 64);
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[2].name.as_deref(), Some("kw"));
+        Err(pyrust_core::type_err!("boom"))
+    }
+
+    fn registry_init_returning(
+        interp: &mut Interpreter,
+        args: &[super::ExpandedCallArg],
+    ) -> super::Result<super::Value> {
+        assert!(interp.cold.invoke_arg_buf.capacity() < 64);
+        // A nested construction finds the buffer empty and puts back its own.
+        interp.cold.invoke_arg_buf.push(args[0].clone());
+        interp.cold.invoke_arg_buf.clear();
+        Ok(super::Value::int(args.len() as i64))
+    }
+
+    #[test]
+    fn registry_native_init_restores_the_shared_buffer_on_every_exit() {
+        use super::NativeInitPlan;
+        let mut interp = Interpreter::default();
+        let function = super::Value::builtin_function("io.BytesIO.__init__");
+        let function = Rc::clone(function.as_function_rc().unwrap());
+        let instance = super::Value::int(7);
+        let marked_buffer = |interp: &mut Interpreter| {
+            interp.cold.invoke_arg_buf = super::ExpandedArgBuf::with_capacity(64);
+        };
+
+        marked_buffer(&mut interp);
+        let raising = super::RegistryNativeInit {
+            dispatch: registry_init_raising,
+        };
+        let err = raising
+            .run_keywords(
+                &mut interp,
+                &function,
+                &instance,
+                &[super::Value::int(1)],
+                &[super::Value::string("kw")],
+                &[super::Value::int(2)],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(interp.cold.invoke_arg_buf.capacity() >= 64);
+        assert!(interp.cold.invoke_arg_buf.is_empty());
+
+        marked_buffer(&mut interp);
+        let returning = super::RegistryNativeInit {
+            dispatch: registry_init_returning,
+        };
+        let err = returning
+            .run(&mut interp, &function, &instance, &[])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("__init__() should return None, not 'int'"),
+            "{err}"
+        );
+        assert!(interp.cold.invoke_arg_buf.capacity() >= 64);
+        assert!(interp.cold.invoke_arg_buf.is_empty());
     }
 
     #[test]

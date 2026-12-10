@@ -217,25 +217,51 @@ impl DirectNativeMethod {
     pub(crate) fn resolve_next_registration(
         unbound: &Value,
     ) -> Option<&'static crate::builtin_registry::BuiltinReg> {
-        let ValueKind::BuiltinFunction(name) = unbound.kind() else {
-            return None;
-        };
-        let registration = crate::builtin_registry::lookup_registration(name)?;
-        let metadata = registration.metadata;
-        if metadata.kind != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
-            || metadata.descriptor_owner_tag().is_some()
-            || crate::interpreter::canonical_builtin_descriptor_owner_tag(
-                unbound,
-                Some(registration),
-            )
-            .is_some()
-            || legacy_builtin_protocol_method(name).is_some()
-            || is_interpreter_routed_builtin_method(name)
-        {
-            return None;
-        }
-        Some(registration)
+        resolve_receiver_slot_registration(unbound)
     }
+
+    /// Resolve an unbound native `MethodDescriptor` `__init__` slot that a
+    /// class construction plan may call directly (#4082).
+    ///
+    /// The same `invoke_class_method` equivalence guards as
+    /// [`Self::resolve_next_registration`], permitting `"__init__"`: for an
+    /// accepted value `instantiate_normal_instance`'s `invoke_class_method`
+    /// call ends in `registration.dispatch([instance, *args])` with no
+    /// receiver validation, backing unwrapping, or protocol routing of its
+    /// own.  A `staticmethod` / `classmethod` wrapper is not a
+    /// `BuiltinFunction` and a `ModuleFunction` is called unbound, so both
+    /// stay on the generic path.
+    pub(crate) fn resolve_init_registration(
+        unbound: &Value,
+    ) -> Option<&'static crate::builtin_registry::BuiltinReg> {
+        resolve_receiver_slot_registration(unbound)
+    }
+}
+
+/// The registry entry `invoke_class_method` calls with the receiver
+/// prepended for the unbound special-method slot `unbound`, or `None` when
+/// that generic dispatch does anything else first (see
+/// [`DirectNativeMethod::resolve_next_registration`] for the guard list).
+/// The single owner of that guard set for the `__next__` (#4016) and
+/// `__init__` (#4082) direct routes.
+fn resolve_receiver_slot_registration(
+    unbound: &Value,
+) -> Option<&'static crate::builtin_registry::BuiltinReg> {
+    let ValueKind::BuiltinFunction(name) = unbound.kind() else {
+        return None;
+    };
+    let registration = crate::builtin_registry::lookup_registration(name)?;
+    let metadata = registration.metadata;
+    if metadata.kind != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+        || metadata.descriptor_owner_tag().is_some()
+        || crate::interpreter::canonical_builtin_descriptor_owner_tag(unbound, Some(registration))
+            .is_some()
+        || legacy_builtin_protocol_method(name).is_some()
+        || is_interpreter_routed_builtin_method(name)
+    {
+        return None;
+    }
+    Some(registration)
 }
 
 /// Built-in method keys that `invoke_class_method` routes to an interpreter
