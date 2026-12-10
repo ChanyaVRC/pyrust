@@ -49,7 +49,9 @@ fn pattern_bound_names(pat: &Pattern) -> HashSet<String> {
                 .map(pattern_bound_names)
                 .unwrap_or_default()
         }
-        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Value(_) => HashSet::new(),
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Singleton(_) | Pattern::Value(_) => {
+            HashSet::new()
+        }
     }
 }
 

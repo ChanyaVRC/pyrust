@@ -207,6 +207,7 @@ fn collect_pattern_bound_names(pattern: &crate::ast::Pattern, assigned: &mut Has
         }
         crate::ast::Pattern::Wildcard
         | crate::ast::Pattern::Literal(_)
+        | crate::ast::Pattern::Singleton(_)
         | crate::ast::Pattern::Value(_) => {}
         crate::ast::Pattern::As { pattern, name } => {
             collect_pattern_bound_names(pattern, assigned);

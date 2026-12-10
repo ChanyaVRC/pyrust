@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 
 use crate::ast::{
     AssignTarget, BinaryOp, CallArg, CompClause, DictItem, Expr, FStringPart, FunctionParam,
-    MatchArm, Pattern, Stmt, Symbol, TypeParam, TypeParamBound, TypeParamKind, UnaryOp,
+    MatchArm, Pattern, PatternSingleton, Stmt, Symbol, TypeParam, TypeParamBound, TypeParamKind,
+    UnaryOp,
 };
 use crate::bytecode::{
     CallExArgsDesc, CallMethodExpandedDesc, CallMethodKwDesc, CallSuperMethodDesc, CaptureSource,

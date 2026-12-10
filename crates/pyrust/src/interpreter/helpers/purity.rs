@@ -225,7 +225,7 @@ fn is_pure_pattern(pattern: &crate::ast::Pattern, context: &MemoPurityContext<'_
     use crate::ast::Pattern;
 
     match pattern {
-        Pattern::Wildcard | Pattern::Capture(_) => true,
+        Pattern::Wildcard | Pattern::Singleton(_) | Pattern::Capture(_) => true,
         Pattern::Literal(expr) => is_pure_expr(expr, context),
         Pattern::Or(patterns) => patterns
             .iter()

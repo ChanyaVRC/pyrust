@@ -73,13 +73,24 @@ pub struct MatchArm {
     pub body_linenos: Vec<u32>,
 }
 
+/// A PEP 634 singleton pattern literal (`True`, `False`, `None`), matched by
+/// identity (`is`) rather than equality (`==`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternSingleton {
+    True,
+    False,
+    None,
+}
+
 /// Pattern variants for structural pattern matching (PEP 634).
 #[derive(Debug, Clone)]
 pub enum Pattern {
     /// `_` — always matches, no binding.
     Wildcard,
-    /// `42`, `"str"`, `True`, `None` — equality test.
+    /// `42`, `"str"` — equality test (`==`).
     Literal(Expr),
+    /// `True`, `False`, `None` — singleton identity test (`is`).
+    Singleton(PatternSingleton),
     /// `x` — binds the matched value to a name.
     Capture(Symbol),
     /// `p1 | p2` — matches if any sub-pattern matches.
@@ -116,7 +127,7 @@ impl Pattern {
     /// scope/effect walker.
     pub(crate) fn visit_evaluated_exprs(&self, visitor: &mut impl FnMut(&Expr)) {
         match self {
-            Pattern::Wildcard | Pattern::Capture(_) => {}
+            Pattern::Wildcard | Pattern::Singleton(_) | Pattern::Capture(_) => {}
             Pattern::Literal(expr) | Pattern::Value(expr) => visitor(expr),
             Pattern::Or(patterns) => {
                 for pattern in patterns {
