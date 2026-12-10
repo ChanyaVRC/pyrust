@@ -1010,9 +1010,8 @@ pub(super) fn dealloc_warn(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
 /// into an error goes to `sys.unraisablehook` with this file as the object,
 /// any other failure is dropped, as CPython restores the pending exception.
 pub(super) fn warn_unclosed(interp: &mut Interpreter, this: &Value, source: &Value) {
-    let owns_fd =
-        try_with_native_state(this, |st: &FileIoState| !st.is_closed() && st.closefd)
-            .unwrap_or(false);
+    let owns_fd = try_with_native_state(this, |st: &FileIoState| !st.is_closed() && st.closefd)
+        .unwrap_or(false);
     if !owns_fd {
         return;
     }

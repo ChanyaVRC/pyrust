@@ -1141,8 +1141,7 @@ fn showwarning_impl(
     let Some(target_file) = target_file else {
         return Ok(());
     };
-    let text =
-        format_warning_dispatch(interp, message, category, filename, lineno, &line, source)?;
+    let text = format_warning_dispatch(interp, message, category, filename, lineno, &line, source)?;
     let write_fn = interp.get_attr(&target_file, "write")?;
     let res = interp.call_function_expanded(
         write_fn,
