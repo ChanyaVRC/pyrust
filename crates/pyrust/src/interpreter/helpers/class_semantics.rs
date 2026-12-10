@@ -969,7 +969,11 @@ pub(crate) fn replace_instance_dict(
 ) -> Result<()> {
     // Real dict: store it verbatim so identity + aliasing are preserved.
     if value.is_dict() {
-        instance.borrow_mut().attrs.set_dict_ref(value.clone());
+        let mut inst = instance.borrow_mut();
+        if !inst.attrs.is_dict_exposed() {
+            inst.attrs.clear_inline();
+        }
+        inst.attrs.set_dict_ref(value.clone());
         return Ok(());
     }
     // instance_dict proxy: no first-class dict to alias; snapshot its visible
@@ -980,7 +984,11 @@ pub(crate) fn replace_instance_dict(
             for (k, v) in items {
                 map.insert(k, v);
             }
-            instance.borrow_mut().attrs.set_dict_ref(Value::dict(map));
+            let mut inst = instance.borrow_mut();
+            if !inst.attrs.is_dict_exposed() {
+                inst.attrs.clear_inline();
+            }
+            inst.attrs.set_dict_ref(Value::dict(map));
             Ok(())
         }
         None => {

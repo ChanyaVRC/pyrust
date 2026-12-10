@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, PyDict, PyError, PyInstance, PyKey, Result, Value, ValueKind,
-    builtin_ops_is,
+    BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, PyDict, PyError, PyInstance, PyKey,
+    Result, Value, ValueKind, builtin_ops_is,
 };
 
 pub const TYPE_NAME: &str = "instance_dict";
@@ -79,6 +79,17 @@ impl BuiltinTypeOps for InstanceDictOps {
 
     fn identity_payload(&self, state: &BuiltinState) -> Option<u64> {
         borrow_state(state).map(|proxy| Rc::as_ptr(&proxy.instance) as u64)
+    }
+
+    fn gc_traverse(&self, state: &BuiltinState, visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return GcTraverse::Opaque;
+        };
+        let Some(s) = borrow.downcast_ref::<InstanceDictState>() else {
+            return GcTraverse::Opaque;
+        };
+        visitor.instance(&s.instance);
+        GcTraverse::Complete
     }
 
     fn repr(&self, state: &BuiltinState) -> String {
@@ -656,6 +667,9 @@ pub fn exception_dict_state(instance: &Rc<RefCell<PyInstance>>) -> Vec<(String, 
 /// distinct.  The ops table's typed identity hook makes each state expose the
 /// shared target instance identity to core.
 pub fn instance_dict(instance: Rc<RefCell<PyInstance>>) -> Value {
+    if let Ok(inst) = instance.try_borrow() {
+        inst.attrs.mark_dict_exposed();
+    }
     let state: Box<dyn Any> = Box::new(InstanceDictState { instance });
     Value::builtin_object(INSTANCE_DICT_OPS, state)
 }

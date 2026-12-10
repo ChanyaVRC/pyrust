@@ -8,8 +8,8 @@ use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, CellSlot, EnvRef, FrozenSetKey, GcEdgeSink, GcVisitor,
-    GeneratorCell, PyClass, PyInstance, PyModule, SetInner, UserFunction,
+    BuiltinState, BuiltinTypeOps, CanonicalClassTag, CellSlot, EnvRef, FrozenSetKey, GcEdgeSink,
+    GcVisitor, GeneratorCell, PyClass, PyInstance, PyModule, SetInner, UserFunction,
     gc_traverse_value_referents,
 };
 use pyrust_derive::pyrust_module;
@@ -18,7 +18,8 @@ use crate::builtin_modules::macros::native_state::is_any_native_state_ops;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{FromValue, OptValueRef, OptionalArg, PyIndex, PyValue};
 use crate::interpreter::{
-    ExpandedCallArg, Interpreter, key_to_value, object_class_singleton, value_type_name_str,
+    ExpandedCallArg, Interpreter, class_suppresses_instance_dict, key_to_value,
+    object_class_singleton, value_type_name_str,
 };
 use crate::value::{PyDict, PyKey, Value, ValueKind};
 
@@ -81,6 +82,11 @@ fn is_tracked_value(value: &Value) -> bool {
             !Rc::ptr_eq(&inst.borrow().class, &obj_cls)
         }
         ValueKind::BuiltinObject { .. } => {
+            if let Some(inst_rc) = pyrust_builtins::instance_dict::as_instance_rc(value) {
+                return inst_rc
+                    .try_borrow()
+                    .is_ok_and(|inst| inst.attrs.is_dict_tracked());
+            }
             pyrust_builtins::frozenset::as_items(value).is_some()
                 || pyrust_builtins::frame::is_frame(value)
                 || pyrust_builtins::code::is_code(value)
@@ -203,6 +209,32 @@ impl GcEdgeSink for ReferentSink<'_> {
     }
 }
 
+/// Return `true` if `class` inherits from any built-in C base other than
+/// `object` (e.g. `list`, `dict`, `int`, `str`, `BaseException`). In CPython
+/// 3.12 those subclasses lack `Py_TPFLAGS_INLINE_VALUES`, so their first
+/// attribute store materialises an instance `__dict__` immediately.
+fn class_has_non_object_builtin_base(class: &Rc<RefCell<PyClass>>) -> bool {
+    let Ok(borrowed) = class.try_borrow() else {
+        return false;
+    };
+    if let Some(tag) = borrowed.canonical_tag
+        && tag != CanonicalClassTag::Object
+    {
+        return true;
+    }
+    if borrowed
+        .base
+        .as_ref()
+        .is_some_and(class_has_non_object_builtin_base)
+    {
+        return true;
+    }
+    borrowed
+        .extra_bases
+        .iter()
+        .any(class_has_non_object_builtin_base)
+}
+
 /// Collect the direct Python referents of `value` into `out` via [`GcVisitor`].
 fn collect_direct_referents(value: &Value, out: &mut Vec<Value>) {
     if let ValueKind::PyModule(m) = value.kind() {
@@ -223,6 +255,71 @@ fn collect_direct_referents(value: &Value, out: &mut Vec<Value>) {
             for (_, v) in b.attrs_snapshot() {
                 out.push(v);
             }
+        }
+        return;
+    }
+
+    // An `instance_dict` proxy models CPython's split-table instance `__dict__`
+    // (`h.__dict__`). Its Python-level referents are the inline attribute
+    // values (not the owning `PyInstance`, which owns the proxy).
+    if let Some(inst_rc) = pyrust_builtins::instance_dict::as_instance_rc(value) {
+        let Ok(inst) = inst_rc.try_borrow() else {
+            return;
+        };
+        let mut sink = ReferentSink {
+            out,
+            unwrap_cell_direct: false,
+        };
+        for (_, v) in inst.attrs.iter() {
+            sink.visit_value(v);
+        }
+        return;
+    }
+
+    // Match CPython 3.12's `instance -> instance.__dict__ -> values` graph
+    // (#4057) without altering internal cyclic GC edge traversal:
+    // - bare `object()` has no referents (`tp_traverse == NULL`)
+    // - replaced `__dict__` (`obj.__dict__ = d`) reports `d`, not stale inline
+    //   `entries`
+    // - exposed `__dict__` (or a non-empty builtin-subclass dict) reports the
+    //   instance's `__dict__` proxy rather than its attribute values directly
+    // - unexposed plain-class instances (CPython PEP 659 inline values) and
+    //   `__slots__`-only instances report inline/slot values directly
+    // - C-style native slots and `__slots__` member slots are always direct
+    //   referents of the instance; builtin subclass payloads (`list`, `dict`,
+    //   `set`, `tuple`, ...) forward their elements directly.
+    if let ValueKind::PyInstance(inst_rc) = value.kind() {
+        let Ok(inst) = inst_rc.try_borrow() else {
+            return;
+        };
+        if Rc::ptr_eq(&inst.class, &object_class_singleton()) {
+            return;
+        }
+        let mut sink = ReferentSink {
+            out,
+            unwrap_cell_direct: false,
+        };
+        sink.visit_class(&inst.class);
+        if let Some(d) = inst.attrs.dict_ref() {
+            sink.visit_value(d);
+        } else if !class_suppresses_instance_dict(&inst.class)
+            && (inst.attrs.is_dict_exposed()
+                || (!inst.attrs.inline_is_empty()
+                    && (inst.attrs.builtin_data().is_some()
+                        || class_has_non_object_builtin_base(&inst.class))))
+        {
+            inst.attrs.mark_dict_exposed();
+            let proxy = pyrust_builtins::instance_dict::instance_dict(Rc::clone(inst_rc));
+            sink.visit_value(&proxy);
+        } else {
+            for (_, v) in inst.attrs.iter() {
+                sink.visit_value(v);
+            }
+        }
+        inst.attrs.for_each_slot_value(|v| sink.visit_value(v));
+        if let Some(bd) = inst.attrs.builtin_data() {
+            let mut visitor = GcVisitor::new(&mut sink);
+            let _ = gc_traverse_value_referents(bd, &mut visitor);
         }
         return;
     }
@@ -331,17 +428,54 @@ fn collect_live_tracked_objects(interp: &Interpreter) -> Vec<Value> {
 /// listed twice.
 fn collect_gc_universe(interp: &Interpreter) -> Vec<Value> {
     let walked = collect_live_tracked_objects(interp);
-    let mut registered: HashSet<usize> = HashSet::new();
-    for generation in 0..=pyrust_core::GC_PERMANENT_GENERATION {
+    let permanent: HashSet<usize> =
+        pyrust_core::gc_generation_payload_addrs(pyrust_core::GC_PERMANENT_GENERATION)
+            .into_iter()
+            .collect();
+    let mut registered: HashSet<usize> = permanent.clone();
+    for generation in 0..pyrust_core::GC_GENERATIONS {
         registered.extend(pyrust_core::gc_generation_payload_addrs(generation));
     }
     let mut objects = Vec::new();
     for generation in 0..pyrust_core::GC_GENERATIONS {
         objects.extend(pyrust_core::gc_generation_values(generation));
     }
-    objects.extend(walked.into_iter().filter(|value| {
-        pyrust_core::gc_value_payload_addr(value).is_none_or(|addr| !registered.contains(&addr))
-    }));
+    let mut seen_instance_dicts: HashSet<usize> = HashSet::new();
+    for value in walked {
+        if pyrust_core::gc_value_payload_addr(&value).is_some_and(|addr| registered.contains(&addr))
+        {
+            continue;
+        }
+        if let Some(inst_rc) = pyrust_builtins::instance_dict::as_instance_rc(&value) {
+            let addr = Rc::as_ptr(&inst_rc) as usize;
+            if permanent.contains(&addr) || !seen_instance_dicts.insert(addr) {
+                continue;
+            }
+        }
+        objects.push(value);
+    }
+    // Include tracked `instance_dict` proxies owned by registered instances
+    // that were not reached by the root walk (e.g. unreachable cycles before
+    // `gc.collect()`).
+    let mut extra_dicts = Vec::new();
+    for obj in &objects {
+        if let ValueKind::PyInstance(inst_rc) = obj.kind() {
+            let addr = Rc::as_ptr(inst_rc) as usize;
+            if !seen_instance_dicts.contains(&addr)
+                && inst_rc.try_borrow().is_ok_and(|inst| {
+                    inst.attrs.dict_ref().is_none()
+                        && inst.attrs.is_dict_exposed()
+                        && inst.attrs.is_dict_tracked()
+                })
+                && seen_instance_dicts.insert(addr)
+            {
+                extra_dicts.push(pyrust_builtins::instance_dict::instance_dict(Rc::clone(
+                    inst_rc,
+                )));
+            }
+        }
+    }
+    objects.extend(extra_dicts);
     objects
 }
 
