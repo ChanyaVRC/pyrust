@@ -224,6 +224,7 @@ fn install_materialized_frame_cache(
                 live_token: Rc::new(()),
                 pending_catch_locals: None,
                 spare_deferred_traceback: None,
+                spare_deferred_traceback_state: None,
                 spare_lists_frames: std::cell::Cell::new(false),
                 monitor: None,
             }));
@@ -962,6 +963,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_deferred_traceback_state: None,
                     spare_lists_frames: std::cell::Cell::new(false),
                     monitor: None,
                 })
@@ -1029,6 +1031,7 @@ impl Interpreter {
                             live_token: Rc::new(()),
                             pending_catch_locals: None,
                             spare_deferred_traceback: None,
+                            spare_deferred_traceback_state: None,
                             spare_lists_frames: std::cell::Cell::new(false),
                             monitor: None,
                         })
@@ -1070,12 +1073,7 @@ impl Interpreter {
             // own handle, and its parked placeholder once the exception that
             // used it is gone.  Any further owner is a traceback that has
             // not been materialised yet.
-            let idle_owners = 1 + usize::from(
-                cache
-                    .spare_deferred_traceback
-                    .as_ref()
-                    .is_some_and(|spare| idle_placeholder_shares(spare, pending)),
-            );
+            let idle_owners = 1 + usize::from(idle_placeholder_shares(cache, pending));
             (Rc::strong_count(pending) > idle_owners).then(|| Rc::clone(pending))
         }) else {
             return;
@@ -1107,7 +1105,7 @@ impl Interpreter {
                 cache.pending_catch_locals = None;
                 // The parked placeholder shares the cell being filled, so it
                 // would now keep the mapping alive; it is not reused.
-                cache.spare_deferred_traceback = None;
+                drop(cache.unpark_deferred_traceback());
                 cache.spare_lists_frames.set(false);
             }
         });
@@ -1359,6 +1357,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_deferred_traceback_state: None,
                     spare_lists_frames: std::cell::Cell::new(false),
                     monitor: None,
                 }));
@@ -1638,6 +1637,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_deferred_traceback_state: None,
                     spare_lists_frames: std::cell::Cell::new(false),
                     monitor: None,
                 })
@@ -1982,6 +1982,7 @@ impl Interpreter {
                     live_token: Rc::new(()),
                     pending_catch_locals: None,
                     spare_deferred_traceback: None,
+                    spare_deferred_traceback_state: None,
                     spare_lists_frames: std::cell::Cell::new(false),
                     monitor: None,
                 }));
