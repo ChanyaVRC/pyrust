@@ -425,15 +425,15 @@ impl Parser {
             }
             Some(Token::True) => {
                 self.bump();
-                Ok(Pattern::Literal(Expr::Bool(true)))
+                Ok(Pattern::Singleton(PatternSingleton::True))
             }
             Some(Token::False) => {
                 self.bump();
-                Ok(Pattern::Literal(Expr::Bool(false)))
+                Ok(Pattern::Singleton(PatternSingleton::False))
             }
             Some(Token::None) => {
                 self.bump();
-                Ok(Pattern::Literal(Expr::None))
+                Ok(Pattern::Singleton(PatternSingleton::None))
             }
             // Name: capture pattern, value pattern (dotted), or class pattern.
             // Per PEP 634: a dotted name like `Color.RED` is a value pattern —

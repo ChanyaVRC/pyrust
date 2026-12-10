@@ -146,6 +146,17 @@ impl Compiler {
                 self.free_temp(lit);
                 fail_patches.push(jmp);
             }
+            Pattern::Singleton(singleton) => {
+                // PEP 634: True, False, and None patterns compare by identity (`is`).
+                let val = match singleton {
+                    PatternSingleton::True => Value::bool_(true),
+                    PatternSingleton::False => Value::bool_(false),
+                    PatternSingleton::None => Value::none(),
+                };
+                let const_idx = self.intern_const(val);
+                let jmp = self.emit(Insn::CmpJumpIfFalseConst(subj, BinaryOp::Is, const_idx, 0));
+                fail_patches.push(jmp);
+            }
             Pattern::Value(expr) => {
                 // Value pattern: evaluate the dotted attribute expression and
                 // compare with == (same as a literal match, no binding).

@@ -95,7 +95,7 @@ fn collect_pattern_captures(
     seen: &mut std::collections::HashSet<String>,
 ) -> Result<()> {
     match pat {
-        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Value(_) => {}
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Singleton(_) | Pattern::Value(_) => {}
         Pattern::Capture(name) => bind_capture(name, seen)?,
         Pattern::As { pattern, name } => {
             collect_pattern_captures(pattern, seen)?;

@@ -300,7 +300,7 @@ fn collect_pattern_names(
 ) {
     use crate::ast::Pattern;
     match pattern {
-        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Value(_) => {}
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Singleton(_) | Pattern::Value(_) => {}
         Pattern::Capture(name) => {
             if !global_names.contains(name.as_str()) && !nonlocal_names.contains(name.as_str()) {
                 names.insert(name.to_string());
