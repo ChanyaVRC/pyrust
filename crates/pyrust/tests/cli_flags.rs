@@ -164,10 +164,9 @@ fn dash_c_errors_and_system_exit() {
 
     let syn = run_cli(None, &["-c", "def broken("]);
     assert_eq!(syn.status.code(), Some(1));
-    assert!(
-        stderr_str(&syn).starts_with("SyntaxError:"),
-        "expected SyntaxError:\n{}",
-        stderr_str(&syn)
+    assert_eq!(
+        stderr_str(&syn),
+        "  File \"<string>\", line 1\n    def broken(\n              ^\nSyntaxError: '(' was never closed\n"
     );
 
     let exit_code = run_cli(None, &["-c", "import sys; print('bye'); sys.exit(42)"]);

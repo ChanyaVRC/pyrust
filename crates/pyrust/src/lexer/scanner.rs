@@ -688,8 +688,9 @@ impl Lexer {
                     {
                         // Bytes literal: b"..." or b'...'
                         let mut first_invalid = None;
-                        let (tok, next) = lex_bytes(chars, pos + 1, false, &mut first_invalid)
-                            .map_err(|e| literal_content_error(e, chars, tok_start))?;
+                        let (tok, next) =
+                            lex_bytes(chars, pos + 1, self.line, false, &mut first_invalid)
+                                .map_err(|e| literal_content_error(e, chars, tok_start))?;
                         if let Some(msg) = first_invalid {
                             self.warnings.push((self.line, msg));
                         }
@@ -701,8 +702,9 @@ impl Lexer {
                     {
                         // Raw bytes literal: br"..." / bR"..." / BR"..." / Br"..."
                         let mut first_invalid = None;
-                        let (tok, next) = lex_bytes(chars, pos + 2, true, &mut first_invalid)
-                            .map_err(|e| literal_content_error(e, chars, tok_start))?;
+                        let (tok, next) =
+                            lex_bytes(chars, pos + 2, self.line, true, &mut first_invalid)
+                                .map_err(|e| literal_content_error(e, chars, tok_start))?;
                         self.emit(tok);
                         pos = next;
                     } else if (c == 'r' || c == 'R')
@@ -710,8 +712,9 @@ impl Lexer {
                     {
                         // Raw string literal: r"..." / R"..."
                         let mut first_invalid = None;
-                        let (tok, next) = lex_string(chars, pos + 1, true, &mut first_invalid)
-                            .map_err(|e| literal_content_error(e, chars, tok_start))?;
+                        let (tok, next) =
+                            lex_string(chars, pos + 1, self.line, true, &mut first_invalid)
+                                .map_err(|e| literal_content_error(e, chars, tok_start))?;
                         self.emit(tok);
                         pos = next;
                     } else if (c == 'r' || c == 'R')
@@ -720,8 +723,9 @@ impl Lexer {
                     {
                         // Raw bytes literal: rb"..." / rB"..." / RB"..." / Rb"..."
                         let mut first_invalid = None;
-                        let (tok, next) = lex_bytes(chars, pos + 2, true, &mut first_invalid)
-                            .map_err(|e| literal_content_error(e, chars, tok_start))?;
+                        let (tok, next) =
+                            lex_bytes(chars, pos + 2, self.line, true, &mut first_invalid)
+                                .map_err(|e| literal_content_error(e, chars, tok_start))?;
                         self.emit(tok);
                         pos = next;
                     } else if (c == 'u' || c == 'U')
@@ -731,8 +735,9 @@ impl Lexer {
                         // In Python 3.3+, u"..." is identical to a plain string literal.
                         // Combinations like ur"", ub"" are not valid in Python 3.
                         let mut first_invalid = None;
-                        let (tok, next) = lex_string(chars, pos + 1, false, &mut first_invalid)
-                            .map_err(|e| literal_content_error(e, chars, tok_start))?;
+                        let (tok, next) =
+                            lex_string(chars, pos + 1, self.line, false, &mut first_invalid)
+                                .map_err(|e| literal_content_error(e, chars, tok_start))?;
                         if let Some(msg) = first_invalid {
                             self.warnings.push((self.line, msg));
                         }
@@ -746,7 +751,7 @@ impl Lexer {
                 }
                 Some('"') | Some('\'') => {
                     let mut first_invalid = None;
-                    let (tok, next) = lex_string(chars, pos, false, &mut first_invalid)
+                    let (tok, next) = lex_string(chars, pos, self.line, false, &mut first_invalid)
                         .map_err(|e| literal_content_error(e, chars, tok_start))?;
                     if let Some(msg) = first_invalid {
                         self.warnings.push((self.line, msg));
@@ -972,7 +977,14 @@ impl Lexer {
                         self.emit(Token::Ne);
                         pos += 2;
                     } else {
-                        return Err(PyError::lex("expected '=' after '!'".to_string()));
+                        return Err(PyError::syntax(crate::error::SyntaxErrorInfo::at_chars(
+                            "invalid syntax",
+                            pos + 1,
+                            pos + 2,
+                            crate::error::SyntaxTextRule::ParserLine {
+                                tokenizer_lineno: 0,
+                            },
+                        )));
                     }
                 }
                 Some('\\') => {

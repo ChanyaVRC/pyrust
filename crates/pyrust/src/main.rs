@@ -968,8 +968,12 @@ fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result
         interp.set_runtime_config(config);
         interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
-        let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, &path_owned)?;
-        let res = interp.exec_program_with_linenos(&program, &linenos, &src, false);
+        let res = match interp.parse_source_to_stmts_with_warnings(&src, &path_owned) {
+            Ok((program, linenos)) => {
+                interp.exec_program_with_linenos(&program, &linenos, &src, false)
+            }
+            Err(err) => Err(interp.format_top_level_error(err, &path_owned, &src)),
+        };
         finish_cli_interpreter(&mut interp, res, inspect)
     })
 }
@@ -984,8 +988,12 @@ fn run_command(command: &str, script_args: &[String], config: RuntimeConfig) -> 
         interp.set_runtime_config(config);
         interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
-        let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, "<string>")?;
-        let res = interp.exec_program_with_linenos(&program, &linenos, &src, false);
+        let res = match interp.parse_source_to_stmts_with_warnings(&src, "<string>") {
+            Ok((program, linenos)) => {
+                interp.exec_program_with_linenos(&program, &linenos, &src, false)
+            }
+            Err(err) => Err(interp.format_top_level_error(err, "<string>", &src)),
+        };
         finish_cli_interpreter(&mut interp, res, inspect)
     })
 }
@@ -1025,9 +1033,13 @@ fn run_stdin(explicit_dash: bool, script_args: &[String], config: RuntimeConfig)
         };
         interp.set_runtime_config(config);
         interp.initialize_cli_startup()?;
-        let (program, linenos) = interp.parse_source_to_stmts_with_warnings(&src, "<stdin>")?;
-        // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
-        let res = interp.exec_program_with_linenos(&program, &linenos, "", false);
+        let res = match interp.parse_source_to_stmts_with_warnings(&src, "<stdin>") {
+            Ok((program, linenos)) => {
+                // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
+                interp.exec_program_with_linenos(&program, &linenos, "", false)
+            }
+            Err(err) => Err(interp.format_top_level_error(err, "<stdin>", "")),
+        };
         finish_cli_interpreter(&mut interp, res, false)
     })
 }
@@ -1078,6 +1090,7 @@ fn is_incomplete(err: &PyError) -> bool {
     err.syntax_message().is_some_and(|msg| {
         msg.contains("found Eof")
             || msg.starts_with("expected an indented block")
+            || msg == "expected 'except' or 'finally' block"
             || msg.contains(" was never closed")
             || msg.starts_with("unterminated triple-quoted")
             || msg.starts_with("unexpected EOF while parsing")
@@ -1234,7 +1247,10 @@ fn run_interactive_source(interp: &mut Interpreter, src: &str) {
                 crate::error::print_escaped_error(&e);
             }
         }
-        Err(e) => crate::error::print_escaped_error(&normalize_repl_error(e)),
+        Err(e) => {
+            let err = interp.format_top_level_error(e, "<stdin>", "");
+            crate::error::print_escaped_error(&err);
+        }
     }
     flush_python_streams(interp);
 }

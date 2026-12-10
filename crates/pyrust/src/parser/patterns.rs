@@ -19,24 +19,25 @@ impl Parser {
     /// Parse an optional PEP 695 type parameter list `[T, *Ts, **P, ...]`.
     /// Consumes `[` through the matching `]`; returns an empty `Vec` if no `[`
     /// is present.  Used by `parse_def`, `parse_class`, and `parse_type_alias`.
-    fn parse_type_params(&mut self, ctx: &str) -> Result<Vec<TypeParam>> {
+    fn parse_type_params(&mut self, _ctx: &str) -> Result<Vec<TypeParam>> {
         if !self.is(&Token::LBracket) {
             return Ok(vec![]);
         }
         self.bump(); // consume `[`
         if self.is(&Token::RBracket) {
-            return Err(PyError::parse(format!(
-                "empty type parameter list in {ctx}"
-            )));
+            return Err(PyError::parse("invalid syntax".to_string()));
         }
         let mut params: Vec<TypeParam> = Vec::new();
         loop {
             let param_start = self.pos;
             let (kind, param_name) = match self.current() {
                 None | Some(Token::Eof) => {
-                    return Err(PyError::parse(format!(
-                        "unterminated type parameter list in {ctx}"
-                    )));
+                    return match self.unclosed_delimiter() {
+                        Some(delimiter) => {
+                            Err(PyError::parse(format!("'{delimiter}' was never closed")))
+                        }
+                        None => Err(PyError::parse("invalid syntax".to_string())),
+                    };
                 }
                 Some(Token::StarStar) => {
                     self.bump(); // consume `**`
@@ -52,10 +53,8 @@ impl Parser {
                     let name = self.expect_ident("type parameter name")?;
                     (TypeParamKind::TypeVar, name)
                 }
-                other => {
-                    return Err(PyError::parse(format!(
-                        "invalid syntax in type parameter list in {ctx}: {other:?}"
-                    )));
+                _ => {
+                    return Err(PyError::parse("invalid syntax".to_string()));
                 }
             };
 
@@ -125,14 +124,16 @@ impl Parser {
                     break;
                 }
                 None | Some(Token::Eof) => {
-                    return Err(PyError::parse(format!(
-                        "unterminated type parameter list in {ctx}"
-                    )));
+                    return match self.unclosed_delimiter() {
+                        Some(delimiter) => {
+                            Err(PyError::parse(format!("'{delimiter}' was never closed")))
+                        }
+                        None => Err(PyError::parse("invalid syntax".to_string())),
+                    };
                 }
-                other => {
-                    return Err(PyError::parse(format!(
-                        "expected ',' or ']' in type parameter list in {ctx}, found {other:?}"
-                    )));
+                _ => {
+                    self.check_fstring_missing_comma(param_start, &Token::RBracket)?;
+                    return Err(PyError::parse("invalid syntax".to_string()));
                 }
             }
         }
@@ -143,7 +144,7 @@ impl Parser {
         // Consume `match` (soft keyword, tokenised as Ident)
         self.bump();
         let subject = self.parse_expr()?;
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         // Parse the indented block of `case` arms.
         self.expect(&Token::Newline)?;
         // Skip blank / comment-only lines between the `match:` header and the
@@ -158,10 +159,8 @@ impl Parser {
                 Some(Token::Ident(k)) if k == "case" => {
                     self.bump(); // consume `case`
                 }
-                other => {
-                    return Err(PyError::parse(format!(
-                        "expected 'case' in match block, found {other:?}"
-                    )));
+                _ => {
+                    return Err(PyError::parse("invalid syntax".to_string()));
                 }
             }
             let pattern = self.parse_case_patterns()?;
@@ -172,19 +171,7 @@ impl Parser {
             } else {
                 None
             };
-            if !self.is(&Token::Colon) {
-                // CPython only reports `expected ':'` when the case header ends
-                // at the newline; any other stray token is `invalid syntax`.
-                return Err(PyError::parse(
-                    if self.is(&Token::Newline) {
-                        "expected ':'"
-                    } else {
-                        "invalid syntax"
-                    }
-                    .to_string(),
-                ));
-            }
-            self.bump();
+            self.expect_colon_at_eol()?;
             let (body, body_linenos) = self.parse_suite_with_linenos()?;
             arms.push(MatchArm {
                 pattern,
@@ -452,10 +439,8 @@ impl Parser {
                                 self.bump();
                                 attr
                             }
-                            other => {
-                                return Err(PyError::parse(format!(
-                                    "expected attribute name after '.' in pattern, found {other:?}"
-                                )));
+                            _ => {
+                                return Err(PyError::parse("invalid syntax".to_string()));
                             }
                         };
                         expr = Expr::Attr {

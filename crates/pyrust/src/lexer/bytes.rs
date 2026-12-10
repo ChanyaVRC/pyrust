@@ -1,6 +1,7 @@
 fn lex_bytes(
     chars: &[char],
     start: usize,
+    start_line: u32,
     raw: bool,
     first_invalid: &mut Option<String>,
 ) -> Result<(Token, usize)> {
@@ -20,33 +21,42 @@ fn lex_bytes(
             }
             match chars.get(pos) {
                 None => {
-                    return Err(PyError::lex(
-                        "unterminated triple-quoted bytes literal".to_string(),
+                    return Err(unterminated_string_error(
+                        chars,
+                        start,
+                        chars.len(),
+                        start_line,
+                        true,
+                        true,
                     ));
                 }
                 Some(&'\\') if raw => {
                     // In raw mode: backslash is kept literally.
                     let next = chars.get(pos + 1).copied().ok_or_else(|| {
-                        PyError::lex(
-                            "EOL while scanning bytes literal (trailing backslash in raw bytes)"
-                                .to_string(),
-                        )
+                        unterminated_string_error(chars, start, chars.len(), start_line, true, true)
                     })?;
                     if (next as u32) > 0x7f {
-                        return Err(PyError::lex(format!(
-                            "bytes can only contain ASCII literal characters (got {next:?})"
-                        )));
+                        return Err(PyError::lex(
+                            "bytes can only contain ASCII literal characters".to_string(),
+                        ));
                     }
                     out.push(b'\\');
-                    out.push(next as u8);
-                    pos += 2;
+                    if next == '\r' && chars.get(pos + 2) == Some(&'\n') {
+                        out.push(b'\n');
+                        pos += 3;
+                    } else if next == '\r' {
+                        out.push(b'\n');
+                        pos += 2;
+                    } else {
+                        out.push(next as u8);
+                        pos += 2;
+                    }
                 }
                 Some(&'\\') => {
                     pos += 1;
-                    let esc = chars
-                        .get(pos)
-                        .copied()
-                        .ok_or_else(|| PyError::lex("unterminated bytes escape".to_string()))?;
+                    let esc = chars.get(pos).copied().ok_or_else(|| {
+                        unterminated_string_error(chars, start, chars.len(), start_line, true, true)
+                    })?;
                     let mapped = match esc {
                         'n' => 0x0a,
                         't' => 0x09,
@@ -110,9 +120,9 @@ fn lex_bytes(
                             // Unrecognised escape: keep backslash + char verbatim
                             // and emit a SyntaxWarning (matching CPython 3.12).
                             if (other as u32) > 0x7f {
-                                return Err(PyError::lex(format!(
-                                    "bytes can only contain ASCII literal characters (got {other:?})"
-                                )));
+                                return Err(PyError::lex(
+                                    "bytes can only contain ASCII literal characters".to_string(),
+                                ));
                             }
                             if first_invalid.is_none() {
                                 *first_invalid =
@@ -138,9 +148,9 @@ fn lex_bytes(
                 }
                 Some(&c) => {
                     if (c as u32) > 0x7f {
-                        return Err(PyError::lex(format!(
-                            "bytes can only contain ASCII literal characters (got {c:?})"
-                        )));
+                        return Err(PyError::lex(
+                            "bytes can only contain ASCII literal characters".to_string(),
+                        ));
                     }
                     out.push(c as u8);
                     pos += 1;
@@ -155,6 +165,11 @@ fn lex_bytes(
         if c == quote {
             return Ok((Token::Bytes(out), pos + 1));
         }
+        if c == '\n' || c == '\r' {
+            return Err(unterminated_string_error(
+                chars, start, pos, start_line, false, false,
+            ));
+        }
         if c == '\\' {
             if raw {
                 // In raw mode: backslash is kept literally.
@@ -162,26 +177,30 @@ fn lex_bytes(
                 // ending the string, but the backslash itself is included in the output.
                 // A backslash at end of input is a syntax error.
                 let next = chars.get(pos + 1).copied().ok_or_else(|| {
-                    PyError::lex(
-                        "EOL while scanning bytes literal (trailing backslash in raw bytes)"
-                            .to_string(),
-                    )
+                    unterminated_string_error(chars, start, chars.len(), start_line, false, true)
                 })?;
                 if (next as u32) > 0x7f {
-                    return Err(PyError::lex(format!(
-                        "bytes can only contain ASCII literal characters (got {next:?})"
-                    )));
+                    return Err(PyError::lex(
+                        "bytes can only contain ASCII literal characters".to_string(),
+                    ));
                 }
                 out.push(b'\\');
-                out.push(next as u8);
-                pos += 2;
+                if next == '\r' && chars.get(pos + 2) == Some(&'\n') {
+                    out.push(b'\n');
+                    pos += 3;
+                } else if next == '\r' {
+                    out.push(b'\n');
+                    pos += 2;
+                } else {
+                    out.push(next as u8);
+                    pos += 2;
+                }
                 continue;
             }
             pos += 1;
-            let esc = chars
-                .get(pos)
-                .copied()
-                .ok_or_else(|| PyError::lex("unterminated bytes escape".to_string()))?;
+            let esc = chars.get(pos).copied().ok_or_else(|| {
+                unterminated_string_error(chars, start, chars.len(), start_line, false, true)
+            })?;
             let mapped = match esc {
                 'n' => 0x0a,
                 't' => 0x09,
@@ -250,9 +269,9 @@ fn lex_bytes(
                     // Unrecognised escape: CPython 3.12 keeps the backslash and
                     // the character verbatim and emits a SyntaxWarning.
                     if (other as u32) > 0x7f {
-                        return Err(PyError::lex(format!(
-                            "bytes can only contain ASCII literal characters (got {other:?})"
-                        )));
+                        return Err(PyError::lex(
+                            "bytes can only contain ASCII literal characters".to_string(),
+                        ));
                     }
                     if first_invalid.is_none() {
                         *first_invalid = Some(format!("invalid escape sequence '\\{other}'"));
@@ -269,12 +288,19 @@ fn lex_bytes(
         }
         // Non-ASCII characters not allowed in bytes literals
         if (c as u32) > 0x7f {
-            return Err(PyError::lex(format!(
-                "bytes can only contain ASCII literal characters (got {c:?})"
-            )));
+            return Err(PyError::lex(
+                "bytes can only contain ASCII literal characters".to_string(),
+            ));
         }
         out.push(c as u8);
         pos += 1;
     }
-    Err(PyError::lex("unterminated bytes literal".to_string()))
+    Err(unterminated_string_error(
+        chars,
+        start,
+        chars.len(),
+        start_line,
+        false,
+        true,
+    ))
 }

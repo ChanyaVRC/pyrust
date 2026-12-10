@@ -357,7 +357,10 @@ impl Interpreter {
     }
 
     fn run_startup_source(&mut self, path: &str, src: &str) -> Result<()> {
-        let (program, linenos) = self.parse_source_to_stmts_with_warnings(src, path)?;
+        let (program, linenos) = match self.parse_source_to_stmts_with_warnings(src, path) {
+            Ok(parsed) => parsed,
+            Err(err) => return Err(self.format_top_level_error(err, path, src)),
+        };
         let _int_max_str_digits_guard = IntMaxStrDigitsExecutionGuard::enter(self);
         let result = self
             .try_exec_vm_script_with_src(
@@ -663,7 +666,11 @@ impl Interpreter {
                 )
             }
         };
-        let (program, linenos) = self.parse_source_to_stmts_with_warnings(&src, &resolved_path)?;
+        let (program, linenos) =
+            match self.parse_source_to_stmts_with_warnings(&src, &resolved_path) {
+                Ok(parsed) => parsed,
+                Err(err) => return Err(self.format_top_level_error(err, &resolved_path, &src)),
+            };
 
         self.cold.script_filename = Some(std::sync::Arc::from(resolved_path.as_str()));
         self.cold.script_define_file_dunder = define_file_dunder;
@@ -1055,6 +1062,21 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Format an uncaught top-level parse or compile error (e.g. `SyntaxError`,
+    /// `IndentationError`, `TabError`) with CPython 3.12's `File "...", line N`,
+    /// source line, and caret display, routing through `sys.excepthook` (#4046).
+    pub fn format_top_level_error(&mut self, err: PyError, filename: &str, src: &str) -> PyError {
+        let err = match err.into_kind() {
+            pyrust_core::PyErrorKind::Lex(s) | pyrust_core::PyErrorKind::Parse(s) => {
+                lex_parse_to_exc(PyError::parse(s))
+            }
+            other => PyError::new(other),
+        };
+        let filename_arc: std::sync::Arc<str> = std::sync::Arc::from(filename);
+        let text = self.render_uncaught_text(&err, &[], &filename_arc, src, true);
+        self.dispatch_uncaught_exception(&err, Vec::new(), text, &filename_arc, src)
+    }
+
     /// Format the final exception summary line (e.g. `ValueError: boom`) for
     /// uncaught tracebacks.
     pub(crate) fn format_error_line(&mut self, e: &PyError) -> String {
@@ -1181,12 +1203,21 @@ impl Interpreter {
             pyrust_core::PyErrorKind::Syntax(info) => {
                 let mut info = info.clone();
                 resolve_compile_stage(&mut info, None, None);
+                let is_exact_syntax_error = info.class_name == "SyntaxError";
                 let location = info.lineno.map(|lineno| SyntaxErrorLocation {
                     filename: info.filename.clone().unwrap_or_else(|| "<string>".into()),
                     lineno,
                     offset: info.offset.unwrap_or(-1),
-                    end_lineno: info.end_lineno.unwrap_or(lineno),
-                    end_offset: info.end_offset.unwrap_or(-1),
+                    end_lineno: if is_exact_syntax_error {
+                        info.end_lineno.unwrap_or(lineno)
+                    } else {
+                        lineno
+                    },
+                    end_offset: if is_exact_syntax_error {
+                        info.end_offset.unwrap_or(-1)
+                    } else {
+                        -1
+                    },
                     text: info.text.clone(),
                 });
                 let line = format!("{}: {}", info.class_name, info.msg);
@@ -1298,7 +1329,15 @@ impl Interpreter {
         };
         let code = match compiled {
             Ok(c) => Rc::new(crate::optimizer::optimize(c)),
-            Err(e) => return Some(Err(resolve_compile_error(e, src))),
+            Err(e) => {
+                let err = resolve_compile_error(e, src);
+                if error_mode == ScriptErrorMode::FormatUncaught
+                    && let Some(filename) = self.cold.script_filename.clone()
+                {
+                    return Some(Err(self.format_top_level_error(err, &filename, src)));
+                }
+                return Some(Err(err));
+            }
         };
         // Seed standard module-level dunders (issue #675), including __doc__
         // (issue #711).  Must happen after compilation (so `local_index` is

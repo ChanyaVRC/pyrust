@@ -242,13 +242,9 @@ impl Parser {
             Some(Token::LBrace) => self.parse_dict_or_set_literal(),
             Some(Token::Eof) => match self.unclosed_delimiter() {
                 Some(delimiter) => Err(PyError::parse(format!("'{delimiter}' was never closed"))),
-                None => Err(PyError::parse(
-                    "unexpected token in expression: Some(Eof)".to_string(),
-                )),
+                None => Err(PyError::parse("invalid syntax".to_string())),
             },
-            other => Err(PyError::parse(format!(
-                "unexpected token in expression: {other:?}"
-            ))),
+            _ => Err(PyError::parse("invalid syntax".to_string())),
         }
     }
 
@@ -414,6 +410,7 @@ impl Parser {
         // (PEP 448 dict splat).
         if self.is(&Token::StarStar) {
             self.bump();
+            let mut last_val_start = self.pos;
             let first_splat = self.parse_or()?;
             let mut items = vec![DictItem::DoubleSplat(first_splat)];
             while self.is(&Token::Comma) {
@@ -421,13 +418,17 @@ impl Parser {
                 if self.is(&Token::RBrace) {
                     break;
                 }
-                items.push(self.parse_dict_item()?);
+                let (item, val_start) = self.parse_dict_item()?;
+                last_val_start = val_start;
+                items.push(item);
             }
+            self.check_fstring_missing_comma(last_val_start, &Token::RBrace)?;
             self.expect(&Token::RBrace)?;
             return Ok(Expr::Dict(items));
         }
         // `*expr` at the start commits to a set literal (PEP 448 set splat).
         if self.is(&Token::Star) {
+            let mut last_item_start = self.pos;
             self.bump();
             let first_splat = self.parse_or()?;
             let mut items = vec![Expr::Starred(Box::new(first_splat))];
@@ -436,15 +437,27 @@ impl Parser {
                 if self.is(&Token::RBrace) {
                     break;
                 }
+                last_item_start = self.pos;
                 items.push(self.parse_seq_item()?);
             }
+            self.check_fstring_missing_comma(last_item_start, &Token::RBrace)?;
             self.expect(&Token::RBrace)?;
             return Ok(Expr::Set(items));
         }
+        let mut last_item_start = self.pos;
         let first = self.parse_expr()?;
         if self.is(&Token::Colon) {
             // Dict or dict comprehension
+            let colon_pos = self.pos;
             self.bump();
+            if self.is(&Token::RBrace) || self.is(&Token::Comma) {
+                return Err(self.locate_error_at(
+                    PyError::parse("expression expected after dictionary key and ':'".to_string()),
+                    colon_pos,
+                    colon_pos + 1,
+                ));
+            }
+            let mut last_val_start = self.pos;
             let val = self.parse_expr()?;
             if self.is(&Token::For) || self.is_async_for() {
                 // Dict comprehension: {key: val for ...} or {key: val async for ...}
@@ -464,8 +477,11 @@ impl Parser {
                 if self.is(&Token::RBrace) {
                     break;
                 }
-                items.push(self.parse_dict_item()?);
+                let (item, val_start) = self.parse_dict_item()?;
+                last_val_start = val_start;
+                items.push(item);
             }
+            self.check_fstring_missing_comma(last_val_start, &Token::RBrace)?;
             self.expect(&Token::RBrace)?;
             Ok(Expr::Dict(items))
         } else {
@@ -487,37 +503,92 @@ impl Parser {
                 if self.is(&Token::RBrace) {
                     break;
                 }
+                last_item_start = self.pos;
                 items.push(self.parse_seq_item()?);
             }
+            self.check_fstring_missing_comma(last_item_start, &Token::RBrace)?;
             self.expect(&Token::RBrace)?;
             Ok(Expr::Set(items))
         }
     }
 
     /// Parse one entry inside a dict literal: either `key: value` or `**expr`
-    /// (PEP 448 dict splat).
-    fn parse_dict_item(&mut self) -> Result<DictItem> {
+    /// (PEP 448 dict splat). Returns `(item, val_start)` where `val_start` is
+    /// the token index of the value expression (for missing-comma diagnostics).
+    fn parse_dict_item(&mut self) -> Result<(DictItem, usize)> {
         if self.is(&Token::StarStar) {
+            let val_start = self.pos;
             self.bump();
             let val = self.parse_or()?;
-            Ok(DictItem::DoubleSplat(val))
+            Ok((DictItem::DoubleSplat(val), val_start))
         } else {
+            let key_start = self.pos;
             let k = self.parse_expr()?;
-            self.expect(&Token::Colon)?;
+            if !self.is(&Token::Colon) {
+                if self.is(&Token::Eof)
+                    && let Some(delimiter) = self.unclosed_delimiter()
+                {
+                    return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                }
+                return Err(self.locate_dict_key_colon_error(key_start));
+            }
+            let colon_pos = self.pos;
+            self.bump();
+            if self.is(&Token::RBrace) || self.is(&Token::Comma) {
+                return Err(self.locate_error_at(
+                    PyError::parse("expression expected after dictionary key and ':'".to_string()),
+                    colon_pos,
+                    colon_pos + 1,
+                ));
+            }
+            let val_start = self.pos;
             let v = self.parse_expr()?;
-            Ok(DictItem::Pair(k, v))
+            Ok((DictItem::Pair(k, v), val_start))
         }
+    }
+
+    /// Locate `"':' expected after dictionary key"` at `key_start` with
+    /// `end_offset == 0`, matching CPython 3.12 (`RAISE_SYNTAX_ERROR_STARTING_FROM`).
+    #[cold]
+    fn locate_dict_key_colon_error(&self, key_start: usize) -> PyError {
+        let msg = "':' expected after dictionary key".to_string();
+        if self.line_nos.is_empty() || key_start >= self.tokens.len() {
+            return PyError::parse(msg);
+        }
+        let line = self.line_nos.get(key_start).copied().unwrap_or(0);
+        if line == 0 {
+            return PyError::parse(msg);
+        }
+        let col = i64::from(self.cols.get(key_start).copied().unwrap_or(0));
+        let tok_line = self
+            .line_nos
+            .get(self.pos.min(self.tokens.len() - 1))
+            .copied()
+            .unwrap_or(line);
+        PyError::syntax(crate::error::SyntaxErrorInfo::at_lines(
+            msg,
+            (line, col + 1),
+            (line, 0),
+            crate::error::SyntaxTextRule::ParserLine {
+                tokenizer_lineno: tok_line,
+            },
+            false,
+        ))
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
-    fn expect_ident(&mut self, ctx: &str) -> Result<pyrust_core::Symbol> {
+    fn expect_ident(&mut self, _ctx: &str) -> Result<pyrust_core::Symbol> {
         match self.current().cloned() {
             Some(Token::Ident(name)) => {
                 self.bump();
                 Ok(name)
             }
-            other => Err(PyError::parse(format!("expected {ctx}, found {other:?}"))),
+            Some(Token::Eof) if self.unclosed_delimiter().is_some() => {
+                let delimiter = self.unclosed_delimiter().unwrap();
+                Err(PyError::parse(format!("'{delimiter}' was never closed")))
+            }
+            _ => Err(PyError::parse("invalid syntax".to_string())),
         }
     }
 
@@ -546,10 +617,41 @@ impl Parser {
         {
             Err(PyError::parse(format!("'{delimiter}' was never closed")))
         } else {
-            Err(PyError::parse(format!(
-                "expected {token:?}, found {:?}",
-                self.current()
-            )))
+            Err(PyError::parse("invalid syntax".to_string()))
+        }
+    }
+
+    /// Expect `:` at the end of a compound statement header where CPython 3.12
+    /// unconditionally reports `expected ':'` (`def`, `else`, `try`, `finally`).
+    fn expect_colon(&mut self) -> Result<()> {
+        if self.is(&Token::Colon) {
+            self.bump();
+            Ok(())
+        } else if self.is(&Token::Eof)
+            && let Some(delimiter) = self.unclosed_delimiter()
+        {
+            Err(PyError::parse(format!("'{delimiter}' was never closed")))
+        } else {
+            Err(PyError::parse("expected ':'".to_string()))
+        }
+    }
+
+    /// Expect `:` at the end of a compound statement header where CPython 3.12
+    /// reports `expected ':'` only at end-of-line and `invalid syntax` on any
+    /// other stray token (`if`, `elif`, `while`, `for`, `except`, `with`,
+    /// `class`, `match`, `case`).
+    fn expect_colon_at_eol(&mut self) -> Result<()> {
+        if self.is(&Token::Colon) {
+            self.bump();
+            Ok(())
+        } else if self.is(&Token::Eof)
+            && let Some(delimiter) = self.unclosed_delimiter()
+        {
+            Err(PyError::parse(format!("'{delimiter}' was never closed")))
+        } else if matches!(self.current(), Some(Token::Newline | Token::Eof) | None) {
+            Err(PyError::parse("expected ':'".to_string()))
+        } else {
+            Err(PyError::parse("invalid syntax".to_string()))
         }
     }
 

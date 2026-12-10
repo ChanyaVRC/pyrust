@@ -38,10 +38,12 @@ impl Parser {
                         self.bump();
                         name
                     }
-                    other => {
-                        return Err(PyError::parse(format!(
-                            "expected attribute name after '.', found {other:?}"
-                        )));
+                    Some(Token::Eof) if self.unclosed_delimiter().is_some() => {
+                        let delimiter = self.unclosed_delimiter().unwrap();
+                        return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                    }
+                    _ => {
+                        return Err(PyError::parse("invalid syntax".to_string()));
                     }
                 };
                 // Multi-line attribute access (`obj\n.method(...)`): CPython
