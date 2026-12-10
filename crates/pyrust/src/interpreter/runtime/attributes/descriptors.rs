@@ -441,6 +441,11 @@ pub(crate) fn native_field_get(
                         return Ok(back);
                     }
                 }
+                "f_lineno" | "f_lasti" => {
+                    if let Some(live) = interp.live_frame_attribute(instance, info.attr_name) {
+                        return Ok(live);
+                    }
+                }
                 _ => {}
             }
             match instance.kind() {

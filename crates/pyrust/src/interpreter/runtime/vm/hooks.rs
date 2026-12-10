@@ -1478,6 +1478,8 @@ impl Interpreter {
             } else {
                 "<unknown>".to_string()
             }
+        } else if let Some(filename) = view.script_filename() {
+            filename.to_string()
         } else {
             self.cold
                 .script_filename

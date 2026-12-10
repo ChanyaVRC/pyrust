@@ -1383,6 +1383,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
+            std::sync::Arc::clone(&code.filename),
         ));
         // SAFETY: regs_ptr is valid for regs_len Values for the lifetime of
         // `regs` (a local RegsBuf that outlives this call).  No &mut [Value]
@@ -1535,6 +1536,7 @@ impl Interpreter {
                             // begins with the enclosing function, and `<module>` is a
                             // genuine outer caller.
                             if self.reraise_is_bare
+                                && inner_frames.is_empty()
                                 && tb_frames
                                     .first()
                                     .is_some_and(|f| f.funcname.as_ref() == "<module>")

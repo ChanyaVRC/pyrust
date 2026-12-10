@@ -223,6 +223,7 @@ impl Interpreter {
                     regs_len,
                     Rc::clone(&local_index),
                     Rc::clone(&self.env),
+                    std::sync::Arc::clone(&code.filename),
                 ));
                 let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
                 let namespace_mirror_guard =
@@ -349,6 +350,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
+            std::sync::Arc::clone(&code.filename),
         ));
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
         let namespace_mirror_guard =

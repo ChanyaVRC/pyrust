@@ -715,6 +715,11 @@ impl Interpreter {
                     ))
                 })?;
                 let obj_val = vm_read(regs, obj, num_locals)?;
+                // A frame object's live `f_lineno` / `f_lasti` are those of the
+                // instruction reading them (G12, #4049).
+                if obj_val.is_builtin_object() {
+                    Self::publish_frame_line_for_attr(&obj_val, name.as_ref(), code, pc - 1);
+                }
                 let result = self.get_attr(&obj_val, name)?;
                 regs[dst as usize] = result;
                 // Fill the cache after the slow path.  `fill_get_attr_cache` is

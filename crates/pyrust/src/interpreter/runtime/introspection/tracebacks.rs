@@ -263,12 +263,13 @@ impl Interpreter {
                 },
                 (None, None, None) => TracebackCatchCodeSnapshot::Module {
                     // Materialization may happen through another Interpreter after
-                    // an imported child has been dropped. Retain this source
-                    // identity instead of consulting the later materializer.
-                    filename: self
-                        .cold
-                        .script_filename
-                        .clone()
+                    // an imported child has been dropped. Retain this frame's own
+                    // `co_filename` (including nested `exec`/`eval` frames, G13,
+                    // #4049) instead of consulting the later materializer.
+                    filename: last_view
+                        .and_then(|view| view.script_filename())
+                        .cloned()
+                        .or_else(|| self.cold.script_filename.clone())
                         .unwrap_or_else(|| std::sync::Arc::from("<unknown>")),
                 },
             };
@@ -501,7 +502,9 @@ impl Interpreter {
                     TracebackCatchCodeSnapshot::Module { filename },
                     CatchFrameLocals::Module,
                 ) => {
-                    let script_filename = self.cold.script_filename.as_ref();
+                    let script_filename = view
+                        .script_filename()
+                        .or(self.cold.script_filename.as_ref());
                     Rc::ptr_eq(state.catch_globals.environment(), script_env)
                         && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
                             std::sync::Arc::ptr_eq(current, filename) || current == filename

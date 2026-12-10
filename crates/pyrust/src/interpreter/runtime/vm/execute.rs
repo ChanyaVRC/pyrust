@@ -85,6 +85,11 @@ impl Interpreter {
             macro_rules! tramp_return {
                 ($v:expr) => {{
                     let __v = $v;
+                    // A frame object that escaped keeps the position of its
+                    // last executed instruction (G12, #4049).
+                    if self.vm_frame_caches.is_some() {
+                        self.publish_returning_frame_position(code, pc);
+                    }
                     let mut __st = unwind_state!();
                     match self.vm_tramp_return(__v, &mut __st) {
                         None => continue 'vm,

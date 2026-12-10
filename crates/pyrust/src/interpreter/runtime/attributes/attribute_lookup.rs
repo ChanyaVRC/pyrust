@@ -429,13 +429,19 @@ impl Interpreter {
                 {
                     return Ok(val);
                 }
-                if matches!(name, "f_locals" | "f_back") && pyrust_builtins::frame::is_frame(target)
+                if matches!(name, "f_locals" | "f_back" | "f_lineno" | "f_lasti")
+                    && pyrust_builtins::frame::is_frame(target)
                 {
                     match name {
                         "f_locals" => self.refresh_live_frame_locals_for_attribute(target),
                         "f_back" => {
                             if let Some(back) = self.live_frame_back_for_attribute(target) {
                                 return Ok(back);
+                            }
+                        }
+                        "f_lineno" | "f_lasti" => {
+                            if let Some(live) = self.live_frame_attribute(target, name) {
+                                return Ok(live);
                             }
                         }
                         _ => unreachable!("matched frame attribute above"),
