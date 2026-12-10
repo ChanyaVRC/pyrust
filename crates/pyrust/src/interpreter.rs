@@ -1440,6 +1440,14 @@ pub(crate) struct SysRuntimeState {
     pub(crate) import_time_header_printed: bool,
     pub(crate) import_time_level: usize,
     pub(crate) import_time_accumulated_us: u64,
+    /// CPython's startup `sys.meta_path` finders (`BuiltinImporter`,
+    /// `FrozenImporter`, `PathFinder`) once they have been installed on first
+    /// observation (issue #4048).  The import statement resolves these
+    /// natively instead of calling their `find_spec`.
+    pub(crate) default_meta_path: Vec<Value>,
+    /// Set when installing `default_meta_path` has started, so a re-entrant
+    /// observation of `sys.meta_path` does not install it twice.
+    pub(crate) default_meta_path_requested: bool,
 }
 
 impl Default for SysRuntimeState {
@@ -1458,6 +1466,8 @@ impl Default for SysRuntimeState {
             import_time_header_printed: false,
             import_time_level: 0,
             import_time_accumulated_us: 0,
+            default_meta_path: Vec::new(),
+            default_meta_path_requested: false,
         }
     }
 }

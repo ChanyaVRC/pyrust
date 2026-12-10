@@ -71,6 +71,21 @@ fn opt_val(v: OptValueRef<'_>, default: Value) -> Value {
     }
 }
 
+/// The module docstring of each `unittest.*` submodule in CPython 3.12.3
+/// (`async_case`, `signals` and `_log` have none).
+fn submodule_doc(short_name: &str) -> Option<&'static str> {
+    match short_name {
+        "case" => Some("Test case implementation"),
+        "loader" => Some("Loading unittests."),
+        "main" => Some("Unittest main program"),
+        "result" => Some("Test result object"),
+        "runner" => Some("Running tests"),
+        "suite" => Some("TestSuite"),
+        "util" => Some("Various utility functions."),
+        _ => None,
+    }
+}
+
 fn make_submodule(
     interp: &mut Interpreter,
     short_name: &str,
@@ -78,7 +93,13 @@ fn make_submodule(
 ) -> Result<Value> {
     let full_name = format!("unittest.{short_name}");
     let mut py_mod = PyModule::new(full_name.clone(), ModuleAttrs::default());
+    if let Some(doc) = submodule_doc(short_name) {
+        py_mod.insert_attr("__doc__".to_string(), Value::string(doc));
+    }
     py_mod.insert_attr("__package__".to_string(), Value::string("unittest"));
+    // `__spec__` / `__loader__` are the built-in spec every native module
+    // gets, built on first observation (issues #3851, #4048).
+    py_mod.set_pending_spec(true);
     if !matches!(short_name, "_log" | "async_case") {
         py_mod.insert_attr("__unittest".to_string(), Value::bool_(true));
     }

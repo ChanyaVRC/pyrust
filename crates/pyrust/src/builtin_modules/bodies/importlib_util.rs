@@ -21,8 +21,10 @@
 // keyed with the raw pyc magic number).
 //
 // PyRust specifics kept from the previous implementation:
-// - `sys.meta_path` is empty here, so `_find_spec` falls back to the built-in
-//   module table and then to `importlib.machinery.PathFinder`.
+// - `sys.meta_path` holds CPython's `[BuiltinImporter, FrozenImporter,
+//   PathFinder]` (issue #4048); `PathFinder` answers native stdlib modules
+//   with their built-in spec.  When every finder misses (or the defaults were
+//   removed), `_find_spec` still falls back to the built-in module table.
 // - `find_spec` synthesises a spec for modules the runtime loaded natively
 //   whose `__spec__` slot is still `None` (CPython would raise `ValueError`).
 // - A module object created by `types.ModuleType` cannot change its class, so
@@ -762,7 +764,7 @@ fn module_spec(
     )
 }
 
-fn builtin_spec(interp: &mut Interpreter, name: &str) -> Result<Value> {
+pub(crate) fn builtin_spec(interp: &mut Interpreter, name: &str) -> Result<Value> {
     let importer = machinery_attr(interp, "BuiltinImporter")?;
     let is_package = crate::builtin_modules::is_builtin_package(name);
     let spec = module_spec(

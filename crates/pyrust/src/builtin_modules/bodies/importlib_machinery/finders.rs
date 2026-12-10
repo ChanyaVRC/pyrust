@@ -458,6 +458,57 @@ pub(super) fn path_finder_get_spec(
     Ok(spec)
 }
 
+/// The native stdlib module `PathFinder` resolves for `fullname` on `path`
+/// (issue #4048).
+///
+/// CPython finds `json`, `email.message`, ... as source files under
+/// `sys._stdlib_dir`; PyRust compiles them in, so `PathFinder` answers with
+/// the native module's spec, exactly as the import statement (which prefers
+/// native modules over `sys.path`) would load it:
+///
+/// - a top-level name with `path=None` (a `sys.path` search), and
+/// - a submodule searched on its native parent package's `__path__`.
+///
+/// Modules that are built into CPython itself (`sys.builtin_module_names`)
+/// are never found by `PathFinder`, as in CPython.
+fn native_stdlib_spec(
+    interp: &mut Interpreter,
+    fullname: &Value,
+    path: &Value,
+) -> Result<Option<Value>> {
+    let Some(name) = fullname.as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let native = crate::builtin_modules::is_builtin_module(&name)
+        || crate::builtin_modules::runpy::native_modules::is_native_package_main_submodule(&name);
+    if !native || crate::builtin_modules::sys::is_cpython_builtin_module_name(&name) {
+        return Ok(None);
+    }
+    let on_path = match name.rsplit_once('.') {
+        None => path.is_none(),
+        Some((parent, _)) => {
+            if path.is_none() {
+                return Ok(None);
+            }
+            let mut found = false;
+            for entry in interp.collect_iterable(path)? {
+                if let Some(entry) = entry.as_str()
+                    && crate::builtin_modules::native_packages::package_for_dir(interp, entry)
+                        .is_some_and(|package| package == parent)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+    };
+    if !on_path {
+        return Ok(None);
+    }
+    util::builtin_spec(interp, &name).map(Some)
+}
+
 pub(super) fn path_finder_find_spec(
     interp: &mut Interpreter,
     cls: &Value,
@@ -465,6 +516,9 @@ pub(super) fn path_finder_find_spec(
     path: Value,
     target: &Value,
 ) -> Result<Value> {
+    if let Some(spec) = native_stdlib_spec(interp, fullname, &path)? {
+        return Ok(spec);
+    }
     let path = if path.is_none() {
         sys_attr(interp, "path")?
     } else {

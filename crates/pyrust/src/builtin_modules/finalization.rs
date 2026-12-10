@@ -117,13 +117,57 @@ pub(crate) fn post_load_deferred(
     if observed == Some("path_importer_cache") {
         return interpreter.materialize_pending_default_finders();
     }
+    // `sys.meta_path` alone only needs the meta-path finders, not `zipimport`.
+    if observed == Some("meta_path") {
+        return install_default_meta_path(interpreter, module);
+    }
     if observed.is_some_and(|attribute| !matches!(attribute, "path_hooks" | "modules" | "__dict__"))
     {
         return Ok(());
     }
     module.borrow().set_deferred_init(false);
     interpreter.materialize_pending_default_finders()?;
+    install_default_meta_path(interpreter, module)?;
     install_startup_path_hooks(interpreter, module)
+}
+
+/// Put CPython 3.12's startup meta-path finders,
+/// `[BuiltinImporter, FrozenImporter, PathFinder]`, at the front of
+/// `sys.meta_path` the first time it can be observed (issue #4048).
+///
+/// Runs at most once per interpreter.  The finders are recorded in the `sys`
+/// runtime state so the import statement keeps resolving built-in and
+/// path-based modules natively where they stand in `sys.meta_path`, while a
+/// user finder placed before them (`insert(0, ...)`) is consulted first and
+/// one placed after them (`append(...)`) only when they find nothing.
+fn install_default_meta_path(
+    interpreter: &mut Interpreter,
+    sys_module: &Rc<std::cell::RefCell<crate::value::PyModule>>,
+) -> crate::error::Result<()> {
+    let already = interpreter
+        .features()
+        .sys_with(|state| state.default_meta_path_requested);
+    if already {
+        return Ok(());
+    }
+    interpreter.features().sys_mut().default_meta_path_requested = true;
+    let bootstrap = interpreter.load_module("_frozen_importlib")?;
+    let external = interpreter.load_module("_frozen_importlib_external")?;
+    let finders = vec![
+        interpreter.get_attr(&bootstrap, "BuiltinImporter")?,
+        interpreter.get_attr(&bootstrap, "FrozenImporter")?,
+        interpreter.get_attr(&external, "PathFinder")?,
+    ];
+    let meta_path = sys_module.borrow().get_attr_value("meta_path");
+    if let Some(meta_path) = meta_path
+        && matches!(meta_path.kind(), ValueKind::List(_))
+    {
+        for (index, finder) in finders.iter().enumerate() {
+            meta_path.list_insert(index, finder.clone())?;
+        }
+    }
+    interpreter.features().sys_mut().default_meta_path = finders;
+    Ok(())
 }
 
 /// Import `zipimport`, `_frozen_importlib`, and `_frozen_importlib_external`,

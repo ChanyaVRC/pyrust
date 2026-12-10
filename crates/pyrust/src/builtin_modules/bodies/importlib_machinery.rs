@@ -26,6 +26,9 @@
 //   and `ExtensionFileLoader` cannot load extension modules (`ImportError`).
 // - `BuiltinImporter` consults `sys.builtin_module_names` (PyRust's
 //   `_imp.is_builtin` also reports its native stdlib modules).
+// - `PathFinder.find_spec` answers a native stdlib module CPython loads from
+//   `Lib/` (`json`, or `json.decoder` on `json.__path__`) with its built-in
+//   spec, as the import statement loads it (issue #4048).
 //
 // Reference: <https://docs.python.org/3.12/library/importlib.html#module-importlib.machinery>
 

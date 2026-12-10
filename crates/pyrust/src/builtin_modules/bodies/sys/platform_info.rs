@@ -504,20 +504,135 @@ pub(super) fn make_implementation() -> Value {
     )
 }
 
-/// Build `sys.builtin_module_names`.
+/// CPython 3.12.3's `sys.builtin_module_names` on Windows: the modules
+/// `PC/config.c` compiles into `python312.dll`.
+#[cfg(windows)]
+const CPYTHON_BUILTIN_MODULE_NAMES: &[&str] = &[
+    "_abc",
+    "_ast",
+    "_bisect",
+    "_blake2",
+    "_codecs",
+    "_codecs_cn",
+    "_codecs_hk",
+    "_codecs_iso2022",
+    "_codecs_jp",
+    "_codecs_kr",
+    "_codecs_tw",
+    "_collections",
+    "_contextvars",
+    "_csv",
+    "_datetime",
+    "_functools",
+    "_heapq",
+    "_imp",
+    "_io",
+    "_json",
+    "_locale",
+    "_lsprof",
+    "_md5",
+    "_multibytecodec",
+    "_opcode",
+    "_operator",
+    "_pickle",
+    "_random",
+    "_sha1",
+    "_sha2",
+    "_sha3",
+    "_signal",
+    "_sre",
+    "_stat",
+    "_statistics",
+    "_string",
+    "_struct",
+    "_symtable",
+    "_thread",
+    "_tokenize",
+    "_tracemalloc",
+    "_typing",
+    "_warnings",
+    "_weakref",
+    "_winapi",
+    "_xxinterpchannels",
+    "_xxsubinterpreters",
+    "array",
+    "atexit",
+    "audioop",
+    "binascii",
+    "builtins",
+    "cmath",
+    "errno",
+    "faulthandler",
+    "gc",
+    "itertools",
+    "marshal",
+    "math",
+    "mmap",
+    "msvcrt",
+    "nt",
+    "sys",
+    "time",
+    "winreg",
+    "xxsubtype",
+    "zlib",
+];
+
+/// CPython 3.12.3's `sys.builtin_module_names` on a POSIX shared-library
+/// build: the interpreter core plus `Modules/Setup.bootstrap`.  Every other
+/// extension module is a `lib-dynload` shared object there.
+#[cfg(not(windows))]
+const CPYTHON_BUILTIN_MODULE_NAMES: &[&str] = &[
+    "_abc",
+    "_ast",
+    "_codecs",
+    "_collections",
+    "_functools",
+    "_imp",
+    "_io",
+    "_locale",
+    "_operator",
+    "_signal",
+    "_sre",
+    "_stat",
+    "_string",
+    "_symtable",
+    "_thread",
+    "_tokenize",
+    "_tracemalloc",
+    "_typing",
+    "_warnings",
+    "_weakref",
+    "atexit",
+    "builtins",
+    "errno",
+    "faulthandler",
+    "gc",
+    "itertools",
+    "marshal",
+    "posix",
+    "pwd",
+    "sys",
+    "time",
+    "xxsubtype",
+];
+
+/// Whether CPython 3.12.3 compiles `name` into the interpreter on this
+/// platform (`name in sys.builtin_module_names`, before restricting the tuple
+/// to the modules PyRust provides).
+pub(crate) fn is_cpython_builtin_module_name(name: &str) -> bool {
+    CPYTHON_BUILTIN_MODULE_NAMES.contains(&name)
+}
+
+/// Build `sys.builtin_module_names`: CPython 3.12.3's sorted tuple for this
+/// platform, restricted to the modules PyRust provides (issue #4048).
 pub(super) fn make_builtin_module_names() -> Value {
-    let names = [
-        "_thread",
-        "_tracemalloc",
-        "builtins",
-        "errno",
-        "faulthandler",
-        "gc",
-        "marshal",
-        "sys",
-        "time",
-    ];
-    Value::tuple(names.iter().map(|n| Value::string(*n)).collect())
+    Value::tuple(
+        CPYTHON_BUILTIN_MODULE_NAMES
+            .iter()
+            .filter(|name| crate::builtin_modules::is_builtin_module(name))
+            .map(|name| Value::string(*name))
+            .collect(),
+    )
 }
 
 #[cfg(windows)]

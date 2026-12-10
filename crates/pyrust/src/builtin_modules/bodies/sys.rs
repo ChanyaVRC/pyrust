@@ -38,7 +38,8 @@ mod version_info;
 pub(crate) use exports::REGS;
 pub(crate) use namespace::module;
 pub(crate) use platform_info::{
-    default_sys_prefix, detect_pyvenv_startup, parse_pyvenv_cfg, stdlib_dir_for_prefix,
+    default_sys_prefix, detect_pyvenv_startup, is_cpython_builtin_module_name, parse_pyvenv_cfg,
+    stdlib_dir_for_prefix,
 };
 pub(crate) use version_info::deferred_flags;
 
