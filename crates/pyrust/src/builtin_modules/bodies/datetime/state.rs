@@ -312,16 +312,37 @@ fn pick(classes: &Classes, kind: Kind) -> &ClassRc {
     }
 }
 
+/// Fast pointer-identity check against the newest registered generation.
+#[inline]
+pub(super) fn is_exact_current(class: &ClassRc, kind: Kind) -> bool {
+    GENERATIONS.with(|g| {
+        g.borrow()
+            .last()
+            .is_some_and(|c| Rc::ptr_eq(pick(c, kind), class))
+    })
+}
+
 /// `type is <module class>` for any import generation.
 pub(super) fn is_exact(class: &ClassRc, kind: Kind) -> bool {
-    GENERATIONS.with(|g| g.borrow().iter().any(|c| Rc::ptr_eq(pick(c, kind), class)))
+    GENERATIONS.with(|g| {
+        g.borrow()
+            .iter()
+            .rev()
+            .any(|c| Rc::ptr_eq(pick(c, kind), class))
+    })
 }
 
 /// `issubclass(class, <module class>)` for any import generation.
 pub(super) fn is_subclass(class: &ClassRc, kind: Kind) -> bool {
     GENERATIONS.with(|g| {
-        g.borrow()
-            .iter()
+        let gens = g.borrow();
+        if gens
+            .last()
+            .is_some_and(|c| Rc::ptr_eq(pick(c, kind), class))
+        {
+            return true;
+        }
+        gens.iter()
             .any(|c| class_is_subclass_of(class, pick(c, kind)))
     })
 }
