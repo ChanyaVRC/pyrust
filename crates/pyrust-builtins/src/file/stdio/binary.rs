@@ -159,6 +159,7 @@ fn os_error(errno: i64, strerror: &str) -> PyError {
         strerror: strerror.to_string(),
         filename: None,
         filename2: None,
+        winerror: None,
     })
 }
 

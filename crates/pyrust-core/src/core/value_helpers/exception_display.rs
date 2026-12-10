@@ -279,17 +279,21 @@ fn exception_to_string(instance: &Rc<RefCell<PyInstance>>) -> String {
     let is_key_error = class_chain_contains_builtin_exception(&instance.borrow().class, "KeyError");
 
     // CPython's `OSError.__str__` (and all subclasses) formats as
-    // "[Errno N] strerror" or "[Errno N] strerror: repr(filename)" when the
-    // errno/strerror C members were initialised (by `OSError.__new__`, or by
-    // `OSError.__init__` when a subclass overrides it).  An unset member is an
-    // absent native slot here (the C `NULL`), distinct from one explicitly
-    // set to None, which still renders — CPython's `OSError_str`
-    // (Objects/exceptions.c) checks the pointers for NULL, not Py_None.
-    // With the 5-arg form, if filename2 is also non-None: "... -> repr(filename2)".
-    // A set filename renders even when errno/strerror are unset ("None").
+    // "[Errno N] strerror" or "[WinError N] strerror" (on Windows when the
+    // `winerror` slot is present), with optional ": repr(filename)" and
+    // " -> repr(filename2)".  An unset member is an absent native slot here
+    // (the C `NULL`), distinct from one explicitly set to None, which still
+    // renders — CPython's `OSError_str` (Objects/exceptions.c) checks the
+    // pointers for NULL, not Py_None.  A set filename renders even when
+    // errno/winerror/strerror are unset ("None").
     if class_chain_contains_builtin_exception(&instance.borrow().class, "OSError") {
         let borrowed = instance.borrow();
         let errno_val = borrowed.attrs.get_slot("errno");
+        let winerror_val = if cfg!(windows) {
+            borrowed.attrs.get_slot("winerror")
+        } else {
+            None
+        };
         let strerror_val = borrowed.attrs.get_slot("strerror");
         let filename_val = borrowed
             .attrs
@@ -301,8 +305,17 @@ fn exception_to_string(instance: &Rc<RefCell<PyInstance>>) -> String {
             .filter(|filename2| !filename2.is_none());
         let or_none =
             |value: Option<&Value>| value.map_or_else(|| "None".to_owned(), Value::to_py_str);
-        let base = format!("[Errno {}] {}", or_none(errno_val), or_none(strerror_val));
-        match (filename_val, errno_val.zip(strerror_val)) {
+        let (label, code_val) = if let Some(we) = winerror_val {
+            ("WinError", Some(we))
+        } else {
+            ("Errno", errno_val)
+        };
+        let base = format!(
+            "[{label} {}] {}",
+            or_none(code_val),
+            or_none(strerror_val)
+        );
+        match (filename_val, code_val.zip(strerror_val)) {
             (Some(fname), _) => {
                 let with_fname = format!("{}: {}", base, fname.repr_raw());
                 return match filename2_val {

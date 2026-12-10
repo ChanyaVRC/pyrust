@@ -79,7 +79,7 @@ fn clone_file_from_fd(fd: i64) -> std::io::Result<std::fs::File> {
         #[cfg(unix)]
         return Err(std::io::Error::from_raw_os_error(libc::EBADF));
         #[cfg(windows)]
-        return Err(std::io::Error::from_raw_os_error(9));
+        return Err(std::io::Error::from_raw_os_error(6));
     }
     if let Ok(file) = super::os::clone_fd(fd) {
         return Ok(file);
@@ -100,7 +100,7 @@ fn clone_file_from_fd(fd: i64) -> std::io::Result<std::fs::File> {
     }
     #[cfg(windows)]
     {
-        Err(std::io::Error::from_raw_os_error(9))
+        Err(std::io::Error::from_raw_os_error(6))
     }
 }
 
@@ -270,10 +270,9 @@ fn init_mmap_state(fileno: i64, length: i64, access: MmapAccess, offset: i64) ->
     let gran = get_allocation_granularity();
     if offset % gran != 0 {
         #[cfg(unix)]
-        let err = std::io::Error::from_raw_os_error(libc::EINVAL);
+        return Err(PyError::from_errno(i64::from(libc::EINVAL), None));
         #[cfg(windows)]
-        let err = std::io::Error::from_raw_os_error(22);
-        return Err(PyError::from_io_error(&err, None));
+        return Err(PyError::from_errno(22, None));
     }
     let offset_u64 = offset as u64;
 

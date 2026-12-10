@@ -118,57 +118,12 @@ pub(crate) fn as_handle(raw: isize) -> HANDLE {
 
 /// `winerror_to_errno()` of CPython's `PC/errmap.h`.
 pub(crate) fn winerror_to_errno(winerror: u32) -> i64 {
-    let winerror = if winerror & 0xFFFF_0000 == 0x8007_0000 {
-        winerror & 0xFFFF
-    } else {
-        winerror
-    };
-    if (10000..12000).contains(&winerror) {
-        return match winerror {
-            10004 | 10009 | 10013 | 10014 | 10022 | 10024 => i64::from(winerror - 10000),
-            _ => i64::from(winerror),
-        };
-    }
-    match winerror {
-        2 | 3 | 15 | 18 | 53 | 67 | 161 | 206 => 2,
-        10 => 7,
-        11 | 188..=202 => 8,
-        6 | 114 | 130 => 9,
-        128 | 129 => 10,
-        89 | 164 | 215 => 11,
-        7 | 8 | 9 | 1816 => 12,
-        5 | 16 | 19..=34 | 35 | 36 | 65 | 82 | 83 | 108 | 132 | 158 | 167 => 13,
-        80 | 183 => 17,
-        17 => 18,
-        267 => 20,
-        4 => 24,
-        112 => 28,
-        109 | 232 => 32,
-        145 => 41,
-        1113 => 42,
-        _ => 22,
-    }
+    pyrust_core::winerror_to_errno(winerror)
 }
 
 /// The `OSError` subclass CPython picks for a (Windows) `errno`.
 pub(crate) fn errno_exception_class(errno: i64) -> &'static str {
-    match errno {
-        11 | 10035 | 10036 | 10037 => "BlockingIOError",
-        10 => "ChildProcessError",
-        32 | 10058 => "BrokenPipeError",
-        10053 => "ConnectionAbortedError",
-        10061 => "ConnectionRefusedError",
-        10054 => "ConnectionResetError",
-        17 => "FileExistsError",
-        2 => "FileNotFoundError",
-        21 => "IsADirectoryError",
-        20 => "NotADirectoryError",
-        4 => "InterruptedError",
-        1 | 13 => "PermissionError",
-        3 => "ProcessLookupError",
-        10060 => "TimeoutError",
-        _ => "OSError",
-    }
+    pyrust_core::errno_to_oserror_class(errno).unwrap_or("OSError")
 }
 
 /// The system message for `code`, as `FormatMessageW` gives it, with
@@ -241,7 +196,7 @@ pub(crate) fn win_error_as(
             },
             ExpandedCallArg {
                 name: None,
-                value: Value::string(message.clone()),
+                value: Value::string(message),
             },
             ExpandedCallArg {
                 name: None,
@@ -251,13 +206,14 @@ pub(crate) fn win_error_as(
                 name: None,
                 value: Value::int(i64::from(code)),
             },
+            ExpandedCallArg {
+                name: None,
+                value: Value::none(),
+            },
         ],
     );
     match created {
-        Ok(exc) => {
-            let _ = interp.assign_attr(exc.clone(), "winerror", Value::int(i64::from(code)));
-            PyError::raised(exc)
-        }
+        Ok(exc) => PyError::raised(exc),
         Err(err) => err,
     }
 }

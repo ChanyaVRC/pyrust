@@ -166,10 +166,10 @@ pub(super) fn mkstemp_inner(
                 if windows() && is_writable_dir(interp, &dir)? {
                     continue;
                 }
-                return Err(PyError::from_io_error(&err, Some(&path_display(&file))));
+                return Err(PyError::from_crt_io_error(&err, Some(&path_display(&file))));
             }
             Created::Failed(err) => {
-                return Err(PyError::from_io_error(&err, Some(&path_display(&file))));
+                return Err(PyError::from_crt_io_error(&err, Some(&path_display(&file))));
             }
         }
     }

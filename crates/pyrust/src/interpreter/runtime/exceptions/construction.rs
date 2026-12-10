@@ -358,7 +358,7 @@ impl Interpreter {
                 Some("OSError" | "BlockingIOError")
             );
         let constructor_args = may_select_exact_blocking_io.then(|| values.clone());
-        let instance = instantiate_exception_with_kinds(class, values, &kinds);
+        let instance = try_instantiate_exception_with_kinds(class, values, &kinds)?;
         if let Some(constructor_args) = constructor_args {
             finalize_blocking_io_constructor(self, &instance, &constructor_args)?;
         }
@@ -418,7 +418,7 @@ impl Interpreter {
             reject_keyword_args_expanded(&class_name, rest)?;
         }
         let values: Vec<Value> = rest.iter().map(|arg| arg.value.clone()).collect();
-        let instance = instantiate_exception_with_kinds(class, values.clone(), &kinds);
+        let instance = try_instantiate_exception_with_kinds(class, values.clone(), &kinds)?;
         finalize_blocking_io_constructor(self, &instance, &values)?;
         Ok(instance)
     }
@@ -442,7 +442,7 @@ impl Interpreter {
             reject_keyword_args_expanded(&class_name, rest)?;
         }
         let values: Vec<Value> = rest.iter().map(|arg| arg.value.clone()).collect();
-        oserror_parse_constructor_args(&values).store(&mut instance.borrow_mut().attrs);
+        oserror_parse_constructor_args(&values)?.store(&mut instance.borrow_mut().attrs);
         Ok(Value::none())
     }
 

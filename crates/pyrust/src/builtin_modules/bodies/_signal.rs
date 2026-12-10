@@ -351,6 +351,7 @@ fn einval_error() -> PyError {
         strerror: "Invalid argument".to_string(),
         filename: None,
         filename2: None,
+        winerror: None,
     })
 }
 

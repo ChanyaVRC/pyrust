@@ -742,22 +742,27 @@ pyrust_module! {
         };
         let oserror_cls = crate::interpreter::lookup_exc_class("OSError")
             .ok_or_else(|| PyError::runtime("OSError class not found".to_string()))?;
-        let exc = _interp.call_function_expanded(
+        _interp.call_function_expanded(
             Value::py_class(oserror_cls),
             &[
                 ExpandedCallArg {
                     name: None,
-                    value: Value::int(i64::from(err_code)),
+                    value: Value::none(),
                 },
                 ExpandedCallArg {
                     name: None,
-                    value: Value::string(msg.clone()),
+                    value: Value::string(msg),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::none(),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: Value::int(i64::from(err_code)),
                 },
             ],
-        )?;
-        let _ = _interp.assign_attr(exc.clone(), "winerror", Value::int(i64::from(err_code)));
-        let _ = _interp.assign_attr(exc.clone(), "strerror", Value::string(msg));
-        Ok(exc)
+        )
     }
 
     fn _reset_cache() -> Result<Value> {

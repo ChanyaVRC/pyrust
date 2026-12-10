@@ -84,10 +84,24 @@ pub(crate) fn ebadf_error() -> std::io::Error {
     {
         std::io::Error::from_raw_os_error(libc::EBADF)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Win32 `ERROR_INVALID_HANDLE` (6), which maps to POSIX `EBADF` (9).
+        std::io::Error::from_raw_os_error(6)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::io::Error::from_raw_os_error(9)
     }
+}
+
+/// CRT `OSError(EBADF, 'Bad file descriptor')` (`winerror = None`).
+pub(crate) fn ebadf_py_error() -> PyError {
+    #[cfg(unix)]
+    let code = i64::from(libc::EBADF);
+    #[cfg(not(unix))]
+    let code = 9;
+    PyError::from_errno(code, None)
 }
 
 /// Register an open `std::fs::File` in the descriptor table and return its fd.
@@ -473,7 +487,7 @@ pub(super) fn open_path(
         }
         let file = opts
             .open(p)
-            .map_err(|e| PyError::from_io_error(&e, Some(&p_str)))?;
+            .map_err(|e| PyError::from_crt_io_error(&e, Some(&p_str)))?;
         let fd = register_fd(file);
         Ok(Value::int(fd))
     }
@@ -509,7 +523,7 @@ pub(super) fn fdopen(
 }
 
 pub(super) fn close_fd(fd: i64) -> Result<Value> {
-    close_fd_raw(fd).map_err(|e| PyError::from_io_error(&e, None))?;
+    close_fd_raw(fd).map_err(|e| PyError::from_crt_io_error(&e, None))?;
     Ok(Value::none())
 }
 
@@ -554,6 +568,7 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
                         strerror: "Resource temporarily unavailable".to_string(),
                         filename: None,
                         filename2: None,
+                        winerror: None,
                     }));
                 }
                 return Err(PyError::from_io_error(
@@ -594,7 +609,7 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
@@ -625,12 +640,12 @@ pub(super) fn write_fd(fd: i64, data: PyBytesLike<'_>) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
 pub(super) fn dup(fd: i64) -> Result<Value> {
-    let cloned = clone_fd(fd).map_err(|e| PyError::from_io_error(&e, None))?;
+    let cloned = clone_fd(fd).map_err(|e| PyError::from_crt_io_error(&e, None))?;
     // PEP 446: duplicated fds are non-inheritable by default.
     #[cfg(unix)]
     {
@@ -650,7 +665,7 @@ pub(super) fn dup(fd: i64) -> Result<Value> {
 
 pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
     if fd < 0 || fd2 < 0 {
-        return Err(PyError::from_io_error(&ebadf_error(), None));
+        return Err(ebadf_py_error());
     }
     if fd == fd2 {
         // Verify fd is valid, then update its inheritable flag.
@@ -685,7 +700,7 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        let cloned = clone_fd(fd).map_err(|e| PyError::from_io_error(&e, None))?;
+        let cloned = clone_fd(fd).map_err(|e| PyError::from_crt_io_error(&e, None))?;
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -761,7 +776,7 @@ pub(super) fn lseek(fd: i64, pos: i64, whence: i64) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
@@ -794,7 +809,7 @@ pub(super) fn fsync(fd: i64) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
@@ -826,7 +841,7 @@ pub(super) fn ftruncate(fd: i64, length: i64) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        Err(PyError::from_io_error(&ebadf_error(), None))
+        Err(ebadf_py_error())
     }
 }
 
@@ -863,9 +878,9 @@ pub(super) fn truncate(
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(&pb)
-        .map_err(|e| PyError::from_io_error(&e, Some(&p_str)))?;
+        .map_err(|e| PyError::from_crt_io_error(&e, Some(&p_str)))?;
     file.set_len(length as u64)
-        .map_err(|e| PyError::from_io_error(&e, Some(&p_str)))?;
+        .map_err(|e| PyError::from_crt_io_error(&e, Some(&p_str)))?;
     Ok(Value::none())
 }
 
@@ -1080,6 +1095,7 @@ pub(super) fn get_blocking(fd: i64) -> Result<Value> {
                 strerror: "Bad file descriptor".to_string(),
                 filename: None,
                 filename2: None,
+                winerror: None,
             }));
         };
         let mut state: u32 = 0;
@@ -1151,6 +1167,7 @@ pub(super) fn set_blocking(fd: i64, blocking: bool) -> Result<Value> {
                 strerror: "Bad file descriptor".to_string(),
                 filename: None,
                 filename2: None,
+                winerror: None,
             }));
         };
         let mode: u32 = if blocking { PIPE_WAIT } else { PIPE_NOWAIT };

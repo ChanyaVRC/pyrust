@@ -61,12 +61,7 @@ pub(super) fn strerror(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
         ));
     }
     let code = require_int(fn_name, &args[0].value, "code")?;
-    let raw = std::io::Error::from_raw_os_error(code as i32).to_string();
-    let message = match raw.rfind(" (os error ") {
-        Some(index) => raw[..index].to_string(),
-        None => raw,
-    };
-    Ok(Value::string(message))
+    Ok(Value::string(pyrust_core::crt_strerror(code as i32)))
 }
 
 pub(super) fn get_terminal_size(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {

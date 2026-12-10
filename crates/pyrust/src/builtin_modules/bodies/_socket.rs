@@ -907,6 +907,7 @@ fn os_error(errno: i64, strerror: &str) -> PyError {
         strerror: strerror.to_string(),
         filename: None,
         filename2: None,
+        winerror: None,
     })
 }
 
@@ -931,44 +932,60 @@ fn io_error_to_socket_py(err: &std::io::Error, timeout: Option<Duration>) -> PyE
             }
         }
         ErrorKind::ConnectionRefused => {
-            let raw = err.raw_os_error().map_or(plat::ECONNREFUSED, i64::from);
-            PyError::new(PyErrorKind::OsError {
-                class_name: "ConnectionRefusedError",
-                errno: raw,
-                strerror: "Connection refused".to_string(),
-                filename: None,
-                filename2: None,
-            })
+            if err.raw_os_error().is_some() {
+                PyError::from_io_error(err, None)
+            } else {
+                PyError::new(PyErrorKind::OsError {
+                    class_name: "ConnectionRefusedError",
+                    errno: plat::ECONNREFUSED,
+                    strerror: "Connection refused".to_string(),
+                    filename: None,
+                    filename2: None,
+                    winerror: None,
+                })
+            }
         }
         ErrorKind::ConnectionReset => {
-            let raw = err.raw_os_error().map_or(104, i64::from);
-            PyError::new(PyErrorKind::OsError {
-                class_name: "ConnectionResetError",
-                errno: raw,
-                strerror: "Connection reset by peer".to_string(),
-                filename: None,
-                filename2: None,
-            })
+            if err.raw_os_error().is_some() {
+                PyError::from_io_error(err, None)
+            } else {
+                PyError::new(PyErrorKind::OsError {
+                    class_name: "ConnectionResetError",
+                    errno: 104,
+                    strerror: "Connection reset by peer".to_string(),
+                    filename: None,
+                    filename2: None,
+                    winerror: None,
+                })
+            }
         }
         ErrorKind::ConnectionAborted => {
-            let raw = err.raw_os_error().map_or(103, i64::from);
-            PyError::new(PyErrorKind::OsError {
-                class_name: "ConnectionAbortedError",
-                errno: raw,
-                strerror: "Software caused connection abort".to_string(),
-                filename: None,
-                filename2: None,
-            })
+            if err.raw_os_error().is_some() {
+                PyError::from_io_error(err, None)
+            } else {
+                PyError::new(PyErrorKind::OsError {
+                    class_name: "ConnectionAbortedError",
+                    errno: 103,
+                    strerror: "Software caused connection abort".to_string(),
+                    filename: None,
+                    filename2: None,
+                    winerror: None,
+                })
+            }
         }
         ErrorKind::BrokenPipe => {
-            let raw = err.raw_os_error().map_or(32, i64::from);
-            PyError::new(PyErrorKind::OsError {
-                class_name: "BrokenPipeError",
-                errno: raw,
-                strerror: "Broken pipe".to_string(),
-                filename: None,
-                filename2: None,
-            })
+            if err.raw_os_error().is_some() {
+                PyError::from_io_error(err, None)
+            } else {
+                PyError::new(PyErrorKind::OsError {
+                    class_name: "BrokenPipeError",
+                    errno: 32,
+                    strerror: "Broken pipe".to_string(),
+                    filename: None,
+                    filename2: None,
+                    winerror: None,
+                })
+            }
         }
         _ => PyError::from_io_error(err, None),
     }

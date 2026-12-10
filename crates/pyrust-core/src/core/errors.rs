@@ -86,6 +86,7 @@ pub enum PyErrorKind {
         strerror: String,
         filename: Option<String>,
         filename2: Option<String>,
+        winerror: Option<i64>,
     },
     /// A `UnicodeDecodeError` raised from an internal decoding operation (e.g.
     /// `bytes.decode()`).  Carries the five structured fields that CPython 3.12
@@ -565,6 +566,10 @@ impl PyError {
             Interrupted => "InterruptedError",
             WouldBlock => "BlockingIOError",
             TimedOut => "TimeoutError",
+            BrokenPipe => "BrokenPipeError",
+            ConnectionRefused => "ConnectionRefusedError",
+            ConnectionReset => "ConnectionResetError",
+            ConnectionAborted => "ConnectionAbortedError",
             _ => "OSError",
         }
     }
@@ -572,10 +577,11 @@ impl PyError {
     /// Convert a `std::io::Error` into a Python `OSError` (or subclass),
     /// attaching `filename` when provided.
     ///
-    /// The `strerror` stored on the exception is the OS-provided message
-    /// stripped of any file-path decoration, matching CPython's behaviour
-    /// where `e.strerror` is `"No such file or directory"` rather than the
-    /// decorated form.
+    /// On Windows, `std::io::Error::raw_os_error()` carries a Win32 error code:
+    /// `errno` is mapped via CPython's `winerror_to_errno()` (`PC/errmap.h`),
+    /// `winerror` holds the raw Win32 code, and `strerror` is the trimmed
+    /// `FormatMessageW` message so `str(e)` formats as `[WinError N] ...`.
+    /// On Unix, `errno` is the POSIX errno and `winerror` is `None`.
     #[cold]
     pub fn from_io_error(e: &std::io::Error, filename: Option<&str>) -> Self {
         Self::from_io_error2(e, filename, None)
@@ -591,11 +597,10 @@ impl PyError {
         filename2: Option<&str>,
     ) -> Self {
         let raw = e.raw_os_error().unwrap_or(0);
-        let class_name = Self::io_kind_to_class(e.kind());
-        // `std::io::Error::from_raw_os_error(N).to_string()` on Linux produces
+        // `std::io::Error::from_raw_os_error(N).to_string()` produces
         // "strerror(N) (os error N)" — strip the Rust-added trailer.
-        // On Windows, FormatMessage strings end with a trailing period; strip
-        // that too so the result matches CPython's `e.strerror` behaviour.
+        // On Windows, FormatMessageW strings often end with a trailing ASCII
+        // period and/or whitespace; CPython strips both (`<= ' '` and `'.'`).
         let strerror = if raw != 0 {
             let full = std::io::Error::from_raw_os_error(raw).to_string();
             let base = if let Some(pos) = full.rfind(" (os error ") {
@@ -603,17 +608,101 @@ impl PyError {
             } else {
                 &full[..]
             };
-            base.trim_end_matches('.').to_owned()
+            #[cfg(windows)]
+            {
+                base.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.')
+                    .to_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                base.trim_end_matches('.').to_owned()
+            }
         } else {
             e.to_string()
         };
+        #[cfg(windows)]
+        let (errno, winerror, class_name) = if raw != 0 {
+            let posix = winerror_to_errno(raw as u32);
+            let cls =
+                errno_to_oserror_class(posix).unwrap_or_else(|| Self::io_kind_to_class(e.kind()));
+            (posix, Some(i64::from(raw)), cls)
+        } else {
+            (0, None, Self::io_kind_to_class(e.kind()))
+        };
+        #[cfg(not(windows))]
+        let (errno, winerror, class_name) = if raw != 0 {
+            let posix = i64::from(raw);
+            let cls =
+                errno_to_oserror_class(posix).unwrap_or_else(|| Self::io_kind_to_class(e.kind()));
+            (posix, None, cls)
+        } else {
+            (0, None, Self::io_kind_to_class(e.kind()))
+        };
         Self::new(PyErrorKind::OsError {
             class_name,
-            errno: raw as i64,
+            errno,
             strerror,
             filename: filename.map(|s| s.to_owned()),
             filename2: filename2.map(|s| s.to_owned()),
+            winerror,
         })
+    }
+
+    /// Construct a POSIX/CRT `OSError` (or subclass) from a POSIX `errno` value
+    /// with `winerror = None` and CRT `strerror(errno)` (matching CPython's
+    /// `PyErr_SetFromErrnoWithFilename*`).
+    #[cold]
+    pub fn from_errno(errno: i64, filename: Option<&str>) -> Self {
+        Self::from_errno2(errno, filename, None)
+    }
+
+    /// Like [`from_errno`] with an optional `filename2`.
+    #[cold]
+    pub fn from_errno2(errno: i64, filename: Option<&str>, filename2: Option<&str>) -> Self {
+        let class_name = errno_to_oserror_class(errno).unwrap_or("OSError");
+        let strerror = crt_strerror(errno as i32);
+        Self::new(PyErrorKind::OsError {
+            class_name,
+            errno,
+            strerror,
+            filename: filename.map(|s| s.to_owned()),
+            filename2: filename2.map(|s| s.to_owned()),
+            winerror: None,
+        })
+    }
+
+    /// Convert a `std::io::Error` into a CRT/POSIX `OSError` for APIs that
+    /// CPython implements on top of the C runtime on Windows (`open()`,
+    /// `io.FileIO`, `os.open()`, `os.close()`, `os.read()`, `os.write()`,
+    /// `os.lseek()`, `os.dup()`, `os.truncate()`, `Path.read_bytes()`, etc.).
+    ///
+    /// On Windows, maps the Win32 `raw_os_error()` through `winerror_to_errno`,
+    /// leaves `winerror = None`, and uses CRT `strerror(errno)` so `str(e)`
+    /// formats as `[Errno N] ...` just like CPython 3.12.3.
+    /// On Unix, identical to [`from_io_error`].
+    #[cold]
+    pub fn from_crt_io_error(e: &std::io::Error, filename: Option<&str>) -> Self {
+        #[cfg(windows)]
+        {
+            if let Some(raw) = e.raw_os_error() {
+                let posix = winerror_to_errno(raw as u32);
+                let class_name = errno_to_oserror_class(posix)
+                    .unwrap_or_else(|| Self::io_kind_to_class(e.kind()));
+                return Self::new(PyErrorKind::OsError {
+                    class_name,
+                    errno: posix,
+                    strerror: crt_strerror(posix as i32),
+                    filename: filename.map(|s| s.to_owned()),
+                    filename2: None,
+                    winerror: None,
+                });
+            }
+            Self::from_io_error(e, filename)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::from_io_error(e, filename)
+        }
     }
 
     /// Returns `true` when `self` is a `Named`, `Class`, `KeyError`, or `Raised` error
@@ -654,6 +743,11 @@ impl PyError {
                                 | "ChildProcessError"
                                 | "ProcessLookupError"
                                 | "TimeoutError"
+                                | "ConnectionError"
+                                | "BrokenPipeError"
+                                | "ConnectionAbortedError"
+                                | "ConnectionRefusedError"
+                                | "ConnectionResetError"
                         ))
             }
             PyErrorKind::UnicodeDecodeError { .. } => {
@@ -713,12 +807,24 @@ impl fmt::Display for PyErrorKind {
                 errno,
                 strerror,
                 filename,
-                ..
+                filename2,
+                winerror,
             } => {
-                if let Some(fname) = filename {
-                    write!(f, "{class_name}: [Errno {errno}] {strerror}: '{fname}'")
-                } else {
-                    write!(f, "{class_name}: [Errno {errno}] {strerror}")
+                let prefix = match winerror {
+                    Some(we) if cfg!(windows) => format!("[WinError {we}]"),
+                    _ => format!("[Errno {errno}]"),
+                };
+                match (filename, filename2) {
+                    (Some(fname), Some(fname2)) => {
+                        write!(
+                            f,
+                            "{class_name}: {prefix} {strerror}: '{fname}' -> '{fname2}'"
+                        )
+                    }
+                    (Some(fname), None) => {
+                        write!(f, "{class_name}: {prefix} {strerror}: '{fname}'")
+                    }
+                    (None, _) => write!(f, "{class_name}: {prefix} {strerror}"),
                 }
             }
             PyErrorKind::UnicodeDecodeError {
@@ -765,6 +871,133 @@ impl fmt::Display for PyError {
 
 pub type Result<T> = std::result::Result<T, PyError>;
 
+/// CPython 3.12.3 `winerror_to_errno()` (`PC/errmap.h`): map a Win32 (or
+/// Winsock / HRESULT_FROM_WIN32) error code to its POSIX `errno` equivalent.
+pub fn winerror_to_errno(winerror: u32) -> i64 {
+    // Unwrap HRESULT_FROM_WIN32(x) == 0x8007xxxx.
+    let winerror = if winerror & 0xFFFF_0000 == 0x8007_0000 {
+        winerror & 0xFFFF
+    } else {
+        winerror
+    };
+    // Winsock error codes (10000..12000): six map to standard POSIX errnos,
+    // the rest pass through unchanged.
+    if (10000..12000).contains(&winerror) {
+        return match winerror {
+            10004 | 10009 | 10013 | 10014 | 10022 | 10024 => i64::from(winerror - 10000),
+            _ => i64::from(winerror),
+        };
+    }
+    match winerror {
+        2 | 3 | 15 | 18 | 53 | 67 | 161 | 206 => 2, // ENOENT
+        10 => 7,                                    // E2BIG
+        11 | 188..=202 => 8,                        // ENOEXEC
+        6 | 114 | 130 => 9,                         // EBADF
+        128 | 129 => 10,                            // ECHILD
+        89 | 164 | 215 => 11,                       // EAGAIN
+        7 | 8 | 9 | 1816 => 12,                     // ENOMEM
+        5 | 16 | 19..=36 | 65 | 82 | 83 | 108 | 132 | 158 | 167 => 13, // EACCES
+        80 | 183 => 17,                             // EEXIST
+        17 => 18,                                   // EXDEV
+        267 => 20,                                  // ENOTDIR
+        4 => 24,                                    // EMFILE
+        112 => 28,                                  // ENOSPC
+        109 | 232 => 32,                            // EPIPE
+        145 => 41,                                  // ENOTEMPTY
+        1113 => 42,                                 // EILSEQ
+        _ => 22,                                    // EINVAL
+    }
+}
+
+/// CPython 3.12.3 `_Py_errnomap` (`Objects/exceptions.c`): map a platform
+/// `errno` value to its specialized `OSError` subclass name, or `None` when
+/// plain `OSError` applies.
+pub fn errno_to_oserror_class(errno: i64) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        match errno {
+            1 | 13 => Some("PermissionError"),
+            2 => Some("FileNotFoundError"),
+            3 => Some("ProcessLookupError"),
+            4 => Some("InterruptedError"),
+            10 => Some("ChildProcessError"),
+            11 | 10035 | 10036 | 10037 => Some("BlockingIOError"),
+            17 => Some("FileExistsError"),
+            20 => Some("NotADirectoryError"),
+            21 => Some("IsADirectoryError"),
+            32 | 10058 => Some("BrokenPipeError"),
+            10053 => Some("ConnectionAbortedError"),
+            10054 => Some("ConnectionResetError"),
+            10060 => Some("TimeoutError"),
+            10061 => Some("ConnectionRefusedError"),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match errno {
+            1 | 13 => Some("PermissionError"),
+            2 => Some("FileNotFoundError"),
+            3 => Some("ProcessLookupError"),
+            4 => Some("InterruptedError"),
+            10 => Some("ChildProcessError"),
+            11 | 114 | 115 => Some("BlockingIOError"),
+            17 => Some("FileExistsError"),
+            20 => Some("NotADirectoryError"),
+            21 => Some("IsADirectoryError"),
+            32 | 108 => Some("BrokenPipeError"),
+            103 => Some("ConnectionAbortedError"),
+            104 => Some("ConnectionResetError"),
+            110 => Some("TimeoutError"),
+            111 => Some("ConnectionRefusedError"),
+            _ => None,
+        }
+    }
+}
+
+/// Return the C runtime `strerror(errno)` message for a POSIX `errno` value.
+///
+/// On Windows, `std::io::Error::from_raw_os_error` queries Win32
+/// `FormatMessageW` rather than the C runtime `errno` table.  CPython's
+/// `PyErr_SetFromErrno*` and `os.strerror` call CRT `strerror`, which returns
+/// POSIX messages like `"No such file or directory"` for `ENOENT (2)`.
+pub fn crt_strerror(errno: i32) -> String {
+    #[cfg(windows)]
+    {
+        unsafe extern "C" {
+            fn strerror_s(
+                buf: *mut std::ffi::c_char,
+                size: usize,
+                errnum: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a writable 256-byte stack buffer; `strerror_s`
+        // always NUL-terminates its output within `size` bytes.
+        let rc = unsafe {
+            strerror_s(
+                buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                buf.len(),
+                errno as std::ffi::c_int,
+            )
+        };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..len]).into_owned();
+        }
+        "Unknown error".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        let full = std::io::Error::from_raw_os_error(errno).to_string();
+        let base = match full.rfind(" (os error ") {
+            Some(pos) => &full[..pos],
+            None => &full[..],
+        };
+        base.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::size_of;
@@ -804,6 +1037,40 @@ mod tests {
         })
         .join()
         .expect("error box reuse must not panic");
+    }
+
+    #[test]
+    fn winerror_to_errno_matches_cpython_errmap() {
+        use super::winerror_to_errno;
+        assert_eq!(winerror_to_errno(2), 2); // ERROR_FILE_NOT_FOUND -> ENOENT
+        assert_eq!(winerror_to_errno(3), 2); // ERROR_PATH_NOT_FOUND -> ENOENT
+        assert_eq!(winerror_to_errno(4), 24); // ERROR_TOO_MANY_OPEN_FILES -> EMFILE
+        assert_eq!(winerror_to_errno(5), 13); // ERROR_ACCESS_DENIED -> EACCES
+        assert_eq!(winerror_to_errno(6), 9); // ERROR_INVALID_HANDLE -> EBADF
+        assert_eq!(winerror_to_errno(8), 12); // ERROR_NOT_ENOUGH_MEMORY -> ENOMEM
+        assert_eq!(winerror_to_errno(15), 2); // ERROR_INVALID_DRIVE -> ENOENT
+        assert_eq!(winerror_to_errno(16), 13); // ERROR_CURRENT_DIRECTORY -> EACCES
+        assert_eq!(winerror_to_errno(17), 18); // ERROR_NOT_SAME_DEVICE -> EXDEV
+        assert_eq!(winerror_to_errno(18), 2); // ERROR_NO_MORE_FILES -> ENOENT
+        assert_eq!(winerror_to_errno(19), 13); // ERROR_WRITE_PROTECT -> EACCES
+        assert_eq!(winerror_to_errno(32), 13); // ERROR_SHARING_VIOLATION -> EACCES
+        assert_eq!(winerror_to_errno(33), 13); // ERROR_LOCK_VIOLATION -> EACCES
+        assert_eq!(winerror_to_errno(80), 17); // ERROR_FILE_EXISTS -> EEXIST
+        assert_eq!(winerror_to_errno(82), 13); // ERROR_CANNOT_MAKE -> EACCES
+        assert_eq!(winerror_to_errno(87), 22); // ERROR_INVALID_PARAMETER -> EINVAL
+        assert_eq!(winerror_to_errno(109), 32); // ERROR_BROKEN_PIPE -> EPIPE
+        assert_eq!(winerror_to_errno(112), 28); // ERROR_DISK_FULL -> ENOSPC
+        assert_eq!(winerror_to_errno(123), 22); // ERROR_INVALID_NAME -> EINVAL
+        assert_eq!(winerror_to_errno(145), 41); // ERROR_DIR_NOT_EMPTY -> ENOTEMPTY
+        assert_eq!(winerror_to_errno(183), 17); // ERROR_ALREADY_EXISTS -> EEXIST
+        assert_eq!(winerror_to_errno(206), 2); // ERROR_FILENAME_EXCED_RANGE -> ENOENT
+        assert_eq!(winerror_to_errno(267), 20); // ERROR_DIRECTORY -> ENOTDIR
+        assert_eq!(winerror_to_errno(10004), 4); // WSAEINTR -> EINTR
+        assert_eq!(winerror_to_errno(10009), 9); // WSAEBADF -> EBADF
+        assert_eq!(winerror_to_errno(10013), 13); // WSAEACCES -> EACCES
+        assert_eq!(winerror_to_errno(10022), 22); // WSAEINVAL -> EINVAL
+        assert_eq!(winerror_to_errno(10061), 10061); // WSAECONNREFUSED -> pass through
+        assert_eq!(winerror_to_errno(0x8007_0002), 2); // HRESULT_FROM_WIN32(2) -> ENOENT
     }
 
     #[test]

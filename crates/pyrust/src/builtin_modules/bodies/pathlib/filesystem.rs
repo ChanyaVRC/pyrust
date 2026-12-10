@@ -381,7 +381,8 @@ pub(super) fn path_read_text(args: &[ExpandedCallArg], fn_name: &str) -> Result<
         }
     }
     let path = get_path(&inst, fn_name)?;
-    let raw = std::fs::read(&path).map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
+    let raw =
+        std::fs::read(&path).map_err(|error| PyError::from_crt_io_error(&error, Some(&path)))?;
     let enc = encoding.as_deref().unwrap_or("utf-8");
     let errs = errors.as_deref().unwrap_or("strict");
     let decoded_val = pyrust_builtins::bytes::decode_bytes(&raw, enc, errs)?;
@@ -1316,7 +1317,7 @@ pub(super) fn path_read_bytes(args: &[ExpandedCallArg], fn_name: &str) -> Result
     let path = get_path(&inst, fn_name)?;
     match std::fs::read(&path) {
         Ok(bytes) => Ok(Value::bytes(bytes)),
-        Err(error) => Err(PyError::from_io_error(&error, Some(&path))),
+        Err(error) => Err(PyError::from_crt_io_error(&error, Some(&path))),
     }
 }
 
@@ -1340,7 +1341,8 @@ pub(super) fn path_write_bytes(args: &[ExpandedCallArg], fn_name: &str) -> Resul
     };
     let path = get_path(&inst, fn_name)?;
     let len = data.len();
-    std::fs::write(&path, &data).map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
+    std::fs::write(&path, &data)
+        .map_err(|error| PyError::from_crt_io_error(&error, Some(&path)))?;
     Ok(Value::int(len as i64))
 }
 

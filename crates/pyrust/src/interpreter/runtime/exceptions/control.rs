@@ -58,8 +58,10 @@ impl Interpreter {
                 strerror,
                 filename,
                 filename2,
-            } => self
-                .instantiate_os_error_exception(class_name, errno, strerror, filename, filename2)?,
+                winerror,
+            } => self.instantiate_os_error_exception(
+                class_name, errno, strerror, filename, filename2, winerror,
+            )?,
             pyrust_core::PyErrorKind::UnicodeDecodeError {
                 encoding,
                 object,
@@ -594,12 +596,13 @@ impl Interpreter {
         strerror: String,
         filename: Option<String>,
         filename2: Option<String>,
+        winerror: Option<i64>,
     ) -> Result<Value> {
         let class = lookup_exc_class(class_name).ok_or_else(|| {
             PyError::runtime(format!("built-in exception '{class_name}' is not defined"))
         })?;
         Ok(instantiate_os_error(
-            class, errno, strerror, filename, filename2,
+            class, errno, strerror, filename, filename2, winerror,
         ))
     }
 
