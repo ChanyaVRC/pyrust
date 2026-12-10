@@ -1110,9 +1110,8 @@ mod construction_identity_tests {
         let b = class_named(&mut interp, "B");
         let first = interp.resolve_plain_class_plan(&b).unwrap();
         let again = interp.resolve_plain_class_plan(&b).unwrap();
-        let tell = interp
-            .resolve_plain_class_plan(&class_named(&mut interp, "Tell"))
-            .unwrap();
+        let tell = class_named(&mut interp, "Tell");
+        let tell = interp.resolve_plain_class_plan(&tell).unwrap();
         assert!(first.refresh_from(&again));
         assert!(!first.refresh_from(&tell));
     }
