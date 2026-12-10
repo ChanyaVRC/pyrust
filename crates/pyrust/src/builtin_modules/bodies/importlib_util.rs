@@ -1044,7 +1044,7 @@ fn new_module(interp: &mut Interpreter, spec: &Value, name: &Value) -> Result<Va
         // is a read-only `member_descriptor`, so Python-level assignment raises
         // `AttributeError: readonly attribute`).
         if let Some(inst) = module.as_py_instance_rc() {
-            crate::interpreter::replace_instance_dict(&inst, &namespace)?;
+            crate::interpreter::replace_instance_dict(inst, &namespace)?;
         }
     }
     Ok(module)
