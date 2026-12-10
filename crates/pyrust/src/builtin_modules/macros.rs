@@ -1006,7 +1006,11 @@ fn build_enum_subclass(
             value: Value::string(module_name),
         },
     ];
-    interp.call_function_expanded(base_cls, &call_args)
+    let cls = interp.call_function_expanded(base_cls, &call_args)?;
+    if let Some(doc) = crate::stdlib_doc::lookup_class(module_name, class_name, class_name) {
+        let _ = interp.assign_attr(cls.clone(), "__doc__", Value::string(doc));
+    }
+    Ok(cls)
 }
 
 /// Build a genuine Python `enum.Enum` subclass with `__module__ = module_name`.

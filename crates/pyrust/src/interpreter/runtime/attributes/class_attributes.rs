@@ -186,10 +186,39 @@ impl Interpreter {
                 if name == "__module__" {
                     return Ok(Value::string("builtins"));
                 }
-                let class_name = class.borrow().name.clone();
-                return Ok(match builtin_class_doc(&class_name) {
+                let (mod_name, qualname, short_name) = {
+                    let borrowed = class.borrow();
+                    let mod_name = borrowed
+                        .attrs
+                        .get("__module__")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (mod_name, borrowed.qualname.clone(), borrowed.name.clone())
+                };
+                // Runtime-singleton stdlib types (e.g. `typing.TypeVar`,
+                // `typing.ParamSpec`, `typing.TypeAliasType`) carry a
+                // non-`builtins` `__module__` and resolve their `__doc__` from
+                // the stdlib docstring table (#4056).
+                if let Some(mod_name) = mod_name
+                    && mod_name != "builtins"
+                    && let Some(doc) =
+                        crate::stdlib_doc::lookup_class(&mod_name, &qualname, &short_name)
+                {
+                    return Ok(Value::string(doc));
+                }
+                // Matches CPython `Objects/typeobject.c::type_doc`: static types
+                // with `tp_doc != NULL` return that string; static types with
+                // `tp_doc == NULL` (such as `types.GetSetDescriptorType`,
+                // `types.BuiltinFunctionType`, ...) expose their class-dict
+                // `__doc__` descriptor (`<attribute '__doc__' of '...' objects>`).
+                return Ok(match builtin_class_doc(&short_name) {
                     Some(doc) => Value::string(doc),
-                    None => Value::none(),
+                    None => class
+                        .borrow()
+                        .attrs
+                        .get("__doc__")
+                        .cloned()
+                        .unwrap_or_else(Value::none),
                 });
             }
             // A class whose namespace never got `__module__` (`type()` or a

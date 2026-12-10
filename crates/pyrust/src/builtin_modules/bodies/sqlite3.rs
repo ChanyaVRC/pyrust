@@ -56,33 +56,6 @@ mod row;
 
 use engine::{ClassRc, EXC_NAMES, ModState};
 
-/// `sqlite3.__doc__` (`Lib/sqlite3/__init__.py`).
-const MODULE_DOC: &str = "\n\
-The sqlite3 extension module provides a DB-API 2.0 (PEP 249) compliant\n\
-interface to the SQLite library, and requires SQLite 3.7.15 or newer.\n\
-\n\
-To use the module, start by creating a database Connection object:\n\
-\n    import sqlite3\n\
-    cx = sqlite3.connect(\"test.db\")  # test.db will be created or opened\n\
-\n\
-The special path name \":memory:\" can be provided to connect to a transient\n\
-in-memory database:\n\
-\n    cx = sqlite3.connect(\":memory:\")  # connect to a database in RAM\n\
-\n\
-Once a connection has been established, create a Cursor object and call\n\
-its execute() method to perform SQL queries:\n\
-\n    cu = cx.cursor()\n\
-\n    # create a table\n\
-    cu.execute(\"create table lang(name, first_appeared)\")\n\
-\n    # insert values into a table\n\
-    cu.execute(\"insert into lang values (?, ?)\", (\"C\", 1972))\n\
-\n    # execute a query and iterate over the result\n\
-    for row in cu.execute(\"select * from lang\"):\n\
-        print(row)\n\
-\n    cx.close()\n\
-\n\
-The sqlite3 module is written by Gerhard H\u{e4}ring <gh@ghaering.de>.\n";
-
 /// Names hidden from the module namespace after initialisation.
 const HIDDEN: [&str; 5] = [
     "Statement",
@@ -535,7 +508,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "__package__" => Value::string("sqlite3"),
     }
 

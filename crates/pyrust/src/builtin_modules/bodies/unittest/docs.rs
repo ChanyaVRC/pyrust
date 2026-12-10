@@ -1,15 +1,5 @@
 //! Docstrings for the native Rust `unittest` package, its classes, and callables.
 
-pub(super) const MODULE_DOC: &str = "\
-Python unit testing framework, based on Erich Gamma's JUnit and Kent Beck's
-Smalltalk testing framework (used with permission).
-
-This module contains the core framework classes that form the basis of
-specific test cases and suites (TestCase, TestSuite etc.), and also a
-text-based utility class for running the tests and reporting the results
- (TextTestRunner).
-";
-
 // Class docstrings
 pub(super) const SKIP_TEST_DOC: &str = "Raise this exception in a test to skip it.";
 pub(super) const SHOULD_STOP_DOC: &str = "The test should stop.";

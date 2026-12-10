@@ -1758,6 +1758,13 @@ pub(crate) fn post_load_init(
         setitem.clone(),
         &[Value::string("__module__"), Value::string("ssl")],
     )?;
+    if let Some(doc) = crate::stdlib_doc::lookup_class("ssl", "Purpose", "Purpose") {
+        call_pos(
+            interp,
+            setitem.clone(),
+            &[Value::string("__doc__"), Value::string(doc)],
+        )?;
+    }
     call_pos(
         interp,
         setitem.clone(),

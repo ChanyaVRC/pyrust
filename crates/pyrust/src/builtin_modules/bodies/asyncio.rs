@@ -5641,6 +5641,172 @@ pyrust_module! {
 
     #[native_state(LoopState)]
     class BaseSelectorEventLoop("BaseEventLoop") {
+        fn add_reader(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fd: PyValue,
+            callback: PyValue,
+            #[varargs] args: &[Value],
+        ) -> Result<Value> {
+            let fd_n = asyncio_rt::extract_fd(_interp, &fd.0)?;
+            io_engine::loop_add_reader(_interp, self_val.0, fd_n, callback.0, args.to_vec())?;
+            Ok(Value::none())
+        }
+
+        fn remove_reader(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fd: PyValue,
+        ) -> Result<Value> {
+            let fd_n = asyncio_rt::extract_fd(_interp, &fd.0)?;
+            let removed = io_engine::loop_remove_reader(self_val.0, fd_n)?;
+            Ok(Value::bool_(removed))
+        }
+
+        fn add_writer(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fd: PyValue,
+            callback: PyValue,
+            #[varargs] args: &[Value],
+        ) -> Result<Value> {
+            let fd_n = asyncio_rt::extract_fd(_interp, &fd.0)?;
+            io_engine::loop_add_writer(_interp, self_val.0, fd_n, callback.0, args.to_vec())?;
+            Ok(Value::none())
+        }
+
+        fn remove_writer(
+            #[positional_only] self_val: PyValueRef<'_>,
+            fd: PyValue,
+        ) -> Result<Value> {
+            let fd_n = asyncio_rt::extract_fd(_interp, &fd.0)?;
+            let removed = io_engine::loop_remove_writer(self_val.0, fd_n)?;
+            Ok(Value::bool_(removed))
+        }
+
+        fn sock_recv(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            nbytes: PyIndex,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let nb = nbytes.expect_i64(FN_NAME, "nbytes")?;
+            let fd = asyncio_rt::extract_fd(_interp, &sock.0)?;
+            awaitable::make_native_coro(
+                _interp,
+                CoroBody::LoopSockRecv {
+                    loop_val: self_val.0.clone(),
+                    sock: sock.0,
+                    nbytes: nb,
+                    fd,
+                    waiter: None,
+                },
+            )
+        }
+
+        fn sock_recv_into(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            buf: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let fd = asyncio_rt::extract_fd(_interp, &sock.0)?;
+            awaitable::make_native_coro(
+                _interp,
+                CoroBody::LoopSockRecvInto {
+                    loop_val: self_val.0.clone(),
+                    sock: sock.0,
+                    buf: buf.0,
+                    fd,
+                    waiter: None,
+                },
+            )
+        }
+
+        fn sock_sendall(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            data: PyBytesLike<'_>,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let fd = asyncio_rt::extract_fd(_interp, &sock.0)?;
+            awaitable::make_native_coro(
+                _interp,
+                CoroBody::LoopSockSendall {
+                    loop_val: self_val.0.clone(),
+                    sock: sock.0,
+                    data: data.as_bytes().to_vec(),
+                    offset: 0,
+                    fd,
+                    waiter: None,
+                },
+            )
+        }
+
+        fn sock_connect(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            address: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let fd = asyncio_rt::extract_fd(_interp, &sock.0)?;
+            awaitable::make_native_coro(
+                _interp,
+                CoroBody::LoopSockConnect {
+                    loop_val: self_val.0.clone(),
+                    sock: sock.0,
+                    address: address.0,
+                    fd,
+                    started: false,
+                    waiter: None,
+                },
+            )
+        }
+
+        fn sock_accept(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let fd = asyncio_rt::extract_fd(_interp, &sock.0)?;
+            awaitable::make_native_coro(
+                _interp,
+                CoroBody::LoopSockAccept {
+                    loop_val: self_val.0.clone(),
+                    sock: sock.0,
+                    fd,
+                    waiter: None,
+                },
+            )
+        }
+
+        fn sock_recvfrom(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            bufsize: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            loop_apis::sock_recvfrom(self_val.0.clone(), sock.0, bufsize.0)
+        }
+
+        fn sock_recvfrom_into(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            buf: PyValue,
+            #[default(OptionalArg::Omitted)] nbytes: OptValueRef<'_>,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            let nbytes = nbytes.as_value().cloned().unwrap_or_else(|| Value::int(0));
+            loop_apis::sock_recvfrom_into(self_val.0.clone(), sock.0, buf.0, nbytes)
+        }
+
+        fn sock_sendto(
+            #[positional_only] self_val: PyValueRef<'_>,
+            sock: PyValue,
+            data: PyValue,
+            address: PyValue,
+        ) -> Result<Value> {
+            io_engine::check_loop_open(self_val.0)?;
+            loop_apis::sock_sendto(self_val.0.clone(), sock.0, data.0, address.0)
+        }
+
         fn _sendfile_native(
             #[positional_only] self_val: PyValueRef<'_>,
             transp: PyValue,

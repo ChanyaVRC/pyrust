@@ -49,23 +49,6 @@ mod untokenizer;
 
 type ClassRc = Rc<RefCell<PyClass>>;
 
-const MODULE_DOC: &str = "Tokenization help for Python programs.\n\n\
-tokenize(readline) is a generator that breaks a stream of bytes into\n\
-Python tokens.  It decodes the bytes according to PEP-0263 for\n\
-determining source file encoding.\n\n\
-It accepts a readline-like method which is called repeatedly to get the\n\
-next line of input (or b\"\" for EOF).  It generates 5-tuples with these\n\
-members:\n\n\
-    the token type (see token.py)\n\
-    the token (a string)\n\
-    the starting (row, column) indices of the token (a 2-tuple of ints)\n\
-    the ending (row, column) indices of the token (a 2-tuple of ints)\n\
-    the original line (string)\n\n\
-It is designed to match the working of the Python tokenizer exactly, except\n\
-that it produces COMMENT tokens for comments and gives type OP for all\n\
-operators.  Additionally, all token lists start with an ENCODING token\n\
-which tells you which encoding was used to decode the bytes stream.\n";
-
 const AUTHOR: &str = "Ka-Ping Yee <ping@lfw.org>";
 const CREDITS: &str = "GvR, ESR, Tim Peters, Thomas Wouters, Fred Drake, \
 Skip Montanaro, Raymond Hettinger, Trent Nelson, Michael Foord";
@@ -852,7 +835,6 @@ pyrust_module! {
     exception StopTokenizing;
 
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "__author__" => Value::string(AUTHOR),
         "__credits__" => Value::string(CREDITS),
         "tabsize" => Value::int(8),

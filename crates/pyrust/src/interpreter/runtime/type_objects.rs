@@ -142,18 +142,22 @@ fn build_paramspec_class() -> Rc<RefCell<PyClass>> {
     );
     attrs.insert(
         "args".to_string(),
-        pyrust_builtins::property::property(
+        pyrust_builtins::property::property_with_doc(
             Value::builtin_function("builtins.ParamSpec._get_args"),
             Value::none(),
             Value::none(),
+            crate::stdlib_doc::lookup_class_attr("typing", "ParamSpec", "ParamSpec", "args")
+                .map(Value::string),
         ),
     );
     attrs.insert(
         "kwargs".to_string(),
-        pyrust_builtins::property::property(
+        pyrust_builtins::property::property_with_doc(
             Value::builtin_function("builtins.ParamSpec._get_kwargs"),
             Value::none(),
             Value::none(),
+            crate::stdlib_doc::lookup_class_attr("typing", "ParamSpec", "ParamSpec", "kwargs")
+                .map(Value::string),
         ),
     );
     attrs.insert("__module__".to_string(), Value::string("typing"));

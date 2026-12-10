@@ -11,7 +11,6 @@ use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyIndex, PyValu
 use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
 use crate::value::{PyModule, Value};
 
-const MODULE_DOC: &str = "Simple class to read IFF chunks.";
 const DEPRECATION_MSG: &str = "'chunk' is deprecated and slated for removal in Python 3.13";
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
@@ -120,7 +119,6 @@ pub(crate) fn post_load_init(
     )?;
 
     let mut m = module.borrow_mut();
-    m.insert_attr("__doc__".to_string(), Value::string(MODULE_DOC));
     m.insert_attr("warnings".to_string(), warnings_mod);
     Ok(())
 }

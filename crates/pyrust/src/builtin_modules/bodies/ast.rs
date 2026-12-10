@@ -74,7 +74,6 @@ const INTERNAL_HOOKS: &[&str] = &["_ellipsis_new", "_index_new", "_extslice_new"
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(docs::MODULE_DOC),
         "PyCF_ONLY_AST" => Value::int(1024),
         "PyCF_TYPE_COMMENTS" => Value::int(4096),
         "PyCF_ALLOW_TOP_LEVEL_AWAIT" => Value::int(8192),

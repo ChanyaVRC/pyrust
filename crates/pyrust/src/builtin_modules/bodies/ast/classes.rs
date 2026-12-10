@@ -999,15 +999,19 @@ pub(super) fn init_ast_classes(
 
     // Install deprecated `Constant.n`, `Constant.s`, and `Tuple.dims` properties.
     if let Some(constant_cls) = map.get("Constant") {
-        let n_prop = pyrust_builtins::property::property(
+        let n_prop = pyrust_builtins::property::property_with_doc(
             Value::builtin_function("ast._n_getter"),
             Value::builtin_function("ast._n_setter"),
             Value::none(),
+            crate::stdlib_doc::lookup_class_attr("ast", "Constant", "Constant", "n")
+                .map(Value::string),
         );
-        let s_prop = pyrust_builtins::property::property(
+        let s_prop = pyrust_builtins::property::property_with_doc(
             Value::builtin_function("ast._s_getter"),
             Value::builtin_function("ast._s_setter"),
             Value::none(),
+            crate::stdlib_doc::lookup_class_attr("ast", "Constant", "Constant", "s")
+                .map(Value::string),
         );
         let mut cb = constant_cls.borrow_mut();
         cb.attrs.insert("n".to_string(), n_prop);
@@ -1015,10 +1019,12 @@ pub(super) fn init_ast_classes(
         cb.bump_mutation_version();
     }
     if let Some(tuple_cls) = map.get("Tuple") {
-        let dims_prop = pyrust_builtins::property::property(
+        let dims_prop = pyrust_builtins::property::property_with_doc(
             Value::builtin_function("ast._dims_getter"),
             Value::builtin_function("ast._dims_setter"),
             Value::none(),
+            crate::stdlib_doc::lookup_class_attr("ast", "Tuple", "Tuple", "dims")
+                .map(Value::string),
         );
         let mut tb = tuple_cls.borrow_mut();
         tb.attrs.insert("dims".to_string(), dims_prop);

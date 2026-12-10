@@ -25,11 +25,6 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr};
 use crate::value::{PyKey, PyModule, Value, ValueKind};
 
-const MODULE_DOC: &str = "A simple SQLite CLI for the sqlite3 module.\n\n\
-Apart from using 'argparse' for the command-line interface,\n\
-this module implements the REPL as a thin wrapper around\n\
-the InteractiveConsole class from the 'code' stdlib module.";
-
 const EXECUTE_DOC: &str = "Helper that wraps execution of SQL code.\n\n\
 This is used both by the REPL and by direct execution from the CLI.\n\n\
 'c' may be a cursor or a connection.\n\
@@ -379,7 +374,6 @@ pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "__package__" => Value::string("sqlite3"),
     }
 

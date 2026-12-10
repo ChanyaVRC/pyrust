@@ -41,21 +41,6 @@ type ClassRc = Rc<RefCell<PyClass>>;
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 const ITER_PARSE_CLASS_NAME: &str = "IterParseIterator";
 
-const MODULE_DOC: &str = "\
-Lightweight XML support for Python.
-
- XML is an inherently hierarchical data format, and the most natural way to
- represent it is with a tree.  This module has two classes for this purpose:
-
-    1. ElementTree represents the whole XML document as a tree and
-
-    2. Element represents a single node in this tree.
-
- Interactions with the whole document (reading and writing to/from files) are
- usually done on the ElementTree level.  Interactions with a single XML element
- and its sub-elements are done on the Element level.
-";
-
 const ELEMENT_TREE_DOC: &str = "\
 An XML element hierarchy.
 
@@ -752,7 +737,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "__package__" => Value::string("xml.etree"),
         "__all__" => Value::list(ALL_NAMES.iter().map(|&n| Value::string(n)).collect()),
         "VERSION" => Value::string("1.3.0"),

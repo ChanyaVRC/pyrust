@@ -995,6 +995,37 @@ impl Interpreter {
                 return Ok(crate::interpreter::value_class(&callable));
             }
             if let Some(val) = ops.getattr(state, name) {
+                // Lazily resolve `__doc__` for native stdlib field descriptors
+                // (such as `structseq` `member_descriptor`s on `os.stat_result`,
+                // `time.struct_time`, `threading.ExceptHookArgs`, `_lsprof.*`)
+                // when the descriptor does not carry an inline docstring (#4056).
+                if name == "__doc__"
+                    && val.is_none()
+                    && let Some(info) =
+                        pyrust_builtins::native_field_descriptor::as_native_field_descriptor(target)
+                    && let Some(owner) =
+                        pyrust_builtins::native_field_descriptor::native_field_owner_class(target)
+                {
+                    let (mod_name, qualname, short_name) = {
+                        let borrowed = owner.borrow();
+                        let mod_name = borrowed
+                            .attrs
+                            .get("__module__")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        (mod_name, borrowed.qualname.clone(), borrowed.name.clone())
+                    };
+                    if let Some(mod_name) = mod_name
+                        && let Some(doc) = crate::stdlib_doc::lookup_class_attr(
+                            &mod_name,
+                            &qualname,
+                            &short_name,
+                            info.attr_name,
+                        )
+                    {
+                        return Ok(Value::string(doc));
+                    }
+                }
                 return Ok(val);
             }
             // Issue #2550: a `__call__` method-wrapper is itself

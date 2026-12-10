@@ -436,7 +436,6 @@ fn construct_from_key(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(docs::MODULE_DOC),
         "__all__" => all_list(),
         "__package__" => Value::string("zoneinfo"),
         "__path__" => Value::list(Vec::new()),

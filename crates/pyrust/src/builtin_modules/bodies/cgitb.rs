@@ -19,22 +19,6 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class};
 use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyModule, Value, ValueKind};
 
-const CGITB_DOC: &str = "More comprehensive traceback formatting for Python scripts.\n\n\
-To enable this module, do:\n\n\
-    import cgitb; cgitb.enable()\n\n\
-at the top of your script.  The optional arguments to enable() are:\n\n\
-    display     - if true, tracebacks are displayed in the web browser\n\
-    logdir      - if set, tracebacks are written to files in this directory\n\
-    context     - number of lines of source code to show for each stack frame\n\
-    format      - 'text' or 'html' controls the output format\n\n\
-By default, tracebacks are displayed but not saved, the context is 5 lines\n\
-and the output format is 'html' (for backwards compatibility with the\n\
-original use of this module)\n\n\
-Alternatively, if you have caught an exception and want cgitb to display it\n\
-for you, call cgitb.handler().  The optional argument to handler() is a\n\
-3-item tuple (etype, evalue, etb) just like the value of sys.exc_info().\n\
-The default handler displays output as HTML.\n\n";
-
 const RESET_HTML: &str = "<!--: spam\n\
 Content-Type: text/html\n\n\
 <body bgcolor=\"#f0f0f8\"><font color=\"#f0f0f8\" size=\"-5\"> -->\n\
@@ -1148,10 +1132,6 @@ pub(crate) fn post_load_init(
 // ---------------------------------------------------------------------------
 
 pyrust_module! {
-    constants {
-        "__doc__" => Value::string(CGITB_DOC),
-    }
-
     fn reset(args) -> Result<Value> {
         let _ = _interp;
         let _ = args::bind(&SIG_RESET, args)?;
