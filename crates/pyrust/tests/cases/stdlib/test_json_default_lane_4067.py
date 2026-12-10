@@ -293,8 +293,8 @@ print("dumps_str_subclass_top:", json.dumps(MyStr("top\u00e9")))
 print("loads_str_subclass:", json.loads(MyStr('{"sub": [1, 2]}')))
 expect_decode_err("loads_str_subclass_err", MyStr('{"sub": 1} extra'))
 
-# 12. Very deep nesting -> RecursionError parity.
-deep_json = "[" * 9000 + "]" * 9000
+# 12. Very deep nesting -> RecursionError parity (20000 exceeds both Windows and Linux C recursion limits).
+deep_json = "[" * 20000 + "]" * 20000
 try:
     json.loads(deep_json)
 except RecursionError:
@@ -304,7 +304,7 @@ else:
 
 deep_list = []
 cur = deep_list
-for _ in range(9000):
+for _ in range(20000):
     nxt = []
     cur.append(nxt)
     cur = nxt
