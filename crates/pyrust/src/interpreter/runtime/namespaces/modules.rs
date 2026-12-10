@@ -562,20 +562,49 @@ impl Interpreter {
         Ok(None)
     }
 
-    /// Snapshot `sys.meta_path` finders when `sys` is loaded and the list is
-    /// non-empty. Returns an empty `Vec` on the fast path when no custom meta
-    /// path finders are installed.
-    fn snapshot_meta_path_finders(&mut self) -> Result<Vec<Value>> {
+    /// Snapshot `sys.meta_path`, split around CPython's default finders
+    /// (`BuiltinImporter`, `FrozenImporter`, `PathFinder`; issue #4048), which
+    /// the import statement resolves natively where the first of them stands.
+    ///
+    /// Returns `(leading, trailing)`: the finders before the first default
+    /// one (every finder when no default one is left), consulted before the
+    /// native lookup, and the non-default finders after it, consulted only
+    /// when the native lookup finds nothing.  Both are empty on the fast path
+    /// where `sys.meta_path` holds only the defaults.
+    fn snapshot_meta_path_finders(&mut self) -> Result<(Vec<Value>, Vec<Value>)> {
         let Some(meta_path) = self.cached_sys_attr("meta_path") else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         if meta_path.is_none() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        if let ValueKind::List(items) = meta_path.kind() {
-            return Ok(items.clone());
+        let finders = if let ValueKind::List(items) = meta_path.kind() {
+            items.clone()
+        } else {
+            self.collect_iterable(&meta_path)?
+        };
+        if finders.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
         }
-        self.collect_iterable(&meta_path)
+        Ok(self.features().sys_with(|state| {
+            let defaults = &state.default_meta_path;
+            let is_default = |finder: &Value| {
+                defaults
+                    .iter()
+                    .any(|default| default.is_identical_to(finder))
+            };
+            let Some(first) = finders.iter().position(&is_default) else {
+                return (finders, Vec::new());
+            };
+            let trailing = finders[first + 1..]
+                .iter()
+                .filter(|finder| !is_default(finder))
+                .cloned()
+                .collect();
+            let mut leading = finders;
+            leading.truncate(first);
+            (leading, trailing)
+        }))
     }
 
     /// Run a built-in module's deferred post-load step before Python code
@@ -1895,10 +1924,44 @@ impl Interpreter {
             _ => (None, name),
         };
 
-        // 1. Consult user-installed `sys.meta_path` finders BEFORE falling back
-        // to built-in or default filesystem lookup (PEP 451 / CPython 3.12).
-        let meta_path_finders = self.snapshot_meta_path_finders()?;
-        if !meta_path_finders.is_empty() {
+        // 1. Consult the `sys.meta_path` finders placed before CPython's
+        // default ones (all of them when the defaults were removed) BEFORE
+        // built-in or default filesystem lookup (PEP 451 / CPython 3.12).
+        let (leading_finders, trailing_finders) = self.snapshot_meta_path_finders()?;
+        if !leading_finders.is_empty()
+            && let Some(module) =
+                self.load_module_from_meta_path(name, parent_name, leading_finders)?
+        {
+            return Ok(module);
+        }
+
+        // 2-3. The default finders (`BuiltinImporter`, `FrozenImporter`,
+        // `PathFinder`), resolved natively.
+        let native = self.load_module_natively(name, parent_name, leaf_name);
+        if trailing_finders.is_empty() {
+            return native;
+        }
+        // 4. Finders appended after the defaults only see what they missed.
+        match native {
+            Err(error) if self.is_missing_module_error(&error, name) => {
+                match self.load_module_from_meta_path(name, parent_name, trailing_finders)? {
+                    Some(module) => Ok(module),
+                    None => Err(error),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Ask each of `finders` (a slice of `sys.meta_path`) for a spec for
+    /// `name`, loading the first one found.  `Ok(None)` when none finds it.
+    fn load_module_from_meta_path(
+        &mut self,
+        name: &str,
+        parent_name: Option<&str>,
+        meta_path_finders: Vec<Value>,
+    ) -> Result<Option<Value>> {
+        {
             let (meta_parent_mod, meta_parent_path) = if let Some(parent) = parent_name {
                 let loaded_parent = if let Some(cached) = validate_import_cache_entry(
                     parent,
@@ -1914,10 +1977,10 @@ impl Interpreter {
                 if let Some(cached) =
                     validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
                 {
-                    return Ok(cached);
+                    return Ok(Some(cached));
                 }
                 if let Some(cached) = self.lookup_sys_modules(name)? {
-                    return Ok(cached);
+                    return Ok(Some(cached));
                 }
                 let active_parent = validate_import_cache_entry(
                     parent,
@@ -1968,11 +2031,23 @@ impl Interpreter {
                     ],
                 )?;
                 if !spec.is_none() {
-                    return self.load_module_from_spec(name, spec, parent_name, meta_parent_mod);
+                    return self
+                        .load_module_from_spec(name, spec, parent_name, meta_parent_mod)
+                        .map(Some);
                 }
             }
         }
+        Ok(None)
+    }
 
+    /// Built-in and path-based import of `name`: what CPython's default
+    /// `sys.meta_path` finders find, resolved natively.
+    fn load_module_natively(
+        &mut self,
+        name: &str,
+        parent_name: Option<&str>,
+        leaf_name: &str,
+    ) -> Result<Value> {
         // 2. Built-in modules — declared in
         // `crates/pyrust/src/builtin_modules/mod.rs::pyrust_builtin_modules!`.
         // Adding a new module is a single-line edit there; this file

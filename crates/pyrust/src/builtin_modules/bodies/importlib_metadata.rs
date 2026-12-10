@@ -479,6 +479,17 @@ fn discover_all_distributions(
             call_with_args_kwargs(interp, ctx_cls, &[], kwargs)?
         };
         for finder in finders {
+            // The default `PathFinder.find_distributions` is the filesystem
+            // discovery below (issue #4048).
+            let is_default_finder = interp.features().sys_with(|state| {
+                state
+                    .default_meta_path
+                    .iter()
+                    .any(|default| default.is_identical_to(&finder))
+            });
+            if is_default_finder {
+                continue;
+            }
             if let Ok(find_dists) = interp.get_attr(&finder, "find_distributions") {
                 let found = call_pos(interp, find_dists, std::slice::from_ref(&ctx_obj))?;
                 let items = interp.collect_iterable(&found)?;

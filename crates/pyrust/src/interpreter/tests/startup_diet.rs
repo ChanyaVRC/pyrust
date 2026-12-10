@@ -323,6 +323,49 @@ fn unrelated_sys_access_keeps_zipimport_and_other_slots_deferred() {
 }
 
 #[test]
+fn observing_meta_path_installs_the_default_finders_once_without_zipimport() {
+    for probe in [
+        "import sys\nfinders = sys.meta_path\n",
+        "from sys import meta_path as finders\n",
+        "import sys\nfinders = sys.__dict__['meta_path']\n",
+    ] {
+        on_fresh_runtime_thread(move || {
+            let mut interpreter = interpreter_after_cli_startup(true);
+            assert!(!module_is_loaded(&interpreter, "_frozen_importlib"));
+            run_source(&mut interpreter, probe);
+            run_source(
+                &mut interpreter,
+                "import sys, importlib.machinery as m\n\
+                 ok = finders is sys.meta_path and sys.meta_path == \
+                 [m.BuiltinImporter, m.FrozenImporter, m.PathFinder]\n",
+            );
+            assert!(global_is_true(&interpreter, "ok"), "probe: {probe}");
+            assert_eq!(
+                interpreter
+                    .features()
+                    .sys_with(|state| state.default_meta_path.len()),
+                3,
+                "probe: {probe}"
+            );
+        });
+    }
+    // Reading `sys.meta_path` alone keeps `zipimport` and `path_hooks`
+    // deferred, and later observations never install the finders twice.
+    on_fresh_runtime_thread(|| {
+        let mut interpreter = interpreter_after_cli_startup(true);
+        run_source(&mut interpreter, "import sys\nn = len(sys.meta_path)\n");
+        assert!(!module_is_loaded(&interpreter, "zipimport"));
+        assert!(cached_sys(&interpreter).borrow().has_deferred_init());
+        run_source(
+            &mut interpreter,
+            "hooks = len(sys.path_hooks)\nok = n == 3 and len(sys.meta_path) == 3 and hooks == 2\n",
+        );
+        assert!(global_is_true(&interpreter, "ok"));
+        assert!(module_is_loaded(&interpreter, "zipimport"));
+    });
+}
+
+#[test]
 fn deferred_sys_attrs_follow_dict_semantics_for_rebind_and_delete() {
     on_fresh_runtime_thread(|| {
         let mut interpreter = interpreter_after_cli_startup(true);

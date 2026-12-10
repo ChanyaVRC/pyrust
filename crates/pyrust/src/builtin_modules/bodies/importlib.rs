@@ -21,8 +21,9 @@
 // - `__import__` applies `_bootstrap._sanity_check` and then delegates to the
 //   runtime's import statement (CPython's `_bootstrap.__import__` is the same
 //   algorithm written in Python).
-// - `sys.meta_path` is empty by default, so `_find_spec` falls back to the
-//   built-in module table and `importlib.machinery.PathFinder`.
+// - `sys.meta_path` holds CPython's `[BuiltinImporter, FrozenImporter,
+//   PathFinder]` (issue #4048); when every finder misses, `_find_spec` falls
+//   back to the built-in module table and `importlib.machinery.PathFinder`.
 // - A native built-in module whose parent is not a package (no `__path__`)
 //   reloads with `path=None` instead of raising `AttributeError`.
 //
