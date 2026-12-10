@@ -8,7 +8,7 @@ use std::rc::Rc;
 use indexmap::{Equivalent, IndexMap};
 
 use super::compiler;
-use super::objects::{self, MatchMode, PatternData, PatternKind, Scan, Subject};
+use super::objects::{self, MatchMode, PatternData, PatternKind, Subject};
 use super::parser::{
     self, Host, Node, ParseError, SRE_FLAG_DEBUG, SRE_FLAG_TEMPLATE, Seq, State, WarningKind,
 };
@@ -525,20 +525,33 @@ fn compile_flags(
         }
     }
     if key.is_none() {
+        if let Some(pat) = objects::pattern_data(pattern) {
+            // `Pattern` with an exact `str`/`bytes`/`None` pattern is always
+            // hashable without side effects; only call `hash()` for custom
+            // subclasses that may override `__hash__`.
+            if !matches!(
+                pat.pattern.kind(),
+                ValueKind::Str(_) | ValueKind::Bytes(_) | ValueKind::None
+            ) {
+                call(
+                    interp,
+                    Value::builtin_function("hash"),
+                    std::slice::from_ref(pattern),
+                )?;
+            }
+            if flags != 0 {
+                return Err(value_error(
+                    "cannot process flags argument with a compiled pattern",
+                ));
+            }
+            return Ok(pattern.clone());
+        }
         // The cache lookup hashes `(type(pattern), pattern, flags)`.
         call(
             interp,
             Value::builtin_function("hash"),
             std::slice::from_ref(pattern),
         )?;
-    }
-    if objects::pattern_data(pattern).is_some() {
-        if flags != 0 {
-            return Err(value_error(
-                "cannot process flags argument with a compiled pattern",
-            ));
-        }
-        return Ok(pattern.clone());
     }
     if pattern_chars(pattern).is_none() {
         return Err(type_error(
@@ -620,6 +633,33 @@ fn compiled_data(pattern: &Value) -> Result<Rc<PatternData>> {
         .ok_or_else(|| PyError::runtime("re: compiled pattern has no state".into()))
 }
 
+/// Fast positional binder for `(pattern, string, flags=0)`.
+fn compile_pattern_string_flags(
+    interp: &mut Interpreter,
+    sig: &Sig,
+    args: &[ExpandedCallArg],
+) -> Result<(Value, Value)> {
+    match args {
+        [p, s] if p.name.is_none() && s.name.is_none() => {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            Ok((compiled, s.value.clone()))
+        }
+        [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
+            let flags = flags_int(interp, &f.value)?;
+            let compiled = compile_flags(interp, &p.value, flags, true)?;
+            Ok((compiled, s.value.clone()))
+        }
+        _ => {
+            let mut b = bind(sig, args)?;
+            let pattern = b.take_or_none(0);
+            let string = b.take_or_none(1);
+            let flags = b.take_or(2, zero);
+            let compiled = compile(interp, &pattern, &flags)?;
+            Ok((compiled, string))
+        }
+    }
+}
+
 /// `re.match` / `re.fullmatch` / `re.search`.
 pub(super) fn module_match(
     interp: &mut Interpreter,
@@ -631,45 +671,41 @@ pub(super) fn module_match(
         MatchMode::FullMatch => &SIG_FULLMATCH,
         MatchMode::Search => &SIG_SEARCH,
     };
-    let mut b = bind(sig, args)?;
-    let pattern = b.take_or_none(0);
-    let string = b.take_or_none(1);
-    let flags = b.take_or(2, zero);
-    let compiled = compile(interp, &pattern, &flags)?;
+    let (compiled, string) = match args {
+        [p, s] if p.name.is_none() && s.name.is_none() => {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            let pat = compiled_data(&compiled)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode);
+        }
+        [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
+            let flags = flags_int(interp, &f.value)?;
+            let compiled = compile_flags(interp, &p.value, flags, true)?;
+            let pat = compiled_data(&compiled)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode);
+        }
+        _ => compile_pattern_string_flags(interp, sig, args)?,
+    };
     let pat = compiled_data(&compiled)?;
     let subj = Subject::new(interp, &pat, &string)?;
-    let mut scan = Scan::new(pat, Rc::new(subj), 0, isize::MAX);
-    objects::match_once(&mut scan, &compiled, mode)
-}
-
-fn positional(values: &[&Value]) -> Vec<ExpandedCallArg> {
-    values
-        .iter()
-        .map(|value| ExpandedCallArg {
-            name: None,
-            value: (*value).clone(),
-        })
-        .collect()
+    objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode)
 }
 
 /// `re.findall(pattern, string, flags=0)`.
 pub(super) fn module_findall(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let mut b = bind(&SIG_FINDALL, args)?;
-    let pattern = b.take_or_none(0);
-    let string = b.take_or_none(1);
-    let flags = b.take_or(2, zero);
-    let compiled = compile(interp, &pattern, &flags)?;
-    objects::pattern_findall(interp, &positional(&[&compiled, &string]))
+    let (compiled, string) = compile_pattern_string_flags(interp, &SIG_FINDALL, args)?;
+    let pat = compiled_data(&compiled)?;
+    let subj = Subject::new(interp, &pat, &string)?;
+    objects::findall_impl(pat, subj)
 }
 
 /// `re.finditer(pattern, string, flags=0)`.
 pub(super) fn module_finditer(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let mut b = bind(&SIG_FINDITER, args)?;
-    let pattern = b.take_or_none(0);
-    let string = b.take_or_none(1);
-    let flags = b.take_or(2, zero);
-    let compiled = compile(interp, &pattern, &flags)?;
-    objects::pattern_finditer(interp, &positional(&[&compiled, &string]))
+    let (compiled, string) = compile_pattern_string_flags(interp, &SIG_FINDITER, args)?;
+    let pat = compiled_data(&compiled)?;
+    let subj = Subject::new(interp, &pat, &string)?;
+    Ok(objects::finditer_impl(compiled, pat, subj))
 }
 
 /// `re.sub` / `re.subn`.
@@ -678,6 +714,35 @@ pub(super) fn module_sub(
     args: &[ExpandedCallArg],
     subn: bool,
 ) -> Result<Value> {
+    match args {
+        [p, r, s] if p.name.is_none() && r.name.is_none() && s.name.is_none() => {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            let pat = compiled_data(&compiled)?;
+            return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, 0, subn);
+        }
+        [p, r, s, c]
+            if p.name.is_none() && r.name.is_none() && s.name.is_none() && c.name.is_none() =>
+        {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            let pat = compiled_data(&compiled)?;
+            let count = objects::ssize(interp, &c.value)?;
+            return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, count, subn);
+        }
+        [p, r, s, c, f]
+            if p.name.is_none()
+                && r.name.is_none()
+                && s.name.is_none()
+                && c.name.is_none()
+                && f.name.is_none() =>
+        {
+            let flags = flags_int(interp, &f.value)?;
+            let compiled = compile_flags(interp, &p.value, flags, true)?;
+            let pat = compiled_data(&compiled)?;
+            let count = objects::ssize(interp, &c.value)?;
+            return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, count, subn);
+        }
+        _ => {}
+    }
     let mut b = bind(if subn { &SIG_SUBN } else { &SIG_SUB }, args)?;
     let pattern = b.take_or_none(0);
     let repl = b.take_or_none(1);
@@ -687,11 +752,37 @@ pub(super) fn module_sub(
     let compiled = compile(interp, &pattern, &flags)?;
     let pat = compiled_data(&compiled)?;
     let count = objects::ssize(interp, &count)?;
-    objects::sub_impl(interp, &compiled, &pat, &repl, &string, count, subn)
+    objects::sub_impl(interp, &compiled, pat, &repl, &string, count, subn)
 }
 
 /// `re.split(pattern, string, maxsplit=0, flags=0)`.
 pub(super) fn module_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    match args {
+        [p, s] if p.name.is_none() && s.name.is_none() => {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            let pat = compiled_data(&compiled)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return objects::split_impl(pat, subj, 0);
+        }
+        [p, s, m] if p.name.is_none() && s.name.is_none() && m.name.is_none() => {
+            let compiled = compile_flags(interp, &p.value, 0, true)?;
+            let pat = compiled_data(&compiled)?;
+            let maxsplit = objects::ssize(interp, &m.value)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return objects::split_impl(pat, subj, maxsplit);
+        }
+        [p, s, m, f]
+            if p.name.is_none() && s.name.is_none() && m.name.is_none() && f.name.is_none() =>
+        {
+            let flags = flags_int(interp, &f.value)?;
+            let compiled = compile_flags(interp, &p.value, flags, true)?;
+            let pat = compiled_data(&compiled)?;
+            let maxsplit = objects::ssize(interp, &m.value)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return objects::split_impl(pat, subj, maxsplit);
+        }
+        _ => {}
+    }
     let mut b = bind(&SIG_SPLIT, args)?;
     let pattern = b.take_or_none(0);
     let string = b.take_or_none(1);
@@ -700,16 +791,22 @@ pub(super) fn module_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
     let compiled = compile(interp, &pattern, &flags)?;
     let pat = compiled_data(&compiled)?;
     let maxsplit = objects::ssize(interp, &maxsplit)?;
-    let subj = Rc::new(Subject::new(interp, &pat, &string)?);
-    objects::split_impl(&pat, subj, maxsplit)
+    let subj = Subject::new(interp, &pat, &string)?;
+    objects::split_impl(pat, subj, maxsplit)
 }
 
 /// `re.compile(pattern, flags=0)`.
 pub(super) fn module_compile(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let mut b = bind(&SIG_COMPILE, args)?;
-    let pattern = b.take_or_none(0);
-    let flags = b.take_or(1, zero);
-    compile(interp, &pattern, &flags)
+    match args {
+        [p] if p.name.is_none() => compile_flags(interp, &p.value, 0, true),
+        [p, f] if p.name.is_none() && f.name.is_none() => compile(interp, &p.value, &f.value),
+        _ => {
+            let mut b = bind(&SIG_COMPILE, args)?;
+            let pattern = b.take_or_none(0);
+            let flags = b.take_or(1, zero);
+            compile(interp, &pattern, &flags)
+        }
+    }
 }
 
 /// `re._compile(pattern, flags)`.
@@ -717,6 +814,12 @@ pub(super) fn module_private_compile(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
 ) -> Result<Value> {
+    if let [p, f] = args
+        && p.name.is_none()
+        && f.name.is_none()
+    {
+        return compile(interp, &p.value, &f.value);
+    }
     let mut b = bind(&SIG_PRIVATE_COMPILE, args)?;
     let pattern = b.take_or_none(0);
     let flags = b.take_or_none(1);
@@ -740,7 +843,9 @@ pub(super) fn module_template(interp: &mut Interpreter, args: &[ExpandedCallArg]
 
 /// `re.purge()`.
 pub(super) fn module_purge(args: &[ExpandedCallArg]) -> Result<Value> {
-    bind(&SIG_PURGE, args)?;
+    if !args.is_empty() {
+        bind(&SIG_PURGE, args)?;
+    }
     purge();
     Ok(Value::none())
 }
@@ -753,10 +858,10 @@ pub(super) fn module_pickle(interp: &mut Interpreter, args: &[ExpandedCallArg]) 
     let flags = interp.get_attr(&p, "flags")?;
     let module = interp.load_module("re")?;
     let compile = interp.get_attr(&module, "_compile")?;
-    Ok(Value::tuple(vec![
+    Ok(Value::tuple_pair(
         compile,
-        Value::tuple(vec![pattern, flags]),
-    ]))
+        Value::tuple_pair(pattern, flags),
+    ))
 }
 
 /// `_special_chars_map`: the characters `escape` puts a backslash before.
@@ -959,7 +1064,7 @@ pub(super) fn scanner_scan(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
         &string,
         crate::interpreter::make_slice_value(Some(i), None, None),
     )?;
-    Ok(Value::tuple(vec![Value::list(result), rest]))
+    Ok(Value::tuple_pair(Value::list(result), rest))
 }
 
 // ---------------------------------------------------------------------------
