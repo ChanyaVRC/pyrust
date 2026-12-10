@@ -2,7 +2,7 @@ impl Parser {
     fn parse_if(&mut self) -> Result<Stmt> {
         self.expect(&Token::If)?;
         let cond = self.parse_expr()?;
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         let (body, body_lns) = self.parse_suite_with_linenos()?;
         let mut branches = vec![(cond, body)];
         let mut branch_linenos = vec![body_lns];
@@ -11,14 +11,14 @@ impl Parser {
         while self.is(&Token::Elif) {
             self.bump();
             let c = self.parse_expr()?;
-            self.expect(&Token::Colon)?;
+            self.expect_colon_at_eol()?;
             let (b, b_lns) = self.parse_suite_with_linenos()?;
             branches.push((c, b));
             branch_linenos.push(b_lns);
         }
         if self.is(&Token::Else) {
             self.bump();
-            self.expect(&Token::Colon)?;
+            self.expect_colon()?;
             let (else_stmts, else_lns) = self.parse_suite_with_linenos()?;
             else_branch = Some(else_stmts);
             else_linenos = else_lns;
@@ -34,7 +34,7 @@ impl Parser {
     fn parse_while(&mut self) -> Result<Stmt> {
         self.expect(&Token::While)?;
         let cond = self.parse_expr()?;
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         let (body, body_linenos) = self.parse_suite_with_linenos()?;
         let (else_branch, else_linenos) = self.parse_optional_else_with_linenos()?;
         Ok(Stmt::While {
@@ -54,7 +54,7 @@ impl Parser {
         let target = self.parse_for_target()?;
         self.expect(&Token::In)?;
         let iter = self.parse_for_iter()?;
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         let (body, body_linenos) = self.parse_suite_with_linenos()?;
         let (else_branch, else_linenos) = self.parse_optional_else_with_linenos()?;
         Ok(Stmt::For {
@@ -150,7 +150,7 @@ impl Parser {
     fn parse_optional_else_with_linenos(&mut self) -> Result<(Option<Vec<Stmt>>, Vec<u32>)> {
         if self.is(&Token::Else) {
             self.bump();
-            self.expect(&Token::Colon)?;
+            self.expect_colon()?;
             let (stmts, linenos) = self.parse_suite_with_linenos()?;
             Ok((Some(stmts), linenos))
         } else {
@@ -259,7 +259,7 @@ impl Parser {
 
     fn parse_try(&mut self) -> Result<Stmt> {
         self.expect(&Token::Try)?;
-        self.expect(&Token::Colon)?;
+        self.expect_colon()?;
         let (body, body_linenos) = self.parse_suite_with_linenos()?;
         let mut handlers = Vec::new();
         let mut else_branch = None;
@@ -296,6 +296,9 @@ impl Parser {
                 }
                 saw_bare_except = true;
                 None
+            } else if !is_star && matches!(self.current(), Some(Token::Newline | Token::Eof) | None)
+            {
+                return Err(PyError::parse("expected ':'".to_string()));
             } else {
                 if saw_bare_except {
                     return Err(PyError::parse("bare except must be last".to_string()));
@@ -308,7 +311,7 @@ impl Parser {
             } else {
                 None
             };
-            self.expect(&Token::Colon)?;
+            self.expect_colon_at_eol()?;
             let (handler_body, handler_linenos) = self.parse_suite_with_linenos()?;
             if is_star {
                 check_except_star_body(&handler_body, false)?;
@@ -324,21 +327,21 @@ impl Parser {
 
         if self.is(&Token::Else) {
             self.bump();
-            self.expect(&Token::Colon)?;
+            self.expect_colon()?;
             let (stmts, lns) = self.parse_suite_with_linenos()?;
             else_branch = Some(stmts);
             else_linenos = lns;
         }
         if self.is(&Token::Finally) {
             self.bump();
-            self.expect(&Token::Colon)?;
+            self.expect_colon()?;
             let (stmts, lns) = self.parse_suite_with_linenos()?;
             finally_branch = Some(stmts);
             finally_linenos = lns;
         }
         if handlers.is_empty() && finally_branch.is_none() {
             return Err(PyError::parse(
-                "try statement must have at least one except or finally clause".to_string(),
+                "expected 'except' or 'finally' block".to_string(),
             ));
         }
         Ok(Stmt::Try {
@@ -465,7 +468,7 @@ impl Parser {
             }
         }
 
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         let (body, body_linenos) = self.parse_suite_with_linenos()?;
         Ok(Stmt::With {
             items,

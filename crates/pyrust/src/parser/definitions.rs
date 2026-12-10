@@ -345,7 +345,7 @@ impl Parser {
         } else {
             None
         };
-        self.expect(&Token::Colon)?;
+        self.expect_colon()?;
         let (body, body_linenos) = self.parse_suite_with_linenos()?;
         Ok(Stmt::Def {
             name,
@@ -528,10 +528,12 @@ impl Parser {
                             is_positional_only: false,
                         });
                     }
-                    other => {
-                        return Err(PyError::parse(format!(
-                            "expected parameter name, found {other:?}"
-                        )));
+                    Some(Token::Eof) if self.unclosed_delimiter().is_some() => {
+                        let delimiter = self.unclosed_delimiter().unwrap();
+                        return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                    }
+                    _ => {
+                        return Err(PyError::parse("invalid syntax".to_string()));
                     }
                 }
             }
@@ -576,6 +578,7 @@ impl Parser {
             self.bump();
             if !self.is(&Token::RParen) {
                 loop {
+                    let arg_start = self.pos;
                     // Detect keyword argument: `ident = expr`
                     let is_kwarg = matches!(self.current(), Some(Token::Ident(_)))
                         && self.peek() == Some(&Token::Assign);
@@ -600,6 +603,9 @@ impl Parser {
                     if self.is(&Token::RParen) {
                         break;
                     }
+                    if !self.is(&Token::Comma) {
+                        self.check_fstring_missing_comma(arg_start, &Token::RParen)?;
+                    }
                     self.expect(&Token::Comma)?;
                     if self.is(&Token::RParen) {
                         break;
@@ -609,7 +615,7 @@ impl Parser {
             self.expect(&Token::RParen)?;
         }
 
-        self.expect(&Token::Colon)?;
+        self.expect_colon_at_eol()?;
         let body = self.parse_suite()?;
         Ok(Stmt::Class {
             name,

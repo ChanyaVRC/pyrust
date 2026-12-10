@@ -185,17 +185,21 @@ impl Parser {
         if self.is(&Token::If) {
             self.bump();
             let cond = self.parse_or()?;
-            if let Some((_, delim_line, _)) = self.fstring_delim
-                && !self.is(&Token::Else)
-            {
-                return Err(self.locate_error_at_tokenizer_line(
-                    PyError::parse("expected 'else' after 'if' expression".to_string()),
-                    expr_start,
-                    self.pos,
-                    delim_line,
-                ));
+            if !self.is(&Token::Else) {
+                if self.is(&Token::Eof)
+                    && let Some(delimiter) = self.unclosed_delimiter()
+                {
+                    return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                }
+                let err = PyError::parse("expected 'else' after 'if' expression".to_string());
+                if let Some((_, delim_line, _)) = self.fstring_delim {
+                    return Err(
+                        self.locate_error_at_tokenizer_line(err, expr_start, self.pos, delim_line)
+                    );
+                }
+                return Err(self.locate_error_at(err, expr_start, self.pos));
             }
-            self.expect(&Token::Else)?;
+            self.bump();
             let else_ = self.parse_expr_with_walrus(allow_walrus)?;
             return Ok(Expr::Ternary {
                 cond: Box::new(cond),
@@ -329,10 +333,12 @@ impl Parser {
                             is_positional_only: false,
                         });
                     }
-                    other => {
-                        return Err(PyError::parse(format!(
-                            "expected lambda parameter, found {other:?}"
-                        )));
+                    Some(Token::Eof) if self.unclosed_delimiter().is_some() => {
+                        let delimiter = self.unclosed_delimiter().unwrap();
+                        return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                    }
+                    _ => {
+                        return Err(PyError::parse("invalid syntax".to_string()));
                     }
                 }
             }

@@ -183,11 +183,25 @@ fn lex_fstring(
         triple,
     };
 
+    let fstring_start_line = ctx.line_and_col(chars, content_start).0.max(1);
+    let unterminated_fstring = |end: usize, at_eof: bool| -> PyError {
+        let line = unterminated_literal_line(chars, content_start, end, fstring_start_line, at_eof);
+        if triple {
+            PyError::lex(format!(
+                "unterminated triple-quoted f-string literal (detected at line {line})"
+            ))
+        } else {
+            PyError::lex(format!(
+                "unterminated f-string literal (detected at line {line})"
+            ))
+        }
+    };
+
     loop {
         let c = match chars.get(pos).copied() {
             Some(c) => c,
             None => {
-                return Err(PyError::lex("unterminated f-string".to_string()));
+                return Err(unterminated_fstring(chars.len(), true));
             }
         };
 
@@ -279,7 +293,7 @@ fn lex_fstring(
             let next_ch = chars
                 .get(pos)
                 .copied()
-                .ok_or_else(|| PyError::lex("unterminated escape in f-string".to_string()))?;
+                .ok_or_else(|| unterminated_fstring(chars.len(), true))?;
             if next_ch == '{' || next_ch == '}' {
                 // `\` before a brace never escapes it (#3374): the backslash is
                 // a literal character and the brace keeps its f-string meaning
@@ -318,6 +332,10 @@ fn lex_fstring(
                 }
             }
             continue;
+        }
+
+        if !triple && (c == '\n' || c == '\r') {
+            return Err(unterminated_fstring(pos, false));
         }
 
         if c == '\r' {

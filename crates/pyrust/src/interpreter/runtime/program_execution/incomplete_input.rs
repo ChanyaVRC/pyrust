@@ -339,7 +339,9 @@ fn probe_lex_error(
     }
     let kind = if msg.starts_with("unterminated triple-quoted") {
         UnterminatedLiteral::Triple
-    } else if msg == "unterminated string literal" {
+    } else if msg.starts_with("unterminated string literal")
+        || msg.starts_with("unterminated f-string literal")
+    {
         UnterminatedLiteral::Single
     } else if msg == "unterminated f-string expression" {
         UnterminatedLiteral::FString

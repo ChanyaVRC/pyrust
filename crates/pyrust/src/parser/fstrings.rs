@@ -82,18 +82,15 @@ impl Parser {
         Ok(ast_parts)
     }
 
-    /// When parsing inside an f-string expression, detect two adjacent items
-    /// missing a comma inside `(...)`, `[...]`, or `f(...)` (e.g. `f'{(a b)}'`,
-    /// `f'{[1, 2 3]}'`, `f'{f(a b)}'`) and report CPython 3.12's
-    /// `'invalid syntax. Perhaps you forgot a comma?'` spanning both items (#3435).
+    /// Detect two adjacent items missing a comma inside `(...)`, `[...]`,
+    /// `{...}`, or `f(...)` (e.g. `(1 2)`, `[1, 2 3]`, `{1 2}`, `f(a b)`) and
+    /// report CPython 3.12's `'invalid syntax. Perhaps you forgot a comma?'`
+    /// spanning both items (#3435, #4046).
     fn check_fstring_missing_comma(
         &mut self,
         item_start: usize,
         expected_close: &Token,
     ) -> Result<()> {
-        let Some((_, delim_line, _)) = self.fstring_delim else {
-            return Ok(());
-        };
         if self.is(expected_close)
             || self.is(&Token::Eof)
             || matches!(
@@ -106,15 +103,44 @@ impl Parser {
         let saved_pos = self.pos;
         if self.parse_expr().is_ok() && self.pos > saved_pos {
             let end = self.pos;
-            return Err(self.locate_error_at_tokenizer_line(
-                PyError::parse("invalid syntax. Perhaps you forgot a comma?".to_string()),
-                item_start,
-                end,
-                delim_line,
-            ));
+            if self.fstring_delim.is_none() && !self.has_matching_close_before_eof(expected_close) {
+                self.pos = saved_pos;
+                if let Some(delimiter) = self.unclosed_delimiter() {
+                    return Err(PyError::parse(format!("'{delimiter}' was never closed")));
+                }
+                return Ok(());
+            }
+            let err = PyError::parse("invalid syntax. Perhaps you forgot a comma?".to_string());
+            if let Some((_, delim_line, _)) = self.fstring_delim {
+                return Err(self.locate_error_at_tokenizer_line(err, item_start, end, delim_line));
+            }
+            return Err(self.locate_error_at(err, item_start, end));
         }
         self.pos = saved_pos;
         Ok(())
+    }
+
+    /// Return `true` if `expected_close` appears at nesting depth 0 before
+    /// `Token::Eof`, starting from `self.pos`.
+    fn has_matching_close_before_eof(&self, expected_close: &Token) -> bool {
+        let mut depth = 0usize;
+        for tok in &self.tokens[self.pos..] {
+            if depth == 0 && tok == expected_close {
+                return true;
+            }
+            match tok {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Token::Eof => return false,
+                _ => {}
+            }
+        }
+        false
     }
 }
 

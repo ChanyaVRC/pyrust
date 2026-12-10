@@ -1,6 +1,72 @@
+/// Compute CPython 3.12's `(detected at line N)` line number for an
+/// unterminated string / bytes / f-string literal that opened on `start_line`
+/// (1-based) at `chars[start]` and failed at `chars[..end]`.
+///
+/// When `at_eof` is true, a single trailing line ending (`\r\n`, `\n`, or `\r`)
+/// terminates the final line rather than starting an empty line after it.
+#[cold]
+fn unterminated_literal_line(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    start_line: u32,
+    at_eof: bool,
+) -> u32 {
+    let mut slice = &chars[start.min(chars.len())..end.min(chars.len())];
+    if at_eof {
+        if let Some(rest) = slice.strip_suffix(&['\r', '\n']) {
+            slice = rest;
+        } else if let Some(rest) = slice.strip_suffix(&['\n']) {
+            slice = rest;
+        } else if let Some(rest) = slice.strip_suffix(&['\r']) {
+            slice = rest;
+        }
+    }
+    let mut breaks = 0u32;
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == '\r' {
+            breaks += 1;
+            if slice.get(i + 1) == Some(&'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if slice[i] == '\n' {
+            breaks += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    start_line + breaks
+}
+
+#[cold]
+fn unterminated_string_error(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    start_line: u32,
+    triple: bool,
+    at_eof: bool,
+) -> PyError {
+    let line = unterminated_literal_line(chars, start, end, start_line, at_eof);
+    if triple {
+        PyError::lex(format!(
+            "unterminated triple-quoted string literal (detected at line {line})"
+        ))
+    } else {
+        PyError::lex(format!(
+            "unterminated string literal (detected at line {line})"
+        ))
+    }
+}
+
 fn lex_string(
     chars: &[char],
     start: usize,
+    start_line: u32,
     raw: bool,
     first_invalid: &mut Option<String>,
 ) -> Result<(Token, usize)> {
@@ -21,8 +87,13 @@ fn lex_string(
             }
             match chars.get(pos) {
                 None => {
-                    return Err(PyError::lex(
-                        "unterminated triple-quoted string".to_string(),
+                    return Err(unterminated_string_error(
+                        chars,
+                        start,
+                        chars.len(),
+                        start_line,
+                        true,
+                        true,
                     ));
                 }
                 Some(&'\\') if raw => {
@@ -31,21 +102,25 @@ fn lex_string(
                     // ending the string, but the backslash itself is included in the output.
                     // A backslash at end of input is a syntax error.
                     let next = chars.get(pos + 1).copied().ok_or_else(|| {
-                        PyError::lex(
-                            "EOL while scanning string literal (trailing backslash in raw string)"
-                                .to_string(),
-                        )
+                        unterminated_string_error(chars, start, chars.len(), start_line, true, true)
                     })?;
                     out.push('\\');
-                    out.push(next);
-                    pos += 2;
+                    if next == '\r' && chars.get(pos + 2) == Some(&'\n') {
+                        out.push('\n');
+                        pos += 3;
+                    } else if next == '\r' {
+                        out.push('\n');
+                        pos += 2;
+                    } else {
+                        out.push(next);
+                        pos += 2;
+                    }
                 }
                 Some(&'\\') => {
                     pos += 1;
-                    let escaped = chars
-                        .get(pos)
-                        .copied()
-                        .ok_or_else(|| PyError::lex("unterminated escape".to_string()))?;
+                    let escaped = chars.get(pos).copied().ok_or_else(|| {
+                        unterminated_string_error(chars, start, chars.len(), start_line, true, true)
+                    })?;
                     // \<newline> inside a triple-quoted string: skip both
                     // (line continuation within the string literal, same as CPython).
                     // Also handle CRLF (\r\n): \<CR><LF> drops all three characters.
@@ -88,6 +163,11 @@ fn lex_string(
         if c == quote {
             return Ok((Token::Str(out), pos + 1));
         }
+        if c == '\n' || c == '\r' {
+            return Err(unterminated_string_error(
+                chars, start, pos, start_line, false, false,
+            ));
+        }
         if c == '\\' {
             if raw {
                 // In raw mode: backslash is kept literally.
@@ -95,21 +175,25 @@ fn lex_string(
                 // ending the string, but the backslash itself is included in the output.
                 // A backslash at end of input is a syntax error.
                 let next = chars.get(pos + 1).copied().ok_or_else(|| {
-                    PyError::lex(
-                        "EOL while scanning string literal (trailing backslash in raw string)"
-                            .to_string(),
-                    )
+                    unterminated_string_error(chars, start, chars.len(), start_line, false, true)
                 })?;
                 out.push('\\');
-                out.push(next);
-                pos += 2;
+                if next == '\r' && chars.get(pos + 2) == Some(&'\n') {
+                    out.push('\n');
+                    pos += 3;
+                } else if next == '\r' {
+                    out.push('\n');
+                    pos += 2;
+                } else {
+                    out.push(next);
+                    pos += 2;
+                }
                 continue;
             }
             pos += 1;
-            let escaped = chars
-                .get(pos)
-                .copied()
-                .ok_or_else(|| PyError::lex("EOL while scanning string literal".to_string()))?;
+            let escaped = chars.get(pos).copied().ok_or_else(|| {
+                unterminated_string_error(chars, start, chars.len(), start_line, false, true)
+            })?;
             // \<newline>: line continuation — consume backslash and newline, add nothing.
             // Also handle CRLF: \<CR><LF> drops all three characters.
             if escaped == '\n' {
@@ -130,5 +214,12 @@ fn lex_string(
         pos += 1;
     }
 
-    Err(PyError::lex("unterminated string literal".to_string()))
+    Err(unterminated_string_error(
+        chars,
+        start,
+        chars.len(),
+        start_line,
+        false,
+        true,
+    ))
 }
