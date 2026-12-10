@@ -275,14 +275,7 @@ fn readinto_buffer(
         let _ = target.release(interp);
         return Err(closed_error_dot());
     }
-    let read_res = {
-        let mut dst = target.data.borrow_mut();
-        bytes_buffer::read_into(
-            inst,
-            &mut dst[target.offset..target.offset + target.len],
-            fn_name,
-        )
-    };
+    let read_res = bytes_buffer::read_into(inst, &target.data, target.offset, target.len, fn_name);
     let rel_res = target.release(interp);
     let n = read_res?;
     rel_res?;

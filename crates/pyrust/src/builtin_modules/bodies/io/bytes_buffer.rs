@@ -3,6 +3,10 @@
 //! The `io` module facade owns Python argument validation and closed-stream
 //! errors. This module owns byte cursor semantics and mutations of the `_buf` /
 //! `_pos` instance state.
+//!
+//! Every read path resolves `_buf` once and slices only the requested range
+//! under a short `borrow()`, so a read costs `O(bytes returned)` rather than
+//! `O(buffer length)`; only `getvalue()` copies the whole buffer.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,6 +55,7 @@ pub(super) fn check_no_exports(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
     Ok(())
 }
 
+/// Full copy of the buffer; only `getvalue()` needs this.
 pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Vec<u8>> {
     let (data, _) = buffer_handle(inst, fn_name)?;
     let snap = data.borrow().clone();
@@ -63,23 +68,36 @@ fn buffer_len(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<usize> {
     Ok(len)
 }
 
+/// Clamp the stored cursor to the buffer length.
+fn clamp_start(position: i64, total: usize) -> usize {
+    usize::try_from(position).unwrap_or(usize::MAX).min(total)
+}
+
+/// CPython only advances the cursor when it is not already past EOF.
+fn advance_cursor(inst: &Rc<RefCell<PyInstance>>, position: i64, total: usize, new_pos: usize) {
+    if position <= total as i64 {
+        set_pos(inst, new_pos as i64);
+    }
+}
+
 pub(super) fn read(
     inst: &Rc<RefCell<PyInstance>>,
     size: Option<usize>,
     fn_name: &str,
 ) -> Result<Vec<u8>> {
-    let buffer = contents(inst, fn_name)?;
-    let total = buffer.len();
+    let (data, _) = buffer_handle(inst, fn_name)?;
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let end = match size {
-        None => total,
-        Some(size) => start.saturating_add(size).min(total),
+    let (result, total, end) = {
+        let buffer = data.borrow();
+        let total = buffer.len();
+        let start = clamp_start(position, total);
+        let end = match size {
+            None => total,
+            Some(size) => start.saturating_add(size).min(total),
+        };
+        (buffer[start..end].to_vec(), total, end)
     };
-    let result = buffer[start..end].to_vec();
-    if position <= total as i64 {
-        set_pos(inst, end as i64);
-    }
+    advance_cursor(inst, position, total, end);
     Ok(result)
 }
 
@@ -88,25 +106,19 @@ pub(super) fn read_line(
     size_limit: Option<usize>,
     fn_name: &str,
 ) -> Result<Vec<u8>> {
-    let buffer = contents(inst, fn_name)?;
-    let total = buffer.len();
+    let (data, _) = buffer_handle(inst, fn_name)?;
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let max_read = size_limit.unwrap_or(total - start);
-    let mut count = 0;
-    for byte in &buffer[start..] {
-        if count >= max_read {
-            break;
-        }
-        count += 1;
-        if *byte == b'\n' {
-            break;
-        }
-    }
-    let result = buffer[start..start + count].to_vec();
-    if position <= total as i64 {
-        set_pos(inst, (start + count) as i64);
-    }
+    let (result, total, end) = {
+        let buffer = data.borrow();
+        let total = buffer.len();
+        let start = clamp_start(position, total);
+        let available = total - start;
+        let window_len = size_limit.map_or(available, |limit| limit.min(available));
+        let window = &buffer[start..start + window_len];
+        let count = memchr::memchr(b'\n', window).map_or(window_len, |index| index + 1);
+        (buffer[start..start + count].to_vec(), total, start + count)
+    };
+    advance_cursor(inst, position, total, end);
     Ok(result)
 }
 
@@ -119,36 +131,41 @@ pub(super) fn read_lines(
     hint: i64,
     fn_name: &str,
 ) -> Result<Vec<Vec<u8>>> {
-    let buffer = contents(inst, fn_name)?;
-    let total = buffer.len();
+    let (data, _) = buffer_handle(inst, fn_name)?;
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let remaining = &buffer[start..];
+    let (lines, total, end) = {
+        let buffer = data.borrow();
+        let total = buffer.len();
+        let start = clamp_start(position, total);
+        let remaining = &buffer[start..];
 
-    let mut lines = Vec::new();
-    let mut consumed = 0usize;
-    while consumed < remaining.len() {
-        let rest = &remaining[consumed..];
-        let line_len = rest
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(rest.len(), |index| index + 1);
-        lines.push(rest[..line_len].to_vec());
-        consumed += line_len;
-        if hint > 0 && i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
-            break;
+        let mut lines = Vec::new();
+        let mut consumed = 0usize;
+        while consumed < remaining.len() {
+            let rest = &remaining[consumed..];
+            let line_len = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
+            lines.push(rest[..line_len].to_vec());
+            consumed += line_len;
+            if hint > 0 && i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
+                break;
+            }
         }
-    }
-    if position <= total as i64 {
-        set_pos(inst, (start + consumed) as i64);
-    }
+        (lines, total, start + consumed)
+    };
+    advance_cursor(inst, position, total, end);
     Ok(lines)
 }
 
 /// Splice bytes at the current cursor, overwriting existing data, NUL-padding
 /// a gap past EOF, and advancing the cursor.
 pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize> {
-    check_no_exports(inst)?;
+    // Resolve `_buf` once: the export check and the splice share the handle.
+    // A missing `_buf` stays silent for the export check and for an empty
+    // write, exactly as before; it only errors once a splice is needed.
+    let handle = buffer_handle(inst, "write");
+    if let Ok((_, exports)) = &handle {
+        pyrust_builtins::bytearray::check_resizable(exports)?;
+    }
     // CPython leaves both the cursor and backing buffer untouched for an empty
     // write, including when the cursor is positioned far beyond EOF.
     if data.is_empty() {
@@ -165,7 +182,7 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize
         .map_err(|_| PyError::named("OverflowError", "new buffer size too large".to_string()))?;
     let new_pos = usize::try_from(new_pos_i64)
         .map_err(|_| PyError::named("OverflowError", "new buffer size too large".to_string()))?;
-    let (buf_rc, _) = buffer_handle(inst, "write")?;
+    let (buf_rc, _) = handle?;
     let mut buffer = buf_rc.borrow_mut();
     let total = buffer.len();
     let target_len = total.max(new_pos);
@@ -227,41 +244,56 @@ pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, fn_name: &str)
     Ok(size)
 }
 
+/// Copy up to `dest_len` bytes from the cursor into
+/// `dest_data[dest_offset..dest_offset + dest_len]`.
+///
+/// The destination may be a view of the stream's own `_buf` (e.g.
+/// `b.readinto(b.getbuffer())`), so the two handles are compared by identity:
+/// an aliasing copy takes one `borrow_mut` and uses `copy_within` (memmove
+/// semantics), while a distinct destination takes one shared and one exclusive
+/// borrow of different cells. A `RefCell` is never borrowed shared and
+/// exclusively at once.
 pub(super) fn read_into(
     inst: &Rc<RefCell<PyInstance>>,
-    destination: &mut [u8],
+    dest_data: &Rc<RefCell<Vec<u8>>>,
+    dest_offset: usize,
+    dest_len: usize,
     fn_name: &str,
 ) -> Result<usize> {
-    let buffer = contents(inst, fn_name)?;
-    let total = buffer.len();
+    let (src_data, _) = buffer_handle(inst, fn_name)?;
     let position = get_pos(inst);
-    let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
-    let read_len = (total - start).min(destination.len());
-    destination[..read_len].copy_from_slice(&buffer[start..start + read_len]);
-    if position <= total as i64 {
-        set_pos(inst, (start + read_len) as i64);
-    }
+    let (read_len, total, end) = if Rc::ptr_eq(dest_data, &src_data) {
+        let mut buffer = dest_data.borrow_mut();
+        let total = buffer.len();
+        let start = clamp_start(position, total);
+        let read_len = (total - start).min(dest_len);
+        buffer.copy_within(start..start + read_len, dest_offset);
+        (read_len, total, start + read_len)
+    } else {
+        let buffer = src_data.borrow();
+        let mut dest = dest_data.borrow_mut();
+        let total = buffer.len();
+        let start = clamp_start(position, total);
+        let read_len = (total - start).min(dest_len);
+        dest[dest_offset..dest_offset + read_len].copy_from_slice(&buffer[start..start + read_len]);
+        (read_len, total, start + read_len)
+    };
+    advance_cursor(inst, position, total, end);
     Ok(read_len)
 }
 
 pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Option<Vec<u8>>> {
-    let buffer = contents(inst, fn_name)?;
+    let (data, _) = buffer_handle(inst, fn_name)?;
+    let buffer = data.borrow();
     let total = buffer.len();
-    let start = usize::try_from(get_pos(inst))
-        .unwrap_or(usize::MAX)
-        .min(total);
+    let start = clamp_start(get_pos(inst), total);
     if start >= total {
         return Ok(None);
     }
-
-    let mut count = 0;
-    for byte in &buffer[start..] {
-        count += 1;
-        if *byte == b'\n' {
-            break;
-        }
-    }
-    let line = buffer[start..start + count].to_vec();
+    let rest = &buffer[start..];
+    let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
+    let line = rest[..count].to_vec();
+    drop(buffer);
     set_pos(inst, (start + count) as i64);
     Ok(Some(line))
 }
