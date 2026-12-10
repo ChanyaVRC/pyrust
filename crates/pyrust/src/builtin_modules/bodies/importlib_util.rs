@@ -1040,7 +1040,12 @@ fn new_module(interp: &mut Interpreter, spec: &Value, name: &Value) -> Result<Va
                 )?;
             }
         }
-        interp.assign_attr(module.clone(), "__dict__", namespace)?;
+        // Attach the real backing dict directly (CPython's `ModuleType.__dict__`
+        // is a read-only `member_descriptor`, so Python-level assignment raises
+        // `AttributeError: readonly attribute`).
+        if let Some(inst) = module.as_py_instance_rc() {
+            crate::interpreter::replace_instance_dict(&inst, &namespace)?;
+        }
     }
     Ok(module)
 }
