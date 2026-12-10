@@ -32,49 +32,101 @@ pub(super) enum SubscriptInstanceCacheProbe {
     Miss,
 }
 
+/// Outcome of probing a `BinOp` site's `user_dunder_cache` for a
+/// `PyInstance` left operand (#3572, #4075).
+pub(super) enum BinOpInstanceCacheProbe {
+    /// Cached `Regular` Python forward dunder to enter on the call trampoline.
+    UserDunder(Rc<UserFunction>),
+    /// Cached native comparison dunder to invoke directly.
+    NativeCmp(crate::bytecode::NativeComparisonDispatch),
+    /// Cache empty, stale, or mismatched; caller should fill/deopt and fall back.
+    Miss,
+}
+
 /// Probe the user-dunder cache of the `BinOp` at `site_pc` for `lhs` / `rhs`.
 ///
-/// A hit returns the cached forward dunder, which the caller runs with
-/// `(lhs, rhs)` exactly as the generic dispatch would have run it first.
+/// A `UserDunder` hit returns the cached forward Python dunder; a `NativeCmp`
+/// hit returns the cached native comparison registry dispatch entry (#4075).
+/// Both guarantee the cached method is the first — and, unless it returns
+/// `NotImplemented`, the only — method generic dispatch would run.
 #[inline]
 fn probe_user_dunder_cache(
     code: &crate::bytecode::FnCode,
     site_pc: usize,
     lhs: &Value,
     rhs: &Value,
-) -> Option<Rc<UserFunction>> {
+) -> BinOpInstanceCacheProbe {
     use crate::bytecode::{UserDunderCacheEntry, UserDunderOperand};
     let cache = code.user_dunder_cache.borrow();
-    let Some(UserDunderCacheEntry::Hit(hit)) = cache.get(site_pc) else {
-        return None;
-    };
-    let inst = lhs.as_some()?.as_py_instance_rc()?;
-    {
-        let inst = inst.borrow();
-        if Rc::as_ptr(&inst.class) != hit.class_ptr.as_ptr()
-            || !pyrust_core::class_cache_stamp_matches(
-                inst.class.borrow().mutation_version.get(),
-                hit.class_version,
-                hit.epoch,
-            )
-        {
-            return None;
+    match cache.get(site_pc) {
+        Some(UserDunderCacheEntry::Hit(hit)) => {
+            let Some(inst) = lhs.as_some().and_then(Value::as_py_instance_rc) else {
+                return BinOpInstanceCacheProbe::Miss;
+            };
+            {
+                let inst = inst.borrow();
+                if Rc::as_ptr(&inst.class) != hit.class_ptr.as_ptr()
+                    || !pyrust_core::class_cache_stamp_matches(
+                        inst.class.borrow().mutation_version.get(),
+                        hit.class_version,
+                        hit.epoch,
+                    )
+                {
+                    return BinOpInstanceCacheProbe::Miss;
+                }
+            }
+            let operand_ok = match &hit.operand {
+                UserDunderOperand::Subscript => !rhs.is_unset() && !rhs.is_builtin_object(),
+                UserDunderOperand::NonInstance => {
+                    !rhs.is_unset() && !rhs.is_builtin_object() && rhs.as_py_instance_rc().is_none()
+                }
+                UserDunderOperand::Instance(class) => rhs
+                    .as_some()
+                    .and_then(Value::as_py_instance_rc)
+                    .is_some_and(|inst| Rc::as_ptr(&inst.borrow().class) == class.as_ptr()),
+            };
+            if !operand_ok {
+                return BinOpInstanceCacheProbe::Miss;
+            }
+            match hit.function.upgrade() {
+                Some(function) => BinOpInstanceCacheProbe::UserDunder(function),
+                None => BinOpInstanceCacheProbe::Miss,
+            }
         }
-    }
-    let operand_ok = match &hit.operand {
-        UserDunderOperand::Subscript => !rhs.is_unset() && !rhs.is_builtin_object(),
-        UserDunderOperand::NonInstance => {
-            !rhs.is_unset() && !rhs.is_builtin_object() && rhs.as_py_instance_rc().is_none()
+        Some(UserDunderCacheEntry::NativeHit(hit)) => {
+            let Some(inst) = lhs.as_some().and_then(Value::as_py_instance_rc) else {
+                return BinOpInstanceCacheProbe::Miss;
+            };
+            {
+                let inst = inst.borrow();
+                if Rc::as_ptr(&inst.class) != hit.class_ptr.as_ptr()
+                    || inst.attrs.builtin_data().is_some()
+                    || !pyrust_core::class_cache_stamp_matches(
+                        inst.class.borrow().mutation_version.get(),
+                        hit.class_version,
+                        hit.epoch,
+                    )
+                {
+                    return BinOpInstanceCacheProbe::Miss;
+                }
+            }
+            let operand_ok = match &hit.operand {
+                UserDunderOperand::Instance(class) => rhs
+                    .as_some()
+                    .and_then(Value::as_py_instance_rc)
+                    .is_some_and(|rinst| Rc::as_ptr(&rinst.borrow().class) == class.as_ptr()),
+                UserDunderOperand::NonInstance => {
+                    !rhs.is_unset() && !rhs.is_builtin_object() && rhs.as_py_instance_rc().is_none()
+                }
+                UserDunderOperand::Subscript => false,
+            };
+            if !operand_ok {
+                return BinOpInstanceCacheProbe::Miss;
+            }
+            BinOpInstanceCacheProbe::NativeCmp(hit.dispatch)
         }
-        UserDunderOperand::Instance(class) => rhs
-            .as_some()
-            .and_then(Value::as_py_instance_rc)
-            .is_some_and(|inst| Rc::as_ptr(&inst.borrow().class) == class.as_ptr()),
-    };
-    if !operand_ok {
-        return None;
+        _ => BinOpInstanceCacheProbe::Miss,
     }
-    hit.function.upgrade()
 }
 
 /// Probe the `user_dunder_cache` of the `GetItem` at `site_pc` for a
@@ -143,6 +195,7 @@ pub(super) fn probe_subscript_instance_cache(
 /// Planned cache entry produced from a slow-path observation.
 enum PlannedUserDunderEntry {
     UserDunder(crate::bytecode::UserDunderHit),
+    NativeComparison(crate::bytecode::NativeComparisonHit),
     DefaultDictGetItem(crate::bytecode::DefaultDictSubscriptHit),
 }
 
@@ -160,7 +213,10 @@ fn plan_user_dunder_cache(
     rhs: &Value,
     site: UserDunderSite,
 ) -> Option<PlannedUserDunderEntry> {
-    use crate::bytecode::{DefaultDictSubscriptHit, UserDunderHit, UserDunderOperand};
+    use crate::bytecode::{
+        DefaultDictSubscriptHit, NativeComparisonDispatch, NativeComparisonHit, UserDunderHit,
+        UserDunderOperand,
+    };
     let op = match site {
         UserDunderSite::Binary(op) => Some(op),
         UserDunderSite::Subscript => None,
@@ -203,6 +259,36 @@ fn plan_user_dunder_cache(
                 function: Rc::downgrade(&function),
             }))
         }
+        OperatorCachePlan::NativeComparison {
+            class,
+            rhs_class,
+            registration,
+        } => {
+            let operand = match (site, rhs_class) {
+                (UserDunderSite::Binary(_), Some(rhs_class)) => {
+                    UserDunderOperand::Instance(Rc::downgrade(&rhs_class))
+                }
+                (UserDunderSite::Binary(_), None) => UserDunderOperand::NonInstance,
+                (UserDunderSite::Subscript, _) => return None,
+            };
+            let (class_version, epoch) =
+                pyrust_core::class_cache_stamp(class.borrow().mutation_version.get())?;
+            let dispatch = match registration.fast {
+                Some(fast) if registration.min_arity <= 2 && 2 <= registration.max_arity => {
+                    NativeComparisonDispatch::Fast(fast)
+                }
+                _ => NativeComparisonDispatch::Expanded(registration.dispatch),
+            };
+            Some(PlannedUserDunderEntry::NativeComparison(
+                NativeComparisonHit {
+                    class_ptr: Rc::downgrade(&class),
+                    class_version,
+                    epoch,
+                    operand,
+                    dispatch,
+                },
+            ))
+        }
     }
 }
 
@@ -242,6 +328,7 @@ pub(super) fn fill_user_dunder_cache(
         let existing = match cache.get(site_pc) {
             Some(UserDunderCacheEntry::Megamorphic) => return,
             Some(entry @ UserDunderCacheEntry::Hit(_))
+            | Some(entry @ UserDunderCacheEntry::NativeHit(_))
             | Some(entry @ UserDunderCacheEntry::DefaultDictGetItem(_)) => Some(entry.clone()),
             Some(UserDunderCacheEntry::DefaultDictSetItem(_)) => return,
             Some(UserDunderCacheEntry::Empty) | None => None,
@@ -251,6 +338,9 @@ pub(super) fn fill_user_dunder_cache(
         match (existing, plan) {
             (None, Some(PlannedUserDunderEntry::UserDunder(plan))) => {
                 UserDunderCacheEntry::Hit(Box::new(plan))
+            }
+            (None, Some(PlannedUserDunderEntry::NativeComparison(plan))) => {
+                UserDunderCacheEntry::NativeHit(Box::new(plan))
             }
             (None, Some(PlannedUserDunderEntry::DefaultDictGetItem(plan))) => {
                 UserDunderCacheEntry::DefaultDictGetItem(Box::new(plan))
@@ -264,6 +354,36 @@ pub(super) fn fill_user_dunder_cache(
                 // Same shape whose probe missed: a stale stamp (or a dead
                 // function) is simply refreshed.
                 UserDunderCacheEntry::Hit(Box::new(plan))
+            }
+            (
+                Some(UserDunderCacheEntry::NativeHit(old)),
+                Some(PlannedUserDunderEntry::NativeComparison(plan)),
+            ) if old.class_ptr.ptr_eq(&plan.class_ptr)
+                && user_dunder_operands_match(&old.operand, &plan.operand) =>
+            {
+                // Same class & operand shape after an unrelated class edit:
+                // refresh the stamp without permanently deoptimizing.
+                UserDunderCacheEntry::NativeHit(Box::new(plan))
+            }
+            (
+                Some(UserDunderCacheEntry::NativeHit(old)),
+                Some(PlannedUserDunderEntry::UserDunder(plan)),
+            ) if old.class_ptr.ptr_eq(&plan.class_ptr)
+                && user_dunder_operands_match(&old.operand, &plan.operand) =>
+            {
+                // Same class & operand shape after monkey-patching a native
+                // comparison dunder to a Python function: refresh to `Hit`.
+                UserDunderCacheEntry::Hit(Box::new(plan))
+            }
+            (
+                Some(UserDunderCacheEntry::Hit(old)),
+                Some(PlannedUserDunderEntry::NativeComparison(plan)),
+            ) if old.class_ptr.ptr_eq(&plan.class_ptr)
+                && user_dunder_operands_match(&old.operand, &plan.operand) =>
+            {
+                // Same class & operand shape after deleting a Python override
+                // so an inherited native comparison dunder takes effect again.
+                UserDunderCacheEntry::NativeHit(Box::new(plan))
             }
             (
                 Some(UserDunderCacheEntry::DefaultDictGetItem(old)),

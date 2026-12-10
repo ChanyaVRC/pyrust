@@ -110,6 +110,57 @@ impl Interpreter {
         self.exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
     }
 
+    /// Execute a validated `UserDunderCacheEntry::NativeHit` comparison dunder
+    /// (#4075).
+    ///
+    /// Kept out of line from `exec_binop_cold_state` so `UserFunction`
+    /// binary-op IC hits do not grow their stack frame with the two-argument
+    /// native call buffer.  Uses a local stack array (`[Value; 2]` or
+    /// `[ExpandedCallArg; 2]`), so nested/re-entrant comparisons and error
+    /// unwinding need no mutable interpreter buffer restore.  A
+    /// `NotImplemented` result resumes through
+    /// [`Interpreter::eval_binary_after_forward_not_implemented`] without
+    /// re-cloning the operands.
+    #[inline(never)]
+    fn exec_native_cmp_dunder_hit(
+        &mut self,
+        dispatch: crate::bytecode::NativeComparisonDispatch,
+        op: BinaryOp,
+        left: Value,
+        right: Value,
+    ) -> Result<Value> {
+        use crate::bytecode::NativeComparisonDispatch;
+        match dispatch {
+            NativeComparisonDispatch::Fast(fast) => {
+                let call_args = [left, right];
+                let result = fast(self, &call_args)?;
+                if matches!(result.kind(), ValueKind::NotImplemented) {
+                    let [l, r] = call_args;
+                    return self.eval_binary_after_forward_not_implemented(l, op, r);
+                }
+                Ok(result)
+            }
+            NativeComparisonDispatch::Expanded(expanded) => {
+                let call_args = [
+                    ExpandedCallArg {
+                        name: None,
+                        value: left,
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: right,
+                    },
+                ];
+                let result = expanded(self, &call_args)?;
+                if matches!(result.kind(), ValueKind::NotImplemented) {
+                    let [l, r] = call_args;
+                    return self.eval_binary_after_forward_not_implemented(l.value, op, r.value);
+                }
+                Ok(result)
+            }
+        }
+    }
+
     /// Cold cache-state handler for `exec_binop`: warms `Empty` / `Counting`
     /// sites and evaluates `Megamorphic` / `Specialized(Int | Other)` through
     /// `eval_binary`.
@@ -159,24 +210,44 @@ impl Interpreter {
             let _ = vm_read(regs, rhs, num_locals)?;
             unreachable!("at least one identity operand was unset");
         }
-        // User-class operator dunder cache (#3572): a hit is handed back to
-        // the dispatch loop, which runs it on the call trampoline.
+        // User-class & native comparison operator dunder cache (#3572, #4075):
+        // a Python-dunder hit is handed back to the dispatch loop to run on
+        // the call trampoline; a native comparison hit dispatches directly to
+        // its registry entry when no frame-event hooks are armed.
         if regs[lhs as usize]
             .as_some()
             .is_some_and(|v| v.as_py_instance_rc().is_some())
         {
-            if let Some(function) =
-                probe_user_dunder_cache(code, cache_slot, &regs[lhs as usize], &regs[rhs as usize])
-            {
-                return Ok(Some(function));
-            }
-            fill_user_dunder_cache(
+            match probe_user_dunder_cache(
                 code,
                 cache_slot,
                 &regs[lhs as usize],
                 &regs[rhs as usize],
-                UserDunderSite::Binary(op),
-            );
+            ) {
+                BinOpInstanceCacheProbe::UserDunder(function) => {
+                    return Ok(Some(function));
+                }
+                BinOpInstanceCacheProbe::NativeCmp(dispatch) => {
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+                        regs[dst as usize] = self.exec_native_cmp_dunder_hit(
+                            dispatch,
+                            op,
+                            regs[lhs as usize].clone(),
+                            regs[rhs as usize].clone(),
+                        )?;
+                        return Ok(None);
+                    }
+                }
+                BinOpInstanceCacheProbe::Miss => {
+                    fill_user_dunder_cache(
+                        code,
+                        cache_slot,
+                        &regs[lhs as usize],
+                        &regs[rhs as usize],
+                        UserDunderSite::Binary(op),
+                    );
+                }
+            }
         }
         match cache_entry {
             BinOpCacheEntry::Counting { tag, count } => {

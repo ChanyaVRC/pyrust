@@ -633,14 +633,32 @@ pub(crate) struct OperatorDunderPlan {
 }
 
 /// Typed inline-cache plan for `BinOp` / `GetItem` on a `PyInstance` (#3572,
-/// #3633).
+/// #3633, #4075).
 pub(crate) enum OperatorCachePlan {
     /// Forward `Regular` Python dunder executed on the call trampoline.
     UserDunder(OperatorDunderPlan),
+    /// Forward native `MethodDescriptor` comparison dunder (`==`, `!=`, `<`,
+    /// `<=`, `>`, `>=`) dispatched directly to its registry entry (#4075).
+    NativeComparison {
+        class: Rc<RefCell<pyrust_core::PyClass>>,
+        rhs_class: Option<Rc<RefCell<pyrust_core::PyClass>>>,
+        registration: &'static crate::builtin_registry::BuiltinReg,
+    },
     /// Exact `collections.defaultdict` (or unoverridden subclass) `GetItem`.
     DefaultDictGetItem {
         class: Rc<RefCell<pyrust_core::PyClass>>,
     },
+}
+
+/// Whether `op` is one of the six rich-comparison binary operators eligible
+/// for [`OperatorCachePlan::NativeComparison`] (#4075).
+#[inline]
+fn is_comparison_binary_op(op: crate::ast::BinaryOp) -> bool {
+    use crate::ast::BinaryOp;
+    matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    )
 }
 
 /// The forward dunder `eval_binary` tries first on a plain-instance left
@@ -735,19 +753,35 @@ pub(crate) fn operator_dunder_cache_plan(
             (method, rhs_class)
         }
     };
-    let function = match lookup_class_attr(&class, method)?.kind() {
+    let slot = lookup_class_attr(&class, method)?;
+    match slot.kind() {
         ValueKind::UserFunction(function)
             if matches!(function.kind, pyrust_core::UserFunctionKind::Regular) =>
         {
-            Rc::clone(function)
+            Some(OperatorCachePlan::UserDunder(OperatorDunderPlan {
+                class,
+                rhs_class,
+                function: Rc::clone(function),
+            }))
         }
-        _ => return None,
-    };
-    Some(OperatorCachePlan::UserDunder(OperatorDunderPlan {
-        class,
-        rhs_class,
-        function,
-    }))
+        ValueKind::BuiltinFunction(_) if op.is_some_and(is_comparison_binary_op) => {
+            if op == Some(crate::ast::BinaryOp::Ne)
+                && crate::interpreter::value_is_canonical_slot(
+                    &slot,
+                    crate::interpreter::CanonicalSlot::ObjectNe,
+                )
+            {
+                return None;
+            }
+            let registration = super::DirectNativeMethod::resolve_next_registration(&slot)?;
+            Some(OperatorCachePlan::NativeComparison {
+                class,
+                rhs_class,
+                registration,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Whether `lhs[idx] = val` can take the cached `collections.defaultdict`
