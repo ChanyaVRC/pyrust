@@ -1185,3 +1185,182 @@ fn cli_perf_trampoline_and_interactivehook_respect_flags_and_env() {
         "False True register_readline\n"
     );
 }
+
+#[test]
+fn dash_m_builtin_packages_emit_package_error() {
+    let exe = pyrust_bin().to_string_lossy().into_owned();
+    for pkg in [
+        "json",
+        "email",
+        "urllib",
+        "email.mime",
+        "re",
+        "collections",
+        "xml",
+        "xml.etree",
+    ] {
+        let out = run_cli(None, &["-m", pkg]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected rc=1 for -m {pkg}, stderr={}",
+            stderr_str(&out)
+        );
+        let err = stderr_str(&out);
+        let expected = format!(
+            "{exe}: No module named {pkg}.__main__; '{pkg}' is a package and cannot be directly executed\n"
+        );
+        assert_eq!(err, expected, "unexpected stderr for -m {pkg}");
+    }
+
+    let missing_main = run_cli(None, &["-m", "json.__main__"]);
+    assert_eq!(missing_main.status.code(), Some(1));
+    assert_eq!(
+        stderr_str(&missing_main),
+        format!("{exe}: No module named json.__main__\n")
+    );
+}
+
+#[test]
+fn missing_script_exits_with_code_2_and_cpython_message() {
+    let dir = TempDir::new("missing_script_4052");
+    let exe = pyrust_bin().to_string_lossy().into_owned();
+
+    let rel = run_cli(Some(dir.path()), &["nonexistent_4052.py"]);
+    assert_eq!(
+        rel.status.code(),
+        Some(2),
+        "expected rc=2, stderr={}",
+        stderr_str(&rel)
+    );
+    let expected_path = dir.path().join("nonexistent_4052.py");
+    let escaped = expected_path.to_string_lossy().replace('\\', "\\\\");
+    assert_eq!(
+        stderr_str(&rel),
+        format!("{exe}: can't open file '{escaped}': [Errno 2] No such file or directory\n")
+    );
+
+    let quoted = run_cli(Some(dir.path()), &["a'b.py"]);
+    assert_eq!(quoted.status.code(), Some(2));
+    let expected_quoted = dir.path().join("a'b.py");
+    let escaped_quoted = expected_quoted.to_string_lossy().replace('\\', "\\\\");
+    assert_eq!(
+        stderr_str(&quoted),
+        format!(
+            "{exe}: can't open file \"{escaped_quoted}\": [Errno 2] No such file or directory\n"
+        )
+    );
+}
+
+#[test]
+fn dash_m_shlex_cgi_and_pyclbr_cli() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new("cli_m_4052");
+
+    // 1. -m shlex (stdin + file + missing file)
+    let mut child = Command::new(pyrust_bin())
+        .args(["-m", "shlex"])
+        .env("BROWSER", "")
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pyrust -m shlex");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello 'world' # comment\nfoo bar\n")
+        .unwrap();
+    let shlex_stdin = child.wait_with_output().unwrap();
+    assert_eq!(shlex_stdin.status.code(), Some(0));
+    assert_eq!(
+        stdout_str(&shlex_stdin),
+        "Token: 'hello'\nToken: \"'world'\"\nToken: 'foo'\nToken: 'bar'\n"
+    );
+    assert_eq!(stderr_str(&shlex_stdin), "");
+
+    let sample_txt = dir.write("tokens.txt", "alpha 'beta gamma'\n# skip\ndelta\n");
+    let shlex_file = run_cli(
+        Some(dir.path()),
+        &["-m", "shlex", &sample_txt.to_string_lossy()],
+    );
+    assert_eq!(shlex_file.status.code(), Some(0));
+    assert_eq!(
+        stdout_str(&shlex_file),
+        "Token: 'alpha'\nToken: \"'beta gamma'\"\nToken: 'delta'\n"
+    );
+    assert_eq!(stderr_str(&shlex_file), "");
+
+    let shlex_missing = run_cli(Some(dir.path()), &["-m", "shlex", "no_such_tokens.txt"]);
+    assert_eq!(shlex_missing.status.code(), Some(1));
+    assert!(
+        stderr_str(&shlex_missing).contains(
+            "FileNotFoundError: [Errno 2] No such file or directory: 'no_such_tokens.txt'"
+        ),
+        "stderr:\n{}",
+        stderr_str(&shlex_missing)
+    );
+
+    // 2. -m cgi (default, -h, and -W default)
+    let cgi_default = run_cli_with_env(Some(dir.path()), &["-m", "cgi"], &[("BROWSER", "")]);
+    assert_eq!(cgi_default.status.code(), Some(0));
+    assert_eq!(stderr_str(&cgi_default), "");
+    let cgi_out = stdout_str(&cgi_default);
+    assert!(cgi_out.starts_with("Content-type: text/html\n"));
+    assert!(cgi_out.contains("<H3>Current Working Directory:</H3>"));
+    assert!(cgi_out.contains("<H3>Command Line Arguments:</H3>"));
+    assert!(cgi_out.contains("<H1>Second try with a small maxlen...</H1>"));
+
+    let cgi_help = run_cli_with_env(Some(dir.path()), &["-m", "cgi", "-h"], &[("BROWSER", "")]);
+    assert_eq!(cgi_help.status.code(), Some(0));
+    assert_eq!(stderr_str(&cgi_help), "");
+    assert!(stdout_str(&cgi_help).contains("'-h'"));
+
+    let cgi_warn = run_cli_with_env(
+        Some(dir.path()),
+        &["-W", "default", "-m", "cgi"],
+        &[("BROWSER", "")],
+    );
+    assert_eq!(cgi_warn.status.code(), Some(0));
+    assert!(
+        stderr_str(&cgi_warn).contains(
+            "DeprecationWarning: '__main__' is deprecated and slated for removal in Python 3.13"
+        ),
+        "stderr:\n{}",
+        stderr_str(&cgi_warn)
+    );
+
+    // 3. -m pyclbr (no args, builtin module, user module, missing module)
+    let pyclbr_no_arg = run_cli(Some(dir.path()), &["-m", "pyclbr"]);
+    assert_eq!(pyclbr_no_arg.status.code(), Some(0));
+    assert_eq!(stderr_str(&pyclbr_no_arg), "");
+
+    let pyclbr_sys = run_cli(Some(dir.path()), &["-m", "pyclbr", "sys"]);
+    assert_eq!(pyclbr_sys.status.code(), Some(0));
+    assert_eq!(stdout_str(&pyclbr_sys), "");
+    assert_eq!(stderr_str(&pyclbr_sys), "");
+
+    dir.write(
+        "user_mod_4052.py",
+        "class Parent:\n    def greet(self):\n        pass\n\ndef helper():\n    pass\n",
+    );
+    let pyclbr_user = run_cli(Some(dir.path()), &["-m", "pyclbr", "user_mod_4052"]);
+    assert_eq!(pyclbr_user.status.code(), Some(0));
+    assert_eq!(
+        stdout_str(&pyclbr_user),
+        "class Parent [] 1\n  def greet 2\ndef helper 5\n"
+    );
+
+    let pyclbr_missing = run_cli(Some(dir.path()), &["-m", "pyclbr", "no_such_mod_4052"]);
+    assert_eq!(pyclbr_missing.status.code(), Some(1));
+    assert!(
+        stderr_str(&pyclbr_missing)
+            .contains("ModuleNotFoundError: no module named 'no_such_mod_4052'"),
+        "stderr:\n{}",
+        stderr_str(&pyclbr_missing)
+    );
+}

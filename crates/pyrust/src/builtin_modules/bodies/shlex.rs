@@ -740,6 +740,42 @@ fn module_attr(interp: &mut Interpreter, name: &str) -> Result<Value> {
     interp.get_attr(&module, name)
 }
 
+/// Entrypoint for `python -m shlex [filename]`, matching CPython 3.12.3's
+/// `Lib/shlex.py` `if __name__ == '__main__':` block, invoked via `_pyrust_cli`
+/// and `runpy`.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    let sys = interp.load_module("sys")?;
+    let argv_val = interp.get_attr(&sys, "argv")?;
+    let argv = interp.collect_iterable(&argv_val)?;
+    let shlex_cls = module_attr(interp, "shlex")?;
+    let print_tokens = module_attr(interp, "_print_tokens")?;
+    if argv.len() == 1 {
+        let lex = call_pos(interp, shlex_cls, &[])?;
+        call_pos(interp, print_tokens, &[lex])?;
+    } else {
+        let fn_val = argv[1].clone();
+        let file = call_pos(
+            interp,
+            Value::builtin_function("open"),
+            std::slice::from_ref(&fn_val),
+        )?;
+        let entered = call_method(interp, &file, "__enter__", &[])?;
+        let outcome = (|| -> Result<()> {
+            let lex = call_pos(interp, shlex_cls, &[entered, fn_val])?;
+            call_pos(interp, print_tokens, &[lex])?;
+            Ok(())
+        })();
+        let _ = call_method(
+            interp,
+            &file,
+            "__exit__",
+            &[Value::none(), Value::none(), Value::none()],
+        );
+        outcome?;
+    }
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__doc__" => Value::string(MODULE_DOC),

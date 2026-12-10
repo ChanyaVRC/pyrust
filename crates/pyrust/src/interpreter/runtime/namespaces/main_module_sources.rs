@@ -76,6 +76,8 @@ fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
         "this" => ("this.py", "import _pyrust_cli\n_pyrust_cli.this()\n"),
         "string" => ("string.py", "import string\n"),
         "heapq" => ("heapq.py", "import _pyrust_cli\n_pyrust_cli.heapq()\n"),
+        "shlex" => ("shlex.py", "import _pyrust_cli\n_pyrust_cli.shlex()\n"),
+        "cgi" => ("cgi.py", "import _pyrust_cli\n_pyrust_cli.cgi()\n"),
         "webbrowser" => ("webbrowser.py", "import webbrowser\nwebbrowser.main()\n"),
         "wsgiref.simple_server" => (
             "simple_server.py",

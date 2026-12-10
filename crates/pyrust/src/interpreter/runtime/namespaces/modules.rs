@@ -2531,6 +2531,11 @@ impl Interpreter {
             });
         }
         if crate::builtin_modules::is_builtin_module(module_name) {
+            if crate::builtin_modules::is_builtin_package(module_name) {
+                return Err(MainModuleResolveError::Message(format!(
+                    "No module named {module_name}.__main__; '{module_name}' is a package and cannot be directly executed"
+                )));
+            }
             return Err(MainModuleResolveError::Message(format!(
                 "No code object available for {module_name}"
             )));

@@ -11,8 +11,27 @@
 //
 // Reference: <https://docs.python.org/3.12/library/cgi.html>
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+thread_local! {
+    static IN_CGI_CLI_MAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CgiCliMainGuard(bool);
+
+impl CgiCliMainGuard {
+    fn enter() -> Self {
+        let prev = IN_CGI_CLI_MAIN.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for CgiCliMainGuard {
+    fn drop(&mut self) {
+        IN_CGI_CLI_MAIN.with(|flag| flag.set(self.0));
+    }
+}
 
 use pyrust_derive::pyrust_module;
 
@@ -1974,6 +1993,21 @@ fn test_impl(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value
     Ok(Value::none())
 }
 
+/// Load `cgi` under the `runpy` CLI warning attribution guard so
+/// `runpy.run_module("cgi", ...)` matches CPython 3.12.3's warning filter
+/// behavior (suppressed under default filters, emitted under `-W default`).
+pub(crate) fn load_for_runpy(interp: &mut Interpreter) -> Result<Value> {
+    let _guard = CgiCliMainGuard::enter();
+    interp.load_module("cgi")
+}
+
+/// Entrypoint for `python -m cgi`, matching CPython 3.12.3's `Lib/cgi.py`
+/// `if __name__ == '__main__': test()`.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    let cgi_module = load_for_runpy(interp)?;
+    call_method(interp, &cgi_module, "test", &[])
+}
+
 // ---------------------------------------------------------------------------
 // Module post-load initialization
 // ---------------------------------------------------------------------------
@@ -1982,21 +2016,40 @@ pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
-    // Emit PEP 594 DeprecationWarning matching CPython 3.12.3
+    // Emit PEP 594 DeprecationWarning matching CPython 3.12.3.
+    // When invoked via `python -m cgi`, CPython's `warnings._deprecated(__name__,
+    // remove=(3, 13))` uses `stacklevel=3`, which climbs out of `__main__` into
+    // `<frozen runpy>` (`module='runpy'`) so default warning filters suppress it
+    // unless warnings are explicitly enabled (e.g. `-W default`).
     let warnings_mod = interp.load_module("warnings")?;
-    let warn_fn = interp.get_attr(&warnings_mod, "warn")?;
     let dep_warn = lookup_exc_class("DeprecationWarning")
         .map(Value::py_class)
         .unwrap_or_else(Value::none);
-    call_kw(
-        interp,
-        warn_fn,
-        &[
-            Value::string("'cgi' is deprecated and slated for removal in Python 3.13"),
-            dep_warn,
-        ],
-        &[("stacklevel", Value::int(1))],
-    )?;
+    if IN_CGI_CLI_MAIN.with(Cell::get) {
+        let warn_explicit = interp.get_attr(&warnings_mod, "warn_explicit")?;
+        call_kw(
+            interp,
+            warn_explicit,
+            &[
+                Value::string("'__main__' is deprecated and slated for removal in Python 3.13"),
+                dep_warn,
+                Value::string("<frozen runpy>"),
+                Value::int(88),
+            ],
+            &[("module", Value::string("runpy"))],
+        )?;
+    } else {
+        let warn_fn = interp.get_attr(&warnings_mod, "warn")?;
+        call_kw(
+            interp,
+            warn_fn,
+            &[
+                Value::string("'cgi' is deprecated and slated for removal in Python 3.13"),
+                dep_warn,
+            ],
+            &[("stacklevel", Value::int(1))],
+        )?;
+    }
 
     let io_mod = interp.load_module("io")?;
     let string_io = interp.get_attr(&io_mod, "StringIO")?;

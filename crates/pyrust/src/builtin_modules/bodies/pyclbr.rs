@@ -90,7 +90,7 @@ fn find_module_source(
     interp: &mut Interpreter,
     module_name: &str,
     extra_path: Option<&[String]>,
-) -> Result<(String, String)> {
+) -> Result<Option<(String, String, Option<String>)>> {
     let mut search_paths: Vec<String> = Vec::new();
     if let Some(ep) = extra_path {
         search_paths.extend(ep.iter().cloned());
@@ -117,27 +117,28 @@ fn find_module_source(
             base.push(part);
         }
         let leaf = parts[parts.len() - 1];
-        let pkg_init = base.join(leaf).join("__init__.py");
+        let pkg_dir = base.join(leaf);
+        let pkg_init = pkg_dir.join("__init__.py");
         if pkg_init.is_file() {
             let fname = pkg_init.to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&pkg_init)
                 .map_err(|e| PyError::from_io_error(&e, Some(&fname)))?;
-            return Ok((fname, src));
+            return Ok(Some((
+                fname,
+                src,
+                Some(pkg_dir.to_string_lossy().into_owned()),
+            )));
         }
         let mod_file = base.join(format!("{leaf}.py"));
         if mod_file.is_file() {
             let fname = mod_file.to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&mod_file)
                 .map_err(|e| PyError::from_io_error(&e, Some(&fname)))?;
-            return Ok((fname, src));
+            return Ok(Some((fname, src, None)));
         }
     }
 
-    Err(PyError::import_error(
-        "ModuleNotFoundError",
-        format!("No module named '{module_name}'"),
-        Some(module_name.to_string()),
-    ))
+    Ok(None)
 }
 
 struct PyclbrCtx<'a> {
@@ -298,7 +299,38 @@ fn readmodule_ex_impl(
     module_name: &str,
     extra_path: Option<&[String]>,
 ) -> Result<Value> {
-    let (filename, source) = find_module_source(interp, module_name, extra_path)?;
+    let found = find_module_source(interp, module_name, extra_path)?;
+    let Some((filename, source, pkg_dir)) = found else {
+        // CPython 3.12 `pyclbr._readmodule`: built-in modules and modules
+        // whose loader has no Python source return an empty tree (or
+        // `{'__path__': [...]}` for packages) rather than raising
+        // `ModuleNotFoundError`.
+        if crate::builtin_modules::is_builtin_module(module_name) {
+            let tree = Value::dict(PyDict::default());
+            if crate::builtin_modules::is_builtin_package(module_name) {
+                tree.dict_insert(PyKey::str_from("__path__"), Value::list(Vec::new()))?;
+            }
+            return Ok(tree);
+        }
+        if let Some((parent_name, _leaf)) = module_name.rsplit_once('.') {
+            let parent = readmodule_ex_impl(interp, parent_name, extra_path)?;
+            let is_pkg = parent
+                .dict_with(|d| d.contains_key(&PyKey::str_from("__path__")))
+                .unwrap_or(false);
+            if !is_pkg {
+                return Err(PyError::import_error(
+                    "ImportError",
+                    format!("No package named {parent_name}"),
+                    None,
+                ));
+            }
+        }
+        return Err(PyError::import_error(
+            "ModuleNotFoundError",
+            format!("no module named '{module_name}'"),
+            Some(module_name.to_string()),
+        ));
+    };
 
     let ast_mod = interp.load_module("ast")?;
     let parse_fn = interp.get_attr(&ast_mod, "parse")?;
@@ -320,6 +352,12 @@ fn readmodule_ex_impl(
     let class_cls = interp.get_attr(&pyclbr_mod, "Class")?;
     let func_cls = interp.get_attr(&pyclbr_mod, "Function")?;
     let top_tree = Value::dict(PyDict::default());
+    if let Some(dir) = pkg_dir {
+        top_tree.dict_insert(
+            PyKey::str_from("__path__"),
+            Value::list(vec![Value::string(dir)]),
+        )?;
+    }
 
     let mut ctx = PyclbrCtx {
         module_name,

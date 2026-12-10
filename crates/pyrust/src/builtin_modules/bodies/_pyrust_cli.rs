@@ -63,6 +63,16 @@ pyrust_module! {
         crate::builtin_modules::asyncio_main::run_main(_interp, None)
     }
 
+    /// `python -m shlex [filename]`.
+    fn shlex() -> Result<Value> {
+        crate::builtin_modules::shlex::run_main(_interp)
+    }
+
+    /// `python -m cgi`.
+    fn cgi() -> Result<Value> {
+        crate::builtin_modules::cgi::run_main(_interp)
+    }
+
     /// Internal callback scheduled on the event loop thread by
     /// `asyncio.__main__.AsyncIOInteractiveConsole.runcode`.
     #[native_state(crate::builtin_modules::asyncio_main::ReplCallbackState)]
