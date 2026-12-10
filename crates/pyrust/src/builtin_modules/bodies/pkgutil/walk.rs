@@ -9,6 +9,9 @@
 //! `sys`, `os`, `zipimport`) when the source does, and `yield from` delegates
 //! `throw()` / `close()` to the subiterator.
 
+use std::collections::HashSet;
+
+use crate::builtin_modules::native_packages;
 use crate::error::Result;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::Value;
@@ -377,25 +380,53 @@ fn file_name_text(name: &Value) -> Result<String> {
 impl FileFinderModules {
     /// The source's whole loop, run once when the body starts: the names it
     /// yields, in order.
+    ///
+    /// The directory of a native stdlib package (its `__path__` entry, issue
+    /// #4045) also lists the package's registered native submodules, merged
+    /// into the sorted listing, as CPython lists the package's `Lib/` files.
     fn scan(&mut self, interp: &mut Interpreter, importer: &Value) -> Result<()> {
         let importer_path = attr(interp, importer, "path")?;
         if importer_path.is_none() {
             return Ok(());
         }
+        self.scan_directory(interp, &importer_path)?;
+        let Some(package) = super::support::str_text(&importer_path)
+            .and_then(|text| native_packages::package_for_dir(interp, &text))
+        else {
+            return Ok(());
+        };
+        let mut seen: HashSet<String> = self
+            .names
+            .iter()
+            .filter_map(|(name, _)| super::support::str_text(name))
+            .collect();
+        for (child, ispkg) in native_packages::submodules(&package) {
+            if seen.insert(child.clone()) {
+                self.names.push((Value::string(child), ispkg));
+            }
+        }
+        self.names
+            .sort_by_cached_key(|(name, _)| super::support::str_text(name).unwrap_or_default());
+        Ok(())
+    }
+
+    /// `os.listdir(importer.path)` turned into module names, as the source's
+    /// loop does.
+    fn scan_directory(&mut self, interp: &mut Interpreter, importer_path: &Value) -> Result<()> {
         let os = global("os")?;
         let os_path = attr(interp, &os, "path")?;
         let is_dir = method(
             interp,
             &os_path,
             "isdir",
-            std::slice::from_ref(&importer_path),
+            std::slice::from_ref(importer_path),
         )?;
         if !truthy(interp, &is_dir)? {
             return Ok(());
         }
 
         let yielded = new_dict();
-        let mut filenames = listdir(interp, &os, &importer_path)?;
+        let mut filenames = listdir(interp, &os, importer_path)?;
         if filenames.is_empty() {
             return Ok(());
         }

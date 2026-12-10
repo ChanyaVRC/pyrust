@@ -5,7 +5,8 @@
 // Reference: <https://docs.python.org/3/library/importlib.resources.html>
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -19,6 +20,78 @@ use crate::value::{PyModule, PySet, Value, ValueKind};
 struct ZipTraversableState {
     archive_path: String,
     at: String,
+}
+
+/// A location inside a native stdlib package (issue #4045): the package
+/// `files()` was called for, the segments joined below it, and the matching
+/// path under `sys._stdlib_dir` (its CPython location, which need not exist).
+struct NativePackagePathState {
+    package: String,
+    parts: Vec<String>,
+    path: String,
+}
+
+impl NativePackagePathState {
+    /// The dotted module name this location names, when every segment is a
+    /// plain name.
+    fn module_name(&self) -> Option<String> {
+        if self.parts.iter().any(|part| part.contains('.')) {
+            return None;
+        }
+        let mut name = self.package.clone();
+        for part in &self.parts {
+            name.push('.');
+            name.push_str(part);
+        }
+        Some(name)
+    }
+
+    /// The native package this location is the directory of, if any.
+    fn native_package(&self) -> Option<String> {
+        self.module_name()
+            .filter(|name| crate::builtin_modules::is_builtin_package(name))
+    }
+
+    fn is_dir(&self) -> bool {
+        self.native_package().is_some() || Path::new(&self.path).is_dir()
+    }
+}
+
+/// `pathlib.Path(path).<method>(*args, **kwargs)`: file access below a
+/// native package is real file access at its CPython location.
+fn path_call(
+    interp: &mut Interpreter,
+    path: &str,
+    method: &str,
+    args: &[Value],
+    kwargs: &IndexMap<String, Value>,
+) -> Result<Value> {
+    let target = make_pathlib_path(interp, Value::string(path))?;
+    let callee = interp.get_attr(&target, method)?;
+    let mut expanded: Vec<ExpandedCallArg> = args
+        .iter()
+        .cloned()
+        .map(|value| ExpandedCallArg { name: None, value })
+        .collect();
+    expanded.extend(kwargs.iter().map(|(name, value)| ExpandedCallArg {
+        name: Some(name.clone()),
+        value: value.clone(),
+    }));
+    interp.call_function_expanded(callee, &expanded)
+}
+
+/// `_NativePackagePath(package, *parts)`.
+fn native_package_path(interp: &mut Interpreter, package: &str, parts: &[String]) -> Result<Value> {
+    let cls = readers_cls(interp, "_NativePackagePath")?;
+    let mut args = vec![Value::string(package)];
+    args.extend(parts.iter().map(Value::string));
+    call_pos(interp, cls, &args)
+}
+
+/// The `Traversable` `importlib.resources.files()` returns for the native
+/// stdlib package `package`.
+pub(crate) fn native_package_files(interp: &mut Interpreter, package: &str) -> Result<Value> {
+    native_package_path(interp, package, &[])
 }
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
@@ -136,7 +209,7 @@ pub(crate) fn post_load_init(
             attach_base(&cls_val, &tr_res_cls);
         }
     }
-    for name in ["MultiplexedPath", "_ZipTraversable"] {
+    for name in ["MultiplexedPath", "_ZipTraversable", "_NativePackagePath"] {
         let cls_opt = module.borrow().attrs.get(name).cloned();
         if let Some(cls_val) = cls_opt {
             attach_base(&cls_val, &trav_cls);
@@ -358,6 +431,139 @@ pyrust_module! {
                 "Path({:?}, {:?})",
                 st.archive_path, st.at
             )))
+        }
+    }
+
+    #[native_state(NativePackagePathState)]
+    class _NativePackagePath {
+        fn __init__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            package: PyStr<'_>,
+            #[varargs] parts: &[Value],
+        ) -> Result<Value> {
+            let package = package.0.to_string();
+            let mut segments = Vec::with_capacity(parts.len());
+            for part in parts {
+                let part = part
+                    .as_str()
+                    .ok_or_else(|| PyError::named("TypeError", "path segments must be str"))?;
+                segments.push(part.to_string());
+            }
+            let sep = std::path::MAIN_SEPARATOR_STR;
+            let mut path = crate::builtin_modules::native_packages::package_dir(_interp, &package)
+                .unwrap_or_else(|| package.replace('.', sep));
+            for segment in &segments {
+                path.push_str(sep);
+                path.push_str(segment);
+            }
+            set_state(
+                self_val.0,
+                NativePackagePathState {
+                    package,
+                    parts: segments,
+                    path,
+                },
+            )?;
+            Ok(Value::none())
+        }
+
+        #[getter]
+        fn name(#[state] st: &NativePackagePathState) -> Result<Value> {
+            let name = match st.parts.last() {
+                Some(part) => part.as_str(),
+                None => st.package.rsplit('.').next().unwrap_or(&st.package),
+            };
+            Ok(Value::string(name))
+        }
+
+        fn is_dir(#[state] st: &NativePackagePathState) -> Result<Value> {
+            Ok(Value::bool_(st.is_dir()))
+        }
+
+        fn is_file(#[state] st: &NativePackagePathState) -> Result<Value> {
+            Ok(Value::bool_(st.native_package().is_none() && Path::new(&st.path).is_file()))
+        }
+
+        /// The native subpackages, then whatever the CPython location holds,
+        /// sorted by name.
+        fn iterdir(#[state] st: &NativePackagePathState) -> Result<Value> {
+            if !st.is_dir() {
+                // Raise exactly what `pathlib.Path.iterdir()` raises.
+                let entries = path_call(_interp, &st.path, "iterdir", &[], &IndexMap::new())?;
+                _interp.collect_iterable(&entries)?;
+                return Ok(Value::list(Vec::new()));
+            }
+            let mut names: BTreeSet<String> = BTreeSet::new();
+            if let Some(package) = st.native_package() {
+                names.extend(
+                    crate::builtin_modules::native_packages::submodules(&package)
+                        .into_iter()
+                        .filter_map(|(child, ispkg)| ispkg.then_some(child)),
+                );
+            }
+            if let Ok(entries) = std::fs::read_dir(&st.path) {
+                names.extend(
+                    entries
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().to_str().map(str::to_string)),
+                );
+            }
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                let mut parts = st.parts.clone();
+                parts.push(name);
+                out.push(native_package_path(_interp, &st.package, &parts)?);
+            }
+            Ok(Value::list(out))
+        }
+
+        fn joinpath(
+            #[state] st: &NativePackagePathState,
+            #[varargs] descendants: &[Value],
+        ) -> Result<Value> {
+            let mut parts = st.parts.clone();
+            for desc in descendants {
+                let text = desc
+                    .as_str()
+                    .ok_or_else(|| PyError::named("TypeError", "joinpath segments must be str"))?;
+                let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+                parts.extend(
+                    text.split(is_sep)
+                        .filter(|part| !part.is_empty() && *part != ".")
+                        .map(str::to_string),
+                );
+            }
+            native_package_path(_interp, &st.package, &parts)
+        }
+
+        fn __truediv__(#[positional_only] self_val: PyValueRef<'_>, child: PyValue) -> Result<Value> {
+            let jp = _interp.get_attr(self_val.0, "joinpath")?;
+            call_pos(_interp, jp, &[child.0])
+        }
+
+        fn open(
+            #[state] st: &NativePackagePathState,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            path_call(_interp, &st.path, "open", args, &kwargs)
+        }
+
+        fn read_bytes(#[state] st: &NativePackagePathState) -> Result<Value> {
+            path_call(_interp, &st.path, "read_bytes", &[], &IndexMap::new())
+        }
+
+        fn read_text(
+            #[state] st: &NativePackagePathState,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            path_call(_interp, &st.path, "read_text", args, &kwargs)
+        }
+
+        fn __repr__(#[state] st: &NativePackagePathState) -> Result<Value> {
+            let path = render_value_repr(_interp, &Value::string(&st.path))?;
+            Ok(Value::string(format!("_NativePackagePath({path})")))
         }
     }
 

@@ -7,6 +7,13 @@ use crate::value::ValueKind;
 /// the import cache. Exact module names and exported attributes belong here;
 /// the generic importer only invokes this hook.
 pub(crate) fn prepare_builtin_module(name: &str, interpreter: &mut Interpreter, module: &Value) {
+    // A native stdlib package carries its CPython location on `__path__`,
+    // which the spec built on first observation shares (issue #4045).
+    if is_builtin_package(name)
+        && let ValueKind::PyModule(package) = module.kind()
+    {
+        native_packages::bind_package_path(interpreter, name, package);
+    }
     match name {
         "sys" => {
             interpreter.initialize_system_module(module);

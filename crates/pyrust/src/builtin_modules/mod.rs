@@ -30,6 +30,7 @@ pub(crate) mod curses_engine;
 pub(crate) mod encodings_codecs;
 pub(crate) mod internal_shims;
 pub(crate) mod mp_rt;
+pub(crate) mod native_packages;
 pub(crate) mod ssl_engine;
 
 use crate::builtin_registry::{BuiltinReg, ModuleRegs};

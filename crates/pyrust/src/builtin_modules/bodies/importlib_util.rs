@@ -764,15 +764,25 @@ fn module_spec(
 
 fn builtin_spec(interp: &mut Interpreter, name: &str) -> Result<Value> {
     let importer = machinery_attr(interp, "BuiltinImporter")?;
-    module_spec(
+    let is_package = crate::builtin_modules::is_builtin_package(name);
+    let spec = module_spec(
         interp,
         &s(name),
         &importer,
         s("built-in"),
-        Some(Value::bool_(crate::builtin_modules::is_builtin_package(
-            name,
-        ))),
-    )
+        Some(Value::bool_(is_package)),
+    )?;
+    // The package's CPython location, as its imported module's `__path__`
+    // (issue #4045).
+    if is_package
+        && let Some(dir) = crate::builtin_modules::native_packages::package_dir(interp, name)
+    {
+        let locations = interp.get_attr(&spec, "submodule_search_locations")?;
+        if locations.list_len() == Some(0) {
+            locations.list_push(s(&dir))?;
+        }
+    }
+    Ok(spec)
 }
 
 /// `spec_from_file_location`; `submodule_search_locations` is `None` for the

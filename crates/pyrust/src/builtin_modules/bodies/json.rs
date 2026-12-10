@@ -99,7 +99,7 @@ const ALL: [&str; 7] = [
 ];
 
 /// The module namespace after the five module dunders, in CPython's order.
-const NAMESPACE_ORDER: [&str; 21] = [
+const NAMESPACE_ORDER: [&str; 20] = [
     "__version__",
     "__all__",
     "__author__",
@@ -120,7 +120,6 @@ const NAMESPACE_ORDER: [&str; 21] = [
     "__file__",
     "__cached__",
     "__builtins__",
-    "__path__",
 ];
 
 /// The keyword-only parameters shared by `dump` and `dumps`.
