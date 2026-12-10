@@ -30,7 +30,9 @@ use std::rc::Rc;
 use pyrust_derive::pyrust_module;
 
 use crate::ast::BinaryOp;
-use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
+use crate::builtin_modules::macros::native_state::{
+    set_native_state, with_native_state, with_native_state_mut,
+};
 use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, builtin_data_backing, c3_linearize_classes, extract_buffer_bytes,
@@ -2208,6 +2210,26 @@ fn new_iterator(interp: &mut Interpreter, this: &Value, inner: Rc<ArrayInner>) -
     Ok(iterator)
 }
 
+fn iterator_slot_receiver<'a>(
+    method: &str,
+    args: &'a [ExpandedCallArg],
+) -> Result<(&'a Value, &'a [ExpandedCallArg])> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(type_error(format!(
+            "descriptor '{method}' of '{ITER_TP_NAME}' object needs an argument"
+        )));
+    };
+    let is_iterator = matches!(first.value.kind(), ValueKind::PyInstance(_))
+        && with_native_state::<ArrayIterState, _>(&first.value, ITER_TP_NAME, |_| Ok(())).is_ok();
+    if !is_iterator {
+        return Err(type_error(format!(
+            "descriptor '{method}' requires a '{ITER_TP_NAME}' object but received a '{}'",
+            tp_name(&first.value)
+        )));
+    }
+    Ok((&first.value, rest))
+}
+
 fn iterator_receiver<'a>(
     method: &str,
     args: &'a [ExpandedCallArg],
@@ -2853,44 +2875,61 @@ pyrust_module! {
         }
 
         fn __iter__(args) -> Result<Value> {
-            let (this, rest) = iterator_receiver("__iter__", args)?;
+            let (this, rest) = iterator_slot_receiver("__iter__", args)?;
             slot_args("__iter__", rest, 0, false)?;
             Ok(this.clone())
         }
 
         fn __next__(args) -> Result<Value> {
-            let (this, rest) = iterator_receiver("__next__", args)?;
-            slot_args("__next__", rest, 0, false)?;
-            let step = with_native_state::<ArrayIterState, _>(this, ITER_TP_NAME, |state| {
-                let Some((_, inner)) = &state.source else {
-                    return Ok(None);
-                };
-                Ok(Some((Rc::clone(inner), state.index)))
-            })?;
-            let Some((inner, index)) = step else {
-                return Err(PyError::named("StopIteration", String::new()));
-            };
-            if index < inner.len() {
-                let item = inner.item(index)?;
-                crate::builtin_modules::macros::native_state::with_native_state_mut::<ArrayIterState, _>(
-                    this,
+            if let Some((first, rest)) = args.split_first()
+                && matches!(first.value.kind(), ValueKind::PyInstance(_))
+                && let Ok(step) = with_native_state_mut::<ArrayIterState, Result<Value>>(
+                    &first.value,
                     ITER_TP_NAME,
                     |state| {
-                        state.index = index + 1;
-                        Ok(())
+                        if let Err(err) = slot_args("__next__", rest, 0, false) {
+                            return Ok(Err(err));
+                        }
+                        let Some((_, inner)) = &state.source else {
+                            return Ok(Err(PyError::named("StopIteration", String::new())));
+                        };
+                        let index = state.index;
+                        let item = {
+                            let size = inner.itemsize();
+                            let data = inner.data.borrow();
+                            let len = data.len() / size;
+                            if index < len {
+                                Some(decode_item(
+                                    inner.tc,
+                                    &data[index * size..(index + 1) * size],
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        match item {
+                            Some(Ok(val)) => {
+                                state.index = index + 1;
+                                Ok(Ok(val))
+                            }
+                            Some(Err(err)) => Ok(Err(err)),
+                            None => {
+                                state.source = None;
+                                Ok(Err(PyError::named("StopIteration", String::new())))
+                            }
+                        }
                     },
-                )?;
-                return Ok(item);
+                )
+            {
+                return step;
             }
-            crate::builtin_modules::macros::native_state::with_native_state_mut::<ArrayIterState, _>(
-                this,
-                ITER_TP_NAME,
-                |state| {
-                    state.source = None;
-                    Ok(())
-                },
-            )?;
-            Err(PyError::named("StopIteration", String::new()))
+            match iterator_slot_receiver("__next__", args) {
+                Err(err) => Err(err),
+                Ok(_) => Err(PyError::named(
+                    "RuntimeError",
+                    format!("reentrant mutable borrow of '{ITER_TP_NAME}' internal state"),
+                )),
+            }
         }
 
         fn __reduce__(args) -> Result<Value> {
