@@ -112,6 +112,29 @@ pyrust_module! {
 
         let iter = make_iterator(_interp, iterable.0)?;
 
+        // Generator frame with a numeric sum (#4073): its yields of exact
+        // `int` / `bool` / `float` values are folded inside one VM entry. Any
+        // other value suspends the generator and is added here, with the
+        // generator suspended exactly as between two `next()` calls; once
+        // that leaves the sum numeric the fold resumes, otherwise (generic
+        // mode) the ordinary loop below takes over.
+        if !matches!(acc, SumAccumulator::Generic(_)) {
+            let mut fold = crate::interpreter::NumericFold(acc);
+            loop {
+                match _interp.fold_generator_sum_step(&iter, &mut fold)? {
+                    crate::interpreter::GenFoldStep::Exhausted => return Ok(fold.0.finish()),
+                    crate::interpreter::GenFoldStep::Yielded(item) => {
+                        fold.0.add(_interp, item)?;
+                        if matches!(fold.0, SumAccumulator::Generic(_)) {
+                            break;
+                        }
+                    }
+                    crate::interpreter::GenFoldStep::Unsupported => break,
+                }
+            }
+            acc = fold.0;
+        }
+
         while let Some(item) = _interp.try_call_next(&iter)? {
             acc.add(_interp, item)?;
         }

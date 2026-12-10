@@ -803,8 +803,58 @@ pub(crate) struct CollectSink {
     /// from any other generator resumed natively inside the body still leaves
     /// the VM as usual.
     pub(crate) frame_regs: std::ptr::NonNull<Value>,
-    /// The consumer's item buffer, which each yielded value is pushed onto.
-    pub(crate) items: std::ptr::NonNull<Vec<Value>>,
+    /// What the drained frame's yields feed.
+    pub(crate) target: CollectTarget,
+}
+
+/// What a [`CollectSink`] does with a value its drained frame yields.
+#[derive(Clone, Copy)]
+pub(crate) enum CollectTarget {
+    /// Push it onto a native consumer's item buffer (`list()`, `tuple()`,
+    /// unpacking, ...; #3914). Every value is taken.
+    Items(std::ptr::NonNull<Vec<Value>>),
+    /// Add it to `sum()`'s numeric accumulator when that runs no Python code
+    /// (#4073). Any other value leaves the VM as an ordinary yield, so `sum()`
+    /// adds it while the generator is suspended, as CPython does.
+    NumericFold(std::ptr::NonNull<NumericFold>),
+}
+
+/// `sum()`'s accumulator while a generator frame's yields fold into it in
+/// one VM entry (#4073; [`CollectTarget::NumericFold`]).
+pub(crate) struct NumericFold(pub(crate) SumAccumulator);
+
+impl NumericFold {
+    /// Fold `value` in if `sum()` would add it without running Python code:
+    /// an exact `int` or `bool` that keeps an int sum in `i64`, or an exact
+    /// `int`, `bool` or `float` once the sum is in its float mode. Everything
+    /// else returns `false` with the accumulator unchanged: an int subclass,
+    /// a big int, an overflowing sum, any other object, and every value once
+    /// `sum()` is in its generic mode. The caller then hands the value to
+    /// [`SumAccumulator::add`], the same state machine, which performs those
+    /// transitions.
+    ///
+    /// This is [`SumAccumulator::add_slice_fast`] on a single item, so the
+    /// fold and the `list` / `tuple` fast paths agree bit for bit with
+    /// `add`, Neumaier compensation included.
+    ///
+    /// Kept out of line so the VM's `Yield` arm only grows by a call.
+    #[inline(never)]
+    pub(crate) fn try_add_fast(&mut self, value: &Value) -> bool {
+        self.0.add_slice_fast(std::slice::from_ref(value)).is_none()
+    }
+}
+
+/// How one [`Interpreter::fold_generator_sum_step`] ended, short of an error
+/// (#4073).
+pub(crate) enum GenFoldStep {
+    /// The iterator is not a plain generator frame the fold can drive (a
+    /// built-in iterator, a coroutine, or a generator that is executing). The
+    /// caller advances it with the ordinary iterator protocol.
+    Unsupported,
+    /// The generator suspended at a yield whose value the fold did not take.
+    Yielded(Value),
+    /// The generator is exhausted: it returned, or had already finished.
+    Exhausted,
 }
 
 /// Cold, rarely-used interpreter metadata, caches, and diagnostic/guard tables
@@ -1007,10 +1057,11 @@ pub(crate) struct InterpreterColdState {
     /// (#3572) returned `NotImplemented`; picked up by the dispatch loop's
     /// out-of-range-`pc` branch (`VM_PC_PENDING_BINARY_RESUME`).
     pub(crate) pending_binary_resume: Option<usize>,
-    /// The native consumer (`list()`, `tuple()`, unpacking, ...) draining a
-    /// generator frame in one VM entry (#3914). Installed only by
-    /// `resume_generator_collect`'s `CollectSinkScope`, which restores the
-    /// previous value on every exit, unwind included.
+    /// The native consumer (`list()`, `tuple()`, unpacking, ...; #3914, or
+    /// `sum()`'s numeric fold, #4073) draining a generator frame in one VM
+    /// entry. Installed only by `run_generator_frame`'s `CollectSinkScope`
+    /// (for `resume_generator_collect` / `resume_generator_fold`), which
+    /// restores the previous value on every exit, unwind included.
     pub(crate) collect_sink: Option<CollectSink>,
     /// Side-stack of `(caller_regs_ptr, line)` for non-trampolined calls so
     /// cold frame inspection (`warnings.warn(stacklevel=...)`) can recover the

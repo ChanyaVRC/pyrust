@@ -259,7 +259,9 @@ impl Interpreter {
             match self.run_generator_frame(
                 frame,
                 None,
-                Some(std::ptr::NonNull::from(&mut *items)),
+                Some(crate::interpreter::CollectTarget::Items(
+                    std::ptr::NonNull::from(&mut *items),
+                )),
             )? {
                 GenRunExit::Yielded(yielded) => items.push(yielded),
                 GenRunExit::Returned(_) => break,
@@ -268,12 +270,120 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Resume a generator frame for `sum()` with `fold` installed as its
+    /// numeric fold sink (#4073), until it yields a value the fold does not
+    /// take or is exhausted.
+    ///
+    /// A plain `yield` of a value [`NumericFold::try_add_fast`] accepts adds
+    /// it and resumes the body at once with the `None` a `next()` sends, as
+    /// [`Interpreter::resume_generator_collect`] does for `list()`. Any other
+    /// value suspends the frame through the ordinary yield and comes back as
+    /// `Ok(Some(value))`, so `sum()` adds it while the generator is
+    /// suspended: user `__add__` / `__radd__` code then runs between two
+    /// resumes, interleaved with the body exactly as under CPython's
+    /// `PyIter_Next` loop, and may itself call `next(g)`. `Ok(None)` means
+    /// the frame returned (its return value is dropped, as `sum()` drops the
+    /// `StopIteration` of an exhausted iterator) or had already finished.
+    ///
+    /// While `sys.settrace`, `sys.setprofile` or `sys.monitoring` is armed
+    /// this is one [`Interpreter::resume_generator`] step, so the hooks see
+    /// every resume and yield; a yield after a hook is armed mid-fold leaves
+    /// the VM for the same reason.
+    ///
+    /// [`NumericFold::try_add_fast`]: crate::interpreter::NumericFold::try_add_fast
+    pub(crate) fn resume_generator_fold(
+        &mut self,
+        frame: &mut GeneratorFrame,
+        fold: &mut crate::interpreter::NumericFold,
+    ) -> Result<Option<Value>> {
+        if frame.done {
+            return Ok(None);
+        }
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return match self.resume_generator(frame) {
+                Ok(yielded) => Ok(Some(yielded)),
+                Err(ref error) if is_stop_iteration_error(error) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        // The `None` a `next()` resume sends (a fresh frame, `pc == 0`, has
+        // no yield destination yet).
+        if frame.pc != 0 {
+            frame.regs[frame.yield_dst as usize] = Value::none();
+        }
+        match self.run_generator_frame(
+            frame,
+            None,
+            Some(crate::interpreter::CollectTarget::NumericFold(
+                std::ptr::NonNull::from(fold),
+            )),
+        )? {
+            GenRunExit::Yielded(yielded) => Ok(Some(yielded)),
+            GenRunExit::Returned(_) => Ok(None),
+        }
+    }
+
+    /// One step of `sum()` folding the numeric yields of `iterator` (#4073).
+    ///
+    /// Only a plain generator whose frame is suspended or fresh is driven
+    /// ([`Interpreter::resume_generator_fold`]); its state cell stays
+    /// mutably borrowed for the step, so a re-entrant `next(g)` / `sum(g)`
+    /// from inside the body raises the already-executing error, and is
+    /// released before the step returns, so `sum()`'s own `__add__` calls
+    /// see a suspended generator. Anything else, including a generator that
+    /// is executing (the caller's ordinary `next()` then raises the
+    /// already-executing error), is [`GenFoldStep::Unsupported`].
+    ///
+    /// Captured traceback frames are handled as in `try_call_next`: an
+    /// error propagates with its own frames, while a yielded value or the
+    /// end of the generator leaves the caller's frames as they were.
+    ///
+    /// [`GenFoldStep::Unsupported`]: crate::interpreter::GenFoldStep::Unsupported
+    pub(crate) fn fold_generator_sum_step(
+        &mut self,
+        iterator: &Value,
+        fold: &mut crate::interpreter::NumericFold,
+    ) -> Result<crate::interpreter::GenFoldStep> {
+        use crate::interpreter::GenFoldStep;
+        if !is_plain_generator_value(iterator) {
+            return Ok(GenFoldStep::Unsupported);
+        }
+        let ValueKind::Generator(state) = iterator.kind() else {
+            return Ok(GenFoldStep::Unsupported);
+        };
+        let Ok(mut borrow) = state.try_borrow_mut() else {
+            return Ok(GenFoldStep::Unsupported);
+        };
+        let Some(frame) = borrow.downcast_mut::<GeneratorFrame>() else {
+            return Ok(GenFoldStep::Unsupported);
+        };
+        if frame.is_coroutine {
+            return Ok(GenFoldStep::Unsupported);
+        }
+        let saved = pyrust_core::take_captured_error_frames();
+        let step = self.resume_generator_fold(frame, fold)?;
+        drop(borrow);
+        Ok(match step {
+            Some(yielded) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                GenFoldStep::Yielded(yielded)
+            }
+            None => {
+                pyrust_core::restore_captured_error_frames(saved);
+                GenFoldStep::Exhausted
+            }
+        })
+    }
+
     /// Run a generator frame natively from `frame.pc` until it yields out of
     /// the VM, returns, or raises, with its env, frame view, persisted
     /// exception state, frame-event hooks, and traceback recording around the
     /// dispatch loop. `inject_exc` is raised at the suspended yield first.
-    /// With `sink`, the frame's plain yields are collected into it without
-    /// leaving the VM ([`Interpreter::resume_generator_collect`]).
+    /// With `sink`, the frame's plain yields feed it without leaving the VM
+    /// ([`Interpreter::resume_generator_collect`],
+    /// [`Interpreter::resume_generator_fold`]).
     ///
     /// On return the frame is marked done and its return value stashed for
     /// `YieldFrom`; on an error it is marked done and an escaping
@@ -282,7 +392,7 @@ impl Interpreter {
         &mut self,
         frame: &mut GeneratorFrame,
         inject_exc: Option<PyError>,
-        sink: Option<std::ptr::NonNull<Vec<Value>>>,
+        sink: Option<crate::interpreter::CollectTarget>,
     ) -> Result<GenRunExit> {
         // Swap the saved env in.
         let previous_env = std::mem::replace(&mut self.env, Rc::clone(&frame.function.env));
@@ -347,12 +457,12 @@ impl Interpreter {
                 gen_active,
                 gen_exc_saved_active,
             ),
-            (Ok(()), Some(items)) => {
+            (Ok(()), Some(target)) => {
                 let mut scope = CollectSinkScope::enter(
                     self,
                     crate::interpreter::CollectSink {
                         frame_regs: regs_ptr,
-                        items,
+                        target,
                     },
                 );
                 scope.run_bytecode_inner(
@@ -1141,9 +1251,10 @@ enum GenRunExit {
 
 /// Installs a [`CollectSink`](crate::interpreter::CollectSink) for one VM
 /// entry and restores the previous sink when dropped (#3914), whether the
-/// entry returns, raises, or unwinds from a panic, so the sink never outlives
-/// the item buffer it points at. A drain nested inside the drained body (a
-/// `list(other)` there) gets its own scope and hands the outer sink back.
+/// entry returns, yields, raises, or unwinds from a panic, so the sink never
+/// outlives the item buffer or `sum()` accumulator (#4073) it points at. A
+/// drain nested inside the drained body (a `list(other)` or `sum(other)`
+/// there) gets its own scope and hands the outer sink back.
 ///
 /// The scope holds the interpreter's `&mut` for its lifetime and derefs to
 /// it, so the VM entry runs through the scope.

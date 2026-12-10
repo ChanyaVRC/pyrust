@@ -1088,11 +1088,25 @@ impl Interpreter {
                         && sink.frame_regs == regs.non_null_ptr()
                         && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
                     {
-                        // SAFETY: `CollectSinkScope` keeps the sink installed
-                        // only while its item buffer is alive and untouched
-                        // by anything but this frame's yields.
-                        unsafe { (*sink.items.as_ptr()).push(yielded) };
-                        continue 'vm;
+                        match sink.target {
+                            crate::interpreter::CollectTarget::Items(items) => {
+                                // SAFETY: `CollectSinkScope` keeps the sink
+                                // installed only while its item buffer is
+                                // alive and untouched by anything but this
+                                // frame's yields.
+                                unsafe { (*items.as_ptr()).push(yielded) };
+                                continue 'vm;
+                            }
+                            // `sum()` (#4073) takes only a value it adds
+                            // without running Python code; any other value
+                            // suspends the frame below.
+                            crate::interpreter::CollectTarget::NumericFold(fold) => {
+                                // SAFETY: as above, for `sum()`'s accumulator.
+                                if unsafe { (*fold.as_ptr()).try_add_fast(&yielded) } {
+                                    continue 'vm;
+                                }
+                            }
+                        }
                     }
                     vm_yield!(yielded, pc, *dst);
                 }

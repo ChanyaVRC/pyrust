@@ -1448,21 +1448,38 @@ assert exc_first == 42
     #[test]
     fn collect_sink_scope_restores_the_previous_sink_on_every_exit() {
         use super::CollectSinkScope;
-        use crate::interpreter::CollectSink;
+        use crate::interpreter::{CollectSink, CollectTarget, NumericFold, SumAccumulator};
         use std::ptr::NonNull;
+
+        /// The installed sink as `(frame_regs, is_numeric_fold)`.
+        fn installed(interp: &Interpreter) -> Option<(NonNull<Value>, bool)> {
+            interp.cold.collect_sink.map(|sink| {
+                (
+                    sink.frame_regs,
+                    matches!(sink.target, CollectTarget::NumericFold(_)),
+                )
+            })
+        }
 
         let mut interp = Interpreter::default();
         let mut outer_regs = [Value::none()];
         let mut inner_regs = [Value::none()];
+        let mut fold_regs = [Value::none()];
         let mut outer_items: Vec<Value> = Vec::new();
         let mut inner_items: Vec<Value> = Vec::new();
+        let mut fold = NumericFold(SumAccumulator::Int(0));
         let outer = CollectSink {
             frame_regs: NonNull::from(&mut outer_regs[0]),
-            items: NonNull::from(&mut outer_items),
+            target: CollectTarget::Items(NonNull::from(&mut outer_items)),
         };
         let inner = CollectSink {
             frame_regs: NonNull::from(&mut inner_regs[0]),
-            items: NonNull::from(&mut inner_items),
+            target: CollectTarget::Items(NonNull::from(&mut inner_items)),
+        };
+        // `sum()`'s numeric fold (#4073) shares the scope and its nesting.
+        let folding = CollectSink {
+            frame_regs: NonNull::from(&mut fold_regs[0]),
+            target: CollectTarget::NumericFold(NonNull::from(&mut fold)),
         };
         assert!(interp.cold.collect_sink.is_none());
 
@@ -1471,26 +1488,139 @@ assert exc_first == 42
             let mut scope = CollectSinkScope::enter(&mut interp, outer);
             {
                 let nested = CollectSinkScope::enter(&mut scope, inner);
-                assert_eq!(
-                    nested.cold.collect_sink.map(|sink| sink.frame_regs),
-                    Some(inner.frame_regs)
-                );
+                assert_eq!(installed(&nested), Some((inner.frame_regs, false)));
             }
-            assert_eq!(
-                scope.cold.collect_sink.map(|sink| sink.frame_regs),
-                Some(outer.frame_regs)
-            );
+            assert_eq!(installed(&scope), Some((outer.frame_regs, false)));
+            // `sum(g)` inside `list(...)`'s body, with `list(h)` inside `g`.
+            {
+                let mut summing = CollectSinkScope::enter(&mut scope, folding);
+                assert_eq!(installed(&summing), Some((folding.frame_regs, true)));
+                {
+                    let nested = CollectSinkScope::enter(&mut summing, inner);
+                    assert_eq!(installed(&nested), Some((inner.frame_regs, false)));
+                }
+                assert_eq!(installed(&summing), Some((folding.frame_regs, true)));
+            }
+            assert_eq!(installed(&scope), Some((outer.frame_regs, false)));
+        }
+        assert!(interp.cold.collect_sink.is_none());
+
+        // `sum(sum(...) for ...)`: a fold nested inside a fold.
+        {
+            let mut scope = CollectSinkScope::enter(&mut interp, folding);
+            {
+                let mut inner_fold = NumericFold(SumAccumulator::Float(0.0, 0.0));
+                let nested_sink = CollectSink {
+                    frame_regs: NonNull::from(&mut inner_regs[0]),
+                    target: CollectTarget::NumericFold(NonNull::from(&mut inner_fold)),
+                };
+                let nested = CollectSinkScope::enter(&mut scope, nested_sink);
+                assert_eq!(installed(&nested), Some((inner.frame_regs, true)));
+            }
+            assert_eq!(installed(&scope), Some((folding.frame_regs, true)));
         }
         assert!(interp.cold.collect_sink.is_none());
 
         // A panic unwinding out of the VM entry clears it as well, so the sink
-        // never outlives the item buffer it points at.
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scope = CollectSinkScope::enter(&mut interp, outer);
-            std::panic::resume_unwind(Box::new("unwinding through a drain"));
-        }));
-        assert!(unwound.is_err());
-        assert!(interp.cold.collect_sink.is_none());
+        // never outlives the item buffer or accumulator it points at.
+        for sink in [outer, folding] {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _scope = CollectSinkScope::enter(&mut interp, sink);
+                std::panic::resume_unwind(Box::new("unwinding through a drain"));
+            }));
+            assert!(unwound.is_err());
+            assert!(interp.cold.collect_sink.is_none());
+        }
+    }
+
+    #[test]
+    fn numeric_fold_takes_only_values_sum_adds_without_python_code() {
+        use crate::interpreter::{NumericFold, SumAccumulator};
+
+        fn int_sum(fold: &NumericFold) -> Option<i64> {
+            match fold.0 {
+                SumAccumulator::Int(sum) => Some(sum),
+                _ => None,
+            }
+        }
+
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+class I(int):
+    pass
+
+class F(float):
+    pass
+
+int_sub = I(3)
+float_sub = F(1.5)
+big = 2 ** 70
+boxed = 2 ** 60
+"#,
+                None,
+                None,
+            )
+            .expect("fixture classes must build");
+        let lookup = |interp: &Interpreter, name: &str| interp.lookup_name(name).unwrap().unwrap();
+        let int_sub = lookup(&interp, "int_sub");
+        let float_sub = lookup(&interp, "float_sub");
+        let big = lookup(&interp, "big");
+        let boxed = lookup(&interp, "boxed");
+
+        // Int mode: exact ints (inline or boxed) and bools fold in place.
+        let mut fold = NumericFold(SumAccumulator::Int(0));
+        assert!(fold.try_add_fast(&Value::int(5)));
+        assert!(fold.try_add_fast(&Value::bool_(true)));
+        assert!(fold.try_add_fast(&boxed));
+        assert_eq!(int_sum(&fold), Some(6 + (1 << 60)));
+
+        // Subclasses, big ints and non-numbers are left to `SumAccumulator::add`
+        // with the accumulator untouched.
+        for rejected in [
+            int_sub.clone(),
+            float_sub.clone(),
+            big.clone(),
+            Value::string("x"),
+            Value::none(),
+        ] {
+            assert!(!fold.try_add_fast(&rejected));
+            assert_eq!(int_sum(&fold), Some(6 + (1 << 60)));
+        }
+
+        // An overflowing int sum leaves for the generic path, unchanged.
+        let mut fold = NumericFold(SumAccumulator::Int(i64::MAX));
+        assert!(!fold.try_add_fast(&Value::int(1)));
+        assert_eq!(int_sum(&fold), Some(i64::MAX));
+
+        // A float switches to the float mode exactly as `add` does.
+        let mut fold = NumericFold(SumAccumulator::Int(1));
+        let mut reference = SumAccumulator::Int(1);
+        for value in [
+            Value::float(1e100),
+            Value::float(1.0),
+            Value::int(7),
+            Value::bool_(true),
+            Value::float(-1e100),
+        ] {
+            assert!(fold.try_add_fast(&value));
+            reference.add(&mut interp, value).expect("numeric add");
+        }
+        match (&fold.0, &reference) {
+            (SumAccumulator::Float(sum, comp), SumAccumulator::Float(ref_sum, ref_comp)) => {
+                assert_eq!(sum.to_bits(), ref_sum.to_bits());
+                assert_eq!(comp.to_bits(), ref_comp.to_bits());
+            }
+            _ => panic!("both accumulators must be in float mode"),
+        }
+        assert!(!fold.try_add_fast(&float_sub));
+        assert!(!fold.try_add_fast(&big));
+
+        // Generic mode never folds.
+        let mut fold = NumericFold(SumAccumulator::Generic(Value::int(0)));
+        assert!(!fold.try_add_fast(&Value::int(1)));
+        assert!(!fold.try_add_fast(&Value::float(1.0)));
     }
 
     #[test]
@@ -1534,6 +1664,70 @@ list(boom())
                 None,
             )
             .expect("later drains must still work");
+        assert!(interp.cold.collect_sink.is_none());
+
+        // `sum()`'s numeric fold (#4073): a nested fold or drain that raises
+        // inside a folded body hands the outer fold back, and an error
+        // escaping the fold clears the sink.
+        let result = interp.exec_source(
+            r#"
+def inner():
+    yield 1
+    raise ValueError("inner boom")
+
+def outer():
+    yield 1
+    try:
+        sum(inner())
+    except ValueError:
+        yield 10
+    try:
+        list(inner())
+    except ValueError:
+        yield 100
+    yield sum(thousand())
+    yield 0.5
+
+def thousand():
+    yield 600
+    yield 400
+
+assert sum(outer()) == 1111.5
+assert list(outer()) == [1, 10, 100, 1000, 0.5]
+
+def mixed():
+    yield 1
+    yield "a"
+
+try:
+    sum(mixed())
+except TypeError:
+    pass
+else:
+    raise AssertionError("int + str must raise")
+
+def boom():
+    yield 1
+    yield 2.5
+    raise KeyError("boom")
+
+sum(boom())
+"#,
+            None,
+            None,
+        );
+        assert!(result.is_err(), "the KeyError must escape sum(boom())");
+        assert!(
+            interp.cold.collect_sink.is_none(),
+            "an error escaping a fold must clear the sink"
+        );
+        interp
+            .exec_source(
+                "def g():\n    yield 1\n    yield 2\nassert sum(g()) == 3\nassert list(g()) == [1, 2]\n",
+                None,
+                None,
+            )
+            .expect("later folds must still work");
         assert!(interp.cold.collect_sink.is_none());
     }
 
