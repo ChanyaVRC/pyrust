@@ -227,7 +227,7 @@ fn open_impl(
     // Create the Raw file stream.
     let raw = (|| -> Result<Value> {
         let file_io_class = classes::class(interp, IoClass::FileIO)?;
-        let raw = classes::bare_instance(&file_io_class);
+        let raw = classes::bare_instance(interp, &file_io_class);
         let raw_args: Vec<ExpandedCallArg> = [
             raw.clone(),
             path_or_fd,

@@ -922,7 +922,7 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
 /// A new exact `TextIOWrapper` over `buffer` (what `open()` creates).
 pub(crate) fn create(interp: &mut Interpreter, buffer: Value, args: TextArgs) -> Result<Value> {
     let class = classes::class(interp, IoClass::TextIOWrapper)?;
-    let this = classes::bare_instance(&class);
+    let this = classes::bare_instance(interp, &class);
     let core = build(interp, buffer, args)?;
     install(interp, &this, core, true)?;
     Ok(this)

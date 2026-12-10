@@ -1152,6 +1152,15 @@ impl Interpreter {
         let mut ran_callbacks = false;
         if pyrust_core::has_pending_hook_work() {
             ran_callbacks = true;
+            // The objects died with the instruction just executed: a warning
+            // their finalizer issues (`ResourceWarning: unclosed file`, issue
+            // #4044) names its line, not the last call's.
+            if let Some(last) = pc.checked_sub(1) {
+                let line = code.line_at(last);
+                if line != 0 {
+                    pyrust_core::set_current_vm_line(line);
+                }
+            }
             if pyrust_core::has_pending_weakref_callbacks() {
                 self.drain_pending_weakref_callbacks();
             }

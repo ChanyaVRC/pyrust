@@ -13,6 +13,17 @@ fn vm_pool_get<'a, T>(pool: &'a [T], idx: u16, tag: &str) -> Result<&'a T> {
     })
 }
 
+/// A `del` runs the finalizers of what it released at once: record its line
+/// (`pc` is one past the instruction) so a warning they issue -- `unclosed
+/// file` (issue #4044) -- names the `del` statement.
+#[inline(always)]
+fn vm_mark_deleting_line(code: &crate::bytecode::FnCode, pc: usize) {
+    let line = code.line_at(pc.wrapping_sub(1));
+    if line != 0 {
+        pyrust_core::set_current_vm_line(line);
+    }
+}
+
 impl Interpreter {
     /// Out-of-line dispatcher for all cold/slow VM opcodes.
     ///
@@ -59,6 +70,7 @@ impl Interpreter {
                 regs[*dst as usize] = self.load_class_name(code, regs, *local, *name_idx)?;
             }
             Insn::DeleteCell(cell_idx, raise_if_missing) => {
+                vm_mark_deleting_line(code, pc);
                 self.exec_delete_cell(code, cells, *cell_idx, *raise_if_missing)?;
             }
             Insn::LoadClassDeref(dst, cell_idx) => {
@@ -75,17 +87,20 @@ impl Interpreter {
                 Self::exec_set_typevar_attr(regs, *obj, *name_idx, *val, code, num_locals)?;
             }
             Insn::DeleteName(name_idx) => {
+                vm_mark_deleting_line(code, pc);
                 self.exec_delete_name(code, *name_idx)?;
             }
             Insn::PushTypeParamEnv => self.push_type_parameter_scope(),
             Insn::PopTypeParamEnv => self.pop_type_parameter_scope(),
             Insn::DeleteLocal(reg, name_idx, raise_if_missing) => {
+                vm_mark_deleting_line(code, pc);
                 self.delete_local_binding(code, regs, *reg, *name_idx, *raise_if_missing)?;
             }
             Insn::SyncModuleGlobal(reg, name_idx) => {
                 self.sync_module_global_binding(code, regs, *reg, *name_idx)?;
             }
             Insn::DeleteModuleGlobal(name_idx) => {
+                vm_mark_deleting_line(code, pc);
                 self.delete_module_global_binding(code, *name_idx)?;
             }
 

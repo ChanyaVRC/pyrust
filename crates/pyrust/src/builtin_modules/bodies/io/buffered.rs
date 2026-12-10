@@ -1100,7 +1100,7 @@ pub(crate) fn create(
         _ => Kind::Random,
     };
     let class_rc = classes::class(interp, class)?;
-    let this = classes::bare_instance(&class_rc);
+    let this = classes::bare_instance(interp, &class_rc);
     let shared = build(interp, &this, raw, buffer_size, kind)?;
     if kind != Kind::Reader {
         let weak: std::rc::Weak<dyn pyrust_builtins::file::ExitFlush> = Rc::downgrade(&shared) as _;
@@ -1663,6 +1663,11 @@ pub(crate) fn close_impl(interp: &mut Interpreter, this: &Value) -> Result<Value
     if closed {
         return Ok(Value::none());
     }
+    // A forgotten buffered file warns through its raw stream while it is
+    // being finalized (`buffered_dealloc_warn`, issue #4044).
+    if super::file_io::is_finalizing(interp, this) {
+        let _ = forward_dealloc_warn(interp, &raw, this);
+    }
     // flush() will most probably re-take the lock, so it runs unlocked.
     let flushed = method(interp, this, "flush", &[]);
     let closing = locked(interp, this, &shared, |interp, core| {
@@ -1717,11 +1722,23 @@ pub(super) fn dealloc_warn(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
     let values = clinic_args(args, "_dealloc_warn", 1, 1)?;
     if let Some(shared) = shared_of(&this)
         && let Ok(raw) = shared.raw()
-        && let Some(warn) = lookup_attr(interp, &raw, "_dealloc_warn")?
     {
-        let _ = swallow(|| call(interp, warn, &values));
+        forward_dealloc_warn(interp, &raw, &values[0])?;
     }
     Ok(Value::none())
+}
+
+/// `raw._dealloc_warn(source)`, natively for an exact `FileIO`; a failing
+/// call is dropped (`PyErr_Clear`).
+fn forward_dealloc_warn(interp: &mut Interpreter, raw: &Value, source: &Value) -> Result<()> {
+    if classes::is_exact(raw, IoClass::FileIO) {
+        super::file_io::warn_unclosed(interp, raw, source);
+        return Ok(());
+    }
+    if let Some(warn) = lookup_attr(interp, raw, "_dealloc_warn")? {
+        let _ = swallow(|| call(interp, warn, std::slice::from_ref(source)));
+    }
+    Ok(())
 }
 
 /// `__sizeof__()`.

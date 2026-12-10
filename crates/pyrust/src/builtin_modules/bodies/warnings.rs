@@ -420,6 +420,32 @@ pub(crate) fn emit_bytes_warning(interp: &mut crate::Interpreter, message: &str)
     // active filters (idempotent via `startup_options_applied`).
     post_load_init(interp)?;
     let cls = built_in_warning_class("BytesWarning")?;
+    warn_from_current_frame(interp, Value::string(message), cls, Value::none())
+}
+
+/// `PyErr_ResourceWarning(source, 1, message)`: warn with `ResourceWarning`
+/// and `source`, attributed to the running Python frame (CPython 3.12.3
+/// `Python/_warnings.c`).  The default filters ignore it; `-W`, `-X dev`
+/// and `PYTHONDEVMODE` reach it through the startup options (issue #4044).
+pub(crate) fn emit_resource_warning(
+    interp: &mut crate::Interpreter,
+    message: String,
+    source: Value,
+) -> Result<()> {
+    post_load_init(interp)?;
+    let cls = built_in_warning_class("ResourceWarning")?;
+    warn_from_current_frame(interp, Value::string(message), cls, source)
+}
+
+/// `warn(message, category, stacklevel=1, source=source)` from native code:
+/// resolve the caller's `(filename, lineno, module, __warningregistry__)` and
+/// run the live filters.
+fn warn_from_current_frame(
+    interp: &mut crate::Interpreter,
+    message: Value,
+    cls: Rc<RefCell<PyClass>>,
+    source: Value,
+) -> Result<()> {
     let (filename, lineno, module, registry) =
         if let Some((filename, lineno, module, globals)) = interp.resolve_warning_caller(1) {
             let reg = if matches!(globals.kind(), ValueKind::Dict(_)) {
@@ -442,13 +468,13 @@ pub(crate) fn emit_bytes_warning(interp: &mut crate::Interpreter, message: &str)
         };
     warn_explicit_impl(
         interp,
-        Value::string(message),
+        message,
         Some(Value::py_class(cls)),
         &filename,
         lineno,
         module,
         registry,
-        Value::none(),
+        source,
     )?;
     Ok(())
 }
@@ -953,6 +979,7 @@ fn formatwarning_impl(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_warning_dispatch(
     interp: &mut crate::Interpreter,
     message: &Value,
@@ -960,6 +987,7 @@ fn format_warning_dispatch(
     filename: &str,
     lineno: i64,
     line: &Value,
+    source: &Value,
 ) -> Result<String> {
     if let Some(fw) = active_module_attr(interp, "formatwarning")
         && !matches!(
@@ -997,9 +1025,77 @@ fn format_warning_dispatch(
             None => render_instance_str(interp, &formatted),
         };
     }
-    formatwarning_impl(interp, message, category, filename, lineno, line)
+    let mut text = formatwarning_impl(interp, message, category, filename, lineno, line)?;
+    if !source.is_none() {
+        append_source_traceback(interp, &mut text, category, source);
+    }
+    Ok(text)
 }
 
+/// The `msg.source` tail of `warnings._formatwarnmsg_impl`: the object's
+/// `tracemalloc` allocation traceback, or the hint to enable `tracemalloc`.
+/// Any failure only drops the tail, as CPython's `except Exception` does.
+fn append_source_traceback(
+    interp: &mut crate::Interpreter,
+    out: &mut String,
+    category: &Value,
+    source: &Value,
+) {
+    let Ok(tracemalloc) = interp.load_module("tracemalloc") else {
+        return;
+    };
+    let probe = (|| -> Result<(bool, Value)> {
+        let is_tracing = interp.get_attr(&tracemalloc, "is_tracing")?;
+        let tracing = interp.call_function_expanded(is_tracing, &[])?;
+        let tracing = interp.truthy_value(&tracing)?;
+        let get_tb = interp.get_attr(&tracemalloc, "get_object_traceback")?;
+        let tb = interp.call_function_expanded(
+            get_tb,
+            &[ExpandedCallArg {
+                name: None,
+                value: source.clone(),
+            }],
+        )?;
+        Ok((!tracing, tb))
+    })();
+    let Ok((suggest_tracemalloc, tb)) = probe else {
+        return;
+    };
+    if !tb.is_none() {
+        let Ok(frames) = interp.collect_iterable(&tb) else {
+            return;
+        };
+        out.push_str("Object allocated at (most recent call last):\n");
+        for frame in frames {
+            let (Ok(filename), Ok(lineno)) = (
+                interp.get_attr(&frame, "filename"),
+                interp.get_attr(&frame, "lineno"),
+            ) else {
+                continue;
+            };
+            let filename = render_instance_str(interp, &filename).unwrap_or_default();
+            let lineno_text = render_instance_str(interp, &lineno).unwrap_or_default();
+            out.push_str(&format!("  File \"{filename}\", lineno {lineno_text}\n"));
+            let lineno = match lineno.kind() {
+                ValueKind::Int(n) => n,
+                _ => 0,
+            };
+            if let Some(line) = read_source_line(&filename, lineno) {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+    } else if suggest_tracemalloc {
+        let category_name = match category.kind() {
+            ValueKind::PyClass(cls) => cls.borrow().name.clone(),
+            _ => return,
+        };
+        out.push_str(&format!(
+            "{category_name}: Enable tracemalloc to get the object allocation traceback\n"
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn showwarning_impl(
     interp: &mut crate::Interpreter,
     message: &Value,
@@ -1008,6 +1104,7 @@ fn showwarning_impl(
     lineno: i64,
     file: Option<Value>,
     line: Value,
+    source: &Value,
 ) -> Result<()> {
     let target_file = match file {
         Some(f) if !f.is_none() => Some(f),
@@ -1020,7 +1117,7 @@ fn showwarning_impl(
     let Some(target_file) = target_file else {
         return Ok(());
     };
-    let text = format_warning_dispatch(interp, message, category, filename, lineno, &line)?;
+    let text = format_warning_dispatch(interp, message, category, filename, lineno, &line, source)?;
     let write_fn = interp.get_attr(&target_file, "write")?;
     let res = interp.call_function_expanded(
         write_fn,
@@ -1103,7 +1200,7 @@ fn dispatch_show_warning(
                 lineno,
                 Value::none(),
                 Value::none(),
-                source,
+                source.clone(),
             );
             let _ = record_sink.log.list_push(wmsg);
             true
@@ -1120,6 +1217,7 @@ fn dispatch_show_warning(
             lineno,
             None,
             Value::none(),
+            &source,
         )?;
     }
     Ok(())
@@ -1498,7 +1596,16 @@ pyrust_module! {
             None => render_instance_str(_interp, &filename_val)?,
         };
         let lineno = _interp.value_to_isize(&lineno_val, "Python int too large to convert to C int")?;
-        showwarning_impl(_interp, &message, &category, &filename, lineno, file, line)?;
+        showwarning_impl(
+            _interp,
+            &message,
+            &category,
+            &filename,
+            lineno,
+            file,
+            line,
+            &Value::none(),
+        )?;
         Ok(Value::none())
     }
 
