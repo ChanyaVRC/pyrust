@@ -1031,11 +1031,14 @@ fn is_importer_script_target(path: &str) -> bool {
     false
 }
 
-/// Resolve `path` to an absolute path while lexically normalizing `.` / `..`
-/// components and preserving an explicit trailing separator (matching CPython
-/// 3.12's `_Py_abspath` in `Modules/main.c` `pymain_open_file`).
+/// Resolve `path` to an absolute path matching CPython 3.12's `_Py_abspath`
+/// in `Python/fileutils.c` (used by `Modules/main.c` `pymain_open_file`):
+/// - On Windows, mirrors `GetFullPathNameW` (lexically normalizes `.` / `..`,
+///   converts `/` to `\`, and preserves an explicit trailing separator).
+/// - On POSIX, joins `cwd` and `path` verbatim without collapsing `.` / `..`.
+#[cfg(windows)]
 fn abspath_for_cli_error(path: &str) -> String {
-    let trailing_sep = path.ends_with('/') || (cfg!(windows) && path.ends_with('\\'));
+    let trailing_sep = path.ends_with('/') || path.ends_with('\\');
     let raw = if std::path::Path::new(path).is_absolute() {
         std::path::PathBuf::from(path)
     } else {
@@ -1058,6 +1061,21 @@ fn abspath_for_cli_error(path: &str) -> String {
         out.push(std::path::MAIN_SEPARATOR);
     }
     out
+}
+
+#[cfg(not(windows))]
+fn abspath_for_cli_error(path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    if cwd.ends_with('/') {
+        format!("{cwd}{path}")
+    } else {
+        format!("{cwd}/{path}")
+    }
 }
 
 /// Format a CPython 3.12 script-open failure:
@@ -2398,8 +2416,13 @@ mod tests {
     #[test]
     fn script_open_error_formats_abspath_and_errno() {
         let err = std::io::Error::from_raw_os_error(2);
-        let msg = format_script_open_error("pyrust", "./sub/../nonexistent_4052.py", &err);
-        let expected_abs = abspath_for_cli_error("nonexistent_4052.py");
+        let input = "./sub/../nonexistent_4052.py";
+        let msg = format_script_open_error("pyrust", input, &err);
+        let expected_abs = if cfg!(windows) {
+            abspath_for_cli_error("nonexistent_4052.py")
+        } else {
+            abspath_for_cli_error(input)
+        };
         let expected_repr = crate::value::Value::string(&expected_abs).repr_raw();
         assert_eq!(
             msg,

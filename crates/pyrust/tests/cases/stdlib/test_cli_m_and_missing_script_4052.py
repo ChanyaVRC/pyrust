@@ -106,10 +106,9 @@ with tempfile.TemporaryDirectory() as td:
     p = run_child(["-m", "userpkg_4052"], cwd=td)
     print("dash_m_userpkg:", p.returncode, norm_exe(p.stderr).strip())
 
-    # 5. Missing script exit code 2 + exact message
+    # 5. Missing script exit code 2 + exact message (direct parity comparison)
+    td_escaped = td.replace("\\", "\\\\")
     for script_arg in ("missing_4052.py", os.path.join(".", "sub", "missing_4052.py"), "a'b_4052.py"):
         p = run_child([script_arg], cwd=td)
-        expected_abs = os.path.abspath(os.path.join(td, script_arg))
-        expected = f"<EXE>: can't open file {expected_abs!r}: [Errno 2] No such file or directory"
-        actual = norm_exe(p.stderr).strip()
-        print(f"missing_script_{script_arg}:", p.returncode, actual == expected)
+        actual = norm_exe(p.stderr).strip().replace(td_escaped, "<TD>").replace(td, "<TD>")
+        print(f"missing_script_{script_arg}:", p.returncode, actual)
