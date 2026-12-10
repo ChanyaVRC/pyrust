@@ -469,6 +469,15 @@ fn run_native_cli_entrypoint(
             method(interp, &cli, "heapq", &[])?;
             Ok(())
         }
+        "shlex" => {
+            let cli = interp.load_module("_pyrust_cli")?;
+            method(interp, &cli, "shlex", &[])?;
+            Ok(())
+        }
+        "cgi" => {
+            method(interp, native_mod, "test", &[])?;
+            Ok(())
+        }
         "wsgiref.simple_server" => {
             let cli = interp.load_module("_pyrust_cli")?;
             method(interp, &cli, "wsgiref_simple_server", &[])?;
@@ -553,7 +562,11 @@ pub(crate) fn exec_native_module_code(
     let guard = ModuleStateGuard::prepare(interp, backing, globals)?;
     let already_loaded = !guard.should_restore;
     let outcome = (|| -> Result<()> {
-        let native_mod = interp.load_module(backing)?;
+        let native_mod = if backing == "cgi" {
+            crate::builtin_modules::cgi::load_for_runpy(interp)?
+        } else {
+            interp.load_module(backing)?
+        };
         if module_name == "this" && already_loaded {
             crate::builtin_modules::this::prepare_module(interp);
         }

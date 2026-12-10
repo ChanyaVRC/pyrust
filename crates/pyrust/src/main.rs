@@ -59,6 +59,17 @@ struct CliUsageError {
     exit_code: i32,
 }
 
+enum CliRunError {
+    Runtime(PyError),
+    Exit { message: String, exit_code: i32 },
+}
+
+impl From<PyError> for CliRunError {
+    fn from(err: PyError) -> Self {
+        Self::Runtime(err)
+    }
+}
+
 impl CliUsageError {
     fn usage_line(prog: &str) -> String {
         format!(
@@ -1025,7 +1036,74 @@ fn is_importer_script_target(path: &str) -> bool {
     false
 }
 
-fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result<()> {
+/// Resolve `path` to an absolute path matching CPython 3.12's `_Py_abspath`
+/// in `Python/fileutils.c` (used by `Modules/main.c` `pymain_open_file`):
+/// - On Windows, mirrors `GetFullPathNameW` (lexically normalizes `.` / `..`,
+///   converts `/` to `\`, and preserves an explicit trailing separator).
+/// - On POSIX, joins `cwd` and `path` verbatim without collapsing `.` / `..`.
+#[cfg(windows)]
+fn abspath_for_cli_error(path: &str) -> String {
+    let trailing_sep = path.ends_with('/') || path.ends_with('\\');
+    let raw = if std::path::Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut out = normalized.to_string_lossy().into_owned();
+    if trailing_sep && !out.ends_with(std::path::MAIN_SEPARATOR) {
+        out.push(std::path::MAIN_SEPARATOR);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn abspath_for_cli_error(path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    if cwd.ends_with('/') {
+        format!("{cwd}{path}")
+    } else {
+        format!("{cwd}/{path}")
+    }
+}
+
+/// Format a CPython 3.12 script-open failure:
+/// `<prog>: can't open file '<abspath>': [Errno <errno>] <strerror>`.
+fn format_script_open_error(prog: &str, path: &str, err: &std::io::Error) -> String {
+    let abs_path = abspath_for_cli_error(path);
+    let repr_path = crate::value::Value::string(&abs_path).repr_raw();
+    let py_err = PyError::from_crt_io_error(err, None);
+    let (errno, strerror) = match py_err.kind() {
+        pyrust_core::PyErrorKind::OsError {
+            errno, strerror, ..
+        } => (*errno, strerror.as_str()),
+        _ => (0, "Unknown error"),
+    };
+    format!("{prog}: can't open file {repr_path}: [Errno {errno}] {strerror}")
+}
+
+fn run_file(
+    path: &str,
+    script_args: &[String],
+    prog: &str,
+    config: RuntimeConfig,
+) -> std::result::Result<(), CliRunError> {
     if is_importer_script_target(path) {
         let path_owned = path.to_string();
         let script_args = script_args.to_vec();
@@ -1037,9 +1115,15 @@ fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result
             interp.initialize_cli_startup()?;
             let res = interp.run_importer_as_main();
             finish_cli_interpreter(&mut interp, res, inspect)
-        });
+        })
+        .map_err(CliRunError::from);
     }
-    let raw_src = std::fs::read_to_string(path)
+    let mut file = std::fs::File::open(path).map_err(|e| CliRunError::Exit {
+        message: format_script_open_error(prog, path, &e),
+        exit_code: 2,
+    })?;
+    let mut raw_src = String::new();
+    file.read_to_string(&mut raw_src)
         .map_err(|e| PyError::runtime(format!("failed to read '{path}': {e}")))?;
     let src = if config.skip_first_line {
         strip_first_line(&raw_src)
@@ -1063,6 +1147,7 @@ fn run_file(path: &str, script_args: &[String], config: RuntimeConfig) -> Result
         };
         finish_cli_interpreter(&mut interp, res, inspect)
     })
+    .map_err(CliRunError::from)
 }
 
 fn run_command(command: &str, script_args: &[String], config: RuntimeConfig) -> Result<()> {
@@ -1584,20 +1669,34 @@ fn main() {
             );
             Ok(())
         }
-        CliAction::EmitMir { path } => emit_mir_file(&path),
-        CliAction::RunFile { path, args } => run_file(&path, &args, parsed.config),
-        CliAction::RunCommand { command, args } => run_command(&command, &args, parsed.config),
-        CliAction::RunModule { module, args } => run_module(&module, &args, prog, parsed.config),
-        CliAction::RunStdin { args } => run_stdin(true, &args, parsed.config),
-        CliAction::Repl => run_stdin(false, &[], parsed.config),
+        CliAction::EmitMir { path } => emit_mir_file(&path).map_err(CliRunError::from),
+        CliAction::RunFile { path, args } => run_file(&path, &args, prog, parsed.config),
+        CliAction::RunCommand { command, args } => {
+            run_command(&command, &args, parsed.config).map_err(CliRunError::from)
+        }
+        CliAction::RunModule { module, args } => {
+            run_module(&module, &args, prog, parsed.config).map_err(CliRunError::from)
+        }
+        CliAction::RunStdin { args } => {
+            run_stdin(true, &args, parsed.config).map_err(CliRunError::from)
+        }
+        CliAction::Repl => run_stdin(false, &[], parsed.config).map_err(CliRunError::from),
     };
 
     if let Err(e) = result {
-        // PyError::Runtime already carries a fully-formatted message (e.g.
-        // "SyntaxError: …" from the interpreter); print it raw so that we
-        // don't prepend an extra "Runtime error: " prefix via Display.
-        crate::error::print_escaped_error(&e);
-        std::process::exit(1);
+        match e {
+            CliRunError::Exit { message, exit_code } => {
+                crate::error::eprint_line(&message);
+                std::process::exit(exit_code);
+            }
+            CliRunError::Runtime(err) => {
+                // PyError::Runtime already carries a fully-formatted message (e.g.
+                // "SyntaxError: …" from the interpreter); print it raw so that we
+                // don't prepend an extra "Runtime error: " prefix via Display.
+                crate::error::print_escaped_error(&err);
+                std::process::exit(1);
+            }
+        }
     }
     builtin_registry::report_stats_if_requested();
 }
@@ -2347,6 +2446,23 @@ mod tests {
         assert_eq!(
             mixed.config.warnoptions,
             vec!["default", "ignore", "once", "default::BytesWarning"]
+        );
+    }
+
+    #[test]
+    fn script_open_error_formats_abspath_and_errno() {
+        let err = std::io::Error::from_raw_os_error(2);
+        let input = "./sub/../nonexistent_4052.py";
+        let msg = format_script_open_error("pyrust", input, &err);
+        let expected_abs = if cfg!(windows) {
+            abspath_for_cli_error("nonexistent_4052.py")
+        } else {
+            abspath_for_cli_error(input)
+        };
+        let expected_repr = crate::value::Value::string(&expected_abs).repr_raw();
+        assert_eq!(
+            msg,
+            format!("pyrust: can't open file {expected_repr}: [Errno 2] No such file or directory")
         );
     }
 }
