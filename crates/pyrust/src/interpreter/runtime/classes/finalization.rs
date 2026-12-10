@@ -20,8 +20,13 @@ impl Interpreter {
             ValueKind::Str(s) => Some(s.to_string()),
             _ => None,
         });
-        let qualname =
-            make_class_finalize_attrs(&mut attrs, name.clone(), class_docstring.as_deref())?;
+        let module = self.type_new_default_module(&attrs);
+        let qualname = make_class_finalize_attrs(
+            &mut attrs,
+            name.clone(),
+            class_docstring.as_deref(),
+            module,
+        )?;
         if attrs.contains_key("__del__") {
             self.arm_finalizers();
         }
@@ -54,6 +59,19 @@ impl Interpreter {
         self.make_class_call_set_name(&class)?;
         self.make_class_call_init_subclass_with_kwargs(&class, init_subclass_kwargs)?;
         Ok(Value::py_class(class))
+    }
+
+    /// CPython 3.12.3 `type_new_set_module`: when the namespace has no
+    /// `__module__`, use the running frame's `globals["__name__"]` (#4039).
+    /// An absent key leaves the class without `__module__`, so
+    /// `cls.__module__` raises `AttributeError` and `repr(cls)` drops the
+    /// module prefix, exactly as in CPython.
+    fn type_new_default_module(&self, attrs: &IndexMap<String, Value>) -> Option<Value> {
+        if attrs.contains_key("__module__") {
+            return None;
+        }
+        let module = self.capture_globals_module_name_for_env(&self.env);
+        (!module.is_unset()).then_some(module)
     }
 }
 
@@ -104,11 +122,14 @@ fn collect_class_attrs(
 /// Apply CPython's type_new attrs adjustments and return the resolved
 /// __qualname__: wrap a bare __init_subclass__ as a classmethod, pop and
 /// validate __qualname__, and seed __module__/__doc__/__hash__/__dict__/
-/// __weakref__.
+/// __weakref__.  `default_module` is the caller globals' `__name__` from
+/// [`Interpreter::type_new_default_module`]; `None` leaves a namespace
+/// without `__module__` untouched (#4039).
 fn make_class_finalize_attrs(
     attrs: &mut IndexMap<String, Value>,
     proto_qualname: String,
     class_docstring: Option<&str>,
+    default_module: Option<Value>,
 ) -> Result<String> {
     // A bare __init_subclass__ defined in the body is implicitly a classmethod
     // (issue #1047) so super().__init_subclass__() binds cls correctly.
@@ -138,9 +159,9 @@ fn make_class_finalize_attrs(
             }
         },
     };
-    attrs
-        .entry("__module__".to_string())
-        .or_insert_with(|| Value::string("__main__"));
+    if let Some(module) = default_module {
+        attrs.entry("__module__".to_string()).or_insert(module);
+    }
     attrs.entry("__doc__".to_string()).or_insert_with(|| {
         class_docstring
             .map(Value::string)

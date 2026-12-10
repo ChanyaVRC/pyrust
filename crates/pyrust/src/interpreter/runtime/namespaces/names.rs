@@ -261,6 +261,22 @@ impl Interpreter {
         builtins_provider_module_name(namespace.globals()).ok_or_else(|| undefined_name("__name__"))
     }
 
+    /// The value a `class` body pre-injects as `__module__` (#4039). CPython
+    /// compiles it as `__module__ = __name__` with `LOAD_NAME` against the
+    /// fresh class namespace, so it reads the frame's globals `__name__`
+    /// verbatim (any object; never an enclosing class body or `exec` locals
+    /// binding) and falls back to the builtins provider's `__name__`.
+    pub(crate) fn class_body_module_value(&self) -> Result<Value> {
+        let captured = self.capture_globals_module_name_for_env(&self.env);
+        if !captured.is_unset() {
+            return Ok(captured);
+        }
+        let namespace = self.prepare_global_namespace("__name__");
+        builtins_provider_module_name(namespace.globals())
+            .map(Value::string)
+            .ok_or_else(|| undefined_name("__name__"))
+    }
+
     /// Name resolution for `Insn::LoadGlobal` against the active namespace chain
     /// (module, class, or PEP 695 type-parameter scope). Function-scope cells
     /// and `nonlocal` bindings bypass this path entirely via indexed

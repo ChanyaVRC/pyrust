@@ -188,6 +188,14 @@ impl Environment {
                 }
                 Err(_) => outcome = GcTraverse::Opaque,
             }
+            match self.root_namespace.cached_module_name.try_borrow() {
+                Ok(cached) => {
+                    if let Some(value) = cached.as_ref() {
+                        visitor.value(value);
+                    }
+                }
+                Err(_) => outcome = GcTraverse::Opaque,
+            }
         }
         if let Some(provider) = self.class_annotation.as_deref() {
             match provider {
@@ -237,12 +245,23 @@ impl Environment {
         } else {
             None
         };
+        let detached_module_name = if detached_parent.is_none() {
+            self.root_namespace.module_name_cached.set(false);
+            self.root_namespace
+                .cached_module_name
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut cached| cached.take())
+        } else {
+            None
+        };
         let detached_annotation = self.class_annotation.take();
         (
             detached_values,
             detached_parent,
             detached_globals,
             detached_builtins,
+            detached_module_name,
             detached_annotation,
         )
     }
@@ -293,8 +312,8 @@ impl Environment {
 
     #[inline]
     pub fn record_namespace_env_binding(&self, name: &str) {
-        if name == "__builtins__" {
-            self.root_namespace.invalidate_builtins_capture();
+        if is_function_capture_key(name) {
+            self.root_namespace.invalidate_function_captures();
         }
         self.root_namespace.env_binding_interest.set(
             self.root_namespace.env_binding_interest.get() | namespace_name_interest_mask(name),
@@ -348,14 +367,44 @@ impl Environment {
         root.recompute_sync_fast_check_mask();
     }
 
-    /// Invalidate this root namespace's memoized `__builtins__` capture and
-    /// advance its `builtins_key_epoch` (#4014).
-    #[inline]
-    pub fn invalidate_namespace_builtins_capture(&self) {
-        self.root_namespace.invalidate_builtins_capture();
+    /// Fast-path probe of this root namespace's memoized `MakeFunction`
+    /// `globals["__name__"]` capture (#4039). `None` is a miss; a cached
+    /// `Value::unset()` records that the key is absent.
+    #[inline(always)]
+    pub fn cached_module_name_capture(&self) -> Option<Value> {
+        if !self.root_namespace.module_name_cached.get() {
+            return None;
+        }
+        self.root_namespace.cached_module_name.borrow().clone()
     }
 
-    /// Current `"__builtins__"` mutation epoch for this root namespace.
+    /// Memoize the resolved `globals["__name__"]` (`Value::unset()` when the
+    /// key is absent) under the same tracked-mutation conditions as
+    /// [`Self::cache_builtins_capture`] (#4039).
+    pub fn cache_module_name_capture(&self, captured: Value) {
+        let root = &*self.root_namespace;
+        if root.builtins_key_epoch.get() == u64::MAX {
+            return;
+        }
+        if root.mapping_authoritative() && !root.globals_alias_registered.get() {
+            return;
+        }
+        let displaced = root.cached_module_name.borrow_mut().replace(captured);
+        root.module_name_cached.set(true);
+        drop(displaced);
+        root.recompute_sync_fast_check_mask();
+    }
+
+    /// Invalidate this root namespace's memoized `MakeFunction` globals
+    /// captures (`__builtins__`, #4014, and `__name__`, #4039) and advance its
+    /// `builtins_key_epoch`.
+    #[inline]
+    pub fn invalidate_namespace_function_captures(&self) {
+        self.root_namespace.invalidate_function_captures();
+    }
+
+    /// Current `MakeFunction` capture-key (`"__builtins__"` / `"__name__"`)
+    /// mutation epoch for this root namespace.
     #[inline]
     pub fn namespace_builtins_key_epoch(&self) -> u64 {
         self.root_namespace.builtins_key_epoch.get()
