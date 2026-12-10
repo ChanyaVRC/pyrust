@@ -57,53 +57,7 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
 
 /// SipHash-1-3 matching CPython 3.12's `_imp.source_hash(key, source)` (PEP 552).
 pub(crate) fn siphash13(key: u64, data: &[u8]) -> u64 {
-    let k0 = key;
-    let k1 = 0u64;
-    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
-    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
-    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
-    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
-
-    macro_rules! sipround {
-        () => {
-            v0 = v0.wrapping_add(v1);
-            v1 = v1.rotate_left(13);
-            v1 ^= v0;
-            v0 = v0.rotate_left(32);
-            v2 = v2.wrapping_add(v3);
-            v3 = v3.rotate_left(16);
-            v3 ^= v2;
-            v0 = v0.wrapping_add(v3);
-            v3 = v3.rotate_left(21);
-            v3 ^= v0;
-            v2 = v2.wrapping_add(v1);
-            v1 = v1.rotate_left(17);
-            v1 ^= v2;
-            v2 = v2.rotate_left(32);
-        };
-    }
-
-    let (chunks, rem) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let m = u64::from_le_bytes(*chunk);
-        v3 ^= m;
-        sipround!();
-        v0 ^= m;
-    }
-
-    let mut b = ((data.len() as u64) & 0xff) << 56;
-    for (i, &byte) in rem.iter().enumerate() {
-        b |= (byte as u64) << (i * 8);
-    }
-    v3 ^= b;
-    sipround!();
-    v0 ^= b;
-
-    v2 ^= 0xff;
-    sipround!();
-    sipround!();
-    sipround!();
-    v0 ^ v1 ^ v2 ^ v3
+    pyrust_core::siphash13_keyed(key, 0, data)
 }
 
 /// Compute the 8-byte PEP 552 source hash for `source_bytes`.

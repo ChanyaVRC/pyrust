@@ -287,41 +287,17 @@ pub(crate) fn post_load_init(interp: &mut crate::Interpreter) -> Result<()> {
         return Ok(());
     }
     let options = interp.cold.runtime_config.warnoptions.clone();
-    let bytes_warning = interp.cold.runtime_config.bytes_warning;
-    if options.is_empty() && bytes_warning <= 0 {
+    if options.is_empty() {
         return Ok(());
     }
 
+    // `-b` / `-bb` reach this loop as the trailing `default::BytesWarning` /
+    // `error::BytesWarning` entries of `sys.warnoptions` (#4051), applied last
+    // so the BytesWarning filter ends up first in `warnings.filters`.
     for opt in options {
         if let Err(msg) = apply_single_warnoption(interp, &opt) {
             eprintln!("Invalid -W option ignored: {msg}");
         }
-    }
-
-    // `-b` / `-bb`: register BytesWarning filter at index 0 after `-W` options,
-    // matching CPython 3.12's `Lib/warnings.py` initialization order.
-    if bytes_warning >= 2 {
-        if let Ok(cls) = built_in_warning_class("BytesWarning") {
-            let item = Value::tuple(vec![
-                Value::string("error"),
-                Value::none(),
-                Value::py_class(cls),
-                Value::none(),
-                Value::int(0),
-            ]);
-            add_filter_entry(interp, item, false)?;
-        }
-    } else if bytes_warning == 1
-        && let Ok(cls) = built_in_warning_class("BytesWarning")
-    {
-        let item = Value::tuple(vec![
-            Value::string("default"),
-            Value::none(),
-            Value::py_class(cls),
-            Value::none(),
-            Value::int(0),
-        ]);
-        add_filter_entry(interp, item, false)?;
     }
     Ok(())
 }

@@ -471,9 +471,7 @@ impl Interpreter {
             )?;
         }
 
-        if !self.cold.runtime_config.warnoptions.is_empty()
-            || self.cold.runtime_config.bytes_warning > 0
-        {
+        if !self.cold.runtime_config.warnoptions.is_empty() {
             let _ = self.load_module("warnings")?;
         }
 

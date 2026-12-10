@@ -22,8 +22,9 @@ mod tests {
         UserFunctionParam, Value, ValueKind, builtin_type_name, cesu8_codepoints,
         cesu8_prev_codepoint, encode_nanbox_heap_pointer, error_type_name, float_bits_as_exact_i64,
         for_each_edge, gc_traverse_value_referents, gc_value_node, instance_backing_for_repr,
-        map_str_segments, next_fn_id, observed_collection_count, opaque_layout, push_codepoint,
-        py_hash_nan, py_hash_pykey, range_len, str_codepoint_count, str_codepoint_offset,
+        hash_secret_from_seed, map_str_segments, next_fn_id, observed_collection_count,
+        opaque_layout, push_codepoint, py_hash_bytes, py_hash_nan, py_hash_pykey, py_hash_str,
+        siphash13_keyed, range_len, str_codepoint_count, str_codepoint_offset,
         str_codepoint_prefix, str_has_surrogates, str_is_inline_bits, str_segments, strong_count,
         try_nanbox_heap_pointer_payload, try_nanbox_owned_string_layout, uncached_utf8_byte_offset,
         utf8_codepoint_count,
@@ -35,6 +36,7 @@ mod tests {
     include!("containers.rs");
     include!("keys.rs");
     include!("key_hasher.rs");
+    include!("siphash.rs");
     include!("strings.rs");
     include!("objects.rs");
     include!("gc_traverse.rs");

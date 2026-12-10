@@ -260,6 +260,68 @@ fn validate_tracemalloc_nframe(
     }
 }
 
+/// C `strtoul(text, &end, 10)` as CPython's `config_init_hash_seed` applies it
+/// to `PYTHONHASHSEED`: leading whitespace, an optional sign (a negative value
+/// wraps modulo `ULONG_MAX + 1`), then digits to the end of the string.
+/// Returns the seed when it lies in `0..=4294967295`.
+///
+/// `unsigned long` is 32 bits wide on Windows and 64 bits elsewhere, which is
+/// why CPython accepts `PYTHONHASHSEED=-1` (as 4294967295) only on Windows.
+fn parse_hash_seed(text: &str) -> Option<u32> {
+    const ULONG_BITS: u32 = if cfg!(windows) { 32 } else { 64 };
+    let ulong_max: u128 = (1u128 << ULONG_BITS) - 1;
+    let rest = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match rest.as_bytes().first() {
+        Some(b'-') => (true, &rest[1..]),
+        Some(b'+') => (false, &rest[1..]),
+        _ => (false, rest),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut magnitude: u128 = 0;
+    for b in digits.bytes() {
+        magnitude = magnitude
+            .checked_mul(10)?
+            .checked_add(u128::from(b - b'0'))?;
+        if magnitude > ulong_max {
+            // `ERANGE`: strtoul reports `ULONG_MAX`, which CPython rejects.
+            return None;
+        }
+    }
+    let value = if negative {
+        (ulong_max + 1 - magnitude) & ulong_max
+    } else {
+        magnitude
+    };
+    u32::try_from(value).ok()
+}
+
+/// Install the process SipHash secret `_Py_HashRandomization_Init` would pick:
+/// the all-zero secret for `PYTHONHASHSEED=0`, the deterministic `lcg_urandom`
+/// stream for any other explicit seed, and fresh OS entropy otherwise.
+fn init_hash_secret(config: &RuntimeConfig) {
+    let (k0, k1) = match config.hash_seed {
+        Some(seed) => pyrust_core::hash_secret_from_seed(seed),
+        None => {
+            let mut bytes = [0u8; 16];
+            if getrandom::getrandom(&mut bytes).is_err() {
+                eprintln!(
+                    "Fatal Python error: _PyRandom_Init: failed to get random numbers \
+                     to initialize Python\nPython runtime state: preinitialized\n"
+                );
+                std::process::exit(1);
+            }
+            let (lo, hi) = bytes.split_at(8);
+            (
+                u64::from_le_bytes(lo.try_into().expect("8-byte half")),
+                u64::from_le_bytes(hi.try_into().expect("8-byte half")),
+            )
+        }
+    };
+    pyrust_core::set_hash_secret(k0, k1);
+}
+
 fn parse_cli_args_with_env<F>(
     args: &[String],
     get_env: F,
@@ -707,14 +769,21 @@ where
                 config.prefix_override = Some(v);
             }
         }
-        if let Some(v) = get_env("PYTHONHASHSEED")
+        if !cli_hash_randomization
+            && let Some(v) = get_env("PYTHONHASHSEED")
             && !v.is_empty()
+            && v != "random"
         {
-            if v == "0" && !cli_hash_randomization {
-                config.hash_randomization = 0;
-            } else {
-                config.hash_randomization = 1;
-            }
+            // `-R` makes CPython skip `PYTHONHASHSEED` altogether (it never
+            // parses the variable), so a malformed value only fails here.
+            let Some(seed) = parse_hash_seed(&v) else {
+                return Err(CliUsageError::fatal(
+                    "Fatal Python error: config_init_hash_seed: PYTHONHASHSEED must be \
+                     \"random\" or an integer in range [0; 4294967295]\n\
+                     Python runtime state: preinitialized\n",
+                ));
+            };
+            config.hash_seed = Some(seed);
         }
         if let Some(v) = get_env("PYTHONWARNINGS")
             && !v.is_empty()
@@ -784,11 +853,24 @@ where
         }
     }
 
+    // CPython: `sys.flags.hash_randomization` is 0 only for an explicit
+    // `PYTHONHASHSEED=0`; `-R`, `-E` / `-I` and `random` leave it at 1.
+    config.hash_randomization = i64::from(config.hash_seed != Some(0));
+
     if config.dev_mode {
+        // Dev mode implies `-X faulthandler` (`config_read_complex_options`).
+        config.faulthandler = true;
         config.warnoptions.push("default".to_string());
     }
     config.warnoptions.extend(env_warnoptions);
     config.warnoptions.extend(cli_warnoptions);
+    // `-b` / `-bb` append the highest-precedence `BytesWarning` filter
+    // (`config_init_warnoptions`), so `sys.warnoptions` carries it last.
+    match config.bytes_warning {
+        0 => {}
+        1 => config.warnoptions.push("default::BytesWarning".to_string()),
+        _ => config.warnoptions.push("error::BytesWarning".to_string()),
+    }
 
     // `sys.flags.interactive` is the `-i` count only; a terminal REPL leaves it 0.
     Ok(ParsedCli {
@@ -1438,6 +1520,7 @@ fn main() {
             std::process::exit(usage_err.exit_code);
         }
     };
+    init_hash_secret(&parsed.config);
 
     let result = match parsed.action {
         CliAction::PrintVersion { verbose } => {
@@ -1824,7 +1907,12 @@ mod tests {
         assert_eq!(cfg.check_hash_based_pycs, "always");
         assert_eq!(
             cfg.warnoptions,
-            vec!["default", "ignore", "error::DeprecationWarning"]
+            vec![
+                "default",
+                "ignore",
+                "error::DeprecationWarning",
+                "error::BytesWarning"
+            ]
         );
 
         // Env vars honored normally, ignored with -E and -I.
@@ -2107,5 +2195,122 @@ mod tests {
         assert_eq!(iso_ignores.config.tracemalloc, 0);
         assert!(!iso_ignores.config.import_time);
         assert!(!iso_ignores.config.no_debug_ranges);
+    }
+
+    #[test]
+    fn hash_seed_parsing_follows_strtoul() {
+        assert_eq!(parse_hash_seed("0"), Some(0));
+        assert_eq!(parse_hash_seed("00"), Some(0));
+        assert_eq!(parse_hash_seed("-0"), Some(0));
+        assert_eq!(parse_hash_seed("123"), Some(123));
+        assert_eq!(parse_hash_seed("+7"), Some(7));
+        assert_eq!(parse_hash_seed(" \t7"), Some(7));
+        assert_eq!(parse_hash_seed("4294967295"), Some(u32::MAX));
+        for bad in [
+            "",
+            " ",
+            "+",
+            "-",
+            "abc",
+            "7x",
+            "7 ",
+            "0x10",
+            "1.5",
+            "4294967296",
+            "99999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(parse_hash_seed(bad), None, "{bad:?}");
+        }
+        // `unsigned long` is 32 bits on Windows, so `-1` wraps to 4294967295
+        // there and overflows the seed range everywhere else.
+        let expected = if cfg!(windows) { Some(u32::MAX) } else { None };
+        assert_eq!(parse_hash_seed("-1"), expected);
+    }
+
+    #[test]
+    fn hash_seed_config_and_randomization_flag() {
+        let with = |args: &[&str], seed: Option<&str>| {
+            let argv: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            parse_cli_args_with_env(&argv, |k| {
+                (k == "PYTHONHASHSEED")
+                    .then(|| seed.map(str::to_string))
+                    .flatten()
+            })
+        };
+        let unset = with(&["pyrust", "-c", "pass"], None).unwrap();
+        assert_eq!(unset.config.hash_seed, None);
+        assert_eq!(unset.config.hash_randomization, 1);
+        let random = with(&["pyrust", "-c", "pass"], Some("random")).unwrap();
+        assert_eq!(random.config.hash_seed, None);
+        assert_eq!(random.config.hash_randomization, 1);
+        let zero = with(&["pyrust", "-c", "pass"], Some("0")).unwrap();
+        assert_eq!(zero.config.hash_seed, Some(0));
+        assert_eq!(zero.config.hash_randomization, 0);
+        let fixed = with(&["pyrust", "-c", "pass"], Some("123")).unwrap();
+        assert_eq!(fixed.config.hash_seed, Some(123));
+        assert_eq!(fixed.config.hash_randomization, 1);
+        // `-R`, `-E` and `-I` never read the variable, not even to validate it.
+        for flag in ["-R", "-E", "-I"] {
+            let parsed = with(&["pyrust", flag, "-c", "pass"], Some("0")).unwrap();
+            assert_eq!(parsed.config.hash_seed, None, "{flag}");
+            assert_eq!(parsed.config.hash_randomization, 1, "{flag}");
+            assert!(with(&["pyrust", flag, "-c", "pass"], Some("abc")).is_ok());
+        }
+        let err = with(&["pyrust", "-c", "pass"], Some("abc")).err().unwrap();
+        assert_eq!(err.exit_code, 1);
+        assert!(err.message.starts_with(
+            "Fatal Python error: config_init_hash_seed: PYTHONHASHSEED must be \"random\" \
+             or an integer in range [0; 4294967295]\nPython runtime state: preinitialized"
+        ));
+    }
+
+    #[test]
+    fn dev_mode_enables_faulthandler_and_bytes_warning_filters_are_last() {
+        let dev = parse_no_env(&["pyrust", "-X", "dev", "-c", "pass"]).unwrap();
+        assert!(dev.config.dev_mode);
+        assert!(dev.config.faulthandler);
+        let env_dev = parse_cli_args_with_env(
+            &["pyrust".to_string(), "-c".to_string(), "pass".to_string()],
+            |k| (k == "PYTHONDEVMODE").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(env_dev.config.faulthandler);
+        let ignored = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-E".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONDEVMODE").then(|| "1".to_string()),
+        )
+        .unwrap();
+        assert!(!ignored.config.dev_mode);
+        assert!(!ignored.config.faulthandler);
+        let plain = parse_no_env(&["pyrust", "-c", "pass"]).unwrap();
+        assert!(!plain.config.faulthandler);
+
+        let b = parse_no_env(&["pyrust", "-b", "-c", "pass"]).unwrap();
+        assert_eq!(b.config.warnoptions, vec!["default::BytesWarning"]);
+        let bb = parse_no_env(&["pyrust", "-bb", "-c", "pass"]).unwrap();
+        assert_eq!(bb.config.warnoptions, vec!["error::BytesWarning"]);
+        let mixed = parse_cli_args_with_env(
+            &[
+                "pyrust".to_string(),
+                "-b".to_string(),
+                "-X".to_string(),
+                "dev".to_string(),
+                "-W".to_string(),
+                "once".to_string(),
+                "-c".to_string(),
+                "pass".to_string(),
+            ],
+            |k| (k == "PYTHONWARNINGS").then(|| "ignore".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.config.warnoptions,
+            vec!["default", "ignore", "once", "default::BytesWarning"]
+        );
     }
 }
