@@ -135,7 +135,20 @@ fn resolve_files_for_module(interp: &mut Interpreter, module: &Value) -> Result<
         }
     }
 
-    // 2. Check package `__path__` (or `spec.submodule_search_locations`).
+    // 2. A native stdlib package: CPython loads it from its `Lib/` directory
+    // and returns that directory; PyRust returns the native `Traversable`
+    // over the package's location there (issue #4045).
+    let is_builtin_origin = spec
+        .as_ref()
+        .and_then(|s| interp.get_attr(s, "origin").ok())
+        .is_some_and(|origin| origin.as_str() == Some("built-in"));
+    if is_builtin_origin && crate::builtin_modules::is_builtin_package(&fullname) {
+        return crate::builtin_modules::importlib_resources_readers::native_package_files(
+            interp, &fullname,
+        );
+    }
+
+    // 3. Check package `__path__` (or `spec.submodule_search_locations`).
     let path_attr = interp
         .get_attr(module, "__path__")
         .ok()
@@ -163,7 +176,7 @@ fn resolve_files_for_module(interp: &mut Interpreter, module: &Value) -> Result<
         }
     }
 
-    // 3. Fallback for regular non-package modules with `__file__`.
+    // 4. Fallback for regular non-package modules with `__file__`.
     if let Ok(file_val) = interp.get_attr(module, "__file__")
         && let Some(file_str) = file_val.as_str()
     {
@@ -291,6 +304,29 @@ pyrust_module! {
             {
                 return make_pathlib_path(_interp, p_str);
             }
+            // A virtual directory (a native stdlib package, a zip directory):
+            // copy its tree into a temporary directory, as CPython's
+            // `_temp_dir` / `_write_contents` do, and delete it on `__exit__`.
+            let is_dir = _interp
+                .get_attr(&trav, "is_dir")
+                .and_then(|f| call_pos(_interp, f, &[]))
+                .and_then(|v| _interp.truthy_value(&v))
+                .unwrap_or(false);
+            if is_dir {
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_dir = std::env::temp_dir()
+                    .join(format!("pyrust_resource_{}_{}", std::process::id(), seq));
+                std::fs::create_dir(&tmp_dir)
+                    .map_err(|e| PyError::named("OSError", format!("{e}")))?;
+                with_state_mut(self_val.0, |st| {
+                    st.temp_path = Some(tmp_dir.clone());
+                    Ok(())
+                })?;
+                let target = make_pathlib_path(_interp, &tmp_dir.to_string_lossy())?;
+                let common = _interp.load_module("importlib.resources._common")?;
+                let write_contents = _interp.get_attr(&common, "_write_contents")?;
+                return call_pos(_interp, write_contents, &[target, trav]);
+            }
             // Virtual / zip Traversable: materialize bytes into a temporary
             // file and delete it on `__exit__`.
             let rb_fn = _interp.get_attr(&trav, "read_bytes")?;
@@ -339,7 +375,11 @@ pyrust_module! {
         ) -> Result<Value> {
             let to_remove = with_state_mut(self_val.0, |st| Ok(st.temp_path.take()))?;
             if let Some(p) = to_remove {
-                let _ = std::fs::remove_file(p);
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
             }
             Ok(Value::bool_(false))
         }

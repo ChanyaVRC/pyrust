@@ -120,9 +120,18 @@ pub(super) fn get_importer_impl(interp: &mut Interpreter, path_item: Value) -> R
     let os = global("os")?;
     let path_item = method(interp, &os, "fsdecode", &[path_item])?;
     let cache = sys_attr(interp, "path_importer_cache")?;
+    // A native stdlib package's `__path__` entry names its CPython directory,
+    // which need not exist, so `FileFinder`'s hook rejects it (and an import
+    // probe may have cached `None` for it).  It gets the `FileFinder` CPython
+    // has there, whose `_iter_file_finder_modules` lists the package's native
+    // submodules (issue #4045).
+    let native_dir = str_text(&path_item).is_some_and(|text| {
+        crate::builtin_modules::native_packages::package_for_dir(interp, &text).is_some()
+    });
     if let Ok(importer) = try_except(interp, "KeyError", |interp| {
         getitem(interp, &cache, &path_item)
-    })? {
+    })? && !(native_dir && importer.is_none())
+    {
         return Ok(importer);
     }
     let path_hooks = sys_attr(interp, "path_hooks")?;
@@ -136,6 +145,19 @@ pub(super) fn get_importer_impl(interp: &mut Interpreter, path_item: Value) -> R
         if let Ok(importer) = found {
             return Ok(importer);
         }
+    }
+    if native_dir {
+        let importlib = global("importlib")?;
+        let machinery = attr(interp, &importlib, "machinery")?;
+        let file_finder = attr(interp, &machinery, "FileFinder")?;
+        let importer = call(interp, file_finder, std::slice::from_ref(&path_item))?;
+        method(
+            interp,
+            &cache,
+            "__setitem__",
+            &[path_item.clone(), importer.clone()],
+        )?;
+        return Ok(importer);
     }
     Ok(Value::none())
 }
