@@ -1041,7 +1041,7 @@ fn idle_placeholder_shares(cache: &VmFrameCache, pending: &Rc<PendingCatchLocals
 #[derive(Clone, Copy)]
 pub(crate) struct ParkedTracebackHandle {
     /// The placeholder's state cell, owned by its `BuiltinObject`.
-    cell: std::ptr::NonNull<RefCell<Box<dyn std::any::Any>>>,
+    cell: std::ptr::NonNull<DeferredTracebackCell>,
     /// Where the cell's boxed `DeferredTracebackState` was when the handle
     /// was taken. Only compared with the box's current address, never
     /// dereferenced.
@@ -1106,6 +1106,10 @@ impl VmFrameCache {
     }
 }
 
+/// The type-erased state cell of a deferred-traceback placeholder (the
+/// `RefCell` inside its [`pyrust_core::BuiltinState`]).
+type DeferredTracebackCell = RefCell<Box<dyn std::any::Any>>;
+
 /// The state cell of the deferred-traceback placeholder `spare`, plus where
 /// its state was when `handle` was taken. `handle`, when given, must be the
 /// activation's handle for `spare` (issue #4099). Without one, the cell is
@@ -1114,7 +1118,7 @@ fn deferred_traceback_cell<'a>(
     spare: &'a Value,
     handle: Option<&ParkedTracebackHandle>,
 ) -> Option<(
-    &'a RefCell<Box<dyn std::any::Any>>,
+    &'a DeferredTracebackCell,
     Option<std::ptr::NonNull<DeferredTracebackState>>,
 )> {
     match handle {
