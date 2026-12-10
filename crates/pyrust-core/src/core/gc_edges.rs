@@ -204,8 +204,17 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
             let Ok(dict) = cell.try_borrow() else {
                 return GcTraverse::Opaque;
             };
+            // CPython 3.12's `dict_traverse` skips keys in `DICT_KEYS_UNICODE`
+            // tables (exact strings cannot form cycles) and visits both keys
+            // and values in `DICT_KEYS_GENERAL` tables. Internal cyclic GC
+            // walks (`include_internal_caches() == true`) still visit every
+            // entry defensively.
+            let visit_keys =
+                visitor.include_internal_caches() || !dict.python_key_table_kind.is_unicode();
             for (k, v) in dict.entries.iter() {
-                visitor.key(k);
+                if visit_keys {
+                    visitor.key(k);
+                }
                 visitor.value(v);
             }
             if visitor.include_internal_caches()

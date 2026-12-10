@@ -28,15 +28,24 @@ fn value_gc_may_be_tracked_heap(value: &Value) -> bool {
         TAG_LIST => true,
         TAG_OPAQUE => {
             // SAFETY: `top16 == TAG_OPAQUE`.
-            !matches!(
-                unsafe { &*value.opaque_ptr() },
+            match unsafe { &*value.opaque_ptr() } {
                 Opaque::PyBigInt(_)
-                    | Opaque::PyInt64(_)
-                    | Opaque::Bytes(_)
-                    | Opaque::Complex(_, _)
-                    | Opaque::Range { .. }
-                    | Opaque::BigRange(_)
-            )
+                | Opaque::PyInt64(_)
+                | Opaque::Bytes(_)
+                | Opaque::Complex(_, _)
+                | Opaque::Range { .. }
+                | Opaque::BigRange(_) => false,
+                // Bare `object()` instances are not GC-tracked in CPython 3.12
+                // (`PyBaseObject_Type` lacks `Py_TPFLAGS_HAVE_GC`), so storing
+                // one in a dict does not arm dict GC tracking.
+                Opaque::PyInstance(inst) => inst.try_borrow().is_ok_and(|instance| {
+                    instance
+                        .class
+                        .try_borrow()
+                        .is_ok_and(|cls| cls.canonical_tag != Some(CanonicalClassTag::Object))
+                }),
+                _ => true,
+            }
         }
         _ => false,
     }

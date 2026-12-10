@@ -67,7 +67,19 @@ pub struct InstanceAttrs {
     /// (U14b). Kept here rather than in `PyInstance` so its many struct
     /// literals stay unchanged; untracked when the storage drops.
     pub(crate) gc: GcLink,
+    /// Bitflags for CPython-parity lazy `__dict__` materialisation & tracking
+    /// (#4057). Occupies 1 byte of the 4-byte tail padding after `gc`, keeping
+    /// `size_of::<InstanceAttrs>()` at 48 bytes.
+    dict_gc_flags: Cell<u8>,
 }
+
+/// Bit 0 of `InstanceAttrs::dict_gc_flags`: an `instance_dict` proxy has been
+/// exposed (`obj.__dict__` / `vars(obj)`), mirroring CPython 3.12 materialising
+/// a split-table `PyDictObject` out of inline values.
+const INSTANCE_DICT_EXPOSED_BIT: u8 = 1;
+/// Bit 1 of `InstanceAttrs::dict_gc_flags`: the exposed `instance_dict` proxy
+/// has held at least one GC-trackable value (CPython `MAINTAIN_TRACKING`).
+const INSTANCE_DICT_TRACKED_BIT: u8 = 2;
 
 impl Default for InstanceAttrs {
     #[inline]
@@ -180,6 +192,7 @@ impl InstanceAttrs {
             aux: None,
             dict_ref: Value::unset(),
             gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
         }
     }
 
@@ -189,6 +202,7 @@ impl InstanceAttrs {
             aux: None,
             dict_ref: Value::unset(),
             gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
         }
     }
 
@@ -207,6 +221,7 @@ impl InstanceAttrs {
             })),
             dict_ref: Value::unset(),
             gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
         }
     }
 
@@ -240,6 +255,61 @@ impl InstanceAttrs {
             aux: Some(aux),
             dict_ref: Value::unset(),
             gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
+        }
+    }
+
+    /// True once an `instance_dict` proxy has been exposed for this instance's
+    /// inline attributes (`obj.__dict__` / `vars(obj)`).
+    #[inline]
+    pub fn is_dict_exposed(&self) -> bool {
+        (self.dict_gc_flags.get() & INSTANCE_DICT_EXPOSED_BIT) != 0
+    }
+
+    /// True when the exposed `instance_dict` proxy is GC-tracked (has held at
+    /// least one GC-trackable value since exposure, matching CPython 3.12's
+    /// `MAINTAIN_TRACKING` on split-table instance dicts).
+    #[inline]
+    pub fn is_dict_tracked(&self) -> bool {
+        (self.dict_gc_flags.get() & INSTANCE_DICT_TRACKED_BIT) != 0
+    }
+
+    /// Mark this instance's inline `__dict__` as exposed (`obj.__dict__` /
+    /// `vars(obj)`), latching `INSTANCE_DICT_TRACKED_BIT` if any current inline
+    /// attribute value is GC-trackable.
+    #[inline]
+    pub fn mark_dict_exposed(&self) {
+        if (self.dict_gc_flags.get() & INSTANCE_DICT_EXPOSED_BIT) == 0 {
+            let tracked = if self.entries.iter().any(|(_, v)| value_gc_may_be_tracked(v)) {
+                INSTANCE_DICT_TRACKED_BIT
+            } else {
+                0
+            };
+            self.dict_gc_flags.set(INSTANCE_DICT_EXPOSED_BIT | tracked);
+        }
+    }
+
+    /// Update the exposed `__dict__` tracking bit when storing a value into
+    /// inline storage. Unexposed or already-tracked instances exit in one byte
+    /// compare.
+    #[inline(always)]
+    fn note_inline_gc_value(&self, value: &Value) {
+        if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT && value_gc_may_be_tracked(value) {
+            self.dict_gc_flags
+                .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+        }
+    }
+
+    /// Visit every value stored in C-style native slots and Python `__slots__`
+    /// member cells (independent of `__dict__`).
+    pub fn for_each_slot_value(&self, mut f: impl FnMut(&Value)) {
+        if let Some(aux) = self.aux.as_deref() {
+            for (_, v) in &aux.native_slots {
+                f(v);
+            }
+            for (_, v) in &aux.member_slots {
+                f(v);
+            }
         }
     }
 
@@ -629,6 +699,7 @@ impl InstanceAttrs {
     /// [`Self::insert`] so they target the live external dict when present.
     pub fn insert_inline(&mut self, name: impl AsRef<str>, value: Value) -> Option<Value> {
         let name = name.as_ref();
+        self.note_inline_gc_value(&value);
         if let Some(pos) = self.position(name) {
             return Some(std::mem::replace(&mut self.entries[pos].1, value));
         }
@@ -645,6 +716,7 @@ impl InstanceAttrs {
     /// Append a key known to be absent from `entries`, using a caller-supplied
     /// interned `Rc<str>` key and keeping the wide-instance index in sync.
     fn append_new_inline_keyed(&mut self, key: Rc<str>, value: Value) {
+        self.note_inline_gc_value(&value);
         let slot = self.entries.len();
         if let Some(index) = self.aux.as_mut().and_then(|aux| aux.index.as_mut()) {
             index.insert(Rc::clone(&key), slot);
@@ -669,6 +741,7 @@ impl InstanceAttrs {
         debug_assert!(!self.is_dict_backed());
         debug_assert!(self.entries.is_empty());
         debug_assert!(self.aux.as_ref().is_none_or(|aux| aux.index.is_none()));
+        self.note_inline_gc_value(&value);
         let cap = reserve_cap.max(4);
         if self.entries.capacity() < cap {
             self.entries.reserve(cap);
@@ -695,6 +768,7 @@ impl InstanceAttrs {
         debug_assert!(!self.is_dict_backed());
         debug_assert!(self.entries.len() < INDEX_THRESHOLD);
         debug_assert!(self.aux.as_ref().is_none_or(|aux| aux.index.is_none()));
+        self.note_inline_gc_value(&value);
         for (pos, (k, slot)) in self.entries.iter_mut().enumerate() {
             if Rc::ptr_eq(k, key) {
                 hint.set(pos as u16);
@@ -751,6 +825,12 @@ impl InstanceAttrs {
             && let Some((k, slot)) = self.entries.get_mut(usize::from(hint.get()))
             && k.as_ref() == name
         {
+            if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT
+                && value_gc_may_be_tracked(&value)
+            {
+                self.dict_gc_flags
+                    .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+            }
             return Some(std::mem::replace(slot, value));
         }
         self.insert_hinted_slow(name, value, hint)
@@ -766,6 +846,7 @@ impl InstanceAttrs {
         if self.is_dict_backed() {
             return self.insert(name, value);
         }
+        self.note_inline_gc_value(&value);
         if let Some(pos) = self.position(name) {
             hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
             return Some(std::mem::replace(&mut self.entries[pos].1, value));
@@ -807,6 +888,12 @@ impl InstanceAttrs {
             if hint_idx < len {
                 let (k, slot) = &mut self.entries[hint_idx];
                 if Rc::ptr_eq(k, key) || (!key_interned && k.as_ref() == key.as_ref()) {
+                    if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT
+                        && value_gc_may_be_tracked(&value)
+                    {
+                        self.dict_gc_flags
+                            .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+                    }
                     return Some(std::mem::replace(slot, value));
                 }
             } else if len == 0 {
@@ -834,6 +921,7 @@ impl InstanceAttrs {
         if self.is_dict_backed() {
             return self.insert(key.as_ref(), value);
         }
+        self.note_inline_gc_value(&value);
         let existing_pos = if let Some(index) = self.aux.as_ref().and_then(|aux| aux.index.as_ref())
         {
             index.get(key.as_ref()).copied()
@@ -947,6 +1035,13 @@ impl InstanceAttrs {
     #[inline]
     pub fn inline_len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// True when the preserved inline mapping has no entries, without
+    /// following a replacement `dict_ref`.
+    #[inline]
+    pub fn inline_is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Read an inline attribute entry by insertion-order index.
