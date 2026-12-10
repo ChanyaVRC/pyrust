@@ -153,6 +153,11 @@ fn resolve_construction_plan_cached(class: &Rc<RefCell<PyClass>>) -> Option<Cons
 ///   slot was never wrapped (#1143 / #2335), and `__init__` resolves to
 ///   `object.__init__`, to an ordinary Python function, or to a native
 ///   function with a [`NativeInitPlan`] (#3566),
+/// - for a class with a native `__new__` ([`PlainClassShape::NativeNew`],
+///   issue #4059): that `__new__` is a registered built-in other than
+///   `object.__new__`, its slot was never wrapped, `__init__` resolves to
+///   `object.__init__` (or nothing), and no class in the MRO defines
+///   `__del__`,
 /// - for an exception class (issues #3426, #3918): it carries only
 ///   `BaseException`'s own state ([`PlainClassShape::BaseLayoutException`]) or
 ///   `StopIteration`'s `args` + `value` layout
@@ -177,21 +182,28 @@ pub(crate) struct PlainClassPlan {
     /// A `Cell` so a re-resolution that reaches the same facts (an unrelated
     /// class was mutated) refreshes the stamp without reallocating the plan.
     stamp: std::cell::Cell<(u64, u64)>,
-    /// `None` when `__init__` resolves to `object.__init__`: construction is
-    /// allocation only and any argument is an error.
-    init: Option<PlainClassInit>,
     /// Some class in the MRO defines `__del__`, so each construction is
     /// offered to the finalizer bookkeeping (#3341 / #3353).
     has_finalizer: bool,
-    /// What a construction allocates.
+    /// What a construction allocates and which constructor body (if any) runs.
     shape: PlainClassShape,
 }
 
-/// The allocation a [`PlainClassPlan`] performs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The allocation and constructor body a [`PlainClassPlan`] performs.
+///
+/// Folding the mutually exclusive shape and `__init__` payload into one enum
+/// keeps [`PlainClassPlan`] within a single 64-byte cache line, makes
+/// [`PlainClassPlan::is_allocation_only`] a single discriminant check, and
+/// lets `construct_plain_class` dispatch in one `match`.
+///
+/// Not `PartialEq`: [`PlainClassShape::NativeNew`] carries a function
+/// pointer, whose address is not a reliable identity; compare with
+/// [`PlainClassShape::same_facts`].
+#[derive(Debug)]
 enum PlainClassShape {
-    /// An ordinary instance: bare allocation plus the plan's `__init__`.
-    Instance,
+    /// Bare allocation only: `__new__` is `object.__new__` and `__init__` is
+    /// `object.__init__` (any argument is an error).
+    AllocationOnly,
     /// A built-in exception class, or a subclass that adds neither a
     /// constructor nor a finalizer, whose instances carry only
     /// `BaseException`'s own state: the positional arguments become `args`
@@ -204,23 +216,67 @@ enum PlainClassShape {
     /// `None` when empty) (issue #3918).  Such a plan never has an
     /// `__init__` or a finalizer.
     StopIterationLayout,
+    /// An ordinary instance allocation followed by an ordinary Python
+    /// `__init__` function.
+    PythonInit {
+        function: std::rc::Weak<UserFunction>,
+        /// Parameter count (including `self`) when every parameter is a plain
+        /// positional-or-keyword one, so an all-positional call binds each
+        /// argument (and any trailing default) straight into its register.
+        /// `u32::MAX` when the signature has `*args`, `**kwargs`, or
+        /// keyword-only parameters (or does not fit in `u32`) and always
+        /// needs the general binder.
+        positional_parameter_count: u32,
+    },
+    /// An ordinary instance allocation followed by a native `__init__` whose
+    /// owner supplied a [`NativeInitPlan`] (e.g. `@dataclass`, issue #3566).
+    NativeInit {
+        function: std::rc::Weak<UserFunction>,
+        native: Rc<dyn NativeInitPlan>,
+    },
+    /// A class whose `__new__` resolves to a registered native built-in
+    /// (`datetime.date.__new__`, ...) and whose `__init__` resolves to
+    /// `object.__init__` (or to nothing): construction is that `__new__`'s
+    /// registry `dispatch` called with the class prepended, exactly as
+    /// `instantiate_normal_instance` calls it (issue #4059).  For a result
+    /// that is an instance of exactly the planned class the generic
+    /// `object.__init__` call is lenient and has no effect, so it is
+    /// skipped; every other result takes the generic post-`__new__` tail.
+    /// Such a plan never has an `__init__` or a finalizer.
+    NativeNew {
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+    },
 }
 
-/// The resolved `__init__` of a [`PlainClassPlan`]: an ordinary Python
-/// function, or a native function whose owner supplied a
-/// [`NativeInitPlan`] for it.
-#[derive(Debug)]
-struct PlainClassInit {
-    function: std::rc::Weak<UserFunction>,
-    /// Parameter count (including `self`) when every parameter is a plain
-    /// positional-or-keyword one, so an all-positional call binds each
-    /// argument (and any trailing default) straight into its register.
-    /// `usize::MAX` when the signature has `*args`, `**kwargs`, or
-    /// keyword-only parameters and always needs the general binder.
-    positional_parameter_count: usize,
-    /// The native `__init__` body (issue #3566); `None` for a Python
-    /// function.
-    native: Option<Rc<dyn NativeInitPlan>>,
+impl PlainClassShape {
+    /// Do `self` and `other` construct the same way?  A native `__new__`
+    /// matches only the very same dispatch function: an address that merely
+    /// compares unequal for the same function costs one plan reallocation,
+    /// and one that compares equal is the same code.
+    #[inline]
+    fn same_facts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::AllocationOnly, Self::AllocationOnly)
+            | (Self::BaseLayoutException, Self::BaseLayoutException)
+            | (Self::StopIterationLayout, Self::StopIterationLayout) => true,
+            (
+                Self::PythonInit {
+                    function: current, ..
+                },
+                Self::PythonInit { function: new, .. },
+            )
+            | (
+                Self::NativeInit {
+                    function: current, ..
+                },
+                Self::NativeInit { function: new, .. },
+            ) => current.ptr_eq(new),
+            (Self::NativeNew { dispatch: current }, Self::NativeNew { dispatch: new }) => {
+                std::ptr::fn_addr_eq(*current, *new)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A native `__init__` that a [`PlainClassPlan`] runs directly on the
@@ -322,6 +378,22 @@ fn native_init_plan(value: &Value) -> Option<Rc<dyn NativeInitPlan>> {
     planner(function)
 }
 
+/// The registry dispatch of the native `__new__` `value` (issue #4059):
+/// the function `instantiate_normal_instance` calls for a `BuiltinFunction`
+/// `__new__` (`call_builtin_new_value`).  `None` for anything else, for an
+/// unregistered name (the generic path owns that error), and for
+/// `object.__new__` under any identity (its argument checks belong to the
+/// generic allocation path).
+fn native_new_dispatch(value: &Value) -> Option<crate::builtin_registry::BuiltinDispatchFn> {
+    let ValueKind::BuiltinFunction(name) = value.kind() else {
+        return None;
+    };
+    if name == "object.__new__" {
+        return None;
+    }
+    crate::builtin_registry::lookup_registration(name).map(|registration| registration.dispatch)
+}
+
 impl PlainClassPlan {
     /// Does this plan describe exactly `class` (allocation identity)?
     #[inline]
@@ -340,17 +412,23 @@ impl PlainClassPlan {
         )
     }
 
-    /// Construction is allocation only: `__init__` is `object.__init__`.
+    /// Construction is allocation only: `__init__` is `object.__init__` and
+    /// no native `__new__` runs (issue #4059).
     #[inline]
     pub(crate) fn is_allocation_only(&self) -> bool {
-        self.init.is_none()
+        matches!(
+            self.shape,
+            PlainClassShape::AllocationOnly
+                | PlainClassShape::BaseLayoutException
+                | PlainClassShape::StopIterationLayout
+        )
     }
 
     /// The plan constructs a built-in exception that carries only
     /// `BaseException`'s own state.
     #[inline]
     pub(crate) fn is_base_layout_exception(&self) -> bool {
-        self.shape == PlainClassShape::BaseLayoutException
+        matches!(self.shape, PlainClassShape::BaseLayoutException)
     }
 
     /// The plan constructs `StopIteration` (or a plain subclass) carrying only
@@ -358,7 +436,15 @@ impl PlainClassPlan {
     #[inline]
     #[cfg(test)]
     pub(crate) fn is_stop_iteration_layout(&self) -> bool {
-        self.shape == PlainClassShape::StopIterationLayout
+        matches!(self.shape, PlainClassShape::StopIterationLayout)
+    }
+
+    /// The plan calls a native `__new__` and skips `object.__init__`
+    /// (issue #4059).
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn is_native_new(&self) -> bool {
+        matches!(self.shape, PlainClassShape::NativeNew { .. })
     }
 
     /// The plan constructs a planned exception layout (`BaseLayoutException`
@@ -379,12 +465,17 @@ impl PlainClassPlan {
     /// decides whether the function itself is eligible.
     #[inline]
     pub(crate) fn trampoline_init(&self) -> Option<Rc<UserFunction>> {
-        let init = self.init.as_ref()?;
-        if init.native.is_some() || init.positional_parameter_count == usize::MAX {
+        let PlainClassShape::PythonInit {
+            function,
+            positional_parameter_count,
+        } = &self.shape
+        else {
+            return None;
+        };
+        if *positional_parameter_count == u32::MAX {
             return None;
         }
-        debug_assert_eq!(self.shape, PlainClassShape::Instance);
-        init.function.upgrade()
+        function.upgrade()
     }
 
     /// The ordinary-function `__init__` of the plan, whatever its signature
@@ -394,21 +485,20 @@ impl PlainClassPlan {
     /// `__init__` is native.
     #[inline]
     pub(crate) fn python_init(&self) -> Option<Rc<UserFunction>> {
-        let init = self.init.as_ref()?;
-        if init.native.is_some() {
+        let PlainClassShape::PythonInit { function, .. } = &self.shape else {
             return None;
-        }
-        debug_assert_eq!(self.shape, PlainClassShape::Instance);
-        init.function.upgrade()
+        };
+        function.upgrade()
     }
 
     /// The native `__init__` of the plan and its [`NativeInitPlan`]
     /// (issue #3592), or `None` when it is not native.
     #[inline]
     pub(crate) fn native_init(&self) -> Option<(Rc<dyn NativeInitPlan>, Rc<UserFunction>)> {
-        let init = self.init.as_ref()?;
-        let native = init.native.as_ref()?;
-        let func = init.function.upgrade()?;
+        let PlainClassShape::NativeInit { function, native } = &self.shape else {
+            return None;
+        };
+        let func = function.upgrade()?;
         if func.code_rebound.get() {
             return None;
         }
@@ -426,12 +516,7 @@ impl PlainClassPlan {
     /// of a new plan allocation.  Returns `false` when the facts changed.
     #[inline]
     pub(crate) fn refresh_from(&self, fresh: &PlainClassPlan) -> bool {
-        let same_init = match (&self.init, &fresh.init) {
-            (None, None) => true,
-            (Some(current), Some(new)) => current.function.ptr_eq(&new.function),
-            _ => false,
-        };
-        if !same_init || self.has_finalizer != fresh.has_finalizer || self.shape != fresh.shape {
+        if self.has_finalizer != fresh.has_finalizer || !self.shape.same_facts(&fresh.shape) {
             return false;
         }
         self.stamp.set(fresh.stamp.get());
@@ -455,7 +540,8 @@ fn is_immutable_builtin_collection(value: &Value) -> bool {
 impl Interpreter {
     /// Resolve the plain-class construction plan for `class`, or `None` when
     /// any step of `Cls(...)` deviates from default `type.__call__` allocation
-    /// plus an ordinary-function `__init__`.
+    /// plus an ordinary-function `__init__` (or a registered native `__new__`
+    /// plus `object.__init__`, issue #4059).
     ///
     /// This is the single place that decides plain-class eligibility; it
     /// mirrors, in order, the checks of `call_class_after_primitive_miss`,
@@ -538,7 +624,6 @@ impl Interpreter {
         Some(PlainClassPlan {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
-            init: None,
             has_finalizer: false,
             shape,
         })
@@ -565,28 +650,55 @@ impl Interpreter {
         if prim != PrimitiveLayout::None {
             return None;
         }
-        if new_val.is_some_and(|value| {
-            !crate::interpreter::value_is_canonical_slot(
-                &value,
-                crate::interpreter::CanonicalSlot::ObjectNew,
-            )
-        }) {
-            return None;
-        }
+        let native_new = match new_val {
+            None => None,
+            Some(value)
+                if crate::interpreter::value_is_canonical_slot(
+                    &value,
+                    crate::interpreter::CanonicalSlot::ObjectNew,
+                ) =>
+            {
+                None
+            }
+            // Any other `__new__` is planned only when it is a registered
+            // native built-in (issue #4059), which `instantiate_normal_instance`
+            // calls through that registration's dispatch.
+            Some(value) => Some(native_new_dispatch(&value)?),
+        };
         // A wrapped `__new__` slot changes the excess-argument diagnostics even
         // though the attribute resolves back to `object.__new__` (#2335).
         if class_chain_new_slot_wrapped(class) {
             return None;
         }
-        let init = match init_val {
-            None => None,
+        if let Some(dispatch) = native_new {
+            // Only `object.__init__` (or no `__init__` at all) is provably a
+            // no-op after a native `__new__`; any other `__init__`, and a
+            // finalizer's construction bookkeeping, stay on the generic path.
+            let init_is_object = init_val.as_ref().is_none_or(|value| {
+                crate::interpreter::value_is_canonical_slot(
+                    value,
+                    crate::interpreter::CanonicalSlot::ObjectInit,
+                )
+            });
+            if !init_is_object || has_finalizer {
+                return None;
+            }
+            return Some(PlainClassPlan {
+                class: Rc::downgrade(class),
+                stamp: std::cell::Cell::new(stamp),
+                has_finalizer: false,
+                shape: PlainClassShape::NativeNew { dispatch },
+            });
+        }
+        let shape = match init_val {
+            None => PlainClassShape::AllocationOnly,
             Some(value)
                 if crate::interpreter::value_is_canonical_slot(
                     &value,
                     crate::interpreter::CanonicalSlot::ObjectInit,
                 ) =>
             {
-                None
+                PlainClassShape::AllocationOnly
             }
             Some(value) => match value.kind() {
                 ValueKind::UserFunction(function)
@@ -596,26 +708,25 @@ impl Interpreter {
                         .params
                         .iter()
                         .any(|param| param.is_args || param.is_kwargs || param.is_keyword_only);
-                    Some(PlainClassInit {
+                    let positional_parameter_count = if simple_signature {
+                        u32::try_from(function.params.len()).unwrap_or(u32::MAX)
+                    } else {
+                        u32::MAX
+                    };
+                    PlainClassShape::PythonInit {
                         function: Rc::downgrade(function),
-                        positional_parameter_count: if simple_signature {
-                            function.params.len()
-                        } else {
-                            usize::MAX
-                        },
-                        native: None,
-                    })
+                        positional_parameter_count,
+                    }
                 }
                 // A native `__init__` whose owner plans it (a generated
                 // `@dataclass` `__init__`, issue #3566).
                 ValueKind::BuiltinFunction(_) => {
                     let native = native_init_plan(&value)?;
                     let function = value.as_function_rc()?;
-                    Some(PlainClassInit {
+                    PlainClassShape::NativeInit {
                         function: Rc::downgrade(function),
-                        positional_parameter_count: usize::MAX,
-                        native: Some(native),
-                    })
+                        native,
+                    }
                 }
                 // Descriptors, classmethod / staticmethod slots, other
                 // builtins, and non-callables keep the shared
@@ -626,9 +737,8 @@ impl Interpreter {
         Some(PlainClassPlan {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
-            init,
             has_finalizer,
-            shape: PlainClassShape::Instance,
+            shape,
         })
     }
 }
@@ -723,6 +833,84 @@ mod construction_identity_tests {
             panic!("user class construction must return an instance");
         };
         assert!(instance.borrow().attrs.builtin_data().is_none());
+    }
+
+    fn class_named(interp: &mut Interpreter, name: &str) -> Rc<RefCell<PyClass>> {
+        let value = interp.lookup_name(name).unwrap().expect("class is defined");
+        let ValueKind::PyClass(class) = value.kind() else {
+            panic!("{name} is not a class");
+        };
+        Rc::clone(class)
+    }
+
+    #[test]
+    fn native_new_plan_admits_only_object_init_finalizer_free_classes() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "from datetime import date, datetime, time, timedelta\n\
+                 class D(date): pass\n\
+                 class DInit(date):\n    def __init__(self, *a): pass\n\
+                 class DNew(date):\n    def __new__(cls, *a): return date(2000, 1, 1)\n\
+                 class DDel(date):\n    def __del__(self): pass\n\
+                 class Meta(type):\n    def __call__(cls, *a): return super().__call__(*a)\n\
+                 class DMeta(date, metaclass=Meta): pass\n\
+                 class DWrapped(date): pass\n\
+                 DWrapped.__new__ = date.__new__\n\
+                 class Plain: pass\n",
+                None,
+                None,
+            )
+            .unwrap();
+        for name in ["date", "datetime", "time", "timedelta", "D"] {
+            let class = class_named(&mut interp, name);
+            let plan = interp
+                .resolve_plain_class_plan(&class)
+                .unwrap_or_else(|| panic!("{name} has no construction plan"));
+            assert!(plan.is_native_new(), "{name} is not a native-new plan");
+            assert!(!plan.is_allocation_only(), "{name} would skip its __new__");
+            assert!(!plan.is_exception_layout());
+            assert!(plan.trampoline_init().is_none());
+            assert!(plan.python_init().is_none());
+            assert!(plan.native_init().is_none());
+            assert!(!plan.has_finalizer());
+        }
+        // A custom `__init__`, a Python `__new__`, a finalizer, a metaclass
+        // `__call__` and a wrapped `__new__` slot all stay generic.
+        for name in ["DInit", "DNew", "DDel", "DMeta", "DWrapped"] {
+            let class = class_named(&mut interp, name);
+            assert!(
+                interp.resolve_plain_class_plan(&class).is_none(),
+                "{name} must keep the generic construction path"
+            );
+        }
+        let plain = class_named(&mut interp, "Plain");
+        let plan = interp.resolve_plain_class_plan(&plain).unwrap();
+        assert!(!plan.is_native_new());
+        assert!(plan.is_allocation_only());
+    }
+
+    #[test]
+    fn native_new_plan_refreshes_only_for_the_same_dispatch() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source("from datetime import date, timedelta\n", None, None)
+            .unwrap();
+        let date = class_named(&mut interp, "date");
+        let timedelta = class_named(&mut interp, "timedelta");
+        let date_plan = interp.resolve_plain_class_plan(&date).unwrap();
+        let date_again = interp.resolve_plain_class_plan(&date).unwrap();
+        let delta_plan = interp.resolve_plain_class_plan(&timedelta).unwrap();
+        assert!(date_plan.refresh_from(&date_again));
+        assert!(!date_plan.refresh_from(&delta_plan));
+    }
+
+    #[test]
+    fn plain_class_plan_stays_compact() {
+        // Folding `init` and `shape` into a single enum keeps `PlainClassPlan`
+        // within a single 64-byte cache line.
+        assert!(std::mem::size_of::<super::PlainClassShape>() <= 32);
+        assert!(std::mem::size_of::<super::PlainClassPlan>() <= 64);
     }
 
     #[test]
