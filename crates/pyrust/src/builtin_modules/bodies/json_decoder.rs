@@ -20,12 +20,159 @@ use pyrust_derive::pyrust_module;
 
 use crate::ast::BinaryOp;
 use crate::builtin_modules::json::args::{self, Sig};
-use crate::builtin_modules::json::scan::{self, Doc, ScanError};
+use crate::builtin_modules::json::scan::{self, Doc, ScanConfig, ScanError};
 use crate::builtin_modules::json::{docs, support};
 use crate::builtin_modules::json_scanner;
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyDict, PyKey, PyModule, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
+
+struct PristineDecoderClass {
+    class: Rc<RefCell<PyClass>>,
+    decode_fn: Value,
+    raw_decode_fn: Value,
+    stamp_version: u64,
+    stamp_epoch: u64,
+    is_pristine: bool,
+}
+
+// (a) Why `gil_local!`: `PyClass` and `Value` are `!Send`; mirrors
+//     `json_scanner::CLASSES` for single-GIL-group module state.
+// (b) Multi-interpreter / reload impact: each `post_load_init` overwrites the
+//     slot with the newly created canonical `JSONDecoder` class and its
+//     original `decode` / `raw_decode` functions; instances from an earlier
+//     generation fail `Rc::ptr_eq` and safely fall back to the generic path.
+pyrust_core::gil_local! {
+    static PRISTINE_DECODER_CLASS: RefCell<Option<PristineDecoderClass>> = const { RefCell::new(None) };
+}
+
+fn record_pristine_decoder_class(class: Rc<RefCell<PyClass>>) {
+    let entry = {
+        let cls = class.borrow();
+        let decode_fn = cls.attrs.get("decode").cloned();
+        let raw_decode_fn = cls.attrs.get("raw_decode").cloned();
+        let stamp = pyrust_core::class_cache_stamp(cls.mutation_version.get());
+        match (decode_fn, raw_decode_fn, stamp) {
+            (Some(decode_fn), Some(raw_decode_fn), Some((stamp_version, stamp_epoch))) => {
+                Some(PristineDecoderClass {
+                    class: Rc::clone(&class),
+                    decode_fn,
+                    raw_decode_fn,
+                    stamp_version,
+                    stamp_epoch,
+                    is_pristine: true,
+                })
+            }
+            _ => None,
+        }
+    };
+    PRISTINE_DECODER_CLASS.with(|slot| *slot.borrow_mut() = entry);
+}
+
+#[cold]
+#[inline(never)]
+fn revalidate_decoder_class(entry: &mut PristineDecoderClass) -> bool {
+    let cls = entry.class.borrow();
+    let cur_ver = cls.mutation_version.get();
+    let pristine = cls.base.is_none()
+        && cls.extra_bases.is_empty()
+        && cls.metatype.is_none()
+        && !cls.attrs.contains_key("__getattribute__")
+        && !cls.attrs.contains_key("__getattr__")
+        && !cls.attrs.contains_key("scan_once")
+        && cls
+            .attrs
+            .get("decode")
+            .is_some_and(|v| v.is_identical_to(&entry.decode_fn))
+        && cls
+            .attrs
+            .get("raw_decode")
+            .is_some_and(|v| v.is_identical_to(&entry.raw_decode_fn));
+    if let Some((v, e)) = pyrust_core::class_cache_stamp(cur_ver) {
+        entry.stamp_version = v;
+        entry.stamp_epoch = e;
+        entry.is_pristine = pristine;
+    } else {
+        entry.stamp_version = u64::MAX;
+        entry.stamp_epoch = u64::MAX;
+        entry.is_pristine = false;
+    }
+    pristine
+}
+
+#[inline]
+pub(crate) fn is_pristine_decoder_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    PRISTINE_DECODER_CLASS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        if !Rc::ptr_eq(class, &entry.class) {
+            return false;
+        }
+        let cur_ver = class.borrow().mutation_version.get();
+        if pyrust_core::class_cache_stamp_matches(cur_ver, entry.stamp_version, entry.stamp_epoch) {
+            return entry.is_pristine;
+        }
+        revalidate_decoder_class(entry)
+    })
+}
+
+/// If `decoder` is a pristine canonical `JSONDecoder` instance with no
+/// instance-level `decode` or `raw_decode` overrides and non-dict-backed
+/// inline storage, invoke `f` with a borrow of its `scan_once` attribute.
+#[inline]
+pub(crate) fn with_pristine_decoder_scan_once<R>(
+    decoder: &Value,
+    f: impl FnOnce(&Value) -> Option<R>,
+) -> Option<R> {
+    let ValueKind::PyInstance(inst_rc) = decoder.kind() else {
+        return None;
+    };
+    let inst = inst_rc.borrow();
+    if !is_pristine_decoder_class(&inst.class) || inst.attrs.is_dict_backed() {
+        return None;
+    }
+    let mut scan_once: Option<&Value> = None;
+    for (k, v) in inst.attrs.iter() {
+        match k.as_ref() {
+            "decode" | "raw_decode" => return None,
+            "scan_once" => scan_once = Some(v),
+            _ => {}
+        }
+    }
+    f(scan_once?)
+}
+
+/// Decode exact `str` `s` inline using `cfg`, matching `JSONDecoder.decode` ->
+/// `JSONDecoder.raw_decode` -> `json_scanner::c_scan` + trailing whitespace
+/// check byte-for-byte (including exact `JSONDecodeError` positions).
+pub(crate) fn decode_exact_str_with_cfg(
+    interp: &mut Interpreter,
+    cfg: &ScanConfig,
+    s: &Value,
+) -> Result<Value> {
+    let doc = Doc::new(s).expect("caller verified exact str");
+    let bytes = doc.text().as_bytes();
+    let start = scan::skip_ws(bytes, 0);
+    if start >= bytes.len() {
+        return Err(doc.error_at_byte(interp, "Expecting value", start));
+    }
+    match scan::scan_once(interp, cfg, &doc, start) {
+        Ok((obj, end)) => {
+            let tail = scan::skip_ws(bytes, end);
+            if tail != bytes.len() {
+                return Err(doc.error_at_byte(interp, "Extra data", tail));
+            }
+            Ok(obj)
+        }
+        Err(ScanError::Stop(pos)) => Err(doc.error_at_byte(interp, "Expecting value", pos)),
+        Err(ScanError::Raised(err)) => match support::stop_iteration_value(interp, &err) {
+            Some(pos) => Err(support::decode_error(interp, "Expecting value", s, pos)),
+            None => Err(err),
+        },
+    }
+}
 
 const WHITESPACE_STR_VAL: &str = " \t\n\r";
 
@@ -548,6 +695,31 @@ fn custom_whitespace_end(
 
 /// `JSONDecoder.decode(self, s, _w=WHITESPACE.match)`.
 fn decoder_decode(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
+    if let [this_arg, s_arg] = call_args
+        && this_arg.name.is_none()
+        && s_arg.name.is_none()
+        && interp.vm_hooks_flags & crate::builtin_modules::json::FRAME_EVENT_HOOKS_MASK == 0
+        && s_arg.value.as_str().is_some()
+        && let ValueKind::PyInstance(inst_rc) = this_arg.value.kind()
+    {
+        let c_cfg = {
+            let inst = inst_rc.borrow();
+            if is_pristine_decoder_class(&inst.class)
+                && !inst.attrs.is_dict_backed()
+                && !inst.attrs.inline_contains_key("raw_decode")
+                && let Some(scan_once) = inst.attrs.get("scan_once")
+                && json_scanner::is_c_scanner(scan_once)
+            {
+                Some(json_scanner::c_scanner_config(scan_once))
+            } else {
+                None
+            }
+        };
+        if let Some(cfg) = c_cfg {
+            let cfg = cfg?;
+            return decode_exact_str_with_cfg(interp, &cfg, &s_arg.value);
+        }
+    }
     let mut b = args::bind(&SIG_DECODE, call_args)?;
     let this = b.take_or_none(0);
     let s = b.take_or_none(1);
@@ -593,7 +765,7 @@ fn decoder_raw_decode(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -
         let cfg = json_scanner::c_scanner_config(&scan_once)?;
         let idx = support::ssize_index(interp, &idx)?;
         match json_scanner::c_scan(interp, &cfg, &s, idx) {
-            Ok((obj, end)) => Ok(Value::tuple(vec![obj, Value::int(end)])),
+            Ok((obj, end)) => return Ok(Value::tuple(vec![obj, Value::int(end)])),
             Err(ScanError::Stop(pos)) => {
                 return Err(support::decode_error(
                     interp,
@@ -684,6 +856,15 @@ pub(crate) fn post_load_init(
         if let Some(value) = m.attrs.shift_remove(name) {
             m.attrs.insert(name.to_string(), value);
         }
+    }
+    if let Some(class) = m
+        .get_attr_value("JSONDecoder")
+        .and_then(|v| match v.kind() {
+            ValueKind::PyClass(cls) => Some(Rc::clone(cls)),
+            _ => None,
+        })
+    {
+        record_pristine_decoder_class(class);
     }
     Ok(())
 }
