@@ -22,7 +22,218 @@ use crate::builtin_modules::json::{docs, encode, support};
 use crate::error::Result;
 use crate::interpreter::builtin_args::PyStr;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyDict, PyKey, PyModule, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
+
+struct PristineEncoderClass {
+    class: Rc<RefCell<PyClass>>,
+    encode_fn: Value,
+    iterencode_fn: Value,
+    default_fn: Value,
+    stamp_version: u64,
+    stamp_epoch: u64,
+    is_pristine: bool,
+}
+
+// (a) Why `gil_local!`: `PyClass` and `Value` are `!Send`; mirrors
+//     `json_scanner::CLASSES` for single-GIL-group module state.
+// (b) Multi-interpreter / reload impact: each `post_load_init` overwrites the
+//     slot with the newly created canonical `JSONEncoder` class and its
+//     original `encode` / `iterencode` / `default` methods; instances from an
+//     earlier generation fail `Rc::ptr_eq` and safely fall back to the generic
+//     path.
+pyrust_core::gil_local! {
+    static PRISTINE_ENCODER_CLASS: RefCell<Option<PristineEncoderClass>> = const { RefCell::new(None) };
+}
+
+fn record_pristine_encoder_class(class: Rc<RefCell<PyClass>>) {
+    let entry = {
+        let cls = class.borrow();
+        let encode_fn = cls.attrs.get("encode").cloned();
+        let iterencode_fn = cls.attrs.get("iterencode").cloned();
+        let default_fn = cls.attrs.get("default").cloned();
+        let stamp = pyrust_core::class_cache_stamp(cls.mutation_version.get());
+        match (encode_fn, iterencode_fn, default_fn, stamp) {
+            (
+                Some(encode_fn),
+                Some(iterencode_fn),
+                Some(default_fn),
+                Some((stamp_version, stamp_epoch)),
+            ) => Some(PristineEncoderClass {
+                class: Rc::clone(&class),
+                encode_fn,
+                iterencode_fn,
+                default_fn,
+                stamp_version,
+                stamp_epoch,
+                is_pristine: true,
+            }),
+            _ => None,
+        }
+    };
+    PRISTINE_ENCODER_CLASS.with(|slot| *slot.borrow_mut() = entry);
+}
+
+#[cold]
+#[inline(never)]
+fn revalidate_encoder_class(entry: &mut PristineEncoderClass) -> bool {
+    let cls = entry.class.borrow();
+    let cur_ver = cls.mutation_version.get();
+    let pristine = cls.base.is_none()
+        && cls.extra_bases.is_empty()
+        && cls.metatype.is_none()
+        && !cls.attrs.contains_key("__getattribute__")
+        && !cls.attrs.contains_key("__getattr__")
+        && !cls.attrs.contains_key("skipkeys")
+        && !cls.attrs.contains_key("ensure_ascii")
+        && !cls.attrs.contains_key("check_circular")
+        && !cls.attrs.contains_key("allow_nan")
+        && !cls.attrs.contains_key("indent")
+        && !cls.attrs.contains_key("sort_keys")
+        && cls
+            .attrs
+            .get("encode")
+            .is_some_and(|v| v.is_identical_to(&entry.encode_fn))
+        && cls
+            .attrs
+            .get("iterencode")
+            .is_some_and(|v| v.is_identical_to(&entry.iterencode_fn))
+        && cls
+            .attrs
+            .get("default")
+            .is_some_and(|v| v.is_identical_to(&entry.default_fn))
+        && cls.attrs.get("item_separator").and_then(Value::as_str) == Some(", ")
+        && cls.attrs.get("key_separator").and_then(Value::as_str) == Some(": ");
+    if let Some((v, e)) = pyrust_core::class_cache_stamp(cur_ver) {
+        entry.stamp_version = v;
+        entry.stamp_epoch = e;
+        entry.is_pristine = pristine;
+    } else {
+        entry.stamp_version = u64::MAX;
+        entry.stamp_epoch = u64::MAX;
+        entry.is_pristine = false;
+    }
+    pristine
+}
+
+#[inline]
+pub(crate) fn is_pristine_encoder_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    PRISTINE_ENCODER_CLASS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        if !Rc::ptr_eq(class, &entry.class) {
+            return false;
+        }
+        let cur_ver = class.borrow().mutation_version.get();
+        if pyrust_core::class_cache_stamp_matches(cur_ver, entry.stamp_version, entry.stamp_epoch) {
+            return entry.is_pristine;
+        }
+        revalidate_encoder_class(entry)
+    })
+}
+
+/// True iff `encoder` is an instance of the pristine canonical `JSONEncoder`
+/// with default settings and no `encode` / `iterencode` / `default` or
+/// separator overrides.
+#[inline]
+pub(crate) fn is_pristine_default_encoder(encoder: &Value) -> bool {
+    let ValueKind::PyInstance(inst_rc) = encoder.kind() else {
+        return false;
+    };
+    let inst = inst_rc.borrow();
+    if !is_pristine_encoder_class(&inst.class) || inst.attrs.is_dict_backed() {
+        return false;
+    }
+    // Fast shape check matching `JSONEncoder.__init__` insertion order when all
+    // defaults are untouched: 6 entries, so `encode` / `iterencode` / `default`
+    // / `item_separator` / `key_separator` cannot exist on the instance.
+    if inst.attrs.inline_len() == 6 {
+        let mut exact_shape = true;
+        for (idx, expected_key, expected_bool) in [
+            (0usize, "skipkeys", Some(false)),
+            (1, "ensure_ascii", Some(true)),
+            (2, "check_circular", Some(true)),
+            (3, "allow_nan", Some(true)),
+            (4, "sort_keys", Some(false)),
+            (5, "indent", None),
+        ] {
+            let Some((k, v)) = inst.attrs.get_index(idx) else {
+                exact_shape = false;
+                break;
+            };
+            if k.as_ref() != expected_key {
+                exact_shape = false;
+                break;
+            }
+            let val_ok = match expected_bool {
+                Some(b) => matches!(v.kind(), ValueKind::Bool(actual) if actual == b),
+                None => v.is_none(),
+            };
+            if !val_ok {
+                return false;
+            }
+        }
+        if exact_shape {
+            return true;
+        }
+    }
+    // Fallback inline check for reordered attributes or explicitly assigned
+    // default separators / unrelated extra attributes.
+    if inst.attrs.inline_contains_key("encode")
+        || inst.attrs.inline_contains_key("iterencode")
+        || inst.attrs.inline_contains_key("default")
+    {
+        return false;
+    }
+    if let Some(v) = inst.attrs.get("item_separator")
+        && v.as_str() != Some(", ")
+    {
+        return false;
+    }
+    if let Some(v) = inst.attrs.get("key_separator")
+        && v.as_str() != Some(": ")
+    {
+        return false;
+    }
+    matches!(
+        inst.attrs.get("skipkeys").map(Value::kind),
+        Some(ValueKind::Bool(false))
+    ) && matches!(
+        inst.attrs.get("ensure_ascii").map(Value::kind),
+        Some(ValueKind::Bool(true))
+    ) && matches!(
+        inst.attrs.get("check_circular").map(Value::kind),
+        Some(ValueKind::Bool(true))
+    ) && matches!(
+        inst.attrs.get("allow_nan").map(Value::kind),
+        Some(ValueKind::Bool(true))
+    ) && matches!(
+        inst.attrs.get("sort_keys").map(Value::kind),
+        Some(ValueKind::Bool(false))
+    ) && inst.attrs.get("indent").is_some_and(Value::is_none)
+}
+
+/// Encode `o` directly using the pristine default one-shot configuration.
+pub(crate) fn encode_pristine_default(
+    interp: &mut Interpreter,
+    default_fn: Value,
+    o: &Value,
+) -> Result<Value> {
+    if let Some(text) = o.as_str() {
+        return Ok(Value::string(encode::escape(text, true)));
+    }
+    let opts = encode::Options {
+        check_circular: true,
+        default_fn,
+        ensure_ascii: true,
+        allow_nan: true,
+        sort_keys: false,
+        skipkeys: false,
+    };
+    let text = encode::encode_one_shot(interp, &opts, ": ", ", ", o)?;
+    Ok(Value::string(text))
+}
 
 fn make_escape_dct() -> Value {
     let mut d = PyDict::default();
@@ -117,6 +328,15 @@ fn encoder_init(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Resu
 
 /// `JSONEncoder.encode`.
 fn encoder_encode(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
+    if let [this_arg, o_arg] = call_args
+        && this_arg.name.is_none()
+        && o_arg.name.is_none()
+        && interp.vm_hooks_flags & crate::builtin_modules::json::FRAME_EVENT_HOOKS_MASK == 0
+        && is_pristine_default_encoder(&this_arg.value)
+        && let Some(default_fn) = crate::builtin_modules::json::pristine_encoder_default_fn()
+    {
+        return encode_pristine_default(interp, default_fn, &o_arg.value);
+    }
     let mut b = args::bind(&SIG_ENCODE, call_args)?;
     let this = b.take_or_none(0);
     let o = b.take_or_none(1);
@@ -174,6 +394,15 @@ pub(crate) fn post_load_init(
         if let Some(value) = m.attrs.shift_remove(name) {
             m.attrs.insert(name.to_string(), value);
         }
+    }
+    if let Some(class) = m
+        .get_attr_value("JSONEncoder")
+        .and_then(|v| match v.kind() {
+            ValueKind::PyClass(cls) => Some(Rc::clone(cls)),
+            _ => None,
+        })
+    {
+        record_pristine_encoder_class(class);
     }
     Ok(())
 }

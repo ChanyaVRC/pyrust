@@ -21,9 +21,58 @@ use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::{json_decoder, json_encoder, json_scanner};
 use crate::error::Result;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyModule, Value, ValueKind};
+
+/// Bitmask matching `VM_HOOK_FRAME_EVENTS` (`VM_HOOK_TRACE | VM_HOOK_PROFILE |
+/// VM_HOOK_MONITOR` in `interpreter/runtime/vm/hooks.rs`).  When any of these
+/// bits is set on `interp.vm_hooks_flags`, the pristine fast lane falls back to
+/// the generic method-call path so frame/C-call hooks observe identical events.
+pub(crate) const FRAME_EVENT_HOOKS_MASK: u8 = (1 << 0) | (1 << 1) | (1 << 7);
+
+#[derive(Default)]
+struct PristineJsonDefaults {
+    /// Cached `(default_scan_once, ScanConfig)` for the default `JSONDecoder`
+    /// created by `json::post_load_init` when it is pristine and default-configured.
+    decoder: Option<(Value, Rc<scan::ScanConfig>)>,
+    /// Cached bound `default` method for the pristine canonical `JSONEncoder`.
+    encoder_default_fn: Option<Value>,
+}
+
+// (a) Why `gil_local!`: `Value` and `ScanConfig` are `!Send`.
+// (b) Multi-interpreter / reload impact: every `json::post_load_init` call
+//     refreshes this slot; stale objects from prior generations fail identity
+//     or canonical-class pointer checks and safely fall back to the generic
+//     dispatch path.
+pyrust_core::gil_local! {
+    static PRISTINE_DEFAULTS: RefCell<PristineJsonDefaults> = RefCell::new(PristineJsonDefaults::default());
+}
+
+/// Return the cached bound `JSONEncoder.default` method for pristine default
+/// encoding, if `json` has been initialized with a pristine `JSONEncoder`.
+#[inline]
+pub(crate) fn pristine_encoder_default_fn() -> Option<Value> {
+    PRISTINE_DEFAULTS.with(|slot| slot.borrow().encoder_default_fn.clone())
+}
+
+fn is_builtin_type(value: &Value, name: &str) -> bool {
+    match value.kind() {
+        ValueKind::PyClass(class) => crate::interpreter::primitive_class_by_name(name)
+            .is_some_and(|builtin| Rc::ptr_eq(class, &builtin)),
+        ValueKind::BuiltinFunction(builtin) => builtin == name,
+        _ => false,
+    }
+}
+
+fn is_default_scan_config(cfg: &scan::ScanConfig) -> bool {
+    cfg.strict
+        && cfg.object_hook.is_none()
+        && cfg.object_pairs_hook.is_none()
+        && is_builtin_type(&cfg.parse_float, "float")
+        && is_builtin_type(&cfg.parse_int, "int")
+}
 
 #[path = "json/args.rs"]
 pub(crate) mod args;
@@ -134,9 +183,20 @@ const SIG_DETECT_ENCODING: Sig = Sig {
 };
 
 /// A global of the `json` module, looked up at call time like the
-/// pure-Python functions do.
+/// pure-Python functions do (preserving full observability of rebindings,
+/// `__dict__` edits, `sys.modules` swaps, and module `__getattr__`).
+#[inline]
 fn json_global(interp: &mut Interpreter, name: &str) -> Result<Value> {
     let module = interp.load_module("json")?;
+    if let ValueKind::PyModule(mod_rc) = module.kind() {
+        let m = mod_rc.borrow();
+        if !m.has_deferred_init()
+            && let Some(val) = m.get_attr_value(name)
+            && !val.is_unset()
+        {
+            return Ok(val);
+        }
+    }
     interp.get_attr(&module, name)
 }
 
@@ -191,8 +251,38 @@ fn custom_encoder(
     support::call_kw(interp, cls, &[], &keywords).map(Some)
 }
 
+/// Pristine-default native lane for `json.dumps(obj)`.
+#[inline]
+fn try_dumps_pristine_default(
+    interp: &mut Interpreter,
+    encoder: &Value,
+    obj: &Value,
+) -> Option<Result<Value>> {
+    if !json_encoder::is_pristine_default_encoder(encoder) {
+        return None;
+    }
+    let default_fn = pristine_encoder_default_fn()?;
+    Some(json_encoder::encode_pristine_default(
+        interp, default_fn, obj,
+    ))
+}
+
 /// `json.dumps(obj, *, skipkeys=False, ..., **kw)`.
 fn dumps_impl(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
+    if let [arg] = call_args
+        && arg.name.is_none()
+        && interp.vm_hooks_flags & FRAME_EVENT_HOOKS_MASK == 0
+    {
+        let encoder = json_global(interp, "_default_encoder")?;
+        if let Some(res) = try_dumps_pristine_default(interp, &encoder, &arg.value) {
+            return res;
+        }
+        return support::call_method(interp, &encoder, "encode", std::slice::from_ref(&arg.value));
+    }
+    dumps_slow(interp, call_args)
+}
+
+fn dumps_slow(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
     let mut b = args::bind(&SIG_DUMPS, call_args)?;
     let obj = b.take_or_none(0);
     let encoder = match custom_encoder(interp, &mut b, 1)? {
@@ -332,8 +422,50 @@ fn is_bytes_or_bytearray(value: &Value) -> bool {
     bytes_prefix(value).is_some()
 }
 
+/// Pristine-default native lane for `json.loads(s)` on an exact `str`.
+#[inline]
+fn try_loads_pristine_default(
+    interp: &mut Interpreter,
+    decoder: &Value,
+    s: &Value,
+) -> Option<Result<Value>> {
+    let cfg = json_decoder::with_pristine_decoder_scan_once(decoder, |scan_once| {
+        PRISTINE_DEFAULTS.with(|slot| {
+            let guard = slot.borrow();
+            let (default_scan_once, default_cfg) = guard.decoder.as_ref()?;
+            scan_once
+                .is_identical_to(default_scan_once)
+                .then(|| Rc::clone(default_cfg))
+        })
+    })?;
+    Some(json_decoder::decode_exact_str_with_cfg(interp, &cfg, s))
+}
+
 /// `json.loads(s, *, cls=None, ..., **kw)`.
 fn loads_impl(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
+    if let [arg] = call_args
+        && arg.name.is_none()
+        && interp.vm_hooks_flags & FRAME_EVENT_HOOKS_MASK == 0
+        && let Some(text) = arg.value.as_str()
+    {
+        if text.starts_with('\u{feff}') {
+            return Err(support::decode_error(
+                interp,
+                "Unexpected UTF-8 BOM (decode using utf-8-sig)",
+                &arg.value,
+                Value::int(0),
+            ));
+        }
+        let decoder = json_global(interp, "_default_decoder")?;
+        if let Some(res) = try_loads_pristine_default(interp, &decoder, &arg.value) {
+            return res;
+        }
+        return support::call_method(interp, &decoder, "decode", std::slice::from_ref(&arg.value));
+    }
+    loads_slow(interp, call_args)
+}
+
+fn loads_slow(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Result<Value> {
     let mut b = args::bind(&SIG_LOADS, call_args)?;
     let mut s = b.take_or_none(0);
     let cls = b.take_or_none(1);
@@ -450,6 +582,26 @@ pub(crate) fn post_load_init(
             ("object_pairs_hook".to_string(), Value::none()),
         ],
     )?;
+    let pristine_decoder =
+        json_decoder::with_pristine_decoder_scan_once(&default_decoder, |scan_once| {
+            if !json_scanner::is_c_scanner(scan_once) {
+                return None;
+            }
+            let cfg = json_scanner::c_scanner_config(scan_once).ok()?;
+            is_default_scan_config(&cfg).then(|| (scan_once.clone(), Rc::new(cfg)))
+        });
+    let pristine_encoder_default_fn = if json_encoder::is_pristine_default_encoder(&default_encoder)
+    {
+        interp.get_attr(&default_encoder, "default").ok()
+    } else {
+        None
+    };
+    PRISTINE_DEFAULTS.with(|slot| {
+        *slot.borrow_mut() = PristineJsonDefaults {
+            decoder: pristine_decoder,
+            encoder_default_fn: pristine_encoder_default_fn,
+        };
+    });
     let mut m = module.borrow_mut();
     for (name, value) in [
         ("scanner", scanner),
