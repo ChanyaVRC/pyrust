@@ -314,7 +314,7 @@ pyrust_module! {
 
     #[py_name = "Path.read_text"]
     fn path_read_text(args) -> Result<Value> {
-        filesystem::path_read_text(args, FN_NAME)
+        filesystem::path_read_text(_interp, args, FN_NAME)
     }
 
     #[py_name = "Path.write_text"]

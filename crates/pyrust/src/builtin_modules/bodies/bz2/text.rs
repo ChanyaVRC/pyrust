@@ -322,14 +322,17 @@ fn optional_str_arg(value: Option<Value>, arg: &str) -> Result<Option<String>> {
     }
 }
 
-/// The encoding `TextIOWrapper` uses for `None` / `"locale"`.
-fn locale_encoding(interp: &mut Interpreter) -> Result<Value> {
-    let sys = interp.load_module("sys")?;
-    let flags = interp.get_attr(&sys, "flags")?;
-    if let Some(utf8) = getattr_opt(interp, &flags, "utf8_mode")?
-        && truthy(interp, &utf8)?
-    {
-        return Ok(Value::string("utf-8"));
+/// The encoding `TextIOWrapper` uses for `None` (`utf-8` in UTF-8 mode, else
+/// `locale.getencoding()`) and `"locale"` (always `locale.getencoding()`).
+fn default_text_encoding(interp: &mut Interpreter, explicit_locale: bool) -> Result<Value> {
+    if !explicit_locale {
+        let sys = interp.load_module("sys")?;
+        let flags = interp.get_attr(&sys, "flags")?;
+        if let Some(utf8) = getattr_opt(interp, &flags, "utf8_mode")?
+            && truthy(interp, &utf8)?
+        {
+            return Ok(Value::string("utf-8"));
+        }
     }
     let locale = interp.load_module("locale")?;
     method(interp, &locale, "getencoding", &[])
@@ -382,7 +385,8 @@ pub(super) fn init(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     }
 
     let encoding = match encoding.as_deref() {
-        None | Some("locale") => locale_encoding(interp)?,
+        None => default_text_encoding(interp, false)?,
+        Some("locale") => default_text_encoding(interp, true)?,
         Some(name) => Value::string(name),
     };
     let codecs = interp.load_module("codecs")?;

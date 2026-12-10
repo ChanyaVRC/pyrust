@@ -460,6 +460,7 @@ fn with_state<R>(f: impl FnOnce(&mut LocaleState) -> R) -> R {
 
 /// The current setting of `category` (`setlocale(category, NULL)` for a
 /// single category).
+#[cfg(not(windows))]
 pub(crate) fn current(category: i64) -> String {
     with_state(|state| state.name(category).to_string())
 }
@@ -632,17 +633,28 @@ fn collate(a: &str, b: &str) -> i64 {
     }
 }
 
-/// `_locale.getencoding()`: the `LC_CTYPE` locale's encoding, UTF-8 when it
-/// names none.
+/// `_locale.getencoding()`: on Windows, the active ANSI code page
+/// (`cp{GetACP()}`), matching CPython 3.12's `_locale_getencoding_impl`;
+/// elsewhere, the `LC_CTYPE` locale's encoding (or `"UTF-8"` when it names
+/// none).
 pub(crate) fn getencoding_str() -> String {
-    let ctype = current(LC_CTYPE);
-    if let Some((_, rest)) = ctype.split_once('.') {
-        let encoding = rest.split('@').next().unwrap_or_default();
-        if !encoding.is_empty() {
-            return encoding.to_string();
-        }
+    #[cfg(windows)]
+    {
+        // CPython 3.12 `Modules/_localemodule.c` (`_locale_getencoding_impl`):
+        // on Windows, `_locale.getencoding()` always returns `cp{GetACP()}`.
+        pyrust_builtins::file::windows_ansi_encoding().unwrap_or_else(|| "utf-8".to_string())
     }
-    if cfg!(windows) { "utf-8" } else { "UTF-8" }.to_string()
+    #[cfg(not(windows))]
+    {
+        let ctype = current(LC_CTYPE);
+        if let Some((_, rest)) = ctype.split_once('.') {
+            let encoding = rest.split('@').next().unwrap_or_default();
+            if !encoding.is_empty() {
+                return encoding.to_string();
+            }
+        }
+        "UTF-8".to_string()
+    }
 }
 
 /// Share `Error` across module generations, name it `locale.Error` and put
@@ -852,5 +864,12 @@ mod tests {
         ] {
             assert_eq!(normalize_static(name), expected, "{name}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_getencoding_matches_win32_getacp() {
+        let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        assert_eq!(super::getencoding_str(), format!("cp{acp}"));
     }
 }

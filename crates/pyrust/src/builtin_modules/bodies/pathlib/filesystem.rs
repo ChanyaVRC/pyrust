@@ -350,7 +350,11 @@ pub(super) fn path_rmdir(args: &[ExpandedCallArg], fn_name: &str) -> Result<Valu
     Ok(Value::none())
 }
 
-pub(super) fn path_read_text(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+pub(super) fn path_read_text(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     let mut encoding: Option<String> = None;
     let mut errors: Option<String> = None;
@@ -381,34 +385,25 @@ pub(super) fn path_read_text(args: &[ExpandedCallArg], fn_name: &str) -> Result<
         }
     }
     let path = get_path(&inst, fn_name)?;
-    let raw =
-        std::fs::read(&path).map_err(|error| PyError::from_crt_io_error(&error, Some(&path)))?;
-    let enc = encoding.as_deref().unwrap_or("utf-8");
-    let errs = errors.as_deref().unwrap_or("strict");
-    let decoded_val = pyrust_builtins::bytes::decode_bytes(&raw, enc, errs)?;
-    if let ValueKind::Str(s) = decoded_val.kind() {
-        // Universal newline translation (matching Path.read_text -> open(mode='r')).
-        let mut out = Vec::with_capacity(s.len());
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                out.push(b'\n');
-                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    2
-                } else {
-                    1
-                };
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        // SAFETY: only ASCII \r/\n are rewritten.
-        let normalized = unsafe { String::from_utf8_unchecked(out) };
-        return Ok(Value::string(normalized));
-    }
-    Ok(decoded_val)
+    // `with self.open(mode='r', encoding=encoding, errors=errors) as f: return f.read()`.
+    let file_obj = crate::builtin_modules::io::open::open(
+        interp,
+        crate::builtin_modules::io::open::OpenArgs {
+            file: Value::string(&path),
+            mode: "r",
+            buffering: -1,
+            encoding: encoding.as_deref(),
+            errors: errors.as_deref(),
+            newline: None,
+            closefd: true,
+            opener: Value::none(),
+        },
+    )?;
+    let content = crate::builtin_modules::bz2::support::method(interp, &file_obj, "read", &[]);
+    let closed = crate::builtin_modules::bz2::support::method(interp, &file_obj, "close", &[]);
+    let content = content?;
+    closed?;
+    Ok(content)
 }
 
 pub(super) fn path_write_text(

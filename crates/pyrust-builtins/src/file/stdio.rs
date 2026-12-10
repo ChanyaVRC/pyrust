@@ -164,6 +164,57 @@ impl StdioState {
     }
 }
 
+/// The active Windows ANSI code page (`cp{GetACP()}`), matching CPython 3.12's
+/// `_locale.getencoding()` and `config_get_locale_encoding()`.  Returns `None`
+/// on non-Windows platforms.
+#[cfg(windows)]
+pub fn windows_ansi_encoding() -> Option<String> {
+    unsafe extern "system" {
+        fn GetACP() -> u32;
+    }
+    // SAFETY: `GetACP` is a thread-safe Win32 query with no preconditions.
+    let acp = unsafe { GetACP() };
+    Some(format!("cp{acp}"))
+}
+
+/// The active Windows ANSI code page (`None` on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn windows_ansi_encoding() -> Option<String> {
+    None
+}
+
+/// The default encoding a standard stream uses when `PYTHONIOENCODING` did not
+/// specify one: UTF-8 in UTF-8 mode, UTF-8 on interactive Windows consoles per
+/// PEP 528 (unless `PYTHONLEGACYWINDOWSSTDIO` is set), and the Windows ANSI
+/// code page (`cp{GetACP()}`, normalized to `utf-8` for `cp65001`) for
+/// redirected/piped Windows streams or legacy Windows stdio.
+pub fn default_stdio_encoding(
+    kind: StdioKind,
+    utf8_mode: bool,
+    legacy_windows_stdio: bool,
+) -> String {
+    if utf8_mode {
+        return "utf-8".to_string();
+    }
+    if cfg!(windows)
+        && (legacy_windows_stdio || !os_io::is_terminal(kind))
+        && let Some(acp) = windows_ansi_encoding()
+    {
+        return if acp == "cp65001" {
+            "utf-8".to_string()
+        } else {
+            acp
+        };
+    }
+    "utf-8".to_string()
+}
+
+/// Whether the standard-stream channel is attached to an interactive terminal
+/// (Windows console / POSIX tty).
+pub fn stdio_is_terminal(kind: StdioKind) -> bool {
+    os_io::is_terminal(kind)
+}
+
 /// Create the text-layer object for `kind` with the startup `config`.
 pub fn make_std_stream(kind: StdioKind, config: &StdioConfig) -> Value {
     Value::builtin_object(STDIO_OPS, Box::new(StdioState::new(kind, config)))

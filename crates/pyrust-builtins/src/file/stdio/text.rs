@@ -13,7 +13,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use pyrust_core::{BuiltinState, PyError, Result, Value, ValueKind};
 
-use super::host::builtin_codec_name;
+use super::host::{builtin_codec_name, is_ascii_compatible_codec};
 use super::{
     StdioHost, StdioKind, StdioState, at_most_one, binary, char_count, char_offset, no_args,
     no_kwargs, one_arg, optional_ssize, os_io, ssize, str_value, type_error, type_name_of,
@@ -42,6 +42,8 @@ pub(super) struct TextState {
     codec: String,
     /// `codec` is UTF-8: text without lone surrogates is written as is.
     utf8: bool,
+    /// `codec` maps ASCII `0x00..=0x7F` 1:1 in both directions.
+    ascii_compat: bool,
     errors: String,
     /// `readnl`: `None` for `newline=None`, otherwise the newline string.
     newline: Option<&'static str>,
@@ -73,6 +75,7 @@ impl TextState {
             encoding: String::new(),
             codec: String::new(),
             utf8: true,
+            ascii_compat: true,
             errors: errors.to_string(),
             newline: DEFAULT_NEWLINE,
             readuniversal: false,
@@ -103,6 +106,7 @@ impl TextState {
         self.encoding = encoding.to_string();
         self.codec = builtin_codec_name(codec).map_or_else(|| codec.to_string(), str::to_string);
         self.utf8 = self.codec == "utf-8";
+        self.ascii_compat = is_ascii_compatible_codec(&self.codec);
     }
 
     /// `set_newline`.
@@ -415,6 +419,7 @@ struct WritePlan {
     kind: StdioKind,
     codec: String,
     utf8: bool,
+    ascii_compat: bool,
     errors: String,
     newline: Option<&'static str>,
     write_through: bool,
@@ -430,6 +435,7 @@ fn write_plan(state: &BuiltinState) -> Result<WritePlan> {
             kind: s.kind,
             codec: s.text.codec.clone(),
             utf8: s.text.utf8,
+            ascii_compat: s.text.ascii_compat,
             errors: s.text.errors.clone(),
             newline: s.text.write_newline(),
             write_through: s.text.write_through,
@@ -460,7 +466,9 @@ fn encode_piece(piece: &str, plan: &WritePlan, host: &mut dyn StdioHost) -> Resu
         }
         _ => piece,
     };
-    if plan.utf8 && !pyrust_core::str_has_surrogates(text) {
+    if (plan.utf8 && !pyrust_core::str_has_surrogates(text))
+        || (plan.ascii_compat && text.is_ascii())
+    {
         return Ok(text.as_bytes().to_vec());
     }
     host.encode(text, stream_codec(&plan.codec), &plan.errors)
@@ -539,6 +547,7 @@ pub(super) fn flush(state: &BuiltinState) -> Result<()> {
 struct ReadPlan {
     codec: String,
     utf8: bool,
+    ascii_compat: bool,
     errors: String,
 }
 
@@ -548,13 +557,14 @@ fn read_plan(state: &BuiltinState) -> Result<ReadPlan> {
         Ok(ReadPlan {
             codec: s.text.codec.clone(),
             utf8: s.text.utf8,
+            ascii_compat: s.text.ascii_compat,
             errors: s.text.errors.clone(),
         })
     })
 }
 
 fn decode(raw: &[u8], plan: &ReadPlan, host: &mut dyn StdioHost) -> Result<String> {
-    if plan.utf8
+    if (plan.utf8 || (plan.ascii_compat && raw.is_ascii()))
         && let Ok(text) = std::str::from_utf8(raw)
     {
         return Ok(text.to_string());
