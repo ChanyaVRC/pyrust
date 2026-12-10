@@ -12,14 +12,16 @@ use super::compiler::Program;
 use super::template::{self, Filter};
 use super::vm::{Bytes, Exec, Machine, Utf8};
 use crate::builtin_modules::bz2::support::call;
-use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
+use crate::builtin_modules::macros::native_state::{
+    SLOT_NAME, set_native_state, try_with_native_state,
+};
 use crate::builtin_modules::threading::args::{parse_optional, receiver};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{FromValue, PyBytesLike, PyIndex};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, ProviderIterator, builtin_data_backing, value_type_name_str,
 };
-use crate::value::{PyDict, PyInstance, PyKey, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyInstance, PyKey, Value, ValueKind};
 
 /// What a compiled pattern can be matched against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +47,10 @@ pub(crate) struct PatternData {
     pool: RefCell<Vec<Machine>>,
     /// Compiled replacement templates (`re._compile_template`'s cache).
     pub(super) templates: RefCell<Vec<(template::TemplateKey, Rc<template::Template>)>>,
+    /// The `re.Match` class from the module generation that compiled this pattern.
+    match_class: Option<Rc<RefCell<PyClass>>>,
+    /// The `_sre.SRE_Scanner` class from the same module generation.
+    scanner_class: Option<Rc<RefCell<PyClass>>>,
 }
 
 impl PatternData {
@@ -72,6 +78,24 @@ impl PatternData {
             kind,
             pool: RefCell::new(Vec::new()),
             templates: RefCell::new(Vec::new()),
+            match_class: None,
+            scanner_class: None,
+        }
+    }
+
+    #[inline]
+    fn match_class(&self) -> Result<Rc<RefCell<PyClass>>> {
+        match &self.match_class {
+            Some(class) => Ok(Rc::clone(class)),
+            None => Ok(Rc::clone(&api::state()?.match_class)),
+        }
+    }
+
+    #[inline]
+    fn scanner_class(&self) -> Result<Rc<RefCell<PyClass>>> {
+        match &self.scanner_class {
+            Some(class) => Ok(Rc::clone(class)),
+            None => Ok(Rc::clone(&api::state()?.scanner_class)),
         }
     }
 }
@@ -88,11 +112,18 @@ fn descriptor_error(method: &str, tp_name: &str, value: &Value) -> PyError {
 }
 
 /// The state of a `re.Pattern` instance.
+#[inline]
 pub(super) fn pattern_data(value: &Value) -> Option<Rc<PatternData>> {
-    if !matches!(value.kind(), ValueKind::PyInstance(_)) {
+    let ValueKind::PyInstance(inst_rc) = value.kind() else {
         return None;
-    }
-    with_native_state::<Rc<PatternData>, _>(value, PATTERN_TP_NAME, |data| Ok(Rc::clone(data))).ok()
+    };
+    let inst = inst_rc.borrow();
+    let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
+        return None;
+    };
+    let borrow = state.try_borrow().ok()?;
+    borrow.downcast_ref::<Rc<PatternData>>().map(Rc::clone)
 }
 
 fn pattern_self(value: &Value, method: &str) -> Result<Rc<PatternData>> {
@@ -100,8 +131,10 @@ fn pattern_self(value: &Value, method: &str) -> Result<Rc<PatternData>> {
 }
 
 /// Wrap compiled pattern state in a new `re.Pattern` instance.
-pub(crate) fn new_pattern(data: PatternData) -> Result<Value> {
+pub(crate) fn new_pattern(mut data: PatternData) -> Result<Value> {
     let state = api::state()?;
+    data.match_class = Some(Rc::clone(&state.match_class));
+    data.scanner_class = Some(Rc::clone(&state.scanner_class));
     let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(&state.pattern_class),
         attrs: pyrust_core::InstanceAttrs::new(),
@@ -114,19 +147,24 @@ pub(crate) fn new_pattern(data: PatternData) -> Result<Value> {
 // Subjects
 // ---------------------------------------------------------------------------
 
+/// Sentinel `endpos` value meaning "clamped to the full subject character
+/// length", so non-ASCII matches avoid an eager `str_codepoint_len()` scan
+/// unless `Match.endpos` is actually read.
+const ENDPOS_FULL: usize = usize::MAX;
+
 /// A string being matched (`state_init` / `getstring`).
+#[derive(Clone)]
 pub(super) struct Subject {
     /// The object passed by the caller (`Match.string`).
     pub(super) original: Value,
-    /// The exact `str` or `bytes` value holding the characters.
-    data: Value,
+    /// Backing exact `str` or `bytes` when `original` is a `str` subclass or
+    /// non-`bytes` bytes-like object (`None` when `original` is exact).
+    backing: Option<Value>,
     pub(super) is_bytes: bool,
     /// A non-ASCII `str`: positions are UTF-8 byte offsets.
     pub(super) wide: bool,
-    /// The length in characters.
-    pub(super) chars: usize,
-    /// `original` is an exact `str` / `bytes` object.
-    exact: bool,
+    /// Length in UTF-8 bytes (or raw bytes for `bytes` subjects).
+    byte_len: usize,
 }
 
 impl Subject {
@@ -135,23 +173,54 @@ impl Subject {
         pat: &PatternData,
         string: &Value,
     ) -> Result<Subject> {
-        let (data, is_bytes, exact) = if string.is_str() {
-            (string.clone(), false, true)
-        } else if matches!(string.kind(), ValueKind::Bytes(_)) {
-            (string.clone(), true, true)
-        } else if let Some(backing) = builtin_data_backing(string).filter(Value::is_str) {
-            (backing, false, false)
-        } else {
-            match PyBytesLike::try_from_value_with_interp(interp, string, "", "") {
-                Ok(buffer) => (Value::bytes(buffer.into_vec()), true, false),
-                Err(_) => {
-                    return Err(type_error(format!(
-                        "expected string or bytes-like object, got '{}'",
-                        value_type_name_str(string)
-                    )));
+        match string.kind() {
+            ValueKind::Str(text) => {
+                if pat.kind == PatternKind::Bytes {
+                    return Err(type_error(
+                        "cannot use a bytes pattern on a string-like object",
+                    ));
                 }
+                let wide = !string.str_is_ascii();
+                let byte_len = text.len();
+                return Ok(Subject {
+                    original: string.clone(),
+                    backing: None,
+                    is_bytes: false,
+                    wide,
+                    byte_len,
+                });
             }
-        };
+            ValueKind::Bytes(bytes) => {
+                if pat.kind == PatternKind::Str {
+                    return Err(type_error(
+                        "cannot use a string pattern on a bytes-like object",
+                    ));
+                }
+                let byte_len = bytes.len();
+                return Ok(Subject {
+                    original: string.clone(),
+                    backing: None,
+                    is_bytes: true,
+                    wide: false,
+                    byte_len,
+                });
+            }
+            _ => {}
+        }
+        let (data, is_bytes) =
+            if let Some(backing) = builtin_data_backing(string).filter(Value::is_str) {
+                (backing, false)
+            } else {
+                match PyBytesLike::try_from_value_with_interp(interp, string, "", "") {
+                    Ok(buffer) => (Value::bytes(buffer.into_vec()), true),
+                    Err(_) => {
+                        return Err(type_error(format!(
+                            "expected string or bytes-like object, got '{}'",
+                            value_type_name_str(string)
+                        )));
+                    }
+                }
+            };
         if is_bytes && pat.kind == PatternKind::Str {
             return Err(type_error(
                 "cannot use a string pattern on a bytes-like object",
@@ -162,58 +231,86 @@ impl Subject {
                 "cannot use a bytes pattern on a string-like object",
             ));
         }
-        let (wide, chars) = if is_bytes {
+        let (wide, byte_len) = if is_bytes {
             let len = match data.kind() {
                 ValueKind::Bytes(bytes) => bytes.len(),
                 _ => 0,
             };
             (false, len)
         } else {
-            (!data.str_is_ascii(), data.str_codepoint_len())
+            let len = match data.kind() {
+                ValueKind::Str(text) => text.len(),
+                _ => 0,
+            };
+            (!data.str_is_ascii(), len)
         };
         Ok(Subject {
             original: string.clone(),
-            data,
+            backing: Some(data),
             is_bytes,
             wide,
-            chars,
-            exact,
+            byte_len,
         })
     }
 
+    #[inline]
+    fn data(&self) -> &Value {
+        self.backing.as_ref().unwrap_or(&self.original)
+    }
+
+    #[inline]
+    fn exact(&self) -> bool {
+        self.backing.is_none()
+    }
+
+    /// Length of the subject in characters (computed lazily for non-ASCII `str`).
+    #[inline]
+    fn char_len(&self) -> usize {
+        if !self.wide {
+            self.byte_len
+        } else {
+            self.data().str_codepoint_len()
+        }
+    }
+
     /// The UTF-8 text or the bytes of the subject.
+    #[inline]
     pub(super) fn units(&self) -> &[u8] {
-        match self.data.kind() {
+        match self.data().kind() {
             ValueKind::Bytes(bytes) => bytes.as_slice(),
             ValueKind::Str(text) => text.as_bytes(),
             _ => &[],
         }
     }
 
-    /// The unit offset of character index `index` (`index <= chars`).
-    fn unit_of(&self, index: usize) -> usize {
+    /// The unit offset of character index `index` (`index <= char_len`).
+    fn unit_of(&self, index: usize, char_len: usize) -> usize {
         if !self.wide || index == 0 {
             index
-        } else if index >= self.chars {
-            self.units().len()
+        } else if index >= char_len {
+            self.byte_len
         } else {
-            self.data.str_codepoint_byte_offset(index)
+            self.data().str_codepoint_byte_offset(index)
         }
     }
 
     /// `getslice`: the characters between two unit offsets.
+    #[inline]
     pub(super) fn slice(&self, from: usize, to: usize) -> Value {
-        let units = self.units();
-        if self.exact && from == 0 && to == units.len() {
-            return self.original.clone();
-        }
-        if self.is_bytes {
-            Value::bytes(units[from..to].to_vec())
-        } else {
-            match self.data.as_str() {
-                Some(text) => Value::string(&text[from..to]),
-                None => Value::string(""),
+        match self.data().kind() {
+            ValueKind::Str(text) => {
+                if self.exact() && from == 0 && to == text.len() {
+                    return self.original.clone();
+                }
+                Value::string(&text[from..to])
             }
+            ValueKind::Bytes(bytes) => {
+                if self.exact() && from == 0 && to == bytes.len() {
+                    return self.original.clone();
+                }
+                Value::bytes(bytes[from..to].to_vec())
+            }
+            _ => Value::string(""),
         }
     }
 
@@ -223,7 +320,7 @@ impl Subject {
 
     /// The text between two unit offsets of a `str` subject.
     pub(super) fn str_slice(&self, from: usize, to: usize) -> &str {
-        match self.data.as_str() {
+        match self.data().as_str() {
             Some(text) => &text[from..to],
             None => "",
         }
@@ -239,15 +336,181 @@ impl Subject {
     }
 }
 
-/// Number of characters in a run of UTF-8 units.
-fn count_chars(units: &[u8]) -> usize {
-    units.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+/// Number of codepoints in a UTF-8/CESU-8 string slice.
+#[inline]
+fn count_str_chars(text: &str) -> usize {
+    if text.len() < 16 {
+        text.as_bytes()
+            .iter()
+            .filter(|&&b| b & 0xC0 != 0x80)
+            .count()
+    } else {
+        pyrust_core::str_codepoint_count(text)
+    }
+}
+
+/// Resolve `(pos, endpos)` character bounds into `(pos_chars, endpos_stored,
+/// start_unit, end_unit)` without eagerly scanning non-ASCII strings when
+/// `pos <= 0` and `endpos >= byte_len` (or `endpos <= 0`).
+#[inline]
+fn resolve_bounds(subj: &Subject, pos: isize, endpos: isize) -> (usize, usize, usize, usize) {
+    if !subj.wide {
+        let length = subj.byte_len as isize;
+        let pos = pos.clamp(0, length) as usize;
+        let endpos = endpos.clamp(0, length) as usize;
+        return (pos, endpos, pos, endpos);
+    }
+    if pos <= 0 {
+        if endpos >= subj.byte_len as isize {
+            return (0, ENDPOS_FULL, 0, subj.byte_len);
+        }
+        if endpos <= 0 {
+            return (0, 0, 0, 0);
+        }
+    }
+    let char_len = subj.char_len();
+    let length = char_len as isize;
+    let pos = pos.clamp(0, length) as usize;
+    let endpos = endpos.clamp(0, length) as usize;
+    let start = subj.unit_of(pos, char_len);
+    let end = subj.unit_of(endpos, char_len);
+    (pos, endpos, start, end)
+}
+
+/// Return a `Machine` to `pat.pool` if there is room.
+#[inline]
+fn return_machine(pat: &PatternData, machine: Machine) {
+    if let Ok(mut pool) = pat.pool.try_borrow_mut()
+        && pool.len() < 4
+    {
+        pool.push(machine);
+    }
+}
+
+/// Borrow a `Machine` from `pat.pool` (or allocate one) for a single match call.
+struct PooledMachine<'a> {
+    pat: &'a PatternData,
+    machine: Option<Machine>,
+}
+
+impl<'a> PooledMachine<'a> {
+    #[inline]
+    fn acquire(pat: &'a PatternData) -> Self {
+        let machine = pat
+            .pool
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_else(|| Machine::new(&pat.prog));
+        PooledMachine {
+            pat,
+            machine: Some(machine),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut Machine {
+        self.machine.as_mut().expect("re: matcher state present")
+    }
+
+    #[inline]
+    fn get(&self) -> &Machine {
+        self.machine.as_ref().expect("re: matcher state present")
+    }
+}
+
+impl Drop for PooledMachine<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(machine) = self.machine.take() {
+            return_machine(self.pat, machine);
+        }
+    }
+}
+
+/// Build `(regs, uregs)` for a match `found` and update `anchor` on wide subjects.
+fn build_match_regs(
+    subj: &Subject,
+    machine: &Machine,
+    groups: usize,
+    found: (usize, usize),
+    anchor: &mut (usize, usize),
+) -> Result<(Regs, URegs)> {
+    let mut regs: Regs = SmallVec::with_capacity(groups + 1);
+    if !subj.wide {
+        regs.push((found.0 as isize, found.1 as isize));
+        for index in 1..=groups {
+            match machine.marks(index - 1) {
+                Some((from, to)) => {
+                    if from > to {
+                        return Err(PyError::named(
+                            "SystemError",
+                            "The span of capturing group is wrong, please report a bug for the re module."
+                                .to_string(),
+                        ));
+                    }
+                    regs.push((from as isize, to as isize));
+                }
+                None => regs.push((-1, -1)),
+            }
+        }
+        return Ok((regs, SmallVec::new()));
+    }
+    let text = subj.data().as_str().unwrap_or("");
+    let char_of = |anchor: (usize, usize), unit: usize| -> usize {
+        let (anchor_unit, anchor_char) = anchor;
+        if unit >= anchor_unit {
+            anchor_char + count_str_chars(&text[anchor_unit..unit.min(text.len())])
+        } else {
+            anchor_char - count_str_chars(&text[unit..anchor_unit])
+        }
+    };
+    let c0 = char_of(*anchor, found.0);
+    *anchor = (found.0, c0);
+    let c1 = char_of(*anchor, found.1);
+    let mut uregs: URegs = SmallVec::with_capacity(groups + 1);
+    regs.push((c0 as isize, c1 as isize));
+    uregs.push(found);
+    for index in 1..=groups {
+        match machine.marks(index - 1) {
+            Some((from, to)) => {
+                if from > to {
+                    return Err(PyError::named(
+                        "SystemError",
+                        "The span of capturing group is wrong, please report a bug for the re module."
+                            .to_string(),
+                    ));
+                }
+                let cf = char_of(*anchor, from);
+                let ct = char_of((from, cf), to);
+                regs.push((cf as isize, ct as isize));
+                uregs.push((from, to));
+            }
+            None => {
+                regs.push((-1, -1));
+                uregs.push((0, 0));
+            }
+        }
+    }
+    *anchor = (found.1, c1);
+    Ok((regs, uregs))
+}
+
+/// Wrap `MatchData` in a new `re.Match` instance using the pattern's cached class.
+#[inline]
+fn wrap_match(match_class: Rc<RefCell<PyClass>>, data: MatchData) -> Result<Value> {
+    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+        class: match_class,
+        attrs: pyrust_core::InstanceAttrs::new(),
+    })));
+    set_native_state(&instance, data)?;
+    Ok(instance)
 }
 
 /// A matcher state over one subject (`SRE_STATE`).
 pub(super) struct Scan {
     pub(super) pat: Rc<PatternData>,
-    pub(super) subj: Rc<Subject>,
+    pub(super) subj: Subject,
     machine: Option<Machine>,
     /// `state->start` as a unit offset; `None` once a scanner is exhausted.
     start: Option<usize>,
@@ -255,6 +518,7 @@ pub(super) struct Scan {
     end: usize,
     must_advance: bool,
     /// `pos` / `endpos` in characters, as `Match.pos` / `Match.endpos` report.
+    /// `ENDPOS_FULL` defers computing `subj.char_len()` for non-ASCII strings.
     pub(super) pos: usize,
     pub(super) endpos: usize,
     /// A known (unit offset, character index) pair.
@@ -263,22 +527,15 @@ pub(super) struct Scan {
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        if let Some(machine) = self.machine.take()
-            && let Ok(mut pool) = self.pat.pool.try_borrow_mut()
-            && pool.len() < 4
-        {
-            pool.push(machine);
+        if let Some(machine) = self.machine.take() {
+            return_machine(&self.pat, machine);
         }
     }
 }
 
 impl Scan {
-    pub(super) fn new(pat: Rc<PatternData>, subj: Rc<Subject>, pos: isize, endpos: isize) -> Scan {
-        let length = subj.chars as isize;
-        let pos = pos.clamp(0, length) as usize;
-        let endpos = endpos.clamp(0, length) as usize;
-        let start = subj.unit_of(pos);
-        let end = subj.unit_of(endpos);
+    pub(super) fn new(pat: Rc<PatternData>, subj: Subject, pos: isize, endpos: isize) -> Scan {
+        let (pos, endpos, start, end) = resolve_bounds(&subj, pos, endpos);
         let machine = pat
             .pool
             .try_borrow_mut()
@@ -370,26 +627,6 @@ impl Scan {
         }
     }
 
-    /// The character index of a unit offset.
-    fn char_of(&self, unit: usize) -> usize {
-        if !self.subj.wide {
-            return unit;
-        }
-        let (anchor_unit, anchor_char) = self.anchor;
-        let units = self.subj.units();
-        if unit >= anchor_unit {
-            anchor_char + count_chars(&units[anchor_unit..unit.min(units.len())])
-        } else {
-            anchor_char - count_chars(&units[unit..anchor_unit])
-        }
-    }
-
-    fn move_anchor(&mut self, unit: usize) {
-        if self.subj.wide {
-            self.anchor = (unit, self.char_of(unit));
-        }
-    }
-
     /// The unit span of group `index` (1-based) of the last match.
     fn group_units(&self, index: usize) -> Option<(usize, usize)> {
         self.machine().marks(index - 1)
@@ -406,60 +643,28 @@ impl Scan {
 
     /// `pattern_new_match`: a `re.Match` for the match `found`.
     pub(super) fn new_match(&mut self, pattern: &Value, found: (usize, usize)) -> Result<Value> {
-        let groups = self.pat.groups;
-        self.move_anchor(found.0);
-        let wide = self.subj.wide;
-        let mut regs: Regs = SmallVec::with_capacity(groups + 1);
-        let mut uregs: Vec<(usize, usize)> = Vec::with_capacity(if wide { groups + 1 } else { 0 });
-        regs.push((
-            self.char_of(found.0) as isize,
-            self.char_of(found.1) as isize,
-        ));
-        if wide {
-            uregs.push(found);
-        }
-        for index in 1..=groups {
-            match self.group_units(index) {
-                Some((from, to)) => {
-                    if from > to {
-                        return Err(PyError::named(
-                            "SystemError",
-                            "The span of capturing group is wrong, please report a bug for the re module."
-                                .to_string(),
-                        ));
-                    }
-                    regs.push((self.char_of(from) as isize, self.char_of(to) as isize));
-                    if wide {
-                        uregs.push((from, to));
-                    }
-                }
-                None => {
-                    regs.push((-1, -1));
-                    if wide {
-                        uregs.push((0, 0));
-                    }
-                }
-            }
-        }
-        self.move_anchor(found.1);
+        let machine = self.machine.as_ref().expect("re: matcher state present");
+        let (regs, uregs) = build_match_regs(
+            &self.subj,
+            machine,
+            self.pat.groups,
+            found,
+            &mut self.anchor,
+        )?;
+        let lastindex = machine.lastindex;
+        let match_class = self.pat.match_class()?;
         let data = MatchData {
             pattern: pattern.clone(),
             pat: Rc::clone(&self.pat),
-            subj: Rc::clone(&self.subj),
+            subj: self.subj.clone(),
             pos: self.pos,
             endpos: self.endpos,
             regs,
-            uregs: wide.then_some(uregs),
-            lastindex: self.machine().lastindex,
+            uregs,
+            lastindex,
             regs_value: RefCell::new(None),
         };
-        let state = api::state()?;
-        let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-            class: Rc::clone(&state.match_class),
-            attrs: pyrust_core::InstanceAttrs::new(),
-        })));
-        set_native_state(&instance, Rc::new(data))?;
-        Ok(instance)
+        wrap_match(match_class, data)
     }
 }
 
@@ -536,25 +741,44 @@ fn required(slot: &Option<Value>) -> Value {
     slot.clone().unwrap_or_else(Value::none)
 }
 
+/// Parse `(string, pos=0, endpos=sys.maxsize)` with fast paths for common
+/// positional call shapes and exact `parse_args` fallback for kwargs / errors.
+fn parse_scan_args(
+    interp: &mut Interpreter,
+    pat: &PatternData,
+    fname: &str,
+    rest: &[ExpandedCallArg],
+) -> Result<(Subject, isize, isize)> {
+    match rest {
+        [s] if s.name.is_none() => Ok((Subject::new(interp, pat, &s.value)?, 0, isize::MAX)),
+        [s, p] if s.name.is_none() && p.name.is_none() => {
+            let pos = ssize(interp, &p.value)?;
+            Ok((Subject::new(interp, pat, &s.value)?, pos, isize::MAX))
+        }
+        [s, p, e] if s.name.is_none() && p.name.is_none() && e.name.is_none() => {
+            let pos = ssize(interp, &p.value)?;
+            let endpos = ssize(interp, &e.value)?;
+            Ok((Subject::new(interp, pat, &s.value)?, pos, endpos))
+        }
+        _ => {
+            let slots = parse_args(fname, &["string", "pos", "endpos"], 1, rest)?;
+            let pos = opt_ssize(interp, &slots[1], 0)?;
+            let endpos = opt_ssize(interp, &slots[2], isize::MAX)?;
+            let subj = Subject::new(interp, pat, &required(&slots[0]))?;
+            Ok((subj, pos, endpos))
+        }
+    }
+}
+
 /// `(string, pos=0, endpos=sys.maxsize)` bound into a matcher state.
 fn scan_args(
     interp: &mut Interpreter,
-    pat: &Rc<PatternData>,
+    pat: Rc<PatternData>,
     fname: &str,
     rest: &[ExpandedCallArg],
 ) -> Result<Scan> {
-    // The common call shape: one positional string.
-    if let [only] = rest
-        && only.name.is_none()
-    {
-        let subj = Subject::new(interp, pat, &only.value)?;
-        return Ok(Scan::new(Rc::clone(pat), Rc::new(subj), 0, isize::MAX));
-    }
-    let slots = parse_args(fname, &["string", "pos", "endpos"], 1, rest)?;
-    let pos = opt_ssize(interp, &slots[1], 0)?;
-    let endpos = opt_ssize(interp, &slots[2], isize::MAX)?;
-    let subj = Subject::new(interp, pat, &required(&slots[0]))?;
-    Ok(Scan::new(Rc::clone(pat), Rc::new(subj), pos, endpos))
+    let (subj, pos, endpos) = parse_scan_args(interp, &pat, fname, rest)?;
+    Ok(Scan::new(pat, subj, pos, endpos))
 }
 
 // ---------------------------------------------------------------------------
@@ -581,37 +805,117 @@ pub(super) fn pattern_match(
     };
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, name)?;
-    let mut scan = scan_args(interp, &pat, name, rest)?;
-    match_once(&mut scan, this, mode)
+    let (subj, pos, endpos) = parse_scan_args(interp, &pat, name, rest)?;
+    match_once(pat, this, subj, pos, endpos, mode)
 }
 
-/// One match attempt of `mode` on a fresh matcher state.
-pub(super) fn match_once(scan: &mut Scan, pattern: &Value, mode: MatchMode) -> Result<Value> {
-    let Some(start) = scan.start else {
-        return Ok(Value::none());
+/// One match attempt of `mode` without allocating `Scan` or cloning `pat` / `subj`.
+pub(super) fn match_once(
+    pat: Rc<PatternData>,
+    pattern: &Value,
+    subj: Subject,
+    pos: isize,
+    endpos: isize,
+    mode: MatchMode,
+) -> Result<Value> {
+    let (pos, endpos, start, end) = resolve_bounds(&subj, pos, endpos);
+    let (regs, uregs, lastindex) = {
+        let mut pooled = PooledMachine::acquire(&pat);
+        let prog = &pat.prog;
+        let units = subj.units();
+        let found = {
+            let machine = pooled.get_mut();
+            match (mode, subj.wide) {
+                (MatchMode::Search, false) => Exec {
+                    prog,
+                    text: Bytes(units),
+                    end,
+                }
+                .search(machine, start, false),
+                (MatchMode::Search, true) => Exec {
+                    prog,
+                    text: Utf8(units),
+                    end,
+                }
+                .search(machine, start, false),
+                (MatchMode::Match, false) => Exec {
+                    prog,
+                    text: Bytes(units),
+                    end,
+                }
+                .run(machine, start, false, false)
+                .map(|stop| (start, stop)),
+                (MatchMode::Match, true) => Exec {
+                    prog,
+                    text: Utf8(units),
+                    end,
+                }
+                .run(machine, start, false, false)
+                .map(|stop| (start, stop)),
+                (MatchMode::FullMatch, false) => Exec {
+                    prog,
+                    text: Bytes(units),
+                    end,
+                }
+                .run(machine, start, true, false)
+                .map(|stop| (start, stop)),
+                (MatchMode::FullMatch, true) => Exec {
+                    prog,
+                    text: Utf8(units),
+                    end,
+                }
+                .run(machine, start, true, false)
+                .map(|stop| (start, stop)),
+            }
+        };
+        let Some(found) = found else {
+            return Ok(Value::none());
+        };
+        let machine = pooled.get();
+        let mut anchor = (start, pos);
+        let (regs, uregs) = build_match_regs(&subj, machine, pat.groups, found, &mut anchor)?;
+        (regs, uregs, machine.lastindex)
     };
-    let found = match mode {
-        MatchMode::Match => scan.run_match(start, false),
-        MatchMode::FullMatch => scan.run_match(start, true),
-        MatchMode::Search => scan.run_search(start),
+    let match_class = pat.match_class()?;
+    let data = MatchData {
+        pattern: pattern.clone(),
+        pat,
+        subj,
+        pos,
+        endpos,
+        regs,
+        uregs,
+        lastindex,
+        regs_value: RefCell::new(None),
     };
-    match found {
-        Some(found) => scan.new_match(pattern, found),
-        None => Ok(Value::none()),
-    }
+    wrap_match(match_class, data)
 }
 
 /// `Pattern.findall(string, pos=0, endpos=sys.maxsize)`.
 pub(super) fn pattern_findall(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, "findall")?;
-    let mut scan = scan_args(interp, &pat, "findall", rest)?;
-    let groups = pat.groups;
+    let scan = scan_args(interp, pat, "findall", rest)?;
+    findall_scan(scan)
+}
+
+pub(super) fn findall_impl(pat: Rc<PatternData>, subj: Subject) -> Result<Value> {
+    findall_scan(Scan::new(pat, subj, 0, isize::MAX))
+}
+
+fn findall_scan(mut scan: Scan) -> Result<Value> {
+    let groups = scan.pat.groups;
     let mut items = Vec::new();
     while let Some((from, to)) = scan.step(true) {
         let item = match groups {
             0 => scan.subj.slice(from, to),
             1 => scan.group_slice(1, true),
+            2 => Value::tuple_pair(scan.group_slice(1, true), scan.group_slice(2, true)),
+            3 => Value::tuple_triple(
+                scan.group_slice(1, true),
+                scan.group_slice(2, true),
+                scan.group_slice(3, true),
+            ),
             _ => Value::tuple((1..=groups).map(|i| scan.group_slice(i, true)).collect()),
         };
         items.push(item);
@@ -623,18 +927,24 @@ pub(super) fn pattern_findall(interp: &mut Interpreter, args: &[ExpandedCallArg]
 pub(super) fn pattern_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, "split")?;
-    let slots = parse_args("split", &["string", "maxsplit"], 1, rest)?;
-    let maxsplit = opt_ssize(interp, &slots[1], 0)?;
-    let subj = Rc::new(Subject::new(interp, &pat, &required(&slots[0]))?);
-    split_impl(&pat, subj, maxsplit)
+    let (subj, maxsplit) = match rest {
+        [s] if s.name.is_none() => (Subject::new(interp, &pat, &s.value)?, 0),
+        [s, m] if s.name.is_none() && m.name.is_none() => {
+            let maxsplit = ssize(interp, &m.value)?;
+            (Subject::new(interp, &pat, &s.value)?, maxsplit)
+        }
+        _ => {
+            let slots = parse_args("split", &["string", "maxsplit"], 1, rest)?;
+            let maxsplit = opt_ssize(interp, &slots[1], 0)?;
+            (Subject::new(interp, &pat, &required(&slots[0]))?, maxsplit)
+        }
+    };
+    split_impl(pat, subj, maxsplit)
 }
 
-pub(super) fn split_impl(
-    pat: &Rc<PatternData>,
-    subj: Rc<Subject>,
-    maxsplit: isize,
-) -> Result<Value> {
-    let mut scan = Scan::new(Rc::clone(pat), subj, 0, isize::MAX);
+pub(super) fn split_impl(pat: Rc<PatternData>, subj: Subject, maxsplit: isize) -> Result<Value> {
+    let groups = pat.groups;
+    let mut scan = Scan::new(pat, subj, 0, isize::MAX);
     let mut items = Vec::new();
     let mut n: isize = 0;
     let mut last = scan.start.unwrap_or(0);
@@ -644,7 +954,7 @@ pub(super) fn split_impl(
         };
         // The segment before this match, then the groups (if any).
         items.push(scan.subj.slice(last, from));
-        for index in 1..=pat.groups {
+        for index in 1..=groups {
             items.push(scan.group_slice(index, false));
         }
         n += 1;
@@ -664,33 +974,47 @@ pub(super) fn pattern_sub(
     let name = if subn { "subn" } else { "sub" };
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, name)?;
-    let slots = parse_args(name, &["repl", "string", "count"], 2, rest)?;
-    let count = opt_ssize(interp, &slots[2], 0)?;
-    sub_impl(
-        interp,
-        this,
-        &pat,
-        &required(&slots[0]),
-        &required(&slots[1]),
-        count,
-        subn,
-    )
+    match rest {
+        [repl, string] if repl.name.is_none() && string.name.is_none() => {
+            sub_impl(interp, this, pat, &repl.value, &string.value, 0, subn)
+        }
+        [repl, string, count]
+            if repl.name.is_none() && string.name.is_none() && count.name.is_none() =>
+        {
+            let count = ssize(interp, &count.value)?;
+            sub_impl(interp, this, pat, &repl.value, &string.value, count, subn)
+        }
+        _ => {
+            let slots = parse_args(name, &["repl", "string", "count"], 2, rest)?;
+            let count = opt_ssize(interp, &slots[2], 0)?;
+            sub_impl(
+                interp,
+                this,
+                pat,
+                &required(&slots[0]),
+                &required(&slots[1]),
+                count,
+                subn,
+            )
+        }
+    }
 }
 
 /// `pattern_subx`.
 pub(super) fn sub_impl(
     interp: &mut Interpreter,
     pattern: &Value,
-    pat: &Rc<PatternData>,
+    pat: Rc<PatternData>,
     repl: &Value,
     string: &Value,
     count: isize,
     subn: bool,
 ) -> Result<Value> {
-    let filter = template::filter_for(interp, pattern, pat, repl)?;
-    let subj = Rc::new(Subject::new(interp, pat, string)?);
-    let mut scan = Scan::new(Rc::clone(pat), Rc::clone(&subj), 0, isize::MAX);
-    let mut out = template::Joiner::new(subj.is_bytes, subj.units().len());
+    let filter = template::filter_for(interp, pattern, &pat, repl)?;
+    let subj = Subject::new(interp, &pat, string)?;
+    let exact = subj.exact();
+    let mut out = template::Joiner::new(subj.is_bytes, subj.byte_len);
+    let mut scan = Scan::new(pat, subj, 0, isize::MAX);
     let mut n: isize = 0;
     let mut i = scan.start.unwrap_or(0);
     while count == 0 || n < count {
@@ -699,13 +1023,13 @@ pub(super) fn sub_impl(
         };
         if i < from {
             // The segment before this match.
-            out.slice(&subj, i, from);
+            out.slice(&scan.subj, i, from);
         }
         match &filter {
             Filter::Literal(literal) => out.value(interp, literal)?,
             Filter::Template(compiled) => {
                 let found = (from, to);
-                template::expand_into(interp, compiled, &subj, &mut out, |index| {
+                template::expand_into(interp, compiled, &scan.subj, &mut out, |index| {
                     if index == 0 {
                         Some(found)
                     } else {
@@ -722,18 +1046,18 @@ pub(super) fn sub_impl(
         i = to;
         n += 1;
     }
-    let result = if n == 0 && subj.exact {
+    let result = if n == 0 && exact {
         // Nothing replaced: the lone slice is the string itself.
         string.clone()
     } else {
         // The segment following the last match.
         if i < scan.end {
-            out.slice(&subj, i, scan.end);
+            out.slice(&scan.subj, i, scan.end);
         }
         out.finish()?
     };
     if subn {
-        return Ok(Value::tuple(vec![result, Value::int(n as i64)]));
+        return Ok(Value::tuple_pair(result, Value::int(n as i64)));
     }
     Ok(result)
 }
@@ -748,35 +1072,49 @@ struct ScannerData {
 pub(super) fn pattern_scanner(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, "scanner")?;
-    let scan = scan_args(interp, &pat, "scanner", rest)?;
+    let scan = scan_args(interp, pat, "scanner", rest)?;
     new_scanner(this, scan)
 }
 
 fn new_scanner(pattern: &Value, scan: Scan) -> Result<Value> {
-    let state = api::state()?;
+    let scanner_class = scan.pat.scanner_class()?;
     let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: Rc::clone(&state.scanner_class),
+        class: scanner_class,
         attrs: pyrust_core::InstanceAttrs::new(),
     })));
     set_native_state(
         &instance,
-        Rc::new(ScannerData {
+        ScannerData {
             pattern: pattern.clone(),
             scan: RefCell::new(scan),
-        }),
+        },
     )?;
     Ok(instance)
 }
 
-fn scanner_self(value: &Value, method: &str) -> Result<Rc<ScannerData>> {
-    if matches!(value.kind(), ValueKind::PyInstance(_))
-        && let Ok(data) = with_native_state::<Rc<ScannerData>, _>(value, SCANNER_TP_NAME, |data| {
-            Ok(Rc::clone(data))
-        })
-    {
-        return Ok(data);
-    }
-    Err(descriptor_error(method, SCANNER_TP_NAME, value))
+#[inline]
+fn with_scanner_self<R>(
+    value: &Value,
+    method: &str,
+    f: impl FnOnce(&ScannerData) -> Result<R>,
+) -> Result<R> {
+    let ValueKind::PyInstance(inst_rc) = value.kind() else {
+        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
+    };
+    let inst = inst_rc.borrow();
+    let Some(slot_val) = inst.attrs.get_slot(SLOT_NAME) else {
+        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
+    };
+    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
+        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
+    };
+    let Ok(borrow) = state.try_borrow() else {
+        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
+    };
+    let Some(data) = borrow.downcast_ref::<ScannerData>() else {
+        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
+    };
+    f(data)
 }
 
 /// `SRE_Scanner.match()` / `SRE_Scanner.search()`.
@@ -786,22 +1124,23 @@ pub(super) fn scanner_step(args: &[ExpandedCallArg], search: bool) -> Result<Val
     if !rest.is_empty() {
         return Err(type_error(format!("{name}() takes no arguments")));
     }
-    let data = scanner_self(this, name)?;
-    let Ok(mut scan) = data.scan.try_borrow_mut() else {
-        return Err(PyError::named(
-            "ValueError",
-            "regular expression scanner already executing".to_string(),
-        ));
-    };
-    match scan.step(search) {
-        Some(found) => scan.new_match(&data.pattern, found),
-        None => Ok(Value::none()),
-    }
+    with_scanner_self(this, name, |data| {
+        let Ok(mut scan) = data.scan.try_borrow_mut() else {
+            return Err(PyError::named(
+                "ValueError",
+                "regular expression scanner already executing".to_string(),
+            ));
+        };
+        match scan.step(search) {
+            Some(found) => scan.new_match(&data.pattern, found),
+            None => Ok(Value::none()),
+        }
+    })
 }
 
 /// `SRE_Scanner.pattern`.
 pub(super) fn scanner_pattern(this: &Value) -> Result<Value> {
-    Ok(scanner_self(this, "pattern")?.pattern.clone())
+    with_scanner_self(this, "pattern", |data| Ok(data.pattern.clone()))
 }
 
 /// The state of a `finditer` iterator: the scanner whose `search` CPython's
@@ -839,17 +1178,22 @@ pub(super) fn pattern_finditer(
 ) -> Result<Value> {
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, "finditer")?;
-    let scan = scan_args(interp, &pat, "finditer", rest)?;
-    Ok(Value::generator(Box::new(ProviderIterator::new(
-        Box::new(FindIter {
-            pattern: this.clone(),
-            scan,
-        }),
+    let scan = scan_args(interp, pat, "finditer", rest)?;
+    Ok(finditer_from_scan(this.clone(), scan))
+}
+
+pub(super) fn finditer_impl(pattern: Value, pat: Rc<PatternData>, subj: Subject) -> Value {
+    finditer_from_scan(pattern, Scan::new(pat, subj, 0, isize::MAX))
+}
+
+fn finditer_from_scan(pattern: Value, scan: Scan) -> Value {
+    Value::generator(Box::new(ProviderIterator::new(
+        Box::new(FindIter { pattern, scan }),
         advance_finditer,
         "callable_iterator",
         "callable_iterator",
         None,
-    ))))
+    )))
 }
 
 /// A `Pattern` attribute: `pattern`, `flags`, `groups` or `groupindex`.
@@ -954,11 +1298,11 @@ pub(super) fn pattern_eq(
 pub(super) fn pattern_hash(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, _) = receiver(args)?;
     let pat = pattern_self(this, "__hash__")?;
-    let key = Value::tuple(vec![
+    let key = Value::tuple_triple(
         pat.pattern.clone(),
         Value::int(i64::from(pat.flags)),
         Value::bool_(pat.kind == PatternKind::Bytes),
-    ]);
+    );
     call(interp, Value::builtin_function("hash"), &[key])
 }
 
@@ -1036,36 +1380,41 @@ pub(super) fn class_getitem(
 
 /// The spans of a match: the whole match and a few groups fit inline.
 type Regs = SmallVec<[(isize, isize); 4]>;
+/// The UTF-8 unit spans of a wide match: empty for ASCII / `bytes` subjects.
+type URegs = SmallVec<[(usize, usize); 4]>;
 
 /// The state of a `re.Match` object.
 pub(super) struct MatchData {
     pattern: Value,
     pub(super) pat: Rc<PatternData>,
-    pub(super) subj: Rc<Subject>,
+    pub(super) subj: Subject,
     pos: usize,
     endpos: usize,
     /// `mark`: the character span of every group, `(-1, -1)` when unmatched.
     regs: Regs,
-    /// The unit spans, when they differ from the character spans.
-    uregs: Option<Vec<(usize, usize)>>,
+    /// The unit spans, when they differ from the character spans (empty when `!wide`).
+    uregs: URegs,
     lastindex: i32,
     regs_value: RefCell<Option<Value>>,
 }
 
 impl MatchData {
     /// The unit span of group `index` when it matched.
+    #[inline]
     pub(super) fn units(&self, index: usize) -> Option<(usize, usize)> {
         let (from, to) = *self.regs.get(index)?;
         if from < 0 {
             return None;
         }
-        Some(match &self.uregs {
-            Some(uregs) => uregs[index],
-            None => (from as usize, to as usize),
+        Some(if !self.uregs.is_empty() {
+            self.uregs[index]
+        } else {
+            (from as usize, to as usize)
         })
     }
 
     /// `match_getslice_by_index(self, index, def)`.
+    #[inline]
     fn slice(&self, index: usize, default: &Value) -> Value {
         match self.units(index) {
             Some((from, to)) => self.subj.slice(from, to),
@@ -1074,58 +1423,87 @@ impl MatchData {
     }
 }
 
-pub(super) fn match_data(value: &Value) -> Option<Rc<MatchData>> {
-    if !matches!(value.kind(), ValueKind::PyInstance(_)) {
+/// Borrow `&MatchData` directly without cloning the native-state `Rc`.
+/// Only use on pure-Rust paths that do not invoke Python callbacks.
+#[inline]
+fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> Option<R> {
+    let ValueKind::PyInstance(inst_rc) = value.kind() else {
         return None;
-    }
-    with_native_state::<Rc<MatchData>, _>(value, MATCH_TP_NAME, |data| Ok(Rc::clone(data))).ok()
+    };
+    let inst = inst_rc.borrow();
+    let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
+        return None;
+    };
+    let borrow = state.try_borrow().ok()?;
+    borrow.downcast_ref::<MatchData>().map(f)
 }
 
-fn match_self(value: &Value, method: &str) -> Result<Rc<MatchData>> {
-    match_data(value).ok_or_else(|| descriptor_error(method, MATCH_TP_NAME, value))
+/// Borrow `&MatchData` via `try_with_native_state` (dropping the `PyInstance`
+/// borrow before `f` runs), safe for paths that may re-enter the interpreter.
+#[inline]
+fn with_match_self<R>(
+    value: &Value,
+    method: &str,
+    f: impl FnOnce(&MatchData) -> Result<R>,
+) -> Result<R> {
+    try_with_native_state::<MatchData, _>(value, f)
+        .unwrap_or_else(|| Err(descriptor_error(method, MATCH_TP_NAME, value)))
+}
+
+/// Fast path of `match_getindex` for exact `int` / `bool` / `str` / `BigInt`.
+/// Returns `None` when `index` requires interpreter dispatch (`str` subclass,
+/// `__index__`, or `hash()` check).
+#[inline]
+fn match_index_fast(data: &MatchData, index: &Value) -> Option<Result<usize>> {
+    let groups = data.regs.len() as i64;
+    let number = match index.kind() {
+        ValueKind::Int(i) => i,
+        ValueKind::Bool(b) => i64::from(b),
+        ValueKind::Str(name) => {
+            return Some(
+                data.pat
+                    .groupindex
+                    .get(name)
+                    .map(|&i| i as usize)
+                    .ok_or_else(|| index_error("no such group")),
+            );
+        }
+        ValueKind::BigInt(_) => return Some(Err(index_error("no such group"))),
+        _ => return None,
+    };
+    if number < 0 || number >= groups {
+        Some(Err(index_error("no such group")))
+    } else {
+        Some(Ok(number as usize))
+    }
 }
 
 /// `match_getindex`.
 fn match_index(interp: &mut Interpreter, data: &MatchData, index: &Value) -> Result<usize> {
+    if let Some(res) = match_index_fast(data, index) {
+        return res;
+    }
     let no_such_group = || index_error("no such group");
     let groups = data.regs.len() as i64;
-    let number = match index.kind() {
-        ValueKind::Int(i) => Some(i),
-        ValueKind::Bool(b) => Some(i64::from(b)),
-        ValueKind::Str(name) => {
-            return data
-                .pat
-                .groupindex
-                .get(name)
-                .map(|&i| i as usize)
-                .ok_or_else(no_such_group);
-        }
-        ValueKind::BigInt(_) => return Err(no_such_group()),
-        _ => None,
-    };
-    let number = match number {
-        Some(number) => number,
-        None => {
-            // A `str` subclass names a group; anything with `__index__` is a
-            // number; everything else is looked up in `groupindex`.
-            if let Some(name) = builtin_data_backing(index).filter(Value::is_str) {
-                return match name.as_str().and_then(|n| data.pat.groupindex.get(n)) {
-                    Some(&i) => Ok(i as usize),
-                    None => Err(no_such_group()),
-                };
-            }
-            match PyIndex::try_from_value_with_interp(interp, index, "", "") {
-                Ok(number) => number.as_i64().unwrap_or(-1),
-                Err(_) => {
-                    // `PyDict_GetItemWithError`: an unhashable key raises.
-                    call(
-                        interp,
-                        Value::builtin_function("hash"),
-                        std::slice::from_ref(index),
-                    )?;
-                    return Err(no_such_group());
-                }
-            }
+    // A `str` subclass names a group; anything with `__index__` is a
+    // number; everything else is looked up in `groupindex`.
+    if let Some(name) = builtin_data_backing(index).filter(Value::is_str) {
+        return match name.as_str().and_then(|n| data.pat.groupindex.get(n)) {
+            Some(&i) => Ok(i as usize),
+            None => Err(no_such_group()),
+        };
+    }
+    let number = match PyIndex::try_from_value_with_interp(interp, index, "", "") {
+        Ok(number) => number.as_i64().unwrap_or(-1),
+        Err(_) => {
+            // `PyDict_GetItemWithError`: an unhashable key raises.
+            call(
+                interp,
+                Value::builtin_function("hash"),
+                std::slice::from_ref(index),
+            )?;
+            return Err(no_such_group());
         }
     };
     if number < 0 || number >= groups {
@@ -1137,66 +1515,189 @@ fn match_index(interp: &mut Interpreter, data: &MatchData, index: &Value) -> Res
 /// `Match.group(*args)`.
 pub(super) fn match_group(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, "group")?;
-    if rest.iter().any(|arg| arg.name.is_some()) {
-        return Err(type_error("Match.group() takes no keyword arguments"));
-    }
-    let none = Value::none();
     match rest {
-        [] => Ok(data.slice(0, &none)),
-        [one] => {
-            let index = match_index(interp, &data, &one.value)?;
-            Ok(data.slice(index, &none))
+        [] => {
+            return with_match_data_direct(this, |data| data.slice(0, &Value::none()))
+                .ok_or_else(|| descriptor_error("group", MATCH_TP_NAME, this));
         }
-        many => {
-            let mut items = Vec::with_capacity(many.len());
-            for arg in many {
-                let index = match_index(interp, &data, &arg.value)?;
-                items.push(data.slice(index, &none));
+        [one] if one.name.is_none() => {
+            match with_match_data_direct(this, |data| {
+                match_index_fast(data, &one.value)
+                    .map(|res| res.map(|index| data.slice(index, &Value::none())))
+            }) {
+                Some(Some(res)) => return res,
+                None => return Err(descriptor_error("group", MATCH_TP_NAME, this)),
+                Some(None) => {}
             }
-            Ok(Value::tuple(items))
         }
+        [a, b] if a.name.is_none() && b.name.is_none() => {
+            match with_match_data_direct(this, |data| {
+                let i0 = match match_index_fast(data, &a.value)? {
+                    Ok(i) => i,
+                    Err(err) => return Some(Err(err)),
+                };
+                let i1 = match match_index_fast(data, &b.value)? {
+                    Ok(i) => i,
+                    Err(err) => return Some(Err(err)),
+                };
+                let none = Value::none();
+                Some(Ok(Value::tuple_pair(
+                    data.slice(i0, &none),
+                    data.slice(i1, &none),
+                )))
+            }) {
+                Some(Some(res)) => return res,
+                None => return Err(descriptor_error("group", MATCH_TP_NAME, this)),
+                Some(None) => {}
+            }
+        }
+        [a, b, c] if a.name.is_none() && b.name.is_none() && c.name.is_none() => {
+            match with_match_data_direct(this, |data| {
+                let i0 = match match_index_fast(data, &a.value)? {
+                    Ok(i) => i,
+                    Err(err) => return Some(Err(err)),
+                };
+                let i1 = match match_index_fast(data, &b.value)? {
+                    Ok(i) => i,
+                    Err(err) => return Some(Err(err)),
+                };
+                let i2 = match match_index_fast(data, &c.value)? {
+                    Ok(i) => i,
+                    Err(err) => return Some(Err(err)),
+                };
+                let none = Value::none();
+                Some(Ok(Value::tuple_triple(
+                    data.slice(i0, &none),
+                    data.slice(i1, &none),
+                    data.slice(i2, &none),
+                )))
+            }) {
+                Some(Some(res)) => return res,
+                None => return Err(descriptor_error("group", MATCH_TP_NAME, this)),
+                Some(None) => {}
+            }
+        }
+        _ => {}
     }
+    with_match_self(this, "group", |data| {
+        if rest.iter().any(|arg| arg.name.is_some()) {
+            return Err(type_error("Match.group() takes no keyword arguments"));
+        }
+        let none = Value::none();
+        match rest {
+            [] => Ok(data.slice(0, &none)),
+            [one] => {
+                let index = match_index(interp, data, &one.value)?;
+                Ok(data.slice(index, &none))
+            }
+            [a, b] => {
+                let i0 = match_index(interp, data, &a.value)?;
+                let i1 = match_index(interp, data, &b.value)?;
+                Ok(Value::tuple_pair(
+                    data.slice(i0, &none),
+                    data.slice(i1, &none),
+                ))
+            }
+            [a, b, c] => {
+                let i0 = match_index(interp, data, &a.value)?;
+                let i1 = match_index(interp, data, &b.value)?;
+                let i2 = match_index(interp, data, &c.value)?;
+                Ok(Value::tuple_triple(
+                    data.slice(i0, &none),
+                    data.slice(i1, &none),
+                    data.slice(i2, &none),
+                ))
+            }
+            many => {
+                let mut items = Vec::with_capacity(many.len());
+                for arg in many {
+                    let index = match_index(interp, data, &arg.value)?;
+                    items.push(data.slice(index, &none));
+                }
+                Ok(Value::tuple(items))
+            }
+        }
+    })
 }
 
 /// `Match.__getitem__(group)`.
 pub(super) fn match_getitem(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, "__getitem__")?;
-    let [item] = rest else {
-        return Err(type_error(format!(
-            "expected 1 argument, got {}",
-            rest.len()
-        )));
-    };
-    let index = match_index(interp, &data, &item.value)?;
-    Ok(data.slice(index, &Value::none()))
+    if let [item] = rest {
+        match with_match_data_direct(this, |data| {
+            match_index_fast(data, &item.value)
+                .map(|res| res.map(|index| data.slice(index, &Value::none())))
+        }) {
+            Some(Some(res)) => return res,
+            None => return Err(descriptor_error("__getitem__", MATCH_TP_NAME, this)),
+            Some(None) => {}
+        }
+    }
+    with_match_self(this, "__getitem__", |data| {
+        let [item] = rest else {
+            return Err(type_error(format!(
+                "expected 1 argument, got {}",
+                rest.len()
+            )));
+        };
+        let index = match_index(interp, data, &item.value)?;
+        Ok(data.slice(index, &Value::none()))
+    })
+}
+
+/// Extract optional `default=None` argument without allocating `parse_args`
+/// buffers for the common 0-arg / 1-arg shapes.
+#[inline]
+fn parse_default_arg(fname: &str, rest: &[ExpandedCallArg]) -> Result<Value> {
+    match rest {
+        [] => Ok(Value::none()),
+        [only] if only.name.is_none() || only.name.as_deref() == Some("default") => {
+            Ok(only.value.clone())
+        }
+        _ => {
+            let slots = parse_args(fname, &["default"], 0, rest)?;
+            Ok(required(&slots[0]))
+        }
+    }
 }
 
 /// `Match.groups(default=None)`.
 pub(super) fn match_groups(args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, "groups")?;
-    let slots = parse_args("groups", &["default"], 0, rest)?;
-    let default = required(&slots[0]);
-    Ok(Value::tuple(
-        (1..data.regs.len())
-            .map(|index| data.slice(index, &default))
-            .collect(),
-    ))
+    with_match_data_direct(this, |data| {
+        let default = parse_default_arg("groups", rest)?;
+        let count = data.regs.len().saturating_sub(1);
+        Ok(match count {
+            0 => Value::tuple_from_slice(&[]),
+            1 => Value::tuple_from_slice(&[data.slice(1, &default)]),
+            2 => Value::tuple_pair(data.slice(1, &default), data.slice(2, &default)),
+            3 => Value::tuple_triple(
+                data.slice(1, &default),
+                data.slice(2, &default),
+                data.slice(3, &default),
+            ),
+            _ => Value::tuple(
+                (1..data.regs.len())
+                    .map(|index| data.slice(index, &default))
+                    .collect(),
+            ),
+        })
+    })
+    .unwrap_or_else(|| Err(descriptor_error("groups", MATCH_TP_NAME, this)))
 }
 
 /// `Match.groupdict(default=None)`.
 pub(super) fn match_groupdict(args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, "groupdict")?;
-    let slots = parse_args("groupdict", &["default"], 0, rest)?;
-    let default = required(&slots[0]);
-    let dict = Value::dict(PyDict::default());
-    for (name, &index) in &data.pat.groupindex {
-        dict.dict_insert(PyKey::str_from(name), data.slice(index as usize, &default))?;
-    }
-    Ok(dict)
+    with_match_data_direct(this, |data| {
+        let default = parse_default_arg("groupdict", rest)?;
+        let dict = Value::dict(PyDict::default());
+        for (name, &index) in &data.pat.groupindex {
+            dict.dict_insert(PyKey::str_from(name), data.slice(index as usize, &default))?;
+        }
+        Ok(dict)
+    })
+    .unwrap_or_else(|| Err(descriptor_error("groupdict", MATCH_TP_NAME, this)))
 }
 
 #[derive(Clone, Copy)]
@@ -1204,6 +1705,15 @@ pub(super) enum SpanPart {
     Start,
     End,
     Span,
+}
+
+#[inline]
+fn span_value((from, to): (isize, isize), part: SpanPart) -> Value {
+    match part {
+        SpanPart::Start => Value::int(from as i64),
+        SpanPart::End => Value::int(to as i64),
+        SpanPart::Span => Value::tuple_pair(Value::int(from as i64), Value::int(to as i64)),
+    }
 }
 
 /// `Match.start(group=0)` / `Match.end(group=0)` / `Match.span(group=0)`.
@@ -1218,52 +1728,77 @@ pub(super) fn match_span(
         SpanPart::Span => "span",
     };
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, name)?;
-    if rest.iter().any(|arg| arg.name.is_some()) {
-        return Err(type_error(format!(
-            "Match.{name}() takes no keyword arguments"
-        )));
+    match rest {
+        [] => {
+            return with_match_data_direct(this, |data| span_value(data.regs[0], part))
+                .ok_or_else(|| descriptor_error(name, MATCH_TP_NAME, this));
+        }
+        [group] if group.name.is_none() => {
+            match with_match_data_direct(this, |data| {
+                match_index_fast(data, &group.value)
+                    .map(|res| res.map(|index| span_value(data.regs[index], part)))
+            }) {
+                Some(Some(res)) => return res,
+                None => return Err(descriptor_error(name, MATCH_TP_NAME, this)),
+                Some(None) => {}
+            }
+        }
+        _ => {}
     }
-    let index = match rest {
-        [] => 0,
-        [group] => match_index(interp, &data, &group.value)?,
-        _ => {
+    with_match_self(this, name, |data| {
+        if rest.iter().any(|arg| arg.name.is_some()) {
             return Err(type_error(format!(
-                "{name} expected at most 1 argument, got {}",
-                rest.len()
+                "Match.{name}() takes no keyword arguments"
             )));
         }
-    };
-    let (from, to) = data.regs[index];
-    Ok(match part {
-        SpanPart::Start => Value::int(from as i64),
-        SpanPart::End => Value::int(to as i64),
-        SpanPart::Span => Value::tuple(vec![Value::int(from as i64), Value::int(to as i64)]),
+        let index = match rest {
+            [] => 0,
+            [group] => match_index(interp, data, &group.value)?,
+            _ => {
+                return Err(type_error(format!(
+                    "{name} expected at most 1 argument, got {}",
+                    rest.len()
+                )));
+            }
+        };
+        Ok(span_value(data.regs[index], part))
     })
 }
 
 /// `Match.expand(template)`.
 pub(super) fn match_expand(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
-    let data = match_self(this, "expand")?;
-    let slots = parse_args("expand", &["template"], 1, rest)?;
-    let repl = required(&slots[0]);
-    let compiled = template::compile(interp, &data.pat, &repl)?;
-    let mut out = template::Joiner::new(compiled.is_bytes, 0);
-    template::expand_into(interp, &compiled, &data.subj, &mut out, |index| {
-        data.units(index)
-    })?;
-    out.finish()
+    with_match_self(this, "expand", |data| {
+        let repl = match rest {
+            [only] if only.name.is_none() => only.value.clone(),
+            _ => {
+                let slots = parse_args("expand", &["template"], 1, rest)?;
+                required(&slots[0])
+            }
+        };
+        let compiled = template::compile(interp, &data.pat, &repl)?;
+        let mut out = template::Joiner::new(compiled.is_bytes, 0);
+        template::expand_into(interp, &compiled, &data.subj, &mut out, |index| {
+            data.units(index)
+        })?;
+        out.finish()
+    })
 }
 
 /// A `Match` attribute.
 pub(super) fn match_attr(this: &Value, name: &str) -> Result<Value> {
-    let data = match_self(this, name)?;
-    Ok(match name {
+    with_match_data_direct(this, |data| match name {
         "string" => data.subj.original.clone(),
         "re" => data.pattern.clone(),
         "pos" => Value::int(data.pos as i64),
-        "endpos" => Value::int(data.endpos as i64),
+        "endpos" => {
+            let endpos = if data.endpos == ENDPOS_FULL {
+                data.subj.char_len()
+            } else {
+                data.endpos
+            };
+            Value::int(endpos as i64)
+        }
         "lastindex" => {
             if data.lastindex >= 0 {
                 Value::int(i64::from(data.lastindex))
@@ -1284,30 +1819,33 @@ pub(super) fn match_attr(this: &Value, name: &str) -> Result<Value> {
         _ => {
             // `regs`: built once.
             if let Some(regs) = data.regs_value.borrow().as_ref() {
-                return Ok(regs.clone());
+                return regs.clone();
             }
-            let regs = Value::tuple(
-                data.regs
-                    .iter()
-                    .map(|&(from, to)| {
-                        Value::tuple(vec![Value::int(from as i64), Value::int(to as i64)])
-                    })
-                    .collect(),
-            );
+            let pair = |(from, to): (isize, isize)| {
+                Value::tuple_pair(Value::int(from as i64), Value::int(to as i64))
+            };
+            let regs = match data.regs.as_slice() {
+                [r0] => Value::tuple_from_slice(&[pair(*r0)]),
+                [r0, r1] => Value::tuple_pair(pair(*r0), pair(*r1)),
+                [r0, r1, r2] => Value::tuple_triple(pair(*r0), pair(*r1), pair(*r2)),
+                slice => Value::tuple(slice.iter().copied().map(pair).collect()),
+            };
             *data.regs_value.borrow_mut() = Some(regs.clone());
             regs
         }
     })
+    .ok_or_else(|| descriptor_error(name, MATCH_TP_NAME, this))
 }
 
 /// `match_repr`.
 pub(super) fn match_repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, _) = receiver(args)?;
-    let data = match_self(this, "__repr__")?;
-    let group0 = data.slice(0, &Value::none());
-    let repr = crate::interpreter::render_value_repr(interp, &group0)?;
-    let (from, to) = data.regs[0];
-    Ok(Value::string(format!(
-        "<re.Match object; span=({from}, {to}), match={repr}>"
-    )))
+    with_match_self(this, "__repr__", |data| {
+        let group0 = data.slice(0, &Value::none());
+        let repr = crate::interpreter::render_value_repr(interp, &group0)?;
+        let (from, to) = data.regs[0];
+        Ok(Value::string(format!(
+            "<re.Match object; span=({from}, {to}), match={repr}>"
+        )))
+    })
 }
