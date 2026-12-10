@@ -620,3 +620,24 @@ fn uncaught_chained_blocks_each_frame_echoes_source() {
         blocks[1]
     );
 }
+
+#[test]
+fn uncaught_exec_bare_reraise_keeps_exec_co_filename_and_outer_frame() {
+    // G13 (#4049): bare `raise` inside `exec(compile(..., 'snip.py', 'exec'))`
+    // must keep both the enclosing script's `<module>` frame and the exec
+    // code's own `co_filename` (`snip.py`) without echoing the script's line 2.
+    let src = "exec(compile(\"try:\\n    1 / 0\\nexcept:\\n    raise\\n\", \"snip.py\", \"exec\"), {})\n# sentinel line 2\n";
+    let stderr = run_pyrust_stderr(src);
+    assert!(
+        stderr.contains("File \"snip.py\", line 2, in <module>"),
+        "expected exec co_filename frame in traceback, got:\n{stderr}",
+    );
+    assert!(
+        stderr.contains("exec(compile("),
+        "expected outer <module> call site in traceback, got:\n{stderr}",
+    );
+    assert!(
+        !stderr.contains("# sentinel line 2"),
+        "exec frame must not echo enclosing script's line 2, got:\n{stderr}",
+    );
+}

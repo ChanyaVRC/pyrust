@@ -392,9 +392,7 @@ pub(super) fn audit(
             value: event_args,
         },
     ];
-    for hook in hooks {
-        interp.call_function_expanded(hook, &call_args)?;
-    }
+    interp.run_audit_hooks(hooks, &call_args)?;
     Ok(Value::none())
 }
 

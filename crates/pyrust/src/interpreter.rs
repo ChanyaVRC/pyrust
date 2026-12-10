@@ -1527,6 +1527,8 @@ pub(crate) struct ScriptFrameMeta {
     /// Root environment for this script frame so namespace-sensitive helpers
     /// distinguish an imported function's globals from the caller's script registers.
     pub(crate) env: EnvRef,
+    /// Code object `co_filename` for this script / `exec` / `eval` frame (G13, #4049).
+    pub(crate) filename: std::sync::Arc<str>,
 }
 
 /// Compact ownership tag for [`VmFrameView`] (#3159).
@@ -1634,12 +1636,17 @@ impl VmFrameView {
         regs_len: usize,
         local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
         env: EnvRef,
+        filename: std::sync::Arc<str>,
     ) -> Self {
         Self {
             regs_ptr,
             regs_len,
             cells: CellSlice::empty(),
-            owner: FrameOwner::Script(Box::new(ScriptFrameMeta { local_index, env })),
+            owner: FrameOwner::Script(Box::new(ScriptFrameMeta {
+                local_index,
+                env,
+                filename,
+            })),
         }
     }
 
@@ -1681,6 +1688,14 @@ impl VmFrameView {
     pub(crate) fn gen_frame(&self) -> Option<std::ptr::NonNull<GeneratorFrame>> {
         match self.owner {
             FrameOwner::Generator(ptr) => Some(ptr),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn script_filename(&self) -> Option<&std::sync::Arc<str>> {
+        match &self.owner {
+            FrameOwner::Script(meta) => Some(&meta.filename),
             _ => None,
         }
     }
@@ -1882,6 +1897,37 @@ fn compare_values_for_registry(a: &Value, b: &Value) -> Result<std::cmp::Orderin
     compare_values(a, b)
 }
 
+/// RAII guard marking the current thread as "tracing in progress" so trace,
+/// profile and monitoring callbacks are not dispatched while it is alive.
+/// The previous flag is restored on drop; callers re-sync the VM hook flags.
+struct TracingSuspension {
+    features: Rc<SharedFeatureStates>,
+    tid: i64,
+    previous: bool,
+}
+
+impl TracingSuspension {
+    fn enter(interp: &mut Interpreter) -> Self {
+        let features = Rc::clone(&interp.cold.feature_states);
+        let tid = current_os_thread_ident();
+        let previous = features.sys_mut().set_tracing_in_progress(tid, true);
+        interp.sync_vm_hooks_flags();
+        Self {
+            features,
+            tid,
+            previous,
+        }
+    }
+}
+
+impl Drop for TracingSuspension {
+    fn drop(&mut self) {
+        self.features
+            .sys_mut()
+            .set_tracing_in_progress(self.tid, self.previous);
+    }
+}
+
 impl Interpreter {
     /// Lazily-initialized optional feature states shared across this Python
     /// interpreter's import children and threads (issue #3296).
@@ -1945,10 +1991,29 @@ impl Interpreter {
                 value: Value::tuple(event_args.to_vec()),
             },
         ];
+        self.run_audit_hooks(hooks, &call_args)
+    }
+
+    /// Run registered Python audit hooks with `sys.settrace` / `sys.setprofile`
+    /// (and `sys.monitoring`) callbacks suspended, as CPython's `sys_audit_tstate`
+    /// does by entering tracing around hook calls. The suspension is lifted by an
+    /// RAII guard, so it is restored even when a hook raises (G25, #4049).
+    pub(crate) fn run_audit_hooks(
+        &mut self,
+        hooks: Vec<Value>,
+        call_args: &[ExpandedCallArg],
+    ) -> Result<()> {
+        let suspension = TracingSuspension::enter(self);
+        let mut result = Ok(());
         for hook in hooks {
-            self.call_function_expanded(hook, &call_args)?;
+            if let Err(err) = self.call_function_expanded(hook, call_args) {
+                result = Err(err);
+                break;
+            }
         }
-        Ok(())
+        drop(suspension);
+        self.sync_vm_hooks_flags();
+        result
     }
 
     pub(crate) fn new_worker(

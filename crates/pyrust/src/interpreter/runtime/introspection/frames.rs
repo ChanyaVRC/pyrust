@@ -345,6 +345,22 @@ fn reads_caller_frame(name: &str) -> bool {
 }
 
 impl Interpreter {
+    /// Publish the running source line and bytecode PC when reading a live
+    /// position attribute (`f_lineno` / `f_lasti`) on a frame object (G12,
+    /// #4049).
+    #[inline]
+    pub(crate) fn publish_frame_line_for_attr(
+        target: &Value,
+        attr_name: &str,
+        code: &crate::bytecode::FnCode,
+        insn_pc: usize,
+    ) {
+        if matches!(attr_name, "f_lineno" | "f_lasti") && pyrust_builtins::frame::is_frame(target) {
+            pyrust_core::set_current_vm_line(code.line_at(insn_pc));
+            pyrust_core::set_current_vm_pc(insn_pc as u32);
+        }
+    }
+
     /// Publish the running source line only for frame-introspection built-ins.
     /// Exact API recognition belongs to this domain rather than the opcode loop
     /// or generic method-call router.
@@ -356,6 +372,7 @@ impl Interpreter {
     ) {
         let should_publish = |name: &str| {
             name.ends_with("_getframe")
+                || name == "getattr"
                 || name == "warnings.warn"
                 || warns_natively(name)
                 || reads_caller_frame(name)
@@ -500,6 +517,56 @@ impl Interpreter {
         Some((lineno, lasti))
     }
 
+    /// Live `f_lineno` / `f_lasti` of an executing frame object (G12, #4049).
+    ///
+    /// CPython computes both from the frame's current instruction. Returns
+    /// `None` when the stored value is authoritative: the frame is not
+    /// executing (its last position was recorded when it returned or
+    /// unwound), or a trace / profile / audit callback is running, where the
+    /// trace machinery owns the frame's `f_lineno` (including `pdb` jumps).
+    pub(crate) fn live_frame_attribute(&self, frame: &Value, name: &str) -> Option<Value> {
+        if !matches!(name, "f_lineno" | "f_lasti") {
+            return None;
+        }
+        let tid = crate::interpreter::current_os_thread_ident();
+        if self
+            .features()
+            .sys_with(|state| state.is_tracing_in_progress(tid))
+        {
+            return None;
+        }
+        let (lineno, lasti) = self.live_frame_position(frame)?;
+        Some(Value::int(if name == "f_lineno" { lineno } else { lasti }))
+    }
+
+    /// Record the position of the `return` that is about to pop the innermost
+    /// function frame into its frame object, if one escaped: afterwards
+    /// `f_lineno` / `f_lasti` keep reporting that last executed instruction,
+    /// as CPython's do for a finished frame (G12, #4049).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn publish_returning_frame_position(
+        &self,
+        code: &crate::bytecode::FnCode,
+        pc: usize,
+    ) {
+        let Some(view_index) = self.vm_frame_views.len().checked_sub(1) else {
+            return;
+        };
+        if self.vm_frame_views[view_index].gen_frame().is_some() {
+            return;
+        }
+        let Some(frame) = cached_frame_object(self, view_index) else {
+            return;
+        };
+        let insn = pc.saturating_sub(1);
+        refresh_cached_frame_state(
+            &frame,
+            i64::from(code.line_at(insn)),
+            Some((insn as i64) * 2),
+        );
+    }
+
     /// Resolve the live source line for `self.vm_frame_views[view_index]`.
     pub(crate) fn resolve_view_lineno(
         &self,
@@ -610,6 +677,8 @@ impl Interpreter {
                     && let Some((_, filename)) = class_frame_identity(self, view)
                 {
                     filename.to_string()
+                } else if let Some(filename) = view.script_filename() {
+                    filename.to_string()
                 } else {
                     self.cold
                         .script_filename
@@ -697,6 +766,7 @@ impl Interpreter {
                             .filter(|name| !name.is_empty());
                         let filename = saved_filename
                             .map(str::to_string)
+                            .or_else(|| view.script_filename().map(|s| s.to_string()))
                             .or_else(|| self.cold.script_filename.as_ref().map(|s| s.to_string()))
                             .unwrap_or_else(|| "<string>".to_string());
                         (filename, "<module>".to_string())
@@ -1625,11 +1695,11 @@ impl Interpreter {
         } else {
             // Script frame: synthesise a code object whose co_name
             // matches CPython (`<module>` for module scope) and carry
-            // the running script's path into `co_filename` (#2438).
-            let filename = self
-                .cold
-                .script_filename
-                .as_ref()
+            // this script / `exec` / `eval` frame's path into
+            // `co_filename` (#2438, G13 #4049).
+            let filename = view
+                .script_filename()
+                .or(self.cold.script_filename.as_ref())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "<unknown>".to_string());
             ("<module>".to_string(), filename)
