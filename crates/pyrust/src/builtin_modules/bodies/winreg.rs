@@ -472,6 +472,11 @@ pyrust_module! {
             Ok(self_val.0.clone())
         }
 
+        fn __float__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named("TypeError", "bad operand type"))
+        }
+
         fn __exit__(
             #[state_mut] st: &mut PyHkeyState,
             #[varargs] _args: &[Value],

@@ -661,6 +661,10 @@ define_asyncio_reexport_submodules! {
                     .borrow_mut()
                     .insert_attr("ReadSubprocessPipeProto".to_string(), cls);
             }
+            let logging_mod = interp.load_module("logging")?;
+            let get_logger = interp.get_attr(&logging_mod, "getLogger")?;
+            let logger = asyncio_rt::call_pos(interp, get_logger, &[Value::string("asyncio")])?;
+            module.borrow_mut().insert_attr("logger".to_string(), logger);
             Ok(())
         }
     ),

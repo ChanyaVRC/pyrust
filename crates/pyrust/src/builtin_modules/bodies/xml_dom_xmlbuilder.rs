@@ -117,6 +117,9 @@ pyrust_module! {
             "ACTION_APPEND_AS_CHILDREN" => Value::int(2),
             "ACTION_INSERT_AFTER" => Value::int(3),
             "ACTION_INSERT_BEFORE" => Value::int(4),
+            "entityResolver" => Value::none(),
+            "errorHandler" => Value::none(),
+            "filter" => Value::none(),
         }
 
         fn __init__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
@@ -292,6 +295,16 @@ pyrust_module! {
     }
 
     class DOMInputSource {
+        constants {
+            "byteStream" => Value::none(),
+            "characterStream" => Value::none(),
+            "stringData" => Value::none(),
+            "encoding" => Value::none(),
+            "publicId" => Value::none(),
+            "systemId" => Value::none(),
+            "baseURI" => Value::none(),
+        }
+
         fn __init__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             _interp.assign_attr(self_val.0.clone(), "byteStream", Value::none())?;
             _interp.assign_attr(self_val.0.clone(), "characterStream", Value::none())?;

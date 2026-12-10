@@ -935,6 +935,17 @@ pyrust_module! {
             Ok(Value::int(length as i64))
         }
 
+        fn __delitem__(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] _key: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "TypeError",
+                "Array does not support item deletion",
+            ))
+        }
+
         fn __getitem__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[positional_only] key: PyValue,
@@ -1438,6 +1449,17 @@ pyrust_module! {
                 keep.or_else(|| Some(self_val.0.clone())),
             );
             create_cdata_instance(tcls, raw)
+        }
+
+        fn __delitem__(
+            #[positional_only] _self: PyValueRef<'_>,
+            #[positional_only] _key: PyValue,
+        ) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "TypeError",
+                "Pointer does not support item deletion",
+            ))
         }
 
         #[setter("contents")]

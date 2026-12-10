@@ -16,9 +16,9 @@ use crate::builtin_modules::ssl_engine::{
     TLS_VERSION_TLSV1_2, TLS_VERSION_TLSV1_3,
 };
 use crate::error::{PyError, Result};
-use crate::interpreter::builtin_args::{PyBool, PyIndex, PyStr};
+use crate::interpreter::builtin_args::{OptionalArg, PyBool, PyIndex, PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyModule, Value};
+use crate::value::{PyDict, PyModule, Value, ValueKind};
 
 const SSL_REEXPORTS: &[&str] = &[
     "SSLError",
@@ -111,6 +111,14 @@ pub(crate) fn post_load_init(
             .borrow_mut()
             .insert_attr("_SSLSocket".to_string(), sock_cls);
     }
+    let cert_cls_opt = module.borrow().attrs.get("Certificate").cloned();
+    if let Some(cert_cls) = cert_cls_opt
+        && let ValueKind::PyClass(cert_rc) = cert_cls.kind()
+    {
+        let mut borrowed = cert_rc.borrow_mut();
+        borrowed.non_subclassable_name = Some("_ssl.Certificate");
+        borrowed.error_name = Some("_ssl.Certificate");
+    }
     Ok(())
 }
 
@@ -165,6 +173,55 @@ pyrust_module! {
         "PROTO_TLSv1_1" => Value::int(TLS_VERSION_TLSV1_1),
         "PROTO_TLSv1_2" => Value::int(TLS_VERSION_TLSV1_2),
         "PROTO_TLSv1_3" => Value::int(TLS_VERSION_TLSV1_3),
+
+        "HOSTFLAG_ALWAYS_CHECK_SUBJECT" => Value::int(1),
+        "HOSTFLAG_NO_WILDCARDS" => Value::int(2),
+        "HOSTFLAG_NO_PARTIAL_WILDCARDS" => Value::int(4),
+        "HOSTFLAG_MULTI_LABEL_WILDCARDS" => Value::int(8),
+        "HOSTFLAG_SINGLE_LABEL_SUBDOMAINS" => Value::int(16),
+        "HOSTFLAG_NEVER_CHECK_SUBJECT" => Value::int(32),
+    }
+
+    class Certificate {
+        fn __new__(#[positional_only] _cls: PyValueRef<'_>, #[varargs] _args: &[Value]) -> Result<Value> {
+            let _ = _interp;
+            Err(PyError::named(
+                "TypeError",
+                "cannot create '_ssl.Certificate' instances",
+            ))
+        }
+
+        fn public_bytes(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] format: OptionalArg<PyIndex>,
+        ) -> Result<Value> {
+            let fmt = match format {
+                OptionalArg::Provided(idx) => idx.expect_i64(FN_NAME, "format")?,
+                OptionalArg::Omitted => 1, // ENCODING_PEM
+            };
+            match fmt {
+                1 => {
+                    if let Ok(pem) = _interp.get_attr(self_val.0, "_pem") {
+                        return Ok(pem);
+                    }
+                    Ok(Value::string(""))
+                }
+                2 => {
+                    if let Ok(der) = _interp.get_attr(self_val.0, "_der") {
+                        return Ok(der);
+                    }
+                    Ok(Value::bytes(Vec::new()))
+                }
+                _ => Err(PyError::named("ValueError", "Unsupported format")),
+            }
+        }
+
+        fn get_info(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            if let Ok(info) = _interp.get_attr(self_val.0, "_info") {
+                return Ok(info);
+            }
+            Ok(Value::dict(PyDict::default()))
+        }
     }
 
     fn get_default_verify_paths() -> Result<Value> {

@@ -599,13 +599,35 @@ fn xml_parser_inner(inst: &Value) -> Result<Rc<RefCell<XmlParserInner>>> {
     })
 }
 
+pub(super) fn xml_parser_get_entity(inst: &Value) -> Result<Value> {
+    let inner = xml_parser_inner(inst)?;
+    Ok(inner.borrow().entity.clone())
+}
+
+pub(super) fn xml_parser_set_entity(inst: &Value, val: Value) -> Result<Value> {
+    let inner = xml_parser_inner(inst)?;
+    inner.borrow_mut().entity = val;
+    Ok(Value::none())
+}
+
+pub(super) fn xml_parser_get_target(inst: &Value) -> Result<Value> {
+    let inner = xml_parser_inner(inst)?;
+    Ok(inner.borrow().target.clone())
+}
+
+pub(super) fn xml_parser_set_target(inst: &Value, val: Value) -> Result<Value> {
+    let inner = xml_parser_inner(inst)?;
+    inner.borrow_mut().target = val;
+    Ok(Value::none())
+}
+
 pub(super) fn make_default_xml_parser(interp: &mut Interpreter) -> Result<Value> {
     let target = make_default_tree_builder(interp)?;
     make_xml_parser_with(interp, target, None)
 }
 
 pub(super) fn make_xml_parser_with(
-    interp: &mut Interpreter,
+    _interp: &mut Interpreter,
     target: Value,
     encoding: Option<String>,
 ) -> Result<Value> {
@@ -621,9 +643,6 @@ pub(super) fn make_xml_parser_with(
         encoding,
     )));
     set_native_state(&inst, XmlParserState { inner })?;
-    interp.assign_attr(inst.clone(), "target", target)?;
-    interp.assign_attr(inst.clone(), "entity", entity)?;
-    interp.assign_attr(inst.clone(), "version", Value::string("Expat 2.6.0"))?;
     Ok(inst)
 }
 
@@ -691,9 +710,6 @@ pub(super) fn xml_parser_init(interp: &mut Interpreter, args: &[ExpandedCallArg]
         enc_opt,
     )));
     set_native_state(&this, XmlParserState { inner })?;
-    interp.assign_attr(this.clone(), "target", target_val)?;
-    interp.assign_attr(this.clone(), "entity", entity)?;
-    interp.assign_attr(this, "version", Value::string("Expat 2.6.0"))?;
     Ok(Value::none())
 }
 

@@ -945,6 +945,7 @@ const EXFILE_BUF_SIZE: usize = 8192;
 
 struct ExFileState {
     raw: FileInFileState,
+    raw_obj: Value,
     buf: Vec<u8>,
     buf_pos: usize,
     closed: bool,
@@ -1092,18 +1093,47 @@ pub(super) fn exfile_init(interp: &mut Interpreter, args: &[ExpandedCallArg]) ->
     let name = interp.get_attr(&tarinfo, "name")?;
     let sparse = getattr_opt(interp, &tarinfo, "sparse")?.unwrap_or_else(Value::none);
 
-    let raw = build_fif_state(interp, fileobj, offset_data, size, &sparse)?;
-    interp.assign_attr(this.clone(), "name", name)?;
+    let raw = build_fif_state(interp, fileobj.clone(), offset_data, size, &sparse)?;
+    let tf_mod = interp.load_module("tarfile")?;
+    let fif_cls = interp.get_attr(&tf_mod, "_FileInFile")?;
+    let raw_obj = call(
+        interp,
+        fif_cls,
+        &[
+            fileobj,
+            Value::int(offset_data),
+            Value::int(size),
+            name,
+            sparse,
+        ],
+    )?;
     set_native_state(
         &this,
         ExFileState {
             raw,
+            raw_obj,
             buf: Vec::new(),
             buf_pos: 0,
             closed: false,
         },
     )?;
     Ok(Value::none())
+}
+
+pub(super) fn exfile_raw(this: &Value) -> Result<Value> {
+    with_native_state(this, EXFILE_TP_NAME, |st: &ExFileState| {
+        Ok(st.raw_obj.clone())
+    })
+}
+
+pub(super) fn exfile_name(interp: &mut Interpreter, this: &Value) -> Result<Value> {
+    let raw_obj = exfile_raw(this)?;
+    interp.get_attr(&raw_obj, "name")
+}
+
+pub(super) fn exfile_mode(interp: &mut Interpreter, this: &Value) -> Result<Value> {
+    let raw_obj = exfile_raw(this)?;
+    interp.get_attr(&raw_obj, "mode")
 }
 
 pub(super) fn exfile_closed(this: &Value) -> Result<Value> {

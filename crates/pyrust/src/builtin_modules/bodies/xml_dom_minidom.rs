@@ -440,12 +440,14 @@ pub(crate) fn post_load_init(
     let doc_ls_cls = interp.get_attr(&xb_mod, "DocumentLS")?;
     let impl_ls_cls = interp.get_attr(&xb_mod, "DOMImplementationLS")?;
 
-    let (node_val, doc_val, impl_val) = {
+    let (node_val, doc_val, impl_val, elem_val, typeinfo_val) = {
         let m = module.borrow();
         (
             m.get_attr_value("Node"),
             m.get_attr_value("Document"),
             m.get_attr_value("DOMImplementation"),
+            m.get_attr_value("Element"),
+            m.get_attr_value("TypeInfo"),
         )
     };
     if let (Some(nv), ValueKind::PyClass(bc)) = (node_val.as_ref(), dom_node_cls.kind())
@@ -463,6 +465,22 @@ pub(crate) fn post_load_init(
         && let ValueKind::PyClass(ic) = iv.kind()
     {
         link_class_bases(ic, vec![Rc::clone(ils)]);
+    }
+    if let (Some(dv), Some(iv)) = (doc_val.as_ref(), impl_val.as_ref())
+        && let ValueKind::PyClass(dc) = dv.kind()
+    {
+        let impl_inst = call_pos(interp, iv.clone(), &[])?;
+        let mut dc_mut = dc.borrow_mut();
+        dc_mut.attrs.insert("implementation".to_string(), impl_inst);
+        dc_mut.bump_mutation_version();
+    }
+    if let (Some(ev), Some(tv)) = (elem_val.as_ref(), typeinfo_val.as_ref())
+        && let ValueKind::PyClass(ec) = ev.kind()
+    {
+        let no_type = call_pos(interp, tv.clone(), &[Value::none(), Value::none()])?;
+        let mut ec_mut = ec.borrow_mut();
+        ec_mut.attrs.insert("schemaType".to_string(), no_type);
+        ec_mut.bump_mutation_version();
     }
 
     let mut m = module.borrow_mut();
@@ -491,6 +509,7 @@ pyrust_module! {
         "XMLNS_NAMESPACE" => Value::string(XMLNS_NS),
     }
 
+    #[slots("namespace", "name")]
     class TypeInfo {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -515,6 +534,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("tagName")]
     class ElementInfo {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -590,6 +610,21 @@ pyrust_module! {
 
         fn __bool__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             Ok(Value::bool_(true))
+        }
+
+        fn __enter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let _ = _interp;
+            Ok(self_val.0.clone())
+        }
+
+        fn __exit__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            _et: PyValue,
+            _ev: PyValue,
+            _tb: PyValue,
+        ) -> Result<Value> {
+            call_method(_interp, self_val.0, "unlink", &[])?;
+            Ok(Value::none())
         }
 
         fn toxml(
@@ -2104,6 +2139,49 @@ pyrust_module! {
             Ok(Value::string(parts.concat()))
         }
 
+        #[py_name = "replaceWholeText"]
+        fn replace_whole_text(
+            #[positional_only] self_val: PyValueRef<'_>,
+            content: PyValue,
+        ) -> Result<Value> {
+            let parent = _interp.get_attr(self_val.0, "parentNode")?;
+            let mut n = _interp.get_attr(self_val.0, "previousSibling")?;
+            while !n.is_none() {
+                if matches!(get_node_type(_interp, &n), 3 | 4) {
+                    let prev = _interp.get_attr(&n, "previousSibling")?;
+                    call_method(_interp, &parent, "removeChild", &[n])?;
+                    n = prev;
+                } else {
+                    break;
+                }
+            }
+            let mut n = _interp.get_attr(self_val.0, "nextSibling")?;
+            let has_content = _interp.truthy_value(&content.0)?;
+            if !has_content {
+                call_method(
+                    _interp,
+                    &parent,
+                    "removeChild",
+                    std::slice::from_ref(self_val.0),
+                )?;
+            }
+            while !n.is_none() {
+                if matches!(get_node_type(_interp, &n), 3 | 4) {
+                    let next = _interp.get_attr(&n, "nextSibling")?;
+                    call_method(_interp, &parent, "removeChild", &[n])?;
+                    n = next;
+                } else {
+                    break;
+                }
+            }
+            if has_content {
+                _interp.assign_attr(self_val.0.clone(), "data", content.0)?;
+                Ok(self_val.0.clone())
+            } else {
+                Ok(Value::none())
+            }
+        }
+
         #[getter("isWhitespaceInElementContent")]
         fn is_whitespace_in_element_content(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let d = _interp.get_attr(self_val.0, "data")?;
@@ -2257,6 +2335,27 @@ pyrust_module! {
             Ok(Value::none())
         }
 
+        fn __getitem__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            name_or_tuple: PyValue,
+        ) -> Result<Value> {
+            let node = match name_or_tuple.0.kind() {
+                ValueKind::Tuple(items) => {
+                    call_method(_interp, self_val.0, "getNamedItemNS", items)?
+                }
+                _ => call_method(
+                    _interp,
+                    self_val.0,
+                    "getNamedItem",
+                    std::slice::from_ref(&name_or_tuple.0),
+                )?,
+            };
+            if node.is_none() {
+                return Err(PyError::key_error(name_or_tuple.0));
+            }
+            Ok(node)
+        }
+
         #[py_name = "setNamedItem"]
         fn set_named_item(#[positional_only] _self: PyValueRef<'_>, _node: PyValue) -> Result<Value> {
             Err(raise_dom_exc(
@@ -2266,8 +2365,30 @@ pyrust_module! {
             ))
         }
 
+        #[py_name = "setNamedItemNS"]
+        fn set_named_item_ns(#[positional_only] _self: PyValueRef<'_>, _node: PyValue) -> Result<Value> {
+            Err(raise_dom_exc(
+                _interp,
+                "NoModificationAllowedErr",
+                "NamedNodeMap instance is read-only",
+            ))
+        }
+
         #[py_name = "removeNamedItem"]
         fn remove_named_item(#[positional_only] _self: PyValueRef<'_>, _name: PyValue) -> Result<Value> {
+            Err(raise_dom_exc(
+                _interp,
+                "NoModificationAllowedErr",
+                "NamedNodeMap instance is read-only",
+            ))
+        }
+
+        #[py_name = "removeNamedItemNS"]
+        fn remove_named_item_ns(
+            #[positional_only] _self: PyValueRef<'_>,
+            _namespaceURI: PyValue,
+            _localName: PyValue,
+        ) -> Result<Value> {
             Err(raise_dom_exc(
                 _interp,
                 "NoModificationAllowedErr",
@@ -2287,6 +2408,7 @@ pyrust_module! {
         constants {
             "nodeType" => Value::int(10),
             "nodeValue" => Value::none(),
+            "name" => Value::none(),
             "internalSubset" => Value::none(),
         }
 
@@ -2498,23 +2620,6 @@ pyrust_module! {
             _interp.assign_attr(self_val.0.clone(), "_elem_info", Value::dict(PyDict::default()))?;
             _interp.assign_attr(self_val.0.clone(), "_id_cache", Value::dict(PyDict::default()))?;
             _interp.assign_attr(self_val.0.clone(), "_id_search_stack", Value::none())?;
-            let impl_cls = minidom_cls(_interp, "DOMImplementation")?;
-            let impl_inst = call_pos(_interp, impl_cls, &[])?;
-            _interp.assign_attr(self_val.0.clone(), "implementation", impl_inst)?;
-            Ok(Value::none())
-        }
-
-        fn __enter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            Ok(self_val.0.clone())
-        }
-
-        fn __exit__(
-            #[positional_only] self_val: PyValueRef<'_>,
-            _et: PyValue,
-            _ev: PyValue,
-            _tb: PyValue,
-        ) -> Result<Value> {
-            call_method(_interp, self_val.0, "unlink", &[])?;
             Ok(Value::none())
         }
 

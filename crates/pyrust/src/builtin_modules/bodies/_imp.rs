@@ -14,7 +14,9 @@ use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::ExpandedCallArg;
-use crate::interpreter::builtin_args::{PyBytesLike, PyIndex, PyStr, PyValueRef};
+use crate::interpreter::builtin_args::{
+    OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyStr, PyValueRef,
+};
 use crate::value::{Value, ValueKind};
 
 // Thread-local justification:
@@ -59,6 +61,61 @@ pyrust_module! {
     fn _frozen_module_names() -> Result<Value> {
         let _ = _interp;
         Ok(Value::list(Vec::new()))
+    }
+
+    fn find_frozen(
+        #[positional_only] _name: PyStr<'_>,
+        #[keyword_only]
+        #[default(false.into())]
+        withdata: PyBool,
+    ) -> Result<Value> {
+        let _ = (_interp, withdata);
+        Ok(Value::none())
+    }
+
+    fn get_frozen_object(
+        #[positional_only] name: PyStr<'_>,
+        #[positional_only]
+        #[default(OptionalArg::Omitted)]
+        data: OptValueRef<'_>,
+    ) -> Result<Value> {
+        if let Some(d) = data.as_value()
+            && !d.is_none()
+        {
+            let marshal_mod = _interp.load_module("marshal")?;
+            let loads = _interp.get_attr(&marshal_mod, "loads")?;
+            return _interp.call_function_expanded(
+                loads,
+                &[ExpandedCallArg {
+                    name: None,
+                    value: d.clone(),
+                }],
+            );
+        }
+        let mod_name: &str = &name;
+        let msg = format!("No such frozen object named '{mod_name}'");
+        if let Some(import_err_cls) = crate::interpreter::lookup_exc_class("ImportError") {
+            let exc = _interp.call_function_expanded(
+                Value::py_class(import_err_cls),
+                &[
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::string(&msg),
+                    },
+                    ExpandedCallArg {
+                        name: Some("name".to_string()),
+                        value: Value::string(mod_name),
+                    },
+                ],
+            )?;
+            return Err(PyError::raised(exc));
+        }
+        Err(PyError::named("ImportError", msg))
+    }
+
+    fn init_frozen(#[positional_only] _name: PyStr<'_>) -> Result<Value> {
+        let _ = _interp;
+        Ok(Value::none())
     }
 
     fn create_builtin(#[positional_only] spec: PyValueRef<'_>) -> Result<Value> {

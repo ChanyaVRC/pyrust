@@ -162,6 +162,25 @@ pyrust_module! {
             Ok(Value::int(cpu_count_value()?))
         }
 
+        #[getter]
+        fn reducer(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            let ctx_mod = _interp.load_module("multiprocessing.context")?;
+            if let Ok(val) = _interp.get_attr(&ctx_mod, "reduction") {
+                return Ok(val);
+            }
+            _interp.load_module("multiprocessing.reduction")
+        }
+
+        #[setter("reducer")]
+        fn set_reducer(
+            #[positional_only] _self: PyValueRef<'_>,
+            reduction: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let ctx_mod = _interp.load_module("multiprocessing.context")?;
+            _interp.assign_attr(ctx_mod, "reduction", reduction.0.clone())?;
+            Ok(Value::none())
+        }
+
         fn current_process(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             let m = _interp.load_module("multiprocessing.process")?;
             let f = _interp.get_attr(&m, "current_process")?;

@@ -136,6 +136,7 @@ pyrust_module! {
 
     exception ParseEscape;
 
+    #[slots("_attr_info", "_model", "tagName")]
     class ElementInfo {
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
@@ -193,6 +194,7 @@ pyrust_module! {
         }
     }
 
+    #[slots("filter")]
     class FilterVisibilityController {
         fn __init__(#[positional_only] self_val: PyValueRef<'_>, filter: PyValue) -> Result<Value> {
             _interp.assign_attr(self_val.0.clone(), "filter", filter.0)?;
@@ -212,10 +214,26 @@ pyrust_module! {
         }
     }
 
+    #[slots("_builder", "_level", "_old_start", "_old_end")]
     class FilterCrutch {
         fn __init__(#[positional_only] self_val: PyValueRef<'_>, builder: PyValue) -> Result<Value> {
-            _interp.assign_attr(self_val.0.clone(), "_builder", builder.0)?;
+            _interp.assign_attr(self_val.0.clone(), "_builder", builder.0.clone())?;
             _interp.assign_attr(self_val.0.clone(), "_level", Value::int(0))?;
+            if let Ok(parser) = _interp.get_attr(&builder.0, "_parser")
+                && !parser.is_none()
+            {
+                let old_s = _interp
+                    .get_attr(&parser, "StartElementHandler")
+                    .unwrap_or_else(|_| Value::none());
+                let old_e = _interp
+                    .get_attr(&parser, "EndElementHandler")
+                    .unwrap_or_else(|_| Value::none());
+                _interp.assign_attr(self_val.0.clone(), "_old_start", old_s)?;
+                _interp.assign_attr(self_val.0.clone(), "_old_end", old_e)?;
+            } else {
+                _interp.assign_attr(self_val.0.clone(), "_old_start", Value::none())?;
+                _interp.assign_attr(self_val.0.clone(), "_old_end", Value::none())?;
+            }
             Ok(Value::none())
         }
     }
@@ -227,6 +245,34 @@ pyrust_module! {
             call_pos(_interp, init, &[self_val.0.clone(), builder.0])?;
             Ok(Value::none())
         }
+
+        fn start_element_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+        ) -> Result<Value> {
+            let lvl = _interp.get_attr(self_val.0, "_level")?.as_int().unwrap_or(0);
+            _interp.assign_attr(self_val.0.clone(), "_level", Value::int(lvl + 1))?;
+            Ok(Value::none())
+        }
+
+        fn end_element_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] _args: &[Value],
+        ) -> Result<Value> {
+            let lvl = _interp.get_attr(self_val.0, "_level")?.as_int().unwrap_or(0);
+            if lvl == 0 {
+                let builder = _interp.get_attr(self_val.0, "_builder")?;
+                let parser = _interp.get_attr(&builder, "_parser")?;
+                call_method(_interp, &builder, "install", std::slice::from_ref(&parser))?;
+                let old_s = _interp.get_attr(self_val.0, "_old_start")?;
+                let old_e = _interp.get_attr(self_val.0, "_old_end")?;
+                _interp.assign_attr(parser.clone(), "StartElementHandler", old_s)?;
+                _interp.assign_attr(parser, "EndElementHandler", old_e)?;
+            } else {
+                _interp.assign_attr(self_val.0.clone(), "_level", Value::int(lvl - 1))?;
+            }
+            Ok(Value::none())
+        }
     }
 
     class Skipper("FilterCrutch") {
@@ -234,6 +280,43 @@ pyrust_module! {
             let fc = eb_cls(_interp, "FilterCrutch")?;
             let init = _interp.get_attr(&fc, "__init__")?;
             call_pos(_interp, init, &[self_val.0.clone(), builder.0])?;
+            Ok(Value::none())
+        }
+
+        fn start_element_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] args: &[Value],
+        ) -> Result<Value> {
+            let builder = _interp.get_attr(self_val.0, "_builder")?;
+            let node = _interp.get_attr(&builder, "curNode")?;
+            let old_s = _interp.get_attr(self_val.0, "_old_start")?;
+            call_pos(_interp, old_s, args)?;
+            let cur = _interp.get_attr(&builder, "curNode")?;
+            if !cur.is_identical_to(&node) {
+                let lvl = _interp.get_attr(self_val.0, "_level")?.as_int().unwrap_or(0);
+                _interp.assign_attr(self_val.0.clone(), "_level", Value::int(lvl + 1))?;
+            }
+            Ok(Value::none())
+        }
+
+        fn end_element_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] args: &[Value],
+        ) -> Result<Value> {
+            let lvl = _interp.get_attr(self_val.0, "_level")?.as_int().unwrap_or(0);
+            if lvl == 0 {
+                let builder = _interp.get_attr(self_val.0, "_builder")?;
+                let parser = _interp.get_attr(&builder, "_parser")?;
+                let old_s = _interp.get_attr(self_val.0, "_old_start")?;
+                let old_e = _interp.get_attr(self_val.0, "_old_end")?;
+                _interp.assign_attr(parser.clone(), "StartElementHandler", old_s)?;
+                _interp.assign_attr(parser, "EndElementHandler", old_e)?;
+                _interp.assign_attr(self_val.0.clone(), "_builder", Value::none())?;
+            } else {
+                _interp.assign_attr(self_val.0.clone(), "_level", Value::int(lvl - 1))?;
+                let old_e = _interp.get_attr(self_val.0, "_old_end")?;
+                call_pos(_interp, old_e, args)?;
+            }
             Ok(Value::none())
         }
     }
@@ -708,6 +791,17 @@ pyrust_module! {
             _interp.assign_attr(self_val.0.clone(), "curNode", el)?;
             Ok(Value::none())
         }
+
+        fn end_element_handler(
+            #[positional_only] self_val: PyValueRef<'_>,
+            _name: PyStr<'_>,
+        ) -> Result<Value> {
+            let cur = _interp.get_attr(self_val.0, "curNode")?;
+            let parent = _interp.get_attr(&cur, "parentNode")?;
+            _interp.assign_attr(self_val.0.clone(), "curNode", parent)?;
+            let _ = call_method(_interp, self_val.0, "_finish_end_element", &[cur]);
+            Ok(Value::none())
+        }
     }
 
     class ExpatBuilderNS("Namespaces", "ExpatBuilder") {
@@ -804,7 +898,16 @@ pyrust_module! {
         }
     }
 
-    class InternalSubsetExtractor("ExpatBuilder") {}
+    class InternalSubsetExtractor("ExpatBuilder") {
+        constants {
+            "subset" => Value::none(),
+        }
+
+        #[py_name = "getSubset"]
+        fn get_subset(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            _interp.get_attr(self_val.0, "subset")
+        }
+    }
 
     fn parse(
         file: PyValue,

@@ -134,11 +134,11 @@ crate::pyrust_int_flag! {
         OP_NO_TLSv1_3 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_3,
         OP_NO_COMPRESSION = crate::builtin_modules::ssl_engine::OP_NO_COMPRESSION,
         OP_CIPHER_SERVER_PREFERENCE = crate::builtin_modules::ssl_engine::OP_CIPHER_SERVER_PREFERENCE,
+        OP_ENABLE_MIDDLEBOX_COMPAT = crate::builtin_modules::ssl_engine::OP_ENABLE_MIDDLEBOX_COMPAT,
         OP_SINGLE_DH_USE = crate::builtin_modules::ssl_engine::OP_SINGLE_DH_USE,
         OP_SINGLE_ECDH_USE = crate::builtin_modules::ssl_engine::OP_SINGLE_ECDH_USE,
         OP_NO_TICKET = crate::builtin_modules::ssl_engine::OP_NO_TICKET,
         OP_NO_RENEGOTIATION = crate::builtin_modules::ssl_engine::OP_NO_RENEGOTIATION,
-        OP_ENABLE_MIDDLEBOX_COMPAT = crate::builtin_modules::ssl_engine::OP_ENABLE_MIDDLEBOX_COMPAT,
         OP_IGNORE_UNEXPECTED_EOF = crate::builtin_modules::ssl_engine::OP_IGNORE_UNEXPECTED_EOF,
         OP_LEGACY_SERVER_CONNECT = crate::builtin_modules::ssl_engine::OP_LEGACY_SERVER_CONNECT,
         OP_ENABLE_KTLS = super::OP_ENABLE_KTLS,
@@ -1654,6 +1654,14 @@ pub(crate) fn post_load_init(
     _SSLMethod::install_with_globals(interp, &mod_val)?;
     Options::install_with_globals(interp, &mod_val)?;
     VerifyFlags::install_with_globals(interp, &mod_val)?;
+
+    // Re-export socket constants that CPython's `ssl` imports from `socket` (#4054).
+    let sock_mod = interp.load_module("socket")?;
+    for name in ["SOCK_STREAM", "SOL_SOCKET", "SO_TYPE"] {
+        if let Ok(val) = interp.get_attr(&sock_mod, name) {
+            module.borrow_mut().insert_attr(name.to_string(), val);
+        }
+    }
 
     // Alias `CertificateError` to `SSLCertVerificationError` (CPython 3.12 parity).
     let cve_opt = module

@@ -332,6 +332,18 @@ pyrust_module! {
     }
 
     class Traversable {
+        #[classmethod]
+        fn __class_getitem__(
+            #[positional_only] cls: PyValueRef<'_>,
+            _params: PyValue,
+        ) -> Result<Value> {
+            let r = crate::interpreter::render_value_repr(_interp, cls.0)?;
+            Err(PyError::named(
+                "TypeError",
+                format!("{r} is not a generic class"),
+            ))
+        }
+
         fn iterdir(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             Err(PyError::named("NotImplementedError", "iterdir is abstract"))
         }

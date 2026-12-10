@@ -6,13 +6,16 @@
 //
 // Reference: <https://docs.python.org/3/library/wsgiref.html#module-wsgiref.headers>
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyStr, PyValue, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, value_class};
-use crate::value::{Value, ValueKind};
+use crate::value::{PyModule, Value, ValueKind};
 
 fn check_exact_str(val: &Value, label: &str) -> Result<String> {
     match val.kind() {
@@ -80,6 +83,25 @@ fn format_headers_str(pairs: &[(String, String)]) -> String {
     }
     out.push_str("\r\n");
     out
+}
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let re_mod = interp.load_module("re")?;
+    let compile_fn = interp.get_attr(&re_mod, "compile")?;
+    let tspecials = interp.call_function_expanded(
+        compile_fn,
+        &[ExpandedCallArg {
+            name: None,
+            value: Value::string(r#"[ \(\)<>@,;:\\"/\[\]\?=]"#),
+        }],
+    )?;
+    module
+        .borrow_mut()
+        .insert_attr("tspecials".to_string(), tspecials);
+    Ok(())
 }
 
 pyrust_module! {

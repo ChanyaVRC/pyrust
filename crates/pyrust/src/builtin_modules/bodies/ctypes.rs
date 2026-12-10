@@ -765,6 +765,46 @@ pyrust_module! {
         )
     }
 
+    #[cfg(windows)]
+    fn DllCanUnloadNow() -> Result<Value> {
+        let ccom = match _interp.load_module("comtypes.server.inprocserver") {
+            Ok(m) => m,
+            Err(_) => return Ok(Value::int(0)), // S_OK
+        };
+        let func = _interp.get_attr(&ccom, "DllCanUnloadNow")?;
+        _interp.call_function_expanded(func, &[])
+    }
+
+    #[cfg(windows)]
+    fn DllGetClassObject(
+        rclsid: PyValueRef<'_>,
+        riid: PyValueRef<'_>,
+        ppv: PyValueRef<'_>,
+    ) -> Result<Value> {
+        let ccom = match _interp.load_module("comtypes.server.inprocserver") {
+            Ok(m) => m,
+            Err(_) => return Ok(Value::int(-2_147_221_231)), // CLASS_E_CLASSNOTAVAILABLE
+        };
+        let func = _interp.get_attr(&ccom, "DllGetClassObject")?;
+        _interp.call_function_expanded(
+            func,
+            &[
+                ExpandedCallArg {
+                    name: None,
+                    value: rclsid.0.clone(),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: riid.0.clone(),
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: ppv.0.clone(),
+                },
+            ],
+        )
+    }
+
     fn _reset_cache() -> Result<Value> {
         clear_caches();
         Ok(Value::none())

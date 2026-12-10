@@ -171,13 +171,45 @@ pub(super) fn is_finalizing(args: &[ExpandedCallArg], fn_name: &str) -> Result<V
     Ok(Value::bool_(false))
 }
 
+#[cfg(windows)]
+use std::cell::Cell;
+
+// Thread-local justification:
+// (a) Why `thread_local!`: mirrors CPython's interpreter-level
+//     `Py_LegacyWindowsFSEncodingFlag` toggled by
+//     `sys._enablelegacywindowsfsencoding()` on Windows.
+// (b) Multi-interpreter / multi-threaded impact: each thread starts with the
+//     PEP 529 default (`false` → `"utf-8"` / `"surrogatepass"`).
+#[cfg(windows)]
+thread_local! {
+    static LEGACY_WINDOWS_FS_ENCODING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(windows)]
+pub(super) fn enablelegacywindowsfsencoding(
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_args(args, fn_name, "_enablelegacywindowsfsencoding")?;
+    LEGACY_WINDOWS_FS_ENCODING.with(|flag| flag.set(true));
+    Ok(Value::none())
+}
+
 pub(super) fn getfilesystemencoding(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_args(args, fn_name, "getfilesystemencoding")?;
+    #[cfg(windows)]
+    if LEGACY_WINDOWS_FS_ENCODING.with(Cell::get) {
+        return Ok(Value::string("mbcs"));
+    }
     Ok(Value::string("utf-8"))
 }
 
 pub(super) fn getfilesystemencodeerrors(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_args(args, fn_name, "getfilesystemencodeerrors")?;
+    #[cfg(windows)]
+    if LEGACY_WINDOWS_FS_ENCODING.with(Cell::get) {
+        return Ok(Value::string("replace"));
+    }
     let err = if cfg!(windows) {
         "surrogatepass"
     } else {

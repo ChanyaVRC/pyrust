@@ -671,6 +671,15 @@ pyrust_module! {
 
     #[native_state(MetadataState)]
     class PackageMetadata {
+        #[classmethod]
+        fn __class_getitem__(
+            #[positional_only] cls: PyValueRef<'_>,
+            _params: PyValue,
+        ) -> Result<Value> {
+            let r = render_value_repr(_interp, cls.0)?;
+            Err(PyError::named("TypeError", format!("{r} is not a generic class")))
+        }
+
         fn __init__(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(OptionalArg::Omitted)] raw: OptValueRef<'_>,
@@ -978,6 +987,45 @@ pyrust_module! {
 
         fn __len__(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             Ok(Value::int(3))
+        }
+
+        fn __getitem__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            item: PyValue,
+        ) -> Result<Value> {
+            if let Ok(warnings_mod) = _interp.load_module("warnings")
+                && let Ok(warn_fn) = _interp.get_attr(&warnings_mod, "warn")
+            {
+                let dep_cls = crate::interpreter::lookup_exc_class("DeprecationWarning")
+                    .map(Value::py_class)
+                    .unwrap_or_else(Value::none);
+                let _ = _interp.call_function_expanded(
+                    warn_fn,
+                    &[
+                        ExpandedCallArg {
+                            name: None,
+                            value: Value::string(
+                                "EntryPoint tuple interface is deprecated. Access members by name.",
+                            ),
+                        },
+                        ExpandedCallArg {
+                            name: None,
+                            value: dep_cls,
+                        },
+                        ExpandedCallArg {
+                            name: Some("stacklevel".to_string()),
+                            value: Value::int(2),
+                        },
+                    ],
+                );
+            }
+            let tup = Value::tuple(vec![
+                _interp.get_attr(self_val.0, "name")?,
+                _interp.get_attr(self_val.0, "value")?,
+                _interp.get_attr(self_val.0, "group")?,
+            ]);
+            let gi = _interp.get_attr(&tup, "__getitem__")?;
+            call_pos(_interp, gi, &[item.0])
         }
     }
 

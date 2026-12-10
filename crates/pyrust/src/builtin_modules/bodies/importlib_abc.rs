@@ -632,6 +632,17 @@ pyrust_module! {
             Ok(Value::bytes(bytes))
         }
 
+        fn get_resource_reader(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[default(OptionalArg::Omitted)] _name: OptValueRef<'_>,
+            #[varargs] _args: &[Value],
+            #[varkwargs] _kwargs: IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let readers_mod = _interp.load_module("importlib.resources.readers")?;
+            let file_reader_cls = _interp.get_attr(&readers_mod, "FileReader")?;
+            call_pos(_interp, file_reader_cls, std::slice::from_ref(self_val.0))
+        }
+
         fn is_package(
             #[positional_only] self_val: PyValueRef<'_>,
             fullname: PyValue,

@@ -71,6 +71,17 @@ pub(crate) fn post_load_init(
 }
 
 pyrust_module! {
+    constants {
+        #[cfg(windows)]
+        "path_sep" => Value::string("\\"),
+        #[cfg(not(windows))]
+        "path_sep" => Value::string("/"),
+        #[cfg(windows)]
+        "path_separators" => Value::string("\\/"),
+        #[cfg(not(windows))]
+        "path_separators" => Value::string("/"),
+    }
+
     /// Convert a 32-bit integer to little-endian.
     fn _pack_uint32(x: PyIndex) -> Result<Value> {
         let v = x.expect_i64("_pack_uint32", "x")?;
