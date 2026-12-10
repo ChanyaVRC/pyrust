@@ -1,7 +1,5 @@
 //! Docstrings for the native `zoneinfo` module (CPython 3.12.3 parity).
 
-pub(super) const MODULE_DOC: &str = "IANA time zone support (PEP 615).";
-
 pub(super) const ZONEINFO_DOC: &str =
     "Concrete datetime.tzinfo implementation representing an IANA time zone.";
 

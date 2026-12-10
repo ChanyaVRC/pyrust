@@ -10,8 +10,6 @@ use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyStr, PyValue, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter, lookup_exc_class, render_value_repr};
 use crate::value::{PyModule, Value, ValueKind};
-
-const MODULE_DOC: &str = "Conversion pipeline templates.";
 const DEPRECATION_MSG: &str = "'pipes' is deprecated and slated for removal in Python 3.13";
 
 const FILEIN_FILEOUT: &str = "ff";
@@ -299,7 +297,6 @@ pub(crate) fn post_load_init(
     )?;
 
     let mut m = module.borrow_mut();
-    m.insert_attr("__doc__".to_string(), Value::string(MODULE_DOC));
     m.insert_attr("re".to_string(), re_mod);
     m.insert_attr("os".to_string(), os_mod);
     m.insert_attr("tempfile".to_string(), tempfile_mod);

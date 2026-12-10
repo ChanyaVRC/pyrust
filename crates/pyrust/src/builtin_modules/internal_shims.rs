@@ -1012,9 +1012,6 @@ define_reexport_shims! {
 
     // CPython 3.12.3 pure-Python reference modules (#3974).
     _pyio {
-        constants {
-            "__doc__" => Value::string("Python implementation of the io module.\n"),
-        }
         init(interp, module) {
             copy_selected_from(interp, "io", &["__all__"], module)?;
             copy_all_from(interp, "io", module)?;
@@ -1089,7 +1086,6 @@ define_reexport_shims! {
             ),
         }
         init(interp, module) {
-            copy_selected_from(interp, "decimal", &["__doc__"], module)?;
             copy_all_from(interp, "decimal", module)
         }
     },
@@ -1315,10 +1311,6 @@ pub mod _tokenize {
     }
 
     pyrust_module! {
-        constants {
-            "__doc__" => Value::string("Tokenizer iterator implemented in native Rust."),
-        }
-
         #[native_state(TokenizerIterState)]
         class TokenizerIter {
             fn __new__(

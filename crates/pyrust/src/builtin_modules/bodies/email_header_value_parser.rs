@@ -28,9 +28,6 @@ use crate::interpreter::builtin_args::{OptValueRef, PyBool, PyStr, PyValue, PyVa
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyModule, Value, ValueKind};
 
-const MODULE_DOC: &str =
-    "Header value parser implementing various email-related RFC parsing rules.";
-
 fn pair_val((tok, rem): (Value, String)) -> Value {
     Value::tuple(vec![tok, Value::string(rem)])
 }
@@ -244,7 +241,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "__package__" => Value::string("email"),
     }
 

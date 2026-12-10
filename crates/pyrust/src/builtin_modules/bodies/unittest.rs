@@ -680,7 +680,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(docs::MODULE_DOC),
         "__package__" => Value::string("unittest"),
         "__path__" => Value::list(Vec::new()),
         "__unittest" => Value::bool_(true),

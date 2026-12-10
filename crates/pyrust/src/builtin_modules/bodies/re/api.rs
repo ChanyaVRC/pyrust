@@ -1150,6 +1150,7 @@ pub(super) fn install_regex_flag(
         &[Value::string("RegexFlag"), names],
         &[("module", Value::string("re")), ("boundary", keep)],
     )?;
+    interp.assign_attr(class.clone(), "__doc__", Value::string("An enumeration."))?;
     // `_numeric_repr_ = hex`
     interp.assign_attr(
         class.clone(),

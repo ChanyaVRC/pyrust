@@ -7,7 +7,8 @@ Run with the CI-pinned CPython 3.12.3 (any other version may differ):
 Design
 ------
 * Discovers every built-in stdlib module declared in PyRust's
-  `crates/pyrust/src/builtin_modules/mod.rs` and `asyncio_submodules.rs`.
+  `crates/pyrust/src/builtin_modules/mod.rs`, `asyncio_submodules.rs`,
+  `encodings_codecs.rs`, and `internal_shims.rs`.
 * Excludes `builtins` (already covered by U20 `pyrust_builtins::builtin_doc`),
   internal CLI/data-only shims, and GUI/browser/side-effect modules
   (`tkinter`, `_tkinter`, `turtle`, `turtledemo`, `idlelib`, `antigravity`,
@@ -169,6 +170,18 @@ def discover_pyrust_modules(repo_root: pathlib.Path) -> list[str]:
     async_rs = (bm_dir / "asyncio_submodules.rs").read_text(encoding="utf-8")
     modules.update(re.findall(r'"(asyncio\.[A-Za-z0-9_.]+)"', async_rs))
 
+    enc_rs = (bm_dir / "encodings_codecs.rs").read_text(encoding="utf-8")
+    modules.update(re.findall(r'"(encodings\.[A-Za-z0-9_]+)"', enc_rs))
+
+    shim_rs = (bm_dir / "internal_shims.rs").read_text(encoding="utf-8")
+    shim_match = re.search(r"register_shim_dispatch!\s*\((.*?)\);", shim_rs, re.S)
+    if not shim_match:
+        raise RuntimeError("Could not find `register_shim_dispatch!(...)` in internal_shims.rs")
+    for raw_line in shim_match.group(1).splitlines():
+        line = raw_line.split("//", 1)[0].strip().rstrip(",")
+        if line and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", line):
+            modules.add(line)
+
     return sorted(modules)
 
 
@@ -240,6 +253,10 @@ def record_class(
         and isinstance(cls_qual, str)
         and cls_mod != "builtins"
         and "<locals>" not in cls_qual
+        # Pure-Python reference modules (e.g. `_pydecimal`, which spoofs
+        # `__name__ = 'decimal'`) must never overwrite the C-accelerated
+        # public module's class entries in the table.
+        and not mod_name.startswith("_py")
     ):
         candidate = f"{cls_mod}.{cls_qual}"
         if candidate != f"{mod_name}.{attr_prefix}":
@@ -283,10 +300,42 @@ def record_class(
                 entries[f"{mod_name}.{attr_prefix}.{member_name}"] = member_doc
                 if canon_prefix is not None:
                     entries.setdefault(f"{canon_prefix}.{member_name}", member_doc)
+                if (
+                    isinstance(cls_qual, str)
+                    and cls_qual != attr_prefix
+                    and "<locals>" not in cls_qual
+                ):
+                    entries.setdefault(f"{mod_name}.{cls_qual}.{member_name}", member_doc)
+                if isinstance(raw, types.FunctionType) and not mod_name.startswith("_py"):
+                    raw_mod = getattr(raw, "__module__", None)
+                    raw_qual = getattr(raw, "__qualname__", None)
+                    if (
+                        isinstance(raw_mod, str)
+                        and isinstance(raw_qual, str)
+                        and raw_mod != "builtins"
+                        and "<locals>" not in raw_qual
+                    ):
+                        entries.setdefault(f"{raw_mod}.{raw_qual}", member_doc)
+                elif isinstance(raw, types.BuiltinFunctionType):
+                    raw_self = getattr(raw, "__self__", None)
+                    if raw_self is not None and not isinstance(raw_self, types.ModuleType):
+                        self_cls = type(raw_self)
+                        self_mod = getattr(self_cls, "__module__", None)
+                        self_qual = getattr(self_cls, "__qualname__", None)
+                        if (
+                            isinstance(self_mod, str)
+                            and isinstance(self_qual, str)
+                            and self_mod != "builtins"
+                            and "<locals>" not in self_qual
+                        ):
+                            entries.setdefault(
+                                f"{self_mod}.{self_qual}.{member_name}", member_doc
+                            )
                 base_mod = getattr(base, "__module__", None)
                 base_qual = getattr(base, "__qualname__", None)
                 if (
                     base is not cls
+                    and not mod_name.startswith("_py")
                     and isinstance(base_mod, str)
                     and isinstance(base_qual, str)
                     and base_mod != "builtins"
@@ -346,6 +395,32 @@ def collect_docstrings(repo_root: pathlib.Path) -> dict[str, str]:
                 # Capture structseq classes exposed via singleton instances
                 # (e.g. `sys.version_info`, `sys.flags`, `sys.float_info`, ...).
                 record_class(entries, mod_name, type(val).__name__, type(val))
+            else:
+                # Capture special-form / special-alias objects carrying their
+                # own per-instance docstring (whether via `__dict__` or
+                # `__slots__`, e.g. `typing.Optional`, `typing.Union`,
+                # `typing.ClassVar`, `typing.Final`, `typing.Literal`,
+                # `typing.Callable`, `typing.List`, `typing.Dict`, ...).
+                val_cls = type(val)
+                if getattr(val_cls, "__module__", None) == mod_name:
+                    own_doc = getattr(val, "__doc__", None)
+                    if isinstance(own_doc, str):
+                        cls_doc = getattr(val_cls, "__doc__", None)
+                        val_dict = getattr(val, "__dict__", None)
+                        has_own = (isinstance(val_dict, dict) and "__doc__" in val_dict) or (
+                            own_doc != cls_doc
+                        )
+                        if has_own:
+                            entries[f"{mod_name}.{attr_name}"] = own_doc
+                        elif (
+                            isinstance(cls_doc, str)
+                            and val_cls.__name__.startswith("_")
+                            and "<locals>" not in getattr(val_cls, "__qualname__", "")
+                        ):
+                            # Capture private enum/helper classes exposed via
+                            # public module members (e.g. `ssl._SSLMethod` via
+                            # `ssl.PROTOCOL_TLS`).
+                            entries.setdefault(f"{mod_name}.{val_cls.__name__}", cls_doc)
 
     for key in OS_SPECIFIC_KEYS:
         entries.pop(key, None)

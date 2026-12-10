@@ -11,8 +11,6 @@ use crate::interpreter::builtin_args::{PyStr, PyValue, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyModule, Value};
 
-const MODULE_DOC: &str = "\nLib/ctypes.util.find_library() support for AIX\nSimilar approach as done for Darwin support by using separate files\nbut unlike Darwin - no extension such as ctypes.macholib.*\n";
-
 fn type_error(msg: impl Into<String>) -> PyError {
     PyError::named("TypeError", msg)
 }
@@ -109,7 +107,6 @@ pub(crate) fn post_load_init(
     let aix_abi = Value::int(ptr_bytes * 8);
 
     let mut m = module.borrow_mut();
-    m.insert_attr("__doc__".to_string(), Value::string(MODULE_DOC));
     m.insert_attr(
         "__author__".to_string(),
         Value::string("Michael Felt <aixtools@felt.demon.nl>"),

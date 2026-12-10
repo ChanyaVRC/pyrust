@@ -210,19 +210,13 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
             #[cfg(windows)]
             {
                 Some(
-                    "Return a dictionary of scheme -> proxy server URL mappings.\n\n\
-        Returns settings gathered from the environment, if specified,\n\
-        or the registry.\n\n        ",
+                    "Return a dictionary of scheme -> proxy server URL mappings.\n\n        Returns settings gathered from the environment, if specified,\n        or the registry.\n\n        ",
                 )
             }
             #[cfg(not(windows))]
             {
                 Some(
-                    "Return a dictionary of scheme -> proxy server URL mappings.\n\n\
-    Scan the environment for variables named <scheme>_proxy;\n\
-    this seems to be the standard convention.  If you need a\n\
-    different way, you can pass a proxies dictionary to the\n\
-    [Fancy]URLopener constructor.\n    ",
+                    "Return a dictionary of scheme -> proxy server URL mappings.\n\n    Scan the environment for variables named <scheme>_proxy;\n    this seems to be the standard convention.  If you need a\n    different way, you can pass a proxies dictionary to the\n    [Fancy]URLopener constructor.\n    ",
                 )
             }
         }
@@ -230,17 +224,13 @@ pub(super) fn callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
             #[cfg(windows)]
             {
                 Some(
-                    "Return True, if host should be bypassed.\n\n\
-        Checks proxy settings gathered from the environment, if specified,\n\
-        or the registry.\n\n        ",
+                    "Return True, if host should be bypassed.\n\n        Checks proxy settings gathered from the environment, if specified,\n        or the registry.\n\n        ",
                 )
             }
             #[cfg(not(windows))]
             {
                 Some(
-                    "Test if proxies should not be used for a particular host.\n\n\
-    Checks the proxy dict for the value of no_proxy, which should\n\
-    be a list of comma separated DNS suffixes, or '*' for all hosts.\n\n    ",
+                    "Test if proxies should not be used for a particular host.\n\n    Checks the proxy dict for the value of no_proxy, which should\n    be a list of comma separated DNS suffixes, or '*' for all hosts.\n\n    ",
                 )
             }
         }

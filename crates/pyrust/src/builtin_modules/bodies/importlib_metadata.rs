@@ -598,6 +598,11 @@ pub(crate) fn post_load_init(
     {
         crate::builtin_modules::macros::link_class_bases(df_rc, vec![Rc::clone(mpf_rc)]);
         if let Some(ctx_cls) = ctx_opt {
+            if let ValueKind::PyClass(ctx_rc) = ctx_cls.kind() {
+                let mut ctx = ctx_rc.borrow_mut();
+                ctx.name = "Context".to_string();
+                ctx.qualname = "DistributionFinder.Context".to_string();
+            }
             df_rc
                 .borrow_mut()
                 .attrs

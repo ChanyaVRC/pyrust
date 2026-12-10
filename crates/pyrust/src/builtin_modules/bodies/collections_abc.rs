@@ -890,6 +890,12 @@ pyrust_module! {
         fn __qualname__(#[state] st: &registration::AbstractMethodState) -> Result<Value> {
             Ok(Value::string(&st.qualname))
         }
+
+        #[getter]
+        fn __doc__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let func = with_state(self_val.0, |st| Ok(st.func.clone()))?;
+            _interp.get_attr(&func, "__doc__")
+        }
     }
 
     #[native_state(registration::BoundAbstractMethodState)]
@@ -907,6 +913,12 @@ pyrust_module! {
         #[getter]
         fn __self__(#[state] st: &registration::BoundAbstractMethodState) -> Result<Value> {
             Ok(st.instance.clone())
+        }
+
+        #[getter]
+        fn __doc__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let func = with_state(self_val.0, |st| Ok(st.func.clone()))?;
+            _interp.get_attr(&func, "__doc__")
         }
 
         #[getter]

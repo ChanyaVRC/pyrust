@@ -21,14 +21,6 @@ use crate::interpreter::{
 };
 use crate::value::{PyModule, Value, ValueKind};
 
-const PYLONG_DOC: &str = "Python implementations of some algorithms for use by longobject.c.\n\
-The goal is to provide asymptotically faster algorithms that can be\n\
-used for operations on integers with many digits.  In those cases, the\n\
-performance overhead of the Python implementation is not significant\n\
-since the asymptotic behavior is what dominates runtime. Functions\n\
-provided by this module should be considered private and not part of any\n\
-public API.";
-
 #[inline]
 fn positional(value: Value) -> ExpandedCallArg {
     ExpandedCallArg { name: None, value }
@@ -181,7 +173,6 @@ pub(crate) fn post_load_init(
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(PYLONG_DOC),
         "_DIV_LIMIT" => Value::int(4000),
     }
 

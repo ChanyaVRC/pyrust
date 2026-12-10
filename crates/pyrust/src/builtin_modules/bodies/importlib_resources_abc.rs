@@ -271,6 +271,12 @@ pyrust_module! {
             let func = with_state(self_val.0, |st| Ok(st.func.clone()))?;
             call_with_args_kwargs(_interp, func, args, &kwargs)
         }
+
+        #[getter]
+        fn __doc__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
+            let func = with_state(self_val.0, |st| Ok(st.func.clone()))?;
+            _interp.get_attr(&func, "__doc__")
+        }
     }
 
     #[native_state(BoundAbstractMethodState)]

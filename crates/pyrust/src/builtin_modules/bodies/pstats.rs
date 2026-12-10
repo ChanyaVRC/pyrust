@@ -676,6 +676,11 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
         },
     ];
     if let Ok(sort_key_cls) = interp.call_function_expanded(str_enum_cls, &call_args) {
+        let _ = interp.assign_attr(
+            sort_key_cls.clone(),
+            "__doc__",
+            Value::string("An enumeration."),
+        );
         // Register CPython multi-value aliases ('ncalls', 'cumtime', 'module', 'tottime')
         // in `_value2member_map_` so `SortKey('ncalls') is SortKey.CALLS`, etc.
         if let Ok(v2m) = interp.get_attr(&sort_key_cls, "_value2member_map_") {

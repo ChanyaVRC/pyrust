@@ -346,7 +346,53 @@ pub(crate) fn for_registry_key(registry_key: &str) -> Option<&'static str> {
     let key = registry_key
         .strip_suffix(".__get__")
         .unwrap_or(registry_key);
-    table().lookup(key)
+    let tbl = table();
+    if let Some(doc) = tbl.lookup(key) {
+        return Some(doc);
+    }
+    // Property getters registered as `<mod>.<Class>._get_<field>` (e.g.
+    // `collections.deque._get_maxlen`, `collections.defaultdict._get_default_factory`).
+    if let Some((prefix, attr)) = key.rsplit_once("._get_") {
+        let field_key = format!("{prefix}.{attr}");
+        if let Some(doc) = tbl.lookup(&field_key) {
+            return Some(doc);
+        }
+    }
+    // Module functions given a synthetic `._module.` infix so they bind as
+    // methods when attached to classes (e.g. `enum._module.global_str`).
+    if let Some(rest) = key.strip_prefix("enum._module.") {
+        let flat_key = format!("enum.{rest}");
+        if let Some(doc) = tbl.lookup(&flat_key) {
+            return Some(doc);
+        }
+    }
+    // Re-homed stdlib classes whose Rust registration module differs from
+    // CPython's defining module (`importlib.machinery.*` -> `_frozen_importlib_external.*`,
+    // `hashlib.HASH*` -> `_hashlib.HASH*`, `csv.Writer.*` -> `_csv.writer.*`,
+    // `asyncio.{Process,SubprocessStreamProtocol,_SubprocessTransport}.*`).
+    const PREFIX_REMAPS: &[(&str, &str)] = &[
+        ("importlib.machinery.", "_frozen_importlib_external."),
+        ("hashlib.HASH", "_hashlib.HASH"),
+        ("csv.Writer.", "_csv.writer."),
+        ("asyncio.Process.", "asyncio.subprocess.Process."),
+        (
+            "asyncio.SubprocessStreamProtocol.",
+            "asyncio.subprocess.SubprocessStreamProtocol.",
+        ),
+        (
+            "asyncio._SubprocessTransport.",
+            "asyncio.base_subprocess.BaseSubprocessTransport.",
+        ),
+    ];
+    for &(from, to) in PREFIX_REMAPS {
+        if let Some(rest) = key.strip_prefix(from) {
+            let alt = format!("{to}{rest}");
+            if let Some(doc) = tbl.lookup(&alt) {
+                return Some(doc);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -354,11 +400,12 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
-    /// SHA-256 over the sorted `(key, doc)` stream of the pre-#4010 monolithic
-    /// `PRDOC1` blob (`u32le len | key | u32le len | doc` per entry), computed
-    /// with `tools/generate_stdlib_docstrings.py --digest`.
-    const PRE_W2_DIGEST: &str = "8193e913cbd3704138f4ea64ced7f5bffc064cfbb3ed1bc66bcb64d0968660b6";
-    const PRE_W2_ENTRY_COUNT: usize = 34_831;
+    /// SHA-256 over the sorted `(key, doc)` stream of the generated `PRDOC2`
+    /// blob (`u32le len | key | u32le len | doc` per entry), computed with
+    /// `tools/generate_stdlib_docstrings.py --digest` (issues #4010, #4056).
+    const EXPECTED_DIGEST: &str =
+        "f4233edbfbe3e910c67554ab843aa04ad04f7765febe6316a80ddd1b6b1422e3";
+    const EXPECTED_ENTRY_COUNT: usize = 43_329;
 
     /// A fresh, independent table (own `OnceLock`s and decode counter) so the
     /// laziness and concurrency tests are not affected by other tests having
@@ -421,16 +468,36 @@ mod tests {
         assert_eq!(module_doc("builtins"), None);
         assert_eq!(module_doc("definitely_not_a_stdlib_module"), None);
         assert_eq!(for_registry_key("len"), None);
+        // Issue #4056 coverage: encodings.*, internal shims, Wave L, typing special forms,
+        // and remapped registry keys.
+        assert!(module_doc("encodings.utf_8").is_some_and(|d| d.contains("utf-8")));
+        assert!(module_doc("_abc").is_some_and(|d| d.contains("ABCMeta")));
+        assert!(module_doc("aifc").is_some_and(|d| d.contains("AIFF")));
+        assert!(
+            lookup_class("typing", "Optional", "Optional")
+                .is_some_and(|d| d.contains("Union[X, None]"))
+        );
+        assert!(
+            for_registry_key("collections.deque._get_maxlen")
+                .is_some_and(|d| d.contains("maximum size"))
+        );
+        assert!(
+            for_registry_key("enum._module.global_str").is_some_and(|d| d.contains("enum_name"))
+        );
+        assert!(
+            for_registry_key("importlib.machinery.FileLoader.get_data")
+                .is_some_and(|d| d.contains("raw bytes"))
+        );
     }
 
-    /// Exhaustive equivalence proof against the pre-#4010 monolithic blob:
-    /// entry count, strict global sort, chunk-boundary consistency, a SHA-256
-    /// over the full sorted `(key, doc)` stream, and a per-key lookup
-    /// round-trip through the public search path.
+    /// Exhaustive integrity proof for the chunked `PRDOC2` blob: entry count,
+    /// strict global sort, chunk-boundary consistency, SHA-256 over the full
+    /// sorted `(key, doc)` stream, and per-key lookup round-trip through the
+    /// public search path.
     #[test]
-    fn chunked_blob_is_exactly_equivalent_to_pre_w2_monolithic_blob() {
+    fn chunked_blob_integrity_and_round_trip() {
         let tbl = fresh_table();
-        assert_eq!(tbl.entry_count, PRE_W2_ENTRY_COUNT);
+        assert_eq!(tbl.entry_count, EXPECTED_ENTRY_COUNT);
         assert!(tbl.index.len() > 1, "expected a multi-chunk blob");
 
         // Chunk-local invariants: index first_key == chunk's first key, and the
@@ -469,9 +536,9 @@ mod tests {
                 total += 1;
             }
         }
-        assert_eq!(total, PRE_W2_ENTRY_COUNT);
+        assert_eq!(total, EXPECTED_ENTRY_COUNT);
         let digest = crate::builtin_modules::hashlib::sha256_digest_chunks(&[&stream]);
-        assert_eq!(hex(&digest), PRE_W2_DIGEST, "(key, doc) stream digest");
+        assert_eq!(hex(&digest), EXPECTED_DIGEST, "(key, doc) stream digest");
 
         // Every key resolves through the index + chunk binary searches to the
         // exact doc it was stored with (same `&'static str` bytes and pointer).

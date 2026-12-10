@@ -33,8 +33,6 @@ use crate::interpreter::{
 };
 use crate::value::{InstanceAttrs, PyInstance, Value, ValueKind};
 
-const MODULE_DOC: &str = "HMAC (Keyed-Hashing for Message Authentication) module.\n\nImplements the HMAC algorithm as described by RFC 2104.";
-
 const HMAC_DOC: &str = "RFC 2104 HMAC class.  Also complies with RFC 4231.\n\n    This supports the API for Cryptographic Hash Functions (PEP 247).\n    ";
 
 // `def`s of `Lib/hmac.py`: CPython reports arity errors for these in the
@@ -674,7 +672,6 @@ fn compare_digest_impl(args: &[ExpandedCallArg]) -> Result<Value> {
 
 pyrust_module! {
     constants {
-        "__doc__" => Value::string(MODULE_DOC),
         "trans_5C" => Value::bytes(translation_table(0x5c)),
         "trans_36" => Value::bytes(translation_table(0x36)),
         "digest_size" => Value::none(),

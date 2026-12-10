@@ -252,15 +252,6 @@ pyrust_module! {
             Ok(Value::none())
         }
 
-        fn get_all_start_methods(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
-            Ok(Value::list(
-                platform_all_start_methods()
-                    .iter()
-                    .map(Value::string)
-                    .collect(),
-            ))
-        }
-
         fn get_start_method(
             #[positional_only] self_val: PyValueRef<'_>,
             #[default(false.into())] allow_none: PyBool,
@@ -505,6 +496,15 @@ pyrust_module! {
         fn process_cls(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
             let m = _interp.load_module("multiprocessing.context")?;
             _interp.get_attr(&m, "Process")
+        }
+
+        fn get_all_start_methods(#[positional_only] _self: PyValueRef<'_>) -> Result<Value> {
+            Ok(Value::list(
+                platform_all_start_methods()
+                    .iter()
+                    .map(Value::string)
+                    .collect(),
+            ))
         }
     }
 }

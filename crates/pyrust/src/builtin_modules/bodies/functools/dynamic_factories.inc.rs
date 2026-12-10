@@ -241,7 +241,11 @@ def _bind_descriptor(func, obj, cls):
     return func
 
 class singledispatchmethod:
-    '''Single-dispatch generic method descriptor (Python 3.8+/3.11+).'''
+    '''Single-dispatch generic method descriptor.
+
+    Supports wrapping existing descriptors and handles non-descriptor
+    callables as instance methods.
+    '''
 
     def __init__(self, func):
         if not callable(func) and not hasattr(func, '__get__'):
@@ -250,6 +254,10 @@ class singledispatchmethod:
         self.func = func
 
     def register(self, cls, method=None):
+        '''generic_method.register(cls, func) -> func
+
+        Registers a new implementation for the given *cls* on a *generic_method*.
+        '''
         return self.dispatcher.register(cls, func=method)
 
     def __get__(self, obj, cls=None):
@@ -269,7 +277,12 @@ class singledispatchmethod:
 
 
 class partialmethod:
-    '''Method descriptor with partial application of the given arguments and keywords.'''
+    '''Method descriptor with partial application of the given arguments
+    and keywords.
+
+    Supports wrapping existing descriptors and handles non-descriptor
+    callables as instance methods.
+    '''
 
     def __init__(self, func, /, *args, **keywords):
         if not callable(func) and not hasattr(func, '__get__'):
