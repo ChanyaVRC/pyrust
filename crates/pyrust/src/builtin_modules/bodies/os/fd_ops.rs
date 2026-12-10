@@ -890,6 +890,23 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
         return Err(ebadf_py_error());
     }
     if fd == fd2 {
+        #[cfg(target_os = "linux")]
+        if !inheritable {
+            // CPython 3.12 uses `dup3(fd, fd2, O_CLOEXEC)` on Linux when
+            // `inheritable=False`, which fails with `EINVAL` when `fd == fd2`.
+            if fd > i32::MAX as i64 {
+                return Err(ebadf_py_error());
+            }
+            // SAFETY: `dup3` with `fd == fd2` safely returns -1 with EINVAL.
+            let rc = unsafe { libc::dup3(fd as libc::c_int, fd2 as libc::c_int, libc::O_CLOEXEC) };
+            if rc < 0 {
+                return Err(PyError::from_io_error(
+                    &std::io::Error::last_os_error(),
+                    None,
+                ));
+            }
+            return Ok(Value::int(rc as i64));
+        }
         // Verify fd is valid; per PEP 446, only `inheritable=False` updates it.
         let _ = get_inheritable(fd)?;
         if !inheritable {
@@ -912,12 +929,21 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
                 None,
             ));
         }
-        // Detach any tracked `File` at `fd2` without closing it yet; `dup2`
+        // Detach any tracked `File` at `fd2` without closing it yet; `dup2`/`dup3`
         // closes old `fd2` atomically, and on error we put it back.
         let old_file = {
             let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
             table.remove(&fd2)
         };
+        #[cfg(target_os = "linux")]
+        let res = if !inheritable {
+            // SAFETY: `dup3` atomically duplicates `fd` onto `fd2` with `O_CLOEXEC`.
+            unsafe { libc::dup3(fd as libc::c_int, fd2 as libc::c_int, libc::O_CLOEXEC) }
+        } else {
+            // SAFETY: `dup2` duplicates `fd` onto `fd2`, atomically closing old `fd2`.
+            unsafe { libc::dup2(fd as libc::c_int, fd2 as libc::c_int) }
+        };
+        #[cfg(not(target_os = "linux"))]
         // SAFETY: `dup2` duplicates `fd` onto `fd2`, atomically closing old `fd2`.
         let res = unsafe { libc::dup2(fd as libc::c_int, fd2 as libc::c_int) };
         if res < 0 {
@@ -933,6 +959,7 @@ pub(super) fn dup2(fd: i64, fd2: i64, inheritable: bool) -> Result<Value> {
             // `Drop` close the newly installed descriptor.
             let _ = old.into_raw_fd();
         }
+        #[cfg(not(target_os = "linux"))]
         set_fd_inheritable_raw(res, inheritable).map_err(|e| PyError::from_io_error(&e, None))?;
         if res >= 3 {
             // SAFETY: `res` is a newly created descriptor at `fd2`.

@@ -67,15 +67,22 @@ try:
 finally:
     os.close(10)
 
-# dup2(fd, fd, inheritable) parity (PEP 446: True preserves, False clears)
+# dup2(fd, fd, inheritable) parity (PEP 446: True preserves; False uses dup3 on Linux -> EINVAL)
 orig_inh1 = os.get_inheritable(1)
 try:
     os.set_inheritable(1, False)
     assert os.dup2(1, 1, True) == 1
     assert os.get_inheritable(1) is False
     os.set_inheritable(1, True)
-    assert os.dup2(1, 1, False) == 1
-    assert os.get_inheritable(1) is False
+    if sys.platform.startswith("linux"):
+        try:
+            os.dup2(1, 1, False)
+            raise AssertionError("expected EINVAL on Linux dup2(1, 1, False)")
+        except OSError as exc:
+            assert exc.errno == errno.EINVAL, exc
+    else:
+        assert os.dup2(1, 1, False) == 1
+        assert os.get_inheritable(1) is False
 finally:
     os.set_inheritable(1, orig_inh1)
 
