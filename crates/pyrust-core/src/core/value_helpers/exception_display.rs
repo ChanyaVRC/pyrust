@@ -310,11 +310,7 @@ fn exception_to_string(instance: &Rc<RefCell<PyInstance>>) -> String {
         } else {
             ("Errno", errno_val)
         };
-        let base = format!(
-            "[{label} {}] {}",
-            or_none(code_val),
-            or_none(strerror_val)
-        );
+        let base = format!("[{label} {}] {}", or_none(code_val), or_none(strerror_val));
         match (filename_val, code_val.zip(strerror_val)) {
             (Some(fname), _) => {
                 let with_fname = format!("{}: {}", base, fname.repr_raw());

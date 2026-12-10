@@ -585,7 +585,7 @@ pub(super) fn utime(
         if rc < 0 {
             return Err(PyError::from_io_error(
                 &std::io::Error::last_os_error(),
-                Some(&p_disp),
+                None,
             ));
         }
         Ok(Value::none())
