@@ -316,6 +316,44 @@ impl Interpreter {
         captured
     }
 
+    /// Snapshot `globals["__name__"]` from `env`'s defining root, matching
+    /// CPython 3.12.3's `PyFunction_New` (`f.__module__`) and
+    /// `type_new_set_module` (#4039). Only the globals mapping is consulted:
+    /// a class-body or `exec` locals binding never applies. Returns
+    /// `Value::unset()` when the key is absent; the value is otherwise
+    /// returned verbatim (CPython accepts any object, including `None`).
+    ///
+    /// Fast path: probes the root namespace's memoized capture, which shares
+    /// the `__builtins__` capture's invalidation surface (#4014), so creating
+    /// a function costs no globals lookup while `__name__` is unchanged.
+    #[inline]
+    pub(crate) fn capture_globals_module_name_for_env(&self, env: &pyrust_core::EnvRef) -> Value {
+        match env.borrow().cached_module_name_capture() {
+            Some(captured) => captured,
+            None => self.capture_globals_module_name_for_env_slow(env),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_globals_module_name_for_env_slow(&self, env: &pyrust_core::EnvRef) -> Value {
+        let root = crate::interpreter::module_env(env);
+        let root_ref = root.borrow();
+        let candidate = if root_ref.namespace_mapping_authoritative() {
+            root_ref
+                .namespace_globals()
+                .dict_with(|d| d.get(&StrKey("__name__")).cloned())
+                .flatten()
+        } else {
+            root_ref
+                .namespace_fastlocal_value("__name__")
+                .or_else(|| root_ref.namespace_values().get("__name__").cloned())
+        };
+        let captured = candidate.unwrap_or_else(Value::unset);
+        root_ref.cache_module_name_capture(captured.clone());
+        captured
+    }
+
     /// Resolve `f.__builtins__` with CPython 3.12.3 semantics (#3959):
     /// returns the captured builtins object; if it is a `types.ModuleType`
     /// (including subclasses), unwraps its `__dict__`; otherwise returns the

@@ -229,8 +229,8 @@ impl Environment {
         let displaced = std::mem::replace(binding, value.clone());
 
         let root = &*self.root_namespace;
-        if (name_mask & BUILTINS_NAME_MASK) == BUILTINS_NAME_MASK {
-            root.invalidate_builtins_capture();
+        if mask_may_name_function_capture_key(name_mask) {
+            root.invalidate_function_captures();
         }
         if root.store_slot_interest.get() & name_mask != name_mask {
             // The interest set is a Bloom mask, so *every* change to it must

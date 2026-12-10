@@ -46,7 +46,7 @@ impl Environment {
                 .get()
                 .saturating_add(1),
         );
-        self.root_namespace.invalidate_builtins_capture();
+        self.root_namespace.invalidate_function_captures();
         self.root_namespace.recompute_sync_fast_check_mask();
         self.root_namespace.fastlocal_mirror_epoch.set(
             self.root_namespace

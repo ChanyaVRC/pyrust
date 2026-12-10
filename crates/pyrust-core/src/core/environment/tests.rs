@@ -1481,4 +1481,154 @@ mod tests {
             super::BuiltinsCaptureCache::Miss
         ));
     }
+
+    #[test]
+    fn module_name_capture_cache_invalidates_across_all_mutation_paths() {
+        assert!(super::is_function_capture_key("__name__"));
+        assert!(super::is_function_capture_key("__builtins__"));
+        assert!(!super::is_function_capture_key("__module__"));
+
+        let root = Environment::new(None);
+        let child = Environment::new(Some(Rc::clone(&root)));
+        assert!(child.borrow().cached_module_name_capture().is_none());
+
+        // An absent key is memoized as `unset` and is visible from the child.
+        root.borrow().cache_module_name_capture(Value::unset());
+        assert!(
+            child
+                .borrow()
+                .cached_module_name_capture()
+                .is_some_and(|v| v.is_unset())
+        );
+        let name_mask = super::namespace_name_interest_mask("__name__");
+        // The SyncModuleGlobal pre-check must overlap `__name__` while cached.
+        assert!(root.borrow().needs_namespace_module_write_sync(name_mask));
+
+        // 1. SyncModuleGlobal write of `__name__` invalidates the memo.
+        let epoch0 = root.borrow().namespace_builtins_key_epoch();
+        let _ = root
+            .borrow()
+            .prepare_namespace_module_write_flags(name_mask);
+        assert!(root.borrow().namespace_builtins_key_epoch() > epoch0);
+        assert!(child.borrow().cached_module_name_capture().is_none());
+
+        // 2. Env-binding records: unrelated names keep it, `__name__` drops it.
+        let name1 = Value::string("mod_one");
+        root.borrow().cache_module_name_capture(name1.clone());
+        assert!(
+            child
+                .borrow()
+                .cached_module_name_capture()
+                .is_some_and(|v| v.is_identical_to(&name1))
+        );
+        root.borrow().record_namespace_env_binding("unrelated");
+        assert!(root.borrow().cached_module_name_capture().is_some());
+        root.borrow().record_namespace_env_binding("__name__");
+        assert!(root.borrow().cached_module_name_capture().is_none());
+
+        // 3. A `__builtins__` invalidation drops the `__name__` memo too (one
+        //    shared invalidation surface), and vice versa.
+        root.borrow().cache_module_name_capture(name1.clone());
+        root.borrow().cache_builtins_capture(None);
+        root.borrow().record_namespace_env_binding("__builtins__");
+        assert!(root.borrow().cached_module_name_capture().is_none());
+        root.borrow().cache_module_name_capture(name1.clone());
+        root.borrow().cache_builtins_capture(None);
+        root.borrow().record_namespace_env_binding("__name__");
+        assert!(matches!(
+            root.borrow().cached_builtins_capture(),
+            super::BuiltinsCaptureCache::Miss
+        ));
+
+        // 4. Cached StoreGlobal in-place overwrite of `__name__` invalidates.
+        root.borrow_mut()
+            .namespace_values_mut()
+            .insert("__name__", name1.clone());
+        let slot = root
+            .borrow()
+            .namespace_store_slot("__name__")
+            .expect("slot for __name__");
+        root.borrow().cache_module_name_capture(name1.clone());
+        let name2 = Value::string("mod_two");
+        let _outcome = root
+            .borrow_mut()
+            .overwrite_namespace_store_slot(&slot, "__name__", name_mask, &name2)
+            .expect("overwrite accepted");
+        assert!(root.borrow().cached_module_name_capture().is_none());
+
+        // 5. Exposed namespace: caches only once aliased; dict key writes of
+        //    `__name__` invalidate, unrelated keys keep the memo.
+        let globals = root.borrow().expose_namespace_globals();
+        root.borrow().cache_module_name_capture(name2.clone());
+        assert!(root.borrow().cached_module_name_capture().is_none());
+        root.borrow().activate_namespace_globals_alias(&globals);
+        root.borrow().cache_module_name_capture(name2.clone());
+        assert!(root.borrow().cached_module_name_capture().is_some());
+        globals
+            .dict_insert(PyKey::str_from("other"), Value::int(1))
+            .unwrap();
+        assert!(root.borrow().cached_module_name_capture().is_some());
+        globals
+            .dict_insert(PyKey::str_from("__name__"), name1.clone())
+            .unwrap();
+        assert!(root.borrow().cached_module_name_capture().is_none());
+
+        // 6. Explicit exec(src, g, l): `g["__name__"]` writes and `g.clear()`
+        //    invalidate even though `g` is not the authoritative locals.
+        let explicit_root = Environment::new(None);
+        let exp_g = Value::dict(PyDict::default());
+        let exp_l = Value::dict(PyDict::default());
+        explicit_root
+            .borrow()
+            .configure_explicit_namespace(exp_g.clone(), Some(exp_l.clone()));
+        explicit_root
+            .borrow()
+            .cache_module_name_capture(name1.clone());
+        assert!(
+            explicit_root
+                .borrow()
+                .cached_module_name_capture()
+                .is_some()
+        );
+        exp_g
+            .dict_insert(PyKey::str_from("__name__"), name2.clone())
+            .unwrap();
+        assert!(
+            explicit_root
+                .borrow()
+                .cached_module_name_capture()
+                .is_none()
+        );
+        explicit_root
+            .borrow()
+            .cache_module_name_capture(name2.clone());
+        exp_g.dict_clear().unwrap();
+        assert!(
+            explicit_root
+                .borrow()
+                .cached_module_name_capture()
+                .is_none()
+        );
+
+        // 7. Non-dict authoritative globals stay uncached.
+        let non_dict_root = Environment::new(None);
+        non_dict_root
+            .borrow()
+            .configure_explicit_namespace(Value::int(0), None);
+        non_dict_root
+            .borrow()
+            .cache_module_name_capture(name1.clone());
+        assert!(
+            non_dict_root
+                .borrow()
+                .cached_module_name_capture()
+                .is_none()
+        );
+
+        // 8. GC clear detaches the memoized value.
+        let gc_root = Environment::new(None);
+        gc_root.borrow().cache_module_name_capture(name1);
+        let _detached = gc_root.borrow_mut().gc_clear_detached();
+        assert!(gc_root.borrow().cached_module_name_capture().is_none());
+    }
 }

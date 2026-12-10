@@ -108,16 +108,25 @@ impl Interpreter {
         } else {
             Value::dict(annotations_map)
         };
+        // #4039: CPython's `PyFunction_New` stores `globals["__name__"]`
+        // verbatim, or NULL (read back as `None`) when the key is absent, as
+        // in `exec(src, {})`. The capture is memoized on the root namespace,
+        // so this is a refcount bump rather than a globals lookup.
+        let module = self.capture_globals_module_name_for_env(&self.env);
+        let module = if module.is_unset() {
+            Value::none()
+        } else {
+            module
+        };
         let func = Rc::new(UserFunction {
             id: crate::value::next_fn_id(),
             kind: crate::value::UserFunctionKind::Regular,
             name: proto_name,
             qualname: proto_qualname,
             name_overrides: std::cell::RefCell::new(None),
-            // #2256: lazy `__main__` default — store the `unset()` sentinel so
-            // the (universal) never-reassigned case carries no per-closure heap
-            // `String`; `module_value()` materialises `"__main__"` on read.
-            module: std::cell::RefCell::new(Value::unset()),
+            // #4039: the defining globals' `__name__`, shared by refcount with
+            // the namespace binding (no per-closure heap `String`, #2256).
+            module: std::cell::RefCell::new(module),
             doc: std::cell::RefCell::new(proto_doc),
             attrs: std::cell::RefCell::new(None),
             annotations: std::cell::RefCell::new(annotations),
@@ -278,8 +287,15 @@ impl Interpreter {
 
         // Adjust the attrs dict per CPython's type_new rules, returning the
         // resolved __qualname__.
-        let qualname =
-            make_class_finalize_attrs(&mut attrs, proto_qualname, class_docstring.as_deref())?;
+        // The body pre-seeds `__module__`; only a body that deleted it falls
+        // back to the caller globals' `__name__` (`type_new_set_module`).
+        let module = self.type_new_default_module(&attrs);
+        let qualname = make_class_finalize_attrs(
+            &mut attrs,
+            proto_qualname,
+            class_docstring.as_deref(),
+            module,
+        )?;
         if attrs.contains_key("__del__") {
             self.arm_finalizers();
         }

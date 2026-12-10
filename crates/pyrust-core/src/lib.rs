@@ -51,7 +51,7 @@ pub use cycle_guards::{CycleGuard, enter_repr_cycle_guard};
 pub use environment::{
     BuiltinsCaptureCache, CellSlot, EnvRef, EnvValues, Environment, EnvironmentStorage, NameSet,
     NamespaceFastLocalCacheSource, NamespaceMirrorGuard, NamespaceStoreOutcome, NamespaceStoreSlot,
-    namespace_name_interest_mask,
+    is_function_capture_key, namespace_name_interest_mask,
 };
 pub use errors::{
     PyError, PyErrorKind, Result, SyntaxErrorInfo, SyntaxErrorPending, SyntaxTextRule,

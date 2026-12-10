@@ -69,6 +69,27 @@ pub const fn namespace_name_interest_mask(name: &str) -> u64 {
 /// `__builtins__` capture in one bitmask test (#4014).
 const BUILTINS_NAME_MASK: u64 = namespace_name_interest_mask("__builtins__");
 
+/// Precomputed Bloom mask for `"__name__"`, the key `MakeFunction` reads to
+/// seed `f.__module__` (#4039). Shares the `__builtins__` capture's
+/// invalidation surface.
+const MODULE_NAME_MASK: u64 = namespace_name_interest_mask("__name__");
+
+/// Whether a write to `name` may change a memoized `MakeFunction` globals
+/// capture (`__builtins__`, #4014, or `__name__`, #4039).
+#[inline]
+pub fn is_function_capture_key(name: &str) -> bool {
+    name == "__builtins__" || name == "__name__"
+}
+
+/// Whether a precomputed module-write Bloom mask may name a memoized
+/// `MakeFunction` capture key. Only the exact names can match both bits of a
+/// key's mask; any other overlap is a harmless extra invalidation.
+#[inline]
+const fn mask_may_name_function_capture_key(name_mask: u64) -> bool {
+    (name_mask & BUILTINS_NAME_MASK) == BUILTINS_NAME_MASK
+        || (name_mask & MODULE_NAME_MASK) == MODULE_NAME_MASK
+}
+
 /// Memoization state for `capture_function_builtins_for_env` on a root
 /// namespace (#4014).
 const BUILTINS_CAPTURE_UNCACHED: u8 = 0;
@@ -147,7 +168,7 @@ impl Drop for NamespaceMirrorGuard {
         if active.len() != old_len {
             root.active_mirror_count
                 .set(root.active_mirror_count.get().saturating_sub(1));
-            root.invalidate_builtins_capture();
+            root.invalidate_function_captures();
             root.recompute_sync_fast_check_mask();
             root.fastlocal_mirror_epoch
                 .set(root.fastlocal_mirror_epoch.get().saturating_add(1));
@@ -267,8 +288,9 @@ struct RootNamespaceState {
     /// True once this root's `globals` dictionary is registered in
     /// `NAMESPACE_ALIAS_OWNERS` so storage-boundary dict mutations notify it.
     globals_alias_registered: Cell<bool>,
-    /// Monotonic epoch bumped whenever `"__builtins__"` in this root namespace
-    /// may have changed (`u64::MAX` is an uncacheable saturation sentinel).
+    /// Monotonic epoch bumped whenever `"__builtins__"` (or, since #4039,
+    /// `"__name__"`) in this root namespace may have changed (`u64::MAX` is an
+    /// uncacheable saturation sentinel).
     builtins_key_epoch: Cell<u64>,
     /// Memoized `MakeFunction` `__builtins__` capture state
     /// (`BUILTINS_CAPTURE_UNCACHED` / `CANONICAL` / `CUSTOM`, #4014).
@@ -276,6 +298,14 @@ struct RootNamespaceState {
     /// Cached custom `__builtins__` value when `builtins_capture_state == CUSTOM`.
     /// Cleared immediately on invalidation and traversed/cleared by cyclic GC.
     cached_custom_builtins: RefCell<Option<Value>>,
+    /// Whether `cached_module_name` holds a valid `MakeFunction` capture of
+    /// `globals["__name__"]` (#4039). Kept as a separate flag so the sync mask
+    /// recomputation never borrows the value cell.
+    module_name_cached: Cell<bool>,
+    /// Memoized `globals["__name__"]` for `f.__module__` (#4039):
+    /// `Value::unset()` records an absent key. Invalidated together with the
+    /// `__builtins__` capture and traversed/cleared by cyclic GC.
+    cached_module_name: RefCell<Option<Value>>,
 }
 
 impl RootNamespaceState {
@@ -307,14 +337,17 @@ impl RootNamespaceState {
             builtins_key_epoch: Cell::new(0),
             builtins_capture_state: Cell::new(BUILTINS_CAPTURE_UNCACHED),
             cached_custom_builtins: RefCell::new(None),
+            module_name_cached: Cell::new(false),
+            cached_module_name: RefCell::new(None),
         }
     }
 
-    /// Invalidate the memoized `MakeFunction` `__builtins__` capture and bump
-    /// `builtins_key_epoch` (#4014). Drops any previously cached custom value
-    /// outside the `RefCell` borrow.
+    /// Invalidate the memoized `MakeFunction` globals captures
+    /// (`__builtins__`, #4014, and `__name__`, #4039) and bump
+    /// `builtins_key_epoch`. Drops any previously cached value outside the
+    /// `RefCell` borrow.
     #[inline]
-    fn invalidate_builtins_capture(&self) {
+    fn invalidate_function_captures(&self) {
         self.builtins_key_epoch
             .set(Self::next_generation(self.builtins_key_epoch.get()));
         if self
@@ -324,6 +357,14 @@ impl RootNamespaceState {
         {
             let displaced = self
                 .cached_custom_builtins
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut cached| cached.take());
+            drop(displaced);
+        }
+        if self.module_name_cached.replace(false) {
+            let displaced = self
+                .cached_module_name
                 .try_borrow_mut()
                 .ok()
                 .and_then(|mut cached| cached.take());
@@ -367,10 +408,16 @@ impl RootNamespaceState {
             } else {
                 0
             };
+            let module_name_mask = if self.module_name_cached.get() {
+                MODULE_NAME_MASK
+            } else {
+                0
+            };
             self.fallback_cache_interest.get()
                 | self.value_cache_interest.get()
                 | self.env_binding_interest.get()
                 | builtins_mask
+                | module_name_mask
         };
         self.sync_fast_check_mask.set(mask);
     }
@@ -451,8 +498,8 @@ impl RootNamespaceState {
     }
 
     fn synchronize_alias_key_mutation(&self, candidate: &Rc<RefCell<PyDict>>, name: &str) {
-        if name == "__builtins__" && self.candidate_is_globals(candidate) {
-            self.invalidate_builtins_capture();
+        if is_function_capture_key(name) && self.candidate_is_globals(candidate) {
+            self.invalidate_function_captures();
         }
         if self.owner_write.get() || !self.candidate_is_authoritative_locals(candidate) {
             return;
@@ -483,7 +530,7 @@ impl RootNamespaceState {
 
     fn synchronize_alias_full_mutation(&self, candidate: &Rc<RefCell<PyDict>>) {
         if self.candidate_is_globals(candidate) {
-            self.invalidate_builtins_capture();
+            self.invalidate_function_captures();
         }
         if !self.candidate_is_authoritative_locals(candidate) {
             return;

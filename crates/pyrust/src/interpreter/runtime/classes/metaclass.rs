@@ -234,12 +234,12 @@ impl Interpreter {
         });
         // CPython sets the class body's pre-injected `__module__` to the value
         // of the global `__name__` (the compiler emits `__module__ = __name__`).
-        // Resolve it from the current module namespace so classes defined inside
+        // Resolve it from the defining globals so classes defined inside
         // dynamically exec'd Python source (e.g. `exec(code, ns)`) report the
-        // correct module (`decimal`, …) rather than `__main__`
-        // (issue #2801).  A top-level script's module env seeds `__name__` to
-        // `"__main__"`, preserving the previous default there.
-        let module_name = Value::string(self.defining_module_name()?);
+        // correct module (`decimal`, …) rather than `__main__` (issue #2801),
+        // verbatim and never from an enclosing class body or `exec` locals
+        // (#4039).
+        let module_name = self.class_body_module_value()?;
         seed_class_reg(&mut class_regs, module_slot, || module_name.clone());
         seed_class_reg(&mut class_regs, annotations_slot, || {
             Value::dict(PyDict::default())

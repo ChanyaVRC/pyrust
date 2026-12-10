@@ -12,8 +12,8 @@ impl Environment {
     /// needed via a compact bitmask.
     #[inline]
     pub fn prepare_namespace_module_write_flags(&self, name_mask: u64) -> u8 {
-        if (name_mask & BUILTINS_NAME_MASK) == BUILTINS_NAME_MASK {
-            self.root_namespace.invalidate_builtins_capture();
+        if mask_may_name_function_capture_key(name_mask) {
+            self.root_namespace.invalidate_function_captures();
         }
         let fallback_cache_interested =
             self.root_namespace.fallback_cache_interest.get() & name_mask == name_mask;
@@ -161,7 +161,7 @@ impl Environment {
             .globals_alias_registered
             .set(globals_tracked);
         self.root_namespace.cache_disabled.set(true);
-        self.root_namespace.invalidate_builtins_capture();
+        self.root_namespace.invalidate_function_captures();
         self.root_namespace.recompute_sync_fast_check_mask();
     }
 
@@ -194,7 +194,7 @@ impl Environment {
         let (globals, _, explicit) = self.root_namespace.globals_provider_snapshot();
         if !explicit && !self.root_namespace.globals_exposed.replace(true) {
             self.root_namespace.bump_structure_version();
-            self.root_namespace.invalidate_builtins_capture();
+            self.root_namespace.invalidate_function_captures();
         }
         self.root_namespace.recompute_sync_fast_check_mask();
         if let Some(module_mutation) = self
@@ -215,7 +215,7 @@ impl Environment {
         self.root_namespace
             .globals_alias_registered
             .set(globals_tracked);
-        self.root_namespace.invalidate_builtins_capture();
+        self.root_namespace.invalidate_function_captures();
         // Once the live dict is authoritative it tracks insertion and deletion
         // order natively, so drop any pre-exposure binding-order journal.
         self.root_namespace.has_binding_order.set(false);
@@ -247,8 +247,8 @@ impl Environment {
         value: Value,
     ) -> Option<Value> {
         let root = &*self.root_namespace;
-        if name == "__builtins__" {
-            root.invalidate_builtins_capture();
+        if is_function_capture_key(name) {
+            root.invalidate_function_captures();
         }
         let owner = !root.cache_disabled.get();
         // A normal provider whose mapping no other root aliases has nobody to

@@ -758,8 +758,8 @@ impl PyModule {
             if removed.is_some() {
                 if let Some(environment) = namespace.environment() {
                     let mut environment = environment.borrow_mut();
-                    if name == "__builtins__" {
-                        environment.invalidate_namespace_builtins_capture();
+                    if crate::environment::is_function_capture_key(name) {
+                        environment.invalidate_namespace_function_captures();
                     }
                     environment.namespace_values_mut().remove(name);
                     environment.synchronize_namespace_fastlocal_binding(
@@ -813,7 +813,7 @@ impl PyModule {
                 .expect("filesystem module globals must remain a dict");
             if let Some(environment) = namespace.environment() {
                 let mut environment = environment.borrow_mut();
-                environment.invalidate_namespace_builtins_capture();
+                environment.invalidate_namespace_function_captures();
                 environment.namespace_values_mut().clear();
             }
             for (name, value) in attrs {

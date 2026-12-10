@@ -192,6 +192,18 @@ impl Interpreter {
                     None => Value::none(),
                 });
             }
+            // A class whose namespace never got `__module__` (`type()` or a
+            // body deleting it, run under globals without `__name__`, #4039):
+            // CPython's `type.__module__` getter raises a bare
+            // `AttributeError('__module__')`. Only the plain `type`
+            // metaclass is decided here; a custom metaclass keeps the generic
+            // lookup, which can still find its own class attribute.
+            if name == "__module__"
+                && class.borrow().metatype.is_none()
+                && crate::interpreter::lookup_class_attr(&class, "__module__").is_none()
+            {
+                return Err(pyrust_core::py_err!("AttributeError", "__module__"));
+            }
             if name == "__doc__" {
                 let meta_doc = metaclass_dunder(&class, "__doc__");
                 if meta_doc

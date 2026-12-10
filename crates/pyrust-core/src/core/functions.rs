@@ -125,16 +125,18 @@ pub struct UserFunction {
     /// dunders.  Access via `effective_name` / `effective_qualname` /
     /// `set_user_name` / `set_user_qualname`.
     pub name_overrides: RefCell<Option<Box<FnNameOverrides>>>,
-    /// `f.__module__` — the name of the module in which the function was defined.
-    /// Defaults to `"__main__"` (module-name tracking is not yet implemented).
-    /// User code may assign any value; `del f.__module__` resets it to `None`.
+    /// `f.__module__` — the defining globals' `__name__` captured at creation
+    /// (CPython's `PyFunction_New`, #4039): `MakeFunction` and
+    /// `types.FunctionType` store `globals["__name__"]` verbatim (any object),
+    /// or `Value::none()` when the key is absent.  The capture shares the
+    /// namespace's `Value`, so no per-closure heap `String` is allocated
+    /// (#2256).  User code may assign any value; `del f.__module__` stores
+    /// `Value::none()`.
     ///
-    /// Stored lazily (#2256): the `Value::unset()` sentinel means "not yet
-    /// materialised — falls back to the `"__main__"` default", so the common
-    /// case (every function/closure, none of which reassign `__module__`) costs
-    /// no per-object heap `String`.  An explicit `del f.__module__` writes
-    /// `Value::none()` (distinct from `unset`), and `f.__module__ = v` writes
-    /// `v`.  Read through `module_value()`, never `module.borrow()` directly.
+    /// The `Value::unset()` sentinel remains only for synthetic functions that
+    /// have no defining globals (interned builtin stubs, internal templates):
+    /// read through `module_value()` / `module_value_with_default()`, never
+    /// `module.borrow()` directly, so the sentinel resolves to its default.
     pub module: RefCell<Value>,
     /// `f.__doc__` — the function's docstring, or `None` if absent (or stripped
     /// under `optimize >= 2`).  Populated at function creation time from the
@@ -293,11 +295,11 @@ impl UserFunction {
 
     /// `f.__module__` — the module name in which the function was defined.
     ///
-    /// Lazily materialised (#2256): when the stored cell is the `unset()`
-    /// sentinel (the common, never-reassigned case), this returns the
-    /// `"__main__"` default without the function having to carry a per-object
-    /// heap `String`.  An explicit `del f.__module__` stores `Value::none()`
-    /// (which is *not* `unset`), so this correctly returns `None` afterwards.
+    /// Returns the stored value; only the `unset()` sentinel of a synthetic
+    /// function without defining globals resolves to `default` (`None` when
+    /// `default` is `None`).  An explicit `del f.__module__` stores
+    /// `Value::none()` (which is *not* `unset`), so this returns `None`
+    /// afterwards.
     pub fn module_value_with_default(&self, default: Option<&str>) -> Value {
         let cur = self.module.borrow();
         if cur.is_unset() {
@@ -307,8 +309,11 @@ impl UserFunction {
         }
     }
 
-    /// User-function convenience wrapper. Native builtins instead pass their
-    /// registry-owned declaring module to [`Self::module_value_with_default`].
+    /// User-function convenience wrapper: functions built by `MakeFunction` or
+    /// `types.FunctionType` always carry their captured `__module__` (#4039),
+    /// so the `"__main__"` default applies only to synthetic functions.
+    /// Native builtins instead pass their registry-owned declaring module to
+    /// [`Self::module_value_with_default`].
     pub fn module_value(&self) -> Value {
         self.module_value_with_default(Some("__main__"))
     }
