@@ -69,6 +69,49 @@ pub(super) fn builtin_codec_name(encoding: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `codec` (a normalized `CodecInfo.name`) maps ASCII bytes
+/// `0x00..=0x7F` 1:1 to Unicode code points `U+0000..=U+007F` in both
+/// directions without shift state, so pure-ASCII stdio reads and writes can
+/// avoid importing Python's codec registry.
+pub(super) fn is_ascii_compatible_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "utf-8"
+            | "ascii"
+            | "iso8859-1"
+            | "cp437"
+            | "cp720"
+            | "cp737"
+            | "cp775"
+            | "cp850"
+            | "cp852"
+            | "cp855"
+            | "cp857"
+            | "cp858"
+            | "cp860"
+            | "cp861"
+            | "cp862"
+            | "cp863"
+            | "cp865"
+            | "cp866"
+            | "cp869"
+            | "cp874"
+            | "cp932"
+            | "cp936"
+            | "cp949"
+            | "cp950"
+            | "cp1250"
+            | "cp1251"
+            | "cp1252"
+            | "cp1253"
+            | "cp1254"
+            | "cp1255"
+            | "cp1256"
+            | "cp1257"
+            | "cp1258"
+    )
+}
+
 /// A host with only the built-in codecs and error handlers.
 pub struct NativeHost;
 
@@ -100,7 +143,7 @@ impl StdioHost for NativeHost {
     }
 
     fn locale_encoding(&mut self) -> Result<String> {
-        Ok("utf-8".to_string())
+        Ok(super::windows_ansi_encoding().unwrap_or_else(|| "utf-8".to_string()))
     }
 
     fn index(&mut self, value: &Value) -> Result<Option<i64>> {

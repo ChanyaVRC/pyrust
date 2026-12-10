@@ -682,6 +682,11 @@ where
             config.stdio_encoding = encoding;
             config.stdio_errors = errors;
         }
+        if let Some(v) = get_env("PYTHONLEGACYWINDOWSSTDIO")
+            && !v.is_empty()
+        {
+            config.legacy_windows_stdio = true;
+        }
         if let Some(v) = get_env("PYTHONSAFEPATH")
             && !v.is_empty()
         {
@@ -1214,7 +1219,7 @@ impl LineSource {
         }
     }
 
-    fn read_line(&mut self, prompt: &str) -> ReadLine {
+    fn read_line(&mut self, prompt: &str, interp: &mut Interpreter) -> ReadLine {
         match self {
             LineSource::Terminal(editor) => match editor.readline(prompt) {
                 Ok(text) => ReadLine::Line {
@@ -1240,10 +1245,8 @@ impl LineSource {
                                 raw.pop();
                             }
                         }
-                        ReadLine::Line {
-                            text: String::from_utf8_lossy(&raw).into_owned(),
-                            terminated,
-                        }
+                        let text = decode_interactive_pipe_line(interp, &raw);
+                        ReadLine::Line { text, terminated }
                     }
                 }
             }
@@ -1260,6 +1263,39 @@ impl LineSource {
             builtin_modules::readline::record_repl_history(line);
         }
     }
+}
+
+/// Decode a piped interactive stdin line using `sys.stdin.encoding` and
+/// `sys.stdin.errors` (matching CPython 3.12's interactive tokenizer).
+fn decode_interactive_pipe_line(interp: &mut Interpreter, raw: &[u8]) -> String {
+    if raw.is_ascii() {
+        // SAFETY: pure ASCII is valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(raw.to_vec()) };
+    }
+    let (encoding, errors) = interp
+        .loaded_std_stream("stdin")
+        .and_then(|stdin| {
+            let enc = interp
+                .get_attr(&stdin, "encoding")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))?;
+            let err = interp
+                .get_attr(&stdin, "errors")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "surrogateescape".to_string());
+            Some((enc, err))
+        })
+        .unwrap_or_else(|| ("utf-8".to_string(), "surrogateescape".to_string()));
+    if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    if let Ok(decoded) = interp.decode_bytes_via_codecs(raw, &encoding, &errors)
+        && let Some(text) = decoded.as_str()
+    {
+        return text.to_string();
+    }
+    String::from_utf8_lossy(raw).into_owned()
 }
 
 /// Write `text` to the process stderr exactly as given and flush: the prompt
@@ -1349,7 +1385,7 @@ fn run_interactive_loop(interp: &mut Interpreter) -> Result<()> {
         } else {
             sys_text(interp, "ps2", "... ")
         };
-        let (line, terminated) = match source.read_line(&prompt) {
+        let (line, terminated) = match source.read_line(&prompt, interp) {
             ReadLine::Line { text, terminated } => (text, terminated),
             ReadLine::Eof => {
                 // EOF ends the input with a newline on stderr; a block still
