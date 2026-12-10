@@ -320,8 +320,13 @@ impl Interpreter {
         state: DeferredTracebackState,
     ) -> Value {
         let lists_frames = !state.frames.is_empty();
-        let spare = with_frame_cache(self, view_index, |cache| {
-            cache.and_then(|cache| cache.spare_deferred_traceback.clone())
+        let (spare, handle) = with_frame_cache(self, view_index, |cache| {
+            cache.map_or((None, None), |cache| {
+                (
+                    cache.spare_deferred_traceback.clone(),
+                    cache.spare_deferred_traceback_state,
+                )
+            })
         });
         // Two handles — the activation's and the clone just taken — mean the
         // exception that last used the placeholder has released it.
@@ -329,11 +334,11 @@ impl Interpreter {
         let mut replaced = None;
         if let Some(spare) = &spare
             && spare.refcount() == 2
-            && let ValueKind::BuiltinObject { state: cell, .. } = spare.kind()
-            && let Ok(mut slot) = cell.try_borrow_mut()
-            && let Some(slot) = slot.downcast_mut::<DeferredTracebackState>()
+            && let Some(mut slot) = borrow_deferred_traceback_state_mut(spare, handle.as_ref())
         {
-            replaced = state.take().map(|state| std::mem::replace(slot, state));
+            replaced = state
+                .take()
+                .map(|state| std::mem::replace(&mut *slot, state));
         }
         let (placeholder, parked) = match (state, spare) {
             (None, Some(spare)) => (spare, true),
@@ -353,7 +358,7 @@ impl Interpreter {
             let old = if parked {
                 None
             } else {
-                cache.spare_deferred_traceback.replace(placeholder.clone())
+                cache.park_deferred_traceback(placeholder.clone())
             };
             (true, old)
         });
@@ -404,13 +409,14 @@ impl Interpreter {
                 return (Vec::new(), None);
             };
             if spare.refcount() == 1
-                && let ValueKind::BuiltinObject { state: cell, .. } = spare.kind()
-                && let Ok(mut state) = cell.try_borrow_mut()
-                && let Some(state) = state.downcast_mut::<DeferredTracebackState>()
+                && let Some(mut state) = borrow_deferred_traceback_state_mut(
+                    spare,
+                    cache.spare_deferred_traceback_state.as_ref(),
+                )
             {
                 return (std::mem::take(&mut state.frames), None);
             }
-            (Vec::new(), cache.spare_deferred_traceback.take())
+            (Vec::new(), cache.unpark_deferred_traceback())
         });
         // Dropped with no borrow held: the frames may own the last
         // reference to arbitrary objects.
@@ -461,11 +467,13 @@ impl Interpreter {
             if spare.refcount() != 1 {
                 return None;
             }
-            let ValueKind::BuiltinObject { state: cell, .. } = spare.kind() else {
-                return None;
-            };
-            let mut slot = cell.try_borrow_mut().ok()?;
-            let state = slot.downcast_mut::<DeferredTracebackState>()?;
+            // Through the parked typed handle: no value decode, no downcast
+            // (issue #4099).
+            let mut slot = borrow_deferred_traceback_state_mut(
+                spare,
+                cache.spare_deferred_traceback_state.as_ref(),
+            )?;
+            let state = &mut *slot;
             let same_activation = state
                 .catch_live_view
                 .as_ref()
@@ -995,27 +1003,180 @@ impl Drop for DeferredTracebackState {
     }
 }
 
-/// Is `spare` a parked deferred-traceback placeholder that no exception refers
-/// to any more, and whose state shares `pending`?  Such an owner of the cell
-/// is not a traceback waiting for the frame's locals.
-fn idle_placeholder_shares(spare: &Value, pending: &Rc<PendingCatchLocals>) -> bool {
+/// Is the activation's parked deferred-traceback placeholder one that no
+/// exception refers to any more, and whose state shares `pending`?  Such an
+/// owner of the cell is not a traceback waiting for the frame's locals.
+fn idle_placeholder_shares(cache: &VmFrameCache, pending: &Rc<PendingCatchLocals>) -> bool {
+    let Some(spare) = cache.spare_deferred_traceback.as_ref() else {
+        return false;
+    };
     if spare.refcount() != 1 {
         return false;
     }
-    let ValueKind::BuiltinObject { state, .. } = spare.kind() else {
+    let Some(state) =
+        borrow_deferred_traceback_state(spare, cache.spare_deferred_traceback_state.as_ref())
+    else {
         return false;
     };
-    let Ok(state) = state.try_borrow() else {
-        return false;
-    };
-    state
-        .downcast_ref::<DeferredTracebackState>()
-        .is_some_and(|state| {
-            matches!(
-                &state.catch_locals,
-                CatchFrameLocals::Pending(shared) if Rc::ptr_eq(shared, pending)
-            )
+    matches!(
+        &state.catch_locals,
+        CatchFrameLocals::Pending(shared) if Rc::ptr_eq(shared, pending)
+    )
+}
+
+/// Where an activation's parked deferred-traceback placeholder keeps its
+/// state (issue #4099), recorded in
+/// [`VmFrameCache::spare_deferred_traceback_state`] when the placeholder is
+/// parked.
+///
+/// Every catch that reuses the parked placeholder needs its
+/// [`DeferredTracebackState`]. Reaching it from the placeholder value means
+/// decoding the value (`Value::kind`) and downcasting the type-erased state
+/// through its vtable each time. The handle remembers the state cell and
+/// the state's address instead, so the reuse borrows the cell directly.
+///
+/// The handle is not an owner. It adds no reference count, so the
+/// `refcount() == 1` test that proves no exception still holds the
+/// placeholder is unchanged. It is valid only while the placeholder it was
+/// taken from is alive. [`VmFrameCache::park_deferred_traceback`] and
+/// [`VmFrameCache::unpark_deferred_traceback`] guarantee that by setting and
+/// clearing it together with
+/// [`VmFrameCache::spare_deferred_traceback`], which owns the placeholder.
+#[derive(Clone, Copy)]
+pub(crate) struct ParkedTracebackHandle {
+    /// The placeholder's state cell, owned by its `BuiltinObject`.
+    cell: std::ptr::NonNull<RefCell<Box<dyn std::any::Any>>>,
+    /// Where the cell's boxed `DeferredTracebackState` was when the handle
+    /// was taken. Only compared with the box's current address, never
+    /// dereferenced.
+    state: std::ptr::NonNull<DeferredTracebackState>,
+}
+
+impl ParkedTracebackHandle {
+    /// The handle for `placeholder`, or `None` when it is not a
+    /// deferred-traceback placeholder or its state is mutably borrowed.
+    fn of(placeholder: &Value) -> Option<Self> {
+        let ValueKind::BuiltinObject { ops, state: cell } = placeholder.kind() else {
+            return None;
+        };
+        if !pyrust_core::builtin_ops_is::<DeferredTracebackOps>(ops) {
+            return None;
+        }
+        let state = cell.try_borrow().ok()?;
+        let state = std::ptr::NonNull::from(state.downcast_ref::<DeferredTracebackState>()?);
+        Some(Self {
+            cell: std::ptr::NonNull::from(&**cell),
+            state,
         })
+    }
+
+    /// Whether this handle was taken from `placeholder`.
+    fn belongs_to(&self, placeholder: &Value) -> bool {
+        matches!(
+            placeholder.kind(),
+            ValueKind::BuiltinObject { state, .. }
+                if std::ptr::eq(Rc::as_ptr(state), self.cell.as_ptr())
+        )
+    }
+}
+
+impl VmFrameCache {
+    /// Park `placeholder` as this activation's spare deferred traceback,
+    /// with its typed handle, and return the placeholder it replaces.
+    fn park_deferred_traceback(&mut self, placeholder: Value) -> Option<Value> {
+        self.spare_deferred_traceback_state = ParkedTracebackHandle::of(&placeholder);
+        // Only fresh, unborrowed placeholders are parked. Without a handle the
+        // reuse would still work, through the decoding fallback.
+        debug_assert!(
+            self.spare_deferred_traceback_state.is_some(),
+            "a parked deferred traceback must yield a typed handle"
+        );
+        self.spare_deferred_traceback.replace(placeholder)
+    }
+
+    /// Stop parking this activation's spare deferred traceback, dropping its
+    /// typed handle with it, and return the placeholder.
+    fn unpark_deferred_traceback(&mut self) -> Option<Value> {
+        self.spare_deferred_traceback_state = None;
+        self.spare_deferred_traceback.take()
+    }
+}
+
+/// The state cell of the deferred-traceback placeholder `spare`, plus where
+/// its state was when `handle` was taken. `handle`, when given, must be the
+/// activation's handle for `spare` (issue #4099). Without one, the cell is
+/// found by decoding `spare`.
+fn deferred_traceback_cell<'a>(
+    spare: &'a Value,
+    handle: Option<&ParkedTracebackHandle>,
+) -> Option<(
+    &'a RefCell<Box<dyn std::any::Any>>,
+    Option<std::ptr::NonNull<DeferredTracebackState>>,
+)> {
+    match handle {
+        Some(handle) => {
+            debug_assert!(
+                handle.belongs_to(spare),
+                "a parked traceback handle must belong to the parked placeholder"
+            );
+            // SAFETY: `handle` was taken from `spare` (the frame cache sets and
+            // clears them together), and `spare`'s `BuiltinObject` owns the
+            // cell's allocation for at least as long as `spare` is borrowed.
+            Some((unsafe { handle.cell.as_ref() }, Some(handle.state)))
+        }
+        None => match spare.kind() {
+            ValueKind::BuiltinObject { state, .. } => Some((&**state, None)),
+            _ => None,
+        },
+    }
+}
+
+/// Mutably borrow the state of the deferred-traceback placeholder `spare`.
+/// Returns `None` when `spare` is not a placeholder or its state is already
+/// borrowed. See [`deferred_traceback_cell`] for `handle`.
+fn borrow_deferred_traceback_state_mut<'a>(
+    spare: &'a Value,
+    handle: Option<&ParkedTracebackHandle>,
+) -> Option<std::cell::RefMut<'a, DeferredTracebackState>> {
+    let (cell, parked_at) = deferred_traceback_cell(spare, handle)?;
+    let slot = cell.try_borrow_mut().ok()?;
+    std::cell::RefMut::filter_map(slot, |boxed| {
+        let data: *mut dyn std::any::Any = &mut **boxed;
+        if let Some(parked_at) = parked_at
+            && std::ptr::addr_eq(data, parked_at.as_ptr())
+        {
+            // SAFETY: the box at this address held a `DeferredTracebackState`
+            // when the handle was taken, and is still there: nothing replaces
+            // a placeholder's box, and a replacement box could not share the
+            // address of the box it replaces. The pointer comes from the live
+            // `RefMut`, so the reference is unique for the borrow.
+            debug_assert!(unsafe { &*data }.is::<DeferredTracebackState>());
+            return Some(unsafe { &mut *data.cast::<DeferredTracebackState>() });
+        }
+        boxed.downcast_mut::<DeferredTracebackState>()
+    })
+    .ok()
+}
+
+/// Shared counterpart of [`borrow_deferred_traceback_state_mut`].
+fn borrow_deferred_traceback_state<'a>(
+    spare: &'a Value,
+    handle: Option<&ParkedTracebackHandle>,
+) -> Option<std::cell::Ref<'a, DeferredTracebackState>> {
+    let (cell, parked_at) = deferred_traceback_cell(spare, handle)?;
+    let slot = cell.try_borrow().ok()?;
+    std::cell::Ref::filter_map(slot, |boxed| {
+        let data: *const dyn std::any::Any = &**boxed;
+        if let Some(parked_at) = parked_at
+            && std::ptr::addr_eq(data, parked_at.as_ptr())
+        {
+            // SAFETY: as in `borrow_deferred_traceback_state_mut`.
+            debug_assert!(unsafe { &*data }.is::<DeferredTracebackState>());
+            return Some(unsafe { &*data.cast::<DeferredTracebackState>() });
+        }
+        boxed.downcast_ref::<DeferredTracebackState>()
+    })
+    .ok()
 }
 
 pub(crate) struct DeferredTracebackOps;
@@ -1086,5 +1247,137 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
 
     fn is_internal_gc_helper(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod parked_traceback_handle_tests {
+    use super::*;
+
+    fn module_placeholder(interp: &Interpreter, lineno: i64) -> Value {
+        let state = DeferredTracebackState {
+            frames: Vec::new(),
+            catch_code: TracebackCatchCodeSnapshot::Module {
+                filename: std::sync::Arc::from("<test>"),
+            },
+            catch_lineno: lineno,
+            catch_globals: pyrust_core::FrameGlobals::for_environment(&interp.env),
+            catch_locals: CatchFrameLocals::Module,
+            catch_live_view: None,
+            catch_col_span: None,
+            tail: Value::none(),
+        };
+        Value::builtin_object(DEFERRED_TRACEBACK_OPS, Box::new(state))
+    }
+
+    fn empty_cache() -> VmFrameCache {
+        VmFrameCache {
+            object: None,
+            traced_frame: None,
+            trace_last_line: 0,
+            trace_last_pc: 0,
+            function_locals: None,
+            persistent_function_locals: None,
+            function_local_names: Vec::new(),
+            live_token: Rc::new(()),
+            pending_catch_locals: None,
+            spare_deferred_traceback: None,
+            spare_deferred_traceback_state: None,
+            spare_lists_frames: std::cell::Cell::new(false),
+            monitor: None,
+        }
+    }
+
+    fn state_ptr(spare: &Value, handle: Option<&ParkedTracebackHandle>) -> *const () {
+        let state = borrow_deferred_traceback_state(spare, handle).expect("placeholder state");
+        std::ptr::from_ref::<DeferredTracebackState>(&state).cast()
+    }
+
+    #[test]
+    fn parked_handle_adds_no_reference_and_reaches_the_decoded_state() {
+        let interp = Interpreter::default();
+        let mut cache = empty_cache();
+        assert!(
+            cache
+                .park_deferred_traceback(module_placeholder(&interp, 7))
+                .is_none()
+        );
+        let spare = cache.spare_deferred_traceback.as_ref().unwrap();
+        let handle = cache.spare_deferred_traceback_state.as_ref().unwrap();
+        assert!(handle.belongs_to(spare));
+        // The handle is not an owner: the activation is still the only one,
+        // so the sole-owner test that gates reuse is unaffected.
+        assert_eq!(spare.refcount(), 1);
+        assert_eq!(state_ptr(spare, Some(handle)), state_ptr(spare, None));
+        borrow_deferred_traceback_state_mut(spare, Some(handle))
+            .unwrap()
+            .catch_lineno = 9;
+        assert_eq!(
+            borrow_deferred_traceback_state(spare, None)
+                .unwrap()
+                .catch_lineno,
+            9
+        );
+        // An exception holding the placeholder is still seen as an owner.
+        let held = spare.clone();
+        assert_eq!(spare.refcount(), 2);
+        drop(held);
+        assert_eq!(spare.refcount(), 1);
+    }
+
+    #[test]
+    fn parked_handle_never_double_borrows_the_state() {
+        let interp = Interpreter::default();
+        let mut cache = empty_cache();
+        cache.park_deferred_traceback(module_placeholder(&interp, 1));
+        let spare = cache.spare_deferred_traceback.as_ref().unwrap();
+        let handle = cache.spare_deferred_traceback_state.as_ref();
+        let reading = borrow_deferred_traceback_state(spare, handle).unwrap();
+        assert!(borrow_deferred_traceback_state_mut(spare, handle).is_none());
+        assert!(borrow_deferred_traceback_state(spare, handle).is_some());
+        drop(reading);
+        let writing = borrow_deferred_traceback_state_mut(spare, handle).unwrap();
+        assert!(borrow_deferred_traceback_state(spare, handle).is_none());
+        assert!(borrow_deferred_traceback_state_mut(spare, handle).is_none());
+        drop(writing);
+        assert!(borrow_deferred_traceback_state_mut(spare, handle).is_some());
+    }
+
+    #[test]
+    fn parked_handle_follows_the_parked_placeholder() {
+        let interp = Interpreter::default();
+        let mut cache = empty_cache();
+        cache.park_deferred_traceback(module_placeholder(&interp, 1));
+        let old = cache
+            .park_deferred_traceback(module_placeholder(&interp, 2))
+            .unwrap();
+        let spare = cache.spare_deferred_traceback.as_ref().unwrap();
+        let handle = cache.spare_deferred_traceback_state.as_ref().unwrap();
+        assert!(handle.belongs_to(spare));
+        assert!(!handle.belongs_to(&old));
+        assert_eq!(
+            borrow_deferred_traceback_state(spare, Some(handle))
+                .unwrap()
+                .catch_lineno,
+            2
+        );
+        let taken = cache.unpark_deferred_traceback().unwrap();
+        assert!(cache.spare_deferred_traceback.is_none());
+        assert!(cache.spare_deferred_traceback_state.is_none());
+        assert_eq!(taken.refcount(), 1);
+        assert!(ParkedTracebackHandle::of(&Value::none()).is_none());
+        assert!(ParkedTracebackHandle::of(&Value::int(1)).is_none());
+    }
+
+    #[test]
+    fn parked_handle_keeps_hot_layouts_unchanged() {
+        // The handle lives only in the boxed, cold frame cache; the hot
+        // per-call frame view keeps its six-word layout (#4099).
+        let word = std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<VmFrameView>(), 6 * word);
+        assert_eq!(
+            std::mem::size_of::<Option<ParkedTracebackHandle>>(),
+            2 * word
+        );
     }
 }

@@ -1869,6 +1869,11 @@ pub(crate) struct VmFrameCache {
     /// (issue #3828) is parked only while the handler that caught that
     /// exception runs: see [`Self::spare_lists_frames`].
     pub(crate) spare_deferred_traceback: Option<Value>,
+    /// Typed access to the state of [`Self::spare_deferred_traceback`], so a
+    /// catch that reuses the parked placeholder skips decoding the value and
+    /// downcasting its state (issue #4099). It holds no reference count and is
+    /// set and cleared together with the placeholder.
+    pub(crate) spare_deferred_traceback_state: Option<introspection::ParkedTracebackHandle>,
     /// Set while [`Self::spare_deferred_traceback`] may list unwound frames
     /// (issue #3828). Those frames can hold the callees' locals, so the
     /// handler's `END_EXCEPT` drops them, or stops parking the placeholder
