@@ -419,6 +419,38 @@ print("inner error", bio_state(build(InnerErrorBuffer())), nested)
 nested.clear()
 
 
+def build_kw(value):
+    return io.BytesIO(initial_bytes=value)
+
+
+def build_sub_kw(value):
+    return MyBytesIO(initial_bytes=value)
+
+
+def traceback_frames(fn):
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - the traceback shape is the point
+        frames = []
+        tb = exc.__traceback__
+        while tb is not None:
+            frames.append((tb.tb_frame.f_code.co_name, tb.tb_lineno))
+            tb = tb.tb_next
+        return type(exc).__name__, frames
+    return "no error"
+
+
+for _ in range(3):
+    build_kw(b"w")
+    build_sub_kw(b"w")
+for _ in range(2):
+    print("traceback", traceback_frames(lambda: build(RaisingBuffer())))
+    print("traceback sub", traceback_frames(lambda: build_sub(RaisingBuffer())))
+    print("traceback kw", traceback_frames(lambda: build_kw(RaisingBuffer())))
+    print("traceback sub kw", traceback_frames(lambda: build_sub_kw(RaisingBuffer())))
+    print("kw state", bio_state(build_kw(b"kw")), bio_state(build_sub_kw(b"sub kw")))
+
+
 class DeepBuffer:
     def __init__(self, depth):
         self.depth = depth
