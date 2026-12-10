@@ -436,6 +436,14 @@ pub(super) struct PlainStamp {
     /// Per-field read plan aligned 1:1 with `spec.compare_fields` when
     /// `eq_plain` is true.
     eq_fields: Vec<EqFieldRead>,
+    /// `class` has default `object.__getattribute__`, no custom `__class__`
+    /// override, is not a built-in exception subclass, has no canonical builtin
+    /// tag, and every field in `spec.repr_fields` reads plainly via
+    /// `repr_fields` (#4078).
+    repr_plain: bool,
+    /// Per-field read plan aligned 1:1 with `spec.repr_fields` when
+    /// `repr_plain` is true.
+    repr_fields: Vec<EqFieldRead>,
 }
 
 impl PlainStamp {
@@ -473,6 +481,8 @@ struct EqSpecCacheEntry {
 
 const EQ_SPEC_CACHE_SLOTS: usize = 8;
 
+type SpecCache = RefCell<[Option<EqSpecCacheEntry>; EQ_SPEC_CACHE_SLOTS]>;
+
 // Per-interpreter state (`gil_local!`):
 // (a) Why: a generated method is a native function object shared by no
 //     other class; its dispatcher needs the fields the CPython closure
@@ -487,6 +497,11 @@ pyrust_core::gil_local! {
     static PRUNE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(64) };
     static EQ_SPEC_CACHE: RefCell<[Option<EqSpecCacheEntry>; EQ_SPEC_CACHE_SLOTS]> =
         const { RefCell::new([const { None }; EQ_SPEC_CACHE_SLOTS]) };
+    // The `Method::Repr` twin of `EQ_SPEC_CACHE` (#4078): a class whose
+    // generated `__eq__` and `__repr__` come from different `_process_class`
+    // snapshots (e.g. `repr=False` on a dataclass subclass) needs both.
+    static REPR_SPEC_CACHE: RefCell<[Option<EqSpecCacheEntry>; EQ_SPEC_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; EQ_SPEC_CACHE_SLOTS]) };
 }
 
 #[inline]
@@ -495,38 +510,59 @@ fn eq_spec_cache_slot(class_ptr: usize) -> usize {
 }
 
 #[inline]
-fn cached_eq_spec(
+fn lookup_spec_cache(
+    cache: &SpecCache,
     class_ptr: *const RefCell<crate::value::PyClass>,
     version: u64,
 ) -> Option<Rc<ClassSpec>> {
     let slot = eq_spec_cache_slot(class_ptr as usize);
-    EQ_SPEC_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let entry = cache[slot].as_ref()?;
-        if entry.class.as_ptr() == class_ptr
-            && pyrust_core::class_cache_stamp_matches(version, entry.version, entry.epoch)
-        {
-            entry.spec.upgrade()
-        } else {
-            None
-        }
-    })
+    let cache = cache.borrow();
+    let entry = cache[slot].as_ref()?;
+    if entry.class.as_ptr() == class_ptr
+        && pyrust_core::class_cache_stamp_matches(version, entry.version, entry.epoch)
+    {
+        entry.spec.upgrade()
+    } else {
+        None
+    }
 }
 
-fn store_eq_spec_cache(class: &ClassRc, spec: &Rc<ClassSpec>) {
+fn store_spec_cache(cache: &SpecCache, class: &ClassRc, spec: &Rc<ClassSpec>) {
     let version = class.borrow().mutation_version.get();
     let Some((version, epoch)) = pyrust_core::class_cache_stamp(version) else {
         return;
     };
     let slot = eq_spec_cache_slot(Rc::as_ptr(class) as usize);
-    EQ_SPEC_CACHE.with(|cache| {
-        cache.borrow_mut()[slot] = Some(EqSpecCacheEntry {
-            class: Rc::downgrade(class),
-            version,
-            epoch,
-            spec: Rc::downgrade(spec),
-        });
+    cache.borrow_mut()[slot] = Some(EqSpecCacheEntry {
+        class: Rc::downgrade(class),
+        version,
+        epoch,
+        spec: Rc::downgrade(spec),
     });
+}
+
+#[inline]
+fn cached_eq_spec(
+    class_ptr: *const RefCell<crate::value::PyClass>,
+    version: u64,
+) -> Option<Rc<ClassSpec>> {
+    EQ_SPEC_CACHE.with(|cache| lookup_spec_cache(cache, class_ptr, version))
+}
+
+fn store_eq_spec_cache(class: &ClassRc, spec: &Rc<ClassSpec>) {
+    EQ_SPEC_CACHE.with(|cache| store_spec_cache(cache, class, spec));
+}
+
+#[inline]
+fn cached_repr_spec(
+    class_ptr: *const RefCell<crate::value::PyClass>,
+    version: u64,
+) -> Option<Rc<ClassSpec>> {
+    REPR_SPEC_CACHE.with(|cache| lookup_spec_cache(cache, class_ptr, version))
+}
+
+fn store_repr_spec_cache(class: &ClassRc, spec: &Rc<ClassSpec>) {
+    REPR_SPEC_CACHE.with(|cache| store_spec_cache(cache, class, spec));
 }
 
 fn register(function: &Rc<UserFunction>, method: Method, spec: &Rc<ClassSpec>) {
@@ -799,6 +835,45 @@ fn is_plain_scalar(value: &Value) -> bool {
     )
 }
 
+/// The plain-read plan for `names` on instances of `class`, aligned 1:1 with
+/// `names`, or `None` when any name could resolve through a descriptor, a
+/// dunder, or anything other than the instance `__dict__` / an owned
+/// `__slots__` member.
+fn plan_field_reads(class: &ClassRc, names: &[String]) -> Option<Vec<EqFieldRead>> {
+    let mut fields = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        if name.starts_with("__") && name.ends_with("__") {
+            return None;
+        }
+        match lookup_class_attr(class, name) {
+            None => {
+                fields.push(EqFieldRead::Dict(std::cell::Cell::new(
+                    u16::try_from(idx).unwrap_or(u16::MAX),
+                )));
+            }
+            Some(attr) if is_plain_scalar(&attr) => {
+                fields.push(EqFieldRead::Dict(std::cell::Cell::new(
+                    u16::try_from(idx).unwrap_or(u16::MAX),
+                )));
+            }
+            Some(attr) => {
+                if let Some(info) =
+                    pyrust_builtins::member_descriptor::as_member_descriptor_full(&attr)
+                    && info
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| crate::interpreter::class_is_subclass_of(class, owner))
+                {
+                    fields.push(EqFieldRead::Slot(info.slot_id));
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(fields)
+}
+
 /// Recompute and cache [`PlainStamp`] for `(class, spec)` when the cached
 /// stamp is missing or stale.  Returns `dict_plain`.
 #[cold]
@@ -814,47 +889,20 @@ fn refresh_plain_stamp(class: &ClassRc, spec: &ClassSpec) -> bool {
             !(name.starts_with("__") && name.ends_with("__"))
                 && lookup_class_attr(class, name).is_none_or(|value| is_plain_scalar(&value))
         });
-    let (eq_plain, eq_fields) = if base_plain && class.borrow().canonical_tag.is_none() {
-        let mut fields = Vec::with_capacity(spec.compare_fields.len());
-        let mut ok = true;
-        for (idx, name) in spec.compare_fields.iter().enumerate() {
-            if name.starts_with("__") && name.ends_with("__") {
-                ok = false;
-                break;
-            }
-            match lookup_class_attr(class, name) {
-                None => {
-                    fields.push(EqFieldRead::Dict(std::cell::Cell::new(
-                        u16::try_from(idx).unwrap_or(u16::MAX),
-                    )));
-                }
-                Some(attr) if is_plain_scalar(&attr) => {
-                    fields.push(EqFieldRead::Dict(std::cell::Cell::new(
-                        u16::try_from(idx).unwrap_or(u16::MAX),
-                    )));
-                }
-                Some(attr) => {
-                    if let Some(info) =
-                        pyrust_builtins::member_descriptor::as_member_descriptor_full(&attr)
-                        && info.owner.as_ref().is_some_and(|owner| {
-                            crate::interpreter::class_is_subclass_of(class, owner)
-                        })
-                    {
-                        fields.push(EqFieldRead::Slot(info.slot_id));
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if ok {
-            (true, fields)
-        } else {
-            (false, Vec::new())
-        }
-    } else {
-        (false, Vec::new())
+    let reads_allowed = base_plain && class.borrow().canonical_tag.is_none();
+    let (eq_plain, eq_fields) = match reads_allowed
+        .then(|| plan_field_reads(class, &spec.compare_fields))
+        .flatten()
+    {
+        Some(fields) => (true, fields),
+        None => (false, Vec::new()),
+    };
+    let (repr_plain, repr_fields) = match reads_allowed
+        .then(|| plan_field_reads(class, &spec.repr_fields))
+        .flatten()
+    {
+        Some(fields) => (true, fields),
+        None => (false, Vec::new()),
     };
     if let Some((v, e)) = pyrust_core::class_cache_stamp(version) {
         *spec.plain_reads.borrow_mut() = Some(PlainStamp {
@@ -864,6 +912,8 @@ fn refresh_plain_stamp(class: &ClassRc, spec: &ClassSpec) -> bool {
             dict_plain,
             eq_plain,
             eq_fields,
+            repr_plain,
+            repr_fields,
         });
     } else {
         *spec.plain_reads.borrow_mut() = None;
@@ -1365,7 +1415,87 @@ fn init_body_slow(
 // __repr__
 // ---------------------------------------------------------------------------
 
+/// `type(this).__qualname__` when `this` is a plain instance whose
+/// `__class__`, `__qualname__`, and every `repr` field read without running
+/// Python code (#4078): an exact, metaclass-free class with the stamped plain
+/// read plan.  `None` leaves everything to the generic `get_attr` path.
+fn plain_repr_prefix(instance: &Rc<RefCell<PyInstance>>, spec: &ClassSpec) -> Option<String> {
+    let (class_ptr, version) = {
+        let inst = instance.borrow();
+        (
+            Rc::as_ptr(&inst.class),
+            inst.class.borrow().mutation_version.get(),
+        )
+    };
+    let fresh = spec
+        .plain_reads
+        .borrow()
+        .as_ref()
+        .is_some_and(|stamp| stamp.holds_for_ptr_version(class_ptr, version));
+    if !fresh {
+        let class = Rc::clone(&instance.borrow().class);
+        refresh_plain_stamp(&class, spec);
+    }
+    let stamp = spec.plain_reads.borrow();
+    let stamp = stamp.as_ref()?;
+    if !stamp.repr_plain || !stamp.holds_for_ptr_version(class_ptr, version) {
+        return None;
+    }
+    let inst = instance.borrow();
+    let class = inst.class.borrow();
+    // A metaclass may define `__qualname__` (or `__getattribute__` for the
+    // class object) itself: only `type`'s own getset is a plain read.
+    class.metatype.is_none().then(|| class.qualname.clone())
+}
+
+/// `this.<repr field idx>` as a plain read, re-validated against the class
+/// stamp on every call: an earlier field's `__repr__` is arbitrary Python code
+/// that may mutate the class or the instance.
+#[inline]
+fn plain_repr_field(
+    instance: &Rc<RefCell<PyInstance>>,
+    spec: &ClassSpec,
+    idx: usize,
+) -> Option<Value> {
+    let stamp = spec.plain_reads.borrow();
+    let stamp = stamp.as_ref()?;
+    let inst = instance.borrow();
+    let version = inst.class.borrow().mutation_version.get();
+    if !stamp.repr_plain || !stamp.holds_for_ptr_version(Rc::as_ptr(&inst.class), version) {
+        return None;
+    }
+    let read = stamp.repr_fields.get(idx)?;
+    read_eq_field_ref(&inst.attrs, spec.repr_fields.get(idx)?, read).cloned()
+}
+
 fn repr_body(interp: &mut Interpreter, this: &Value, spec: &ClassSpec) -> Result<Value> {
+    if let ValueKind::PyInstance(instance) = this.kind()
+        && let Some(prefix) = plain_repr_prefix(instance, spec)
+    {
+        let mut text = String::with_capacity(prefix.len() + 2 + spec.repr_fields.len() * 16);
+        text.push_str(&prefix);
+        text.push('(');
+        for (i, name) in spec.repr_fields.iter().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            let value = match plain_repr_field(instance, spec, i) {
+                Some(value) => value,
+                None => interp.get_attr(this, name)?,
+            };
+            text.push_str(name);
+            text.push('=');
+            text.push_str(&repr_of(interp, &value)?);
+        }
+        text.push(')');
+        return Ok(Value::string(text));
+    }
+    repr_body_generic(interp, this, spec)
+}
+
+#[cold]
+#[inline(never)]
+fn repr_body_generic(interp: &mut Interpreter, this: &Value, spec: &ClassSpec) -> Result<Value> {
     let class = interp.get_attr(this, "__class__")?;
     let qualname = interp.get_attr(&class, "__qualname__")?;
     let mut text = String::from("(");
@@ -1387,6 +1517,35 @@ fn repr_body(interp: &mut Interpreter, this: &Value, spec: &ClassSpec) -> Result
 
 /// The `_recursive_repr` wrapper installed as `__repr__`.
 pub(super) fn repr_method(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    // One positional `self`: no binding diagnostics are possible, and the
+    // spec of a plain class stamp is cached (#4078).
+    if let [arg] = args
+        && arg.name.is_none()
+        && let ValueKind::PyInstance(instance) = arg.value.kind()
+    {
+        let this = &arg.value;
+        let (class_ptr, version) = {
+            let inst = instance.borrow();
+            (
+                Rc::as_ptr(&inst.class),
+                inst.class.borrow().mutation_version.get(),
+            )
+        };
+        let spec = match cached_repr_spec(class_ptr, version) {
+            Some(spec) => spec,
+            None => {
+                let (_, spec) = resolve(interp, this, Method::Repr)?;
+                let class = Rc::clone(&instance.borrow().class);
+                // `resolve` may have consulted a metaclass `__mro__`.
+                if class.borrow().metatype.is_none() {
+                    store_repr_spec_cache(&class, &spec);
+                }
+                spec
+            }
+        };
+        let key = Rc::as_ptr(&spec) as usize;
+        return recursive_repr(interp, key, this, |interp| repr_body(interp, this, &spec));
+    }
     let this = receiver(args);
     let (function, spec) = resolve(interp, &this, Method::Repr)?;
     let mut bound = bind_plain(&function, &["self"], args)?;
