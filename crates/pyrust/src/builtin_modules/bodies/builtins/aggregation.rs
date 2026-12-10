@@ -135,6 +135,15 @@ pyrust_module! {
             acc = fold.0;
         }
 
+        // Native lazy iterators (`map` / `filter` / `enumerate` / `zip` /
+        // standard-library providers, #4086): step the concrete iterator
+        // directly, dropping the per-element `advance_iterator` dispatch. The
+        // iterator-state borrow is released between steps, so `__add__` and the
+        // wrapped callables may re-enter the same iterator.
+        if _interp.for_each_native_step(&iter, |interp, item| acc.add(interp, item))? {
+            return Ok(acc.finish());
+        }
+
         while let Some(item) = _interp.try_call_next(&iter)? {
             acc.add(_interp, item)?;
         }

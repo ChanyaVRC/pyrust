@@ -60,6 +60,81 @@ impl Interpreter {
         swallow_stop_iteration(|| self.advance_iterator(val))
     }
 
+    /// Drive a native lazy iterator (`map`, `filter`, `enumerate`, `zip`, or a
+    /// standard-library `ProviderIterator`) through `each`, one element at a
+    /// time, without the per-element `try_call_next` -> `advance_iterator`
+    /// `TypeId` cascade (#4086).
+    ///
+    /// Returns `Ok(false)` without consuming anything when `iter` is not one of
+    /// those iterators (or its cell is already checked out), so the caller keeps
+    /// its generic loop.  Otherwise the iterator is drained to exhaustion — or
+    /// until `each` / a step fails — and `Ok(true)` is returned.
+    ///
+    /// Exactly like `PyIter_Next` (and [`Self::try_call_next`]), a
+    /// `StopIteration` raised by a wrapped callable terminates the drain
+    /// cleanly: the `step_*` helper has not latched the iterator `done`, so a
+    /// later `next(it)` calls the callable again (#2983).  The iterator-state
+    /// borrow is never held across a step or across `each`, so a callback may
+    /// run arbitrary Python — including a re-entrant `next(it)` on the same
+    /// iterator.  The captured-traceback-frame bookkeeping is scoped to each
+    /// step alone, as in `swallow_stop_iteration`, so `each` runs with the
+    /// outer frames it would have seen from the generic loop.
+    pub(crate) fn for_each_native_step(
+        &mut self,
+        iter: &Value,
+        mut each: impl FnMut(&mut Self, Value) -> Result<()>,
+    ) -> Result<bool> {
+        use std::any::TypeId;
+        let ValueKind::Generator(state_rc) = iter.kind() else {
+            return Ok(false);
+        };
+        let state_rc = Rc::clone(state_rc);
+        let tid = {
+            let Ok(borrow) = state_rc.try_borrow() else {
+                return Ok(false);
+            };
+            let any_ref: &dyn std::any::Any = &**borrow;
+            any_ref.type_id()
+        };
+
+        type Step = fn(&mut Interpreter, &Rc<GeneratorCell>) -> Result<Option<Value>>;
+        let step: Step = if tid == TypeId::of::<MapIter>() {
+            Interpreter::step_map_iter
+        } else if tid == TypeId::of::<FilterIter>() {
+            Interpreter::step_filter_iter
+        } else if tid == TypeId::of::<EnumerateIter>() {
+            Interpreter::step_enumerate_iter
+        } else if tid == TypeId::of::<ZipIter>() {
+            Interpreter::step_zip_iter
+        } else if tid == TypeId::of::<ProviderIterator>() {
+            Interpreter::step_provider_iterator
+        } else {
+            return Ok(false);
+        };
+
+        loop {
+            let saved = pyrust_core::take_captured_error_frames();
+            let item = match step(self, &state_rc) {
+                Ok(Some(item)) => {
+                    if saved.is_some() {
+                        pyrust_core::restore_captured_error_frames(saved);
+                    }
+                    item
+                }
+                Ok(None) => {
+                    pyrust_core::restore_captured_error_frames(saved);
+                    return Ok(true);
+                }
+                Err(error) if is_stop_iteration_error(&error) => {
+                    pyrust_core::restore_captured_error_frames(saved);
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            each(self, item)?;
+        }
+    }
+
     pub(crate) fn call_next(&mut self, val: &Value, default: Option<Value>) -> Result<Value> {
         match default {
             // Single-argument `next(it)` propagates `StopIteration` verbatim
