@@ -40,6 +40,7 @@ pub const BYTEARRAY_OPS: &ByteArrayOps = &ByteArrayOps;
 /// Kept in sync with the `match method` in `ByteArrayOps::call_method`.
 pub const METHODS: &[&str] = &[
     "__iter__",
+    "__alloc__",
     // Shared read methods (same semantics as bytes)
     "hex",
     "decode",
@@ -113,7 +114,7 @@ pub fn positional_arity(method: &str) -> Option<PositionalArity> {
         "append" | "extend" | "remove" => Some(PositionalArity::exact(1)),
         "insert" => Some(PositionalArity::exact(2)),
         "pop" => Some(PositionalArity::range(0, 1)),
-        "reverse" | "clear" | "copy" => Some(PositionalArity::exact(0)),
+        "reverse" | "clear" | "copy" | "__alloc__" => Some(PositionalArity::exact(0)),
         // Shared read methods plus fromhex/maketrans use bytes-compatible
         // signatures. bytearray intentionally does not expose
         // bytes.__getnewargs__.
@@ -135,9 +136,8 @@ pub fn validate_method_positional_arity(method: &str, given: usize) -> Result<()
 
 pub fn keyword_policy(method: &str) -> Option<KeywordPolicy> {
     match method {
-        "append" | "extend" | "insert" | "pop" | "remove" | "reverse" | "clear" | "copy" => {
-            Some(KeywordPolicy::Reject)
-        }
+        "append" | "extend" | "insert" | "pop" | "remove" | "reverse" | "clear" | "copy"
+        | "__alloc__" => Some(KeywordPolicy::Reject),
         "__getnewargs__" => None,
         _ => crate::bytes::keyword_policy(method),
     }

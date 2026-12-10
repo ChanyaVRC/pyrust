@@ -171,12 +171,6 @@ fn make_class_finalize_attrs(
     if attrs.contains_key("__eq__") && !attrs.contains_key("__hash__") {
         attrs.insert("__hash__".to_string(), Value::none());
     }
-    attrs
-        .entry("__dict__".to_string())
-        .or_insert_with(Value::none);
-    attrs
-        .entry("__weakref__".to_string())
-        .or_insert_with(Value::none);
     Ok(qualname)
 }
 
@@ -256,39 +250,65 @@ fn make_class_extract_slots(
             ));
         }
     }
-    // An all-slots class (no `'__dict__'` slot) has neither a `__dict__` nor a
-    // `__weakref__` entry in its class namespace (issue #2076): CPython only
-    // adds those getset_descriptors when the layout actually carries a per-
-    // instance dict / weakref.  `make_class_finalize_attrs` inserts them
-    // unconditionally for the common case, so strip them back out here.  When
-    // `'__dict__'` IS a declared slot, keep the `__dict__` entry so
-    // `'__dict__' in S.__dict__` stays True.
-    if !set.contains("__dict__") {
-        attrs.shift_remove("__dict__");
-        attrs.shift_remove("__weakref__");
-    }
     Ok(Some(set))
 }
 
-/// Install the native member descriptors after the owning `PyClass` has a
-/// stable identity. Building them while the namespace was still only a
-/// `(name, attrs)` pair forced receiver validation to trust a spoofable name.
+/// Install the native member descriptors (for `__slots__`) and `getset_descriptor`s
+/// (for `__dict__` and `__weakref__` when this class introduces them) after the
+/// owning `PyClass` has a stable identity.
 fn install_slot_member_descriptors(class: &Rc<RefCell<PyClass>>) {
-    let slots = class
-        .borrow()
-        .slots
-        .as_ref()
-        .map(|slots| slots.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let descriptors = slots
-        .into_iter()
-        .filter(|slot| slot != "__dict__" && slot != "__weakref__")
-        .map(|slot| {
-            let descriptor = make_slot_member_descriptor(&slot, class);
-            (slot, descriptor)
-        })
-        .collect::<Vec<_>>();
-    class.borrow_mut().attrs.extend(descriptors);
+    let slots = class.borrow().slots.clone();
+    if let Some(ref slot_set) = slots {
+        let descriptors = slot_set
+            .iter()
+            .filter(|slot| slot.as_str() != "__dict__" && slot.as_str() != "__weakref__")
+            .map(|slot| {
+                let descriptor = make_slot_member_descriptor(slot, class);
+                (slot.clone(), descriptor)
+            })
+            .collect::<Vec<_>>();
+        class.borrow_mut().attrs.extend(descriptors);
+    }
+
+    let (inherited_dict, inherited_weakref) =
+        crate::interpreter::attributes::inherited_layout_features(class);
+    let varsize_no_weakref =
+        crate::interpreter::attributes::has_non_weakrefable_varsize_base(class);
+    let adds_dict = !inherited_dict
+        && match &slots {
+            None => true,
+            Some(set) => set.contains("__dict__"),
+        };
+    let adds_weakref = !inherited_weakref
+        && !varsize_no_weakref
+        && match &slots {
+            None => true,
+            Some(set) => set.contains("__weakref__"),
+        };
+    if adds_dict {
+        let dict_desc = make_instance_layout_descriptor(
+            "__dict__",
+            class,
+            Some("dictionary for instance variables"),
+        );
+        class
+            .borrow_mut()
+            .attrs
+            .entry("__dict__".to_string())
+            .or_insert(dict_desc);
+    }
+    if adds_weakref {
+        let weakref_desc = make_instance_layout_descriptor(
+            "__weakref__",
+            class,
+            Some("list of weak references to the object"),
+        );
+        class
+            .borrow_mut()
+            .attrs
+            .entry("__weakref__".to_string())
+            .or_insert(weakref_desc);
+    }
 }
 
 #[cfg(test)]

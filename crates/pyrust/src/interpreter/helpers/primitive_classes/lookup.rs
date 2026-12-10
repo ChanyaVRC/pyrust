@@ -21,7 +21,7 @@ pub(crate) fn module_type_singleton() -> Rc<RefCell<PyClass>> {
 
 /// Non-initializing check for whether `class` is the `module` singleton.
 #[inline]
-fn is_module_type_class(class: &Rc<RefCell<PyClass>>) -> bool {
+pub(crate) fn is_module_type_class(class: &Rc<RefCell<PyClass>>) -> bool {
     let ptr = Rc::as_ptr(class);
     MODULE_TYPE.with(|cell| cell.get().is_some_and(|module| ptr == Rc::as_ptr(module)))
 }

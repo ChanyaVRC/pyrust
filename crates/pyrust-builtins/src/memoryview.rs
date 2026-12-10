@@ -802,6 +802,36 @@ pub fn is_memoryview(value: &Value) -> bool {
     )
 }
 
+/// Release a `memoryview` passed to `bytearray.__release_buffer__(buffer)`.
+/// Matches CPython 3.12's `PyObject_ReleaseBuffer` argument checks: raises
+/// `TypeError` for non-memoryviews and `ValueError` if already released.
+pub fn release_buffer_for_exporter(view: &Value) -> Result<()> {
+    let ValueKind::BuiltinObject { ops, state } = view.kind() else {
+        return Err(PyError::named(
+            "TypeError",
+            "expected a memoryview object".to_string(),
+        ));
+    };
+    if !is_memoryview_ops(ops) {
+        return Err(PyError::named(
+            "TypeError",
+            "expected a memoryview object".to_string(),
+        ));
+    }
+    let mut borrow = state.borrow_mut();
+    let mv = borrow
+        .downcast_mut::<MemoryViewState>()
+        .expect("memoryview state");
+    if mv.released {
+        return Err(PyError::named(
+            "ValueError",
+            "memoryview's buffer has already been released".to_string(),
+        ));
+    }
+    let _ = mv.release_internal();
+    Ok(())
+}
+
 /// Construct a readonly `memoryview` over `bytes`.
 pub fn from_bytes(bytes_rc: Rc<Vec<u8>>, obj: Value) -> Value {
     let len = bytes_rc.len();

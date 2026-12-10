@@ -157,6 +157,8 @@ pub(crate) fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
     // `coroutine`, `async_generator`, and `cell` own their CPython 3.12.3 slot
     // wrappers (`<slot wrapper '__X__' of '<type>' objects>`).
     let is_opaque_slot = match type_name {
+        "bytes" => dunder == "__buffer__",
+        "bytearray" => matches!(dunder, "__buffer__" | "__release_buffer__"),
         "memoryview" => matches!(
             dunder,
             "__repr__" | "__hash__" | "__getattribute__" | "__buffer__" | "__release_buffer__"
@@ -212,6 +214,14 @@ pub(crate) fn slot_wrapper_parts(name: &str) -> Option<(&str, &str)> {
         "member_descriptor" | "getset_descriptor" => matches!(
             dunder,
             "__repr__" | "__getattribute__" | "__get__" | "__set__" | "__delete__"
+        ),
+        "method-wrapper" | "builtin_function_or_method" => matches!(
+            dunder,
+            "__repr__" | "__hash__" | "__call__" | "__getattribute__"
+        ),
+        "module" => matches!(
+            dunder,
+            "__repr__" | "__getattribute__" | "__setattr__" | "__delattr__" | "__init__"
         ),
         "types.GenericAlias" => matches!(
             dunder,
@@ -386,9 +396,13 @@ pub(crate) fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
                 | "__dir__"
                 | "__sizeof__"
         ),
-        "method" | "method_descriptor" | "member_descriptor" | "wrapper_descriptor" => {
-            method == "__reduce__"
-        }
+        "method"
+        | "method_descriptor"
+        | "member_descriptor"
+        | "wrapper_descriptor"
+        | "method-wrapper"
+        | "builtin_function_or_method" => method == "__reduce__",
+        "module" => method == "__dir__",
         "types.GenericAlias" => matches!(
             method,
             "__mro_entries__"
@@ -464,6 +478,7 @@ pub(crate) fn method_descriptor_parts(name: &str) -> Option<(&str, &str)> {
                 // Issue #3326: `<method '__complex__' of 'complex' objects>`.
                 | ("__complex__", "complex")
                 | ("__bytes__", "bytes")
+                | ("__alloc__", "bytearray")
         ) {
             return Some((type_name, method));
         }

@@ -391,6 +391,7 @@ pub(super) fn slot_dunder_table(type_name: &str) -> &'static [(&'static str, u8)
             ("__rmod__", PA),
             ("__iter__", PA),
             ("__buffer__", PA),
+            ("__release_buffer__", PA),
             ("__eq__", P),
             ("__ne__", P),
             ("__lt__", P),

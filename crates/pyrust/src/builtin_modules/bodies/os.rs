@@ -104,13 +104,7 @@ pyrust_module! {
         "extsep" => Value::string("."),
         "pathsep" => Value::string(if cfg!(windows) { ";" } else { ":" }),
         "defpath" => Value::string(if cfg!(windows) { ".;C:\\bin" } else { "/bin:/usr/bin" }),
-        "altsep" => {
-            if cfg!(windows) {
-                Value::string("/")
-            } else {
-                Value::none()
-            }
-        },
+        "altsep" => if cfg!(windows) { Value::string("/") } else { Value::none() },
         "devnull" => Value::string(if cfg!(windows) { "nul" } else { "/dev/null" }),
         "F_OK" => Value::int(0),
         "R_OK" => Value::int(4),
@@ -170,6 +164,10 @@ pyrust_module! {
         "terminal_size" => result_types::terminal_size_class_value(),
         "stat_result" => result_types::stat_result_class_value(),
         "times_result" => result_types::times_result_class_value(),
+        #[cfg(windows)]
+        "statvfs_result" => result_types::statvfs_result::class(),
+        #[cfg(windows)]
+        "uname_result" => result_types::uname_result::class(),
     }
 
     // ── Filesystem & path operations ─────────────────────────────────────────
@@ -342,6 +340,8 @@ pyrust_module! {
         process::waitstatus_to_exitcode(status.expect_i64(FN_NAME, "status")?)
     }
     fn abort() -> Result<Value> { process::abort() }
+    #[cfg(windows)]
+    fn _exit(status: PyIndex) -> Result<Value> { process::os_exit(status.expect_i64(FN_NAME, "status")?) }
     fn umask(mask: PyIndex) -> Result<Value> { process::umask(mask.expect_i64(FN_NAME, "mask")?) }
     fn getlogin() -> Result<Value> { process::getlogin() }
     fn times() -> Result<Value> { process::times() }

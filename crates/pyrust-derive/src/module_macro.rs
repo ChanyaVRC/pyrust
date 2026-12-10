@@ -214,11 +214,16 @@ pub(crate) fn expand_pyrust_module(input: TokenStream) -> TokenStream {
 
         fn_items.extend(group_fn_items);
         reg_entries.push(reg_entry);
-        let cfg_attrs = &head.cfg_attrs;
-        export_entries.push(quote! {
-            #(#cfg_attrs)*
-            visit(#short_lit, #name_static_ident);
-        });
+        // Dotted `#[py_name = "Class.method"]` items are registry-only method
+        // bindings (e.g. `stat_result.__new__`, `Path.__enter__`,
+        // `CatchWarnings.__enter__`), never Python-visible module attributes.
+        if !py_short.contains('.') {
+            let cfg_attrs = &head.cfg_attrs;
+            export_entries.push(quote! {
+                #(#cfg_attrs)*
+                visit(#short_lit, #name_static_ident);
+            });
+        }
     }
 
     for decl in &types {

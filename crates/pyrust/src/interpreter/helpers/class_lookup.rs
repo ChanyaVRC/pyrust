@@ -1176,12 +1176,48 @@ fn build_module_type() -> Rc<RefCell<PyClass>> {
         "__repr__".to_string(),
         Value::builtin_function("module.__repr__"),
     );
+    attrs.insert(
+        "__dir__".to_string(),
+        Value::builtin_function("module.__dir__"),
+    );
+    attrs.insert(
+        "__doc__".to_string(),
+        Value::string(
+            "Create a module object.\n\nThe name must be a string; the optional doc argument can have any type.",
+        ),
+    );
     let cls = Rc::new(RefCell::new(PyClass::new(
         "module",
         "module",
         Some(Rc::clone(&obj)),
         attrs,
     )));
+    {
+        use pyrust_builtins::native_field_descriptor::{
+            NativeFieldDomain, NativeFieldKind, native_field_descriptor_in_domain,
+        };
+        let dict_desc = native_field_descriptor_in_domain(
+            NativeFieldKind::Member,
+            NativeFieldDomain::Module,
+            "__dict__",
+            "module",
+            &cls,
+            None,
+        );
+        let annotations_desc = native_field_descriptor_in_domain(
+            NativeFieldKind::Getset,
+            NativeFieldDomain::Module,
+            "__annotations__",
+            "module",
+            &cls,
+            None,
+        );
+        let mut borrowed = cls.borrow_mut();
+        borrowed.attrs.insert("__dict__".to_string(), dict_desc);
+        borrowed
+            .attrs
+            .insert("__annotations__".to_string(), annotations_desc);
+    }
     obj.borrow()
         .subclasses
         .borrow_mut()

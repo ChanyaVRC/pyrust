@@ -740,6 +740,19 @@ pyrust_module! {
     /// PEP 688: `bytearray.__buffer__(self, flags)` -> writable `memoryview`.
     #[py_name = "bytearray.__buffer__"]
     fn bytearray_buffer(args) -> Result<Value> {
+        let Some(first) = args.first().filter(|a| a.name.is_none()) else {
+            return Err(pyrust_core::descriptor_needs_arg!("__buffer__", "bytearray"));
+        };
+        let backing = crate::interpreter::effective_builtin_receiver(&first.value, &[])
+            .unwrap_or_else(|| first.value.clone());
+        if pyrust_builtins::bytearray::as_bytearray_buffer(&backing).is_none() {
+            let actual = pyrust_core::builtin_type_name(&first.value);
+            return Err(pyrust_core::descriptor_requires!(
+                "__buffer__",
+                "bytearray",
+                actual
+            ));
+        }
         if args.iter().any(|a| a.name.is_some()) {
             return Err(PyError::named(
                 "TypeError",
@@ -755,6 +768,44 @@ pyrust_module! {
         let flags_val = _interp.call_index_protocol(&args[1].value, "bytearray.__buffer__")?;
         let flags = flags_val.as_int().unwrap_or(0);
         crate::interpreter::acquire_buffer_view(_interp, &args[0].value, flags)
+    }
+
+    /// PEP 688: `bytearray.__release_buffer__(self, buffer)` -> `None`.
+    #[py_name = "bytearray.__release_buffer__"]
+    fn bytearray_release_buffer(args) -> Result<Value> {
+        let Some(first) = args.first().filter(|a| a.name.is_none()) else {
+            return Err(pyrust_core::descriptor_needs_arg!(
+                "__release_buffer__",
+                "bytearray"
+            ));
+        };
+        let backing = crate::interpreter::effective_builtin_receiver(&first.value, &[])
+            .unwrap_or_else(|| first.value.clone());
+        if pyrust_builtins::bytearray::as_bytearray_buffer(&backing).is_none() {
+            let actual = pyrust_core::builtin_type_name(&first.value);
+            return Err(pyrust_core::descriptor_requires!(
+                "__release_buffer__",
+                "bytearray",
+                actual
+            ));
+        }
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(PyError::named(
+                "TypeError",
+                "bytearray.__release_buffer__() takes no keyword arguments".to_string(),
+            ));
+        }
+        if args.len() != 2 {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "bytearray.__release_buffer__() takes exactly one argument ({} given)",
+                    args.len().saturating_sub(1)
+                ),
+            ));
+        }
+        pyrust_builtins::memoryview::release_buffer_for_exporter(&args[1].value)?;
+        Ok(Value::none())
     }
 
     /// PEP 688: `memoryview.__buffer__(self, flags)` -> `memoryview`.

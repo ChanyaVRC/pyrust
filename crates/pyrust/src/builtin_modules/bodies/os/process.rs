@@ -524,6 +524,22 @@ pub(super) fn abort() -> Result<Value> {
     std::process::abort()
 }
 
+#[cfg(windows)]
+pub(super) fn os_exit(status: i64) -> Result<Value> {
+    let code = i32::try_from(status).map_err(|_| {
+        PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C int".to_string(),
+        )
+    })?;
+    unsafe extern "C" {
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    // SAFETY: MSVCRT `_exit` terminates the current process immediately
+    // without flushing stdio buffers or running cleanup handlers.
+    unsafe { _exit(code) }
+}
+
 pub(super) fn umask(mask: i64) -> Result<Value> {
     #[cfg(unix)]
     {

@@ -1312,6 +1312,23 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
             IndexMap::new(),
         )
     }));
+    {
+        // CPython 3.12: `ExceptionGroup` is a heap exception type with a
+        // `__weakref__` getset_descriptor, enabling `weakref.ref(ExceptionGroup(...))`.
+        let weakref_desc =
+            pyrust_builtins::native_field_descriptor::native_field_descriptor_in_domain(
+                pyrust_builtins::native_field_descriptor::NativeFieldKind::Getset,
+                pyrust_builtins::native_field_descriptor::NativeFieldDomain::InstanceLayout,
+                "__weakref__",
+                "ExceptionGroup",
+                &exception_group,
+                None,
+            );
+        exception_group
+            .borrow_mut()
+            .attrs
+            .insert("__weakref__".to_string(), weakref_desc);
+    }
     base_exception_group
         .borrow()
         .subclasses

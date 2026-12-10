@@ -329,6 +329,23 @@ fn native_field_owner(
     })
 }
 
+fn native_field_wrong_receiver_with_desc(
+    descriptor: &Value,
+    info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
+    instance: &Value,
+) -> PyError {
+    let actual = value_type_name_str(instance);
+    let owner = pyrust_builtins::native_field_descriptor::native_field_owner_display_name(
+        descriptor, &info,
+    );
+    pyrust_core::type_err!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        info.attr_name,
+        owner,
+        actual
+    )
+}
+
 fn native_field_wrong_receiver(
     info: pyrust_builtins::native_field_descriptor::NativeFieldInfo,
     instance: &Value,
@@ -541,6 +558,89 @@ pub(crate) fn native_field_get(
             }
             interp.get_attr(instance, info.attr_name)
         }
+        NativeFieldDomain::MethodWrapper => {
+            if !is_method_wrapper_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::BuiltinFunctionOrMethod => {
+            if !is_builtin_function_or_method_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::Module => {
+            let is_mod = match instance.kind() {
+                ValueKind::PyModule(_) => true,
+                ValueKind::PyInstance(inst) => class_is_subclass_of(
+                    &inst.borrow().class,
+                    &crate::interpreter::module_type_singleton(),
+                ),
+                _ => false,
+            };
+            if !is_mod {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            interp.get_attr(instance, info.attr_name)
+        }
+        NativeFieldDomain::SimpleNamespace => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            if let Some(d) = inst.borrow().attrs.dict_ref() {
+                return Ok(d.clone());
+            }
+            Ok(pyrust_builtins::instance_dict::instance_dict(Rc::clone(
+                inst,
+            )))
+        }
+        NativeFieldDomain::InstanceLayout => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            }
+            match info.attr_name {
+                "__dict__" => {
+                    if let Some(d) = inst.borrow().attrs.dict_ref() {
+                        return Ok(d.clone());
+                    }
+                    Ok(pyrust_builtins::instance_dict::instance_dict(Rc::clone(
+                        inst,
+                    )))
+                }
+                "__weakref__" => {
+                    let head = pyrust_core::weakref_target_addr(instance)
+                        .and_then(|addr| pyrust_core::get_weakrefs(addr).into_iter().next())
+                        .unwrap_or_else(Value::none);
+                    Ok(head)
+                }
+                _ => Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                )),
+            }
+        }
         NativeFieldDomain::GenericAlias => {
             let backing =
                 effective_builtin_receiver(instance, &[]).unwrap_or_else(|| instance.clone());
@@ -663,6 +763,29 @@ pub(crate) fn is_wrapper_descriptor_value(value: &Value) -> bool {
         ValueKind::BuiltinFunction(name)
             if super::builtin_methods::slot_wrapper_parts(name).is_some()
     )
+}
+
+/// Whether `value` is an instance of `types.MethodWrapperType` (`method-wrapper`).
+pub(crate) fn is_method_wrapper_value(value: &Value) -> bool {
+    pyrust_builtins::type_call_wrapper::is_type_call_wrapper(value)
+        || pyrust_builtins::bound_method::is_method_wrapper(value)
+}
+
+/// Whether `value` is an instance of `types.BuiltinFunctionType`
+/// (`builtin_function_or_method`).
+pub(crate) fn is_builtin_function_or_method_value(value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::BuiltinFunction(name) => {
+            pyrust_core::builtin_callable_presentation(name).type_name()
+                == "builtin_function_or_method"
+        }
+        ValueKind::BuiltinObject { ops, .. } => {
+            pyrust_builtins::super_bound_builtin::as_super_bound_builtin(value).is_some()
+                || (!pyrust_builtins::bound_method::is_method_wrapper(value)
+                    && ops.type_name() == "builtin_function_or_method")
+        }
+        _ => false,
+    }
 }
 
 /// Shared `frame` field assignment / deletion logic used by both
@@ -976,7 +1099,8 @@ pub(crate) fn native_field_store(
         | NativeFieldDomain::MemberDescriptor
         | NativeFieldDomain::GetSetDescriptor
         | NativeFieldDomain::WrapperDescriptor
-        | NativeFieldDomain::ClassMethodDescriptor => {
+        | NativeFieldDomain::ClassMethodDescriptor
+        | NativeFieldDomain::MethodWrapper => {
             let ok = match info.domain {
                 NativeFieldDomain::MethodDescriptor => is_method_descriptor_value(instance),
                 NativeFieldDomain::MemberDescriptor => is_member_descriptor_value(instance),
@@ -985,6 +1109,7 @@ pub(crate) fn native_field_store(
                 NativeFieldDomain::ClassMethodDescriptor => {
                     pyrust_builtins::classmethod::is_native_class_method_descriptor(instance)
                 }
+                NativeFieldDomain::MethodWrapper => is_method_wrapper_value(instance),
                 _ => false,
             };
             if !ok {
@@ -999,6 +1124,100 @@ pub(crate) fn native_field_store(
                     "attribute '{}' of '{}' objects is not writable",
                     info.attr_name,
                     info.owner_name
+                )),
+            }
+        }
+        NativeFieldDomain::BuiltinFunctionOrMethod => {
+            if !is_builtin_function_or_method_value(instance) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            if info.attr_name == "__module__" {
+                return match value {
+                    Some(val) => interp.assign_attr(instance.clone(), "__module__", val),
+                    None => interp.delete_attr(instance.clone(), "__module__"),
+                };
+            }
+            Err(pyrust_core::py_err!(
+                "AttributeError",
+                "attribute '{}' of '{}' objects is not writable",
+                info.attr_name,
+                info.owner_name
+            ))
+        }
+        NativeFieldDomain::Module => {
+            let is_mod = match instance.kind() {
+                ValueKind::PyModule(_) => true,
+                ValueKind::PyInstance(inst) => class_is_subclass_of(
+                    &inst.borrow().class,
+                    &crate::interpreter::module_type_singleton(),
+                ),
+                _ => false,
+            };
+            if !is_mod {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            if info.kind == NativeFieldKind::Member {
+                return Err(pyrust_core::py_err!("AttributeError", "readonly attribute"));
+            }
+            match value {
+                Some(val) => interp.assign_attr(instance.clone(), info.attr_name, val),
+                None => interp.delete_attr(instance.clone(), info.attr_name),
+            }
+        }
+        NativeFieldDomain::SimpleNamespace => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver(info, instance));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver(info, instance));
+            }
+            Err(pyrust_core::py_err!("AttributeError", "readonly attribute"))
+        }
+        NativeFieldDomain::InstanceLayout => {
+            let Some(owner) =
+                pyrust_builtins::native_field_descriptor::native_field_owner_class(descriptor)
+            else {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            };
+            let ValueKind::PyInstance(inst) = instance.kind() else {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            };
+            if !class_is_subclass_of(&inst.borrow().class, &owner) {
+                return Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
+                ));
+            }
+            match info.attr_name {
+                "__dict__" => match value {
+                    Some(val) => replace_instance_dict(inst, &val),
+                    None => {
+                        inst.borrow_mut()
+                            .attrs
+                            .set_dict_ref(Value::dict(PyDict::default()));
+                        Ok(())
+                    }
+                },
+                "__weakref__" => {
+                    let owner_name =
+                        pyrust_builtins::native_field_descriptor::native_field_owner_display_name(
+                            descriptor, &info,
+                        );
+                    Err(pyrust_core::py_err!(
+                        "AttributeError",
+                        "attribute '__weakref__' of '{owner_name}' objects is not writable"
+                    ))
+                }
+                _ => Err(native_field_wrong_receiver_with_desc(
+                    descriptor, info, instance,
                 )),
             }
         }

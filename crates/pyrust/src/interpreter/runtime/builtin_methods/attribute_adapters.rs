@@ -409,6 +409,7 @@ pub(super) fn resolve_builtin_owner_class(
         "type" => Some(crate::interpreter::type_class_singleton()),
         "function" => Some(crate::interpreter::function_type_singleton()),
         "method" => Some(crate::interpreter::method_type_singleton()),
+        "module" => Some(crate::interpreter::module_type_singleton()),
         "property" => Some(crate::interpreter::BuiltinTypeClass::Property.singleton()),
         "staticmethod" => Some(crate::interpreter::BuiltinTypeClass::StaticMethod.singleton()),
         "classmethod" => Some(crate::interpreter::BuiltinTypeClass::ClassMethod.singleton()),
@@ -823,6 +824,15 @@ impl Interpreter {
                     return Ok(Value::string(format!("{type_name}.{method_name}")));
                 }
                 "__self__" => return Ok(receiver),
+                "__objclass__" if is_wrapper => {
+                    if let Some(desc) = pyrust_builtins::bound_method::target_descriptor(target)
+                        && let Some((owner, _)) = desc.rsplit_once('.')
+                        && let Some(cls) = resolve_builtin_owner_class(owner)
+                    {
+                        return Ok(Value::py_class(cls));
+                    }
+                    return Ok(crate::interpreter::value_class(&receiver));
+                }
                 "__module__" if !is_wrapper => {
                     return Ok(pyrust_builtins::bound_method::module_value(target)
                         .expect("captured bound method must carry module state"));
@@ -978,6 +988,12 @@ impl Interpreter {
         // exposes `__origin__` and `__args__` this way), then fall
         // back to builtin method lookup.
         if let ValueKind::BuiltinObject { ops, state } = target.kind() {
+            if name == "__objclass__"
+                && let Some(callable) =
+                    pyrust_builtins::type_call_wrapper::as_type_call_wrapper(target)
+            {
+                return Ok(crate::interpreter::value_class(&callable));
+            }
             if let Some(val) = ops.getattr(state, name) {
                 return Ok(val);
             }
