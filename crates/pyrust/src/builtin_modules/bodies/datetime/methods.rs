@@ -24,8 +24,9 @@ use super::iso_parse::parse_isoformat_date;
 use super::local::{broken_down, object_to_time_t_floor, time_time};
 use super::state::{
     ClassRc, Delta, Kind, Payload, TzData, Ymd, alloc, cached_hash, call, call_method, class_of,
-    classes, delta_of, delta_value, is_exact, is_subclass, is_tzinfo, new_date_in,
-    new_date_subclass, new_delta, new_timezone, payload, store_hash, timezone_of, tp_name, ymd_of,
+    classes, delta_of, delta_value, is_exact, is_exact_current, is_subclass, is_tzinfo,
+    new_date_in, new_date_subclass, new_delta, new_timezone, payload, store_hash, timezone_of,
+    tp_name, ymd_of,
 };
 use super::strftime::{Special, TimeTuple, wrap_strftime};
 use super::tz::{OffsetKind, call_offset, call_tzname, timezone_name};
@@ -106,12 +107,13 @@ pub(super) fn type_of(value: &Value) -> Result<Value> {
         .ok_or_else(|| type_error("expected an instance"))
 }
 
-/// The `tp_new_wrapper` checks for `<owner>.__new__(cls, ...)`.
-pub(super) fn new_receiver<'a>(
+/// Borrow-only `tp_new_wrapper` checks for `<owner>.__new__(cls, ...)`.
+#[inline]
+fn validate_new_receiver<'a>(
     owner: &str,
     kind: Kind,
     args: &'a [ExpandedCallArg],
-) -> Result<(Value, ClassRc, &'a [ExpandedCallArg])> {
+) -> Result<(&'a Value, &'a ClassRc, &'a [ExpandedCallArg])> {
     let Some((first, rest)) = args.split_first() else {
         return Err(type_error(format!(
             "{owner}.__new__(): not enough arguments"
@@ -124,26 +126,43 @@ pub(super) fn new_receiver<'a>(
             tp_name(cls)
         )));
     };
-    let class = Rc::clone(class);
-    if !is_subclass(&class, kind) {
-        let sub = class_tp_name(&class);
+    // Exact pointer-identity check against the current generation's canonical
+    // class: provably `is_subclass(kind)` and not a stricter subclass (e.g.
+    // exact `date` is never `datetime`, exact `tzinfo` is never `timezone`).
+    // Subclasses, cross-calls, invalid types, and pre-reload generations fall
+    // through to the GENERATIONS MRO walk below.
+    if is_exact_current(class, kind) {
+        return Ok((cls, class, rest));
+    }
+    if !is_subclass(class, kind) {
+        let sub = class_tp_name(class);
         return Err(type_error(format!(
             "{owner}.__new__({sub}): {sub} is not a subtype of {owner}"
         )));
     }
     // `date.__new__(datetime)` / `tzinfo.__new__(timezone)` are unsafe.
     let unsafe_base = match kind {
-        Kind::Date if is_subclass(&class, Kind::DateTime) => Some("datetime.datetime"),
-        Kind::TzInfo if is_subclass(&class, Kind::TimeZone) => Some("datetime.timezone"),
+        Kind::Date if is_subclass(class, Kind::DateTime) => Some("datetime.datetime"),
+        Kind::TzInfo if is_subclass(class, Kind::TimeZone) => Some("datetime.timezone"),
         _ => None,
     };
     if let Some(base) = unsafe_base {
         return Err(type_error(format!(
             "{owner}.__new__({}) is not safe, use {base}.__new__()",
-            class_tp_name(&class)
+            class_tp_name(class)
         )));
     }
-    Ok((cls.clone(), class, rest))
+    Ok((cls, class, rest))
+}
+
+/// The `tp_new_wrapper` checks for `<owner>.__new__(cls, ...)`.
+pub(super) fn new_receiver<'a>(
+    owner: &str,
+    kind: Kind,
+    args: &'a [ExpandedCallArg],
+) -> Result<(Value, ClassRc, &'a [ExpandedCallArg])> {
+    let (cls, class, rest) = validate_new_receiver(owner, kind, args)?;
+    Ok((cls.clone(), Rc::clone(class), rest))
 }
 
 // ── Comparisons ─────────────────────────────────────────────────────────────
@@ -349,8 +368,8 @@ pub(super) fn format_ctime(ymd: Ymd, hour: i64, minute: i64, second: i64) -> Str
 // ── timedelta ───────────────────────────────────────────────────────────────
 
 pub(super) fn delta_new(args: &[ExpandedCallArg]) -> Result<Value> {
-    let (_, class, rest) = new_receiver("datetime.timedelta", Kind::TimeDelta, args)?;
-    delta::construct(&class, rest)
+    let (_, class, rest) = validate_new_receiver("datetime.timedelta", Kind::TimeDelta, args)?;
+    delta::construct(class, rest)
 }
 
 pub(super) fn delta_field(args: &[ExpandedCallArg], field: fn(Delta) -> i64) -> Result<Value> {
@@ -492,7 +511,27 @@ fn parse_ymd(
 }
 
 pub(super) fn date_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let (_, class, rest) = new_receiver("datetime.date", Kind::Date, args)?;
+    let (_, class, rest) = validate_new_receiver("datetime.date", Kind::Date, args)?;
+    // Fast positional inline-int parse for 3-arg `date(year, month, day)`.
+    // `as_inline_int` matches only exact `TAG_INT` (never `bool`, `int`
+    // subclasses, `__index__`, `float`, `BigInt`, or pickle states); any
+    // non-inline value or C `int` overflow falls through to `parse_ymd` so
+    // the slow path remains the single owner of every diagnostic.
+    if let [a0, a1, a2] = rest
+        && a0.name.is_none()
+        && a1.name.is_none()
+        && a2.name.is_none()
+        && let (Some(y), Some(m), Some(d)) = (
+            a0.value.as_inline_int(),
+            a1.value.as_inline_int(),
+            a2.value.as_inline_int(),
+        )
+        && i32::try_from(y).is_ok()
+        && i32::try_from(m).is_ok()
+        && i32::try_from(d).is_ok()
+    {
+        return new_date_in(class, y, m, d);
+    }
     let positional = rest.iter().filter(|a| a.name.is_none()).count();
     if positional == 1
         && let Some(data) = pickle_state(&rest[0].value, 4, 2, month_is_sane, "date")?
@@ -502,11 +541,11 @@ pub(super) fn date_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Re
             month: i64::from(data[2]),
             day: i64::from(data[3]),
         };
-        return alloc(&class, Payload::Date(ymd));
+        return alloc(class, Payload::Date(ymd));
     }
     let mut ymd = [0i64; 3];
     parse_ymd(interp, &DATE_SPEC, rest, &mut ymd)?;
-    new_date_in(&class, ymd[0], ymd[1], ymd[2])
+    new_date_in(class, ymd[0], ymd[1], ymd[2])
 }
 
 pub(super) fn date_field(args: &[ExpandedCallArg], field: fn(Ymd) -> i64) -> Result<Value> {
@@ -964,10 +1003,10 @@ pub(super) fn iso_calendar_reduce(args: &[ExpandedCallArg]) -> Result<Value> {
 // ── tzinfo ──────────────────────────────────────────────────────────────────
 
 pub(super) fn tzinfo_new(args: &[ExpandedCallArg]) -> Result<Value> {
-    let (_, class, _) = new_receiver("datetime.tzinfo", Kind::TzInfo, args)?;
+    let (_, class, _) = validate_new_receiver("datetime.tzinfo", Kind::TzInfo, args)?;
     Ok(Value::py_instance(Rc::new(std::cell::RefCell::new(
         crate::value::PyInstance {
-            class,
+            class: Rc::clone(class),
             attrs: crate::value::InstanceAttrs::new(),
         },
     ))))
@@ -1011,7 +1050,7 @@ pub(super) fn timezone_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
         min: 1,
         max: 2,
     };
-    let (_, _, rest) = new_receiver("datetime.timezone", Kind::TimeZone, args)?;
+    let (_, _, rest) = validate_new_receiver("datetime.timezone", Kind::TimeZone, args)?;
     let mut offset = Value::none();
     let mut name = None;
     parse(&SPEC, rest, |i, v| {
