@@ -128,7 +128,7 @@ impl Interpreter {
             PlainClassShape::StopIterationLayout => {
                 instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
             }
-            PlainClassShape::Instance => {
+            PlainClassShape::Instance | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_from_regs requires an exception plan")
             }
         };
@@ -151,7 +151,7 @@ impl Interpreter {
             PlainClassShape::StopIterationLayout => {
                 instantiate_stop_iteration_exception_expanded(Rc::clone(class), args)
             }
-            PlainClassShape::Instance => {
+            PlainClassShape::Instance | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_expanded requires an exception plan")
             }
         };
@@ -175,6 +175,11 @@ impl Interpreter {
             return Ok(self.construct_planned_exception_expanded(class, plan, args));
         }
         let Some(init) = &plan.init else {
+            // A native `__new__` plan has no `__init__` either (issue #4059);
+            // testing it only here keeps the `__init__` arms below untouched.
+            if let PlainClassShape::NativeNew { dispatch } = plan.shape {
+                return self.construct_native_new_class(class, plan, dispatch, args);
+            }
             if !args.is_empty() {
                 // `object.__new__` rejects the excess arguments (#2323).
                 return self.call_class_expanded(Rc::clone(class), args);
@@ -216,6 +221,58 @@ impl Interpreter {
             )));
         }
         Ok(instance)
+    }
+
+    /// Construct `class` through its planned native `__new__` (issue #4059):
+    /// the steps `instantiate_normal_instance` takes for a `BuiltinFunction`
+    /// `__new__`, minus the per-call re-derivation.
+    ///
+    /// `dispatch` is called with the class prepended to `args`, exactly as
+    /// `call_builtin_new_value` calls it.  When it returns an instance of
+    /// exactly `class` and no class was mutated meanwhile (`__new__` may run
+    /// Python code, e.g. an argument's `__index__`), `__init__` still
+    /// resolves to `object.__init__` (or nothing) with a native `__new__`,
+    /// which accepts any arguments and does nothing, so the instance is the
+    /// result.  Any other result takes the generic post-`__new__` tail
+    /// ([`Self::finish_after_new`]).
+    ///
+    /// Out of line so the plain-class `__init__` arms of
+    /// [`Self::construct_plain_class`] keep their codegen.
+    #[inline(never)]
+    fn construct_native_new_class(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        // A profiler or monitoring tool observes the generic class call; it
+        // owns those events.
+        if self.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR) != 0 {
+            return self.call_class_expanded(Rc::clone(class), args);
+        }
+        // Borrow the shared buffer; a nested construction inside `dispatch`
+        // finds it empty and uses its own, and this one is put back whether
+        // `dispatch` succeeded or raised.
+        let mut combined = std::mem::take(&mut self.cold.invoke_arg_buf);
+        combined.clear();
+        combined.push(ExpandedCallArg {
+            name: None,
+            value: Value::py_class(Rc::clone(class)),
+        });
+        combined.extend(args.iter().cloned());
+        let result = dispatch(self, &combined);
+        combined.clear();
+        self.cold.invoke_arg_buf = combined;
+        let new_result = result?;
+        let exact_instance = matches!(
+            new_result.kind(),
+            ValueKind::PyInstance(instance) if Rc::ptr_eq(&instance.borrow().class, class)
+        );
+        if exact_instance && plan.is_current(class) {
+            return Ok(new_result);
+        }
+        self.finish_after_new(class, new_result, args)
     }
 
     /// Run a plan's `__init__` for an all-positional call by binding `self`,
@@ -477,69 +534,7 @@ impl Interpreter {
                     ));
                 }
             };
-
-            // After `__new__` succeeds, call `__init__` on the result if it
-            // is a PyInstance whose class is equal to or a subclass of `cls`.
-            if let ValueKind::PyInstance(inst_rc) = new_result.kind() {
-                let inst_class = inst_rc.borrow().class.clone();
-                if class_is_subclass_of(&inst_class, &class) {
-                    let init = lookup_class_attr(&inst_class, "__init__");
-                    if let Some(init_val) = init {
-                        let result = invoke_class_method(
-                            self,
-                            init_val,
-                            Value::py_instance(Rc::clone(inst_rc)),
-                            args,
-                        )?;
-                        if !result.is_none() {
-                            return Err(pyrust_core::type_err!(&format!(
-                                "__init__() should return None, not '{}'",
-                                pyrust_core::builtin_type_name(&result),
-                            )));
-                        }
-                    }
-                }
-            }
-            // Issue #1385: metaclass protocol — if __new__ returned a PyClass
-            // (i.e. a class object was constructed) and the calling class is a
-            // metaclass (subclass of type), call __init__ on the new class with
-            // the same arguments.  This mirrors type.__call__'s two-phase
-            // __new__ + __init__ protocol applied at the metaclass level.
-            if let ValueKind::PyClass(new_class_rc) = new_result.kind() {
-                let new_class_rc = Rc::clone(new_class_rc);
-                let type_cls = type_class_singleton();
-                if class_is_subclass_of(&class, &type_cls) {
-                    let init = lookup_class_attr(&class, "__init__");
-                    if let Some(init_val) = init
-                        && matches!(
-                            init_val.kind(),
-                            ValueKind::UserFunction(_) | ValueKind::BuiltinFunction(_)
-                        )
-                    {
-                        // Skip type.__init__ (the no-op sentinel) to avoid
-                        // double-calling when there is no user __init__.
-                        let is_type_init = crate::interpreter::value_is_canonical_slot(
-                            &init_val,
-                            crate::interpreter::CanonicalSlot::TypeInit,
-                        );
-                        if !is_type_init {
-                            let result = invoke_class_method(
-                                self,
-                                init_val,
-                                Value::py_class(Rc::clone(&new_class_rc)),
-                                args,
-                            )?;
-                            if !result.is_none() {
-                                return Err(pyrust_core::type_err!(&format!(
-                                    "__init__() should return None, not '{}'",
-                                    pyrust_core::builtin_type_name(&result),
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(new_result);
+            return self.finish_after_new(&class, new_result, args);
         }
 
         let instance = Rc::new(RefCell::new(PyInstance {
@@ -665,5 +660,83 @@ impl Interpreter {
         }
 
         Ok(Value::py_instance(instance))
+    }
+
+    /// The `type.__call__` steps after a non-default `__new__` returned
+    /// `new_result` for a construction of `class` with `args`: `__init__`
+    /// runs on an instance of `class` (or of a subclass), and a metaclass's
+    /// `__init__` on a class a metaclass `__new__` built.
+    ///
+    /// Shared by `instantiate_normal_instance` and the planned native
+    /// `__new__` construction (issue #4059), so this stays the single owner
+    /// of post-`__new__` semantics and diagnostics.
+    fn finish_after_new(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        new_result: Value,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        // After `__new__` succeeds, call `__init__` on the result if it
+        // is a PyInstance whose class is equal to or a subclass of `cls`.
+        if let ValueKind::PyInstance(inst_rc) = new_result.kind() {
+            let inst_class = inst_rc.borrow().class.clone();
+            if class_is_subclass_of(&inst_class, class) {
+                let init = lookup_class_attr(&inst_class, "__init__");
+                if let Some(init_val) = init {
+                    let result = invoke_class_method(
+                        self,
+                        init_val,
+                        Value::py_instance(Rc::clone(inst_rc)),
+                        args,
+                    )?;
+                    if !result.is_none() {
+                        return Err(pyrust_core::type_err!(&format!(
+                            "__init__() should return None, not '{}'",
+                            pyrust_core::builtin_type_name(&result),
+                        )));
+                    }
+                }
+            }
+        }
+        // Issue #1385: metaclass protocol — if __new__ returned a PyClass
+        // (i.e. a class object was constructed) and the calling class is a
+        // metaclass (subclass of type), call __init__ on the new class with
+        // the same arguments.  This mirrors type.__call__'s two-phase
+        // __new__ + __init__ protocol applied at the metaclass level.
+        if let ValueKind::PyClass(new_class_rc) = new_result.kind() {
+            let new_class_rc = Rc::clone(new_class_rc);
+            let type_cls = type_class_singleton();
+            if class_is_subclass_of(class, &type_cls) {
+                let init = lookup_class_attr(class, "__init__");
+                if let Some(init_val) = init
+                    && matches!(
+                        init_val.kind(),
+                        ValueKind::UserFunction(_) | ValueKind::BuiltinFunction(_)
+                    )
+                {
+                    // Skip type.__init__ (the no-op sentinel) to avoid
+                    // double-calling when there is no user __init__.
+                    let is_type_init = crate::interpreter::value_is_canonical_slot(
+                        &init_val,
+                        crate::interpreter::CanonicalSlot::TypeInit,
+                    );
+                    if !is_type_init {
+                        let result = invoke_class_method(
+                            self,
+                            init_val,
+                            Value::py_class(Rc::clone(&new_class_rc)),
+                            args,
+                        )?;
+                        if !result.is_none() {
+                            return Err(pyrust_core::type_err!(&format!(
+                                "__init__() should return None, not '{}'",
+                                pyrust_core::builtin_type_name(&result),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(new_result)
     }
 }
