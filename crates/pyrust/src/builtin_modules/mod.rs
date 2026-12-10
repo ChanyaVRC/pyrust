@@ -659,6 +659,10 @@ macro_rules! pyrust_builtin_modules {
 /// `None`: no registered docs for this callable; `Some(None)`: registered, with
 /// no docstring.
 pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static str>> {
+    #[cfg(windows)]
+    if let Some(doc) = _wmi::native_doc(registry_key) {
+        return Some(doc);
+    }
     cmd::native_doc(registry_key)
         .or_else(|| shutil::native_doc(registry_key))
         .or_else(|| base64::native_doc(registry_key))
@@ -742,6 +746,10 @@ pub(crate) fn native_callable_doc(registry_key: &str) -> Option<Option<&'static 
 /// name: the attributes the Python source sets on its functions
 /// (`shutil.rmtree.avoids_symlink_attacks`, ...).
 pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Value> {
+    #[cfg(windows)]
+    if let Some(value) = _wmi::native_attr(registry_key, name) {
+        return Some(value);
+    }
     shutil::native_attr(registry_key, name)
         .or_else(|| email_parseaddr::native_attr(registry_key, name))
         .or_else(|| email_utils::native_attr(registry_key, name))
@@ -1603,6 +1611,10 @@ pyrust_builtin_modules! {
     _winapi,
     #[cfg(windows)]
     _overlapped,
+    // `_wmi` (issue #4053): CPython 3.12.3's `PC/_wmimodule.cpp` WMI query
+    // helper (`exec_query`), over raw COM vtables.
+    #[cfg(windows)]
+    _wmi,
     // `_ctypes`, `ctypes`, `ctypes._aix`, `ctypes._endian`, `ctypes.macholib.*`,
     // `ctypes.util`, and `ctypes.wintypes`
     // (issues #3265, #3983): 100% native-Rust Python 3.12 FFI with zero C libffi dependency.

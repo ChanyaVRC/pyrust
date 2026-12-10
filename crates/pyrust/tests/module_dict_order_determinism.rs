@@ -546,7 +546,7 @@ import msilib.schema
 import msilib.sequence
 import msilib.text
 import multiprocessing.popen_spawn_win32
-for name in ["_msi", "_overlapped", "_winapi", "msilib", "msvcrt", "nt", "winreg", "winsound"]:
+for name in ["_msi", "_overlapped", "_winapi", "_wmi", "msilib", "msvcrt", "nt", "winreg", "winsound"]:
     print(name, list(vars(__import__(name))))
 print("asyncio.windows_events", list(vars(asyncio.windows_events)))
 print("asyncio.windows_utils", list(vars(asyncio.windows_utils)))
