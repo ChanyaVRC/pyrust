@@ -925,6 +925,11 @@ pub(super) fn close(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resul
             value: this.clone(),
         }],
     );
+    // The finalizer of a forgotten raw file (`IOBase.__del__` records
+    // `_finalizing`) warns before the descriptor goes (issue #4044).
+    if is_finalizing(interp, &this) {
+        warn_unclosed(interp, &this, &this);
+    }
     let released = with_file(&this, |st| {
         if st.closefd {
             st.internal_close()
@@ -936,6 +941,16 @@ pub(super) fn close(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resul
     match (base_close, released) {
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
+/// `self->finalizing`: whether `IOBase.__del__` set `_finalizing` before
+/// calling `close()`.  Read without running Python code beyond the lookup;
+/// any failure reads as `False`.
+pub(super) fn is_finalizing(interp: &mut Interpreter, this: &Value) -> bool {
+    match crate::builtin_modules::_pickle::support::lookup_attr(interp, this, "_finalizing") {
+        Ok(Some(value)) => interp.truthy_value(&value).unwrap_or(false),
+        Ok(None) | Err(_) => false,
     }
 }
 
@@ -983,9 +998,46 @@ pub(super) fn isatty(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resu
 /// `_dealloc_warn(source)`: the `ResourceWarning` of an unclosed file, which
 /// CPython's default filters ignore.
 pub(super) fn dealloc_warn(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let _ = interp;
-    receiver(args, "_dealloc_warn")?;
+    let this = receiver(args, "_dealloc_warn")?;
+    let values = clinic_args(args, "_dealloc_warn", 1, 1)?;
+    warn_unclosed(interp, &this, &values[0]);
     Ok(Value::none())
+}
+
+/// `fileio_dealloc_warn(self, source)`: while this file still owns an open
+/// descriptor, warn `ResourceWarning: unclosed file {source!r}` with
+/// `source` attached (issue #4044).  Nothing propagates: a warning turned
+/// into an error goes to `sys.unraisablehook` with this file as the object,
+/// any other failure is dropped, as CPython restores the pending exception.
+pub(super) fn warn_unclosed(interp: &mut Interpreter, this: &Value, source: &Value) {
+    let owns_fd =
+        try_with_native_state(this, |st: &FileIoState| !st.is_closed() && st.closefd)
+            .unwrap_or(false);
+    if !owns_fd {
+        return;
+    }
+    let warned = repr_of(interp, source).and_then(|shown| {
+        crate::builtin_modules::warnings::emit_resource_warning(
+            interp,
+            format!("unclosed file {shown}"),
+            source.clone(),
+        )
+    });
+    let Err(error) = warned else {
+        return;
+    };
+    let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+    let Ok(exception) = interp.materialize_pyerror(error.clone()) else {
+        return;
+    };
+    let is_warning = exception.as_py_instance_rc().is_some_and(|instance| {
+        let class = std::rc::Rc::clone(&instance.borrow().class);
+        crate::interpreter::lookup_exc_class("Warning")
+            .is_some_and(|warning| crate::interpreter::class_is_subclass_of(&class, &warning))
+    });
+    if is_warning {
+        interp.report_unraisable(error, &frames, None, this.clone());
+    }
 }
 
 /// `fileio_repr`: the `_io.FileIO` prefix is literal in 3.12.3; only the

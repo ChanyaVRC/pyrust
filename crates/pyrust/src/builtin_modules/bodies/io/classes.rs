@@ -206,7 +206,16 @@ pub(super) fn receiver(args: &[ExpandedCallArg], kind: IoClass, name: &str) -> R
 }
 
 /// A new, uninitialized instance of `class` (`tp_alloc`).
-pub(super) fn bare_instance(class: &ClassRc) -> Value {
+///
+/// Every `_io` stream class inherits `IOBase.__del__`, so the instance is
+/// counted as finalizable and the per-step safepoint is switched on: a
+/// dead temporary holding it is then released (and the stream flushed and
+/// closed by its finalizer) before the next instruction, as CPython's
+/// reference counting does for `open(p, 'w').write(s)` (issue #4044).  The
+/// count is given back when the instance is queued for its finalizer.
+pub(super) fn bare_instance(interp: &mut Interpreter, class: &ClassRc) -> Value {
+    interp.arm_finalizers();
+    interp.note_possible_finalizable_instance(class);
     Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(class),
         attrs: InstanceAttrs::new(),
