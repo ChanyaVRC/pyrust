@@ -93,11 +93,18 @@ pub(crate) fn post_load_init(
         m.insert_attr("_aliases".to_string(), aliases_dict);
     }
 
-    // Register `encodings.search_function` in `codecs` (matching CPython 3.12).
+    // Register `encodings.search_function` in `codecs` (matching CPython 3.12)
+    // and expose `codecs` and `sys` on the `encodings` package namespace.
     let codecs_mod = interp.load_module("codecs")?;
+    let sys_mod = interp.load_module("sys")?;
     let register_fn = interp.get_attr(&codecs_mod, "register")?;
     if let Some(search_fn) = module.borrow().get_attr_value("search_function") {
         let _ = call_positional(interp, register_fn, &[search_fn]);
+    }
+    {
+        let mut m = module.borrow_mut();
+        m.insert_attr("codecs".to_string(), codecs_mod);
+        m.insert_attr("sys".to_string(), sys_mod);
     }
     Ok(())
 }

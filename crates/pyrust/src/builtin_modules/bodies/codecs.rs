@@ -40,7 +40,20 @@ use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::Value;
 
 pub(crate) use self::registry::post_load_init;
-pub(crate) use pyrust_builtins::single_byte::decoding_table_string;
+
+/// 256-character `decoding_table` for single-byte charmap codecs (including
+/// `cp1252`, which is handled directly in `codecs::lowlevel`).
+pub(crate) fn decoding_table_string(codec_name: &str) -> Option<String> {
+    if codec_name == "cp1252" {
+        return Some(lowlevel::cp1252_decoding_table_string());
+    }
+    pyrust_builtins::single_byte::decoding_table_string(codec_name)
+}
+
+/// Build the `encoding_table` mapping for a 256-character `decoding_table`.
+pub(crate) fn charmap_build_from_str(table_str: &str) -> Result<Value> {
+    lowlevel::charmap_build_from_str(table_str)
+}
 
 /// The docstring of a native `codecs` callable, by registry name.
 pub(crate) fn native_doc(registry_key: &str) -> Option<Option<&'static str>> {
