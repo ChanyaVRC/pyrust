@@ -15,6 +15,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use indexmap::IndexMap;
+use pyrust_core::cesu8_codepoints;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::json::args::{Sig, bind};
@@ -23,7 +25,7 @@ use crate::builtin_registry::ModuleRegs;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyModule, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, PyModule, Value, ValueKind};
 
 fn call_positional(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
     let expanded: Vec<ExpandedCallArg> = args
@@ -51,9 +53,116 @@ fn rot13_filter(interp: &mut Interpreter, infile: &Value, outfile: &Value) -> Re
     Ok(Value::none())
 }
 
+/// Single-byte charmap codecs whose CPython 3.12.3 `encodings/<name>.py`
+/// exposes `decoding_map` + `encoding_map` (dicts) instead of `encoding_table`.
+fn uses_charmap_dicts(canonical_name: &str) -> bool {
+    matches!(
+        canonical_name,
+        "cp1125"
+            | "cp437"
+            | "cp737"
+            | "cp775"
+            | "cp850"
+            | "cp852"
+            | "cp855"
+            | "cp857"
+            | "cp858"
+            | "cp860"
+            | "cp861"
+            | "cp862"
+            | "cp863"
+            | "cp864"
+            | "cp865"
+            | "cp866"
+            | "cp869"
+            | "mac-arabic"
+    )
+}
+
+/// Derive CPython's `decoding_map` (`{byte: cp | None}`) and `encoding_map`
+/// (`{cp: last_byte}` in ascending code point order) directly from the
+/// 256-character `decoding_table`.
+fn build_decoding_and_encoding_maps(table: &str) -> Result<(Value, Value)> {
+    let decoding_map = Value::dict(PyDict::default());
+    let mut enc_pairs: Vec<(u32, u8)> = Vec::with_capacity(256);
+    for (i, cp) in cesu8_codepoints(table).enumerate() {
+        let byte_val = i as i64;
+        if cp == 0xFFFE {
+            decoding_map.dict_insert(PyKey::Int(byte_val), Value::none())?;
+        } else {
+            decoding_map.dict_insert(PyKey::Int(byte_val), Value::int(i64::from(cp)))?;
+            enc_pairs.push((cp, i as u8));
+        }
+    }
+    // Stable sort by code point keeps equal code points in byte order; dedup
+    // keeping the last byte matches CPython's `mac_arabic.encoding_map` and
+    // every other generated `encoding_map` dict.
+    enc_pairs.sort_by_key(|&(cp, _)| cp);
+    let mut deduped: Vec<(u32, u8)> = Vec::with_capacity(enc_pairs.len());
+    for pair in enc_pairs {
+        match deduped.last_mut() {
+            Some(last) if last.0 == pair.0 => *last = pair,
+            _ => deduped.push(pair),
+        }
+    }
+    let encoding_map = Value::dict(PyDict::default());
+    for (cp, byte) in deduped {
+        encoding_map.dict_insert(PyKey::Int(i64::from(cp)), Value::int(i64::from(byte)))?;
+    }
+    Ok((decoding_map, encoding_map))
+}
+
+/// Build `encodings.rot_13.rot13_map` matching CPython 3.12.3:
+/// `codecs.make_identity_dict(range(256))` with ASCII letters rotated by 13.
+fn build_rot13_map() -> Result<Value> {
+    let dict = Value::dict(PyDict::default());
+    for i in 0i64..256 {
+        let mapped = match i {
+            0x41..=0x5A => 0x41 + ((i - 0x41 + 13) % 26),
+            0x61..=0x7A => 0x61 + ((i - 0x61 + 13) % 26),
+            other => other,
+        };
+        dict.dict_insert(PyKey::Int(i), Value::int(mapped))?;
+    }
+    Ok(dict)
+}
+
+/// Build `StreamConverter(StreamWriter, StreamReader)` for `encodings.ascii`
+/// and `encodings.latin_1`, with `encode` / `decode` swapped matching CPython.
+fn build_stream_converter(
+    module_name: &str,
+    stream_writer: &Value,
+    stream_reader: &Value,
+    encode_fn: Value,
+    decode_fn: Value,
+) -> Result<Value> {
+    let (ValueKind::PyClass(sw), ValueKind::PyClass(sr)) =
+        (stream_writer.kind(), stream_reader.kind())
+    else {
+        return Err(PyError::runtime(format!(
+            "{module_name}: StreamWriter/StreamReader must be classes"
+        )));
+    };
+    let mut attrs = IndexMap::new();
+    attrs.insert("__module__".to_string(), Value::string(module_name));
+    attrs.insert("__qualname__".to_string(), Value::string("StreamConverter"));
+    attrs.insert("__doc__".to_string(), Value::none());
+    attrs.insert("encode".to_string(), decode_fn);
+    attrs.insert("decode".to_string(), encode_fn);
+    let cls = Rc::new(RefCell::new(PyClass::new(
+        "StreamConverter",
+        "StreamConverter",
+        None,
+        attrs,
+    )));
+    link_class_bases(&cls, vec![Rc::clone(sw), Rc::clone(sr)]);
+    Ok(Value::py_class(cls))
+}
+
 fn populate_codec_submodule(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
+    py_name: &str,
     canonical_name: &str,
 ) -> Result<()> {
     let info = lookup_codec_info(interp, canonical_name)?;
@@ -74,7 +183,66 @@ fn populate_codec_submodule(
         link_class_bases(lc, vec![Rc::clone(bc)]);
     }
 
+    // Load any auxiliary modules/classes before borrowing `module` mutably.
+    let mut extras: Vec<(&'static str, Value)> = Vec::new();
+    match py_name {
+        "encodings.utf_16" | "encodings.utf_32" => {
+            extras.push(("sys", interp.load_module("sys")?));
+        }
+        "encodings.ascii" | "encodings.latin_1" => {
+            let sc = build_stream_converter(
+                py_name,
+                &stream_writer,
+                &stream_reader,
+                encode_fn.clone(),
+                decode_fn.clone(),
+            )?;
+            extras.push(("StreamConverter", sc));
+        }
+        "encodings.rot_13" => {
+            extras.push(("rot13_map", build_rot13_map()?));
+        }
+        "encodings.base64_codec" => {
+            extras.push(("base64", interp.load_module("base64")?));
+            extras.push(("base64_encode", encode_fn.clone()));
+            extras.push(("base64_decode", decode_fn.clone()));
+        }
+        "encodings.bz2_codec" => {
+            extras.push(("bz2", interp.load_module("bz2")?));
+            extras.push(("bz2_encode", encode_fn.clone()));
+            extras.push(("bz2_decode", decode_fn.clone()));
+        }
+        "encodings.hex_codec" => {
+            extras.push(("binascii", interp.load_module("binascii")?));
+            extras.push(("hex_encode", encode_fn.clone()));
+            extras.push(("hex_decode", decode_fn.clone()));
+        }
+        "encodings.quopri_codec" => {
+            let io_mod = interp.load_module("io")?;
+            let bytes_io = interp.get_attr(&io_mod, "BytesIO")?;
+            extras.push(("quopri", interp.load_module("quopri")?));
+            extras.push(("BytesIO", bytes_io));
+            extras.push(("quopri_encode", encode_fn.clone()));
+            extras.push(("quopri_decode", decode_fn.clone()));
+        }
+        "encodings.uu_codec" => {
+            let io_mod = interp.load_module("io")?;
+            let bytes_io = interp.get_attr(&io_mod, "BytesIO")?;
+            extras.push(("binascii", interp.load_module("binascii")?));
+            extras.push(("BytesIO", bytes_io));
+            extras.push(("uu_encode", encode_fn.clone()));
+            extras.push(("uu_decode", decode_fn.clone()));
+        }
+        "encodings.zlib_codec" => {
+            extras.push(("zlib", interp.load_module("zlib")?));
+            extras.push(("zlib_encode", encode_fn.clone()));
+            extras.push(("zlib_decode", decode_fn.clone()));
+        }
+        _ => {}
+    }
+
     let mut m = module.borrow_mut();
+    m.insert_attr("codecs".to_string(), codecs_mod);
     m.insert_attr("encode".to_string(), encode_fn);
     m.insert_attr("decode".to_string(), decode_fn);
     m.insert_attr("IncrementalEncoder".to_string(), inc_enc);
@@ -82,7 +250,19 @@ fn populate_codec_submodule(
     m.insert_attr("StreamReader".to_string(), stream_reader);
     m.insert_attr("StreamWriter".to_string(), stream_writer);
     if let Some(table) = crate::builtin_modules::codecs::decoding_table_string(canonical_name) {
-        m.insert_attr("decoding_table".to_string(), Value::string(table));
+        if uses_charmap_dicts(canonical_name) {
+            let (decoding_map, encoding_map) = build_decoding_and_encoding_maps(&table)?;
+            m.insert_attr("decoding_table".to_string(), Value::string(table));
+            m.insert_attr("decoding_map".to_string(), decoding_map);
+            m.insert_attr("encoding_map".to_string(), encoding_map);
+        } else {
+            let encoding_table = crate::builtin_modules::codecs::charmap_build_from_str(&table)?;
+            m.insert_attr("decoding_table".to_string(), Value::string(table));
+            m.insert_attr("encoding_table".to_string(), encoding_table);
+        }
+    }
+    for (name, val) in extras {
+        m.insert_attr(name.to_string(), val);
     }
     Ok(())
 }
@@ -243,7 +423,7 @@ macro_rules! define_encoding_codec_submodules {
             match name {
                 $(
                     $py_name => {
-                        populate_codec_submodule(interp, module, $canonical)?;
+                        populate_codec_submodule(interp, module, $py_name, $canonical)?;
                         Ok(true)
                     }
                 )*

@@ -1513,6 +1513,23 @@ pub(super) fn make_encoding_map_impl(
     Ok(out)
 }
 
+pub(super) fn charmap_build_from_str(table_str: &str) -> Result<Value> {
+    let cps: Vec<u32> = cesu8_codepoints(table_str).collect();
+    // CPython's `PyUnicode_BuildEncodingMap` builds an `EncodingMap` (which
+    // treats U+FFFE as unmapped) whenever the table has 256 BMP entries and
+    // index 0 is not U+FFFE; shorter/other tables fall back to a plain dict
+    // that retains U+FFFE entries.
+    let skip_undef = cps.len() == 256 && cps[0] != 0xFFFE && cps.iter().all(|&cp| cp <= 0xFFFF);
+    let dict = Value::dict(PyDict::default());
+    for (i, cp) in cps.into_iter().enumerate() {
+        if skip_undef && cp == 0xFFFE {
+            continue;
+        }
+        dict.dict_insert(PyKey::Int(i64::from(cp)), Value::int(i as i64))?;
+    }
+    Ok(dict)
+}
+
 pub(super) fn charmap_build_impl(decoding_table: &Value) -> Result<Value> {
     let table_str = extract_str(decoding_table).ok_or_else(|| {
         type_error(format!(
@@ -1520,11 +1537,7 @@ pub(super) fn charmap_build_impl(decoding_table: &Value) -> Result<Value> {
             value_type_name_str(decoding_table)
         ))
     })?;
-    let dict = Value::dict(PyDict::default());
-    for (i, cp) in cesu8_codepoints(&table_str).enumerate() {
-        dict.dict_insert(PyKey::Int(i64::from(cp)), Value::int(i as i64))?;
-    }
-    Ok(dict)
+    charmap_build_from_str(&table_str)
 }
 
 fn charmap_lookup_encode(
@@ -1695,6 +1708,20 @@ const CP1252_HIGH: [u16; 32] = [
     0x0152, 0xFFFE, 0x017D, 0xFFFE, 0xFFFE, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFE, 0x017E, 0x0178,
 ];
+
+/// `encodings.cp1252.decoding_table`, derived directly from [`CP1252_HIGH`].
+pub(super) fn cp1252_decoding_table_string() -> String {
+    (0u8..=255)
+        .map(|b| {
+            let cp = if (0x80..0xA0).contains(&b) {
+                u32::from(CP1252_HIGH[usize::from(b - 0x80)])
+            } else {
+                u32::from(b)
+            };
+            char::from_u32(cp).unwrap_or('\u{fffe}')
+        })
+        .collect()
+}
 
 fn cp1252_encode_cp(cp: u32) -> Option<u8> {
     if cp < 0x80 || (0xA0..=0xFF).contains(&cp) {

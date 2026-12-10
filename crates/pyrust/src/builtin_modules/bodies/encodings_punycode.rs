@@ -337,6 +337,9 @@ pub(crate) fn post_load_init(
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
     let codecs_mod = interp.load_module("codecs")?;
+    module
+        .borrow_mut()
+        .insert_attr("codecs".to_string(), codecs_mod.clone());
     let codecs_codec = interp.get_attr(&codecs_mod, "Codec")?;
     let codecs_inc_enc = interp.get_attr(&codecs_mod, "IncrementalEncoder")?;
     let codecs_inc_dec = interp.get_attr(&codecs_mod, "IncrementalDecoder")?;

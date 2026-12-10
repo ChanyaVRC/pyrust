@@ -519,7 +519,8 @@ pub(crate) fn post_load_init(
     interp: &mut Interpreter,
     module: &Rc<RefCell<PyModule>>,
 ) -> Result<()> {
-    // Install `dots` regex pattern matching CPython 3.12 (`re.compile("[\u002E\u3002\uFF0E\uFF61]")`).
+    // Install `dots` regex pattern matching CPython 3.12 (`re.compile("[\u002E\u3002\uFF0E\uFF61]")`)
+    // and expose CPython's module-level imports (`codecs`, `re`, `stringprep`, `unicodedata`).
     let re_mod = interp.load_module("re")?;
     let compile_fn = interp.get_attr(&re_mod, "compile")?;
     let dots = call_positional(
@@ -527,10 +528,20 @@ pub(crate) fn post_load_init(
         compile_fn,
         &[Value::string("[\u{002E}\u{3002}\u{FF0E}\u{FF61}]")],
     )?;
-    module.borrow_mut().insert_attr("dots".to_string(), dots);
+    let stringprep_mod = interp.load_module("stringprep")?;
+    let unicodedata_mod = interp.load_module("unicodedata")?;
+    let ucd_3_2_0 = interp.get_attr(&unicodedata_mod, "ucd_3_2_0")?;
 
     // Link class bases against `codecs` base classes.
     let codecs_mod = interp.load_module("codecs")?;
+    {
+        let mut m = module.borrow_mut();
+        m.insert_attr("dots".to_string(), dots);
+        m.insert_attr("codecs".to_string(), codecs_mod.clone());
+        m.insert_attr("re".to_string(), re_mod);
+        m.insert_attr("stringprep".to_string(), stringprep_mod);
+        m.insert_attr("unicodedata".to_string(), ucd_3_2_0);
+    }
     let codecs_codec = interp.get_attr(&codecs_mod, "Codec")?;
     let codecs_inc_enc = interp.get_attr(&codecs_mod, "BufferedIncrementalEncoder")?;
     let codecs_inc_dec = interp.get_attr(&codecs_mod, "BufferedIncrementalDecoder")?;
