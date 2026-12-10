@@ -2242,25 +2242,7 @@ pub(crate) fn random_session_id() -> Vec<u8> {
 /// parameter files through the C runtime, whose errors are errno-based
 /// (`[Errno 2] No such file or directory`) even on Windows.
 pub(crate) fn crt_io_error(err: &io::Error, filename: &str) -> PyError {
-    #[cfg(windows)]
-    {
-        let (class_name, errno, strerror) = match err.kind() {
-            io::ErrorKind::NotFound => ("FileNotFoundError", 2, "No such file or directory"),
-            io::ErrorKind::PermissionDenied => ("PermissionError", 13, "Permission denied"),
-            _ => return PyError::from_io_error(err, Some(filename)),
-        };
-        PyError::new(crate::error::PyErrorKind::OsError {
-            class_name,
-            errno,
-            strerror: strerror.to_string(),
-            filename: Some(filename.to_string()),
-            filename2: None,
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        PyError::from_io_error(err, Some(filename))
-    }
+    PyError::from_crt_io_error(err, Some(filename))
 }
 
 // ── Key log (SSLContext.keylog_filename) ─────────────────────────────────────

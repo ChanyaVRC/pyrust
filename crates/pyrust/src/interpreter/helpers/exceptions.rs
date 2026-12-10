@@ -4,43 +4,35 @@
 /// used in that case).  Only called when the constructor class is exactly
 /// `OSError`; subclasses are never remapped.
 fn oserror_subclass_for_errno(errno: i64) -> Option<Rc<RefCell<PyClass>>> {
-    // CPython's _Py_errnomap (Linux errno values):
-    //   1  EPERM        → PermissionError
-    //   2  ENOENT       → FileNotFoundError
-    //   3  ESRCH        → ProcessLookupError
-    //   4  EINTR        → InterruptedError
-    //  10  ECHILD       → ChildProcessError
-    //  11  EAGAIN       → BlockingIOError
-    //  13  EACCES       → PermissionError
-    //  17  EEXIST       → FileExistsError
-    //  20  ENOTDIR      → NotADirectoryError
-    //  21  EISDIR       → IsADirectoryError
-    //  32  EPIPE        → BrokenPipeError
-    // 103  ECONNABORTED → ConnectionAbortedError
-    // 104  ECONNRESET   → ConnectionResetError
-    // 108  ESHUTDOWN    → BrokenPipeError
-    // 110  ETIMEDOUT    → TimeoutError
-    // 111  ECONNREFUSED → ConnectionRefusedError
-    // 114  EALREADY     → BlockingIOError
-    // 115  EINPROGRESS  → BlockingIOError
-    let subclass_name = match errno {
-        1 | 13 => "PermissionError",
-        2 => "FileNotFoundError",
-        3 => "ProcessLookupError",
-        4 => "InterruptedError",
-        10 => "ChildProcessError",
-        11 | 114 | 115 => "BlockingIOError",
-        17 => "FileExistsError",
-        20 => "NotADirectoryError",
-        21 => "IsADirectoryError",
-        32 | 108 => "BrokenPipeError",
-        103 => "ConnectionAbortedError",
-        104 => "ConnectionResetError",
-        110 => "TimeoutError",
-        111 => "ConnectionRefusedError",
-        _ => return None,
+    pyrust_core::errno_to_oserror_class(errno).and_then(lookup_exc_class)
+}
+
+/// Read the integer value CPython uses for `OSError` `winerror` argument
+/// conversion (`PyLong_Check` + `PyLong_AsLong`, where `long` is 32-bit
+/// signed on Windows).
+#[cfg(windows)]
+fn oserror_parse_winerror_long(value: &Value) -> Result<Option<i32>> {
+    let integer = match value.kind() {
+        ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_) => value.clone(),
+        ValueKind::PyInstance(instance) => {
+            let class = Rc::clone(&instance.borrow().class);
+            let int_class = canonical_class_by_tag(pyrust_core::CanonicalClassTag::Int);
+            if !class_is_subclass_of(&class, &int_class) {
+                return Ok(None);
+            }
+            let Some(backing) = builtin_data_backing(value) else {
+                return Ok(None);
+            };
+            backing
+        }
+        _ => return Ok(None),
     };
-    lookup_exc_class(subclass_name)
+    let Some(code) = value_to_bigint(&integer).and_then(|n| n.to_i32()) else {
+        return Err(pyrust_core::overflow_err!(
+            "Python int too large to convert to C long"
+        ));
+    };
+    Ok(Some(code))
 }
 
 /// Read the integer value CPython uses for exact `OSError` errno remapping.
@@ -74,28 +66,53 @@ pub(crate) struct OsErrorFields {
     /// A real (non-`None`) `filename`, and then the optional `filename2`.
     filename: Option<Value>,
     filename2: Option<Value>,
+    /// The Windows-only 4th positional argument (`winerror`); `None` is the C
+    /// `NULL` (slot absent), distinct from `Some(Value::none())`.
+    #[cfg(windows)]
+    winerror: Option<Value>,
     /// The final `args` tuple contents.
     args: Vec<Value>,
 }
 
 /// Parse `OSError(*args)` the way `OSError_new` / `OSError_init` do.
 ///
-/// Two to five positional arguments populate `errno`, `strerror`, `filename`
-/// and `filename2` (the fourth, `winerror`, is ignored off Windows).  Whenever a
-/// real `filename` is supplied, `args` shrinks to `(errno, strerror)`; any other
-/// argument count (0, 1, or more than 5) leaves every field unset and `args`
-/// untouched.  A `None` filename also keeps `args` whole and drops `filename2`.
-pub(crate) fn oserror_parse_constructor_args(args: &[Value]) -> OsErrorFields {
+/// Two to five positional arguments populate `errno`, `strerror`, `filename`,
+/// `winerror` (Windows only), and `filename2`.  On Windows, when the 4th
+/// argument (`winerror`) is an integer (`PyLong_Check`), `errno` (and
+/// `args[0]`) is overwritten with `winerror_to_errno(winerror)`.  Whenever a
+/// real `filename` is supplied, `args` shrinks to `(errno, strerror)`; any
+/// other argument count (0, 1, or more than 5) leaves every field unset and
+/// `args` untouched.  A `None` filename also keeps `args` whole and drops
+/// `filename2`.
+pub(crate) fn oserror_parse_constructor_args(args: &[Value]) -> Result<OsErrorFields> {
     let mut fields = OsErrorFields {
         errno_and_strerror: None,
         filename: None,
         filename2: None,
+        #[cfg(windows)]
+        winerror: None,
         args: args.to_vec(),
     };
     if !(2..=5).contains(&args.len()) {
-        return fields;
+        return Ok(fields);
     }
-    fields.errno_and_strerror = Some((args[0].clone(), args[1].clone()));
+    #[cfg(windows)]
+    let myerrno = if let Some(winerror_arg) = args.get(3) {
+        fields.winerror = Some(winerror_arg.clone());
+        if let Some(code) = oserror_parse_winerror_long(winerror_arg)? {
+            let mapped = Value::int(pyrust_core::winerror_to_errno(code as u32));
+            fields.args[0] = mapped.clone();
+            mapped
+        } else {
+            args[0].clone()
+        }
+    } else {
+        args[0].clone()
+    };
+    #[cfg(not(windows))]
+    let myerrno = args[0].clone();
+    let strerror = args[1].clone();
+    fields.errno_and_strerror = Some((myerrno, strerror));
     if let Some(filename) = args.get(2).filter(|filename| !filename.is_none()) {
         fields.filename = Some(filename.clone());
         fields.filename2 = args
@@ -104,15 +121,15 @@ pub(crate) fn oserror_parse_constructor_args(args: &[Value]) -> OsErrorFields {
             .cloned();
         fields.args.truncate(2);
     }
-    fields
+    Ok(fields)
 }
 
 impl OsErrorFields {
     /// Write the parsed state onto an instance's native slots, as
-    /// `oserror_init` does: `args`, `errno` and `strerror` are always
-    /// replaced (cleared when the arguments carried none), while `filename`
-    /// and `filename2` are only ever set — re-initialising with fewer
-    /// arguments keeps the earlier ones.
+    /// `oserror_init` does: `args`, `errno`, `strerror` (and `winerror` on
+    /// Windows) are always replaced (cleared when the arguments carried none),
+    /// while `filename` and `filename2` are only ever set — re-initialising
+    /// with fewer arguments keeps the earlier ones.
     pub(crate) fn store(self, attrs: &mut InstanceAttrs) {
         attrs.insert_slot("args", Value::tuple(self.args));
         match self.errno_and_strerror {
@@ -123,6 +140,15 @@ impl OsErrorFields {
             None => {
                 attrs.shift_remove_slot("errno");
                 attrs.shift_remove_slot("strerror");
+            }
+        }
+        #[cfg(windows)]
+        match self.winerror {
+            Some(winerror) => {
+                attrs.insert_slot("winerror", winerror);
+            }
+            None => {
+                attrs.shift_remove_slot("winerror");
             }
         }
         if let Some(filename) = self.filename {
@@ -463,18 +489,30 @@ pub(crate) fn instantiate_exception_with_kinds(
     args: Vec<Value>,
     kinds: &ExcClassKinds,
 ) -> Value {
+    try_instantiate_exception_with_kinds(class, args, kinds)
+        .expect("internal instantiate_exception_with_kinds called with invalid winerror")
+}
+
+/// Fallible counterpart of [`instantiate_exception_with_kinds`] for Python
+/// constructor paths (`OSError(..., winerror)` may raise `OverflowError` on
+/// Windows when `winerror` does not fit in a C `long`).
+pub(crate) fn try_instantiate_exception_with_kinds(
+    class: Rc<RefCell<PyClass>>,
+    args: Vec<Value>,
+    kinds: &ExcClassKinds,
+) -> Result<Value> {
     // The common case (`ValueError`, `KeyError`, `TypeError`, a user subclass
     // of them, ...) carries nothing beyond `BaseException`'s own state, so
     // the argument vector becomes the `args` tuple directly and no family
     // check below applies (issue #3426).
     if kinds.has_base_layout_only() {
         let attrs = base_exception_attrs(Value::tuple(args), 2);
-        return tracked_exception(class, attrs);
+        return Ok(tracked_exception(class, attrs));
     }
     if is_stop_iteration_layout_only(kinds) {
         let value = args.first().cloned().unwrap_or_else(Value::none);
         let attrs = stop_iteration_attrs(Value::tuple(args), value);
-        return tracked_exception(class, attrs);
+        return Ok(tracked_exception(class, attrs));
     }
     // Every family below adds at least one attribute to the two base slots.
     let mut attrs = base_exception_attrs(Value::tuple(args.clone()), 4);
@@ -573,17 +611,24 @@ pub(crate) fn instantiate_exception_with_kinds(
     } else if is_os_error {
         // CPython 3.12 `OSError_new` + `oserror_init` for a class that parses
         // its arguments in `__new__` (see `oserror_parse_constructor_args`).
-        oserror_parse_constructor_args(&args).store(&mut attrs);
+        let parsed = oserror_parse_constructor_args(&args)?;
+        let effective_errno = parsed
+            .errno_and_strerror
+            .as_ref()
+            .map(|(errno, _)| errno.clone());
+        parsed.store(&mut attrs);
         // `OSError.__new__` remaps to an errno-specific subclass when called
         // as exactly `OSError(errno, strerror[, ...])` with 2..=5 arguments
-        // and an integer errno.  Single-arg calls (e.g. `OSError(2)`) are NOT
-        // remapped, and neither are subclasses (FileNotFoundError, ...).
+        // and an integer errno (after Windows `winerror_to_errno` translation).
+        // Single-arg calls (e.g. `OSError(2)`) are NOT remapped, and neither
+        // are subclasses (FileNotFoundError, ...).
         if (2..=5).contains(&args.len())
             && class.borrow().builtin_exception_name == Some("OSError")
-            && let Some(errno_int) = oserror_remap_errno(&args[0])
+            && let Some(errno_val) = effective_errno.as_ref()
+            && let Some(errno_int) = oserror_remap_errno(errno_val)
             && let Some(subclass) = oserror_subclass_for_errno(errno_int)
         {
-            return tracked_exception(subclass, attrs);
+            return Ok(tracked_exception(subclass, attrs));
         }
     } else if is_unicode_decode_error || is_unicode_encode_error || is_unicode_translate_error {
         // CPython 3.12: UnicodeDecodeError(encoding, object, start, end, reason)
@@ -645,30 +690,46 @@ pub(crate) fn instantiate_exception_with_kinds(
         attrs.insert_slot("message", message);
         attrs.insert_slot("exceptions", exceptions);
     }
-    tracked_exception(class, attrs)
+    Ok(tracked_exception(class, attrs))
 }
 
 /// Instantiate an `OSError` (or subclass) with the structured attributes that
 /// CPython 3.12 sets when an OS error is raised from a real OS operation:
-/// `errno`, `strerror`, `filename` (and `filename2 = None`).
+/// `errno`, `strerror`, `filename`, `filename2`, and (on Windows, when set)
+/// `winerror`.
 ///
-/// The `args` tuple is set to `(errno, strerror)` to match CPython 3.12
-/// behaviour (the 2-arg form).  The `class` must already be the correct
-/// subclass (`FileNotFoundError`, `PermissionError`, etc.).
+/// The `args` tuple matches CPython 3.12: `(errno, strerror)` when `filename`
+/// is set or `winerror` is `None`, and `(errno, strerror, None, winerror, None)`
+/// on Windows when `winerror` is set without a `filename`.  The `class` must
+/// already be the correct subclass (`FileNotFoundError`, `PermissionError`, …).
 pub(crate) fn instantiate_os_error(
     class: Rc<RefCell<PyClass>>,
     errno: i64,
     strerror: String,
     filename: Option<String>,
     filename2: Option<String>,
+    winerror: Option<i64>,
 ) -> Value {
     let mut attrs = InstanceAttrs::new();
     let errno_val = Value::int(errno);
     let strerror_val = Value::string(strerror);
-    attrs.insert_slot(
-        "args",
-        Value::tuple(vec![errno_val.clone(), strerror_val.clone()]),
-    );
+    #[cfg(windows)]
+    let args_vec = if filename.is_none()
+        && let Some(we) = winerror
+    {
+        vec![
+            errno_val.clone(),
+            strerror_val.clone(),
+            Value::none(),
+            Value::int(we),
+            Value::none(),
+        ]
+    } else {
+        vec![errno_val.clone(), strerror_val.clone()]
+    };
+    #[cfg(not(windows))]
+    let args_vec = vec![errno_val.clone(), strerror_val.clone()];
+    attrs.insert_slot("args", Value::tuple(args_vec));
     attrs.insert_slot("errno", errno_val);
     attrs.insert_slot("strerror", strerror_val);
     attrs.insert_slot(
@@ -679,6 +740,12 @@ pub(crate) fn instantiate_os_error(
         "filename2",
         filename2.map(Value::string).unwrap_or_else(Value::none),
     );
+    #[cfg(windows)]
+    if let Some(we) = winerror {
+        attrs.insert_slot("winerror", Value::int(we));
+    }
+    #[cfg(not(windows))]
+    let _ = winerror;
     tracked_exception(class, attrs)
 }
 

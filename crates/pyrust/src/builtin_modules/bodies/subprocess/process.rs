@@ -19,8 +19,6 @@ use crate::error::{PyError, Result};
 
 use super::pipes::ReadPipeHandle;
 use super::support::ebadf;
-#[cfg(windows)]
-use super::support::os_error;
 
 /// What one of `stdin` / `stdout` / `stderr` was set to.
 pub(super) enum StdioSpec {
@@ -350,39 +348,12 @@ pub(super) fn spawn_error(prepared: &Prepared, err: &io::Error) -> PyError {
 /// mapping (`[WinError 2]` is `FileNotFoundError` with `errno` 2).
 #[cfg(windows)]
 pub(super) fn windows_os_error(err: &io::Error) -> PyError {
-    let Some(winerror) = err.raw_os_error() else {
+    if err.raw_os_error().is_none() && err.kind() == io::ErrorKind::NotFound {
         // `Command` resolves the program itself and reports a missing one
-        // without an OS error code.
-        if err.kind() == io::ErrorKind::NotFound {
-            return os_error(
-                "FileNotFoundError",
-                2,
-                "The system cannot find the file specified",
-                None,
-            );
-        }
-        return PyError::from_io_error(err, None);
-    };
-    // `winerror_to_errno()` of `PC/errmap.h` for the codes `CreateProcess`
-    // reports, with the `OSError` subclass of the resulting errno.
-    let (class_name, errno) = match winerror {
-        2 | 3 | 15 | 53 | 161 | 206 => ("FileNotFoundError", 2),
-        5 | 19 | 32 | 33 => ("PermissionError", 13),
-        267 => ("NotADirectoryError", 20),
-        188..=202 => ("OSError", 8),
-        _ => ("OSError", 22),
-    };
-    let full = io::Error::from_raw_os_error(winerror).to_string();
-    let message = match full.rfind(" (os error ") {
-        Some(pos) => &full[..pos],
-        None => &full[..],
-    };
-    os_error(
-        class_name,
-        errno,
-        message.trim_end_matches('.').trim_end(),
-        None,
-    )
+        // without an OS error code; surface Win32 `ERROR_FILE_NOT_FOUND` (2).
+        return PyError::from_io_error(&io::Error::from_raw_os_error(2), None);
+    }
+    PyError::from_io_error(err, None)
 }
 
 /// `Popen.returncode` of an exit status: the exit code, or `-signal`.

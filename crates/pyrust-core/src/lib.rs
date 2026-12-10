@@ -55,6 +55,7 @@ pub use environment::{
 };
 pub use errors::{
     PyError, PyErrorKind, Result, SyntaxErrorInfo, SyntaxErrorPending, SyntaxTextRule,
+    crt_strerror, errno_to_oserror_class, winerror_to_errno,
 };
 pub use gc_collect::{
     GcCollectOptions, GcCollectReport, GcCollection, gc_collect, gc_collect_begin,

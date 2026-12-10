@@ -69,11 +69,11 @@ unsafe extern "C" {
 }
 
 fn bad_fd_err() -> PyError {
-    PyError::from_io_error(&fd_ops::ebadf_error(), None)
+    fd_ops::ebadf_py_error()
 }
 
 fn einval_err() -> PyError {
-    PyError::from_io_error(&std::io::Error::from_raw_os_error(22), None)
+    PyError::from_errno(22, None)
 }
 
 fn resolve_fd_handle(fd: i64) -> Result<HANDLE> {
@@ -324,10 +324,7 @@ pyrust_module! {
         // SAFETY: `_ungetch` pushes one byte back to the console buffer.
         let rc = unsafe { _ungetch(i32::from(b)) };
         if rc == -1 {
-            return Err(PyError::from_io_error(
-                &std::io::Error::from_raw_os_error(13),
-                None,
-            ));
+            return Err(PyError::from_errno(13, None));
         }
         Ok(Value::none())
     }
@@ -337,10 +334,7 @@ pyrust_module! {
         // SAFETY: `_ungetwch` pushes one UTF-16 code unit back to the console buffer.
         let rc = unsafe { _ungetwch(unit) };
         if rc == 0xFFFF {
-            return Err(PyError::from_io_error(
-                &std::io::Error::from_raw_os_error(13),
-                None,
-            ));
+            return Err(PyError::from_errno(13, None));
         }
         Ok(Value::none())
     }

@@ -284,6 +284,7 @@ pub(super) fn os_error(
         strerror: strerror.to_string(),
         filename,
         filename2: None,
+        winerror: None,
     })
 }
 

@@ -383,6 +383,7 @@ pub(super) fn os_error(
         strerror: strerror.into(),
         filename: None,
         filename2: None,
+        winerror: None,
     })
 }
 

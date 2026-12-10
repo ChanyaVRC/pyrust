@@ -692,6 +692,7 @@ fn crt_errno_to_py(errno: i32, filename: Option<&str>) -> PyError {
         strerror: msg.to_string(),
         filename: filename.map(str::to_owned),
         filename2: None,
+        winerror: None,
     })
 }
 
@@ -1171,6 +1172,7 @@ fn execvpe_impl(
             strerror: "No such file or directory".to_string(),
             filename: Some(disp.into_owned()),
             filename2: None,
+            winerror: None,
         }))
     }
 }

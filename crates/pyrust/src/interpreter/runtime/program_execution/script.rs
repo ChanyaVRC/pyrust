@@ -1139,12 +1139,21 @@ impl Interpreter {
                 errno,
                 strerror,
                 filename,
-                ..
+                filename2,
+                winerror,
             } => {
-                if let Some(fname) = filename {
-                    format!("{class_name}: [Errno {errno}] {strerror}: '{fname}'")
-                } else {
-                    format!("{class_name}: [Errno {errno}] {strerror}")
+                let prefix = match winerror {
+                    Some(we) if cfg!(windows) => format!("[WinError {we}]"),
+                    _ => format!("[Errno {errno}]"),
+                };
+                match (filename, filename2) {
+                    (Some(fname), Some(fname2)) => {
+                        format!("{class_name}: {prefix} {strerror}: '{fname}' -> '{fname2}'")
+                    }
+                    (Some(fname), None) => {
+                        format!("{class_name}: {prefix} {strerror}: '{fname}'")
+                    }
+                    (None, _) => format!("{class_name}: {prefix} {strerror}"),
                 }
             }
             pyrust_core::PyErrorKind::UnicodeDecodeError {

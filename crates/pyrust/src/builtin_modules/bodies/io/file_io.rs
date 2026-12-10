@@ -327,6 +327,7 @@ fn einval() -> PyError {
         strerror: "Invalid argument".to_string(),
         filename: None,
         filename2: None,
+        winerror: None,
     })
 }
 
@@ -749,7 +750,7 @@ fn open_path(path: &str, mode: &RawMode) -> Result<std::fs::File> {
         opts.create(true).truncate(true);
     }
     opts.open(path)
-        .map_err(|e| PyError::from_io_error(&e, Some(path)))
+        .map_err(|e| PyError::from_crt_io_error(&e, Some(path)))
 }
 
 #[cfg(unix)]
