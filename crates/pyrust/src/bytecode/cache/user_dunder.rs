@@ -63,6 +63,44 @@ pub(crate) struct UserDunderHit {
     pub(crate) function: std::rc::Weak<pyrust_core::UserFunction>,
 }
 
+/// Dispatch entry for [`UserDunderCacheEntry::NativeHit`] (#4075).
+///
+/// Mirrors `invoke_class_method`'s registry tail: when the registered native
+/// comparison method publishes a positional vectorcall entry valid for 2 args,
+/// dispatch directly via `&[Value; 2]`; otherwise call the expanded dispatch
+/// entry with `&[ExpandedCallArg; 2]`.
+#[derive(Clone, Copy)]
+pub(crate) enum NativeComparisonDispatch {
+    Fast(crate::builtin_registry::BuiltinFastDispatchFn),
+    Expanded(crate::builtin_registry::BuiltinDispatchFn),
+}
+
+impl std::fmt::Debug for NativeComparisonDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fast(func) => f.debug_tuple("Fast").field(&(*func as usize)).finish(),
+            Self::Expanded(func) => f.debug_tuple("Expanded").field(&(*func as usize)).finish(),
+        }
+    }
+}
+
+/// Boxed payload for [`UserDunderCacheEntry::NativeHit`] (#4075).
+#[derive(Clone, Debug)]
+pub(crate) struct NativeComparisonHit {
+    /// Weak allocation identity of the left operand's class at fill time.
+    /// Holding a `Weak` keeps the `Rc` allocation reserved so no newly created
+    /// class can reuse the same address while this entry lives (ABA safety).
+    pub(crate) class_ptr: std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    /// `PyClass::mutation_version` at fill time.
+    pub(crate) class_version: u64,
+    /// `pyrust_core::class_epoch()` at fill time.
+    pub(crate) epoch: u64,
+    /// Accepted right-operand shape (`Instance` or `NonInstance`).
+    pub(crate) operand: UserDunderOperand,
+    /// Direct registry dispatch entry for the forward comparison dunder.
+    pub(crate) dispatch: NativeComparisonDispatch,
+}
+
 /// Boxed payload for [`UserDunderCacheEntry::DefaultDictGetItem`] and
 /// [`UserDunderCacheEntry::DefaultDictSetItem`] (#3633).
 #[derive(Clone, Debug)]
@@ -83,6 +121,9 @@ pub(crate) enum UserDunderCacheEntry {
     Empty,
     /// Monomorphic cached forward dunder.
     Hit(Box<UserDunderHit>),
+    /// Monomorphic cached native comparison dunder (`==`, `!=`, `<`, `<=`,
+    /// `>`, `>=`) resolved to a registered native `MethodDescriptor` (#4075).
+    NativeHit(Box<NativeComparisonHit>),
     /// Monomorphic cached `collections.defaultdict` subscript read (`GetItem`)
     /// whose `__getitem__`, `__missing__`, and `__setitem__` all resolve to
     /// the canonical native `defaultdict` implementations (#3633).
@@ -94,4 +135,18 @@ pub(crate) enum UserDunderCacheEntry {
     /// The site saw an uncacheable resolution or several operand shapes; it
     /// permanently takes the generic path.
     Megamorphic,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UserDunderCacheEntry;
+
+    #[test]
+    fn user_dunder_cache_entry_stays_compact() {
+        assert_eq!(
+            std::mem::size_of::<UserDunderCacheEntry>(),
+            2 * std::mem::size_of::<usize>(),
+            "UserDunderCacheEntry must stay boxed and compact (tag + single pointer)"
+        );
+    }
 }
