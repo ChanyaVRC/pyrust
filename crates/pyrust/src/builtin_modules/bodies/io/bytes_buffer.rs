@@ -162,8 +162,8 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize
     // Resolve `_buf` once: the export check and the splice share the handle.
     // A missing `_buf` stays silent for the export check and for an empty
     // write, exactly as before; it only errors once a splice is needed.
-    let handle = buffer_handle(inst, "write");
-    if let Ok((_, exports)) = &handle {
+    let handle = buffer_handle(inst, "write").ok();
+    if let Some((_, exports)) = &handle {
         pyrust_builtins::bytearray::check_resizable(exports)?;
     }
     // CPython leaves both the cursor and backing buffer untouched for an empty
@@ -182,7 +182,12 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize
         .map_err(|_| PyError::named("OverflowError", "new buffer size too large".to_string()))?;
     let new_pos = usize::try_from(new_pos_i64)
         .map_err(|_| PyError::named("OverflowError", "new buffer size too large".to_string()))?;
-    let (buf_rc, _) = handle?;
+    let (buf_rc, _) = handle.ok_or_else(|| {
+        PyError::named(
+            "TypeError",
+            "write() BytesIO object is not initialized".to_string(),
+        )
+    })?;
     let mut buffer = buf_rc.borrow_mut();
     let total = buffer.len();
     let target_len = total.max(new_pos);
