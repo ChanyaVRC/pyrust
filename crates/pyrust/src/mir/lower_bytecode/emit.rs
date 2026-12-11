@@ -181,7 +181,7 @@ pub(super) struct BytecodeEmitter<'a> {
     pub(super) descs: Vec<InsnDesc>,
     pub(super) lineno_table: Vec<u32>,
     pub(super) col_table: Vec<CaretSpan>,
-    block_pc: Vec<usize>,
+    pub(super) block_pc: Vec<usize>,
     pub(super) patches: Vec<JumpPatch>,
     tramps: TrampolinePlan,
     active_override: Option<(Val, Reg)>,
