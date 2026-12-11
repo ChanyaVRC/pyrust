@@ -69,15 +69,26 @@ fn is_local_unclobbered_while_live(
             continue;
         };
         let block = &func.blocks[bi];
+        let pop_live = liveness
+            .pop_except_live
+            .get(bi)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut clobbered = false;
-        for inst in &block.instrs[start_ii..] {
+        for (offset, inst) in block.instrs[start_ii..].iter().enumerate() {
+            let ii = start_ii + offset;
             let mut used_here = false;
             inst.for_each_use(|u| {
                 if u == v {
                     used_here = true;
                 }
             });
-            if used_here && clobbered {
+            if clobbered
+                && (used_here
+                    || pop_live
+                        .iter()
+                        .any(|(pop_ii, vals)| *pop_ii == ii && vals.binary_search(&v).is_ok()))
+            {
                 return false;
             }
             if inst_clobbers_local(&inst.op, r, liveness.aliased_locals) {
