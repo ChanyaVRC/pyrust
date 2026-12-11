@@ -1168,3 +1168,261 @@ def f(flag, g, a):
     assert!(obj >= num_locals, "receiver must be a temp, got r{obj}");
     assert_eq!(dst, obj, "result must overwrite the dead receiver temp");
 }
+
+// ── Exception-handler liveness across out-of-line cold raise blocks (#4034) ─
+
+#[test]
+fn with_raise_in_loop_preserves_context_register_4034() {
+    use crate::bytecode::Insn;
+
+    // Issue #4034: loop-aware layout moves the unconditional `raise` block
+    // after the loop (and after the `with` handler). MIR liveness must still
+    // treat the context-manager register read by the handler as live across
+    // the cold raise block so regalloc cannot overwrite it.
+    let src = "\
+def f():
+    for _ in range(2):
+        with A():
+            raise KeyError('x')
+    return 'ok'
+";
+    let mut mir = lower_source_fn(src, "f");
+    run_mir_passes(&mut mir);
+    verify_mir(&mir).unwrap();
+    let code = lower_mir_to_fncode(&mir);
+
+    // Find the context-manager register read by the exception-path `__exit__`
+    // (`LoadSpecialForWith { proto: 1, obj, .. }`).
+    let exit_objs: Vec<u32> = code
+        .insns
+        .iter()
+        .filter_map(|i| match i {
+            Insn::LoadSpecialForWith { obj, proto: 1, .. } => Some(*obj),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exit_objs.len(),
+        1,
+        "expected one __exit__ load: {:?}",
+        code.insns
+    );
+    let ctx_reg = exit_objs[0];
+
+    // Find the out-of-line `RaiseValue` block and verify nothing in that block
+    // (after the preceding `Return`/`ReturnNone` or `Jump`) writes `ctx_reg`.
+    let raise_pc = code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::RaiseValue(_)))
+        .expect("expected RaiseValue in lowered bytecode");
+    let block_start = (0..raise_pc)
+        .rev()
+        .find(|&pc| {
+            matches!(
+                code.insns[pc],
+                Insn::Return(_) | Insn::ReturnNone | Insn::Jump(_) | Insn::RaiseReRaise
+            )
+        })
+        .map_or(0, |pc| pc + 1);
+    for (pc, insn) in code.insns[block_start..=raise_pc].iter().enumerate() {
+        let writes_ctx = match insn {
+            Insn::LoadGlobal(d, _)
+            | Insn::LoadConst(d, _)
+            | Insn::LoadNone(d)
+            | Insn::Move(d, _)
+            | Insn::Call(d, _) => *d == ctx_reg,
+            _ => false,
+        };
+        assert!(
+            !writes_ctx,
+            "cold raise block pc={} clobbered context register r{ctx_reg}: {:?}\nfull={:?}",
+            block_start + pc,
+            insn,
+            code.insns
+        );
+    }
+}
+
+#[test]
+fn multi_item_with_raise_in_loop_preserves_both_context_registers_4034() {
+    use crate::bytecode::Insn;
+
+    let src = "\
+def f():
+    for _ in range(2):
+        with A(), B():
+            raise KeyError('x')
+    return 'ok'
+";
+    let mut mir = lower_source_fn(src, "f");
+    run_mir_passes(&mut mir);
+    verify_mir(&mir).unwrap();
+    let code = lower_mir_to_fncode(&mir);
+
+    let mut exit_objs: Vec<u32> = code
+        .insns
+        .iter()
+        .filter_map(|i| match i {
+            Insn::LoadSpecialForWith { obj, proto: 1, .. } => Some(*obj),
+            _ => None,
+        })
+        .collect();
+    exit_objs.sort_unstable();
+    exit_objs.dedup();
+    assert_eq!(
+        exit_objs.len(),
+        2,
+        "expected distinct outer and inner context registers across __exit__ loads: {:?}",
+        code.insns
+    );
+
+    let raise_pc = code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::RaiseValue(_)))
+        .expect("expected RaiseValue");
+    let block_start = (0..raise_pc)
+        .rev()
+        .find(|&pc| {
+            matches!(
+                code.insns[pc],
+                Insn::Return(_) | Insn::ReturnNone | Insn::Jump(_) | Insn::RaiseReRaise
+            )
+        })
+        .map_or(0, |pc| pc + 1);
+    for (pc, insn) in code.insns[block_start..=raise_pc].iter().enumerate() {
+        let written = match insn {
+            Insn::LoadGlobal(d, _)
+            | Insn::LoadConst(d, _)
+            | Insn::LoadNone(d)
+            | Insn::Move(d, _)
+            | Insn::Call(d, _) => Some(*d),
+            _ => None,
+        };
+        if let Some(d) = written {
+            assert!(
+                !exit_objs.contains(&d),
+                "cold raise block pc={} clobbered context register r{d} (live={exit_objs:?}): {:?}",
+                block_start + pc,
+                code.insns
+            );
+        }
+    }
+}
+
+#[test]
+fn mid_block_pop_except_protects_handler_live_values_before_pop_4034() {
+    use crate::bytecode::Insn;
+    use smallvec::SmallVec;
+
+    // Construct a minimal MirFn where:
+    // - bb0 loads canonical local r0 into v0, then SetupExcept -> try=bb2, handler=bb1
+    // - bb1 (handler, laid out BEFORE bb2 via loop back-edge or direct RPO): reads v0 and returns it
+    // - bb2 (protected try body): clobbers local r0 via StoreLocal(0, v_clobber), defines temp v_tmp
+    //   via LoadGlobal (can raise -> bb1!), then PopExcept, then returns v_tmp.
+    // Because bb2 has a mid-block PopExcept after the clobber + LoadGlobal:
+    // 1. v0 MUST NOT be coalesced into canonical local r0 (clobbered before PopExcept!).
+    // 2. v_tmp (defined before PopExcept) MUST NOT share a register with v0!
+    let mut f = MirFn::empty_for_test("mid_pop_except", 1);
+    f.names.push(crate::ast::Symbol::from("boom"));
+    let v0 = f.fresh_val();
+    let v_clobber = f.fresh_val();
+    let v_tmp = f.fresh_val();
+
+    // bb0: entry -> SetupExcept(try=bb2, handler=bb1)
+    f.blocks.push(MirBlock {
+        id: BlockId(0),
+        params: Vec::new(),
+        instrs: vec![inst(Some(v0), MirOp::LoadLocal(0))],
+        term: Terminator::SetupExcept {
+            try_bb: BlockId(2),
+            try_args: Vec::new(),
+            handler_bb: BlockId(1),
+            handler_args: Vec::new(),
+        },
+        term_lineno: 1,
+        term_col_span: (0, 0, 0, 0),
+        preds: Vec::new(),
+        exc_depth: 0,
+    });
+    // bb1: handler -> returns v0
+    f.blocks.push(MirBlock {
+        id: BlockId(1),
+        params: Vec::new(),
+        instrs: Vec::new(),
+        term: Terminator::Return(v0),
+        term_lineno: 2,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![BlockId(0)],
+        exc_depth: 0,
+    });
+    // bb2: try body -> clobbers r0, calls LoadGlobal(boom) while protected, PopExcept, Return(v_tmp)
+    f.blocks.push(MirBlock {
+        id: BlockId(2),
+        params: Vec::new(),
+        instrs: vec![
+            inst(Some(v_clobber), MirOp::Const(Value::int(123))),
+            inst(
+                None,
+                MirOp::StoreLocal {
+                    reg: 0,
+                    val: v_clobber,
+                },
+            ),
+            inst(Some(v_tmp), MirOp::LoadGlobal { name_idx: 0 }),
+            inst(
+                None,
+                MirOp::SideEffectInsn {
+                    insn: Insn::PopExcept,
+                    uses: SmallVec::new(),
+                    defs: SmallVec::new(),
+                },
+            ),
+        ],
+        term: Terminator::Return(v_tmp),
+        term_lineno: 3,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![BlockId(0)],
+        exc_depth: 1,
+    });
+
+    verify_mir(&f).unwrap();
+    let code = lower_mir_to_fncode(&f);
+
+    // Handler's `Return(r_v0)` must not read clobbered local r0, and must not
+    // share its register with `LoadGlobal(r_tmp, 0)` before `PopExcept`.
+    let load_global_reg = code
+        .insns
+        .iter()
+        .find_map(|i| match i {
+            Insn::LoadGlobal(dst, 0) => Some(*dst),
+            _ => None,
+        })
+        .expect("expected LoadGlobal");
+    let setup_pc = code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::SetupExcept(_)))
+        .expect("expected SetupExcept");
+    let Insn::SetupExcept(off) = code.insns[setup_pc] else {
+        unreachable!()
+    };
+    let handler_pc = (setup_pc as i64 + 1 + off as i64) as usize;
+    let Insn::Return(handler_ret_reg) = code.insns[handler_pc] else {
+        panic!(
+            "expected Return at handler_pc={handler_pc}, got {:?}",
+            code.insns
+        );
+    };
+    assert_ne!(
+        handler_ret_reg, 0,
+        "v0 must not coalesce into clobbered local r0 before PopExcept: {:?}",
+        code.insns
+    );
+    assert_ne!(
+        handler_ret_reg, load_global_reg,
+        "LoadGlobal before PopExcept must not clobber handler-live register r{handler_ret_reg}: {:?}",
+        code.insns
+    );
+}
