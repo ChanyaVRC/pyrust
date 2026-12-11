@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 
 use crate::ast::CaretSpan;
-use crate::bytecode::{Insn, Reg};
+use crate::bytecode::{Insn, InsnDesc, NO_ARGS_SPLAT, NO_KWARGS, Reg, push_desc};
 use crate::value::ValueKind;
 
 use crate::mir::insn_info::materialize_side_effect_insn;
@@ -141,9 +141,16 @@ impl BytecodeEmitter<'_> {
                     pending_override,
                 );
             }
-            MirOp::BuildTuple(elems) => self.emit_seq_build(elems, dst_reg, true, ln, sp),
-            MirOp::BuildList(elems) => self.emit_seq_build(elems, dst_reg, false, ln, sp),
+            MirOp::BuildTuple(elems) => {
+                let block_start_pc = self.block_pc[block.id.0 as usize];
+                self.emit_seq_build(block_start_pc, elems, dst_reg, true, ln, sp);
+            }
+            MirOp::BuildList(elems) => {
+                let block_start_pc = self.block_pc[block.id.0 as usize];
+                self.emit_seq_build(block_start_pc, elems, dst_reg, false, ln, sp);
+            }
             MirOp::SideEffectInsn { insn, uses, defs } => {
+                let block_start_pc = self.block_pc[block.id.0 as usize];
                 let effective_defs: SmallVec<[Reg; 2]> = if let Some(cr) = coalesced_target {
                     smallvec::smallvec![cr]
                 } else {
@@ -166,6 +173,17 @@ impl BytecodeEmitter<'_> {
                     self.emit(Insn::Unpack(first, use_regs[0], *n), ln, sp);
                     return;
                 }
+                if self.try_emit_windowed_call_insn(
+                    block_start_pc,
+                    insn,
+                    uses,
+                    &use_regs,
+                    &effective_defs,
+                    ln,
+                    sp,
+                ) {
+                    return;
+                }
                 materialize_side_effect_insn(
                     insn,
                     &self.func.descs,
@@ -181,6 +199,228 @@ impl BytecodeEmitter<'_> {
                     sp,
                 );
             }
+        }
+    }
+
+    /// Populate the contiguous scratch window `win_base .. win_base + slot_vals.len()`
+    /// with `slot_vals`, retargeting trailing single-use, register-operand-free loads
+    /// (`LoadConst`, `LoadNone`, `LoadGlobal`, `LoadCell`) in the current basic block
+    /// directly into their target window slots instead of emitting redundant `Move`s.
+    fn emit_window_operands(
+        &mut self,
+        block_start_pc: usize,
+        win_base: Reg,
+        slot_vals: &[Val],
+        ln: u32,
+        sp: CaretSpan,
+    ) {
+        if slot_vals.is_empty() {
+            return;
+        }
+        self.max_reg_used = self.max_reg_used.max(win_base + slot_vals.len() as u32 - 1);
+
+        let mut slot_regs: SmallVec<[Reg; 8]> = SmallVec::with_capacity(slot_vals.len());
+        let mut eligible: SmallVec<[bool; 8]> = SmallVec::with_capacity(slot_vals.len());
+        for &v in slot_vals {
+            let r = self.reg_of(v);
+            slot_regs.push(r);
+            eligible.push(
+                self.use_count[v.0 as usize] == 1 && r >= self.func.num_locals && r < win_base,
+            );
+        }
+
+        let mut retargeted: SmallVec<[bool; 8]> = smallvec::smallvec![false; slot_vals.len()];
+        let mut retarget_pc: SmallVec<[usize; 8]> =
+            smallvec::smallvec![usize::MAX; slot_vals.len()];
+
+        // Walk backward over the trailing run of single-def, register-operand-free
+        // loads in the current basic block. Stop at the first non-load instruction
+        // (calls, moves, yields, ops with source registers, exception boundaries)
+        // or at `block_start_pc`.
+        let mut pc = self.insns.len();
+        while pc > block_start_pc {
+            pc -= 1;
+            let dst_mut = match &mut self.insns[pc] {
+                Insn::LoadConst(d, _)
+                | Insn::LoadNone(d)
+                | Insn::LoadGlobal(d, _)
+                | Insn::LoadCell(d, _) => d,
+                _ => break,
+            };
+            let old_dst = *dst_mut;
+            if old_dst >= win_base {
+                break;
+            }
+            if let Some(k) = (0..slot_regs.len())
+                .find(|&k| eligible[k] && !retargeted[k] && slot_regs[k] == old_dst)
+            {
+                *dst_mut = win_base + k as Reg;
+                retargeted[k] = true;
+                retarget_pc[k] = pc;
+            }
+        }
+
+        // Compute the pure non-raising suffix (`LoadConst`/`LoadNone`) at the end
+        // of the current block. Non-retargeted `Move`s for earlier slots can be
+        // inserted before later-slot retargeted pure loads so the emitted stream
+        // keeps canonical slot order (matching downstream peepholes such as
+        // `pass_inline_leaf_binop`) without ever hoisting a `Move` before a
+        // potentially raising `LoadGlobal`/`LoadCell`.
+        let mut pure_tail_start = self.insns.len();
+        while pure_tail_start > block_start_pc
+            && matches!(
+                self.insns[pure_tail_start - 1],
+                Insn::LoadConst(..) | Insn::LoadNone(..)
+            )
+        {
+            pure_tail_start -= 1;
+        }
+
+        for (k, &sr) in slot_regs.iter().enumerate() {
+            if retargeted[k] {
+                continue;
+            }
+            let dr = win_base + k as Reg;
+            if dr == sr {
+                continue;
+            }
+            let insert_at = retarget_pc[k + 1..]
+                .iter()
+                .copied()
+                .filter(|&p| p != usize::MAX && p >= pure_tail_start)
+                .min()
+                .filter(|&p| {
+                    !self.insns[p..].iter().any(|insn| match insn {
+                        Insn::LoadConst(d, _) | Insn::LoadNone(d) => *d == sr,
+                        _ => true,
+                    })
+                });
+            if let Some(pos) = insert_at {
+                self.insns.insert(pos, Insn::Move(dr, sr));
+                self.lineno_table.insert(pos, ln);
+                self.col_table.insert(pos, sp);
+                for p in &mut retarget_pc {
+                    if *p != usize::MAX && *p >= pos {
+                        *p += 1;
+                    }
+                }
+            } else {
+                self.emit(Insn::Move(dr, sr), ln, sp);
+            }
+        }
+    }
+
+    /// Lower call-family `SideEffectInsn`s that populate a scratch argument window
+    /// (`CallMethod`, `CallKw`, `CallMethodKw`, `CallSuperMethod`, `CallExArgs`)
+    /// using [`Self::emit_window_operands`] so trailing single-use loads write
+    /// directly into the window without redundant `Move`s.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_windowed_call_insn(
+        &mut self,
+        block_start_pc: usize,
+        insn: &Insn,
+        uses: &[Val],
+        use_regs: &[Reg],
+        effective_defs: &[Reg],
+        ln: u32,
+        sp: CaretSpan,
+    ) -> bool {
+        match insn {
+            Insn::CallMethod {
+                name_idx, nargs, ..
+            } => {
+                debug_assert_eq!(uses.len(), 1 + *nargs as usize);
+                let obj = use_regs[0];
+                let args_base = self.scratch_base;
+                self.emit_window_operands(block_start_pc, args_base, &uses[1..], ln, sp);
+                self.emit(
+                    Insn::CallMethod {
+                        dst: effective_defs[0],
+                        obj,
+                        name_idx: *name_idx,
+                        args_base,
+                        nargs: *nargs,
+                    },
+                    ln,
+                    sp,
+                );
+                true
+            }
+            Insn::CallKw {
+                total,
+                nkw,
+                kwnames_idx,
+                ..
+            } => {
+                debug_assert_eq!(uses.len(), 1 + *total as usize);
+                let b = self.scratch_base;
+                self.emit_window_operands(block_start_pc, b, uses, ln, sp);
+                self.emit(
+                    Insn::CallKw {
+                        func: b,
+                        total: *total,
+                        nkw: *nkw,
+                        kwnames_idx: *kwnames_idx,
+                    },
+                    ln,
+                    sp,
+                );
+                let dst = effective_defs[0];
+                if dst != b {
+                    self.emit(Insn::Move(dst, b), ln, sp);
+                }
+                true
+            }
+            Insn::CallMethodKw(desc_idx) => {
+                let mut desc = *self.func.descs[*desc_idx as usize].as_call_method_kw();
+                debug_assert_eq!(uses.len(), 1 + desc.total as usize);
+                let args_base = self.scratch_base;
+                self.emit_window_operands(block_start_pc, args_base, &uses[1..], ln, sp);
+                desc.dst = effective_defs[0];
+                desc.obj = use_regs[0];
+                desc.args_base = args_base;
+                let new_idx = push_desc(&mut self.descs, InsnDesc::CallMethodKw(desc));
+                self.emit(Insn::CallMethodKw(new_idx), ln, sp);
+                true
+            }
+            Insn::CallSuperMethod(desc_idx) => {
+                let mut desc = *self.func.descs[*desc_idx as usize].as_call_super_method();
+                debug_assert_eq!(uses.len(), 2 + desc.nargs as usize);
+                let args_base = self.scratch_base;
+                self.emit_window_operands(block_start_pc, args_base, &uses[2..], ln, sp);
+                desc.dst = effective_defs[0];
+                desc.func = use_regs[0];
+                desc.recv = use_regs[1];
+                desc.args_base = args_base;
+                let new_idx = push_desc(&mut self.descs, InsnDesc::CallSuperMethod(desc));
+                self.emit(Insn::CallSuperMethod(new_idx), ln, sp);
+                true
+            }
+            Insn::CallExArgs(desc_idx) => {
+                let mut desc = *self.func.descs[*desc_idx as usize].as_call_ex_args();
+                let win_len = 1 + desc.npos as usize + desc.nkw as usize;
+                let b = self.scratch_base;
+                self.emit_window_operands(block_start_pc, b, &uses[..win_len], ln, sp);
+                let mut cursor = win_len;
+                if desc.args_splat != NO_ARGS_SPLAT {
+                    desc.args_splat = use_regs[cursor];
+                    cursor += 1;
+                }
+                if desc.kwargs != NO_KWARGS {
+                    desc.kwargs = use_regs[cursor];
+                    cursor += 1;
+                }
+                debug_assert_eq!(cursor, uses.len());
+                desc.func = b;
+                let new_idx = push_desc(&mut self.descs, InsnDesc::CallExArgs(desc));
+                self.emit(Insn::CallExArgs(new_idx), ln, sp);
+                let dst = effective_defs[0];
+                if dst != b {
+                    self.emit(Insn::Move(dst, b), ln, sp);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -213,22 +453,12 @@ impl BytecodeEmitter<'_> {
         let base = if can_reuse_in_place {
             callee_r
         } else {
+            let block_start_pc = self.block_pc[block.id.0 as usize];
             let b = self.scratch_base;
-            self.max_reg_used = self.max_reg_used.max(b + argc as u32);
-            // If callee was loaded by an immediately preceding single-use
-            // `LoadGlobal(callee_r, name_idx)`, retarget it directly into `b`.
-            let retargeted = self.use_count[callee.0 as usize] == 1
-                && matches!(self.insns.last(), Some(Insn::LoadGlobal(d, _)) if *d == callee_r);
-            if retargeted {
-                if let Some(Insn::LoadGlobal(d, _)) = self.insns.last_mut() {
-                    *d = b;
-                }
-            } else {
-                self.emit(Insn::Move(b, callee_r), ln, sp);
-            }
-            for (ai, &arg) in args.iter().enumerate() {
-                self.emit(Insn::Move(b + 1 + ai as u32, self.reg_of(arg)), ln, sp);
-            }
+            let mut slot_vals: SmallVec<[Val; 8]> = SmallVec::with_capacity(1 + args.len());
+            slot_vals.push(callee);
+            slot_vals.extend_from_slice(args);
+            self.emit_window_operands(block_start_pc, b, &slot_vals, ln, sp);
             b
         };
 
@@ -291,6 +521,7 @@ impl BytecodeEmitter<'_> {
 
     fn emit_seq_build(
         &mut self,
+        block_start_pc: usize,
         elems: &[Val],
         dst_reg: Reg,
         is_tuple: bool,
@@ -299,12 +530,7 @@ impl BytecodeEmitter<'_> {
     ) {
         let n = elems.len() as u32;
         let base = self.scratch_base;
-        if n > 0 {
-            self.max_reg_used = self.max_reg_used.max(base + n - 1);
-        }
-        for (ei, &elem) in elems.iter().enumerate() {
-            self.emit(Insn::Move(base + ei as u32, self.reg_of(elem)), ln, sp);
-        }
+        self.emit_window_operands(block_start_pc, base, elems, ln, sp);
         let insn = if is_tuple {
             Insn::BuildTuple(dst_reg, base, n)
         } else {

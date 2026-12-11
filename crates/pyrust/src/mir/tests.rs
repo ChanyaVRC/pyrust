@@ -1426,3 +1426,280 @@ fn mid_block_pop_except_protects_handler_live_values_before_pop_4034() {
         code.insns
     );
 }
+
+// ── Call-window operand retargeting (#4112, v13 Z5) ─────────────────────────
+
+#[test]
+fn call_window_retargets_isinstance_and_global_args_4112() {
+    use crate::bytecode::Insn;
+
+    // `isinstance(i, int)`: `isinstance` and `int` load directly into `base`
+    // and `base + 2`; only the local `i` needs a `Move` into `base + 1`.
+    let insns = lowered_insns("def f(i):\n    return isinstance(i, int)\n");
+    let call_pc = insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(base, 2) = insns[call_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&insns[..call_pc]),
+        1,
+        "only local `i` should emit a Move before Call: {insns:?}"
+    );
+    assert!(
+        insns[..call_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == base)),
+        "callee LoadGlobal must retarget directly into base r{base}: {insns:?}"
+    );
+    assert!(
+        insns[..call_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == base + 2)),
+        "arg LoadGlobal must retarget directly into base+2 r{}: {insns:?}",
+        base + 2
+    );
+    assert!(
+        insns[..call_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::Move(d, 0) if *d == base + 1)),
+        "local `i` must Move into base+1 r{}: {insns:?}",
+        base + 1
+    );
+}
+
+#[test]
+fn call_window_retargets_none_args_on_call_and_method_4112() {
+    use crate::bytecode::Insn;
+
+    // Plain call with local callee and 3 None args: only 1 Move (for `g`).
+    let insns = lowered_insns("def f(g):\n    return g(None, None, None)\n");
+    let call_pc = insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 3)))
+        .expect("expected Call(_, 3)");
+    let Insn::Call(base, 3) = insns[call_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&insns[..call_pc]),
+        1,
+        "only local callee should Move before Call: {insns:?}"
+    );
+    for offset in 1..=3 {
+        assert!(
+            insns[..call_pc]
+                .iter()
+                .any(|i| matches!(i, Insn::LoadNone(d) if *d == base + offset)),
+            "LoadNone must retarget directly into r{}: {insns:?}",
+            base + offset
+        );
+    }
+
+    // Method call `cm.m(None, None, None)`: ZERO Moves before CallMethod.
+    let method_insns = lowered_insns("def f(cm):\n    return cm.m(None, None, None)\n");
+    let cm_pc = method_insns
+        .iter()
+        .position(|i| matches!(i, Insn::CallMethod { nargs: 3, .. }))
+        .expect("expected CallMethod nargs=3");
+    let Insn::CallMethod { args_base, .. } = method_insns[cm_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&method_insns[..cm_pc]),
+        0,
+        "cm.m(None, None, None) should emit zero Moves: {method_insns:?}"
+    );
+    for offset in 0..3 {
+        assert!(
+            method_insns[..cm_pc]
+                .iter()
+                .any(|i| matches!(i, Insn::LoadNone(d) if *d == args_base + offset)),
+            "CallMethod LoadNone must retarget directly into r{}: {method_insns:?}",
+            args_base + offset
+        );
+    }
+
+    // Keyword call & keyword method call retarget constant/None args too.
+    let kw_insns = lowered_insns("def f(g, x):\n    return g(x, a=None, b=1)\n");
+    let kw_pc = kw_insns
+        .iter()
+        .position(|i| matches!(i, Insn::CallKw { total: 3, .. }))
+        .expect("expected CallKw");
+    assert_eq!(
+        total_moves(&kw_insns[..kw_pc]),
+        2,
+        "only local callee and local `x` should Move before CallKw: {kw_insns:?}"
+    );
+
+    let mkw_insns = lowered_insns("def f(cm, x):\n    return cm.m(x, a=None, b=1)\n");
+    let mkw_pc = mkw_insns
+        .iter()
+        .position(|i| matches!(i, Insn::CallMethodKw(_)))
+        .expect("expected CallMethodKw");
+    assert_eq!(
+        total_moves(&mkw_insns[..mkw_pc]),
+        1,
+        "only local `x` should Move before CallMethodKw: {mkw_insns:?}"
+    );
+}
+
+#[test]
+fn call_window_never_retargets_across_nested_call_4112() {
+    use crate::bytecode::Insn;
+
+    // `h(g(x), x, int)`: local `x` forces the outer call onto `scratch_base`
+    // (shared with the inner `g(x)` call). `int` (loaded AFTER `g(x)`) retargets
+    // directly into `outer_base + 3`, while `h` (loaded BEFORE `g(x)`) MUST NOT
+    // retarget into `outer_base` across `g(x)`'s call window.
+    let insns = lowered_insns("def f(x):\n    return h(g(x), x, int)\n");
+    let call_pcs: Vec<usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, i)| matches!(i, Insn::Call(..)).then_some(pc))
+        .collect();
+    assert_eq!(
+        call_pcs.len(),
+        2,
+        "expected inner and outer calls: {insns:?}"
+    );
+    let inner_pc = call_pcs[0];
+    let outer_pc = call_pcs[1];
+    let Insn::Call(inner_base, 1) = insns[inner_pc] else {
+        panic!("expected inner Call(_, 1): {insns:?}");
+    };
+    let Insn::Call(outer_base, 3) = insns[outer_pc] else {
+        panic!("expected outer Call(_, 3): {insns:?}");
+    };
+    assert_eq!(
+        inner_base, outer_base,
+        "both calls should share scratch_base to exercise nested-window safety: {insns:?}"
+    );
+    // `h` was loaded before `inner_pc` and must stay below `outer_base` so
+    // `inner_pc` cannot clobber it.
+    let h_load_reg = insns[..inner_pc]
+        .iter()
+        .find_map(|i| match i {
+            Insn::LoadGlobal(d, 0) => Some(*d),
+            _ => None,
+        })
+        .expect("expected LoadGlobal for outer callee before inner call");
+    assert_ne!(
+        h_load_reg, outer_base,
+        "outer callee must not retarget across inner call window: {insns:?}"
+    );
+    // `int` loaded after `inner_pc` SHOULD retarget directly into `outer_base + 3`.
+    assert!(
+        insns[inner_pc + 1..outer_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == outer_base + 3)),
+        "trailing `int` after inner call should retarget into outer_base+3: {insns:?}"
+    );
+
+    // `h(int, x, g(x))`: `h` and `int` are loaded BEFORE `g(x)` and neither may
+    // retarget into `outer_base` or `outer_base + 1` across `g(x)`.
+    let insns2 = lowered_insns("def f(x):\n    return h(int, x, g(x))\n");
+    let call_pcs2: Vec<usize> = insns2
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, i)| matches!(i, Insn::Call(..)).then_some(pc))
+        .collect();
+    assert_eq!(call_pcs2.len(), 2, "expected 2 calls: {insns2:?}");
+    let inner2 = call_pcs2[0];
+    let outer2 = call_pcs2[1];
+    let Insn::Call(inner_base2, 1) = insns2[inner2] else {
+        panic!("expected inner Call(_, 1): {insns2:?}");
+    };
+    let Insn::Call(outer_base2, 3) = insns2[outer2] else {
+        panic!("expected outer Call(_, 3): {insns2:?}");
+    };
+    assert_eq!(inner_base2, outer_base2, "{insns2:?}");
+    assert!(
+        !insns2[..inner2]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == outer_base2 + 1)),
+        "`int` before nested call must not retarget into outer_base+1: {insns2:?}"
+    );
+    assert!(
+        !insns2[..inner2]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, 0) if *d == outer_base2)),
+        "`h` before nested call must not retarget into outer_base: {insns2:?}"
+    );
+}
+
+#[test]
+fn call_window_preserves_multi_use_and_handles_duplicate_globals_4112() {
+    use crate::bytecode::Insn;
+
+    // Multi-use local `t = int; return g(t, t)`: `t` must NOT be retargeted,
+    // and both argument slots must receive Moves from `t`.
+    let multi = lowered_insns("def f(g):\n    t = int\n    return g(t, t)\n");
+    let call_pc = multi
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(base, 2) = multi[call_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&multi[..call_pc]),
+        3,
+        "multi-use `t` must not be retargeted (expected 3 Moves): {multi:?}"
+    );
+    assert!(
+        multi[..call_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d < base)),
+        "`t = int` must write into canonical local/temp below scratch base: {multi:?}"
+    );
+
+    // Distinct single-use duplicate globals `g(int, int)`: both `LoadGlobal`s
+    // retarget directly into `base + 1` and `base + 2` (only `g` moves).
+    let dup = lowered_insns("def f(g):\n    return g(int, int)\n");
+    let dup_call_pc = dup
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(dup_base, 2) = dup[dup_call_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&dup[..dup_call_pc]),
+        1,
+        "only local callee `g` should Move for g(int, int): {dup:?}"
+    );
+    assert!(
+        dup[..dup_call_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == dup_base + 1))
+            && dup[..dup_call_pc]
+                .iter()
+                .any(|i| matches!(i, Insn::LoadGlobal(d, _) if *d == dup_base + 2)),
+        "both duplicate `LoadGlobal int` loads must retarget into distinct window slots: {dup:?}"
+    );
+}
+
+#[test]
+fn call_window_never_hoists_move_before_raising_load_global_4112() {
+    use crate::bytecode::Insn;
+
+    // `g(undefined_global)` where `g` is a local: `Move(base, g)` must stay
+    // AFTER `LoadGlobal(base + 1, "undefined_global")` so an unwinding NameError
+    // never leaves an extra reference to `g` pinned in a scratch slot.
+    let insns = lowered_insns("def f(g):\n    return g(undefined_global)\n");
+    let lg_pc = insns
+        .iter()
+        .position(|i| matches!(i, Insn::LoadGlobal(..)))
+        .expect("expected LoadGlobal");
+    let mv_pc = insns
+        .iter()
+        .position(|i| matches!(i, Insn::Move(_, 0)))
+        .expect("expected Move from local g");
+    assert!(
+        mv_pc > lg_pc,
+        "Move from local callee must not be hoisted before raising LoadGlobal: {insns:?}"
+    );
+}
