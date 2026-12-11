@@ -1316,3 +1316,45 @@ fn store_tuple_pair_reuses_unique_slot_and_preserves_aliases() {
         Some((Some(30), Some(40)))
     );
 }
+
+#[test]
+fn is_identical_to_fast_paths_agree_with_object_id() {
+    let nan = Value::float(f64::NAN);
+    let big = Value::int(i64::MAX);
+    let big_alias = big.clone();
+    let samples = [
+        Value::none(),
+        Value::bool_(true),
+        Value::bool_(false),
+        Value::int(0),
+        Value::int(1),
+        Value::int(-1),
+        Value::int(12345),
+        Value::int(54321),
+        big.clone(),
+        Value::float(0.0),
+        Value::float(-0.0),
+        nan.clone(),
+        Value::string("abc"),
+        Value::list(vec![Value::int(1)]),
+        Value::tuple(vec![Value::int(1), Value::int(2)]),
+    ];
+    for a in &samples {
+        for b in &samples {
+            assert_eq!(
+                a.is_identical_to(b),
+                a.object_id().as_int() == b.object_id().as_int(),
+                "{a:?} vs {b:?}"
+            );
+        }
+        assert!(a.is_identical_to(a));
+        assert!(a.clone().is_identical_to(a));
+    }
+    // Inline ints with different bits are never identical; a NaN is identical
+    // to itself and not to a separately created NaN-valued float of other bits.
+    assert!(!Value::int(5).is_identical_to(&Value::int(6)));
+    assert!(Value::int(5).is_identical_to(&Value::int(5)));
+    assert!(nan.is_identical_to(&nan.clone()));
+    assert!(big.is_identical_to(&big_alias));
+    assert!(!Value::int(1).is_identical_to(&Value::bool_(true)));
+}
