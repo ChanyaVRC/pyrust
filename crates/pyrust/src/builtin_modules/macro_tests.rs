@@ -389,6 +389,11 @@ pub(crate) static MODULE_REGS: &[crate::builtin_registry::ModuleRegs] =
 /// `sys.modules` and bound to `m`, including `DemoMode` (`IntEnum`) and
 /// `DemoFlags` (`IntFlag`).
 fn run_py(code: &str) {
+    run_py_with_globals(code);
+}
+
+/// Run `code` against the fixture module and return its globals.
+fn run_py_with_globals(code: &str) -> Value {
     let mut interp = Interpreter::default();
     let module = fixture::module();
     DemoMode::install(&mut interp, &module).expect("install DemoMode");
@@ -405,8 +410,9 @@ fn run_py(code: &str) {
         .dict_insert(PyKey::str_from("m"), module)
         .expect("insert m into globals");
     interp
-        .exec_source(code, Some(globals), None)
+        .exec_source(code, Some(globals.clone()), None)
         .unwrap_or_else(|e| panic!("Python test failed: {e:?}\n--- source ---\n{code}"));
+    globals
 }
 
 #[test]
@@ -775,6 +781,48 @@ except TypeError:
     pass
 "#,
     );
+}
+
+#[test]
+fn native_state_is_stored_in_the_typed_instance_field() {
+    // #4105: the payload lives in `InstanceAttrs::native_state`, never in the
+    // name-keyed slots, and copies keep sharing an untraced payload exactly
+    // as they did when it was the `__pyrust_native_state__` slot.
+    let globals = run_py_with_globals(
+        r#"
+import copy, gc
+c = m.NativeCounter(5, "x")
+c.__pyrust_native_state__ = 123
+assert c.__pyrust_native_state__ == 123
+assert vars(c) == {"__pyrust_native_state__": 123}
+assert c.increment() == 6
+
+shallow = copy.copy(c)
+deep = copy.deepcopy(c)
+assert shallow.__pyrust_native_state__ == 123
+assert deep.__pyrust_native_state__ == 123
+assert shallow.increment() == 7
+assert c.count == 7 and deep.count == 7
+
+c.__dict__ = {}
+assert not hasattr(c, "__pyrust_native_state__")
+assert c.increment() == 8
+
+assert gc.get_referents(c) == [m.NativeCounter, {}]
+"#,
+    );
+    let c = globals
+        .dict_with(|d| d.get(&PyKey::str_from("c")).cloned())
+        .flatten()
+        .expect("c in globals");
+    let crate::value::ValueKind::PyInstance(inst) = c.kind() else {
+        panic!("NativeCounter instance expected");
+    };
+    let inst = inst.borrow();
+    assert_eq!(inst.attrs.slot_len(), 0);
+    assert!(inst.attrs.slots_snapshot().is_empty());
+    assert!(inst.attrs.get_slot("__pyrust_native_state__").is_none());
+    assert!(inst.attrs.native_state().is_some());
 }
 
 #[test]

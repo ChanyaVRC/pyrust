@@ -41,7 +41,7 @@ use std::rc::Rc;
 
 use pyrust_core::{str_codepoint_count, str_codepoint_offset};
 
-use crate::builtin_modules::macros::native_state::{SLOT_NAME, set_native_state};
+use crate::builtin_modules::macros::native_state::set_native_state;
 use crate::error::{PyError, Result};
 use crate::value::{PyInstance, Value, ValueKind};
 
@@ -331,7 +331,7 @@ fn with_state<R>(
 ) -> Result<R> {
     let handle = {
         let borrow = inst.borrow();
-        match borrow.attrs.get_slot(SLOT_NAME).map(Value::kind) {
+        match borrow.attrs.native_state().map(Value::kind) {
             Some(ValueKind::BuiltinObject { state, .. }) => Rc::clone(state),
             _ => return Err(uninitialized()),
         }

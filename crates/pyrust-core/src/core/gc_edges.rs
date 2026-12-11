@@ -250,6 +250,9 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                 for (_, v) in &aux.native_slots {
                     visitor.value(v);
                 }
+                if let Some(v) = &aux.native_state {
+                    visitor.value(v);
+                }
                 for (_, v) in &aux.member_slots {
                     visitor.value(v);
                 }

@@ -49,12 +49,13 @@ pub(super) fn deep_copy_via_protocol(
     memo: &Value,
     interp: &mut Interpreter,
 ) -> Result<Value> {
-    let (class, builtin_data, native_slots) = {
+    let (class, builtin_data, native_slots, native_state) = {
         let borrow = rc.borrow();
         (
             Rc::clone(&borrow.class),
             borrow.attrs.builtin_data().cloned(),
             borrow.attrs.slots_snapshot(),
+            borrow.attrs.native_state().cloned(),
         )
     };
     let is_counter =
@@ -120,36 +121,21 @@ pub(super) fn deep_copy_via_protocol(
     }
 
     // 2. Handle native C-style slots (`_items` on deque, `_cursor` on
-    //    combinatoric iterators, `default_factory`, `maxlen`, `_buf`, …).
+    //    combinatoric iterators, `default_factory`, `maxlen`, `_buf`, …), then
+    //    the typed native state (#4105), which keeps the treatment it had as
+    //    the `__pyrust_native_state__` slot.
     for (slot_name, slot_value) in native_slots {
-        if pyrust_builtins::deque_storage::is_storage(&slot_value) {
-            let items = pyrust_builtins::deque_storage::snapshot(&slot_value).unwrap_or_default();
-            let empty = pyrust_builtins::deque_storage::deque_storage(Vec::new());
+        if let Some(copied) = deep_copy_native_payload(slot_value, memo, interp, &mut post_memo)? {
             new_rc
                 .borrow_mut()
                 .attrs
-                .insert_slot(slot_name.as_ref(), empty.clone());
-            post_memo = PostMemoBacking::Deque {
-                target: empty,
-                items,
-            };
-        } else if let ValueKind::BuiltinObject { ops, state } = slot_value.kind()
-            && ops.is_internal_storage()
-        {
-            if let Some(copied_cursor) = ops.copy_storage(state) {
-                deep_copy_storage_elements(ops, state, &copied_cursor, memo, interp)?;
-                new_rc
-                    .borrow_mut()
-                    .attrs
-                    .insert_slot(slot_name.as_ref(), copied_cursor);
-            }
-        } else {
-            let copied_slot = deep_copy(slot_value, memo, interp)?;
-            new_rc
-                .borrow_mut()
-                .attrs
-                .insert_slot(slot_name.as_ref(), copied_slot);
+                .insert_slot(slot_name.as_ref(), copied);
         }
+    }
+    if let Some(state_value) = native_state
+        && let Some(copied) = deep_copy_native_payload(state_value, memo, interp, &mut post_memo)?
+    {
+        new_rc.borrow_mut().attrs.set_native_state(copied);
     }
 
     // 3. Memoise the valid (populated or empty-backed) instance *before*
@@ -188,4 +174,34 @@ pub(super) fn deep_copy_via_protocol(
     }
 
     Ok(new_val)
+}
+
+/// Deep-copy one native payload (a named C-style slot value or the typed
+/// native state), returning the value to install on the copy. `None` means an
+/// internal-storage payload without a copy, which the copy does not receive.
+fn deep_copy_native_payload(
+    value: Value,
+    memo: &Value,
+    interp: &mut Interpreter,
+    post_memo: &mut PostMemoBacking,
+) -> Result<Option<Value>> {
+    if pyrust_builtins::deque_storage::is_storage(&value) {
+        let items = pyrust_builtins::deque_storage::snapshot(&value).unwrap_or_default();
+        let empty = pyrust_builtins::deque_storage::deque_storage(Vec::new());
+        *post_memo = PostMemoBacking::Deque {
+            target: empty.clone(),
+            items,
+        };
+        return Ok(Some(empty));
+    }
+    if let ValueKind::BuiltinObject { ops, state } = value.kind()
+        && ops.is_internal_storage()
+    {
+        let Some(copied_cursor) = ops.copy_storage(state) else {
+            return Ok(None);
+        };
+        deep_copy_storage_elements(ops, state, &copied_cursor, memo, interp)?;
+        return Ok(Some(copied_cursor));
+    }
+    deep_copy(value, memo, interp).map(Some)
 }

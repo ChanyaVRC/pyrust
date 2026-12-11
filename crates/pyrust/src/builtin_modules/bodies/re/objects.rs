@@ -12,9 +12,7 @@ use super::compiler::Program;
 use super::template::{self, Filter};
 use super::vm::{Bytes, Exec, Machine, Utf8};
 use crate::builtin_modules::bz2::support::call;
-use crate::builtin_modules::macros::native_state::{
-    SLOT_NAME, set_native_state, try_with_native_state,
-};
+use crate::builtin_modules::macros::native_state::{set_native_state, try_with_native_state};
 use crate::builtin_modules::threading::args::{parse_optional, receiver};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{FromValue, PyBytesLike, PyIndex};
@@ -118,7 +116,7 @@ pub(super) fn pattern_data(value: &Value) -> Option<Rc<PatternData>> {
         return None;
     };
     let inst = inst_rc.borrow();
-    let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+    let slot_val = inst.attrs.native_state()?;
     let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
         return None;
     };
@@ -1102,7 +1100,7 @@ fn with_scanner_self<R>(
         return Err(descriptor_error(method, SCANNER_TP_NAME, value));
     };
     let inst = inst_rc.borrow();
-    let Some(slot_val) = inst.attrs.get_slot(SLOT_NAME) else {
+    let Some(slot_val) = inst.attrs.native_state() else {
         return Err(descriptor_error(method, SCANNER_TP_NAME, value));
     };
     let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
@@ -1431,7 +1429,7 @@ fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> 
         return None;
     };
     let inst = inst_rc.borrow();
-    let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+    let slot_val = inst.attrs.native_state()?;
     let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
         return None;
     };
