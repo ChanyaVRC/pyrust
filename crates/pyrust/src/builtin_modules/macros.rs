@@ -202,15 +202,15 @@ pub(crate) fn link_class_bases(cls: &Rc<RefCell<PyClass>>, bases: Vec<Rc<RefCell
 
 /// Runtime storage helpers for `#[native_state(MyState)] class MyClass { … }`.
 ///
-/// Each instance stores its `Box<dyn Any>` inside an invisible native slot
-/// (`InstanceAttrs::insert_slot`), completely isolated from Python's `__dict__`
-/// so user code cannot inspect or corrupt the Rust payload.
+/// Each instance stores its `Box<dyn Any>` in the typed native-state field of
+/// its `InstanceAttrs` (`InstanceAttrs::native_state`, #4105), completely
+/// isolated from Python's `__dict__`, named slots and `__slots__` cells, so
+/// user code cannot inspect or corrupt the Rust payload.
 pub(crate) mod native_state {
     use super::*;
     use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, builtin_ops_is};
+    use std::any::TypeId;
 
-    /// Invisible native-slot key on `InstanceAttrs`.
-    pub(crate) const SLOT_NAME: &str = "__pyrust_native_state__";
     const NATIVE_STATE_TYPE_NAME: &str = "_native_state";
 
     /// GC traversal and clearing protocol for typed native state attached to a
@@ -290,10 +290,22 @@ pub(crate) mod native_state {
         builtin_ops_is::<NativeStateOps>(ops) || ops.type_name() == NATIVE_STATE_TYPE_NAME
     }
 
+    /// Return `true` when `ops` may hold a `T` payload: the untyped
+    /// [`NativeStateOps`] table or the [`TracedNativeStateOps<T>`] table.
+    /// Reads the ops table's `TypeId` (a vtable call) once for both tests.
     #[inline]
     fn matches_native_state_ops<T: 'static>(ops: &dyn BuiltinTypeOps) -> bool {
-        builtin_ops_is::<NativeStateOps>(ops)
-            || ops.type_id() == std::any::TypeId::of::<TracedNativeStateOps<T>>()
+        let ops_id = ops.type_id();
+        ops_id == TypeId::of::<NativeStateOps>()
+            || ops_id == TypeId::of::<TracedNativeStateOps<T>>()
+    }
+
+    /// Store `payload` as the instance's typed native state, dropping any
+    /// replaced state only after the instance borrow is released.
+    #[inline]
+    fn install_state_payload(inst_rc: &Rc<RefCell<PyInstance>>, payload: Value) {
+        let replaced = inst_rc.borrow_mut().attrs.set_native_state(payload);
+        drop(replaced);
     }
 
     fn extract_state_handle<T: 'static>(self_val: &Value, type_name: &str) -> Result<BuiltinState> {
@@ -308,7 +320,7 @@ pub(crate) mod native_state {
             ));
         };
         let inst = inst_rc.borrow();
-        let Some(slot_val) = inst.attrs.get_slot(SLOT_NAME) else {
+        let Some(slot_val) = inst.attrs.native_state() else {
             return Err(PyError::named(
                 "RuntimeError",
                 format!("'{type_name}' object is not initialized"),
@@ -353,7 +365,7 @@ pub(crate) mod native_state {
             ));
         };
         let payload = Value::builtin_object(&NATIVE_STATE_OPS, Box::new(state));
-        inst_rc.borrow_mut().attrs.insert_slot(SLOT_NAME, payload);
+        install_state_payload(inst_rc, payload);
         Ok(())
     }
 
@@ -372,7 +384,7 @@ pub(crate) mod native_state {
             ));
         };
         let payload = Value::builtin_object(&TracedNativeStateOps::<T>::OPS, Box::new(state));
-        inst_rc.borrow_mut().attrs.insert_slot(SLOT_NAME, payload);
+        install_state_payload(inst_rc, payload);
         Ok(())
     }
 
@@ -383,7 +395,7 @@ pub(crate) mod native_state {
             return false;
         };
         let inst = inst_rc.borrow();
-        let Some(slot_val) = inst.attrs.get_slot(SLOT_NAME) else {
+        let Some(slot_val) = inst.attrs.native_state() else {
             return false;
         };
         let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
@@ -408,7 +420,7 @@ pub(crate) mod native_state {
         };
         let handle = {
             let inst = inst_rc.borrow();
-            let slot_val = inst.attrs.get_slot(SLOT_NAME)?;
+            let slot_val = inst.attrs.native_state()?;
             let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                 return None;
             };
@@ -486,7 +498,7 @@ pub(crate) mod native_state {
                 ),
             ));
         };
-        let removed = inst_rc.borrow_mut().attrs.shift_remove_slot(SLOT_NAME);
+        let removed = inst_rc.borrow_mut().attrs.take_native_state();
         let Some(slot_val) = removed else {
             return Err(PyError::named(
                 "RuntimeError",

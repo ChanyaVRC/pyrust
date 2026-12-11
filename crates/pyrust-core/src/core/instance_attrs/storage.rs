@@ -97,16 +97,28 @@ impl Default for InstanceAttrs {
 /// opaque backing value for built-in subclasses (`list`, `dict`, `set`,
 /// `bytearray`, `int`, `str`, …). All are physically separate from each other
 /// and from the Python-visible `__dict__` (#2968).
+///
+/// `native_state` holds the typed Rust payload of a `#[native_state(T)]`
+/// class (#4105). It used to be the `"__pyrust_native_state__"` entry of
+/// `native_slots`; a dedicated field drops the per-access name scan. It is
+/// declared directly after `native_slots` so drop order, GC edge order and
+/// `gc.get_referents` order are unchanged from that slot position, and it
+/// is never counted by `slot_len` nor reachable through `get_slot`.
 #[derive(Debug, Clone, Default)]
 struct InstanceAttrsAux {
     index: Option<HashMap<Rc<str>, usize, FxBuildHasher>>,
     native_slots: Vec<(Rc<str>, Value)>,
+    native_state: Option<Value>,
     member_slots: smallvec::SmallVec<[(MemberSlotId, Value); 2]>,
     builtin_data: Option<Value>,
     /// PEP 442: the instance's `__del__` has run, or is queued to run, and
     /// must not run again. Kept here so ordinary instances pay nothing (#3341).
     finalized: bool,
 }
+
+// `native_state` (#4105) lives behind the `aux` box, so plain instances keep
+// their 48-byte footprint.
+const _: () = assert!(std::mem::size_of::<InstanceAttrs>() == 48);
 
 /// Number of emptied slot-storage blocks kept per thread for reuse.
 const SPARE_SLOT_STORAGE_LIMIT: usize = 16;
@@ -149,7 +161,9 @@ fn take_spare_slot_storage() -> Option<Box<InstanceAttrsAux>> {
 /// both for every exception raised.  Only that shape — named slots and
 /// nothing else — is parked: everything it owns is released here, before the
 /// pool is touched, because dropping a slot value may drop further instances
-/// and re-enter this function.
+/// and re-enter this function.  A typed native-state payload (#4105) is
+/// released right after the named slots, the same point at which it dropped
+/// while it was itself a named slot, so a parked block never carries one.
 fn recycle_slot_storage(mut aux: Box<InstanceAttrsAux>) {
     if aux.index.is_some()
         || aux.builtin_data.is_some()
@@ -160,6 +174,7 @@ fn recycle_slot_storage(mut aux: Box<InstanceAttrsAux>) {
         return;
     }
     aux.native_slots.clear();
+    drop(aux.native_state.take());
     aux.finalized = false;
     let _ = SPARE_SLOT_STORAGE.try_with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut()
@@ -215,6 +230,7 @@ impl InstanceAttrs {
             aux: Some(Box::new(InstanceAttrsAux {
                 index: None,
                 native_slots: Vec::with_capacity(cap),
+                native_state: None,
                 member_slots: smallvec::SmallVec::new(),
                 builtin_data: None,
                 finalized: false,
@@ -300,11 +316,14 @@ impl InstanceAttrs {
         }
     }
 
-    /// Visit every value stored in C-style native slots and Python `__slots__`
-    /// member cells (independent of `__dict__`).
+    /// Visit every value stored in C-style native slots, the typed native
+    /// state, and Python `__slots__` member cells (independent of `__dict__`).
     pub fn for_each_slot_value(&self, mut f: impl FnMut(&Value)) {
         if let Some(aux) = self.aux.as_deref() {
             for (_, v) in &aux.native_slots {
+                f(v);
+            }
+            if let Some(v) = &aux.native_state {
                 f(v);
             }
             for (_, v) in &aux.member_slots {
@@ -418,19 +437,57 @@ impl InstanceAttrs {
     }
 
     /// Number of populated C-style slots. Slots are intentionally absent from
-    /// `len()`/`iter()`, which expose only the Python-visible mapping.
+    /// `len()`/`iter()`, which expose only the Python-visible mapping. The
+    /// typed native state ([`Self::native_state`]) is not a named slot and is
+    /// not counted.
     #[inline]
     pub fn slot_len(&self) -> usize {
         self.aux.as_ref().map_or(0, |aux| aux.native_slots.len())
     }
 
     /// Snapshot all populated C-style native slots (physically separate from
-    /// Python-visible `__dict__`).
+    /// Python-visible `__dict__`). The typed native state is not included;
+    /// read it with [`Self::native_state`].
     pub fn slots_snapshot(&self) -> Vec<(Rc<str>, Value)> {
         self.aux
             .as_ref()
             .map(|aux| aux.native_slots.clone())
             .unwrap_or_default()
+    }
+
+    /// Read the typed native-state payload of a `#[native_state(T)]` class
+    /// instance (#4105). Physically separate from named slots, member cells
+    /// and `__dict__`, so no Python attribute name can reach it.
+    #[inline]
+    pub fn native_state(&self) -> Option<&Value> {
+        self.aux.as_deref()?.native_state.as_ref()
+    }
+
+    /// Mutable access to the typed native-state payload.
+    #[inline]
+    pub fn native_state_mut(&mut self) -> Option<&mut Value> {
+        self.aux.as_deref_mut()?.native_state.as_mut()
+    }
+
+    /// Store or replace the typed native-state payload, returning the
+    /// previous one. Callers holding a `RefCell<PyInstance>` borrow should
+    /// drop the returned value only after releasing that borrow.
+    #[inline]
+    pub fn set_native_state(&mut self, value: Value) -> Option<Value> {
+        self.aux
+            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()))
+            .native_state
+            .replace(value)
+    }
+
+    /// Remove the typed native-state payload, if present.
+    #[inline]
+    pub fn take_native_state(&mut self) -> Option<Value> {
+        let removed = self.aux.as_mut()?.native_state.take();
+        if removed.is_some() {
+            self.drop_empty_aux();
+        }
+        removed
     }
 
     /// Read the opaque built-in subclass backing value (physically separate
@@ -582,6 +639,7 @@ impl InstanceAttrs {
         if self.aux.as_ref().is_some_and(|aux| {
             aux.index.is_none()
                 && aux.native_slots.is_empty()
+                && aux.native_state.is_none()
                 && aux.member_slots.is_empty()
                 && aux.builtin_data.is_none()
                 && !aux.finalized
@@ -1000,24 +1058,33 @@ impl InstanceAttrs {
     }
 
     /// Detach all strong value edges (`entries`, `dict_ref`, `native_slots`,
-    /// `member_slots`, `builtin_data`) for cyclic GC clearing while preserving
-    /// `gc` and the PEP 442 `finalized` flag. Returned values must be dropped
-    /// after releasing the `RefCell<PyInstance>` borrow.
+    /// `native_state`, `member_slots`, `builtin_data`) for cyclic GC clearing
+    /// while preserving `gc` and the PEP 442 `finalized` flag. Returned values
+    /// must be dropped after releasing the `RefCell<PyInstance>` borrow.
     pub(crate) fn gc_clear_detached(&mut self) -> impl Sized + use<> {
         let entries = std::mem::take(&mut self.entries);
         let dict_ref = std::mem::replace(&mut self.dict_ref, Value::unset());
-        let (native_slots, member_slots, builtin_data) = if let Some(aux) = &mut self.aux {
-            aux.index = None;
-            (
-                std::mem::take(&mut aux.native_slots),
-                std::mem::take(&mut aux.member_slots),
-                aux.builtin_data.take(),
-            )
-        } else {
-            (Vec::new(), smallvec::SmallVec::new(), None)
-        };
+        let (native_slots, native_state, member_slots, builtin_data) =
+            if let Some(aux) = &mut self.aux {
+                aux.index = None;
+                (
+                    std::mem::take(&mut aux.native_slots),
+                    aux.native_state.take(),
+                    std::mem::take(&mut aux.member_slots),
+                    aux.builtin_data.take(),
+                )
+            } else {
+                (Vec::new(), None, smallvec::SmallVec::new(), None)
+            };
         self.drop_empty_aux();
-        (entries, dict_ref, native_slots, member_slots, builtin_data)
+        (
+            entries,
+            dict_ref,
+            native_slots,
+            native_state,
+            member_slots,
+            builtin_data,
+        )
     }
 
     #[inline]

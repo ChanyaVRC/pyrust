@@ -694,6 +694,97 @@ fn instance_attrs_member_native_and_visible_namespaces_are_independent() {
     assert_eq!(attrs.inline_get("x").and_then(Value::as_int), Some(4));
 }
 
+#[test]
+fn instance_attrs_native_state_is_a_typed_field_outside_named_slots() {
+    // #4105: the typed native state lives behind `aux`, so the plain
+    // footprint stays 48 B, and it is not a named slot.
+    assert_eq!(std::mem::size_of::<InstanceAttrs>(), 48);
+
+    let mut attrs = InstanceAttrs::new();
+    assert!(attrs.native_state().is_none());
+    assert!(attrs.take_native_state().is_none());
+
+    let payload = Value::list(vec![]);
+    assert!(attrs.set_native_state(payload.clone()).is_none());
+    assert!(attrs.native_state().unwrap().is_identical_to(&payload));
+    assert_eq!(attrs.slot_len(), 0, "native state is not a named slot");
+    assert!(attrs.slots_snapshot().is_empty());
+    assert!(attrs.get_slot("__pyrust_native_state__").is_none());
+    assert!(attrs.is_empty(), "native state is not a visible attribute");
+
+    // A same-named visible attribute and a same-named slot stay separate.
+    attrs.insert_inline("__pyrust_native_state__", Value::int(1));
+    attrs.insert_slot("__pyrust_native_state__", Value::int(2));
+    assert_eq!(
+        attrs
+            .inline_get("__pyrust_native_state__")
+            .and_then(Value::as_int),
+        Some(1)
+    );
+    assert_eq!(
+        attrs
+            .get_slot("__pyrust_native_state__")
+            .and_then(Value::as_int),
+        Some(2)
+    );
+    assert!(attrs.native_state().unwrap().is_identical_to(&payload));
+    attrs.shift_remove_inline("__pyrust_native_state__");
+    attrs.shift_remove_slot("__pyrust_native_state__");
+
+    // Replacing hands the previous payload back.
+    let next = Value::list(vec![]);
+    let replaced = attrs.set_native_state(next.clone()).unwrap();
+    assert!(replaced.is_identical_to(&payload));
+    drop(replaced);
+    *attrs.native_state_mut().unwrap() = payload.clone();
+    assert_eq!(next.refcount(), 1);
+    assert!(attrs.native_state().unwrap().is_identical_to(&payload));
+
+    // Removing the last named slot keeps the storage holding the state.
+    attrs.insert_slot("x", Value::int(3));
+    assert_eq!(
+        attrs.shift_remove_slot("x").and_then(|v| v.as_int()),
+        Some(3)
+    );
+    assert!(attrs.native_state().unwrap().is_identical_to(&payload));
+
+    let taken = attrs.take_native_state().unwrap();
+    assert!(taken.is_identical_to(&payload));
+    assert!(attrs.native_state().is_none());
+    drop(taken);
+    drop(attrs);
+    assert_eq!(payload.refcount(), 1);
+}
+
+#[test]
+fn instance_attrs_native_state_is_visited_in_its_old_slot_position() {
+    // The state used to be the last named slot; slot-value walks still see
+    // it after the named slots and before `__slots__` member cells.
+    let mut attrs = InstanceAttrs::new();
+    attrs.insert_member_slot(MemberSlotId::fresh(), Value::int(3));
+    attrs.set_native_state(Value::int(2));
+    attrs.insert_slot("x", Value::int(1));
+    let mut seen = Vec::new();
+    attrs.for_each_slot_value(|v| seen.push(v.as_int()));
+    assert_eq!(seen, [Some(1), Some(2), Some(3)]);
+    assert_eq!(attrs.slot_len(), 1);
+    assert_eq!(attrs.member_slot_len(), 1);
+}
+
+#[test]
+fn instance_attrs_gc_clear_detaches_native_state() {
+    let payload = Value::list(vec![]);
+    let mut attrs = InstanceAttrs::new();
+    attrs.set_native_state(payload.clone());
+    attrs.mark_finalized();
+    let detached = attrs.gc_clear_detached();
+    assert!(attrs.native_state().is_none());
+    assert!(attrs.is_finalized(), "gc clearing keeps the PEP 442 flag");
+    assert_eq!(payload.refcount(), 2, "the detached edges own the state");
+    drop(detached);
+    assert_eq!(payload.refcount(), 1);
+}
+
 /// Helper: build a minimal `UserFunction` for kind-wrapping tests.
 fn make_user_function() -> Rc<UserFunction> {
     Rc::new(UserFunction {
@@ -965,6 +1056,18 @@ fn recycled_slot_storage_never_carries_instance_state_over() {
         let next = fresh();
         assert_eq!(next.member_slot_len(), 0);
         assert!(next.builtin_data().is_none());
+        drop(next);
+
+        // Slot-shaped storage that also holds typed native state (#4105) is
+        // parked only after the state is released.
+        let state = Value::list(vec![]);
+        let mut with_state = fresh();
+        with_state.set_native_state(state.clone());
+        drop(with_state);
+        assert_eq!(state.refcount(), 1);
+        let next = fresh();
+        assert!(next.native_state().is_none());
+        assert_eq!(next.slot_len(), 1);
 
         // Many instances dropped at once stay within the pool's bound and
         // every later instance still starts clean.

@@ -191,11 +191,12 @@ fn detach_internal_storage_shallow(
     new_rc: &Rc<RefCell<PyInstance>>,
     interp: &mut Interpreter,
 ) -> Result<()> {
-    let (builtin_data, native_slots) = {
+    let (builtin_data, native_slots, native_state) = {
         let borrow = rc.borrow();
         (
             borrow.attrs.builtin_data().cloned(),
             borrow.attrs.slots_snapshot(),
+            borrow.attrs.native_state().cloned(),
         )
     };
     if let Some(backing) = builtin_data {
@@ -203,15 +204,27 @@ fn detach_internal_storage_shallow(
         new_rc.borrow_mut().attrs.set_builtin_data(independent);
     }
     for (name, value) in native_slots {
-        let copied = if matches!(
-            value.kind(),
-            ValueKind::BuiltinObject { ops, .. } if ops.is_internal_storage()
-        ) {
-            shallow_copy(value, interp)?
-        } else {
-            value
-        };
+        let copied = shallow_copy_native_payload(value, interp)?;
         new_rc.borrow_mut().attrs.insert_slot(name.as_ref(), copied);
     }
+    // The typed native state (#4105) keeps the treatment it had as the
+    // `__pyrust_native_state__` slot: shared unless it is internal storage.
+    if let Some(value) = native_state {
+        let copied = shallow_copy_native_payload(value, interp)?;
+        new_rc.borrow_mut().attrs.set_native_state(copied);
+    }
     Ok(())
+}
+
+/// Shallow-copy one native payload (a named C-style slot value or the typed
+/// native state): internal storage gets its own copy, anything else is shared.
+fn shallow_copy_native_payload(value: Value, interp: &mut Interpreter) -> Result<Value> {
+    if matches!(
+        value.kind(),
+        ValueKind::BuiltinObject { ops, .. } if ops.is_internal_storage()
+    ) {
+        shallow_copy(value, interp)
+    } else {
+        Ok(value)
+    }
 }
