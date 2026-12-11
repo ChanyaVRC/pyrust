@@ -8,7 +8,7 @@ impl Interpreter {
     /// Regular `UserFunction` / `BuiltinFunction`, or a native classmethod
     /// descriptor, approved by the attribute domain's typed cache plan.
     pub(super) fn update_call_method_cache(
-        &self,
+        &mut self,
         obj_val: &Value,
         method: &str,
         code: &crate::bytecode::FnCode,
@@ -25,6 +25,15 @@ impl Interpreter {
             .get(call_site_pc)
             .is_some_and(|entry| entry.tick_skip_refill(|| attr_cache_receiver_id(obj_val)))
         {
+            return;
+        }
+        if let ValueKind::PyModule(module) = obj_val.kind()
+            && matches!(
+                code.insns.get(call_site_pc),
+                Some(crate::bytecode::Insn::CallMethod { .. })
+            )
+        {
+            self.update_module_call_method_cache(module, method, code, call_site_pc);
             return;
         }
         let plan = read_method_cache_plan(obj_val, method);
@@ -104,6 +113,7 @@ impl Interpreter {
                     return;
                 }
             }
+            Some(AttrCacheEntry::ModuleAttr(_)) => Some(AttrCacheEntry::megamorphic()),
             None | Some(AttrCacheEntry::Empty) => None,
             // InstanceAttr / SlotAttr / SetInstanceAttr / polymorphic data
             // entries are GetAttr / SetAttr-only (#1912 / #2207 / #1998 /
@@ -498,6 +508,618 @@ impl Interpreter {
             ValueKind::UserFunction(function) => Some(Rc::clone(function)),
             _ => None,
         }
+    }
+}
+
+/// Outcome of probing and executing a cached native-module `Insn::CallMethod`
+/// site (#4107).
+pub(super) enum ModuleCallMethodOutcome {
+    /// Call completed natively; store the result in `regs[dst]`.
+    Done(Value),
+    /// Resolved to a regular `UserFunction` eligible for the VM trampoline.
+    TrampUserFn(Rc<UserFunction>),
+    /// Resolved to a current `PlainClassPlan` with a trampolinable Python
+    /// `__init__`.
+    TrampPlainClass {
+        class: Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        plan: Rc<super::calls::PlainClassPlan>,
+    },
+    /// Cache miss, hooks armed, stale/polymorphic entry, or ineligible
+    /// receiver: fall through to `exec_call_method`.
+    Miss,
+}
+
+impl Interpreter {
+    /// Tag-only receiver check for `Insn::CallMethod`'s native-module lane
+    /// (#4107), keeping non-module receivers off the out-of-line helper.
+    #[inline(always)]
+    pub(super) fn is_module_receiver(value: &Value) -> bool {
+        matches!(
+            value.as_some().and_then(Value::as_opaque),
+            Some(pyrust_core::Opaque::PyModule(_))
+        )
+    }
+
+    /// Fill or update an `Insn::CallMethod` site whose receiver is a native
+    /// `PyModule` (#4107).
+    #[cold]
+    #[inline(never)]
+    fn update_module_call_method_cache(
+        &mut self,
+        module: &Rc<std::cell::RefCell<pyrust_core::PyModule>>,
+        method: &str,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) {
+        use crate::bytecode::{AttrCacheEntry, is_attr_cache_site};
+
+        let provider = module.borrow().mutation_state();
+        let (same_provider_refresh, deopt) = {
+            let cache = code.attr_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(AttrCacheEntry::Uncacheable) => return,
+                Some(AttrCacheEntry::ModuleAttr(entry)) => {
+                    if !entry.provider.same_provider(&provider) {
+                        (false, Some(AttrCacheEntry::megamorphic()))
+                    } else if entry.provider.matches_cache_version(entry.version)
+                        && entry.callee.upgrade().is_some()
+                    {
+                        // A valid entry declined by hooks or the trampoline:
+                        // keep it instead of refilling on every slow call.
+                        return;
+                    } else {
+                        (true, None)
+                    }
+                }
+                Some(
+                    AttrCacheEntry::ClassAttr(_)
+                    | AttrCacheEntry::NativeClassMethod(_)
+                    | AttrCacheEntry::ClassObjAttr(_),
+                ) => (false, Some(AttrCacheEntry::megamorphic())),
+                _ => (false, None),
+            }
+        };
+        let new_entry = if let Some(entry) = deopt {
+            entry
+        } else {
+            match self.build_module_attr_cache_entry(module, method) {
+                Some(entry) => entry,
+                None if same_provider_refresh => AttrCacheEntry::Empty,
+                None => AttrCacheEntry::Uncacheable,
+            }
+        };
+        code.attr_cache.borrow_mut().set_or_init(
+            &code.insns,
+            call_site_pc,
+            is_attr_cache_site,
+            || AttrCacheEntry::Empty,
+            new_entry,
+        );
+    }
+
+    /// Build a `ModuleAttr` cache entry when `module` is an eligible native
+    /// module and `method` is a non-dunder attribute stored directly on it.
+    fn build_module_attr_cache_entry(
+        &mut self,
+        module: &Rc<std::cell::RefCell<pyrust_core::PyModule>>,
+        method: &str,
+    ) -> Option<crate::bytecode::AttrCacheEntry> {
+        use crate::bytecode::AttrCacheEntry;
+
+        // Exclude all dunders (`__spec__`, `__loader__`, `__dict__`,
+        // `__annotations__`, `__getattr__`, synthesized module dunders).
+        // `spec_pending` on freshly imported native modules is only observed
+        // by `__spec__` / `__loader__` / `__dict__` (all dunders), so
+        // non-dunder lookups never trigger spec materialization.
+        if method.starts_with("__") && method.ends_with("__") {
+            return None;
+        }
+        let (provider, version, callee) = {
+            let borrowed = module.borrow();
+            if borrowed.has_deferred_init()
+                || borrowed.live_namespace().is_some()
+                || borrowed.filesystem_namespace().is_some()
+            {
+                return None;
+            }
+            let version = borrowed.mutation_state().cache_version()?;
+            // Require a live stored/lazy attribute directly on the module,
+            // excluding PEP 562 `__getattr__`, deletion tombstones, and
+            // `types.ModuleType` inherited attributes.
+            let callee = borrowed
+                .get_attr_value(method)
+                .filter(|value| !value.is_unset())?;
+            (borrowed.mutation_state(), version, callee)
+        };
+        let target = self.classify_module_call_target(&callee);
+        AttrCacheEntry::module_attr(provider, version, &callee, target)
+    }
+
+    /// Classify a resolved native-module attribute into its dispatch target,
+    /// reusing the existing registry and `PlainClassPlan` planners.
+    fn classify_module_call_target(&mut self, callee: &Value) -> crate::bytecode::ModuleCallTarget {
+        use crate::bytecode::ModuleCallTarget;
+
+        match callee.kind() {
+            ValueKind::UserFunction(function)
+                if matches!(function.kind, pyrust_core::UserFunctionKind::Regular) =>
+            {
+                ModuleCallTarget::UserFunction
+            }
+            ValueKind::BuiltinFunction(name) => {
+                if let Some(registration) = crate::builtin_registry::lookup_registration(name) {
+                    let fast = registration
+                        .fast
+                        .map(|fast| (fast, registration.min_arity, registration.max_arity));
+                    ModuleCallTarget::Builtin {
+                        dispatch: registration.dispatch,
+                        fast,
+                        is_builtin_fn: true,
+                    }
+                } else {
+                    ModuleCallTarget::Generic
+                }
+            }
+            ValueKind::PyClass(class) => {
+                if let Some(dispatch) = super::primitive_class_dispatch(class) {
+                    let fast = super::try_primitive_class_tags(class)
+                        .ok()
+                        .and_then(|(canonical_tag, builtin_type_tag)| {
+                            canonical_tag
+                                .filter(|tag| tag.is_primitive())
+                                .map(|tag| tag.canonical_name())
+                                .or_else(|| {
+                                    builtin_type_tag.map(|tag| {
+                                        super::BuiltinTypeClass::from_tag(tag).class_name()
+                                    })
+                                })
+                        })
+                        .and_then(|name| {
+                            crate::builtin_registry::lookup_registration(name).and_then(
+                                |registration| {
+                                    std::ptr::fn_addr_eq(registration.dispatch, dispatch)
+                                        .then_some(registration.fast)
+                                        .flatten()
+                                        .map(|fast| {
+                                            (fast, registration.min_arity, registration.max_arity)
+                                        })
+                                },
+                            )
+                        });
+                    ModuleCallTarget::Builtin {
+                        dispatch,
+                        fast,
+                        is_builtin_fn: false,
+                    }
+                } else if let Some(plan) = self.resolve_plain_class_plan(class) {
+                    ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(Rc::new(plan)))
+                } else {
+                    ModuleCallTarget::Generic
+                }
+            }
+            _ => ModuleCallTarget::Generic,
+        }
+    }
+
+    /// Reset a stale `ModuleAttr` cache slot back to `Empty` (never terminal
+    /// `Uncacheable`) so the generic path can refill cleanly.
+    #[cold]
+    #[inline(never)]
+    fn reset_module_attr_cache_empty(code: &crate::bytecode::FnCode, call_site_pc: usize) {
+        use crate::bytecode::{AttrCacheEntry, is_attr_cache_site};
+
+        code.attr_cache.borrow_mut().set_or_init(
+            &code.insns,
+            call_site_pc,
+            is_attr_cache_site,
+            || AttrCacheEntry::Empty,
+            AttrCacheEntry::Empty,
+        );
+    }
+
+    /// Refresh a stale `PlainClassPlan` on a `ModuleAttr` hit, reusing the
+    /// existing `Rc<PlainClassPlan>` on unrelated class mutations and resetting
+    /// the slot to `Empty` when the class stops being plain.
+    #[cold]
+    #[inline(never)]
+    fn refresh_module_plain_class_plan(
+        &mut self,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        plan: &Rc<super::calls::PlainClassPlan>,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Option<Rc<super::calls::PlainClassPlan>> {
+        use crate::bytecode::{AttrCacheEntry, ModuleCallTarget, is_attr_cache_site};
+
+        let Some(fresh) = self.resolve_plain_class_plan(class) else {
+            Self::reset_module_attr_cache_empty(code, call_site_pc);
+            return None;
+        };
+        if plan.refresh_from(&fresh) {
+            return Some(Rc::clone(plan));
+        }
+        let fresh = Rc::new(fresh);
+        if let Some(AttrCacheEntry::ModuleAttr(entry)) = code
+            .attr_cache
+            .borrow_mut()
+            .get_mut_or_init(&code.insns, call_site_pc, is_attr_cache_site, || {
+                AttrCacheEntry::Empty
+            })
+        {
+            entry.target =
+                ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(Rc::clone(&fresh)));
+        }
+        Some(fresh)
+    }
+
+    /// Probe and execute a cached native-module `Insn::CallMethod` hit (#4107).
+    /// Kept out of line from `run_bytecode_inner_impl` so hot non-module method
+    /// calls keep their exact stack frame and codegen.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_module_call_method(
+        &mut self,
+        regs: &mut RegSlice,
+        num_locals: crate::bytecode::Reg,
+        dst: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<ModuleCallMethodOutcome> {
+        use crate::bytecode::{AttrCacheEntry, ModuleCallTarget};
+
+        // Any active trace / profile / `sys.monitoring` hook observes the
+        // generic `exec_call_method` path.
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(ModuleCallMethodOutcome::Miss);
+        }
+
+        enum ResolvedModuleCall {
+            UserFunction(Rc<UserFunction>),
+            BuiltinFast(crate::builtin_registry::BuiltinFastDispatchFn),
+            BuiltinExpanded {
+                callee: Value,
+                dispatch: crate::builtin_registry::BuiltinDispatchFn,
+                is_builtin_fn: bool,
+            },
+            PlainClass {
+                class: Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+                plan: Rc<super::calls::PlainClassPlan>,
+            },
+            Generic(Value),
+            ResetEmpty,
+            Miss,
+        }
+
+        let resolved = {
+            let Some(pyrust_core::Opaque::PyModule(module)) =
+                regs[obj as usize].as_some().and_then(Value::as_opaque)
+            else {
+                return Ok(ModuleCallMethodOutcome::Miss);
+            };
+            let cache = code.attr_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(AttrCacheEntry::ModuleAttr(entry)) => {
+                    let mod_state = module.borrow().mutation_state();
+                    if !entry.provider.same_provider(&mod_state) {
+                        ResolvedModuleCall::Miss
+                    } else if !entry.provider.matches_cache_version(entry.version) {
+                        ResolvedModuleCall::ResetEmpty
+                    } else {
+                        match &entry.target {
+                            ModuleCallTarget::UserFunction => {
+                                match entry.callee.upgrade_user_function() {
+                                    Some(f) => ResolvedModuleCall::UserFunction(f),
+                                    None => ResolvedModuleCall::ResetEmpty,
+                                }
+                            }
+                            ModuleCallTarget::Builtin {
+                                dispatch,
+                                fast,
+                                is_builtin_fn,
+                            } => {
+                                let base = args_base as usize;
+                                let end = base + nargs as usize;
+                                if let Some((fast_fn, min_arity, max_arity)) = *fast
+                                    && (min_arity..=max_arity).contains(&nargs)
+                                    && end <= regs.len()
+                                    && !(**regs)[base..end].iter().any(Value::is_unset)
+                                {
+                                    ResolvedModuleCall::BuiltinFast(fast_fn)
+                                } else {
+                                    match entry.callee.upgrade() {
+                                        Some(callee) => ResolvedModuleCall::BuiltinExpanded {
+                                            callee,
+                                            dispatch: *dispatch,
+                                            is_builtin_fn: *is_builtin_fn,
+                                        },
+                                        None => ResolvedModuleCall::ResetEmpty,
+                                    }
+                                }
+                            }
+                            ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(
+                                plan,
+                            )) => match entry.callee.upgrade() {
+                                Some(callee) => match callee.kind() {
+                                    ValueKind::PyClass(class) => ResolvedModuleCall::PlainClass {
+                                        class: Rc::clone(class),
+                                        plan: Rc::clone(plan),
+                                    },
+                                    _ => ResolvedModuleCall::ResetEmpty,
+                                },
+                                None => ResolvedModuleCall::ResetEmpty,
+                            },
+                            ModuleCallTarget::PlainClass(_) | ModuleCallTarget::Generic => {
+                                match entry.callee.upgrade() {
+                                    Some(callee) => ResolvedModuleCall::Generic(callee),
+                                    None => ResolvedModuleCall::ResetEmpty,
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ResolvedModuleCall::Miss,
+            }
+            // `cache` borrow dropped here before invoking any callee or mutating the cache.
+        };
+
+        match resolved {
+            ResolvedModuleCall::Miss => Ok(ModuleCallMethodOutcome::Miss),
+            ResolvedModuleCall::ResetEmpty => {
+                Self::reset_module_attr_cache_empty(code, call_site_pc);
+                Ok(ModuleCallMethodOutcome::Miss)
+            }
+            ResolvedModuleCall::UserFunction(f) => Ok(ModuleCallMethodOutcome::TrampUserFn(f)),
+            ResolvedModuleCall::BuiltinFast(fast_fn) => {
+                let base = args_base as usize;
+                let end = base + nargs as usize;
+                Ok(ModuleCallMethodOutcome::Done(fast_fn(
+                    self,
+                    &(**regs)[base..end],
+                )?))
+            }
+            ResolvedModuleCall::BuiltinExpanded {
+                callee,
+                dispatch,
+                is_builtin_fn,
+            } => {
+                let result = self.exec_module_builtin_expanded(
+                    regs,
+                    num_locals,
+                    args_base,
+                    nargs,
+                    &callee,
+                    dispatch,
+                    is_builtin_fn,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(ModuleCallMethodOutcome::Done(result))
+            }
+            ResolvedModuleCall::PlainClass { class, plan } => {
+                let plan = if plan.is_current(&class) {
+                    plan
+                } else {
+                    let Some(refreshed) =
+                        self.refresh_module_plain_class_plan(&class, &plan, code, call_site_pc)
+                    else {
+                        return Ok(ModuleCallMethodOutcome::Miss);
+                    };
+                    refreshed
+                };
+                if plan.is_allocation_only() && !plan.is_exception_layout() && nargs == 0 {
+                    return Ok(ModuleCallMethodOutcome::Done(
+                        self.allocate_plain_instance(&class, &plan),
+                    ));
+                }
+                if plan.trampoline_init().is_some() && (args_base == dst + 1 || nargs == 0) {
+                    return Ok(ModuleCallMethodOutcome::TrampPlainClass { class, plan });
+                }
+                let result = self.exec_module_plain_class_native(
+                    regs,
+                    num_locals,
+                    args_base,
+                    nargs,
+                    &class,
+                    &plan,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(ModuleCallMethodOutcome::Done(result))
+            }
+            ResolvedModuleCall::Generic(callee) => {
+                let result = self.exec_module_generic_call(
+                    regs,
+                    num_locals,
+                    obj,
+                    args_base,
+                    nargs,
+                    callee,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(ModuleCallMethodOutcome::Done(result))
+            }
+        }
+    }
+
+    /// Execute a cached native-module `PlainClassPlan` natively with exact
+    /// caller-line bookkeeping (#4107).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_module_plain_class_native(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        plan: &super::calls::PlainClassPlan,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let cur_line = code.line_at(call_site_pc);
+        if nargs == 0 {
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let result = self.construct_plain_class(class, plan, &[]);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return result;
+        }
+        let mut buf = std::mem::take(&mut self.call_arg_buf);
+        buf.clear();
+        for i in 0..crate::bytecode::Reg::from(nargs) {
+            match vm_read(regs, args_base + i, num_locals) {
+                Ok(value) => buf.push(ExpandedCallArg { name: None, value }),
+                Err(error) => {
+                    buf.clear();
+                    self.call_arg_buf = buf;
+                    return Err(error);
+                }
+            }
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.construct_plain_class(class, plan, &buf);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        buf.clear();
+        self.call_arg_buf = buf;
+        result
+    }
+
+    /// Execute a cached native-module built-in or primitive class through its
+    /// pre-resolved registry dispatch (#4107).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_module_builtin_expanded(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        callee: &Value,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        is_builtin_fn: bool,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        Self::publish_frame_line_for_builtin(callee, code, call_site_pc);
+        let cur_line = if is_builtin_fn {
+            0
+        } else {
+            code.line_at(call_site_pc)
+        };
+        if nargs == 0 {
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let result = dispatch(self, &[]);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return result;
+        }
+        let mut buf = std::mem::take(&mut self.call_arg_buf);
+        buf.clear();
+        for i in 0..crate::bytecode::Reg::from(nargs) {
+            match vm_read(regs, args_base + i, num_locals) {
+                Ok(value) => buf.push(ExpandedCallArg { name: None, value }),
+                Err(error) => {
+                    buf.clear();
+                    self.call_arg_buf = buf;
+                    return Err(error);
+                }
+            }
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = dispatch(self, &buf);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        buf.clear();
+        self.call_arg_buf = buf;
+        result
+    }
+
+    /// Execute a cached native-module generic callable (metaclass `__call__`,
+    /// callable instance, generator function, etc.) without repeating module
+    /// lookup (#4107).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_module_generic_call(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        callee: Value,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let receiver = regs[obj as usize].clone();
+        Self::publish_frame_line_for_builtin(&callee, code, call_site_pc);
+        let cur_line = if matches!(callee.kind(), ValueKind::BuiltinFunction(_)) {
+            0
+        } else {
+            code.line_at(call_site_pc)
+        };
+        if nargs == 0 {
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let result =
+                self.call_resolved_method(&receiver, callee, &[], ResolvedMethodCallShape::Fused);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return result;
+        }
+        let mut buf = std::mem::take(&mut self.call_arg_buf);
+        buf.clear();
+        for i in 0..crate::bytecode::Reg::from(nargs) {
+            match vm_read(regs, args_base + i, num_locals) {
+                Ok(value) => buf.push(ExpandedCallArg { name: None, value }),
+                Err(error) => {
+                    buf.clear();
+                    self.call_arg_buf = buf;
+                    return Err(error);
+                }
+            }
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result =
+            self.call_resolved_method(&receiver, callee, &buf, ResolvedMethodCallShape::Fused);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        buf.clear();
+        self.call_arg_buf = buf;
+        result
     }
 }
 

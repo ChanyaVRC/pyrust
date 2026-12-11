@@ -1770,3 +1770,250 @@ fn set_instance_attr_entry_is_boxed_and_preserves_size_budget() {
     assert_eq!(Rc::strong_count(&class), 1);
     assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
 }
+
+/// Issue #4107: native-module `CallMethod` inline cache entries are boxed so
+/// `AttrCacheEntry` stays <= 32 B, retain the resolved callee weakly, classify
+/// `PlainClass` / `Builtin` / `UserFunction` / `Generic` targets, reset to
+/// `Empty` (never terminal `Uncacheable`) on mutation/deletion, and reject
+/// `ModuleType` subclasses, `live_namespace` modules, PEP 562 `__getattr__`,
+/// and dunders.
+#[test]
+fn module_attr_call_method_cache_lifecycle_and_size_budget() {
+    use crate::bytecode::{Insn, ModuleCallTarget};
+    use crate::interpreter::CallBuiltinCacheEntry;
+
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+
+    // Weak callee identity: dropping the module attribute turns the entry into
+    // a safe miss without creating a strong ownership cycle.
+    let module = Rc::new(RefCell::new(PyModule::new(
+        "native_mod".to_string(),
+        crate::value::ModuleAttrs::default(),
+    )));
+    let func = make_cache_user_function();
+    let liveness = Rc::downgrade(&func);
+    let func_val = Value::user_function(Rc::clone(&func));
+    let provider = module.borrow().mutation_state();
+    let version = provider.cache_version().expect("fresh module is cacheable");
+    let entry = AttrCacheEntry::module_attr(
+        provider.clone(),
+        version,
+        &func_val,
+        ModuleCallTarget::UserFunction,
+    )
+    .expect("user function is weak-cacheable");
+    assert!(format!("{entry:?}").starts_with("ModuleAttr("));
+    assert!(entry.mono_class().is_none());
+    let AttrCacheEntry::ModuleAttr(payload) = &entry else {
+        unreachable!()
+    };
+    assert!(payload.provider.same_provider(&provider));
+    assert!(payload.provider.matches_cache_version(payload.version));
+    assert!(payload.callee.upgrade_user_function().is_some());
+    drop(func_val);
+    drop(func);
+    assert!(liveness.upgrade().is_none());
+    assert!(payload.callee.upgrade_user_function().is_none());
+    module
+        .borrow_mut()
+        .insert_attr("f".to_string(), Value::int(1));
+    assert!(!payload.provider.matches_cache_version(payload.version));
+
+    // Real interpreter sites: verify exact cache entry classification and
+    // invalidation transitions across native modules vs ineligible receivers.
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+import datetime
+import io
+import math
+import types
+
+def call_date(y, m, d):
+    return datetime.date(y, m, d)
+
+def call_bytesio():
+    return io.BytesIO()
+
+def call_sqrt(x):
+    return math.sqrt(x)
+
+def user_add(x, y):
+    return x + y
+
+math._user_add_4107 = user_add
+
+def call_user_fn(x, y):
+    return math._user_add_4107(x, y)
+
+class Meta(type):
+    def __call__(cls, x):
+        return ("meta", x)
+
+class MetaCls(metaclass=Meta):
+    pass
+
+math._meta_cls_4107 = MetaCls
+
+def call_meta_cls(x):
+    return math._meta_cls_4107(x)
+
+def call_poly(mod):
+    return mod._poly_4107()
+
+math._poly_4107 = lambda: 1
+io._poly_4107 = lambda: 2
+
+class ModSub(types.ModuleType):
+    pass
+
+sub_mod = ModSub("sub")
+sub_mod.f = lambda: 7
+
+def call_mod_sub(m):
+    return m.f()
+
+live_mod = types.ModuleType("live")
+live_mod.f = lambda: 9
+
+def call_live_mod(m):
+    return m.f()
+
+math.__getattr__ = lambda name: (lambda: f"dyn:{name}")
+
+def call_pep562():
+    return math._pep562_dyn_4107()
+
+for _ in range(3):
+    assert call_date(2024, 5, 17).year == 2024
+    assert call_bytesio().getvalue() == b""
+    assert call_sqrt(4.0) == 2.0
+    assert call_user_fn(2, 3) == 5
+    assert call_meta_cls(9) == ("meta", 9)
+    assert call_mod_sub(sub_mod) == 7
+    assert call_live_mod(live_mod) == 9
+    assert call_pep562() == "dyn:_pep562_dyn_4107"
+
+assert call_poly(math) == 1
+assert call_poly(io) == 2
+"#,
+            None,
+            None,
+        )
+        .expect("module callmethod cache fixture must execute");
+
+    let site_entry = |interp: &crate::interpreter::Interpreter, fn_name: &str| {
+        let value = interp
+            .lookup_name(fn_name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing global {fn_name}"));
+        let pyrust_core::ValueKind::UserFunction(function) = value.kind() else {
+            panic!("{fn_name} must be a UserFunction");
+        };
+        let code = function
+            .precompiled_code
+            .as_deref()
+            .and_then(|c| c.downcast_ref::<crate::bytecode::FnCode>())
+            .expect("function must carry FnCode");
+        let pc = code
+            .insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::CallMethod { .. }))
+            .unwrap_or_else(|| panic!("{fn_name} must contain a CallMethod site"));
+        code.attr_cache.borrow().get(pc).cloned()
+    };
+
+    assert!(matches!(
+        site_entry(&interp, "call_date"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(_)))
+    ));
+    assert!(matches!(
+        site_entry(&interp, "call_bytesio"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(_)))
+    ));
+    assert!(matches!(
+        site_entry(&interp, "call_sqrt"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::Builtin { is_builtin_fn: true, .. })
+    ));
+    assert!(matches!(
+        site_entry(&interp, "call_user_fn"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::UserFunction)
+    ));
+    assert!(matches!(
+        site_entry(&interp, "call_meta_cls"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::Generic)
+    ));
+    assert!(matches!(
+        site_entry(&interp, "call_poly"),
+        Some(AttrCacheEntry::Megamorphic { .. })
+    ));
+    assert!(
+        !matches!(
+            site_entry(&interp, "call_mod_sub"),
+            Some(AttrCacheEntry::ModuleAttr(_))
+        ),
+        "ModuleType subclass must never enter the native-module lane"
+    );
+    assert!(
+        !matches!(
+            site_entry(&interp, "call_live_mod"),
+            Some(AttrCacheEntry::ModuleAttr(_))
+        ),
+        "live_namespace ModuleType instance must stay out of Phase A lane"
+    );
+    assert!(
+        matches!(
+            site_entry(&interp, "call_pep562"),
+            Some(AttrCacheEntry::Uncacheable)
+        ),
+        "PEP 562 __getattr__ must remain uncached"
+    );
+
+    // Deleting a cached attribute must reset to Empty (never terminal
+    // Uncacheable) so restoring it refills the ModuleAttr cache cleanly.
+    interp
+        .exec_source(
+            r#"
+orig_date = datetime.date
+del datetime.date
+try:
+    call_date(2024, 5, 17)
+    raise AssertionError("expected AttributeError")
+except AttributeError:
+    pass
+"#,
+            None,
+            None,
+        )
+        .expect("delete + call must raise AttributeError");
+    assert!(
+        matches!(
+            site_entry(&interp, "call_date"),
+            Some(AttrCacheEntry::Empty)
+        ),
+        "stale ModuleAttr hit after del must reset to Empty, not Uncacheable"
+    );
+
+    interp
+        .exec_source(
+            r#"
+datetime.date = orig_date
+assert call_date(2024, 5, 17).day == 17
+assert call_date(2024, 5, 18).day == 18
+"#,
+            None,
+            None,
+        )
+        .expect("restored datetime.date must refill");
+    assert!(matches!(
+        site_entry(&interp, "call_date"),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(_)))
+    ));
+}

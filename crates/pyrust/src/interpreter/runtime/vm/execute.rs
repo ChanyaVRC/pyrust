@@ -929,6 +929,161 @@ impl Interpreter {
                         if vm_try!(self.vm_try_enter_send_drive(*dst, *obj, *args_base, &mut st)) {
                             continue 'vm;
                         }
+                    } else if Self::is_module_receiver(&regs[*obj as usize]) {
+                        // Native-module `module.Class(...)` / `module.func(...)`
+                        // inline cache (#4107), kept out of line so
+                        // `run_bytecode_inner_impl` keeps its stack frame size.
+                        #[inline(never)]
+                        #[allow(clippy::too_many_arguments)]
+                        fn vm_exec_module_call_method(
+                            interp: &mut Interpreter,
+                            code: &crate::bytecode::FnCode,
+                            dst: crate::bytecode::Reg,
+                            obj: crate::bytecode::Reg,
+                            args_base: crate::bytecode::Reg,
+                            nargs: u8,
+                            call_site_pc: usize,
+                            st: &mut UnwindState,
+                        ) -> Result<TrampEnter<bool>> {
+                            use super::fast_path::ModuleCallMethodOutcome;
+
+                            let num_locals = *st.num_locals;
+                            match interp.try_exec_module_call_method(
+                                st.regs,
+                                num_locals,
+                                dst,
+                                obj,
+                                args_base,
+                                nargs,
+                                code,
+                                call_site_pc,
+                            ) {
+                                Ok(ModuleCallMethodOutcome::Done(value)) => {
+                                    st.regs[dst as usize] = value;
+                                    Ok(TrampEnter::Fallback(true))
+                                }
+                                Ok(ModuleCallMethodOutcome::TrampUserFn(f)) => {
+                                    if nargs == 0
+                                        && vm_tramp_arity_may_fit(f.trampoline_arity.get(), 0)
+                                    {
+                                        match interp.vm_tramp_try_user_fn(dst, 0, f, st)? {
+                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                                            TrampEnter::UnwindErr(err) => {
+                                                return Ok(TrampEnter::UnwindErr(err));
+                                            }
+                                            TrampEnter::VmErr(err) => {
+                                                return Ok(TrampEnter::VmErr(err));
+                                            }
+                                            TrampEnter::Fallback(_) => {}
+                                        }
+                                    } else if nargs != 0
+                                        && f.self_bind.is_none()
+                                        && vm_tramp_arity_may_fit(
+                                            f.trampoline_arity.get(),
+                                            nargs as usize,
+                                        )
+                                    {
+                                        let first = match vm_read(st.regs, args_base, num_locals) {
+                                            Ok(value) => value,
+                                            Err(err) => return Ok(TrampEnter::VmErr(err)),
+                                        };
+                                        match interp.vm_tramp_try_method(
+                                            dst,
+                                            &f,
+                                            first,
+                                            args_base + 1,
+                                            nargs - 1,
+                                            st,
+                                        )? {
+                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                                            TrampEnter::UnwindErr(err) => {
+                                                return Ok(TrampEnter::UnwindErr(err));
+                                            }
+                                            TrampEnter::VmErr(err) => {
+                                                return Ok(TrampEnter::VmErr(err));
+                                            }
+                                            TrampEnter::Fallback(()) => {}
+                                        }
+                                    } else if args_base == dst + 1
+                                        && vm_tramp_arity_may_fit(
+                                            f.trampoline_arity.get(),
+                                            nargs as usize,
+                                        )
+                                    {
+                                        match interp.vm_tramp_try_user_fn(dst, nargs, f, st)? {
+                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                                            TrampEnter::UnwindErr(err) => {
+                                                return Ok(TrampEnter::UnwindErr(err));
+                                            }
+                                            TrampEnter::VmErr(err) => {
+                                                return Ok(TrampEnter::VmErr(err));
+                                            }
+                                            TrampEnter::Fallback(_) => {}
+                                        }
+                                    } else if Interpreter::has_variadic_param(&f) {
+                                        match interp.vm_tramp_try_variadic(
+                                            dst, &f, None, args_base, nargs, st,
+                                        )? {
+                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                                            TrampEnter::UnwindErr(err) => {
+                                                return Ok(TrampEnter::UnwindErr(err));
+                                            }
+                                            TrampEnter::VmErr(err) => {
+                                                return Ok(TrampEnter::VmErr(err));
+                                            }
+                                            TrampEnter::Fallback(()) => {}
+                                        }
+                                    }
+                                    Ok(TrampEnter::Fallback(false))
+                                }
+                                Ok(ModuleCallMethodOutcome::TrampPlainClass { class, plan }) => {
+                                    match interp.vm_tramp_try_plain_class_init(
+                                        dst, nargs, &class, &plan, st,
+                                    )? {
+                                        TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                                        TrampEnter::UnwindErr(err) => {
+                                            return Ok(TrampEnter::UnwindErr(err));
+                                        }
+                                        TrampEnter::VmErr(err) => {
+                                            return Ok(TrampEnter::VmErr(err));
+                                        }
+                                        TrampEnter::Fallback(()) => {}
+                                    }
+                                    match interp.exec_module_plain_class_native(
+                                        st.regs,
+                                        num_locals,
+                                        args_base,
+                                        nargs,
+                                        &class,
+                                        &plan,
+                                        code,
+                                        call_site_pc,
+                                    ) {
+                                        Ok(value) => {
+                                            st.regs[dst as usize] = value;
+                                            Ok(TrampEnter::Fallback(true))
+                                        }
+                                        Err(err) => Ok(TrampEnter::VmErr(err)),
+                                    }
+                                }
+                                Ok(ModuleCallMethodOutcome::Miss) => {
+                                    Ok(TrampEnter::Fallback(false))
+                                }
+                                Err(err) => Ok(TrampEnter::VmErr(err)),
+                            }
+                        }
+                        if tramp_finish!(vm_exec_module_call_method(
+                            self,
+                            code,
+                            *dst,
+                            *obj,
+                            *args_base,
+                            *nargs,
+                            pc - 1,
+                            &mut unwind_state!(),
+                        )) {
+                            continue 'vm;
+                        }
                     }
                     let r = self.exec_call_method(
                         &mut regs,

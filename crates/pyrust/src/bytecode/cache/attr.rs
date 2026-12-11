@@ -238,6 +238,43 @@ pub struct ClassObjAttrCacheEntry {
     pub value: pyrust_core::WeakValueCache,
 }
 
+/// Pre-classified call dispatch target for a cached native-module attribute
+/// (`module.Class(...)`, `module.func(...)`, #4107).
+#[derive(Clone, Debug)]
+pub(crate) enum ModuleCallTarget {
+    /// Ordinary Python function (`UserFunctionKind::Regular`).
+    UserFunction,
+    /// Registered built-in function or primitive class constructor with a
+    /// pre-resolved registry dispatch (and optional vectorcall fast entry).
+    Builtin {
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        fast: Option<(crate::builtin_registry::BuiltinFastDispatchFn, u8, u8)>,
+        is_builtin_fn: bool,
+    },
+    /// Plain class construction plan (`datetime.date`, `io.BytesIO`, user
+    /// class placed on a native module, ...), carried through the existing
+    /// `CallBuiltinCacheEntry::PlainClass(Rc<PlainClassPlan>)` handle.
+    PlainClass(crate::interpreter::CallBuiltinCacheEntry),
+    /// Any other cacheable callable (metaclass `__call__`, callable instance,
+    /// non-regular function, etc.): skip module lookup and run generic call.
+    Generic,
+}
+
+/// Boxed payload for [`AttrCacheEntry::ModuleAttr`] (#4107).
+///
+/// Guards a native `PyModule` receiver (`filesystem_namespace().is_none()`,
+/// no `live_namespace`, no `deferred_init`) by its shared
+/// [`pyrust_core::ModuleMutationState`] provider identity and cached version.
+/// Holds the resolved callee only via [`pyrust_core::WeakValueCache`] so the
+/// cache never extends module-attribute lifetimes or closes reference cycles.
+#[derive(Clone)]
+pub struct ModuleAttrCacheEntry {
+    pub(crate) provider: pyrust_core::ModuleMutationState,
+    pub(crate) version: u64,
+    pub(crate) callee: pyrust_core::WeakValueCache,
+    pub(crate) target: ModuleCallTarget,
+}
+
 /// Slow-path misses a `Megamorphic` attribute site takes before it watches
 /// for a chance to re-specialize (#3674).  CPython 3.12 re-specializes a
 /// deoptimized instruction after 53 misses; a refill here recomputes the
@@ -445,6 +482,15 @@ pub enum AttrCacheEntry {
     /// class pointer + version + epoch + metaclass) returns the cached value,
     /// which is exactly what `get_attr_class` returns for such a name.
     ClassObjAttr(Box<ClassObjAttrCacheEntry>),
+    /// Monomorphic native-module attribute call cache (`module.Class(...)`,
+    /// `module.func(...)`, #4107).  Filled on `Insn::CallMethod` sites when
+    /// the receiver is a native `PyModule` with compact `attrs` storage (no
+    /// `deferred_init`, no `live_namespace`, no `filesystem_namespace`) and a
+    /// non-dunder attribute stored directly on the module (excluding PEP 562
+    /// `__getattr__` and synthesized dunders).  Guarded by
+    /// `ModuleMutationState::same_provider` and `matches_cache_version`,
+    /// reusing `PlainClassPlan` / `UserFunction` / registry dispatch.
+    ModuleAttr(Box<ModuleAttrCacheEntry>),
     /// Two-class instance-dict / `__slots__` read cache (#3674).  Built when an
     /// `InstanceAttr` / `SlotAttr` site sees a second, live class that also
     /// resolves to an instance-dict or slot read.  A hit selects the shape for
@@ -552,6 +598,7 @@ impl AttrCacheEntry {
             Self::ClassObjAttr(entry) => (&entry.class_ptr, Class),
             Self::Empty
             | Self::Uncacheable
+            | Self::ModuleAttr(_)
             | Self::PolyAttr(_)
             | Self::PolySetAttr(_)
             | Self::Megamorphic { .. } => return None,
@@ -669,6 +716,24 @@ impl AttrCacheEntry {
             value,
         }))
     }
+
+    /// Native-module attribute call entry (#4107), holding `callee` weakly.
+    /// Returns `None` when `callee` cannot be represented without extending
+    /// ownership or changing Python identity.
+    pub(crate) fn module_attr(
+        provider: pyrust_core::ModuleMutationState,
+        version: u64,
+        callee: &Value,
+        target: ModuleCallTarget,
+    ) -> Option<Self> {
+        let callee = pyrust_core::WeakValueCache::new(callee)?;
+        Some(Self::ModuleAttr(Box::new(ModuleAttrCacheEntry {
+            provider,
+            version,
+            callee,
+            target,
+        })))
+    }
 }
 
 /// Address identifying `class`'s metatype for [`ClassObjAttrCacheEntry`]
@@ -779,6 +844,9 @@ impl std::fmt::Debug for AttrCacheEntry {
                     entry.class_version,
                     entry.epoch
                 )
+            }
+            AttrCacheEntry::ModuleAttr(entry) => {
+                write!(f, "ModuleAttr(v{}, {:?})", entry.version, entry.target)
             }
             AttrCacheEntry::PolyAttr(entry) | AttrCacheEntry::PolySetAttr(entry) => {
                 let kind = if matches!(self, AttrCacheEntry::PolyAttr(_)) {

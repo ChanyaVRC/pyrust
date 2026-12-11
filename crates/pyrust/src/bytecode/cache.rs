@@ -10,7 +10,7 @@ mod super_method;
 mod user_dunder;
 
 pub use attr::AttrCacheEntry;
-pub(crate) use attr::{AttrCacheReceiver, class_metaclass_ptr};
+pub(crate) use attr::{AttrCacheReceiver, ModuleCallTarget, class_metaclass_ptr};
 pub use attr::{
     NativeClassMethodCacheEntry, NativeSlotRead, NativeSlotUnset, PolyAttrStorage,
     PropertyGetCacheEntry, SetInstanceAttrCacheEntry, SlotAttrCacheEntry, SlotAttrStorage,
