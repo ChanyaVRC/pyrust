@@ -63,8 +63,13 @@ use crate::value::{EnvRef, Value};
 ///
 /// Windows defaults to 1 MiB, which debug-build Python frames can quickly
 /// exhaust; virtual stack pages are committed lazily by the OS.
+///
+/// Debug builds (`opt-level = 0`) reserve 64 MiB: `test_pickle_native.py` §14
+/// drops a 20,000-deep nested list on a worker thread at roughly 1,670 B per
+/// level (about 33.4 MB), which left under 1% margin at 32 MiB.  Release
+/// builds keep the 8 MiB reservation unchanged.
 #[cfg(debug_assertions)]
-const DEFAULT_WORKER_STACK_SIZE: usize = 32 * 1024 * 1024;
+const DEFAULT_WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
 const DEFAULT_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -946,5 +951,46 @@ impl Interpreter {
             inner.interpreter_dropped = true;
         }
         self.sync_vm_hooks_flags();
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod debug_worker_stack_tests {
+    use super::DEFAULT_WORKER_STACK_SIZE;
+    use crate::interpreter::Interpreter;
+
+    #[test]
+    fn debug_default_worker_stack_is_64_mib() {
+        assert_eq!(DEFAULT_WORKER_STACK_SIZE, 64 * 1024 * 1024);
+    }
+
+    /// A 25,000-deep nested list (~41.8 MB of drop recursion at 1,670 B/level)
+    /// must build and drop on a default-sized worker without overflowing, and
+    /// `threading.stack_size()` matches the CPython 3.12.3 call sequence
+    /// `[0, 0, 0, 64 MiB, 0, 0]` for `(), (0), (64 MiB), (), (0), ()`.
+    #[test]
+    fn default_worker_drops_deep_nested_list_and_stack_size_semantics() {
+        let src = "\
+import threading
+assert threading.stack_size() == 0
+done = []
+def work():
+    x = []
+    for _ in range(25000):
+        x = [x]
+    del x
+    done.append(1)
+t = threading.Thread(target=work)
+t.start()
+t.join()
+assert done == [1]
+assert threading.stack_size(0) == 0
+assert threading.stack_size(64 * 1024 * 1024) == 0
+assert threading.stack_size() == 64 * 1024 * 1024
+assert threading.stack_size(0) == 0
+assert threading.stack_size() == 0
+";
+        let mut interpreter = Interpreter::default();
+        interpreter.exec_source(src, None, None).unwrap();
     }
 }
