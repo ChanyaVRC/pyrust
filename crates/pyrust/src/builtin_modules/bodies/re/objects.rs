@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use super::api::{self, index_error, type_error};
 use super::compiler::Program;
 use super::template::{self, Filter};
-use super::vm::{Bytes, Exec, Machine, Utf8};
+use super::vm::{Bytes, Exec, Machine, Text, Utf8};
 use crate::builtin_modules::bz2::support::call;
 use crate::builtin_modules::macros::native_state::{set_native_state, try_with_native_state};
 use crate::builtin_modules::threading::args::{parse_optional, receiver};
@@ -128,8 +128,9 @@ fn pattern_self(value: &Value, method: &str) -> Result<Rc<PatternData>> {
     pattern_data(value).ok_or_else(|| descriptor_error(method, PATTERN_TP_NAME, value))
 }
 
-/// Wrap compiled pattern state in a new `re.Pattern` instance.
-pub(crate) fn new_pattern(mut data: PatternData) -> Result<Value> {
+/// Wrap compiled pattern state in a new `re.Pattern` instance, returning both
+/// the Python instance and its shared `Rc<PatternData>`.
+pub(crate) fn new_pattern_with_data(mut data: PatternData) -> Result<(Value, Rc<PatternData>)> {
     let state = api::state()?;
     data.match_class = Some(Rc::clone(&state.match_class));
     data.scanner_class = Some(Rc::clone(&state.scanner_class));
@@ -137,8 +138,14 @@ pub(crate) fn new_pattern(mut data: PatternData) -> Result<Value> {
         class: Rc::clone(&state.pattern_class),
         attrs: pyrust_core::InstanceAttrs::new(),
     })));
-    set_native_state(&instance, Rc::new(data))?;
-    Ok(instance)
+    let data = Rc::new(data);
+    set_native_state(&instance, Rc::clone(&data))?;
+    Ok((instance, data))
+}
+
+/// Wrap compiled pattern state in a new `re.Pattern` instance.
+pub(crate) fn new_pattern(data: PatternData) -> Result<Value> {
+    Ok(new_pattern_with_data(data)?.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -321,15 +328,6 @@ impl Subject {
         match self.data().as_str() {
             Some(text) => &text[from..to],
             None => "",
-        }
-    }
-
-    /// An empty string of the subject's type.
-    pub(super) fn empty(&self) -> Value {
-        if self.is_bytes {
-            Value::bytes(Vec::new())
-        } else {
-            Value::string("")
         }
     }
 }
@@ -630,15 +628,6 @@ impl Scan {
         self.machine().marks(index - 1)
     }
 
-    /// `state_getslice(state, index, string, empty)`.
-    fn group_slice(&self, index: usize, empty: bool) -> Value {
-        match self.group_units(index) {
-            Some((from, to)) if from <= to => self.subj.slice(from, to),
-            _ if empty => self.subj.empty(),
-            _ => Value::none(),
-        }
-    }
-
     /// `pattern_new_match`: a `re.Match` for the match `found`.
     pub(super) fn new_match(&mut self, pattern: &Value, found: (usize, usize)) -> Result<Value> {
         let machine = self.machine.as_ref().expect("re: matcher state present");
@@ -889,36 +878,232 @@ pub(super) fn match_once(
     wrap_match(match_class, data)
 }
 
+/// Pre-decoded subject slicing view so `findall` and `split` decode
+/// `Subject::data()`, `Value::kind()`, and `Subject::exact()` once per call
+/// rather than on every match step and output item.
+trait SubjectSlices {
+    fn slice(&self, from: usize, to: usize) -> Value;
+    fn empty(&self) -> Value;
+}
+
+struct StrSlices<'a> {
+    text: &'a str,
+    exact_orig: Option<&'a Value>,
+}
+
+impl SubjectSlices for StrSlices<'_> {
+    #[inline]
+    fn slice(&self, from: usize, to: usize) -> Value {
+        if from == 0
+            && to == self.text.len()
+            && let Some(orig) = self.exact_orig
+        {
+            return orig.clone();
+        }
+        Value::string(&self.text[from..to])
+    }
+
+    #[inline]
+    fn empty(&self) -> Value {
+        Value::string("")
+    }
+}
+
+struct BytesSlices<'a> {
+    bytes: &'a [u8],
+    exact_orig: Option<&'a Value>,
+}
+
+impl SubjectSlices for BytesSlices<'_> {
+    #[inline]
+    fn slice(&self, from: usize, to: usize) -> Value {
+        if from == 0
+            && to == self.bytes.len()
+            && let Some(orig) = self.exact_orig
+        {
+            return orig.clone();
+        }
+        Value::bytes(self.bytes[from..to].to_vec())
+    }
+
+    #[inline]
+    fn empty(&self) -> Value {
+        Value::bytes(Vec::new())
+    }
+}
+
+#[inline]
+fn group_slice_or_empty<S: SubjectSlices>(
+    machine: &Machine,
+    slices: &S,
+    group_zero_based: usize,
+) -> Value {
+    match machine.marks(group_zero_based) {
+        Some((from, to)) if from <= to => slices.slice(from, to),
+        _ => slices.empty(),
+    }
+}
+
+fn findall_loop<T: Text, S: SubjectSlices>(
+    exec: Exec<'_, T>,
+    slices: S,
+    machine: &mut Machine,
+    mut start: usize,
+    groups: usize,
+) -> Value {
+    let mut items = Vec::new();
+    let mut must_advance = false;
+    match groups {
+        0 => {
+            while let Some((from, to)) = exec.search(machine, start, must_advance) {
+                items.push(slices.slice(from, to));
+                must_advance = to == from;
+                start = to;
+            }
+        }
+        1 => {
+            while let Some((from, to)) = exec.search(machine, start, must_advance) {
+                items.push(group_slice_or_empty(machine, &slices, 0));
+                must_advance = to == from;
+                start = to;
+            }
+        }
+        2 => {
+            while let Some((from, to)) = exec.search(machine, start, must_advance) {
+                let g1 = group_slice_or_empty(machine, &slices, 0);
+                let g2 = group_slice_or_empty(machine, &slices, 1);
+                items.push(Value::tuple_pair(g1, g2));
+                must_advance = to == from;
+                start = to;
+            }
+        }
+        3 => {
+            while let Some((from, to)) = exec.search(machine, start, must_advance) {
+                let g1 = group_slice_or_empty(machine, &slices, 0);
+                let g2 = group_slice_or_empty(machine, &slices, 1);
+                let g3 = group_slice_or_empty(machine, &slices, 2);
+                items.push(Value::tuple_triple(g1, g2, g3));
+                must_advance = to == from;
+                start = to;
+            }
+        }
+        _ => {
+            while let Some((from, to)) = exec.search(machine, start, must_advance) {
+                let tuple = Value::tuple(
+                    (0..groups)
+                        .map(|i| group_slice_or_empty(machine, &slices, i))
+                        .collect(),
+                );
+                items.push(tuple);
+                must_advance = to == from;
+                start = to;
+            }
+        }
+    }
+    Value::list(items)
+}
+
+fn findall_range(pat: &PatternData, subj: &Subject, start: usize, end: usize) -> Value {
+    let mut pooled = PooledMachine::acquire(pat);
+    let machine = pooled.get_mut();
+    let prog = &pat.prog;
+    let groups = pat.groups;
+    let exact_orig = subj.exact().then_some(&subj.original);
+    match subj.data().kind() {
+        ValueKind::Str(text) => {
+            let slices = StrSlices { text, exact_orig };
+            if subj.wide {
+                findall_loop(
+                    Exec {
+                        prog,
+                        text: Utf8(text.as_bytes()),
+                        end,
+                    },
+                    slices,
+                    machine,
+                    start,
+                    groups,
+                )
+            } else {
+                findall_loop(
+                    Exec {
+                        prog,
+                        text: Bytes(text.as_bytes()),
+                        end,
+                    },
+                    slices,
+                    machine,
+                    start,
+                    groups,
+                )
+            }
+        }
+        ValueKind::Bytes(bytes) => {
+            let bytes = bytes.as_slice();
+            let slices = BytesSlices { bytes, exact_orig };
+            findall_loop(
+                Exec {
+                    prog,
+                    text: Bytes(bytes),
+                    end,
+                },
+                slices,
+                machine,
+                start,
+                groups,
+            )
+        }
+        _ => Value::list(Vec::new()),
+    }
+}
+
 /// `Pattern.findall(string, pos=0, endpos=sys.maxsize)`.
 pub(super) fn pattern_findall(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let (this, rest) = receiver(args)?;
     let pat = pattern_self(this, "findall")?;
-    let scan = scan_args(interp, pat, "findall", rest)?;
-    findall_scan(scan)
+    let (subj, pos, endpos) = parse_scan_args(interp, &pat, "findall", rest)?;
+    let (_, _, start, end) = resolve_bounds(&subj, pos, endpos);
+    Ok(findall_range(&pat, &subj, start, end))
 }
 
-pub(super) fn findall_impl(pat: Rc<PatternData>, subj: Subject) -> Result<Value> {
-    findall_scan(Scan::new(pat, subj, 0, isize::MAX))
+pub(super) fn findall_impl(pat: &PatternData, subj: &Subject) -> Value {
+    findall_range(pat, subj, 0, subj.byte_len)
 }
 
-fn findall_scan(mut scan: Scan) -> Result<Value> {
-    let groups = scan.pat.groups;
+fn split_loop<T: Text, S: SubjectSlices>(
+    exec: Exec<'_, T>,
+    slices: S,
+    machine: &mut Machine,
+    end: usize,
+    groups: usize,
+    maxsplit: isize,
+) -> Value {
     let mut items = Vec::new();
-    while let Some((from, to)) = scan.step(true) {
-        let item = match groups {
-            0 => scan.subj.slice(from, to),
-            1 => scan.group_slice(1, true),
-            2 => Value::tuple_pair(scan.group_slice(1, true), scan.group_slice(2, true)),
-            3 => Value::tuple_triple(
-                scan.group_slice(1, true),
-                scan.group_slice(2, true),
-                scan.group_slice(3, true),
-            ),
-            _ => Value::tuple((1..=groups).map(|i| scan.group_slice(i, true)).collect()),
+    let mut n: isize = 0;
+    let mut start = 0;
+    let mut last = 0;
+    let mut must_advance = false;
+    while maxsplit == 0 || n < maxsplit {
+        let Some((from, to)) = exec.search(machine, start, must_advance) else {
+            break;
         };
-        items.push(item);
+        // The segment before this match, then the groups (if any).
+        items.push(slices.slice(last, from));
+        for index in 0..groups {
+            let group_val = match machine.marks(index) {
+                Some((a, b)) if a <= b => slices.slice(a, b),
+                _ => Value::none(),
+            };
+            items.push(group_val);
+        }
+        must_advance = to == from;
+        start = to;
+        last = to;
+        n += 1;
     }
-    Ok(Value::list(items))
+    // The segment following the last match (even if empty).
+    items.push(slices.slice(last, end));
+    Value::list(items)
 }
 
 /// `Pattern.split(string, maxsplit=0)`.
@@ -937,30 +1122,163 @@ pub(super) fn pattern_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) 
             (Subject::new(interp, &pat, &required(&slots[0]))?, maxsplit)
         }
     };
-    split_impl(pat, subj, maxsplit)
+    Ok(split_impl(&pat, &subj, maxsplit))
 }
 
-pub(super) fn split_impl(pat: Rc<PatternData>, subj: Subject, maxsplit: isize) -> Result<Value> {
+pub(super) fn split_impl(pat: &PatternData, subj: &Subject, maxsplit: isize) -> Value {
+    let mut pooled = PooledMachine::acquire(pat);
+    let machine = pooled.get_mut();
+    let prog = &pat.prog;
     let groups = pat.groups;
-    let mut scan = Scan::new(pat, subj, 0, isize::MAX);
-    let mut items = Vec::new();
-    let mut n: isize = 0;
-    let mut last = scan.start.unwrap_or(0);
-    while maxsplit == 0 || n < maxsplit {
-        let Some((from, to)) = scan.step(true) else {
+    let end = subj.byte_len;
+    let exact_orig = subj.exact().then_some(&subj.original);
+    match subj.data().kind() {
+        ValueKind::Str(text) => {
+            let slices = StrSlices { text, exact_orig };
+            if subj.wide {
+                split_loop(
+                    Exec {
+                        prog,
+                        text: Utf8(text.as_bytes()),
+                        end,
+                    },
+                    slices,
+                    machine,
+                    end,
+                    groups,
+                    maxsplit,
+                )
+            } else {
+                split_loop(
+                    Exec {
+                        prog,
+                        text: Bytes(text.as_bytes()),
+                        end,
+                    },
+                    slices,
+                    machine,
+                    end,
+                    groups,
+                    maxsplit,
+                )
+            }
+        }
+        ValueKind::Bytes(bytes) => {
+            let bytes = bytes.as_slice();
+            let slices = BytesSlices { bytes, exact_orig };
+            split_loop(
+                Exec {
+                    prog,
+                    text: Bytes(bytes),
+                    end,
+                },
+                slices,
+                machine,
+                end,
+                groups,
+                maxsplit,
+            )
+        }
+        _ => Value::list(vec![Value::string("")]),
+    }
+}
+
+fn sub_literal_str<T: Text>(
+    exec: Exec<'_, T>,
+    text: &str,
+    rep: &str,
+    subj: &Subject,
+    machine: &mut Machine,
+    count: isize,
+) -> (Value, isize) {
+    let first = if count >= 0 {
+        exec.search(machine, 0, false)
+    } else {
+        None
+    };
+    let Some((from, to)) = first else {
+        let result = if subj.exact() {
+            subj.original.clone()
+        } else {
+            Value::string(text)
+        };
+        return (result, 0);
+    };
+    let mut out = String::with_capacity(text.len());
+    if from > 0 {
+        out.push_str(&text[..from]);
+    }
+    out.push_str(rep);
+    let mut last = to;
+    let mut start = to;
+    let mut must_advance = to == from;
+    let mut n: isize = 1;
+    while count == 0 || n < count {
+        let Some((from, to)) = exec.search(machine, start, must_advance) else {
             break;
         };
-        // The segment before this match, then the groups (if any).
-        items.push(scan.subj.slice(last, from));
-        for index in 1..=groups {
-            items.push(scan.group_slice(index, false));
+        if last < from {
+            out.push_str(&text[last..from]);
         }
-        n += 1;
+        out.push_str(rep);
         last = to;
+        start = to;
+        must_advance = to == from;
+        n += 1;
     }
-    // The segment following the last match (even if empty).
-    items.push(scan.subj.slice(last, scan.end));
-    Ok(Value::list(items))
+    if last < text.len() {
+        out.push_str(&text[last..]);
+    }
+    (Value::string(out), n)
+}
+
+fn sub_literal_bytes(
+    exec: Exec<'_, Bytes<'_>>,
+    bytes: &[u8],
+    rep: &[u8],
+    subj: &Subject,
+    machine: &mut Machine,
+    count: isize,
+) -> (Value, isize) {
+    let first = if count >= 0 {
+        exec.search(machine, 0, false)
+    } else {
+        None
+    };
+    let Some((from, to)) = first else {
+        let result = if subj.exact() {
+            subj.original.clone()
+        } else {
+            Value::bytes(bytes.to_vec())
+        };
+        return (result, 0);
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    if from > 0 {
+        out.extend_from_slice(&bytes[..from]);
+    }
+    out.extend_from_slice(rep);
+    let mut last = to;
+    let mut start = to;
+    let mut must_advance = to == from;
+    let mut n: isize = 1;
+    while count == 0 || n < count {
+        let Some((from, to)) = exec.search(machine, start, must_advance) else {
+            break;
+        };
+        if last < from {
+            out.extend_from_slice(&bytes[last..from]);
+        }
+        out.extend_from_slice(rep);
+        last = to;
+        start = to;
+        must_advance = to == from;
+        n += 1;
+    }
+    if last < bytes.len() {
+        out.extend_from_slice(&bytes[last..]);
+    }
+    (Value::bytes(out), n)
 }
 
 /// `Pattern.sub(repl, string, count=0)` / `Pattern.subn(...)`.
@@ -1011,6 +1329,68 @@ pub(super) fn sub_impl(
     let filter = template::filter_for(interp, pattern, &pat, repl)?;
     let subj = Subject::new(interp, &pat, string)?;
     let exact = subj.exact();
+    if let Filter::Literal(literal) = &filter {
+        let fast = match (subj.data().kind(), literal.kind()) {
+            (ValueKind::Str(text), ValueKind::Str(rep)) => {
+                let mut pooled = PooledMachine::acquire(&pat);
+                let machine = pooled.get_mut();
+                let prog = &pat.prog;
+                let end = text.len();
+                Some(if subj.wide {
+                    sub_literal_str(
+                        Exec {
+                            prog,
+                            text: Utf8(text.as_bytes()),
+                            end,
+                        },
+                        text,
+                        rep,
+                        &subj,
+                        machine,
+                        count,
+                    )
+                } else {
+                    sub_literal_str(
+                        Exec {
+                            prog,
+                            text: Bytes(text.as_bytes()),
+                            end,
+                        },
+                        text,
+                        rep,
+                        &subj,
+                        machine,
+                        count,
+                    )
+                })
+            }
+            (ValueKind::Bytes(bytes), ValueKind::Bytes(rep)) => {
+                let mut pooled = PooledMachine::acquire(&pat);
+                let machine = pooled.get_mut();
+                let bytes = bytes.as_slice();
+                Some(sub_literal_bytes(
+                    Exec {
+                        prog: &pat.prog,
+                        text: Bytes(bytes),
+                        end: bytes.len(),
+                    },
+                    bytes,
+                    rep.as_slice(),
+                    &subj,
+                    machine,
+                    count,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((result, n)) = fast {
+            return Ok(if subn {
+                Value::tuple_pair(result, Value::int(n as i64))
+            } else {
+                result
+            });
+        }
+    }
     let mut out = template::Joiner::new(subj.is_bytes, subj.byte_len);
     let mut scan = Scan::new(pat, subj, 0, isize::MAX);
     let mut n: isize = 0;
