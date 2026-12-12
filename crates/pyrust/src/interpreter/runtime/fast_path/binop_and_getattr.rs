@@ -326,6 +326,20 @@ impl Interpreter {
         {
             return Ok(None);
         }
+        // `a is b` / `a is not b` (#4109): identity needs no cache state, so it
+        // runs before the `binop_cache` `RefCell` borrow and the cold-state
+        // dispatch (an identity site never leaves `Empty`).  An unset operand
+        // falls through; `exec_binop_cold_state` stays the single owner of the
+        // `UnboundLocalError` / `NameError` diagnostics.
+        if let BinaryOp::Is | BinaryOp::IsNot = op {
+            let left = &regs[lhs as usize];
+            let right = &regs[rhs as usize];
+            if !left.is_unset() && !right.is_unset() {
+                let identical = left.is_identical_to(right);
+                regs[dst as usize] = Value::bool_(identical == matches!(op, BinaryOp::Is));
+                return Ok(None);
+            }
+        }
         // Adaptive inline cache for float / str specialisation.  Consulted after
         // the int fast path misses, so int-int code never pays cache-lookup
         // overhead.

@@ -351,6 +351,19 @@ impl Value {
     /// delegate here so they cannot drift from [`Value::object_id`].
     #[inline]
     pub fn is_identical_to(&self, other: &Value) -> bool {
+        debug_assert!(
+            !self.is_unset() && !other.is_unset(),
+            "Value::is_identical_to() called on an uninitialised register slot"
+        );
+        // `object_identity` is a pure function of the NaN-box bits (and of the
+        // heap object they point at), so equal bits are always identical.
+        if self.0 == other.0 {
+            return true;
+        }
+        // Two inline ints with different bits map to different `RawValue`s.
+        if top16(self.0) == TAG_INT && top16(other.0) == TAG_INT {
+            return false;
+        }
         self.object_identity() == other.object_identity()
     }
 
