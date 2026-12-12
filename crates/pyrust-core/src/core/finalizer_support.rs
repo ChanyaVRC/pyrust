@@ -22,6 +22,23 @@ crate::gil_local! {
     static PENDING_FINALIZERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
+// Thread-local justification:
+// (a) Why `thread_local!`: Single-word handoff between
+//     `queue_finalizer_for_last_ref` (invoked by `notify_opaque_slot_dropping`
+//     just before `drop_in_place`) and `instance_dropping` (invoked immediately
+//     inside `drop_in_place` on the same OS thread with no GIL release or
+//     Python code in between). Storing the `PyInstance` address here lets
+//     `instance_dropping` skip repeating `class_has_finalizer`,
+//     `finalizers_armed`, and `has_live_weakrefs` when the dying instance has
+//     neither `__del__` nor any weak references.
+// (b) Multi-interpreter / multi-threaded impact: Strictly scoped to the
+//     synchronous drop sequence on the current OS thread; cleared on read via
+//     `Cell::replace(0)` and only populated when `Rc::strong_count == 1` and
+//     `Rc::weak_count == 0`, so no cross-thread or ABA aliasing can occur.
+thread_local! {
+    static LAST_SKIPPED_INSTANCE: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Start offering dying instances to the finalizer queue. Called when a class
 /// gains a `__del__` attribute; stays on until [`disarm_finalizers`].
 pub fn arm_finalizers() {
@@ -106,7 +123,30 @@ pub fn take_pending_finalizers() -> Vec<Value> {
 /// `PyClass::del_slot_cache`. A class that is mutably borrowed right now is
 /// reported as having none: the instance is then freed without finalization
 /// rather than risking a borrow panic inside `Drop`.
+#[inline]
 fn class_has_finalizer(class: &Rc<RefCell<PyClass>>) -> bool {
+    let Some(tls) = crate::gil_tls::peek_active_tls() else {
+        return false;
+    };
+    let Ok(borrowed) = class.try_borrow() else {
+        return false;
+    };
+    let version = borrowed.mutation_version.get();
+    if let Some((cached_version, cached_epoch, has_del)) = borrowed.del_slot_cache.get()
+        && cached_version != u64::MAX
+        && cached_epoch != u64::MAX
+        && version == cached_version
+        && tls.class_mutation_epoch.get() == cached_epoch
+    {
+        return has_del;
+    }
+    drop(borrowed);
+    class_has_finalizer_slow(class, version)
+}
+
+#[cold]
+#[inline(never)]
+fn class_has_finalizer_slow(class: &Rc<RefCell<PyClass>>, version: u64) -> bool {
     fn defines_del(class: &Rc<RefCell<PyClass>>) -> bool {
         let Ok(borrowed) = class.try_borrow() else {
             return false;
@@ -116,16 +156,6 @@ fn class_has_finalizer(class: &Rc<RefCell<PyClass>>) -> bool {
             || borrowed.extra_bases.iter().any(defines_del)
     }
 
-    let Ok(borrowed) = class.try_borrow() else {
-        return false;
-    };
-    let version = borrowed.mutation_version.get();
-    if let Some((cached_version, cached_epoch, has_del)) = borrowed.del_slot_cache.get()
-        && crate::class_cache_stamp_matches(version, cached_version, cached_epoch)
-    {
-        return has_del;
-    }
-    drop(borrowed);
     let has_del = defines_del(class);
     if let Ok(borrowed) = class.try_borrow()
         && let Some((version, epoch)) = crate::class_cache_stamp(version)
@@ -138,6 +168,8 @@ fn class_has_finalizer(class: &Rc<RefCell<PyClass>>) -> bool {
 /// Queue `instance` for its `__del__` call. If the queue is unreachable
 /// (thread teardown) the value is dropped, which frees the instance now that
 /// it is marked finalized.
+#[cold]
+#[inline(never)]
 fn push_pending_finalizer(instance: Value) {
     let _ = LIVE_FINALIZABLE.try_with(|c| c.set(c.get().saturating_sub(1)));
     let _ = PENDING_FINALIZERS.try_with(|q| {
@@ -151,26 +183,71 @@ fn push_pending_finalizer(instance: Value) {
     });
 }
 
-/// Drop hook for the last `Value` (or bound method) referencing an instance:
-/// when its class defines `__del__` and it was not finalized yet, keep the
-/// instance alive in the finalizer queue. Identity and weak references are
-/// preserved, as in CPython, where `__del__` runs before the object is freed.
 #[cold]
 #[inline(never)]
-fn queue_finalizer_for_last_ref(rc: &Rc<RefCell<PyInstance>>) {
-    if !finalizers_armed() || Rc::strong_count(rc) != 1 {
+fn queue_finalizable_instance_slow(rc: &Rc<RefCell<PyInstance>>) {
+    if !finalizers_armed() {
         return;
     }
     {
         let Ok(mut instance) = rc.try_borrow_mut() else {
             return;
         };
-        if instance.attrs.is_finalized() || !class_has_finalizer(&instance.class) {
+        if instance.attrs.is_finalized() {
             return;
         }
         instance.attrs.mark_finalized();
     }
     push_pending_finalizer(Value::py_instance(Rc::clone(rc)));
+}
+
+/// Drop hook for the last `Value` (or bound method) referencing an instance:
+/// when its class defines `__del__` and it was not finalized yet, keep the
+/// instance alive in the finalizer queue. Identity and weak references are
+/// preserved, as in CPython, where `__del__` runs before the object is freed.
+///
+/// Only called from `#[cold] #[inline(never)] notify_opaque_slot_dropping`, so
+/// inlining here never expands `Drop for Value`.
+#[inline]
+fn queue_finalizer_for_last_ref(rc: &Rc<RefCell<PyInstance>>) {
+    if Rc::strong_count(rc) != 1 {
+        return;
+    }
+    {
+        let Ok(instance) = rc.try_borrow() else {
+            return;
+        };
+        if instance.attrs.is_finalized() || !class_has_finalizer(&instance.class) {
+            if Rc::weak_count(rc) == 0 {
+                // No live `Weak<RefCell<PyInstance>>` exists, so this instance
+                // has no registered weakref entries and cannot be resurrected
+                // before `drop_in_place` invokes `instance_dropping`.
+                let addr = &*instance as *const PyInstance as usize;
+                let _ = LAST_SKIPPED_INSTANCE.try_with(|c| c.set(addr));
+            }
+            return;
+        }
+    }
+    queue_finalizable_instance_slow(rc);
+}
+
+#[cold]
+#[inline(never)]
+fn revive_and_queue_finalizer(instance: &mut PyInstance) {
+    // The attrs carry the instance's GC link with them (U14b): the entry
+    // still names this dying allocation until `gc_track` below re-points
+    // it to the revived one. Nothing runs in between.
+    let mut attrs = std::mem::take(&mut instance.attrs);
+    attrs.mark_finalized();
+    let was_tracked = attrs.gc.is_tracked();
+    let revived = Rc::new(RefCell::new(PyInstance {
+        class: Rc::clone(&instance.class),
+        attrs,
+    }));
+    if was_tracked {
+        gc_track(&revived);
+    }
+    push_pending_finalizer(Value::py_instance(revived));
 }
 
 /// Drop hook for an instance whose storage is being destroyed. The last
@@ -180,22 +257,18 @@ fn queue_finalizer_for_last_ref(rc: &Rc<RefCell<PyInstance>>) {
 #[cold]
 #[inline(never)]
 fn instance_dropping(instance: &mut PyInstance) {
-    if finalizers_armed() && !instance.attrs.is_finalized() && class_has_finalizer(&instance.class)
+    let addr = instance as *const PyInstance as usize;
+    if LAST_SKIPPED_INSTANCE
+        .try_with(|c| c.replace(0) == addr)
+        .unwrap_or(false)
     {
-        // The attrs carry the instance's GC link with them (U14b): the entry
-        // still names this dying allocation until `gc_track` below re-points
-        // it to the revived one. Nothing runs in between.
-        let mut attrs = std::mem::take(&mut instance.attrs);
-        attrs.mark_finalized();
-        let was_tracked = attrs.gc.is_tracked();
-        let revived = Rc::new(RefCell::new(PyInstance {
-            class: Rc::clone(&instance.class),
-            attrs,
-        }));
-        if was_tracked {
-            gc_track(&revived);
-        }
-        push_pending_finalizer(Value::py_instance(revived));
+        return;
     }
-    notify_object_dropped(instance as *const PyInstance as usize);
+    if !instance.attrs.is_finalized() && class_has_finalizer(&instance.class) && finalizers_armed()
+    {
+        revive_and_queue_finalizer(instance);
+    }
+    if has_live_weakrefs() {
+        notify_object_dropped(addr);
+    }
 }

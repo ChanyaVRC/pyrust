@@ -397,9 +397,14 @@ impl Interpreter {
         let exception_kinds = classify_exception_class(&class);
         if exception_kinds.exception {
             // Exception classes do not use the construction plan, so one
-            // that defines `__del__` is counted here (issue #3341).
+            // that defines `__del__` is counted here (issue #3341). Skip the
+            // cold check when `del_slot_cache` already proved no `__del__`
+            // exists at the current class epoch (issue #4126).
             if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
-                self.note_possible_finalizable_instance(&class);
+                let needs_check = !crate::interpreter::class_cached_no_finalizer(&class.borrow());
+                if needs_check {
+                    self.note_possible_finalizable_instance(&class);
+                }
             }
             let exception = self.construct_exception_instance(class, args, exception_kinds);
             // The exception instance is tracked (U14d): its allocation may
@@ -471,8 +476,11 @@ impl Interpreter {
         // classes, where attribute resolution must follow the C3 MRO — those
         // fall back to the byte-identical per-attr `lookup_class_attr` walks.
         let plan = resolve_construction_plan_cached(&class);
-        if plan.is_none() {
-            self.note_possible_finalizable_instance(&class);
+        if plan.is_none() && self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
+            let needs_check = !crate::interpreter::class_cached_no_finalizer(&class.borrow());
+            if needs_check {
+                self.note_possible_finalizable_instance(&class);
+            }
         }
         let prim = match &plan {
             Some(p) => p.prim,
