@@ -1,32 +1,134 @@
+/// Append base-10 ASCII digits of `n` to `out` without `core::fmt` overhead
+/// (#4123).  Uses a 20-byte stack buffer (exact width of `i64::MIN`:
+/// `"-9223372036854775808"`) and a 2-digit lookup table matching
+/// `Value::int_string`.
+#[inline]
+fn push_i64_decimal(out: &mut smallvec::SmallVec<[u8; 64]>, n: i64) {
+    const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
+
+    if (0..10).contains(&n) {
+        out.push(b'0' + (n as u8));
+        return;
+    }
+    if (10..100).contains(&n) {
+        let idx = (n as usize) * 2;
+        out.extend_from_slice(&DEC_DIGITS_LUT[idx..idx + 2]);
+        return;
+    }
+
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    while mag >= 100 {
+        let rem = ((mag % 100) as usize) * 2;
+        mag /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if mag >= 10 {
+        let rem = (mag as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (mag as u8);
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+/// Fast path for zero-width `%s` (exact `str`, no precision) and `%d`/`%i`/`%u`
+/// (exact `int`, no `+`/` ` flags): writes straight into `out` without cloning
+/// `arg` or allocating a per-conversion temporary `String`.
+#[inline]
+fn try_fast_printf_arg(
+    out: &mut smallvec::SmallVec<[u8; 64]>,
+    conv: char,
+    arg: &Value,
+    precision: Option<usize>,
+    flag_plus: bool,
+    flag_space: bool,
+) -> bool {
+    match conv {
+        's' if precision.is_none() => {
+            if let Some(s) = arg.as_str() {
+                out.extend_from_slice(s.as_bytes());
+                return true;
+            }
+        }
+        'd' | 'i' | 'u' if !flag_plus && !flag_space => {
+            if let ValueKind::Int(n) = arg.kind() {
+                push_i64_decimal(out, n);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 impl Interpreter {
     /// `str % args` — CPython-compatible printf-style string formatting (#1393).
     ///
     /// Handles positional (`%s`, `%d`, …) and named (`%(key)s`) format codes.
     /// The right-hand side may be a single value (implicitly a one-element
     /// positional tuple), a tuple (positional), or a dict (named lookup).
-    pub(super) fn str_printf_format(&mut self, fmt_val: Value, args: Value) -> Result<Value> {
-        // Borrow the format string directly from the Value to avoid a heap allocation.
-        // fmt_val is held by value for the duration of this function, so the &str is valid.
-        let fmt: &str = match fmt_val.kind() {
-            ValueKind::Str(s) => s,
-            _ => unreachable!("str_printf_format called with non-str left"),
-        };
+    pub(super) fn str_printf_format(&mut self, fmt: &str, args: &Value) -> Result<Value> {
+        let bytes = fmt.as_bytes();
+        let len = bytes.len();
 
-        // CPython mapping mode is triggered by the format string, not by the RHS type.
-        // A dict RHS is only used as a mapping when the format string contains %(key) codes;
-        // if the format has only positional codes, the dict is treated as a single positional arg.
-        let has_named_key = {
-            let b = fmt.as_bytes();
+        // Single-specifier fast paths (`"%d" % i`, `"%s" % s`) on exact
+        // `int` / `str`: bypasses scanning, buffer construction, and refcount
+        // churn completely.  Exact `ValueKind::Int` excludes `bool`, `BigInt`,
+        // `int` subclasses, and tuples; `args.is_str()` excludes `str`
+        // subclasses and tuples.
+        if len == 2 && bytes[0] == b'%' {
+            match bytes[1] {
+                b'd' | b'i' | b'u' => {
+                    if let ValueKind::Int(n) = args.kind() {
+                        return Ok(Value::int_string(n));
+                    }
+                }
+                b's' if args.is_str() => {
+                    return Ok(args.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // CPython mapping mode is triggered by an unescaped `%(key)` specifier
+        // in the format string, not by the RHS type.  Fast-skip the scan when
+        // `fmt` contains no `'('` byte at all, and skip `%%` escapes when it
+        // does so `"%%(not_named)s"` does not falsely enter mapping mode.
+        let has_named_key = if memchr::memchr(b'(', bytes).is_some() {
             let mut found = false;
             let mut j = 0;
-            while j + 1 < b.len() {
-                if b[j] == b'%' && b[j + 1] == b'(' {
-                    found = true;
-                    break;
+            while j + 1 < len {
+                if bytes[j] == b'%' {
+                    if bytes[j + 1] == b'%' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j + 1] == b'(' {
+                        found = true;
+                        break;
+                    }
                 }
                 j += 1;
             }
             found
+        } else {
+            false
         };
         // CPython enters mapping mode when the format has a `%(key)` code and the
         // rhs is a mapping (issue #2089): a `dict`, a `dict` subclass, or any
@@ -34,7 +136,7 @@ impl Interpreter {
         // the fast `d.get` lookup; a subclass / custom mapping routes the lookup
         // through `__getitem__` so `__missing__` and a custom `KeyError` are
         // honoured.
-        let is_mapping = has_named_key && is_percent_format_mapping(&args);
+        let is_mapping = has_named_key && is_percent_format_mapping(args);
         // Unpack `tuple` subclasses (e.g. `collections.namedtuple`) into their
         // backing tuple elements, matching CPython's `PyTuple_Check(args)`.
         let tuple_backing: Option<Value> = if is_mapping {
@@ -44,7 +146,7 @@ impl Interpreter {
                 ValueKind::PyInstance(inst)
                     if find_immutable_primitive_base(&inst.borrow().class) == Some("tuple") =>
                 {
-                    builtin_data_backing(&args)
+                    builtin_data_backing(args)
                 }
                 _ => None,
             }
@@ -57,19 +159,25 @@ impl Interpreter {
         } else if let Some(backing) = tuple_backing.as_ref() {
             match backing.kind() {
                 ValueKind::Tuple(items) => Some(items),
-                _ => Some(std::slice::from_ref(&args)),
+                _ => Some(std::slice::from_ref(args)),
             }
         } else {
             match args.kind() {
                 ValueKind::Tuple(items) => Some(items),
-                _ => Some(std::slice::from_ref(&args)),
+                _ => Some(std::slice::from_ref(args)),
             }
         };
         let mut pos_idx: usize = 0;
 
-        let mut out = String::with_capacity(fmt.len());
-        let bytes = fmt.as_bytes();
-        let len = bytes.len();
+        // Pre-size output with a stack-inline buffer (`<= 64` bytes avoids heap
+        // alloc/free altogether before `Value::string` packs inline or owns the
+        // final result; larger formats allocate once with room for expansions).
+        let extra = match positional {
+            Some(items) => 16usize.saturating_mul(items.len().min(64)),
+            None => 16,
+        };
+        let mut out: smallvec::SmallVec<[u8; 64]> =
+            smallvec::SmallVec::with_capacity(len.saturating_add(extra));
         let mut i = 0;
 
         while i < len {
@@ -83,7 +191,7 @@ impl Interpreter {
                 while i < len && bytes[i] != b'%' {
                     i += 1;
                 }
-                out.push_str(&fmt[start..i]);
+                out.extend_from_slice(&bytes[start..i]);
                 continue;
             }
             i += 1; // consume '%'
@@ -96,7 +204,7 @@ impl Interpreter {
             // `%(k)%` go through the full conversion path, take an argument
             // and then fail as an unsupported format character.
             if bytes[i] == b'%' {
-                out.push('%');
+                out.push(b'%');
                 i += 1;
                 continue;
             }
@@ -199,14 +307,24 @@ impl Interpreter {
             let conv = bytes[i] as char;
             i += 1;
 
-            // Get the argument value.
+            // Get the argument value, running the zero-width `%s`/`%d` fast
+            // path by reference before cloning when possible.
             let arg: Value = if let Some(key) = named_key {
                 if is_mapping {
                     match args.kind() {
                         ValueKind::Dict(d) => {
                             let k = PyKey::Str(intern_string(key));
                             match d.get(&k) {
-                                Some(v) => v.clone(),
+                                Some(v) => {
+                                    if width.is_none()
+                                        && try_fast_printf_arg(
+                                            &mut out, conv, v, precision, flag_plus, flag_space,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    v.clone()
+                                }
                                 None => {
                                     return Err(PyError::key_error(Value::string(key)));
                                 }
@@ -215,37 +333,43 @@ impl Interpreter {
                         // dict subclass / custom mapping: subscript via
                         // `__getitem__` so `__missing__` and a custom `KeyError`
                         // are honoured (issue #2089).
-                        _ => self.eval_index(&args, Value::string(key))?,
+                        _ => {
+                            let v = self.eval_index(args, Value::string(key))?;
+                            if width.is_none()
+                                && try_fast_printf_arg(
+                                    &mut out, conv, &v, precision, flag_plus, flag_space,
+                                )
+                            {
+                                continue;
+                            }
+                            v
+                        }
                     }
                 } else {
                     return Err(pyrust_core::type_err!("format requires a mapping"));
                 }
             } else {
-                str_printf_take_positional(&positional, &mut pos_idx)?
-            };
-
-            // Fast path: when no width padding is requested we don't need the
-            // formatted length, so the two hottest conversions can render
-            // straight into `out`, skipping the per-conversion temporary
-            // `String` (and, for `%s` on a plain str, all allocation).
-            if width.is_none() {
-                match conv {
-                    's' if precision.is_none() => {
-                        if let ValueKind::Str(s) = arg.kind() {
-                            out.push_str(s);
-                            continue;
-                        }
+                let arg_ref = match positional {
+                    Some(items) if pos_idx < items.len() => {
+                        let v = &items[pos_idx];
+                        pos_idx += 1;
+                        v
                     }
-                    'd' | 'i' | 'u' if !flag_plus && !flag_space => {
-                        if let ValueKind::Int(n) = arg.kind() {
-                            use std::fmt::Write as _;
-                            let _ = write!(out, "{n}");
-                            continue;
-                        }
+                    _ => {
+                        return Err(pyrust_core::type_err!(
+                            "not enough arguments for format string"
+                        ));
                     }
-                    _ => {}
+                };
+                if width.is_none()
+                    && try_fast_printf_arg(
+                        &mut out, conv, arg_ref, precision, flag_plus, flag_space,
+                    )
+                {
+                    continue;
                 }
-            }
+                arg_ref.clone()
+            };
 
             // Format the argument according to the conversion code.
             let formatted = self.str_printf_convert(
@@ -261,18 +385,26 @@ impl Interpreter {
 
             // Apply width and alignment.
             let padded = apply_printf_width(formatted, width, flag_minus, flag_zero, conv);
-            out.push_str(&padded);
+            out.extend_from_slice(padded.as_bytes());
         }
 
-        // Unconsumed positional arguments: raise TypeError.
+        // Unconsumed positional arguments: raise TypeError, except when the
+        // RHS is a mapping (matching CPython's `if (argidx < arglen && !dict)`
+        // so `"hello" % {"a": 1}` and `"%%(not_named)s" % {"not_named": 1}`
+        // succeed while `"%%(not_named)s %s" % {"not_named": 1}` formats the
+        // dict as a single positional arg).
         if let Some(pos) = positional
             && pos_idx < pos.len()
+            && !is_percent_format_mapping(args)
         {
             return Err(pyrust_core::type_err!(
                 "not all arguments converted during string formatting"
             ));
         }
 
-        Ok(Value::string(out))
+        // SAFETY: every byte appended to `out` came from a valid UTF-8 `&str`,
+        // ASCII `'%'`, or ASCII decimal digits / `'-'`.
+        let out_str = unsafe { std::str::from_utf8_unchecked(&out) };
+        Ok(Value::string(out_str))
     }
 }
