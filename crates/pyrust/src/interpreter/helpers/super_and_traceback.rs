@@ -565,6 +565,20 @@ fn format_single_exc_line(interp: &mut crate::Interpreter, value: &Value) -> Str
     }
 }
 
+/// Fast inline negative check against `PyClass::del_slot_cache`: returns
+/// `true` only when the cache holds a valid stamp for the current class epoch
+/// proving neither `class` nor any ancestor defines `__del__` (issue #4126).
+#[inline(always)]
+pub(crate) fn class_cached_no_finalizer(class: &PyClass) -> bool {
+    if let Some((cached_version, cached_epoch, has_del)) = class.del_slot_cache.get()
+        && !has_del
+    {
+        let version = class.mutation_version.get();
+        return pyrust_core::class_cache_stamp_matches(version, cached_version, cached_epoch);
+    }
+    false
+}
+
 /// Resolve the `__del__` class slot using `PyClass::del_slot_cache` so the
 /// overwhelming majority of classes without `__del__` skip the MRO hash walk
 /// completely (issue #2987).  When a `__del__` slot *is* present, any slot
@@ -573,15 +587,8 @@ fn format_single_exc_line(interp: &mut crate::Interpreter, value: &Value) -> Str
 /// returned so `invoke_class_method` binds/dispatches it.
 #[inline]
 fn resolve_del_slot(class: &Rc<RefCell<PyClass>>) -> Option<Value> {
-    {
-        let borrowed = class.borrow();
-        let version = borrowed.mutation_version.get();
-        if let Some((cached_version, cached_epoch, has_del)) = borrowed.del_slot_cache.get()
-            && pyrust_core::class_cache_stamp_matches(version, cached_version, cached_epoch)
-            && !has_del
-        {
-            return None;
-        }
+    if class_cached_no_finalizer(&class.borrow()) {
+        return None;
     }
     resolve_del_slot_slow(class)
 }

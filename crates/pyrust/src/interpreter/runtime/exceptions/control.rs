@@ -417,16 +417,23 @@ impl Interpreter {
         class: &Rc<RefCell<PyClass>>,
         kinds: &ExcClassKinds,
     ) -> Option<Value> {
-        if !kinds.has_base_layout_only()
-            || kinds.has_user_new
-            || kinds.has_user_init
-            || class.borrow().metatype.is_some()
-        {
+        if !kinds.has_base_layout_only() || kinds.has_user_new || kinds.has_user_init {
             return None;
         }
         // `default_construct` counts every exception construction for the
-        // finalizer bookkeeping once a finalizer is armed (issue #3341).
-        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0 {
+        // finalizer bookkeeping once a finalizer is armed (issue #3341). Share
+        // the `class` borrow with the metatype check and skip the cold call
+        // when `del_slot_cache` already proved no `__del__` exists at the
+        // current class epoch (issue #4126).
+        let needs_finalizer_check = {
+            let borrowed = class.borrow();
+            if borrowed.metatype.is_some() {
+                return None;
+            }
+            self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0
+                && !crate::interpreter::class_cached_no_finalizer(&borrowed)
+        };
+        if needs_finalizer_check {
             self.note_possible_finalizable_instance(class);
         }
         let (exception, pending) =
