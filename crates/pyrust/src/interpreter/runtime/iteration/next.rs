@@ -79,12 +79,37 @@ impl Interpreter {
     /// iterator.  The captured-traceback-frame bookkeeping is scoped to each
     /// step alone, as in `swallow_stop_iteration`, so `each` runs with the
     /// outer frames it would have seen from the generic loop.
+    ///
+    /// A native-class iterator whose native state publishes a
+    /// [`pyrust_core::BuiltinTypeOps::loop_step`] hook (`iter(array)`, #4114)
+    /// is stepped in place through the same class-stamp guard as its `for`
+    /// loop lane; should the hook stop standing in for `__next__` mid-way
+    /// (a class mutation made by `each`), the rest is drained generically.
     pub(crate) fn for_each_native_step(
         &mut self,
         iter: &Value,
         mut each: impl FnMut(&mut Self, Value) -> Result<()>,
     ) -> Result<bool> {
         use std::any::TypeId;
+        if let ValueKind::PyInstance(instance) = iter.kind() {
+            let Some(mut cursor) = classify_native_step(instance) else {
+                return Ok(false);
+            };
+            loop {
+                match advance_native_step(&mut cursor) {
+                    pyrust_core::NativeLoopStep::Item(item) => each(self, item)?,
+                    pyrust_core::NativeLoopStep::Exhausted => return Ok(true),
+                    pyrust_core::NativeLoopStep::Error(error) => return Err(error),
+                    pyrust_core::NativeLoopStep::Fallback => {
+                        // Nothing was consumed by the refused step.
+                        while let Some(item) = self.try_call_next(iter)? {
+                            each(self, item)?;
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         let ValueKind::Generator(state_rc) = iter.kind() else {
             return Ok(false);
         };

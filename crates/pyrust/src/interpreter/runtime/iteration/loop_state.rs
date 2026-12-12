@@ -130,6 +130,28 @@ pub(crate) struct DictViewGuardedState {
     pub(crate) ordered_watch: Option<OrderedIterationWatch>,
 }
 
+/// Boxed payload for [`IterState::NativeStep`] (#4114), so the class stamp
+/// and the step hook do not inflate `IterState` / `ItersBuf`.
+///
+/// The cursor itself stays in the iterator's native state (#3675): this only
+/// caches the hook and the proof that it may stand in for `__next__`.
+#[derive(Clone)]
+pub(crate) struct NativeStepCursor {
+    /// The iterator object the loop retains: its GC edge, and the receiver
+    /// the generic protocol resumes with if the native step bows out.
+    pub(crate) iterator: Rc<RefCell<PyInstance>>,
+    /// The iterator's typed native-state cell the step advances in place.
+    pub(crate) state: pyrust_core::BuiltinState,
+    /// The provider table carrying `state`, whose `loop_step` is `step`.
+    pub(crate) ops: &'static dyn pyrust_core::BuiltinTypeOps,
+    pub(crate) step: pyrust_core::NativeLoopStepFn,
+    /// The class verified to resolve `__next__` to the step's native method.
+    /// Weak, so its address cannot be reused by another class while held.
+    pub(crate) class: std::rc::Weak<RefCell<PyClass>>,
+    pub(crate) class_version: u64,
+    pub(crate) epoch: u64,
+}
+
 /// Canonical state consumed by the VM's `ForIter` instruction.
 #[derive(Clone)]
 pub(crate) enum IterState {
@@ -173,6 +195,12 @@ pub(crate) enum IterState {
     },
     /// Iterator object produced by the generic Python iteration protocol.
     UserDefined(Value),
+    /// A native-class iterator (`iter(array)`) whose native state publishes
+    /// a [`pyrust_core::BuiltinTypeOps::loop_step`] hook, stepped directly
+    /// while its class still resolves `__next__` to that native method
+    /// (#4114). Demoted to `UserDefined` the moment the hook cannot stand in
+    /// for `__next__`.
+    NativeStep(Box<NativeStepCursor>),
     /// Shared unguarded [`NativeIterFrame`] cell (`iter(list)`, `iter(tuple)`,
     /// `reversed(list)`, `reversed(tuple)`, `iter(str)`, `iter(bytes)`,
     /// `iter(bytearray)`, etc.). The cursor position stays inside the Python
@@ -200,6 +228,12 @@ pub(crate) enum IterState {
     DictViewGuarded(Box<DictViewGuardedState>),
 }
 
+// `IterState::NativeStep` keeps its payload boxed (#4114): the slot stays the
+// 32 B that `Materialized(Vec<Value>, usize)` alone already needs, with the
+// `Option` niche intact, so frames and generator drive cycles do not grow.
+const _: () = assert!(std::mem::size_of::<IterState>() <= 32);
+const _: () = assert!(std::mem::size_of::<Option<IterState>>() <= 32);
+
 impl IterState {
     /// Report every strong GC edge owned by this loop iterator slot.
     pub(crate) fn gc_traverse(
@@ -220,6 +254,17 @@ impl IterState {
             | IterState::StrCodepointIndexed { value, .. }
             | IterState::UserDefined(value) => {
                 visitor.value(value);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::NativeStep(cursor) => {
+                visitor.instance(&cursor.iterator);
+                // The cached state handle is a second strong count on a cell
+                // the iterator already owns: exact refcount walks need it,
+                // Python introspection sees just the iterator, as for
+                // `UserDefined`.
+                if visitor.include_internal_caches() {
+                    visitor.builtin_state(cursor.ops, &cursor.state);
+                }
                 pyrust_core::GcTraverse::Complete
             }
             IterState::NativeElementFrame(cell) | IterState::RangeCell(cell) => {
@@ -673,8 +718,111 @@ fn classify_generator_loop_cursor(source: Value) -> IterState {
                 return IterState::ZipPair(cursor);
             }
         }
+    } else if let ValueKind::PyInstance(instance) = source.kind()
+        && let Some(cursor) = classify_native_step(instance)
+    {
+        return IterState::NativeStep(cursor);
     }
     IterState::UserDefined(source)
+}
+
+/// Classify a native-class iterator instance whose typed native state
+/// publishes a [`pyrust_core::BuiltinTypeOps::loop_step`] hook (#4114).
+///
+/// Admitted only while its class resolves `__next__` to exactly the native
+/// method the hook reproduces; the class stamp proving that is re-checked on
+/// every step (see [`advance_native_step`]).
+fn classify_native_step(instance: &Rc<RefCell<PyInstance>>) -> Option<Box<NativeStepCursor>> {
+    let (class, ops, state, step) = {
+        let inst = instance.try_borrow().ok()?;
+        let ValueKind::BuiltinObject { ops, state } = inst.attrs.native_state()?.kind() else {
+            return None;
+        };
+        let step = ops.loop_step()?;
+        (Rc::clone(&inst.class), ops, Rc::clone(state), step)
+    };
+    let (class_version, epoch) = native_step_class_stamp(&class, ops)?;
+    Some(Box::new(NativeStepCursor {
+        iterator: Rc::clone(instance),
+        state,
+        ops,
+        step,
+        class: Rc::downgrade(&class),
+        class_version,
+        epoch,
+    }))
+}
+
+/// The `(class version, epoch)` stamp under which `class` resolves
+/// `__next__` to the native method `ops`' loop step reproduces, or `None`
+/// when it resolves anything else (a replaced or deleted `__next__`).
+///
+/// The method must also pass the direct-dispatch guards of
+/// [`resolve_direct_native_next`], i.e. the generic protocol would call it
+/// with just the receiver and nothing else in between.
+fn native_step_class_stamp(
+    class: &Rc<RefCell<PyClass>>,
+    ops: &dyn pyrust_core::BuiltinTypeOps,
+) -> Option<(u64, u64)> {
+    let expected = ops.loop_step_next_name()?;
+    let class_version = class.try_borrow().ok()?.mutation_version.get();
+    let next = lookup_class_attr(class, "__next__")?;
+    let ValueKind::BuiltinFunction(name) = next.kind() else {
+        return None;
+    };
+    if name != expected || resolve_direct_native_next(&next).is_none() {
+        return None;
+    }
+    pyrust_core::class_cache_stamp(class_version)
+}
+
+/// One `for`-loop step of an [`IterState::NativeStep`] iterator (#4114).
+///
+/// Runs the provider's step only while the iterator's class is the one whose
+/// `__next__` was verified and neither it nor any class changed since; a
+/// stale stamp re-resolves `__next__` out of line. `Fallback` tells the loop
+/// to demote the state to the generic protocol; nothing was consumed.
+#[inline]
+pub(crate) fn advance_native_step(cursor: &mut NativeStepCursor) -> pyrust_core::NativeLoopStep {
+    if !native_step_stamp_holds(cursor) && !revalidate_native_step(cursor) {
+        return pyrust_core::NativeLoopStep::Fallback;
+    }
+    (cursor.step)(&cursor.state)
+}
+
+#[inline(always)]
+fn native_step_stamp_holds(cursor: &NativeStepCursor) -> bool {
+    let Ok(inst) = cursor.iterator.try_borrow() else {
+        return false;
+    };
+    let class = &inst.class;
+    std::ptr::eq(Rc::as_ptr(class), cursor.class.as_ptr())
+        && class.try_borrow().is_ok_and(|class| {
+            pyrust_core::class_cache_stamp_matches(
+                class.mutation_version.get(),
+                cursor.class_version,
+                cursor.epoch,
+            )
+        })
+}
+
+/// Re-prove a stale [`NativeStepCursor`] stamp (any class mutation bumps the
+/// global epoch, and `__class__` may have been reassigned): refresh it when
+/// the iterator's class still resolves `__next__` to the step's method.
+#[cold]
+#[inline(never)]
+fn revalidate_native_step(cursor: &mut NativeStepCursor) -> bool {
+    let class = match cursor.iterator.try_borrow() {
+        Ok(inst) => Rc::clone(&inst.class),
+        Err(_) => return false,
+    };
+    let Some((class_version, epoch)) = native_step_class_stamp(&class, cursor.ops) else {
+        return false;
+    };
+    cursor.class = Rc::downgrade(&class);
+    cursor.class_version = class_version;
+    cursor.epoch = epoch;
+    true
 }
 
 /// Classify the inner source of `enumerate(...)` for the loop's inline pair
@@ -823,5 +971,155 @@ mod loop_cursor_classification_tests {
             classify_generator_loop_cursor(rev_dict_iter),
             IterState::UserDefined(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod native_step_tests {
+    use pyrust_core::{NativeLoopStep, PyDict, PyKey, Value};
+
+    use super::{IterState, NativeStepCursor, advance_native_step};
+    use crate::interpreter::Interpreter;
+
+    fn run(interp: &mut Interpreter, globals: &Value, source: &str) {
+        interp
+            .exec_source(source, Some(globals.clone()), None)
+            .unwrap_or_else(|e| panic!("Python setup failed: {e:?}\n{source}"));
+    }
+
+    fn global(globals: &Value, name: &str) -> Value {
+        globals
+            .dict_with(|d| d.get(&PyKey::str_from(name)).cloned())
+            .flatten()
+            .unwrap_or_else(|| panic!("{name} in globals"))
+    }
+
+    fn native_cursor(interp: &mut Interpreter, iterator: Value) -> Box<NativeStepCursor> {
+        match interp.make_loop_iter_state(iterator).expect("loop state") {
+            IterState::NativeStep(cursor) => cursor,
+            _ => panic!("array iterator must take the native step lane"),
+        }
+    }
+
+    fn step_int(cursor: &mut NativeStepCursor) -> Option<i64> {
+        match advance_native_step(cursor) {
+            NativeLoopStep::Item(value) => Some(value.as_int().expect("int item")),
+            NativeLoopStep::Exhausted => None,
+            NativeLoopStep::Error(error) => panic!("unexpected error {error:?}"),
+            NativeLoopStep::Fallback => panic!("unexpected fallback"),
+        }
+    }
+
+    #[test]
+    fn array_loops_step_the_cursor_inside_the_iterator() {
+        let mut interp = Interpreter::default();
+        let globals = Value::dict(PyDict::default());
+        run(
+            &mut interp,
+            &globals,
+            "import array\na = array.array('i', [1, 2, 3])\nit = iter(a)\n",
+        );
+        // `for x in a` and `for x in iter(a)` both classify to the lane.
+        let array = global(&globals, "a");
+        assert!(matches!(
+            interp.make_loop_iter_state(array).expect("loop state"),
+            IterState::NativeStep(_)
+        ));
+        let mut cursor = native_cursor(&mut interp, global(&globals, "it"));
+        assert_eq!(step_int(&mut cursor), Some(1));
+        // The position is the iterator's own (#3675).
+        run(&mut interp, &globals, "assert next(it) == 2\n");
+        assert_eq!(step_int(&mut cursor), Some(3));
+        run(&mut interp, &globals, "a.append(4)\n");
+        assert_eq!(step_int(&mut cursor), Some(4));
+        assert_eq!(step_int(&mut cursor), None);
+        // Exhaustion released the array for good.
+        run(
+            &mut interp,
+            &globals,
+            "a.append(5)\nassert list(it) == []\nassert it.__reduce__()[1] == ((),)\n",
+        );
+        assert_eq!(step_int(&mut cursor), None);
+    }
+
+    #[test]
+    fn unrelated_class_mutation_revalidates_the_stamp() {
+        let mut interp = Interpreter::default();
+        let globals = Value::dict(PyDict::default());
+        run(
+            &mut interp,
+            &globals,
+            "import array\nclass C:\n    pass\nit = iter(array.array('b', [7, 8]))\n",
+        );
+        let mut cursor = native_cursor(&mut interp, global(&globals, "it"));
+        let epoch = cursor.epoch;
+        run(&mut interp, &globals, "C.x = 1\n");
+        assert_eq!(step_int(&mut cursor), Some(7));
+        assert_ne!(cursor.epoch, epoch, "the stale stamp was refreshed");
+        assert_eq!(step_int(&mut cursor), Some(8));
+    }
+
+    #[test]
+    fn consumer_drivers_defer_to_a_replaced_next() {
+        // `sum()` (for_each_native_step) and `list()` (collect_iterator) run
+        // the same guarded step: a `__next__` replaced from `__add__` mid-sum
+        // takes over from the very next element, as the per-element generic
+        // protocol did. CPython rejects the store, so this is pyrust-only.
+        let mut interp = Interpreter::default();
+        let globals = Value::dict(PyDict::default());
+        run(
+            &mut interp,
+            &globals,
+            concat!(
+                "import array\n",
+                "a = array.array('i', [1, 2, 3, 4])\n",
+                "T = type(iter(a))\n",
+                "native = T.__next__\n",
+                "class Acc:\n",
+                "    def __init__(self):\n",
+                "        self.seen = []\n",
+                "    def __add__(self, x):\n",
+                "        self.seen.append(x)\n",
+                "        if x == 1:\n",
+                "            T.__next__ = lambda self: native(self) * 10\n",
+                "        return self\n",
+                "try:\n",
+                "    acc = sum(iter(a), Acc())\n",
+                "    assert acc.seen == [1, 20, 30, 40], acc.seen\n",
+                "    assert list(iter(a)) == [10, 20, 30, 40]\n",
+                "    assert tuple(iter(a)) == (10, 20, 30, 40)\n",
+                "finally:\n",
+                "    T.__next__ = native\n",
+                "assert sum(iter(a)) == 10 and list(iter(a)) == [1, 2, 3, 4]\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn replaced_next_bows_out_without_consuming() {
+        let mut interp = Interpreter::default();
+        let globals = Value::dict(PyDict::default());
+        run(
+            &mut interp,
+            &globals,
+            "import array\nit = iter(array.array('i', [1, 2, 3]))\nT = type(it)\nnative = T.__next__\n",
+        );
+        let mut cursor = native_cursor(&mut interp, global(&globals, "it"));
+        assert_eq!(step_int(&mut cursor), Some(1));
+        // pyrust's hidden class accepts the store CPython rejects; the lane
+        // must then defer to whatever `__next__` now resolves to.
+        run(&mut interp, &globals, "T.__next__ = lambda self: 42\n");
+        assert!(matches!(
+            advance_native_step(&mut cursor),
+            NativeLoopStep::Fallback
+        ));
+        run(
+            &mut interp,
+            &globals,
+            "assert next(it) == 42\nT.__next__ = native\nassert next(it) == 2\n",
+        );
+        // Restoring the native method re-admits the lane on revalidation.
+        assert_eq!(step_int(&mut cursor), Some(3));
+        assert_eq!(step_int(&mut cursor), None);
     }
 }

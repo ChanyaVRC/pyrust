@@ -102,6 +102,38 @@ pub(super) fn advance_loop_fast_state(
     }
 }
 
+/// One step of an [`IterState::NativeStep`] slot (#4114): the provider's step
+/// is the iterator's native `__next__`, and its cursor advances inside the
+/// iterator object itself (#3675).
+///
+/// Kept out of line so the indirect step call and the demotion do not shape
+/// [`advance_loop_fast_state_slow`]'s frame for every other cursor kind.
+#[inline(never)]
+fn advance_native_step_state(
+    state: &mut IterState,
+    regs: &mut RegSlice,
+    dst: crate::bytecode::Reg,
+) -> LoopFastOutcome {
+    let IterState::NativeStep(cursor) = state else {
+        unreachable!("advance_native_step_state is only reached for IterState::NativeStep");
+    };
+    match crate::interpreter::iteration::advance_native_step(cursor) {
+        pyrust_core::NativeLoopStep::Item(value) => {
+            regs[dst as usize] = value;
+            LoopFastOutcome::Advanced
+        }
+        pyrust_core::NativeLoopStep::Exhausted => LoopFastOutcome::Exhausted,
+        pyrust_core::NativeLoopStep::Error(error) => LoopFastOutcome::Error(error),
+        pyrust_core::NativeLoopStep::Fallback => {
+            // Nothing was consumed: hand the iterator to the generic protocol
+            // for this and every later step.
+            let iterator = Value::py_instance(Rc::clone(&cursor.iterator));
+            *state = IterState::UserDefined(iterator);
+            LoopFastOutcome::UserDefined
+        }
+    }
+}
+
 /// Out-of-line iterator advancement for non-range/non-list/slow `IterState`
 /// variants (strings, bytes, bytearray, guarded collections, dict/set views &
 /// live snapshots, materialized iterables, enumerate, big ranges). Marked
@@ -175,6 +207,7 @@ fn advance_loop_fast_state_slow(
                 LoopFastOutcome::Exhausted
             }
         }
+        IterState::NativeStep(_) => advance_native_step_state(state, regs, dst),
         IterState::StrCodepointIndexed { value, byte_pos } => {
             let Some(text) = value.as_str() else {
                 return LoopFastOutcome::Exhausted;

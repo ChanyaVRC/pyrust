@@ -11,6 +11,31 @@
 
 pub type BuiltinState = Rc<RefCell<Box<dyn Any>>>;
 
+/// Outcome of one native `for`-loop step published through
+/// [`BuiltinTypeOps::loop_step`] (#4114).
+///
+/// A step function reproduces exactly one call of the iterator's native
+/// `__next__`, advancing the cursor kept inside the iterator's own state so
+/// aliased `next()`, `__reduce__` and a later loop over the same iterator
+/// observe it (#3675).
+pub enum NativeLoopStep {
+    /// The next element; the iterator's cursor has advanced in place.
+    Item(Value),
+    /// The iterator is exhausted and has latched that state, exactly as its
+    /// `__next__` raising `StopIteration` would.
+    Exhausted,
+    /// The step raised this (non-`StopIteration`) error, exactly as its
+    /// `__next__` would.
+    Error(PyError),
+    /// The step cannot run without risking a behavior difference (its state
+    /// is borrowed, or the payload is not the expected one) and consumed
+    /// nothing: the caller must take the generic `__next__` protocol instead.
+    Fallback,
+}
+
+/// A native iterator's loop-step function; see [`BuiltinTypeOps::loop_step`].
+pub type NativeLoopStepFn = fn(&BuiltinState) -> NativeLoopStep;
+
 pub trait BuiltinTypeOps: Any {
     fn type_name(&self) -> &'static str;
 
@@ -317,6 +342,26 @@ pub trait BuiltinTypeOps: Any {
     /// counts and `DEBUG_SAVEALL` / `gc.garbage`.
     fn is_internal_gc_helper(&self) -> bool {
         self.is_internal_storage()
+    }
+
+    /// Native `for`-loop step for an iterator whose native state this table
+    /// carries (#4114).
+    ///
+    /// A provider that returns `Some` promises that calling the function on
+    /// the carried state is observably identical to one call of the native
+    /// `__next__` named by [`BuiltinTypeOps::loop_step_next_name`]. The VM
+    /// only uses it while the iterator's class still resolves `__next__` to
+    /// exactly that callable, so a replaced `__next__` keeps the generic
+    /// protocol. Most tables keep the default `None`.
+    fn loop_step(&self) -> Option<NativeLoopStepFn> {
+        None
+    }
+
+    /// Registry name of the native `__next__` method descriptor whose
+    /// behavior [`BuiltinTypeOps::loop_step`] reproduces. Required together
+    /// with `loop_step`: without it the VM never enters the native step.
+    fn loop_step_next_name(&self) -> Option<&'static str> {
+        None
     }
 }
 

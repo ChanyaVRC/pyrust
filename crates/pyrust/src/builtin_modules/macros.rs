@@ -211,7 +211,9 @@ pub(crate) mod native_state {
     use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, builtin_ops_is};
     use std::any::TypeId;
 
-    const NATIVE_STATE_TYPE_NAME: &str = "_native_state";
+    /// Registry/type name every native-state carrier table presents, including
+    /// provider-owned tables installed with [`set_native_state_with_ops`].
+    pub(crate) const NATIVE_STATE_TYPE_NAME: &str = "_native_state";
 
     /// GC traversal and clearing protocol for typed native state attached to a
     /// `PyInstance` via [`set_native_state_traced`].
@@ -291,13 +293,34 @@ pub(crate) mod native_state {
     }
 
     /// Return `true` when `ops` may hold a `T` payload: the untyped
-    /// [`NativeStateOps`] table or the [`TracedNativeStateOps<T>`] table.
-    /// Reads the ops table's `TypeId` (a vtable call) once for both tests.
+    /// [`NativeStateOps`] table, the [`TracedNativeStateOps<T>`] table, or a
+    /// provider-owned carrier (see [`set_native_state_with_ops`]) whose
+    /// `state` holds a `T`. Reads the ops table's `TypeId` (a vtable call)
+    /// once for the two generic tables.
     #[inline]
-    fn matches_native_state_ops<T: 'static>(ops: &dyn BuiltinTypeOps) -> bool {
+    fn matches_native_state_ops<T: 'static>(
+        ops: &dyn BuiltinTypeOps,
+        state: &BuiltinState,
+    ) -> bool {
         let ops_id = ops.type_id();
         ops_id == TypeId::of::<NativeStateOps>()
             || ops_id == TypeId::of::<TracedNativeStateOps<T>>()
+            || is_provider_native_state_of::<T>(ops, state)
+    }
+
+    /// Whether `ops` is a provider-owned native-state carrier holding a `T`.
+    ///
+    /// Such a table has no `TypeId` tied to `T`, so the payload type decides,
+    /// which keeps every generic table's mismatch diagnostics unchanged: a
+    /// [`TracedNativeStateOps<U>`] payload is never a `T`. Off the generic
+    /// tables' path, so it stays out of line.
+    #[cold]
+    #[inline(never)]
+    fn is_provider_native_state_of<T: 'static>(
+        ops: &dyn BuiltinTypeOps,
+        state: &BuiltinState,
+    ) -> bool {
+        ops.type_name() == NATIVE_STATE_TYPE_NAME && state.try_borrow().is_ok_and(|b| b.is::<T>())
     }
 
     /// Store `payload` as the instance's typed native state, dropping any
@@ -332,7 +355,7 @@ pub(crate) mod native_state {
                 format!("'{type_name}' object has invalid internal state"),
             ));
         };
-        if !matches_native_state_ops::<T>(ops) {
+        if !matches_native_state_ops::<T>(ops, state) {
             if is_any_native_state_ops(ops) {
                 return Err(PyError::named(
                     "TypeError",
@@ -388,6 +411,38 @@ pub(crate) mod native_state {
         Ok(())
     }
 
+    /// Attach (or replace) typed Rust state `T` on a `PyInstance` under a
+    /// provider-owned operations table (#4114), e.g. one publishing a
+    /// [`BuiltinTypeOps::loop_step`] hook or its own GC traversal.
+    ///
+    /// `ops` must present the carrier name ([`NATIVE_STATE_TYPE_NAME`]) so the
+    /// payload stays an internal native-state carrier everywhere the generic
+    /// tables are recognized (`gc.get_referents`, collection counts, copy),
+    /// and `with_native_state*::<T>` keep finding it by its payload type.
+    pub(crate) fn set_native_state_with_ops<T: 'static>(
+        self_val: &Value,
+        ops: &'static dyn BuiltinTypeOps,
+        state: T,
+    ) -> Result<()> {
+        debug_assert_eq!(
+            ops.type_name(),
+            NATIVE_STATE_TYPE_NAME,
+            "provider native-state tables must present the carrier name"
+        );
+        let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "expected an instance object, got '{}'",
+                    value_type_name_str(self_val)
+                ),
+            ));
+        };
+        let payload = Value::builtin_object(ops, Box::new(state));
+        install_state_payload(inst_rc, payload);
+        Ok(())
+    }
+
     /// Return `true` iff `self_val` is a `PyInstance` holding state of type `T`.
     #[allow(dead_code)]
     pub(crate) fn has_native_state<T: 'static>(self_val: &Value) -> bool {
@@ -401,7 +456,7 @@ pub(crate) mod native_state {
         let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
             return false;
         };
-        if !matches_native_state_ops::<T>(ops) {
+        if !matches_native_state_ops::<T>(ops, state) {
             return false;
         }
         state.try_borrow().is_ok_and(|b| b.is::<T>())
@@ -424,7 +479,7 @@ pub(crate) mod native_state {
             let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                 return None;
             };
-            if !matches_native_state_ops::<T>(ops) {
+            if !matches_native_state_ops::<T>(ops, state) {
                 return None;
             }
             Rc::clone(state)
@@ -511,7 +566,7 @@ pub(crate) mod native_state {
                 format!("'{type_name}' object has invalid internal state"),
             ));
         };
-        if !matches_native_state_ops::<T>(ops) {
+        if !matches_native_state_ops::<T>(ops, state) {
             if is_any_native_state_ops(ops) {
                 return Err(PyError::named(
                     "TypeError",
