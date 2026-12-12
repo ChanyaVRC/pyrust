@@ -31,7 +31,8 @@ use pyrust_derive::pyrust_module;
 
 use crate::ast::BinaryOp;
 use crate::builtin_modules::macros::native_state::{
-    set_native_state, with_native_state, with_native_state_mut,
+    NATIVE_STATE_TYPE_NAME, NativeGcTraverse, set_native_state_traced, set_native_state_with_ops,
+    with_native_state, with_native_state_mut,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::{
@@ -369,6 +370,16 @@ struct ArrayInner {
 /// Native-state payload attached to every `array` instance.
 struct ArrayState(Rc<ArrayInner>);
 
+/// `array_tp_traverse` visits only the type: the item bytes hold no Python
+/// references. Reporting that completely (instead of the untraced payload's
+/// conservative "opaque") lets the collector reclaim cycles through an array
+/// subclass instance, as CPython does (#4114).
+impl NativeGcTraverse for ArrayState {
+    fn gc_traverse(&self, _v: &mut pyrust_core::GcVisitor<'_>) -> pyrust_core::GcTraverse {
+        pyrust_core::GcTraverse::Complete
+    }
+}
+
 impl ArrayInner {
     /// `newarrayobject(type, len, descr)` filled with `bytes`.
     fn new(tc: TypeCode, bytes: Vec<u8>) -> Rc<Self> {
@@ -504,13 +515,25 @@ fn base_array_class(value: &Value) -> Result<Rc<RefCell<PyClass>>> {
         .ok_or_else(|| PyError::runtime("array: receiver has no array base".into()))
 }
 
+/// A fresh instance of `class`, tracked by the cycle collector.
+///
+/// `array` and `arrayiterator` are GC types (`Py_TPFLAGS_HAVE_GC`, created
+/// with `PyObject_GC_New`): a cycle through one of them alone, such as
+/// `a.me = a` on a subclass instance or `a.it = iter(a)`, must still be
+/// collected (#4114).
+fn new_tracked_instance(class: Rc<RefCell<PyClass>>) -> Value {
+    let instance = Rc::new(RefCell::new(PyInstance {
+        class,
+        attrs: InstanceAttrs::new(),
+    }));
+    pyrust_core::gc_track(&instance);
+    Value::py_instance(instance)
+}
+
 /// A fresh instance of `class` holding `inner`.
 fn new_instance(class: &Rc<RefCell<PyClass>>, inner: Rc<ArrayInner>) -> Result<Value> {
-    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: Rc::clone(class),
-        attrs: InstanceAttrs::new(),
-    })));
-    set_native_state(&instance, ArrayState(inner))?;
+    let instance = new_tracked_instance(Rc::clone(class));
+    set_native_state_traced(&instance, ArrayState(inner))?;
     Ok(instance)
 }
 
@@ -2168,6 +2191,147 @@ struct ArrayIterState {
     index: usize,
 }
 
+/// Native-state carrier of every `arrayiterator` (#4114).
+///
+/// Presents the generic carrier name, so the payload stays an internal
+/// native-state helper exactly like a generic `set_native_state` payload,
+/// and adds what the generic table cannot: `arrayiter_traverse`'s edge to the
+/// array, and the VM's native `for`-loop step.
+struct ArrayIterOps;
+
+static ARRAY_ITER_OPS: ArrayIterOps = ArrayIterOps;
+
+impl pyrust_core::BuiltinTypeOps for ArrayIterOps {
+    fn type_name(&self) -> &'static str {
+        NATIVE_STATE_TYPE_NAME
+    }
+
+    fn repr(&self, _state: &pyrust_core::BuiltinState) -> String {
+        "<native state>".to_string()
+    }
+
+    fn truthy(&self, _state: &pyrust_core::BuiltinState) -> bool {
+        true
+    }
+
+    /// `arrayiter_traverse`: the array the iterator still holds (the
+    /// iterator's type is reported by the owning instance).
+    fn gc_traverse(
+        &self,
+        state: &pyrust_core::BuiltinState,
+        visitor: &mut pyrust_core::GcVisitor<'_>,
+    ) -> pyrust_core::GcTraverse {
+        let Ok(borrow) = state.try_borrow() else {
+            return pyrust_core::GcTraverse::Opaque;
+        };
+        let Some(iterator) = borrow.downcast_ref::<ArrayIterState>() else {
+            return pyrust_core::GcTraverse::Opaque;
+        };
+        if let Some((array, _)) = &iterator.source {
+            visitor.value(array);
+        }
+        pyrust_core::GcTraverse::Complete
+    }
+
+    fn is_internal_gc_helper(&self) -> bool {
+        true
+    }
+
+    fn loop_step(&self) -> Option<pyrust_core::NativeLoopStepFn> {
+        Some(array_iter_loop_step)
+    }
+
+    fn loop_step_next_name(&self) -> Option<&'static str> {
+        Some(__pyfn_arrayiterator____next___NAME)
+    }
+}
+
+#[cfg(test)]
+mod loop_step_tests {
+    use pyrust_core::BuiltinTypeOps;
+
+    use super::{ARRAY_ITER_OPS, Interpreter, ValueKind, iterator_class};
+
+    #[test]
+    fn loop_step_names_the_wired_arrayiterator_next() {
+        // The VM enters the native lane only while the class's `__next__` is
+        // the callable the hook names, so the two must stay in step.
+        let mut interp = Interpreter::default();
+        let class = iterator_class(&mut interp).expect("arrayiterator class");
+        let next = crate::interpreter::lookup_class_attr(&class, "__next__")
+            .expect("arrayiterator.__next__");
+        let ValueKind::BuiltinFunction(name) = next.kind() else {
+            panic!("arrayiterator.__next__ must be a native method");
+        };
+        assert_eq!(Some(name), ARRAY_ITER_OPS.loop_step_next_name());
+        assert!(ARRAY_ITER_OPS.loop_step().is_some());
+    }
+}
+
+/// One `arrayiter_next` call for a `for` loop (#4114): the exact body of
+/// `arrayiterator.__next__` below, minus the receiver/argument checks the
+/// loop never needs.
+///
+/// The cursor stays in the iterator's own state (#3675) and the array's live
+/// length is re-read every step, so a mid-loop `append` is yielded and a
+/// shrink past the cursor ends the loop; exhaustion drops the array for good.
+/// Anything that would need the generic path (a borrowed state or buffer, a
+/// foreign payload, or an item whose conversion raises, so the error keeps
+/// `__next__`'s exact propagation) consumes nothing and reports `Fallback`.
+fn array_iter_loop_step(state: &pyrust_core::BuiltinState) -> pyrust_core::NativeLoopStep {
+    use pyrust_core::NativeLoopStep;
+    let Ok(mut borrow) = state.try_borrow_mut() else {
+        return NativeLoopStep::Fallback;
+    };
+    let Some(iterator) = borrow.downcast_mut::<ArrayIterState>() else {
+        return NativeLoopStep::Fallback;
+    };
+    let Some((_, inner)) = &iterator.source else {
+        return NativeLoopStep::Exhausted;
+    };
+    let index = iterator.index;
+    let size = inner.itemsize();
+    let item = {
+        let Ok(data) = inner.data.try_borrow() else {
+            return NativeLoopStep::Fallback;
+        };
+        // `index < data.len() / size` without the division: the cursor never
+        // passes the length it was last clamped to, so this cannot overflow.
+        let start = index * size;
+        data.get(start..start + size)
+            .map(|slot| decode_item(inner.tc, slot))
+    };
+    match item {
+        Some(Ok(value)) => {
+            iterator.index = index + 1;
+            NativeLoopStep::Item(value)
+        }
+        Some(Err(_)) => NativeLoopStep::Fallback,
+        None => {
+            // Drop the array only after the state borrow is released.
+            let released = iterator.source.take();
+            drop(borrow);
+            drop(released);
+            NativeLoopStep::Exhausted
+        }
+    }
+}
+
+/// The native-state cell of an `arrayiterator`, recognized by its
+/// [`ArrayIterOps`] carrier with a single table-type check, so the
+/// per-element `__next__` call never takes the generic accessors' cold
+/// provider-table probe.
+fn array_iter_state_handle(value: &Value) -> Option<pyrust_core::BuiltinState> {
+    let ValueKind::PyInstance(instance) = value.kind() else {
+        return None;
+    };
+    let inst = instance.try_borrow().ok()?;
+    let ValueKind::BuiltinObject { ops, state } = inst.attrs.native_state()?.kind() else {
+        return None;
+    };
+    pyrust_core::builtin_ops_is::<ArrayIterOps>(ops).then(|| Rc::clone(state))
+}
+
 #[derive(Default)]
 struct ArrayRegistry {
     /// `array.arrayiterator`: the type of `iter(array)`, not exported by the
@@ -2195,13 +2359,10 @@ fn iterator_class(interp: &mut Interpreter) -> Result<Rc<RefCell<PyClass>>> {
 }
 
 fn new_iterator(interp: &mut Interpreter, this: &Value, inner: Rc<ArrayInner>) -> Result<Value> {
-    let class = iterator_class(interp)?;
-    let iterator = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class,
-        attrs: InstanceAttrs::new(),
-    })));
-    set_native_state(
+    let iterator = new_tracked_instance(iterator_class(interp)?);
+    set_native_state_with_ops(
         &iterator,
+        &ARRAY_ITER_OPS,
         ArrayIterState {
             source: Some((this.clone(), inner)),
             index: 0,
@@ -2881,6 +3042,21 @@ pyrust_module! {
         }
 
         fn __next__(args) -> Result<Value> {
+            // Explicit `next()`, `list()`, `sum()` and friends land here; run
+            // the loop step on the iterator's own carrier. Whatever it bows
+            // out of takes the generic body below, unchanged.
+            if let [receiver] = args
+                && let Some(state) = array_iter_state_handle(&receiver.value)
+            {
+                match array_iter_loop_step(&state) {
+                    pyrust_core::NativeLoopStep::Item(value) => return Ok(value),
+                    pyrust_core::NativeLoopStep::Exhausted => {
+                        return Err(PyError::named("StopIteration", String::new()));
+                    }
+                    pyrust_core::NativeLoopStep::Error(error) => return Err(error),
+                    pyrust_core::NativeLoopStep::Fallback => {}
+                }
+            }
             if let Some((first, rest)) = args.split_first()
                 && matches!(first.value.kind(), ValueKind::PyInstance(_))
                 && let Ok(step) = with_native_state_mut::<ArrayIterState, Result<Value>>(
