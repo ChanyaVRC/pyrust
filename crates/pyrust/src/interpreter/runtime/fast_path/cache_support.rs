@@ -45,12 +45,19 @@ fn native_slot_cache_read(
     }
 }
 
-/// Non-zero identity of `obj_val`'s receiver class for the `Megamorphic`
+/// Non-zero identity of `obj_val`'s receiver for the `Megamorphic`
 /// re-specialization window ([`crate::bytecode::AttrCacheEntry::tick_skip_refill`]).
-/// Every receiver that is neither an instance nor a class shares the id `1`.
+/// Uses the class pointer for instances/classes, the module pointer for
+/// `PyModule` receivers (#4119), and `1` for every other receiver.
 #[inline]
 fn attr_cache_receiver_id(obj_val: &Value) -> usize {
-    attr_cache_receiver(obj_val).map_or(1, |(class, _)| class as usize)
+    if let Some((class, _)) = attr_cache_receiver(obj_val) {
+        class as usize
+    } else if let ValueKind::PyModule(module) = obj_val.kind() {
+        Rc::as_ptr(module) as usize
+    } else {
+        1
+    }
 }
 
 /// Shared miss policy for the `GetAttr` (`write == false`) and `SetAttr`
@@ -103,6 +110,18 @@ fn attr_site_transition(
     };
     if foreign {
         return Some(AttrCacheEntry::Empty);
+    }
+    if let AttrCacheEntry::ModuleAttr(cached) = entry {
+        return Some(match obj_val.kind() {
+            ValueKind::PyModule(module)
+                if cached
+                    .provider
+                    .same_provider(module.borrow().mutation_state_ref()) =>
+            {
+                AttrCacheEntry::Empty
+            }
+            _ => AttrCacheEntry::megamorphic(),
+        });
     }
     let (class_ptr, receiver) = attr_cache_receiver(obj_val)?;
     if write && receiver != AttrCacheReceiver::Instance {
@@ -188,13 +207,29 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
     let mut cache = code.attr_cache.borrow_mut();
     let fresh = || -> Option<AttrCacheEntry> {
         if matches!(&plan, ReadAttributeCachePlan::Uncacheable)
-            && matches!(obj_val.kind(), ValueKind::PyClass(_))
+            && matches!(
+                obj_val.kind(),
+                ValueKind::PyClass(_) | ValueKind::PyModule(_)
+            )
         {
-            // Ordinary Python descriptors on class objects remain fully
-            // dynamic. Deopt the bytecode site after its first
-            // classification so this policy does not add a second MRO
-            // lookup to every subsequent generic attribute read.
+            // Ordinary Python descriptors on class objects and uncacheable
+            // module reads (PEP 562 `__getattr__`, `live_namespace`, exposed
+            // globals, dunders) remain dynamic. Deopt to `Megamorphic` (never
+            // terminal `Uncacheable`) so this policy does not re-run on every
+            // slow-path read while still allowing later re-specialization.
             Some(AttrCacheEntry::megamorphic())
+        } else if let ReadAttributeCachePlan::ModuleAttr {
+            provider,
+            version,
+            value,
+        } = plan
+        {
+            // A non-weak-cacheable value (e.g. heap string) cools down via
+            // `Megamorphic` instead of permanently disabling the site.
+            Some(
+                AttrCacheEntry::module_attr_read(provider, version, &value)
+                    .unwrap_or_else(AttrCacheEntry::megamorphic),
+            )
         } else if let ReadAttributeCachePlan::ClassObj(value) = plan {
             let ValueKind::PyClass(class) = obj_val.kind() else {
                 return None;
@@ -291,8 +326,9 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                     }))
                 }
                 ReadAttributeCachePlan::NativeClassMethod(_)
-                | ReadAttributeCachePlan::ClassObj(_) => {
-                    unreachable!("class-object plans handled before instance cache fill")
+                | ReadAttributeCachePlan::ClassObj(_)
+                | ReadAttributeCachePlan::ModuleAttr { .. } => {
+                    unreachable!("class-object and module plans handled before instance cache fill")
                 }
             })
         }

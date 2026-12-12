@@ -36,7 +36,14 @@ impl Interpreter {
         let namespace = module.borrow().filesystem_namespace()?;
         Some(match namespace.environment() {
             Some(environment) => self.globals_for_environment(&environment),
-            None => namespace.globals(),
+            None => {
+                // Loader environment is gone (data-only module), so arbitrary
+                // mutations through the returned `__dict__` alias cannot
+                // invalidate via `expose_namespace_globals`. Saturate the
+                // module mutation token before handing the dictionary out (#4119).
+                module.borrow().disable_attr_cache();
+                namespace.globals()
+            }
         })
     }
 

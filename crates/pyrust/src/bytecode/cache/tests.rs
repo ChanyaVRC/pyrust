@@ -2017,3 +2017,642 @@ assert call_date(2024, 5, 18).day == 18
             if matches!(e.target, ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(_)))
     ));
 }
+
+/// Issue #4119 (v13 Z2, Phase 1): prove `ModuleMutationState` bumps or disables
+/// (`cache_version() == None` / `u64::MAX`) on EVERY write path to a filesystem
+/// module's namespace, including dead-environment `filesystem_module_globals`
+/// (`__dict__` exposure after loader env drop) and `sys.modules["__main__"]`
+/// (`attach_main_namespace`) live mutation coherence.
+#[test]
+fn filesystem_module_write_paths_bump_or_disable_mutation_state_4119() {
+    use crate::bytecode::{Insn, ModuleCallTarget};
+
+    // 1. Direct pyrust-core write paths: `prepare_namespace_module_write`
+    // (`namespace_module_write_target`), `bump_filesystem_module_mutation`,
+    // `binding_slots::overwrite_namespace_store_slot`, `expose_namespace_globals`,
+    // and `attach_main_namespace`.
+    {
+        let root = Environment::new(None);
+        let mut module = PyModule::new("fs_unit".to_string(), crate::value::ModuleAttrs::default());
+        module.attach_filesystem_namespace(&root);
+        let state = module.mutation_state();
+        let v0 = state.cache_version().expect("fresh fs module is cacheable");
+
+        assert!(root.borrow().prepare_namespace_module_write(0b11).is_some());
+        let v1 = state.cache_version().expect("still cacheable after sync");
+        assert!(v1 > v0, "namespace_module_write_target must bump version");
+
+        root.borrow().bump_filesystem_module_mutation();
+        let v2 = state.cache_version().expect("still cacheable after bump");
+        assert!(v2 > v1, "bump_filesystem_module_mutation must bump version");
+
+        root.borrow_mut()
+            .namespace_values_mut()
+            .insert("x", Value::int(1));
+        let slot = root
+            .borrow()
+            .namespace_store_slot("x")
+            .expect("fs module root binding has store slot");
+        let mask = pyrust_core::namespace_name_interest_mask("x");
+        let outcome = root
+            .borrow_mut()
+            .overwrite_namespace_store_slot(&slot, "x", mask, &Value::int(2))
+            .expect("store slot overwrite must succeed");
+        assert!(outcome.globals.is_some());
+        let v3 = state
+            .cache_version()
+            .expect("still cacheable after store slot");
+        assert!(
+            v3 > v2,
+            "binding_slots overwrite_namespace_store_slot must bump version"
+        );
+
+        let _exposed = root.borrow().expose_namespace_globals();
+        assert!(
+            state.cache_version().is_none(),
+            "expose_namespace_globals must disable ModuleMutationState cache"
+        );
+    }
+
+    // `attach_main_namespace` disables module attribute caching immediately so
+    // `__main__` keeps fast-local register speed without serving stale cache hits.
+    {
+        let main_root = Environment::new(None);
+        let mut main_mod =
+            PyModule::new("__main__".to_string(), crate::value::ModuleAttrs::default());
+        main_mod.attach_main_namespace(&main_root);
+        assert!(
+            main_mod.mutation_state_ref().cache_version().is_none(),
+            "attach_main_namespace must disable ModuleMutationState cache"
+        );
+    }
+
+    // 2. End-to-end real filesystem modules: assert exact `ModuleMutationState`
+    // bumps/disables for every Python-level write path, including dead-env
+    // `filesystem_module_globals` and `sys.modules["__main__"]`.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pyrust_z2_4119_audit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp module dir");
+    std::fs::write(
+        temp_dir.join("fs_live_4119.py"),
+        r#"
+x = 10
+if (walrus_val := 20):
+    y = walrus_val + 1
+
+def set_global_x(v):
+    global x
+    x = v
+
+def del_global_x():
+    global x
+    del x
+
+def expose_via_globals():
+    return globals()
+"#,
+    )
+    .expect("write fs_live_4119.py");
+    std::fs::write(
+        temp_dir.join("fs_data_only_4119.py"),
+        "val = 42\nother = 7\n",
+    )
+    .expect("write fs_data_only_4119.py");
+    std::fs::write(
+        temp_dir.join("fs_vars_4119.py"),
+        "a = 1\ndef f():\n    return a\n",
+    )
+    .expect("write fs_vars_4119.py");
+    std::fs::write(
+        temp_dir.join("fs_exec_4119.py"),
+        "k = 1\ndef f():\n    return k\n",
+    )
+    .expect("write fs_exec_4119.py");
+    std::fs::write(
+        temp_dir.join("fs_reload_4119.py"),
+        "ver = 1\ndef f():\n    return ver\n",
+    )
+    .expect("write fs_reload_4119.py");
+
+    let dir_lit = temp_dir.to_string_lossy().replace('\\', "\\\\");
+    let mut interp = crate::interpreter::Interpreter::default();
+    let tokens = crate::lexer::Lexer::new(&format!(
+        r#"
+import sys
+sys.path.insert(0, "{dir_lit}")
+import fs_live_4119 as m_live
+import fs_data_only_4119 as m_data
+import fs_vars_4119 as m_vars
+import fs_exec_4119 as m_exec
+import fs_reload_4119 as m_reload
+
+def read_data_val(m):
+    return m.val
+
+assert read_data_val(m_data) == 42
+assert read_data_val(m_data) == 42
+
+# Live `__main__` mutation coherence through `sys.modules["__main__"]`.
+main_mod = sys.modules["__main__"]
+main_x = 100
+def read_main_x():
+    return main_mod.main_x
+def set_main_x_global(v):
+    global main_x
+    main_x = v
+
+main_obs = [read_main_x(), read_main_x()]
+main_x = 200
+main_obs.append(read_main_x())
+set_main_x_global(300)
+main_obs.append(read_main_x())
+globals()["main_x"] = 400
+main_obs.append(read_main_x())
+"#
+    ))
+    .unwrap()
+    .into_tokens();
+    let program = crate::parser::Parser::new(tokens).parse_program().unwrap();
+    interp
+        .exec_program(&program, false)
+        .expect("setup script must succeed");
+
+    let module_state = |interp: &crate::interpreter::Interpreter, name: &str| {
+        let val = interp.lookup_name(name).unwrap().unwrap();
+        let pyrust_core::ValueKind::PyModule(m) = val.kind() else {
+            panic!("{name} must be a PyModule");
+        };
+        m.borrow().mutation_state()
+    };
+
+    // Verify `sys.modules["__main__"]` observed all live mutations and never
+    // cached `ModuleAttr`.
+    assert_eq!(
+        interp.lookup_name("main_obs").unwrap().unwrap(),
+        Value::list(vec![
+            Value::int(100),
+            Value::int(100),
+            Value::int(200),
+            Value::int(300),
+            Value::int(400),
+        ])
+    );
+    assert!(
+        module_state(&interp, "main_mod").cache_version().is_none(),
+        "__main__ module must have cache disabled"
+    );
+
+    // Helper to inspect first `GetAttr` cache entry of a function.
+    let getattr_entry = |interp: &crate::interpreter::Interpreter, fn_name: &str| {
+        let value = interp.lookup_name(fn_name).unwrap().unwrap();
+        let pyrust_core::ValueKind::UserFunction(function) = value.kind() else {
+            panic!("{fn_name} must be a UserFunction");
+        };
+        let code = function
+            .precompiled_code
+            .as_deref()
+            .and_then(|c| c.downcast_ref::<crate::bytecode::FnCode>())
+            .expect("FnCode");
+        let pc = code
+            .insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::GetAttr(..)))
+            .unwrap();
+        code.attr_cache.borrow().get(pc).cloned()
+    };
+    assert!(
+        !matches!(
+            getattr_entry(&interp, "read_main_x"),
+            Some(AttrCacheEntry::ModuleAttr(_))
+        ),
+        "read_main_x must never cache ModuleAttr on __main__"
+    );
+
+    // Dead-environment `filesystem_module_globals` test: `m_data` has no
+    // functions, so its loader environment is already dropped.
+    {
+        let data_val = interp.lookup_name("m_data").unwrap().unwrap();
+        let pyrust_core::ValueKind::PyModule(m_data) = data_val.kind() else {
+            panic!("m_data must be a PyModule");
+        };
+        assert!(
+            m_data
+                .borrow()
+                .filesystem_namespace()
+                .expect("filesystem_namespace")
+                .environment()
+                .is_none(),
+            "data-only module loader environment must be dropped"
+        );
+        let data_state = m_data.borrow().mutation_state();
+        assert!(
+            data_state.cache_version().is_some(),
+            "unexposed data-only filesystem module must be cacheable"
+        );
+        assert!(matches!(
+            getattr_entry(&interp, "read_data_val"),
+            Some(AttrCacheEntry::ModuleAttr(ref e))
+                if matches!(e.target, ModuleCallTarget::ReadOnly)
+        ));
+
+        // Reading `m_data.__dict__` must saturate `ModuleMutationState` so
+        // direct dict writes invalidate the warmed `GetAttr` site.
+        interp
+            .exec_source(
+                r#"
+d = m_data.__dict__
+d["val"] = 999
+assert read_data_val(m_data) == 999
+assert read_data_val(m_data) == 999
+"#,
+                None,
+                None,
+            )
+            .expect("dead-env __dict__ write must be observed");
+        assert!(
+            data_state.cache_version().is_none(),
+            "dead-env filesystem_module_globals must disable ModuleMutationState cache"
+        );
+        assert!(
+            !matches!(
+                getattr_entry(&interp, "read_data_val"),
+                Some(AttrCacheEntry::ModuleAttr(_))
+            ),
+            "read_data_val must not hold ModuleAttr after dead-env __dict__ exposure"
+        );
+    }
+
+    // Live filesystem module write paths: verify version bump / disable on every one.
+    let live_state = module_state(&interp, "m_live");
+    let v = live_state.cache_version().expect("m_live cacheable");
+    assert!(v > 0, "module-level assignments & walrus bumped version");
+
+    // `global x; x = ...` (first uncached StoreGlobal AND subsequent cached StoreGlobal).
+    interp
+        .exec_source("m_live.set_global_x(11)", None, None)
+        .unwrap();
+    let v_after_store1 = live_state.cache_version().unwrap();
+    assert!(v_after_store1 > v, "uncached StoreGlobal must bump version");
+
+    interp
+        .exec_source("m_live.set_global_x(12)", None, None)
+        .unwrap();
+    let v_after_store2 = live_state.cache_version().unwrap();
+    assert!(
+        v_after_store2 > v_after_store1,
+        "cached StoreGlobal fast path must bump version"
+    );
+
+    // `global x; del x`.
+    interp
+        .exec_source("m_live.del_global_x()", None, None)
+        .unwrap();
+    let v_after_del_global = live_state.cache_version().unwrap();
+    assert!(
+        v_after_del_global > v_after_store2,
+        "global del x must bump version"
+    );
+
+    // `setattr(mod, k, v)` / `mod.x = ...`.
+    interp
+        .exec_source("setattr(m_live, 'x', 13)", None, None)
+        .unwrap();
+    let v_after_setattr = live_state.cache_version().unwrap();
+    assert!(
+        v_after_setattr > v_after_del_global,
+        "setattr must bump version"
+    );
+
+    interp.exec_source("m_live.x = 14", None, None).unwrap();
+    let v_after_assign = live_state.cache_version().unwrap();
+    assert!(
+        v_after_assign > v_after_setattr,
+        "mod.x = ... must bump version"
+    );
+
+    // `delattr(mod, k)` / `del mod.x`.
+    interp
+        .exec_source("delattr(m_live, 'x')", None, None)
+        .unwrap();
+    let v_after_delattr = live_state.cache_version().unwrap();
+    assert!(
+        v_after_delattr > v_after_assign,
+        "delattr must bump version"
+    );
+
+    interp
+        .exec_source("m_live.x = 15\ndel m_live.x", None, None)
+        .unwrap();
+    let v_after_del = live_state.cache_version().unwrap();
+    assert!(v_after_del > v_after_delattr, "del mod.x must bump version");
+
+    // `globals()` exposure inside the module disables cache.
+    interp
+        .exec_source("g = m_live.expose_via_globals()\ng['x'] = 16", None, None)
+        .unwrap();
+    assert!(
+        live_state.cache_version().is_none(),
+        "globals() exposure must disable cache"
+    );
+
+    // `vars(mod).update(...)` disables cache.
+    let vars_state = module_state(&interp, "m_vars");
+    assert!(vars_state.cache_version().is_some());
+    interp
+        .exec_source(
+            "vars(m_vars).update({'a': 99})\nassert m_vars.a == 99",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        vars_state.cache_version().is_none(),
+        "vars(mod) must disable cache"
+    );
+
+    // `exec(code, mod.__dict__)` disables cache.
+    let exec_state = module_state(&interp, "m_exec");
+    assert!(exec_state.cache_version().is_some());
+    interp
+        .exec_source(
+            "exec('k = 77', m_exec.__dict__)\nassert m_exec.k == 77",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        exec_state.cache_version().is_none(),
+        "exec(..., mod.__dict__) must disable cache"
+    );
+
+    // `importlib.reload(mod)` disables cache and exposes reloaded bindings.
+    let reload_state = module_state(&interp, "m_reload");
+    assert!(reload_state.cache_version().is_some());
+    std::fs::write(
+        temp_dir.join("fs_reload_4119.py"),
+        "ver = 2\ndef f():\n    return ver\n",
+    )
+    .expect("rewrite fs_reload_4119.py");
+    interp
+        .exec_source(
+            "import importlib\nimportlib.invalidate_caches()\nimportlib.reload(m_reload)\nassert m_reload.ver == 2",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        reload_state.cache_version().is_none(),
+        "importlib.reload(mod) must disable cache"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Issue #4119 (v13 Z2, Phases 2 & 3): verify `GetAttr` `ModuleAttr(ReadOnly)`
+/// cache hits/invalidations/transitions on both native and filesystem modules,
+/// and filesystem-module admission into `CallMethod` (`PlainClass`,
+/// `UserFunction`, `Builtin`).
+#[test]
+fn module_attr_getattr_and_filesystem_call_method_cache_4119() {
+    use crate::bytecode::{Insn, ModuleCallTarget};
+    use crate::interpreter::CallBuiltinCacheEntry;
+
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pyrust_z2_4119_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(temp_dir.join("pkg4119")).expect("create pkg4119");
+    std::fs::write(temp_dir.join("pkg4119/__init__.py"), "TOP = 1\n").unwrap();
+    std::fs::write(
+        temp_dir.join("pkg4119/sub.py"),
+        r#"
+CONST = 42
+def helper(x):
+    return x + 1
+class Foo:
+    def __init__(self, x):
+        self.x = x
+builtin_len = len
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        temp_dir.join("peer4119.py"),
+        "CONST = 99\ndef helper(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        temp_dir.join("pep562_4119.py"),
+        "def __getattr__(name):\n    return 123\n",
+    )
+    .unwrap();
+
+    let dir_lit = temp_dir.to_string_lossy().replace('\\', "\\\\");
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            &format!(
+                r#"
+import datetime
+import math
+import sys
+import types
+
+sys.path.insert(0, "{dir_lit}")
+import pkg4119
+import pkg4119.sub as sub
+import peer4119 as peer
+import pep562_4119 as dyn_mod
+
+def read_native_date():
+    return datetime.date
+
+def read_fs_const():
+    return sub.CONST
+
+def read_nested():
+    return pkg4119.sub.CONST
+
+def call_fs_helper(i):
+    return sub.helper(i)
+
+def call_fs_foo(i):
+    return sub.Foo(i)
+
+def call_fs_builtin(xs):
+    return sub.builtin_len(xs)
+
+def read_poly(m):
+    return m.CONST
+
+def read_dunder():
+    return sub.__name__
+
+def read_pep562():
+    return dyn_mod.anything
+
+class ModSub(types.ModuleType):
+    pass
+
+sub_inst = ModSub("sub_inst")
+sub_inst.CONST = 5
+live_mod = types.ModuleType("live_4119")
+live_mod.CONST = 6
+
+def read_sub_inst(m):
+    return m.CONST
+
+def read_live_mod(m):
+    return m.CONST
+
+for i in range(4):
+    assert read_native_date() is datetime.date
+    assert read_fs_const() == 42
+    assert read_nested() == 42
+    assert call_fs_helper(i) == i + 1
+    assert call_fs_foo(i).x == i
+    assert call_fs_builtin([1, 2, 3]) == 3
+    assert read_dunder() == "pkg4119.sub"
+    assert read_pep562() == 123
+    assert read_sub_inst(sub_inst) == 5
+    assert read_live_mod(live_mod) == 6
+
+assert read_poly(sub) == 42
+assert read_poly(peer) == 99
+"#
+            ),
+            None,
+            None,
+        )
+        .expect("z2 cache fixture must execute");
+
+    let first_site_entry =
+        |interp: &crate::interpreter::Interpreter, fn_name: &str, call_method: bool| {
+            let value = interp.lookup_name(fn_name).unwrap().unwrap();
+            let pyrust_core::ValueKind::UserFunction(function) = value.kind() else {
+                panic!("{fn_name} must be a UserFunction");
+            };
+            let code = function
+                .precompiled_code
+                .as_deref()
+                .and_then(|c| c.downcast_ref::<crate::bytecode::FnCode>())
+                .expect("FnCode");
+            let pc = code
+                .insns
+                .iter()
+                .position(|insn| {
+                    if call_method {
+                        matches!(insn, Insn::CallMethod { .. })
+                    } else {
+                        matches!(insn, Insn::GetAttr(..))
+                    }
+                })
+                .unwrap_or_else(|| panic!("{fn_name} missing expected instruction"));
+            code.attr_cache.borrow().get(pc).cloned()
+        };
+
+    // Native & filesystem `GetAttr` sites cache `ModuleAttr(ReadOnly)`.
+    assert!(matches!(
+        first_site_entry(&interp, "read_native_date", false),
+        Some(AttrCacheEntry::ModuleAttr(ref e)) if matches!(e.target, ModuleCallTarget::ReadOnly)
+    ));
+    assert!(matches!(
+        first_site_entry(&interp, "read_fs_const", false),
+        Some(AttrCacheEntry::ModuleAttr(ref e)) if matches!(e.target, ModuleCallTarget::ReadOnly)
+    ));
+    assert!(matches!(
+        first_site_entry(&interp, "read_nested", false),
+        Some(AttrCacheEntry::ModuleAttr(ref e)) if matches!(e.target, ModuleCallTarget::ReadOnly)
+    ));
+
+    // Filesystem `CallMethod` sites cache `UserFunction`, `PlainClass`, `Builtin`.
+    assert!(matches!(
+        first_site_entry(&interp, "call_fs_helper", true),
+        Some(AttrCacheEntry::ModuleAttr(ref e)) if matches!(e.target, ModuleCallTarget::UserFunction)
+    ));
+    assert!(matches!(
+        first_site_entry(&interp, "call_fs_foo", true),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(_)))
+    ));
+    assert!(matches!(
+        first_site_entry(&interp, "call_fs_builtin", true),
+        Some(AttrCacheEntry::ModuleAttr(ref e))
+            if matches!(e.target, ModuleCallTarget::Builtin { is_builtin_fn: true, .. })
+    ));
+
+    // Polymorphic loop transitions to `Megamorphic` (never terminal `Uncacheable`).
+    assert!(matches!(
+        first_site_entry(&interp, "read_poly", false),
+        Some(AttrCacheEntry::Megamorphic { .. })
+    ));
+
+    // Exclusions never enter `ModuleAttr`.
+    for excluded in [
+        "read_dunder",
+        "read_pep562",
+        "read_sub_inst",
+        "read_live_mod",
+    ] {
+        assert!(
+            !matches!(
+                first_site_entry(&interp, excluded, false),
+                Some(AttrCacheEntry::ModuleAttr(_))
+            ),
+            "{excluded} must never cache ModuleAttr"
+        );
+    }
+
+    // `del sub.CONST` + read must raise `AttributeError` and reset slot to
+    // `Empty` (never terminal `Uncacheable`); restoring `sub.CONST` refills it.
+    interp
+        .exec_source(
+            r#"
+del sub.CONST
+try:
+    read_fs_const()
+    raise AssertionError("expected AttributeError")
+except AttributeError:
+    pass
+"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            first_site_entry(&interp, "read_fs_const", false),
+            Some(AttrCacheEntry::Empty)
+        ),
+        "stale GetAttr ModuleAttr hit after del must reset to Empty"
+    );
+    interp
+        .exec_source(
+            r#"
+sub.CONST = 777
+assert read_fs_const() == 777
+assert read_fs_const() == 777
+"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        first_site_entry(&interp, "read_fs_const", false),
+        Some(AttrCacheEntry::ModuleAttr(ref e)) if matches!(e.target, ModuleCallTarget::ReadOnly)
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

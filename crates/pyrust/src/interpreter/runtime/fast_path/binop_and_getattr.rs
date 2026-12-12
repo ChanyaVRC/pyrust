@@ -483,6 +483,10 @@ impl Interpreter {
             /// Native `#[getter]` property hit (#4015): like `Property`, the
             /// getter runs after the cache borrow is released.
             NativeProperty(crate::builtin_registry::BuiltinDispatchFn, Value),
+            /// Stale or dead same-provider `ModuleAttr` entry (#4119): reset
+            /// to `Empty` (never terminal `Uncacheable`) before running
+            /// generic `get_attr`.
+            ResetModuleEmpty,
             Miss,
         }
         let fast = {
@@ -770,6 +774,32 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Module attribute read (#4119): `mod.name` on a native or
+                // filesystem `PyModule` guarded by `ModuleMutationState`.
+                Some(AttrCacheEntry::ModuleAttr(entry)) => {
+                    if let Some(pyrust_core::Opaque::PyModule(module)) =
+                        regs[obj as usize].as_some().and_then(Value::as_opaque)
+                    {
+                        let borrowed = module.borrow();
+                        let same_provider =
+                            entry.provider.same_provider(borrowed.mutation_state_ref());
+                        let version_ok =
+                            same_provider && entry.provider.matches_cache_version(entry.version);
+                        drop(borrowed);
+                        if version_ok {
+                            entry
+                                .callee
+                                .upgrade()
+                                .map_or(AttrFastResult::ResetModuleEmpty, AttrFastResult::Hit)
+                        } else if same_provider {
+                            AttrFastResult::ResetModuleEmpty
+                        } else {
+                            AttrFastResult::Miss
+                        }
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 _ => AttrFastResult::Miss,
             }
         };
@@ -791,7 +821,10 @@ impl Interpreter {
                 )?;
                 Ok(None)
             }
-            AttrFastResult::Miss => {
+            AttrFastResult::ResetModuleEmpty | AttrFastResult::Miss => {
+                if matches!(fast, AttrFastResult::ResetModuleEmpty) {
+                    Self::reset_module_attr_cache_empty(code, pc - 1);
+                }
                 let name = code.names.get(name_idx as usize).ok_or_else(|| {
                     PyError::runtime(format!(
                         "bytecode error: name index {} out of range (pool size {})",

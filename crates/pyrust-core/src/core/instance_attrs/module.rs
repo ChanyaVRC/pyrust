@@ -570,6 +570,11 @@ impl PyModule {
     /// is globals()`).
     pub fn attach_main_namespace(&mut self, environment: &EnvRef) {
         let globals = environment.borrow().namespace_globals();
+        // `__main__` deliberately keeps eager mirroring (`filesystem_module_backing`)
+        // off so top-level scripts stay on fast-local registers (#2957). Because
+        // writes to `__main__` therefore do not bump this module's mutation token,
+        // permanently disable attribute caches keyed on it (#4119).
+        self.mutation_state.disable_cache();
         self.lazy_attrs = None;
         self.attrs.clear();
         self.filesystem_namespace = Some(Box::new(FilesystemModuleNamespace::new(
@@ -687,6 +692,20 @@ impl PyModule {
     #[inline]
     pub fn mutation_state(&self) -> ModuleMutationState {
         self.mutation_state.clone()
+    }
+
+    /// Borrow the stable provider token without cloning its `Rc`.
+    #[inline]
+    pub fn mutation_state_ref(&self) -> &ModuleMutationState {
+        &self.mutation_state
+    }
+
+    /// Permanently disable attribute caches keyed on this module's mutation
+    /// token (#4119). Used when a filesystem module's globals dict is handed
+    /// out after its loader environment has already been dropped.
+    #[inline]
+    pub fn disable_attr_cache(&self) {
+        self.mutation_state.disable_cache();
     }
 
     /// Insert or replace one module attribute and invalidate namespace caches.
