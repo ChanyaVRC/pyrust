@@ -64,6 +64,14 @@ fn try_property_get_hit(
     Some((fget, regs[obj as usize].clone()))
 }
 
+/// Result of probing/dispatching the `PyInstance` user-dunder / native-cmp
+/// inline cache from `exec_binop_cold_state` (#4123).
+enum BinOpInstanceCacheOutcome {
+    UserDunder(Rc<UserFunction>),
+    Handled,
+    Miss,
+}
+
 impl Interpreter {
     /// Cold fallback for `exec_binop`: evaluates `eval_binary` without changing
     /// the site's cache state (e.g. edge cases like float div-by-zero or
@@ -161,6 +169,54 @@ impl Interpreter {
         }
     }
 
+    /// Outlined `PyInstance` user-dunder & native comparison cache dispatch
+    /// (#3572, #4075, #4123).
+    ///
+    /// Kept out of line from `exec_binop_cold_state` so non-instance cold
+    /// binary ops (`str % x`, `bytes % x`, etc.) do not pay `Value::clone`
+    /// drop glue, `probe_user_dunder_cache` code size, or frame spills from
+    /// the native comparison call site.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_binop_instance_cache(
+        &mut self,
+        regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        cache_slot: usize,
+        dst: crate::bytecode::Reg,
+        lhs: crate::bytecode::Reg,
+        op: BinaryOp,
+        rhs: crate::bytecode::Reg,
+    ) -> Result<BinOpInstanceCacheOutcome> {
+        match probe_user_dunder_cache(code, cache_slot, &regs[lhs as usize], &regs[rhs as usize]) {
+            BinOpInstanceCacheProbe::UserDunder(function) => {
+                Ok(BinOpInstanceCacheOutcome::UserDunder(function))
+            }
+            BinOpInstanceCacheProbe::NativeCmp(dispatch) => {
+                if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+                    regs[dst as usize] = self.exec_native_cmp_dunder_hit(
+                        dispatch,
+                        op,
+                        regs[lhs as usize].clone(),
+                        regs[rhs as usize].clone(),
+                    )?;
+                    return Ok(BinOpInstanceCacheOutcome::Handled);
+                }
+                Ok(BinOpInstanceCacheOutcome::Miss)
+            }
+            BinOpInstanceCacheProbe::Miss => {
+                fill_user_dunder_cache(
+                    code,
+                    cache_slot,
+                    &regs[lhs as usize],
+                    &regs[rhs as usize],
+                    UserDunderSite::Binary(op),
+                );
+                Ok(BinOpInstanceCacheOutcome::Miss)
+            }
+        }
+    }
+
     /// Cold cache-state handler for `exec_binop`: warms `Empty` / `Counting`
     /// sites and evaluates `Megamorphic` / `Specialized(Int | Other)` through
     /// `eval_binary`.
@@ -210,43 +266,41 @@ impl Interpreter {
             let _ = vm_read(regs, rhs, num_locals)?;
             unreachable!("at least one identity operand was unset");
         }
+        // Exact `str % rhs` / `bytes % rhs` (#4123): printf formatting never
+        // returns `NotImplemented` and never specializes the numeric/str binop
+        // cache, so dispatch directly without cloning operands or running
+        // `eval_binary`'s full operator switch.  An unset `rhs` falls through
+        // to `vm_read` so `UnboundLocalError` / `NameError` stays exact.
+        if op == BinaryOp::Mod {
+            let left = &regs[lhs as usize];
+            let right = &regs[rhs as usize];
+            if !right.is_unset() {
+                if let Some(fmt) = left.as_str() {
+                    let res = self.str_printf_format(fmt, right)?;
+                    regs[dst as usize] = res;
+                    return Ok(None);
+                }
+                let bytes_res = if let ValueKind::Bytes(rc) = left.kind() {
+                    Some(self.bytes_printf_format(rc, right.clone(), false)?)
+                } else {
+                    None
+                };
+                if let Some(res) = bytes_res {
+                    regs[dst as usize] = res;
+                    return Ok(None);
+                }
+            }
+        }
         // User-class & native comparison operator dunder cache (#3572, #4075):
-        // a Python-dunder hit is handed back to the dispatch loop to run on
-        // the call trampoline; a native comparison hit dispatches directly to
-        // its registry entry when no frame-event hooks are armed.
+        // outlined so non-instance ops do not pay its stack/drop overhead.
         if regs[lhs as usize]
             .as_some()
             .is_some_and(|v| v.as_py_instance_rc().is_some())
         {
-            match probe_user_dunder_cache(
-                code,
-                cache_slot,
-                &regs[lhs as usize],
-                &regs[rhs as usize],
-            ) {
-                BinOpInstanceCacheProbe::UserDunder(function) => {
-                    return Ok(Some(function));
-                }
-                BinOpInstanceCacheProbe::NativeCmp(dispatch) => {
-                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
-                        regs[dst as usize] = self.exec_native_cmp_dunder_hit(
-                            dispatch,
-                            op,
-                            regs[lhs as usize].clone(),
-                            regs[rhs as usize].clone(),
-                        )?;
-                        return Ok(None);
-                    }
-                }
-                BinOpInstanceCacheProbe::Miss => {
-                    fill_user_dunder_cache(
-                        code,
-                        cache_slot,
-                        &regs[lhs as usize],
-                        &regs[rhs as usize],
-                        UserDunderSite::Binary(op),
-                    );
-                }
+            match self.exec_binop_instance_cache(regs, code, cache_slot, dst, lhs, op, rhs)? {
+                BinOpInstanceCacheOutcome::UserDunder(function) => return Ok(Some(function)),
+                BinOpInstanceCacheOutcome::Handled => return Ok(None),
+                BinOpInstanceCacheOutcome::Miss => {}
             }
         }
         match cache_entry {

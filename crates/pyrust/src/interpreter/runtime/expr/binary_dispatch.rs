@@ -15,6 +15,8 @@ impl Interpreter {
     /// the chain — the reflected dunder, then the operator's built-in
     /// fallback or `TypeError` — runs exactly as it would have, without
     /// calling the forward dunder a second time.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn eval_binary_after_forward_not_implemented(
         &mut self,
         left: Value,
@@ -152,17 +154,8 @@ impl Interpreter {
                 // never consulted when lhs is str — CPython's str.__mod__ is
                 // never NotImplemented, so the reflected slot must not run
                 // (#1472).
-                // Also covers str subclasses (PyInstance with Str backing):
-                // CPython's tp_as_sequence->sq_remainder for str subclasses
-                // still runs str.__mod__, never returning NotImplemented.
-                let str_backing = if matches!(left.kind(), ValueKind::Str(_)) {
-                    Some(left.clone())
-                } else {
-                    builtin_data_backing(&left)
-                        .filter(|backing| matches!(backing.kind(), ValueKind::Str(_)))
-                };
-                if let Some(fmt_val) = str_backing {
-                    return self.str_printf_format(fmt_val, right);
+                if let Some(fmt) = left.as_str() {
+                    return self.str_printf_format(fmt, &right);
                 }
                 // bytes % args / bytearray % args: PEP 461 printf-style
                 // formatting (#1883).  Like str, bytes.__mod__ is never
@@ -170,18 +163,37 @@ impl Interpreter {
                 // rhs.__rmod__ is not consulted.  bytearray % args returns a
                 // bytearray (result type follows the left operand); bytes and
                 // bytes subclasses return plain bytes.
-                let bytes_backing: Option<Vec<u8>> = match left.kind() {
-                    ValueKind::Bytes(rc) => Some(rc.to_vec()),
-                    _ => builtin_data_backing(&left).and_then(|backing| match backing.kind() {
-                        ValueKind::Bytes(rc) => Some(rc.to_vec()),
-                        _ => None,
-                    }),
-                };
-                if let Some(data) = bytes_backing {
-                    return self.bytes_printf_format(&data, right, false);
+                if let ValueKind::Bytes(rc) = left.kind() {
+                    return self.bytes_printf_format(rc, right, false);
                 }
                 if let Some(data) = pyrust_builtins::bytearray::as_bytearray_snapshot(&left) {
                     return self.bytes_printf_format(&data, right, true);
+                }
+                // str / bytes subclasses (`PyInstance` with Str/Bytes backing):
+                // if the subclass does NOT override `__mod__` (and we aren't
+                // resuming after a forward `NotImplemented`), inherited
+                // `str.__mod__` / `bytes.__mod__` never returns NotImplemented,
+                // so run printf formatting directly without consulting
+                // `rhs.__rmod__` (#1472).  If the subclass DOES override
+                // `__mod__`, let `try_dunder_binary_from` dispatch it (matching
+                // CPython 3.12).
+                if !skip_forward
+                    && let ValueKind::PyInstance(inst) = left.kind()
+                    && let Some(backing) = builtin_data_backing(&left)
+                {
+                    let class = Rc::clone(&inst.borrow().class);
+                    let owner_kind = crate::interpreter::lookup_class_attr_owner(&class, "__mod__")
+                        .and_then(|owner| crate::interpreter::primitive_class_kind(&owner));
+                    if let Some(fmt) = backing.as_str()
+                        && owner_kind == Some(pyrust_core::CanonicalClassTag::Str)
+                    {
+                        return self.str_printf_format(fmt, &right);
+                    }
+                    if let ValueKind::Bytes(rc) = backing.kind()
+                        && owner_kind == Some(pyrust_core::CanonicalClassTag::Bytes)
+                    {
+                        return self.bytes_printf_format(rc, right, false);
+                    }
                 }
                 if let Some(r) =
                     self.try_dunder_binary_from(&left, &right, "__mod__", "__rmod__", skip_forward)
