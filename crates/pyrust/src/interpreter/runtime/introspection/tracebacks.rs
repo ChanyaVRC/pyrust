@@ -1,3 +1,19 @@
+// Thread-local justification:
+// (a) Why `gil_local!`: holds the `!Send` interned `Rc<str>` key for the
+//     `"__traceback__"` native slot and a `Cell<u16>` index hint so
+//     `reset_captured_frames_if_reraise` probes the slot by pointer identity
+//     without scanning or growing `Interpreter` / `VmFrameView` (#4122).
+// (b) Multi-interpreter / multi-threaded impact: Python threads of one GIL
+//     group share the interned key allocation and hint (the hint is always
+//     verified by `Rc::ptr_eq` inside `get_slot_hinted`); independent
+//     interpreters on other OS threads own their own key and hint.
+pyrust_core::gil_local! {
+    static TRACEBACK_SLOT_LOOKUP: (Rc<str>, std::cell::Cell<u16>) = (
+        pyrust_core::intern_attr_key("__traceback__"),
+        std::cell::Cell::new(1),
+    );
+}
+
 impl Interpreter {
     /// Build traceback nodes from captured frames only (no synthetic catch
     /// frame), prepended onto `tail`.  Used both by `build_traceback_from_snapshot`
@@ -601,11 +617,12 @@ impl Interpreter {
         };
         // The traceback lives in C-style slot storage, independent of any
         // replacement `__dict__`.
-        let has_tb = inst
-            .borrow()
-            .attrs
-            .get_slot("__traceback__")
-            .is_some_and(|tb| !tb.is_none());
+        let has_tb = TRACEBACK_SLOT_LOOKUP.with(|(key, hint)| {
+            inst.borrow()
+                .attrs
+                .get_slot_hinted(key, hint)
+                .is_some_and(|tb| !tb.is_none())
+        });
         if has_tb {
             pyrust_core::reset_captured_error_frames();
             self.cold.reraised_with_traceback = Some(Rc::downgrade(inst));

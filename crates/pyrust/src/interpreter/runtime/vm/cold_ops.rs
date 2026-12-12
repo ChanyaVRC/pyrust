@@ -15,14 +15,23 @@ fn vm_pool_get<'a, T>(pool: &'a [T], idx: u16, tag: &str) -> Result<&'a T> {
 
 /// A `del` runs the finalizers of what it released at once: record its line
 /// (`pc` is one past the instruction) so a warning they issue -- `unclosed
-/// file` (issue #4044) -- names the `del` statement.
-#[inline(always)]
+/// file` (issue #4044) -- or frame inspection inside `__del__` / weakref
+/// callbacks / custom namespace `__delitem__` names the `del` statement.
+#[cold]
+#[inline(never)]
 fn vm_mark_deleting_line(code: &crate::bytecode::FnCode, pc: usize) {
     let line = code.line_at(pc.wrapping_sub(1));
     if line != 0 {
         pyrust_core::set_current_vm_line(line);
     }
 }
+
+/// Hook bits under which dropping a local or cell binding can execute
+/// Python-observable code (`__del__`, weakref callbacks, or frame/trace/profile
+/// /monitoring hooks). When all of these are clear, `DeleteLocal` and
+/// `DeleteCell` cannot run user code or expose `current_vm_line` (#4122).
+const VM_DELETE_LINE_HOOK_MASK: u8 =
+    VM_HOOK_SAFEPOINT | VM_HOOK_FINALIZER_ARMED | VM_HOOK_FRAME_EVENTS;
 
 impl Interpreter {
     /// Out-of-line dispatcher for all cold/slow VM opcodes.
@@ -70,7 +79,9 @@ impl Interpreter {
                 regs[*dst as usize] = self.load_class_name(code, regs, *local, *name_idx)?;
             }
             Insn::DeleteCell(cell_idx, raise_if_missing) => {
-                vm_mark_deleting_line(code, pc);
+                if self.vm_hooks_flags & VM_DELETE_LINE_HOOK_MASK != 0 {
+                    vm_mark_deleting_line(code, pc);
+                }
                 self.exec_delete_cell(code, cells, *cell_idx, *raise_if_missing)?;
             }
             Insn::LoadClassDeref(dst, cell_idx) => {
@@ -93,7 +104,9 @@ impl Interpreter {
             Insn::PushTypeParamEnv => self.push_type_parameter_scope(),
             Insn::PopTypeParamEnv => self.pop_type_parameter_scope(),
             Insn::DeleteLocal(reg, name_idx, raise_if_missing) => {
-                vm_mark_deleting_line(code, pc);
+                if self.vm_hooks_flags & VM_DELETE_LINE_HOOK_MASK != 0 {
+                    vm_mark_deleting_line(code, pc);
+                }
                 self.delete_local_binding(code, regs, *reg, *name_idx, *raise_if_missing)?;
             }
             Insn::SyncModuleGlobal(reg, name_idx) => {
