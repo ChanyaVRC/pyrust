@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use indexmap::{Equivalent, IndexMap};
+use rustc_hash::FxBuildHasher;
 
 use super::compiler;
 use super::objects::{self, MatchMode, PatternData, PatternKind, Subject};
@@ -81,6 +82,87 @@ impl CacheKeyRef<'_> {
     }
 }
 
+/// Cached `(Pattern Value, Rc<PatternData>)` pair so module-level `re.*`
+/// functions skip the redundant `pattern_data` native-state read on cache hits.
+#[derive(Clone)]
+struct CachedPattern {
+    value: Value,
+    data: Rc<PatternData>,
+}
+
+type PatternCache = IndexMap<CacheKey, CachedPattern, FxBuildHasher>;
+
+/// Number of entries in the identity-keyed fast memo in front of `CACHE2`.
+/// Every live entry is guaranteed to exist in `CACHE2`; the memo is cleared
+/// on `re.purge()` and on any eviction from `CACHE` or `CACHE2`.
+const FAST_MEMO_SLOTS: usize = 4;
+
+struct FastMemoEntry {
+    /// Strong reference to the exact `str` or `bytes` key object, preventing
+    /// allocation reuse (ABA-safe) while the entry lives in the memo.
+    pattern: Value,
+    flags: i64,
+    compiled: CachedPattern,
+}
+
+struct FastMemo {
+    slots: [Option<FastMemoEntry>; FAST_MEMO_SLOTS],
+    next: usize,
+}
+
+impl FastMemo {
+    const fn new() -> Self {
+        Self {
+            slots: [None, None, None, None],
+            next: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.next = 0;
+    }
+
+    #[inline]
+    fn get<R>(
+        &self,
+        pattern: &Value,
+        flags: i64,
+        map: impl FnOnce(&CachedPattern) -> R,
+    ) -> Option<R> {
+        for slot in &self.slots {
+            if let Some(entry) = slot
+                && entry.flags == flags
+                && entry.pattern.is_identical_to(pattern)
+            {
+                return Some(map(&entry.compiled));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, pattern: Value, flags: i64, compiled: CachedPattern) {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot
+                && entry.flags == flags
+                && entry.pattern.is_identical_to(&pattern)
+            {
+                entry.compiled = compiled;
+                return;
+            }
+        }
+        let idx = self.next;
+        self.slots[idx] = Some(FastMemoEntry {
+            pattern,
+            flags,
+            compiled,
+        });
+        self.next = (idx + 1) % FAST_MEMO_SLOTS;
+    }
+}
+
 // Per-interpreter state (`gil_local!`):
 // (a) Why: the native functions have no module globals.  They raise the
 //     module's `error`, build instances of its `Pattern` / `Match` classes,
@@ -93,8 +175,9 @@ impl CacheKeyRef<'_> {
 //     subject string; `re.purge()` empties them.
 pyrust_core::gil_local! {
     static STATE: RefCell<Option<Rc<ModuleState>>> = const { RefCell::new(None) };
-    static CACHE: RefCell<IndexMap<CacheKey, Value>> = RefCell::new(IndexMap::new());
-    static CACHE2: RefCell<IndexMap<CacheKey, Value>> = RefCell::new(IndexMap::new());
+    static CACHE: RefCell<PatternCache> = RefCell::new(IndexMap::with_hasher(FxBuildHasher));
+    static CACHE2: RefCell<PatternCache> = RefCell::new(IndexMap::with_hasher(FxBuildHasher));
+    static FAST_MEMO: RefCell<FastMemo> = const { RefCell::new(FastMemo::new()) };
 }
 
 pub(super) fn install_state(state: ModuleState) {
@@ -110,6 +193,7 @@ pub(super) fn state() -> Result<Rc<ModuleState>> {
 
 /// `re.purge()`.
 pub(super) fn purge() {
+    FAST_MEMO.with(|memo| memo.borrow_mut().clear());
     CACHE.with(|cache| cache.borrow_mut().clear());
     CACHE2.with(|cache| cache.borrow_mut().clear());
 }
@@ -378,22 +462,27 @@ fn parse_pattern(
 }
 
 /// `_compiler.compile(pattern, flags)`.
-fn compile_new(interp: &mut Interpreter, pattern: &Value, flags: u32) -> Result<Value> {
+fn compile_new(
+    interp: &mut Interpreter,
+    pattern: &Value,
+    flags: u32,
+) -> Result<(Value, Option<Rc<PatternData>>)> {
     if flags & SRE_FLAG_DEBUG != 0 {
         let re_compiler = interp.load_module("re._compiler")?;
         let compile_fn = interp.get_attr(&re_compiler, "compile")?;
-        return call(
+        let compiled = call(
             interp,
             compile_fn,
             &[pattern.clone(), Value::int(i64::from(flags))],
-        );
+        )?;
+        return Ok((compiled, None));
     }
     let (istext, parsed) = parse_pattern(interp, pattern, flags)?;
     let flags = flags | parsed.state.flags;
     let groups = parsed.state.groups() - 1;
     let prog = compiler::compile(&parsed.seq, flags, groups, &parsed.state.groupwidths)
         .map_err(|err| re_error(interp, &err.0, None, None))?;
-    objects::new_pattern(PatternData::new(
+    let (value, data) = objects::new_pattern_with_data(PatternData::new(
         prog,
         pattern.clone(),
         flags,
@@ -404,7 +493,8 @@ fn compile_new(interp: &mut Interpreter, pattern: &Value, flags: u32) -> Result<
         } else {
             PatternKind::Bytes
         },
-    ))
+    ))?;
+    Ok((value, Some(data)))
 }
 
 /// The `flags` argument as an integer (`RegexFlag` is an `int`).
@@ -486,44 +576,48 @@ fn warn_deprecated(interp: &mut Interpreter, msg: &str) -> Result<()> {
     Ok(())
 }
 
-/// The body of `_compile` once `flags` is an integer.  `warn_template` is
-/// false inside `re.template()`, which silences the flag's own warning.
-fn compile_flags(
+/// Look up an exact `str`/`bytes` pattern in `FAST_MEMO`, then `CACHE2`, then
+/// `CACHE`, projecting the cached entry with `map`.
+#[inline]
+fn lookup_cached<R>(
+    pattern: &Value,
+    flags: i64,
+    key: &CacheKeyRef<'_>,
+    map: impl Fn(&CachedPattern) -> R,
+) -> Option<R> {
+    if let Some(hit) = FAST_MEMO.with(|memo| memo.borrow().get(pattern, flags, &map)) {
+        return Some(hit);
+    }
+    if let Some(found) = CACHE2.with(|cache| cache.borrow().get(key).cloned()) {
+        let out = map(&found);
+        FAST_MEMO.with(|memo| memo.borrow_mut().insert(pattern.clone(), flags, found));
+        return Some(out);
+    }
+    // An item in `_cache` moves to the end when it is found.
+    let found = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.get_index_of(key)?;
+        let last = cache.len() - 1;
+        cache.move_index(index, last);
+        cache.get_index(last).map(|(_, value)| value.clone())
+    });
+    if let Some(found) = found {
+        remember2(key.to_owned(), &found);
+        let out = map(&found);
+        FAST_MEMO.with(|memo| memo.borrow_mut().insert(pattern.clone(), flags, found));
+        return Some(out);
+    }
+    None
+}
+
+/// Slow path of `_compile` after a cache miss (or non-exact-str/bytes pattern).
+fn compile_flags_miss(
     interp: &mut Interpreter,
     pattern: &Value,
     flags: i64,
     warn_template: bool,
-) -> Result<Value> {
-    let key = match pattern.kind() {
-        ValueKind::Str(text) => Some(CacheKeyRef {
-            is_bytes: false,
-            flags,
-            text: text.as_bytes(),
-        }),
-        ValueKind::Bytes(raw) => Some(CacheKeyRef {
-            is_bytes: true,
-            flags,
-            text: raw.as_slice(),
-        }),
-        _ => None,
-    };
-    if let Some(key) = &key {
-        if let Some(found) = CACHE2.with(|cache| cache.borrow().get(key).cloned()) {
-            return Ok(found);
-        }
-        // An item in `_cache` moves to the end when it is found.
-        let found = CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let index = cache.get_index_of(key)?;
-            let last = cache.len() - 1;
-            cache.move_index(index, last);
-            cache.get_index(last).map(|(_, value)| value.clone())
-        });
-        if let Some(found) = found {
-            remember2(key.to_owned(), &found);
-            return Ok(found);
-        }
-    }
+    key: Option<CacheKeyRef<'_>>,
+) -> Result<(Value, Option<Rc<PatternData>>)> {
     if key.is_none() {
         if let Some(pat) = objects::pattern_data(pattern) {
             // `Pattern` with an exact `str`/`bytes`/`None` pattern is always
@@ -544,7 +638,7 @@ fn compile_flags(
                     "cannot process flags argument with a compiled pattern",
                 ));
             }
-            return Ok(pattern.clone());
+            return Ok((pattern.clone(), Some(pat)));
         }
         // The cache lookup hashes `(type(pattern), pattern, flags)`.
         call(
@@ -566,33 +660,127 @@ fn compile_flags(
              without an obvious purpose. Don't use it.",
         )?;
     }
-    let compiled = compile_new(interp, pattern, flag_bits)?;
+    let (compiled, data) = compile_new(interp, pattern, flag_bits)?;
     if flag_bits & SRE_FLAG_DEBUG != 0 {
-        return Ok(compiled);
+        return Ok((compiled, data));
     }
-    if let Some(key) = &key {
-        CACHE.with(|cache| {
+    if let (Some(key), Some(pat)) = (&key, &data) {
+        let entry = CachedPattern {
+            value: compiled.clone(),
+            data: Rc::clone(pat),
+        };
+        let evicted_primary = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.len() >= MAXCACHE {
+            let evicted = cache.len() >= MAXCACHE;
+            if evicted {
                 // Drop the least recently used item.
                 cache.shift_remove_index(0);
             }
-            cache.insert(key.to_owned(), compiled.clone());
+            cache.insert(key.to_owned(), entry.clone());
+            evicted
         });
-        remember2(key.to_owned(), &compiled);
+        if evicted_primary {
+            FAST_MEMO.with(|memo| memo.borrow_mut().clear());
+        }
+        remember2(key.to_owned(), &entry);
+        FAST_MEMO.with(|memo| memo.borrow_mut().insert(pattern.clone(), flags, entry));
     }
-    Ok(compiled)
+    Ok((compiled, data))
 }
 
-fn remember2(key: CacheKey, compiled: &Value) {
-    CACHE2.with(|cache| {
+#[inline]
+fn cache_key_ref(pattern: &Value, flags: i64) -> Option<CacheKeyRef<'_>> {
+    match pattern.kind() {
+        ValueKind::Str(text) => Some(CacheKeyRef {
+            is_bytes: false,
+            flags,
+            text: text.as_bytes(),
+        }),
+        ValueKind::Bytes(raw) => Some(CacheKeyRef {
+            is_bytes: true,
+            flags,
+            text: raw.as_slice(),
+        }),
+        _ => None,
+    }
+}
+
+/// The body of `_compile` once `flags` is an integer.  `warn_template` is
+/// false inside `re.template()`, which silences the flag's own warning.
+fn compile_flags(
+    interp: &mut Interpreter,
+    pattern: &Value,
+    flags: i64,
+    warn_template: bool,
+) -> Result<Value> {
+    let key = cache_key_ref(pattern, flags);
+    if let Some(key) = &key
+        && let Some(found) = lookup_cached(pattern, flags, key, |entry| entry.value.clone())
+    {
+        return Ok(found);
+    }
+    Ok(compile_flags_miss(interp, pattern, flags, warn_template, key)?.0)
+}
+
+/// Like `compile_flags`, returning only `Rc<PatternData>` so `re.findall` /
+/// `re.split` avoid cloning and dropping the `re.Pattern` `Value` on cache hits.
+fn compile_flags_data(
+    interp: &mut Interpreter,
+    pattern: &Value,
+    flags: i64,
+    warn_template: bool,
+) -> Result<Rc<PatternData>> {
+    let key = cache_key_ref(pattern, flags);
+    if let Some(key) = &key
+        && let Some(pat) = lookup_cached(pattern, flags, key, |entry| Rc::clone(&entry.data))
+    {
+        return Ok(pat);
+    }
+    let (compiled, data) = compile_flags_miss(interp, pattern, flags, warn_template, key)?;
+    match data {
+        Some(pat) => Ok(pat),
+        None => compiled_data(&compiled),
+    }
+}
+
+/// Like `compile_flags`, returning both the `re.Pattern` `Value` and its
+/// `Rc<PatternData>` so `re.match`/`search`/`sub`/`finditer` skip `pattern_data`.
+fn compile_flags_pair(
+    interp: &mut Interpreter,
+    pattern: &Value,
+    flags: i64,
+    warn_template: bool,
+) -> Result<(Value, Rc<PatternData>)> {
+    let key = cache_key_ref(pattern, flags);
+    if let Some(key) = &key
+        && let Some(pair) = lookup_cached(pattern, flags, key, |entry| {
+            (entry.value.clone(), Rc::clone(&entry.data))
+        })
+    {
+        return Ok(pair);
+    }
+    let (compiled, data) = compile_flags_miss(interp, pattern, flags, warn_template, key)?;
+    let pat = match data {
+        Some(pat) => pat,
+        None => compiled_data(&compiled)?,
+    };
+    Ok((compiled, pat))
+}
+
+fn remember2(key: CacheKey, compiled: &CachedPattern) {
+    let evicted = CACHE2.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= MAXCACHE2 {
+        let evicted = cache.len() >= MAXCACHE2;
+        if evicted {
             // Drop the oldest item.
             cache.shift_remove_index(0);
         }
         cache.insert(key, compiled.clone());
+        evicted
     });
+    if evicted {
+        FAST_MEMO.with(|memo| memo.borrow_mut().clear());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -633,77 +821,89 @@ fn compiled_data(pattern: &Value) -> Result<Rc<PatternData>> {
         .ok_or_else(|| PyError::runtime("re: compiled pattern has no state".into()))
 }
 
-/// Fast positional binder for `(pattern, string, flags=0)`.
-fn compile_pattern_string_flags(
-    interp: &mut Interpreter,
-    sig: &Sig,
-    args: &[ExpandedCallArg],
-) -> Result<(Value, Value)> {
-    match args {
-        [p, s] if p.name.is_none() && s.name.is_none() => {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            Ok((compiled, s.value.clone()))
-        }
-        [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
-            let flags = flags_int(interp, &f.value)?;
-            let compiled = compile_flags(interp, &p.value, flags, true)?;
-            Ok((compiled, s.value.clone()))
-        }
-        _ => {
-            let mut b = bind(sig, args)?;
-            let pattern = b.take_or_none(0);
-            let string = b.take_or_none(1);
-            let flags = b.take_or(2, zero);
-            let compiled = compile(interp, &pattern, &flags)?;
-            Ok((compiled, string))
-        }
-    }
-}
-
 /// `re.match` / `re.fullmatch` / `re.search`.
 pub(super) fn module_match(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
     mode: MatchMode,
 ) -> Result<Value> {
-    let sig = match mode {
-        MatchMode::Match => &SIG_MATCH,
-        MatchMode::FullMatch => &SIG_FULLMATCH,
-        MatchMode::Search => &SIG_SEARCH,
-    };
-    let (compiled, string) = match args {
+    match args {
         [p, s] if p.name.is_none() && s.name.is_none() => {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            let pat = compiled_data(&compiled)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, 0, true)?;
             let subj = Subject::new(interp, &pat, &s.value)?;
             return objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode);
         }
         [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
             let flags = flags_int(interp, &f.value)?;
-            let compiled = compile_flags(interp, &p.value, flags, true)?;
-            let pat = compiled_data(&compiled)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, flags, true)?;
             let subj = Subject::new(interp, &pat, &s.value)?;
             return objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode);
         }
-        _ => compile_pattern_string_flags(interp, sig, args)?,
+        _ => {}
+    }
+    let sig = match mode {
+        MatchMode::Match => &SIG_MATCH,
+        MatchMode::FullMatch => &SIG_FULLMATCH,
+        MatchMode::Search => &SIG_SEARCH,
     };
-    let pat = compiled_data(&compiled)?;
+    let mut b = bind(sig, args)?;
+    let pattern = b.take_or_none(0);
+    let string = b.take_or_none(1);
+    let flags = b.take_or(2, zero);
+    let flags = flags_int(interp, &flags)?;
+    let (compiled, pat) = compile_flags_pair(interp, &pattern, flags, true)?;
     let subj = Subject::new(interp, &pat, &string)?;
     objects::match_once(pat, &compiled, subj, 0, isize::MAX, mode)
 }
 
 /// `re.findall(pattern, string, flags=0)`.
 pub(super) fn module_findall(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let (compiled, string) = compile_pattern_string_flags(interp, &SIG_FINDALL, args)?;
-    let pat = compiled_data(&compiled)?;
+    match args {
+        [p, s] if p.name.is_none() && s.name.is_none() => {
+            let pat = compile_flags_data(interp, &p.value, 0, true)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return Ok(objects::findall_impl(&pat, &subj));
+        }
+        [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
+            let flags = flags_int(interp, &f.value)?;
+            let pat = compile_flags_data(interp, &p.value, flags, true)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return Ok(objects::findall_impl(&pat, &subj));
+        }
+        _ => {}
+    }
+    let mut b = bind(&SIG_FINDALL, args)?;
+    let pattern = b.take_or_none(0);
+    let string = b.take_or_none(1);
+    let flags = b.take_or(2, zero);
+    let flags = flags_int(interp, &flags)?;
+    let pat = compile_flags_data(interp, &pattern, flags, true)?;
     let subj = Subject::new(interp, &pat, &string)?;
-    objects::findall_impl(pat, subj)
+    Ok(objects::findall_impl(&pat, &subj))
 }
 
 /// `re.finditer(pattern, string, flags=0)`.
 pub(super) fn module_finditer(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let (compiled, string) = compile_pattern_string_flags(interp, &SIG_FINDITER, args)?;
-    let pat = compiled_data(&compiled)?;
+    match args {
+        [p, s] if p.name.is_none() && s.name.is_none() => {
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, 0, true)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return Ok(objects::finditer_impl(compiled, pat, subj));
+        }
+        [p, s, f] if p.name.is_none() && s.name.is_none() && f.name.is_none() => {
+            let flags = flags_int(interp, &f.value)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, flags, true)?;
+            let subj = Subject::new(interp, &pat, &s.value)?;
+            return Ok(objects::finditer_impl(compiled, pat, subj));
+        }
+        _ => {}
+    }
+    let mut b = bind(&SIG_FINDITER, args)?;
+    let pattern = b.take_or_none(0);
+    let string = b.take_or_none(1);
+    let flags = b.take_or(2, zero);
+    let flags = flags_int(interp, &flags)?;
+    let (compiled, pat) = compile_flags_pair(interp, &pattern, flags, true)?;
     let subj = Subject::new(interp, &pat, &string)?;
     Ok(objects::finditer_impl(compiled, pat, subj))
 }
@@ -716,15 +916,13 @@ pub(super) fn module_sub(
 ) -> Result<Value> {
     match args {
         [p, r, s] if p.name.is_none() && r.name.is_none() && s.name.is_none() => {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            let pat = compiled_data(&compiled)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, 0, true)?;
             return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, 0, subn);
         }
         [p, r, s, c]
             if p.name.is_none() && r.name.is_none() && s.name.is_none() && c.name.is_none() =>
         {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            let pat = compiled_data(&compiled)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, 0, true)?;
             let count = objects::ssize(interp, &c.value)?;
             return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, count, subn);
         }
@@ -736,8 +934,7 @@ pub(super) fn module_sub(
                 && f.name.is_none() =>
         {
             let flags = flags_int(interp, &f.value)?;
-            let compiled = compile_flags(interp, &p.value, flags, true)?;
-            let pat = compiled_data(&compiled)?;
+            let (compiled, pat) = compile_flags_pair(interp, &p.value, flags, true)?;
             let count = objects::ssize(interp, &c.value)?;
             return objects::sub_impl(interp, &compiled, pat, &r.value, &s.value, count, subn);
         }
@@ -749,8 +946,8 @@ pub(super) fn module_sub(
     let string = b.take_or_none(2);
     let count = b.take_or(3, zero);
     let flags = b.take_or(4, zero);
-    let compiled = compile(interp, &pattern, &flags)?;
-    let pat = compiled_data(&compiled)?;
+    let flags = flags_int(interp, &flags)?;
+    let (compiled, pat) = compile_flags_pair(interp, &pattern, flags, true)?;
     let count = objects::ssize(interp, &count)?;
     objects::sub_impl(interp, &compiled, pat, &repl, &string, count, subn)
 }
@@ -759,27 +956,24 @@ pub(super) fn module_sub(
 pub(super) fn module_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     match args {
         [p, s] if p.name.is_none() && s.name.is_none() => {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            let pat = compiled_data(&compiled)?;
+            let pat = compile_flags_data(interp, &p.value, 0, true)?;
             let subj = Subject::new(interp, &pat, &s.value)?;
-            return objects::split_impl(pat, subj, 0);
+            return Ok(objects::split_impl(&pat, &subj, 0));
         }
         [p, s, m] if p.name.is_none() && s.name.is_none() && m.name.is_none() => {
-            let compiled = compile_flags(interp, &p.value, 0, true)?;
-            let pat = compiled_data(&compiled)?;
+            let pat = compile_flags_data(interp, &p.value, 0, true)?;
             let maxsplit = objects::ssize(interp, &m.value)?;
             let subj = Subject::new(interp, &pat, &s.value)?;
-            return objects::split_impl(pat, subj, maxsplit);
+            return Ok(objects::split_impl(&pat, &subj, maxsplit));
         }
         [p, s, m, f]
             if p.name.is_none() && s.name.is_none() && m.name.is_none() && f.name.is_none() =>
         {
             let flags = flags_int(interp, &f.value)?;
-            let compiled = compile_flags(interp, &p.value, flags, true)?;
-            let pat = compiled_data(&compiled)?;
+            let pat = compile_flags_data(interp, &p.value, flags, true)?;
             let maxsplit = objects::ssize(interp, &m.value)?;
             let subj = Subject::new(interp, &pat, &s.value)?;
-            return objects::split_impl(pat, subj, maxsplit);
+            return Ok(objects::split_impl(&pat, &subj, maxsplit));
         }
         _ => {}
     }
@@ -788,11 +982,11 @@ pub(super) fn module_split(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
     let string = b.take_or_none(1);
     let maxsplit = b.take_or(2, zero);
     let flags = b.take_or(3, zero);
-    let compiled = compile(interp, &pattern, &flags)?;
-    let pat = compiled_data(&compiled)?;
+    let flags = flags_int(interp, &flags)?;
+    let pat = compile_flags_data(interp, &pattern, flags, true)?;
     let maxsplit = objects::ssize(interp, &maxsplit)?;
     let subj = Subject::new(interp, &pat, &string)?;
-    objects::split_impl(pat, subj, maxsplit)
+    Ok(objects::split_impl(&pat, &subj, maxsplit))
 }
 
 /// `re.compile(pattern, flags=0)`.
