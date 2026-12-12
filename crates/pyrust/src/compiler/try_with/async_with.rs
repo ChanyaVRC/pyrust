@@ -38,7 +38,8 @@ impl Compiler {
         let with_header_lineno = self.current_lineno;
 
         // mgr = expr
-        let ctx_reg = self.compile_expr(expr);
+        let raw_ctx_reg = self.compile_expr(expr);
+        let ctx_reg = self.preserve_with_ctx_reg(expr, raw_ctx_reg, alias.as_ref(), rest, body);
 
         // v = await mgr.__aenter__()
         // GetAttrForWith maps a missing dunder to TypeError (#1656), matching the
@@ -60,6 +61,7 @@ impl Compiler {
         // Bind alias if present.
         if let Some(tgt) = alias {
             self.compile_store_unpack_target(tgt, entered_reg);
+            self.mark_target_def(tgt);
         }
         self.free_temp(entered_reg);
 

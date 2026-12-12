@@ -1591,3 +1591,133 @@ fn compound_while_condition_is_retested_at_the_loop_bottom() {
         single.insns
     );
 }
+
+#[test]
+fn non_mutated_bare_local_with_keeps_zero_move_hot_path_4110() {
+    let function = |source: &str| (*compile_source(source).fn_protos[0].code).clone();
+
+    for source in [
+        "def f(cm):\n    with cm:\n        pass\n",
+        "def f(cm):\n    with cm as x:\n        pass\n",
+        "def f(cm):\n    with cm:\n        cm.attr = 1\n",
+        "def f(a, b):\n    with a, b:\n        pass\n",
+    ] {
+        let code = function(source);
+        let load_objs: Vec<Reg> = code
+            .insns
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::LoadSpecialForWith { obj, .. } => Some(*obj),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !load_objs.is_empty(),
+            "{source}: expected LoadSpecialForWith: {:?}",
+            code.insns
+        );
+        assert!(
+            load_objs.iter().all(|&obj| obj < code.num_locals),
+            "{source}: non-mutated bare local must stay in its local register (num_locals={}): {:?}",
+            code.num_locals,
+            code.insns
+        );
+        assert!(
+            !code
+                .insns
+                .iter()
+                .any(|insn| matches!(insn, Insn::Move(dst, src) if *dst >= code.num_locals && *src < code.num_locals)),
+            "{source}: non-mutated bare local must not emit a spill Move: {:?}",
+            code.insns
+        );
+    }
+
+    // Async with on a non-mutated bare local also keeps zero spill Move.
+    let async_code = function("async def f(acm):\n    async with acm:\n        pass\n");
+    let async_objs: Vec<Reg> = async_code
+        .insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::GetAttrForWith(_, obj, _, _) => Some(*obj),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !async_objs.is_empty() && async_objs.iter().all(|&obj| obj < async_code.num_locals),
+        "non-mutated async with bare local must stay in its local register: {:?}",
+        async_code.insns
+    );
+}
+
+#[test]
+fn mutated_bare_local_with_spills_context_manager_to_temp_4110() {
+    let function = |source: &str| (*compile_source(source).fn_protos[0].code).clone();
+
+    for source in [
+        "def f(cm):\n    with cm:\n        cm = 123\n",
+        "def f(cm):\n    with cm:\n        del cm\n",
+        "def f(cm):\n    with cm as cm:\n        pass\n",
+        "def f(cm):\n    with cm as (cm, y):\n        pass\n",
+        "def f(a, b):\n    with a, (a := b):\n        pass\n",
+        "def f(cm):\n    with cm:\n        return (cm := 123)\n",
+        "def f(cm):\n    with cm:\n        for cm in [1]:\n            pass\n",
+        "def f(cm):\n    with cm:\n        try:\n            pass\n        except ValueError as cm:\n            pass\n",
+        "def f(cm):\n    with cm:\n        match 1:\n            case cm:\n                pass\n",
+    ] {
+        let code = function(source);
+        let exit_objs: Vec<Reg> = code
+            .insns
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::LoadSpecialForWith { obj, proto: 1, .. } => Some(*obj),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !exit_objs.is_empty(),
+            "{source}: expected __exit__ LoadSpecialForWith: {:?}",
+            code.insns
+        );
+        assert!(
+            exit_objs.iter().any(|&obj| obj >= code.num_locals),
+            "{source}: mutated bare local must spill context manager into a temp (num_locals={}): {:?}",
+            code.num_locals,
+            code.insns
+        );
+    }
+
+    // Async with on a mutated bare local spills into a temp register.
+    let async_code = function("async def f(acm):\n    async with acm:\n        acm = 123\n");
+    let aexit_objs: Vec<Reg> = async_code
+        .insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::GetAttrForWith(_, obj, _, 4) => Some(*obj),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !aexit_objs.is_empty() && aexit_objs.iter().all(|&obj| obj >= async_code.num_locals),
+        "mutated async with bare local must spill context manager into a temp: {:?}",
+        async_code.insns
+    );
+
+    // Module-scope bare local spills defensively against live-namespace mutation.
+    let module_code = compile_source("cm = 1\nwith cm:\n    pass\n");
+    let mod_exit_objs: Vec<Reg> = module_code
+        .insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::LoadSpecialForWith { obj, proto: 1, .. } => Some(*obj),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !mod_exit_objs.is_empty()
+            && mod_exit_objs
+                .iter()
+                .all(|&obj| obj >= module_code.num_locals),
+        "module-scope bare local with must spill into a temp: {:?}",
+        module_code.insns
+    );
+}

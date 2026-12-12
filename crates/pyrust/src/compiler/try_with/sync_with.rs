@@ -22,7 +22,8 @@ impl Compiler {
         let with_header_lineno = self.current_lineno;
 
         // ctx = expr
-        let ctx_reg = self.compile_expr(expr);
+        let raw_ctx_reg = self.compile_expr(expr);
+        let ctx_reg = self.preserve_with_ctx_reg(expr, raw_ctx_reg, alias.as_ref(), rest, body);
 
         // VAR = ctx.__enter__()
         // The fused load converts AttributeError to TypeError exactly like
@@ -68,8 +69,8 @@ impl Compiler {
                     }
                 }
                 _ => {
-                    // Complex targets: just assign via the general mechanism
-                    // (simplified: ignore for now)
+                    self.compile_store_unpack_target(tgt, val_reg);
+                    self.mark_target_def(tgt);
                 }
             }
         }
