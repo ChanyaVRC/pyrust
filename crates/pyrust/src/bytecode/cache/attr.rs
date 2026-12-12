@@ -238,10 +238,14 @@ pub struct ClassObjAttrCacheEntry {
     pub value: pyrust_core::WeakValueCache,
 }
 
-/// Pre-classified call dispatch target for a cached native-module attribute
-/// (`module.Class(...)`, `module.func(...)`, #4107).
+/// Pre-classified call dispatch target for a cached module attribute
+/// (`module.Class(...)`, `module.func(...)`, #4107) or read-only `GetAttr`
+/// entry (`module.attr`, #4119).
 #[derive(Clone, Debug)]
 pub(crate) enum ModuleCallTarget {
+    /// Read-only `GetAttr` module attribute cache entry (#4119); never
+    /// executed as a `CallMethod` dispatch target.
+    ReadOnly,
     /// Ordinary Python function (`UserFunctionKind::Regular`).
     UserFunction,
     /// Registered built-in function or primitive class constructor with a
@@ -260,13 +264,13 @@ pub(crate) enum ModuleCallTarget {
     Generic,
 }
 
-/// Boxed payload for [`AttrCacheEntry::ModuleAttr`] (#4107).
+/// Boxed payload for [`AttrCacheEntry::ModuleAttr`] (#4107, #4119).
 ///
-/// Guards a native `PyModule` receiver (`filesystem_namespace().is_none()`,
-/// no `live_namespace`, no `deferred_init`) by its shared
-/// [`pyrust_core::ModuleMutationState`] provider identity and cached version.
-/// Holds the resolved callee only via [`pyrust_core::WeakValueCache`] so the
-/// cache never extends module-attribute lifetimes or closes reference cycles.
+/// Guards a native or filesystem `PyModule` receiver (no `live_namespace`, no
+/// `deferred_init`) by its shared [`pyrust_core::ModuleMutationState`]
+/// provider identity and cached version. Holds the resolved value/callee only
+/// via [`pyrust_core::WeakValueCache`] so the cache never extends
+/// module-attribute lifetimes or closes reference cycles.
 #[derive(Clone)]
 pub struct ModuleAttrCacheEntry {
     pub(crate) provider: pyrust_core::ModuleMutationState,
@@ -482,14 +486,16 @@ pub enum AttrCacheEntry {
     /// class pointer + version + epoch + metaclass) returns the cached value,
     /// which is exactly what `get_attr_class` returns for such a name.
     ClassObjAttr(Box<ClassObjAttrCacheEntry>),
-    /// Monomorphic native-module attribute call cache (`module.Class(...)`,
-    /// `module.func(...)`, #4107).  Filled on `Insn::CallMethod` sites when
-    /// the receiver is a native `PyModule` with compact `attrs` storage (no
-    /// `deferred_init`, no `live_namespace`, no `filesystem_namespace`) and a
-    /// non-dunder attribute stored directly on the module (excluding PEP 562
+    /// Monomorphic module attribute read/call cache (`module.attr`, #4119;
+    /// `module.Class(...)`, `module.func(...)`, #4107).  Filled on
+    /// `Insn::GetAttr` and `Insn::CallMethod` sites when the receiver is a
+    /// native or filesystem `PyModule` (no `deferred_init`, no
+    /// `live_namespace`, `cache_version().is_some()`) and a non-dunder
+    /// attribute stored directly on the module (excluding PEP 562
     /// `__getattr__` and synthesized dunders).  Guarded by
     /// `ModuleMutationState::same_provider` and `matches_cache_version`,
-    /// reusing `PlainClassPlan` / `UserFunction` / registry dispatch.
+    /// reusing `PlainClassPlan` / `UserFunction` / registry dispatch for
+    /// `CallMethod` and direct weak-value upgrades for `GetAttr`.
     ModuleAttr(Box<ModuleAttrCacheEntry>),
     /// Two-class instance-dict / `__slots__` read cache (#3674).  Built when an
     /// `InstanceAttr` / `SlotAttr` site sees a second, live class that also
@@ -717,7 +723,7 @@ impl AttrCacheEntry {
         }))
     }
 
-    /// Native-module attribute call entry (#4107), holding `callee` weakly.
+    /// Module attribute call/read entry (#4107, #4119), holding `callee` weakly.
     /// Returns `None` when `callee` cannot be represented without extending
     /// ownership or changing Python identity.
     pub(crate) fn module_attr(
@@ -733,6 +739,15 @@ impl AttrCacheEntry {
             callee,
             target,
         })))
+    }
+
+    /// Module attribute read-only entry for `Insn::GetAttr` (#4119).
+    pub(crate) fn module_attr_read(
+        provider: pyrust_core::ModuleMutationState,
+        version: u64,
+        value: &Value,
+    ) -> Option<Self> {
+        Self::module_attr(provider, version, value, ModuleCallTarget::ReadOnly)
     }
 }
 

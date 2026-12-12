@@ -155,6 +155,13 @@ pub(crate) enum ReadAttributeCachePlan {
         /// must leave to the slow path to materialise.
         may_defer_traceback: bool,
     },
+    /// Direct non-dunder attribute read on a native or filesystem `PyModule`
+    /// (#4119), guarded by `ModuleMutationState`.
+    ModuleAttr {
+        provider: pyrust_core::ModuleMutationState,
+        version: u64,
+        value: Value,
+    },
 }
 
 /// Resolution shape that a `CallMethod` inline cache may safely retain.
@@ -287,6 +294,40 @@ pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttri
             ReadAttributeCachePlan::Uncacheable,
             ReadAttributeCachePlan::ClassObj,
         );
+    }
+
+    if let ValueKind::PyModule(module) = target.kind() {
+        // Exclude all dunders (`__spec__`, `__loader__`, `__dict__`,
+        // `__annotations__`, `__getattr__`, synthesized module dunders).
+        // `spec_pending` on freshly imported native modules is only observed
+        // by `__spec__` / `__loader__` / `__dict__` (all dunders), so
+        // non-dunder lookups never trigger spec materialization.
+        if name.starts_with("__") && name.ends_with("__") {
+            return ReadAttributeCachePlan::Uncacheable;
+        }
+        let borrowed = module.borrow();
+        if borrowed.has_deferred_init() || borrowed.live_namespace().is_some() {
+            return ReadAttributeCachePlan::Uncacheable;
+        }
+        let Some(version) = borrowed.mutation_state_ref().cache_version() else {
+            return ReadAttributeCachePlan::Uncacheable;
+        };
+        // Require a live stored/lazy attribute directly in the module's
+        // authoritative namespace, excluding PEP 562 `__getattr__`, deletion
+        // tombstones, and `types.ModuleType` inherited attributes.
+        let Some(value) = borrowed
+            .get_attr_value(name)
+            .filter(|value| !value.is_unset())
+        else {
+            return ReadAttributeCachePlan::Uncacheable;
+        };
+        let provider = borrowed.mutation_state();
+        drop(borrowed);
+        return ReadAttributeCachePlan::ModuleAttr {
+            provider,
+            version,
+            value,
+        };
     }
 
     let Some(instance) = target.as_py_instance_rc() else {

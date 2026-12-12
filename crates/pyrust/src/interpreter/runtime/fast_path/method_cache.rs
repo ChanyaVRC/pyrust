@@ -597,8 +597,9 @@ impl Interpreter {
         );
     }
 
-    /// Build a `ModuleAttr` cache entry when `module` is an eligible native
-    /// module and `method` is a non-dunder attribute stored directly on it.
+    /// Build a `ModuleAttr` cache entry when `module` is an eligible native or
+    /// filesystem module and `method` is a non-dunder attribute stored directly
+    /// on it (#4107, #4119).
     fn build_module_attr_cache_entry(
         &mut self,
         module: &Rc<std::cell::RefCell<pyrust_core::PyModule>>,
@@ -616,16 +617,13 @@ impl Interpreter {
         }
         let (provider, version, callee) = {
             let borrowed = module.borrow();
-            if borrowed.has_deferred_init()
-                || borrowed.live_namespace().is_some()
-                || borrowed.filesystem_namespace().is_some()
-            {
+            if borrowed.has_deferred_init() || borrowed.live_namespace().is_some() {
                 return None;
             }
-            let version = borrowed.mutation_state().cache_version()?;
-            // Require a live stored/lazy attribute directly on the module,
-            // excluding PEP 562 `__getattr__`, deletion tombstones, and
-            // `types.ModuleType` inherited attributes.
+            let version = borrowed.mutation_state_ref().cache_version()?;
+            // Require a live stored/lazy attribute directly in the module's
+            // authoritative namespace, excluding PEP 562 `__getattr__`,
+            // deletion tombstones, and `types.ModuleType` inherited attributes.
             let callee = borrowed
                 .get_attr_value(method)
                 .filter(|value| !value.is_unset())?;
@@ -802,8 +800,9 @@ impl Interpreter {
             let cache = code.attr_cache.borrow();
             match cache.get(call_site_pc) {
                 Some(AttrCacheEntry::ModuleAttr(entry)) => {
-                    let mod_state = module.borrow().mutation_state();
-                    if !entry.provider.same_provider(&mod_state) {
+                    let borrowed = module.borrow();
+                    let mod_state = borrowed.mutation_state_ref();
+                    if !entry.provider.same_provider(mod_state) {
                         ResolvedModuleCall::Miss
                     } else if !entry.provider.matches_cache_version(entry.version) {
                         ResolvedModuleCall::ResetEmpty
@@ -851,12 +850,12 @@ impl Interpreter {
                                 },
                                 None => ResolvedModuleCall::ResetEmpty,
                             },
-                            ModuleCallTarget::PlainClass(_) | ModuleCallTarget::Generic => {
-                                match entry.callee.upgrade() {
-                                    Some(callee) => ResolvedModuleCall::Generic(callee),
-                                    None => ResolvedModuleCall::ResetEmpty,
-                                }
-                            }
+                            ModuleCallTarget::ReadOnly
+                            | ModuleCallTarget::PlainClass(_)
+                            | ModuleCallTarget::Generic => match entry.callee.upgrade() {
+                                Some(callee) => ResolvedModuleCall::Generic(callee),
+                                None => ResolvedModuleCall::ResetEmpty,
+                            },
                         }
                     }
                 }
