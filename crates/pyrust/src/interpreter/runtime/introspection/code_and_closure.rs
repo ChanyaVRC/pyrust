@@ -264,33 +264,33 @@ fn function_from_layout(
     precompiled_code: Option<Rc<dyn std::any::Any>>,
 ) -> UserFunction {
     let function = layout;
-    UserFunction {
-        id: crate::value::next_fn_id(),
-        kind: UserFunctionKind::Regular,
-        name: Rc::clone(&function.name),
-        qualname: Rc::clone(&function.qualname),
-        name_overrides: RefCell::new(None),
-        module: RefCell::new(Value::unset()),
-        doc: RefCell::new(function.doc.borrow().clone()),
-        attrs: RefCell::new(None),
-        annotations: RefCell::new(Value::unset()),
-        defaults_override: RefCell::new(None),
-        params: function
+    let params = if function.params.iter().all(|param| param.default.is_none()) {
+        function.params.clone()
+    } else {
+        function
             .params
             .iter()
             .map(|param| pyrust_core::UserFunctionParam {
                 default: None,
                 ..param.clone()
             })
-            .collect(),
+            .collect()
+    };
+    UserFunction {
+        id: crate::value::next_fn_id(),
+        kind: UserFunctionKind::Regular,
+        cold_meta: Rc::clone(&function.cold_meta),
+        name_overrides: RefCell::new(None),
+        module: RefCell::new(Value::unset()),
+        doc: RefCell::new(function.doc.borrow().clone()),
+        attrs: RefCell::new(None),
+        annotations: RefCell::new(Value::unset()),
+        defaults_override: RefCell::new(None),
+        params,
         param_binds: Rc::clone(&function.param_binds),
         memo_positional_parameter_count: function.memo_positional_parameter_count,
         trampoline_arity: std::cell::Cell::new(function.trampoline_arity.get()),
         self_bind: function.self_bind,
-        local_names: Rc::clone(&function.local_names),
-        local_index: Rc::clone(&function.local_index),
-        global_names: Rc::clone(&function.global_names),
-        nonlocal_names: Rc::clone(&function.nonlocal_names),
         env,
         closure_cells,
         is_memo_pure: std::cell::Cell::new(false),
@@ -940,23 +940,25 @@ impl Interpreter {
             None => UserFunction {
                 id: crate::value::next_fn_id(),
                 kind: UserFunctionKind::Regular,
-                name: Rc::from(co_name.as_str()),
-                qualname: Rc::from(co_qualname.as_str()),
+                cold_meta: Rc::new(pyrust_core::FnColdMeta {
+                    name: Rc::from(co_name.as_str()),
+                    qualname: Rc::from(co_qualname.as_str()),
+                    local_names: Rc::new(std::collections::HashSet::new()),
+                    local_index: Rc::new(std::collections::HashMap::new()),
+                    global_names: global_names_override.unwrap_or_default(),
+                    nonlocal_names: Rc::new(std::collections::HashSet::new()),
+                }),
                 name_overrides: RefCell::new(None),
                 module: RefCell::new(Value::unset()),
                 doc: RefCell::new(Value::none()),
                 attrs: RefCell::new(None),
                 annotations: RefCell::new(Value::unset()),
                 defaults_override: RefCell::new(None),
-                params: Vec::new(),
+                params: pyrust_core::UserFunctionParams::empty(),
                 param_binds: Rc::new(Vec::new()),
                 memo_positional_parameter_count: 0,
                 trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
                 self_bind: None,
-                local_names: Rc::new(std::collections::HashSet::new()),
-                local_index: Rc::new(std::collections::HashMap::new()),
-                global_names: global_names_override.unwrap_or_default(),
-                nonlocal_names: Rc::new(std::collections::HashSet::new()),
                 env,
                 closure_cells,
                 is_memo_pure: std::cell::Cell::new(false),
@@ -1097,31 +1099,35 @@ impl Interpreter {
                     precompiled_code,
                 );
                 // Keep `func`'s declared name/qualname for diagnostics & tracebacks.
-                t.name = Rc::clone(&func.name);
-                t.qualname = Rc::clone(&func.qualname);
+                // `Rc::make_mut` clones `FnColdMeta` so we never mutate `template`.
+                let meta = Rc::make_mut(&mut t.cold_meta);
+                meta.name = Rc::clone(&func.name);
+                meta.qualname = Rc::clone(&func.qualname);
                 t.trampoline_arity.set(UserFunction::TRAMPOLINE_INELIGIBLE);
                 t
             }
             None => UserFunction {
                 id: crate::value::next_fn_id(),
                 kind: UserFunctionKind::Regular,
-                name: Rc::clone(&func.name),
-                qualname: Rc::clone(&func.qualname),
+                cold_meta: Rc::new(pyrust_core::FnColdMeta {
+                    name: Rc::clone(&func.name),
+                    qualname: Rc::clone(&func.qualname),
+                    local_names: Rc::new(std::collections::HashSet::new()),
+                    local_index: Rc::new(std::collections::HashMap::new()),
+                    global_names: global_names_override.unwrap_or_default(),
+                    nonlocal_names: Rc::new(std::collections::HashSet::new()),
+                }),
                 name_overrides: RefCell::new(None),
                 module: RefCell::new(Value::unset()),
                 doc: RefCell::new(Value::none()),
                 attrs: RefCell::new(None),
                 annotations: RefCell::new(Value::unset()),
                 defaults_override: RefCell::new(None),
-                params: Vec::new(),
+                params: pyrust_core::UserFunctionParams::empty(),
                 param_binds: Rc::new(Vec::new()),
                 memo_positional_parameter_count: 0,
                 trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
                 self_bind: None,
-                local_names: Rc::new(std::collections::HashSet::new()),
-                local_index: Rc::new(std::collections::HashMap::new()),
-                global_names: global_names_override.unwrap_or_default(),
-                nonlocal_names: Rc::new(std::collections::HashSet::new()),
                 env: Rc::clone(&func.env),
                 closure_cells: orig_cells,
                 is_memo_pure: std::cell::Cell::new(false),

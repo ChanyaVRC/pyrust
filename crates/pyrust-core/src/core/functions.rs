@@ -99,24 +99,128 @@ impl Default for DefaultsOverride {
     }
 }
 
+/// Immutable parameter slice shared via `Rc<[UserFunctionParam]>` (#4134).
+///
+/// For default-free functions (`FnProto::static_params = Some(...)`),
+/// `MakeFunction` clones a single `Rc` instead of allocating a fresh `Vec` and
+/// rebuilding every `UserFunctionParam` on each closure creation.  Per-function
+/// `f.__defaults__` / `f.__kwdefaults__` mutations live in `defaults_override`
+/// and never mutate `params` in place.
+///
+/// Transparently wraps `Rc<[UserFunctionParam]>` so read sites keep slice
+/// methods/indexing via `Deref<Target = [UserFunctionParam]>` and `for p in
+/// &f.params` via `IntoIterator`.
+#[derive(Debug, Clone)]
+#[repr(transparent)]
+pub struct UserFunctionParams(pub Rc<[UserFunctionParam]>);
+
+impl UserFunctionParams {
+    #[inline]
+    pub fn empty() -> Self {
+        Self(Rc::from([]))
+    }
+
+    #[inline]
+    pub fn from_vec(params: Vec<UserFunctionParam>) -> Self {
+        Self(Rc::from(params))
+    }
+}
+
+impl Default for UserFunctionParams {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl From<Vec<UserFunctionParam>> for UserFunctionParams {
+    #[inline]
+    fn from(params: Vec<UserFunctionParam>) -> Self {
+        Self::from_vec(params)
+    }
+}
+
+impl From<Rc<[UserFunctionParam]>> for UserFunctionParams {
+    #[inline]
+    fn from(params: Rc<[UserFunctionParam]>) -> Self {
+        Self(params)
+    }
+}
+
+impl FromIterator<UserFunctionParam> for UserFunctionParams {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = UserFunctionParam>>(iter: T) -> Self {
+        Self(Rc::from_iter(iter))
+    }
+}
+
+impl std::ops::Deref for UserFunctionParams {
+    type Target = [UserFunctionParam];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a UserFunctionParams {
+    type Item = &'a UserFunctionParam;
+    type IntoIter = std::slice::Iter<'a, UserFunctionParam>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Immutable cold per-prototype metadata shared via `Rc<FnColdMeta>` between
+/// `FnProto` and every `UserFunction` instantiated from it (#4134).
+///
+/// Grouping these 6 cold fields cuts `MakeFunction` from 6 separate `Rc::clone`
+/// bumps down to 1 and trims `UserFunction` by 56 bytes while keeping hot call
+/// fields (`precompiled_code`, `param_binds`, `params`, `trampoline_arity`,
+/// `env`, `closure_cells`) directly on `UserFunction` for zero extra indirection.
+#[derive(Debug, Clone)]
+pub struct FnColdMeta {
+    /// The bare function name as declared.  Used for self-recursive slot lookup
+    /// and error messages.  Do not mutate through this field; user code that
+    /// assigns `f.__name__ = "x"` writes to `name_overrides` instead.
+    pub name: Rc<str>,
+    /// Fully-qualified compile-time name (e.g. `"outer.<locals>.inner"`).
+    /// Exposed as `f.__qualname__`.  User code that assigns `f.__qualname__ = "x"`
+    /// writes to `name_overrides` instead.
+    pub qualname: Rc<str>,
+    pub local_names: NameSet,
+    pub local_index: Rc<HashMap<String, u32>>,
+    pub global_names: NameSet,
+    pub nonlocal_names: NameSet,
+}
+
+impl FnColdMeta {
+    /// Build a `FnColdMeta` with empty local/global/nonlocal tables.
+    pub fn empty(name: impl Into<Rc<str>>, qualname: impl Into<Rc<str>>) -> Self {
+        Self {
+            name: name.into(),
+            qualname: qualname.into(),
+            local_names: Rc::new(HashSet::new()),
+            local_index: Rc::new(HashMap::new()),
+            global_names: Rc::new(HashSet::new()),
+            nonlocal_names: Rc::new(HashSet::new()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UserFunction {
     /// Globally unique identity for fn_cache keying — stable across Rc drops/reallocations.
     pub id: u64,
     pub kind: UserFunctionKind,
-    /// The bare function name as declared.  Used for self-recursive slot lookup
-    /// and error messages.  Do not mutate through this field; user code that
-    /// assigns `f.__name__ = "x"` writes to `name_overrides` instead.
-    ///
-    /// `Rc<str>` (#2256): the declared name is immutable per-`def`, so every
-    /// closure produced by the same `def` shares one allocation instead of each
-    /// carrying its own `String` copy.  Derefs to `str`, so read sites are
-    /// unchanged; `.clone()` is a cheap refcount bump.
-    pub name: Rc<str>,
-    /// Fully-qualified compile-time name (e.g. `"outer.<locals>.inner"`).
-    /// Exposed as `f.__qualname__`.  User code that assigns `f.__qualname__ = "x"`
-    /// writes to `name_overrides` instead.  `Rc<str>` shared per-`def` (#2256).
-    pub qualname: Rc<str>,
+    /// Shared immutable cold prototype metadata (`name`, `qualname`,
+    /// `local_names`, `local_index`, `global_names`, `nonlocal_names`),
+    /// exposed directly on `UserFunction` via `Deref<Target = FnColdMeta>` (#4134).
+    /// User overrides for `f.__name__` / `f.__qualname__` live in `name_overrides`
+    /// and never mutate this shared `Rc<FnColdMeta>`.
+    pub cold_meta: Rc<FnColdMeta>,
     /// Lazily-boxed user overrides for `f.__name__` / `f.__qualname__` (#2256).
     /// `None` (the common case — virtually every function and closure) falls back
     /// to `name` / `qualname` and costs one pointer instead of two inline
@@ -179,7 +283,7 @@ pub struct UserFunction {
     /// `defaults_value` / `kwdefaults_value` / `positional_default` /
     /// `kwonly_default` / `set_defaults_override` / `set_kwdefaults_override`.
     pub defaults_override: RefCell<Option<Box<DefaultsOverride>>>,
-    pub params: Vec<UserFunctionParam>,
+    pub params: UserFunctionParams,
     /// Precomputed bind target for each parameter (parallel to `params`),
     /// resolved once at compile time so the call path binds positional args by
     /// direct register index rather than hashing the parameter name on every
@@ -215,10 +319,6 @@ pub struct UserFunction {
     /// slot / is a cell var.  Avoids a per-call `local_index` hash + `cell_vars`
     /// scan for the recursion self-bind.
     pub self_bind: Option<u32>,
-    pub local_names: NameSet,
-    pub local_index: Rc<HashMap<String, u32>>,
-    pub global_names: NameSet,
-    pub nonlocal_names: NameSet,
     /// Defining namespace (`Namespace`-backed `Environment`: module, class, or
     /// PEP 695 type-param scope). Never an enclosing function call's `Environment`
     /// (issue #452).
@@ -254,6 +354,22 @@ pub struct UserFunction {
     /// object that was passed to `staticmethod(f)` / `classmethod(f)`, preserving
     /// `sm.__func__ is f` identity.  `None` for `Regular` and `Builtin` functions.
     pub wrapped_func: Option<Rc<UserFunction>>,
+}
+
+impl std::ops::Deref for UserFunction {
+    type Target = FnColdMeta;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold_meta
+    }
+}
+
+impl std::ops::DerefMut for UserFunction {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.cold_meta)
+    }
 }
 
 impl UserFunction {

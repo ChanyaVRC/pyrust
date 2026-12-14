@@ -207,9 +207,16 @@ impl Compiler {
                 _ => None,
             }
         };
-        self.fn_protos.push(FnProto {
+        let cold_meta = Rc::new(pyrust_core::FnColdMeta {
             name: Rc::from(name),
             qualname: Rc::from(class_qualname.as_str()),
+            local_names,
+            local_index: body_index_rc,
+            global_names: body_global,
+            nonlocal_names: body_nonlocal_rc,
+        });
+        self.fn_protos.push(FnProto {
+            cold_meta,
             param_spec: Rc::new(FnParamSpec {
                 names: SmallVec::new(),
                 has_default: SmallVec::new(),
@@ -218,13 +225,12 @@ impl Compiler {
                 is_keyword_only: SmallVec::new(),
                 is_positional_only: SmallVec::new(),
             }),
+            static_params: Some(pyrust_core::UserFunctionParams::empty()),
             code: Rc::new(body_code),
-            local_index: body_index_rc,
             param_binds: Rc::new(Vec::new()),
+            memo_positional_parameter_count: 0,
+            trampoline_arity: pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE,
             self_bind: None,
-            local_names,
-            global_names: body_global,
-            nonlocal_names: body_nonlocal_rc,
             is_memo_pure: false,
             annotation_keys: SmallVec::new(),
             docstring: class_docstring,

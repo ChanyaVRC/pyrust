@@ -213,31 +213,27 @@ mod vm_tests {
 
     fn cache_test_user_function() -> Value {
         use std::cell::RefCell;
-        use std::collections::{HashMap, HashSet};
         use std::rc::Rc;
 
-        use pyrust_core::{Environment, UserFunction, UserFunctionKind, next_fn_id};
+        use pyrust_core::{
+            Environment, FnColdMeta, UserFunction, UserFunctionKind, UserFunctionParams, next_fn_id,
+        };
 
         Value::user_function(Rc::new(UserFunction {
             id: next_fn_id(),
             kind: UserFunctionKind::Regular,
-            name: Rc::from("cache_test"),
-            qualname: Rc::from("cache_test"),
+            cold_meta: Rc::new(FnColdMeta::empty("cache_test", "cache_test")),
             name_overrides: RefCell::new(None),
             module: RefCell::new(Value::unset()),
             doc: RefCell::new(Value::none()),
             attrs: RefCell::new(None),
             annotations: RefCell::new(Value::unset()),
             defaults_override: RefCell::new(None),
-            params: Vec::new(),
+            params: UserFunctionParams::empty(),
             param_binds: Rc::new(Vec::new()),
             memo_positional_parameter_count: 0,
             trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
             self_bind: None,
-            local_names: Rc::new(HashSet::new()),
-            local_index: Rc::new(HashMap::new()),
-            global_names: Rc::new(HashSet::new()),
-            nonlocal_names: Rc::new(HashSet::new()),
             env: Environment::new(None),
             closure_cells: smallvec::SmallVec::new(),
             is_memo_pure: std::cell::Cell::new(false),

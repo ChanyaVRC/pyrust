@@ -6,6 +6,7 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         .map(|mut proto| {
             let inner = Rc::try_unwrap(proto.code).unwrap_or_else(|rc| (*rc).clone());
             proto.code = Rc::new(optimize_fn_code(inner));
+            proto.refresh_trampoline_arity();
             proto
         })
         .collect();

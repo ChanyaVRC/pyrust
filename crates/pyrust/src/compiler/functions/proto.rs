@@ -248,17 +248,28 @@ impl Compiler {
         } else {
             crate::bytecode::compute_self_bind(name, &inner_index_rc, inner_code.own_cell_slots())
         };
-        self.fn_protos.push(FnProto {
+        let static_params = FnProto::compute_static_params(&param_spec);
+        let memo_positional_parameter_count =
+            FnProto::compute_memo_positional_parameter_count(&param_spec);
+        let code = Rc::new(inner_code);
+        let trampoline_arity = FnProto::compute_trampoline_arity(&param_spec, &code);
+        let cold_meta = Rc::new(pyrust_core::FnColdMeta {
             name: Rc::from(name),
             qualname: Rc::from(fn_qualname.as_str()),
-            param_spec,
-            code: Rc::new(inner_code),
-            local_index: inner_index_rc,
-            param_binds,
-            self_bind,
             local_names,
+            local_index: inner_index_rc,
             global_names: inner_global_rc,
             nonlocal_names: inner_nonlocal_rc,
+        });
+        self.fn_protos.push(FnProto {
+            cold_meta,
+            param_spec,
+            static_params,
+            code,
+            param_binds,
+            memo_positional_parameter_count,
+            trampoline_arity,
+            self_bind,
             is_memo_pure,
             annotation_keys,
             docstring: fn_docstring,

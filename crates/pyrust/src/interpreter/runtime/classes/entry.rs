@@ -1,3 +1,65 @@
+/// Cold helper: materialize `UserFunctionParams` for prototypes that have at
+/// least one default-value expression. Pre-validating default registers lets
+/// `(0..n).map(...).collect::<Rc<[UserFunctionParam]>>()` hit stdlib's
+/// `TrustedLen` specialization for a single `RcBox` allocation with zero
+/// intermediate `Vec` malloc/free (#4134).
+#[inline(never)]
+fn build_params_with_defaults(
+    param_spec: &crate::bytecode::FnParamSpec,
+    regs: &RegSlice,
+    defs_base: crate::bytecode::Reg,
+    num_locals: crate::bytecode::Reg,
+) -> Result<pyrust_core::UserFunctionParams> {
+    let mut defs_count = 0u32;
+    for &has_def in &param_spec.has_default {
+        if has_def {
+            let reg = defs_base + defs_count;
+            if regs[reg as usize].is_unset() {
+                vm_read(regs, reg, num_locals)?;
+            }
+            defs_count += 1;
+        }
+    }
+    let mut def_slot = 0u32;
+    let params: Rc<[UserFunctionParam]> = (0..param_spec.names.len())
+        .map(|i| {
+            let default = if param_spec.has_default[i] {
+                let v = regs[(defs_base + def_slot) as usize].clone();
+                def_slot += 1;
+                Some(v)
+            } else {
+                None
+            };
+            UserFunctionParam {
+                name: param_spec.names[i],
+                default,
+                is_args: param_spec.is_args[i],
+                is_kwargs: param_spec.is_kwargs[i],
+                is_keyword_only: param_spec.is_keyword_only[i],
+                is_positional_only: param_spec.is_positional_only[i],
+            }
+        })
+        .collect();
+    Ok(pyrust_core::UserFunctionParams(params))
+}
+
+/// Cold helper: materialize the `f.__annotations__` dict only when the
+/// function prototype actually carries annotations (#4134).
+#[inline(never)]
+fn build_annotations_dict(
+    annotation_keys: &[pyrust_core::Symbol],
+    regs: &RegSlice,
+    annots_base: crate::bytecode::Reg,
+    num_locals: crate::bytecode::Reg,
+) -> Result<Value> {
+    let mut annotations_map: PyDict = PyDict::default();
+    for (i, key) in annotation_keys.iter().enumerate() {
+        let val = vm_read(regs, annots_base + i as u32, num_locals)?;
+        annotations_map.insert(PyKey::str_from(key.as_str()), val);
+    }
+    Ok(Value::dict(annotations_map))
+}
+
 // Function/class statement materialization and metaclass orchestration.
 impl Interpreter {
     /// Build a user function value from a compiled `FnProto`.
@@ -24,21 +86,19 @@ impl Interpreter {
             ))
         })?;
         let proto_code = Rc::clone(&proto.code);
-        let proto_name = proto.name.clone();
-        let proto_qualname = proto.qualname.clone();
-        let proto_local_index = Rc::clone(&proto.local_index);
+        let proto_cold_meta = Rc::clone(&proto.cold_meta);
         let proto_param_binds = Rc::clone(&proto.param_binds);
         let proto_self_bind = proto.self_bind;
-        let proto_local_names = Rc::clone(&proto.local_names);
-        let proto_global_names = Rc::clone(&proto.global_names);
-        let proto_nonlocal_names = Rc::clone(&proto.nonlocal_names);
-        let param_spec = Rc::clone(&proto.param_spec);
-        let annotation_keys = proto.annotation_keys.clone();
         let is_memo_pure = proto.is_memo_pure;
+        let memo_positional_parameter_count = proto.memo_positional_parameter_count;
+        let trampoline_arity = proto.trampoline_arity;
         let proto_doc = proto.docstring_value();
         let mut closure_cells: smallvec::SmallVec<[pyrust_core::CellSlot; 2]> =
-            smallvec::SmallVec::with_capacity(proto.closure_capture_map.len());
+            smallvec::SmallVec::new();
         if !proto.closure_capture_map.is_empty() {
+            if proto.closure_capture_map.len() > 2 {
+                closure_cells.reserve(proto.closure_capture_map.len());
+            }
             let active_cells = cells.as_slice();
             for src in &proto.closure_capture_map {
                 match *src {
@@ -49,64 +109,18 @@ impl Interpreter {
             }
         }
 
-        let mut params = Vec::with_capacity(param_spec.names.len());
-        let mut def_slot = 0u32;
-        for i in 0..param_spec.names.len() {
-            let default = if param_spec.has_default[i] {
-                let v = vm_read(regs, defs_base + def_slot, num_locals)?;
-                def_slot += 1;
-                Some(v)
-            } else {
-                None
-            };
-            params.push(UserFunctionParam {
-                name: param_spec.names[i],
-                default,
-                is_args: param_spec.is_args[i],
-                is_kwargs: param_spec.is_kwargs[i],
-                is_keyword_only: param_spec.is_keyword_only[i],
-                is_positional_only: param_spec.is_positional_only[i],
-            });
-        }
-        let mut positional_count = 0usize;
-        let mut has_non_plain_param = false;
-        for parameter in &params {
-            if parameter.is_args || parameter.is_kwargs || parameter.is_keyword_only {
-                has_non_plain_param = true;
-            } else {
-                positional_count += 1;
-            }
-        }
-        let memo_positional_parameter_count = u16::try_from(positional_count).unwrap_or(u16::MAX);
-        // A `global` declaration does not disqualify a callee (#3423): the
-        // trampoline swaps in the callee's defining env and publishes its
-        // function frame view exactly like a native call, which is all
-        // `active_frame_declares_global` consults.
-        let trampoline_arity = if !has_non_plain_param
-            && !proto_code.is_generator
-            && !proto_code.is_coroutine
-            && !proto_code.has_exc_handlers
-            && !proto_code.has_own_cells()
-        {
-            u16::try_from(params.len())
-                .ok()
-                .filter(|&arity| arity < pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE)
-                .unwrap_or(pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE)
+        let params = if let Some(static_params) = &proto.static_params {
+            static_params.clone()
         } else {
-            pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
+            build_params_with_defaults(&proto.param_spec, regs, defs_base, num_locals)?
         };
-        let mut annotations_map: PyDict = PyDict::default();
-        for (i, key) in annotation_keys.iter().enumerate() {
-            let val = vm_read(regs, annots_base + i as u32, num_locals)?;
-            annotations_map.insert(PyKey::str_from(key.as_str()), val);
-        }
-        // #2256: don't eagerly allocate an empty dict for the (common)
+        // #2256 / #4134: don't eagerly allocate an empty dict for the (common)
         // unannotated function — store the `unset()` sentinel and let
         // `__annotations__` materialise lazily on first access.
-        let annotations = if annotations_map.is_empty() {
+        let annotations = if proto.annotation_keys.is_empty() {
             Value::unset()
         } else {
-            Value::dict(annotations_map)
+            build_annotations_dict(&proto.annotation_keys, regs, annots_base, num_locals)?
         };
         // #4039: CPython's `PyFunction_New` stores `globals["__name__"]`
         // verbatim, or NULL (read back as `None`) when the key is absent, as
@@ -121,8 +135,7 @@ impl Interpreter {
         let func = Rc::new(UserFunction {
             id: crate::value::next_fn_id(),
             kind: crate::value::UserFunctionKind::Regular,
-            name: proto_name,
-            qualname: proto_qualname,
+            cold_meta: proto_cold_meta,
             name_overrides: std::cell::RefCell::new(None),
             // #4039: the defining globals' `__name__`, shared by refcount with
             // the namespace binding (no per-closure heap `String`, #2256).
@@ -139,10 +152,6 @@ impl Interpreter {
             memo_positional_parameter_count,
             trampoline_arity: std::cell::Cell::new(trampoline_arity),
             self_bind: proto_self_bind,
-            local_names: proto_local_names,
-            local_index: proto_local_index,
-            global_names: proto_global_names,
-            nonlocal_names: proto_nonlocal_names,
             env: Rc::clone(&self.env),
             closure_cells,
             is_memo_pure: std::cell::Cell::new(is_memo_pure),
