@@ -822,7 +822,7 @@ assert gc.get_referents(c) == [m.NativeCounter, {}]
     assert_eq!(inst.attrs.slot_len(), 0);
     assert!(inst.attrs.slots_snapshot().is_empty());
     assert!(inst.attrs.get_slot("__pyrust_native_state__").is_none());
-    assert!(inst.attrs.native_state().is_some());
+    assert!(inst.attrs.has_native_state());
 }
 
 #[test]

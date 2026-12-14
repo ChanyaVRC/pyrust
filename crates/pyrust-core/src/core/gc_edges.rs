@@ -250,14 +250,14 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                 for (_, v) in &aux.native_slots {
                     visitor.value(v);
                 }
-                if let Some(v) = &aux.native_state {
+                if let NativeStatePayload::Builtin(v) = &aux.native_state {
                     visitor.value(v);
                 }
                 for (_, v) in &aux.member_slots {
                     visitor.value(v);
                 }
-                if let Some(bd) = &aux.builtin_data {
-                    visitor.value(bd);
+                if !aux.builtin_data.is_unset() {
+                    visitor.value(&aux.builtin_data);
                 }
             }
             GcTraverse::Complete

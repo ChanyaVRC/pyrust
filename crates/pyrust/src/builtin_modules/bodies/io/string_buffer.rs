@@ -41,9 +41,8 @@ use std::rc::Rc;
 
 use pyrust_core::{str_codepoint_count, str_codepoint_offset};
 
-use crate::builtin_modules::macros::native_state::set_native_state;
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value, ValueKind};
+use crate::value::{PyInstance, Value};
 
 use super::{get_pos, set_pos};
 
@@ -331,9 +330,9 @@ fn with_state<R>(
 ) -> Result<R> {
     let handle = {
         let borrow = inst.borrow();
-        match borrow.attrs.native_state().map(Value::kind) {
-            Some(ValueKind::BuiltinObject { state, .. }) => Rc::clone(state),
-            _ => return Err(uninitialized()),
+        match borrow.attrs.native_state_inline() {
+            Some(state) => Rc::clone(state),
+            None => return Err(uninitialized()),
         }
     };
     let mut guard = handle.try_borrow_mut().map_err(|_| {
@@ -359,15 +358,15 @@ fn clamp_start(position: i64, char_len: usize) -> usize {
 /// Reset the stream: empty buffer, cursor 0, open, nothing seen, `newline`
 /// mode. A fresh state also detaches any state another instance shares.
 fn reset(inst: &Rc<RefCell<PyInstance>>, newline: Newline) -> Result<()> {
-    {
+    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(StringIoState::new(newline)));
+    let replaced = {
         let mut attrs = inst.borrow_mut();
         attrs.attrs.insert_slot("_pos", Value::int(0));
         attrs.attrs.insert_slot("_closed", Value::bool_(false));
-    }
-    set_native_state(
-        &Value::py_instance(Rc::clone(inst)),
-        StringIoState::new(newline),
-    )
+        attrs.attrs.set_native_state_inline(state)
+    };
+    drop(replaced);
+    Ok(())
 }
 
 /// `StringIO.__init__` state set-up: the initial value goes through the same

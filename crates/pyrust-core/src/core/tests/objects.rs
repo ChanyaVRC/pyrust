@@ -1358,3 +1358,119 @@ fn is_identical_to_fast_paths_agree_with_object_id() {
     assert!(big.is_identical_to(&big_alias));
     assert!(!Value::int(1).is_identical_to(&Value::bool_(true)));
 }
+
+#[test]
+fn v14_a1_instance_attrs_aux_size_and_recycling() {
+    use crate::NativeStatePayload;
+    use std::any::Any;
+
+    // Report exact sizes for verification and pin the 128-byte ceiling.
+    assert_eq!(std::mem::size_of::<InstanceAttrs>(), 48);
+    assert!(
+        std::mem::size_of::<NativeStatePayload>() <= 24,
+        "NativeStatePayload grew to {} B",
+        std::mem::size_of::<NativeStatePayload>()
+    );
+    eprintln!(
+        "v14_a1 sizes: InstanceAttrs={} NativeStatePayload={} InstanceAttrsAux={}",
+        std::mem::size_of::<InstanceAttrs>(),
+        std::mem::size_of::<NativeStatePayload>(),
+        std::mem::size_of::<crate::object_model::InstanceAttrsAux>(),
+    );
+
+    // Private thread isolates TLS pools from concurrent tests.
+    std::thread::spawn(|| {
+        // 1. Inline native state construction & recycling via SPARE_NATIVE_STATE_AUX.
+        let payload_rc: Rc<RefCell<dyn Any>> = Rc::new(RefCell::new(42_u64));
+        let attrs = InstanceAttrs::from_native_state_inline(Rc::clone(&payload_rc));
+        assert!(attrs.has_native_state());
+        assert!(attrs.native_state().is_none());
+        assert_eq!(
+            attrs
+                .native_state_inline()
+                .unwrap()
+                .borrow()
+                .downcast_ref::<u64>(),
+            Some(&42)
+        );
+        assert_eq!(Rc::strong_count(&payload_rc), 2);
+        drop(attrs);
+        assert_eq!(
+            Rc::strong_count(&payload_rc),
+            1,
+            "parked SPARE_NATIVE_STATE_AUX must not retain inline native state"
+        );
+
+        // Next inline native-state instance reuses the parked block cleanly.
+        let next_rc: Rc<RefCell<dyn Any>> = Rc::new(RefCell::new(99_u64));
+        let next = InstanceAttrs::from_native_state_inline(Rc::clone(&next_rc));
+        assert!(!next.is_finalized());
+        assert_eq!(next.slot_len(), 0);
+        assert_eq!(next.member_slot_len(), 0);
+        assert!(next.builtin_data().is_none());
+        assert_eq!(
+            next.native_state_inline()
+                .unwrap()
+                .borrow()
+                .downcast_ref::<u64>(),
+            Some(&99)
+        );
+        drop(next);
+        assert_eq!(Rc::strong_count(&next_rc), 1);
+
+        // 2. Unspilled __slots__ member_slots recycle via SPARE_NATIVE_STATE_AUX
+        // without retaining values or leaking into subsequent instances.
+        let s1 = MemberSlotId::fresh();
+        let s2 = MemberSlotId::fresh();
+        let val = Value::list(vec![]);
+        let mut slotted = InstanceAttrs::new();
+        slotted.insert_member_slot(s1, val.clone());
+        slotted.insert_member_slot(s2, Value::int(7));
+        assert_eq!(slotted.member_slot_len(), 2);
+        drop(slotted);
+        assert_eq!(val.refcount(), 1);
+
+        let mut slotted2 = InstanceAttrs::new();
+        slotted2.insert_member_slot(s1, Value::int(11));
+        assert_eq!(slotted2.member_slot_len(), 1);
+        assert_eq!(
+            slotted2.get_member_slot(s1).and_then(Value::as_int),
+            Some(11)
+        );
+        assert!(slotted2.get_member_slot(s2).is_none());
+        drop(slotted2);
+
+        // 3. Small inline entries recycle via SPARE_INLINE_ENTRIES without
+        // retaining keys or values.
+        let key_a: Rc<str> = Rc::from("a");
+        let key_b: Rc<str> = Rc::from("b");
+        let item = Value::list(vec![]);
+        let mut inline = InstanceAttrs::new();
+        inline.append_first_inline_keyed(&key_a, item.clone(), 4);
+        inline.insert_inline("b", Value::int(2));
+        assert_eq!(inline.inline_len(), 2);
+        drop(inline);
+        assert_eq!(item.refcount(), 1);
+        assert_eq!(Rc::strong_count(&key_a), 1);
+
+        let mut inline2 = InstanceAttrs::new();
+        inline2.append_first_inline_keyed(&key_b, Value::int(3), 4);
+        assert_eq!(inline2.inline_len(), 1);
+        assert!(inline2.get("a").is_none());
+        assert_eq!(inline2.get("b").and_then(Value::as_int), Some(3));
+        drop(inline2);
+
+        // 4. Pool bounds hold under bulk drops.
+        let batch: Vec<InstanceAttrs> = (0..64)
+            .map(|i| {
+                let mut a = InstanceAttrs::new();
+                a.append_first_inline_keyed(&key_a, Value::int(i), 4);
+                a.insert_member_slot(s1, Value::int(i));
+                a
+            })
+            .collect();
+        drop(batch);
+    })
+    .join()
+    .expect("v14_a1 aux & entries recycling must not panic");
+}

@@ -208,7 +208,9 @@ pub(crate) fn link_class_bases(cls: &Rc<RefCell<PyClass>>, bases: Vec<Rc<RefCell
 /// user code cannot inspect or corrupt the Rust payload.
 pub(crate) mod native_state {
     use super::*;
-    use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, builtin_ops_is};
+    use pyrust_core::{
+        BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, NativeStatePayload, builtin_ops_is,
+    };
     use std::any::TypeId;
 
     /// Registry/type name every native-state carrier table presents, including
@@ -323,60 +325,118 @@ pub(crate) mod native_state {
         ops.type_name() == NATIVE_STATE_TYPE_NAME && state.try_borrow().is_ok_and(|b| b.is::<T>())
     }
 
+    enum ExtractedStateHandle {
+        Inline(Rc<RefCell<dyn Any>>),
+        Builtin(BuiltinState),
+    }
+
+    enum BorrowedNativeRef<'a> {
+        Inline(std::cell::Ref<'a, dyn Any>),
+        Builtin(std::cell::Ref<'a, Box<dyn Any>>),
+    }
+
+    impl BorrowedNativeRef<'_> {
+        #[inline]
+        fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+            match self {
+                Self::Inline(b) => b.downcast_ref::<T>(),
+                Self::Builtin(b) => b.downcast_ref::<T>(),
+            }
+        }
+    }
+
+    enum BorrowedNativeMut<'a> {
+        Inline(std::cell::RefMut<'a, dyn Any>),
+        Builtin(std::cell::RefMut<'a, Box<dyn Any>>),
+    }
+
+    impl BorrowedNativeMut<'_> {
+        #[inline]
+        fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+            match self {
+                Self::Inline(b) => b.downcast_mut::<T>(),
+                Self::Builtin(b) => b.downcast_mut::<T>(),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reentrant_borrow_error(type_name: &str, mutable: bool) -> PyError {
+        let kind = if mutable {
+            "reentrant mutable borrow"
+        } else {
+            "reentrant borrow"
+        };
+        PyError::named(
+            "RuntimeError",
+            format!("{kind} of '{type_name}' internal state"),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wrong_receiver_error(type_name: &str, self_val: &Value) -> PyError {
+        PyError::named(
+            "TypeError",
+            format!(
+                "descriptor requires a '{}' object but received a '{}'",
+                type_name,
+                value_type_name_str(self_val),
+            ),
+        )
+    }
+
     /// Store `payload` as the instance's typed native state, dropping any
     /// replaced state only after the instance borrow is released.
     #[inline]
-    fn install_state_payload(inst_rc: &Rc<RefCell<PyInstance>>, payload: Value) {
-        let replaced = inst_rc.borrow_mut().attrs.set_native_state(payload);
+    fn install_state_payload(inst_rc: &Rc<RefCell<PyInstance>>, payload: NativeStatePayload) {
+        let replaced = inst_rc.borrow_mut().attrs.set_native_state_payload(payload);
         drop(replaced);
     }
 
-    fn extract_state_handle<T: 'static>(self_val: &Value, type_name: &str) -> Result<BuiltinState> {
+    fn extract_state_handle<T: 'static>(
+        self_val: &Value,
+        type_name: &str,
+    ) -> Result<ExtractedStateHandle> {
         let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
-            return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "descriptor requires a '{}' object but received a '{}'",
-                    type_name,
-                    value_type_name_str(self_val),
-                ),
-            ));
+            return Err(wrong_receiver_error(type_name, self_val));
         };
         let inst = inst_rc.borrow();
-        let Some(slot_val) = inst.attrs.native_state() else {
+        let Some(payload) = inst.attrs.native_state_payload() else {
             return Err(PyError::named(
                 "RuntimeError",
                 format!("'{type_name}' object is not initialized"),
             ));
         };
-        let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
-            return Err(PyError::named(
-                "RuntimeError",
-                format!("'{type_name}' object has invalid internal state"),
-            ));
-        };
-        if !matches_native_state_ops::<T>(ops, state) {
-            if is_any_native_state_ops(ops) {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "descriptor requires a '{}' object but received a '{}'",
-                        type_name,
-                        value_type_name_str(self_val),
-                    ),
-                ));
+        match payload {
+            NativeStatePayload::Inline(rc) => Ok(ExtractedStateHandle::Inline(Rc::clone(rc))),
+            NativeStatePayload::Builtin(slot_val) => {
+                let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
+                    return Err(PyError::named(
+                        "RuntimeError",
+                        format!("'{type_name}' object has invalid internal state"),
+                    ));
+                };
+                if !matches_native_state_ops::<T>(ops, state) {
+                    if is_any_native_state_ops(ops) {
+                        return Err(wrong_receiver_error(type_name, self_val));
+                    }
+                    return Err(PyError::named(
+                        "RuntimeError",
+                        format!("'{type_name}' object has invalid internal state"),
+                    ));
+                }
+                // Clone the Rc<RefCell<Box<dyn Any>>> and drop `inst` borrow before
+                // running user closures so callbacks can freely inspect/mutate `self`.
+                Ok(ExtractedStateHandle::Builtin(Rc::clone(state)))
             }
-            return Err(PyError::named(
-                "RuntimeError",
-                format!("'{type_name}' object has invalid internal state"),
-            ));
+            NativeStatePayload::None => unreachable!(),
         }
-        // Clone the Rc<RefCell<Box<dyn Any>>> and drop `inst` borrow before
-        // running user closures so callbacks can freely inspect/mutate `self`.
-        Ok(Rc::clone(state))
     }
 
-    /// Attach (or replace) typed Rust state `T` on a `PyInstance`.
+    /// Attach (or replace) typed Rust state `T` on a `PyInstance` inline
+    /// without an `OpaqueSlot` or inner `Box<dyn Any>` indirection (#4130).
     pub(crate) fn set_native_state<T: 'static>(self_val: &Value, state: T) -> Result<()> {
         let ValueKind::PyInstance(inst_rc) = self_val.kind() else {
             return Err(PyError::named(
@@ -387,8 +447,8 @@ pub(crate) mod native_state {
                 ),
             ));
         };
-        let payload = Value::builtin_object(&NATIVE_STATE_OPS, Box::new(state));
-        install_state_payload(inst_rc, payload);
+        let cell: Rc<RefCell<dyn Any>> = Rc::new(RefCell::new(state));
+        install_state_payload(inst_rc, NativeStatePayload::Inline(cell));
         Ok(())
     }
 
@@ -407,7 +467,7 @@ pub(crate) mod native_state {
             ));
         };
         let payload = Value::builtin_object(&TracedNativeStateOps::<T>::OPS, Box::new(state));
-        install_state_payload(inst_rc, payload);
+        install_state_payload(inst_rc, NativeStatePayload::Builtin(payload));
         Ok(())
     }
 
@@ -439,7 +499,7 @@ pub(crate) mod native_state {
             ));
         };
         let payload = Value::builtin_object(ops, Box::new(state));
-        install_state_payload(inst_rc, payload);
+        install_state_payload(inst_rc, NativeStatePayload::Builtin(payload));
         Ok(())
     }
 
@@ -450,16 +510,19 @@ pub(crate) mod native_state {
             return false;
         };
         let inst = inst_rc.borrow();
-        let Some(slot_val) = inst.attrs.native_state() else {
-            return false;
-        };
-        let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
-            return false;
-        };
-        if !matches_native_state_ops::<T>(ops, state) {
-            return false;
+        match inst.attrs.native_state_payload() {
+            Some(NativeStatePayload::Inline(rc)) => rc.try_borrow().is_ok_and(|b| b.is::<T>()),
+            Some(NativeStatePayload::Builtin(slot_val)) => {
+                let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
+                    return false;
+                };
+                if !matches_native_state_ops::<T>(ops, state) {
+                    return false;
+                }
+                state.try_borrow().is_ok_and(|b| b.is::<T>())
+            }
+            _ => false,
         }
-        state.try_borrow().is_ok_and(|b| b.is::<T>())
     }
 
     /// Borrow typed Rust state `&T` stored on `self_val` and run `f`, or
@@ -475,16 +538,24 @@ pub(crate) mod native_state {
         };
         let handle = {
             let inst = inst_rc.borrow();
-            let slot_val = inst.attrs.native_state()?;
-            let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
-                return None;
-            };
-            if !matches_native_state_ops::<T>(ops, state) {
-                return None;
+            match inst.attrs.native_state_payload()? {
+                NativeStatePayload::Inline(rc) => ExtractedStateHandle::Inline(Rc::clone(rc)),
+                NativeStatePayload::Builtin(slot_val) => {
+                    let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
+                        return None;
+                    };
+                    if !matches_native_state_ops::<T>(ops, state) {
+                        return None;
+                    }
+                    ExtractedStateHandle::Builtin(Rc::clone(state))
+                }
+                NativeStatePayload::None => return None,
             }
-            Rc::clone(state)
         };
-        let borrow = handle.try_borrow().ok()?;
+        let borrow = match &handle {
+            ExtractedStateHandle::Inline(rc) => BorrowedNativeRef::Inline(rc.try_borrow().ok()?),
+            ExtractedStateHandle::Builtin(rc) => BorrowedNativeRef::Builtin(rc.try_borrow().ok()?),
+        };
         borrow.downcast_ref::<T>().map(f)
     }
 
@@ -495,22 +566,19 @@ pub(crate) mod native_state {
         f: impl FnOnce(&T) -> Result<R>,
     ) -> Result<R> {
         let handle = extract_state_handle::<T>(self_val, type_name)?;
-        let borrow = handle.try_borrow().map_err(|_| {
-            PyError::named(
-                "RuntimeError",
-                format!("reentrant borrow of '{type_name}' internal state"),
-            )
-        })?;
-        let typed = borrow.downcast_ref::<T>().ok_or_else(|| {
-            PyError::named(
-                "TypeError",
-                format!(
-                    "descriptor requires a '{}' object but received a '{}'",
-                    type_name,
-                    value_type_name_str(self_val),
-                ),
-            )
-        })?;
+        let borrow = match &handle {
+            ExtractedStateHandle::Inline(rc) => BorrowedNativeRef::Inline(
+                rc.try_borrow()
+                    .map_err(|_| reentrant_borrow_error(type_name, false))?,
+            ),
+            ExtractedStateHandle::Builtin(rc) => BorrowedNativeRef::Builtin(
+                rc.try_borrow()
+                    .map_err(|_| reentrant_borrow_error(type_name, false))?,
+            ),
+        };
+        let typed = borrow
+            .downcast_ref::<T>()
+            .ok_or_else(|| wrong_receiver_error(type_name, self_val))?;
         f(typed)
     }
 
@@ -521,22 +589,19 @@ pub(crate) mod native_state {
         f: impl FnOnce(&mut T) -> Result<R>,
     ) -> Result<R> {
         let handle = extract_state_handle::<T>(self_val, type_name)?;
-        let mut borrow = handle.try_borrow_mut().map_err(|_| {
-            PyError::named(
-                "RuntimeError",
-                format!("reentrant mutable borrow of '{type_name}' internal state"),
-            )
-        })?;
-        let typed = borrow.downcast_mut::<T>().ok_or_else(|| {
-            PyError::named(
-                "TypeError",
-                format!(
-                    "descriptor requires a '{}' object but received a '{}'",
-                    type_name,
-                    value_type_name_str(self_val),
-                ),
-            )
-        })?;
+        let mut borrow = match &handle {
+            ExtractedStateHandle::Inline(rc) => BorrowedNativeMut::Inline(
+                rc.try_borrow_mut()
+                    .map_err(|_| reentrant_borrow_error(type_name, true))?,
+            ),
+            ExtractedStateHandle::Builtin(rc) => BorrowedNativeMut::Builtin(
+                rc.try_borrow_mut()
+                    .map_err(|_| reentrant_borrow_error(type_name, true))?,
+            ),
+        };
+        let typed = borrow
+            .downcast_mut::<T>()
+            .ok_or_else(|| wrong_receiver_error(type_name, self_val))?;
         f(typed)
     }
 
@@ -553,12 +618,32 @@ pub(crate) mod native_state {
                 ),
             ));
         };
-        let removed = inst_rc.borrow_mut().attrs.take_native_state();
-        let Some(slot_val) = removed else {
-            return Err(PyError::named(
-                "RuntimeError",
-                format!("'{type_name}' object is not initialized"),
-            ));
+        let removed = inst_rc.borrow_mut().attrs.take_native_state_payload();
+        let slot_val = match removed {
+            NativeStatePayload::None => {
+                return Err(PyError::named(
+                    "RuntimeError",
+                    format!("'{type_name}' object is not initialized"),
+                ));
+            }
+            NativeStatePayload::Inline(rc) => {
+                let wrong_type = rc.try_borrow().is_ok_and(|b| !b.is::<T>());
+                if wrong_type {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "descriptor requires a '{}' object but received a '{}'",
+                            type_name,
+                            value_type_name_str(self_val),
+                        ),
+                    ));
+                }
+                return Err(PyError::named(
+                    "RuntimeError",
+                    format!("'{type_name}' inline internal state cannot be moved out"),
+                ));
+            }
+            NativeStatePayload::Builtin(slot_val) => slot_val,
         };
         let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
             return Err(PyError::named(

@@ -55,7 +55,7 @@ pub(super) fn deep_copy_via_protocol(
             Rc::clone(&borrow.class),
             borrow.attrs.builtin_data().cloned(),
             borrow.attrs.slots_snapshot(),
-            borrow.attrs.native_state().cloned(),
+            borrow.attrs.native_state_payload().cloned(),
         )
     };
     let is_counter =
@@ -132,10 +132,28 @@ pub(super) fn deep_copy_via_protocol(
                 .insert_slot(slot_name.as_ref(), copied);
         }
     }
-    if let Some(state_value) = native_state
-        && let Some(copied) = deep_copy_native_payload(state_value, memo, interp, &mut post_memo)?
-    {
-        new_rc.borrow_mut().attrs.set_native_state(copied);
+    if let Some(payload) = native_state {
+        match payload {
+            pyrust_core::NativeStatePayload::Inline(rc) => {
+                let replaced = new_rc
+                    .borrow_mut()
+                    .attrs
+                    .set_native_state_payload(pyrust_core::NativeStatePayload::Inline(rc));
+                drop(replaced);
+            }
+            pyrust_core::NativeStatePayload::Builtin(state_value) => {
+                if let Some(copied) =
+                    deep_copy_native_payload(state_value, memo, interp, &mut post_memo)?
+                {
+                    let replaced = new_rc
+                        .borrow_mut()
+                        .attrs
+                        .set_native_state_payload(pyrust_core::NativeStatePayload::Builtin(copied));
+                    drop(replaced);
+                }
+            }
+            pyrust_core::NativeStatePayload::None => {}
+        }
     }
 
     // 3. Memoise the valid (populated or empty-backed) instance *before*

@@ -32,6 +32,7 @@ struct ConstructionPlan {
 /// (the same `!has_explicit_base && !is_primitive_class` fallback).
 #[inline]
 fn resolve_construction_plan(class: &Rc<RefCell<PyClass>>) -> Option<ConstructionPlan> {
+    let skip_iobase_del = pyrust_core::is_exact_memory_stream_without_finalizer(class);
     let mut new_val: Option<Value> = None;
     let mut init_val: Option<Value> = None;
     let mut prim = PrimitiveLayout::None;
@@ -46,8 +47,9 @@ fn resolve_construction_plan(class: &Rc<RefCell<PyClass>>) -> Option<Constructio
         }
         // A class with a finalizer is never cached either: its constructions
         // are counted on the uncached path (issue #3341), which keeps that
-        // bookkeeping entirely off the cached fast path.
-        if borrowed.attrs.contains_key("__del__") {
+        // bookkeeping entirely off the cached fast path. Exact `_io.BytesIO` /
+        // `_io.StringIO` skip the inherited no-op `IOBase.__del__` (#4130).
+        if borrowed.attrs.contains_key("__del__") && !skip_iobase_del {
             return None;
         }
         if new_val.is_none() {
@@ -1094,6 +1096,28 @@ mod construction_identity_tests {
                 .unwrap()
                 .has_finalizer()
         );
+        // Exact `_io.BytesIO` / `_io.StringIO` skip `IOBase.__del__` on drop (#4130),
+        // while their subclasses (`B`, `S`, `Leaf`) still keep `has_finalizer = true`.
+        for name in ["BytesIO", "StringIO"] {
+            let class = class_named(&mut interp, name);
+            assert!(
+                !interp
+                    .resolve_plain_class_plan(&class)
+                    .unwrap()
+                    .has_finalizer(),
+                "{name} must not arm finalizer bookkeeping on exact instances"
+            );
+        }
+        for name in ["B", "S", "Leaf"] {
+            let class = class_named(&mut interp, name);
+            assert!(
+                interp
+                    .resolve_plain_class_plan(&class)
+                    .unwrap()
+                    .has_finalizer(),
+                "{name} subclass must still inherit IOBase.__del__ finalization"
+            );
+        }
         let pyinit = class_named(&mut interp, "PyInit");
         let plan = interp.resolve_plain_class_plan(&pyinit).unwrap();
         assert!(plan.python_init().is_some() && plan.native_init().is_none());
