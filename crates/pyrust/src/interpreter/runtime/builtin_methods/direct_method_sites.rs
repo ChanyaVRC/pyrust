@@ -358,6 +358,10 @@ pub(crate) struct DirectBoundNativeRoute {
     class_version: std::cell::Cell<u64>,
     epoch: std::cell::Cell<u64>,
     registration: Option<&'static crate::builtin_registry::BuiltinReg>,
+    /// Whether this bound native method reads the caller's live VM line/PC
+    /// (`logging.Logger.*` / `logging.LoggerAdapter.*`, mirroring
+    /// `publish_frame_line_for_builtin`).
+    publishes_vm_line: bool,
 }
 
 impl std::fmt::Debug for DirectBoundNativeRoute {
@@ -390,12 +394,29 @@ impl DirectBoundNativeRoute {
         let registration = lookup_class_attr(&class, method)
             .as_ref()
             .and_then(resolve_bound_native_registration);
+        let publishes_vm_line = registration.is_some_and(|reg| {
+            matches!(
+                method,
+                "debug"
+                    | "info"
+                    | "warning"
+                    | "warn"
+                    | "error"
+                    | "exception"
+                    | "critical"
+                    | "fatal"
+                    | "log"
+                    | "_log"
+                    | "findCaller"
+            ) && reg.name.starts_with("logging.")
+        });
         Some(Self {
             method: method.into(),
             class_ptr: Rc::downgrade(&class),
             class_version: std::cell::Cell::new(class_version),
             epoch: std::cell::Cell::new(epoch),
             registration,
+            publishes_vm_line,
         })
     }
 
@@ -422,9 +443,9 @@ impl DirectBoundNativeRoute {
         let Ok(borrowed) = instance.try_borrow() else {
             return NativeRouteGuard::OtherClass;
         };
-        if self.class_ptr.strong_count() == 0
-            || !std::ptr::eq(Rc::as_ptr(&borrowed.class), self.class_ptr.as_ptr())
-        {
+        // `self.class_ptr` is a `Weak`, keeping the `RcBox` allocation reserved,
+        // so pointer equality against a live `Rc` proves both identity and liveness.
+        if !std::ptr::eq(Rc::as_ptr(&borrowed.class), self.class_ptr.as_ptr()) {
             return NativeRouteGuard::OtherClass;
         }
         let Ok(class) = borrowed.class.try_borrow() else {
@@ -476,6 +497,36 @@ impl DirectBoundNativeRoute {
             self.epoch.set(epoch);
         }
         unchanged
+    }
+
+    /// Validate this cached native route directly from a matched
+    /// `BoundMethodState` cell under one `state.borrow()` (#4141).
+    ///
+    /// Returns:
+    /// - `Some(Some((registration, receiver, publishes_vm_line)))` — valid
+    ///   dispatching hit ready to invoke without re-reading the call cache.
+    /// - `Some(None)` — valid declined route (Python override or primitive
+    ///   backing method); caller invokes generically without re-probing.
+    /// - `None` — receiver class or class lookup changed; site must re-resolve.
+    #[inline(always)]
+    pub(crate) fn validate_from_state(
+        &self,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+    ) -> Option<Option<(&'static crate::builtin_registry::BuiltinReg, Value, bool)>> {
+        let borrow = state.borrow();
+        let bound = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()?;
+        let receiver = &bound.receiver;
+        let guard = match self.guard(receiver) {
+            NativeRouteGuard::Stale if self.refresh(receiver) => self.guard(receiver),
+            guard => guard,
+        };
+        match guard {
+            NativeRouteGuard::Valid(receiver) => Some(
+                self.registration
+                    .map(|reg| (reg, receiver, self.publishes_vm_line)),
+            ),
+            NativeRouteGuard::OtherClass | NativeRouteGuard::Stale => None,
+        }
     }
 }
 
@@ -541,6 +592,9 @@ enum DirectBoundMethodRoute {
     /// marker in the call-site cache entry, and the probe hands it out as its
     /// own token, so this handle stays a small `Copy` value.
     Native,
+    /// Bound `send` method of a plain `GeneratorKind::Generator` (#4141),
+    /// dispatched to the in-loop generator-drive trampoline on 1-arg calls.
+    GenSend,
 }
 
 /// Pre-resolved compact opaque dispatch handle for a bound built-in method
@@ -561,6 +615,33 @@ impl DirectBoundMethod {
         pyrust_builtins::bound_method::is_bound_method(value)
     }
 
+    /// Whether this handle represents a bound plain-generator `.send` method (#4141).
+    #[inline(always)]
+    pub(crate) const fn is_gen_send(self) -> bool {
+        matches!(self.0, DirectBoundMethodRoute::GenSend)
+    }
+
+    /// Extract the plain `GeneratorCell` from a bound `.send` method's
+    /// `BoundMethodState` without decoding `Value::kind()` again (#4141).
+    #[inline]
+    pub(crate) fn extract_bound_plain_generator_send(
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+    ) -> Option<Rc<crate::interpreter::GeneratorCell>> {
+        let borrow = state.try_borrow().ok()?;
+        let bound = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()?;
+        if bound.target_descriptor.is_some() || bound.name.as_str() != "send" {
+            return None;
+        }
+        match bound.receiver.kind() {
+            ValueKind::Generator(gen_state)
+                if gen_state.kind() == pyrust_core::GeneratorKind::Generator =>
+            {
+                Some(Rc::clone(gen_state))
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve a bound built-in method `Value` into a reusable direct handle,
     /// paired with the guarded route a `Native` handle dispatches through
     /// (`None` for the typed routes).
@@ -570,6 +651,9 @@ impl DirectBoundMethod {
             |method, receiver, target_descriptor| {
                 if target_descriptor.is_some() {
                     return None;
+                }
+                if method == "send" && crate::interpreter::is_plain_generator_value(receiver) {
+                    return Some((Self(DirectBoundMethodRoute::GenSend), None));
                 }
                 if method == "__len__" {
                     return DirectLenKind::classify(receiver)
@@ -602,36 +686,55 @@ impl DirectBoundMethod {
     /// and receiver kind as this cached handle.  A `Native` handle matches
     /// through its cached `native` route: same method name and the receiver
     /// is an instance of the route's class.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn matches_bound_method(
         self,
         function: &Value,
         native: Option<&DirectBoundNativeRoute>,
     ) -> bool {
-        pyrust_builtins::bound_method::with_bound_method(
-            function,
-            |method, receiver, target_descriptor| {
-                if target_descriptor.is_some() {
-                    return false;
-                }
-                match self.0 {
-                    DirectBoundMethodRoute::Container(handle) => {
-                        method == handle.method_name() && handle.receiver_matches(Some(receiver))
-                    }
-                    DirectBoundMethodRoute::Len(kind) => {
-                        method == "__len__" && DirectLenKind::classify(receiver) == Some(kind)
-                    }
-                    DirectBoundMethodRoute::Deque(op) => {
-                        method == op.method_name()
-                            && crate::interpreter::is_exact_deque_value(receiver)
-                    }
-                    DirectBoundMethodRoute::Native => native.is_some_and(|route| {
-                        *route.method == *method && route.is_class_of(receiver)
-                    }),
-                }
-            },
-        )
-        .unwrap_or(false)
+        let ValueKind::BuiltinObject { state, .. } = function.kind() else {
+            return false;
+        };
+        self.matches_bound_method_state(state, native)
+    }
+
+    /// Direct `BuiltinState` form of [`Self::matches_bound_method`], skipping
+    /// redundant `Value::kind()` decoding and `BoundMethodOps` `TypeId` checks
+    /// when the caller already matched `ValueKind::BuiltinObject` (#4141).
+    #[inline]
+    pub(crate) fn matches_bound_method_state(
+        self,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+        native: Option<&DirectBoundNativeRoute>,
+    ) -> bool {
+        let borrow = state.borrow();
+        let Some(bound) = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()
+        else {
+            return false;
+        };
+        if bound.target_descriptor.is_some() {
+            return false;
+        }
+        let method = bound.name.as_str();
+        let receiver = &bound.receiver;
+        match self.0 {
+            DirectBoundMethodRoute::Container(handle) => {
+                method == handle.method_name() && handle.receiver_matches(Some(receiver))
+            }
+            DirectBoundMethodRoute::Len(kind) => {
+                method == "__len__" && DirectLenKind::classify(receiver) == Some(kind)
+            }
+            DirectBoundMethodRoute::Deque(op) => {
+                method == op.method_name() && crate::interpreter::is_exact_deque_value(receiver)
+            }
+            DirectBoundMethodRoute::Native => {
+                native.is_some_and(|route| *route.method == *method && route.is_class_of(receiver))
+            }
+            DirectBoundMethodRoute::GenSend => {
+                method == "send" && crate::interpreter::is_plain_generator_value(receiver)
+            }
+        }
     }
 }
 
@@ -1145,13 +1248,21 @@ impl Interpreter {
 
     /// Execute a cached native-class instance method: `receiver` followed by
     /// the positional `args`, exactly as `invoke_class_method` would pass them
-    /// to the registry entry.
+    /// to the registry entry. Stages 0-arg calls (`sio.readline()`, `m.group()`)
+    /// on the stack to avoid `self.cold.invoke_arg_buf` take/put churn (#4141).
     pub(crate) fn call_direct_native_method(
         &mut self,
         handle: DirectNativeMethod,
         receiver: Value,
         args: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
+        if args.is_empty() {
+            let stack_args = [ExpandedCallArg {
+                name: None,
+                value: receiver,
+            }];
+            return (handle.dispatch)(self, &stack_args);
+        }
         let mut combined = std::mem::take(&mut self.cold.invoke_arg_buf);
         combined.clear();
         combined.push(ExpandedCallArg {
@@ -1168,6 +1279,35 @@ impl Interpreter {
         result
     }
 
+    #[inline(always)]
+    fn try_call_direct_bound_method_fast_receiver(
+        handle: DirectBoundMethod,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        match (handle.0, args) {
+            (DirectBoundMethodRoute::Container(c), [arg]) if !arg.is_unset() => {
+                Self::try_call_direct_container_method_1arg_direct(c, receiver, arg)
+            }
+            (DirectBoundMethodRoute::Len(kind), []) => Ok(kind.try_len(receiver)),
+            (DirectBoundMethodRoute::Container(c), []) => {
+                Self::try_call_direct_container_method_0arg(c, receiver)
+            }
+            (DirectBoundMethodRoute::Container(c), [arg0, arg1])
+                if !arg0.is_unset() && !arg1.is_unset() =>
+            {
+                Self::try_call_direct_container_method_2arg_ref(c, receiver, arg0, arg1)
+            }
+            (DirectBoundMethodRoute::Deque(op), []) => {
+                Self::try_call_direct_deque_op_0arg(op, receiver)
+            }
+            (DirectBoundMethodRoute::Deque(op), [arg]) if !arg.is_unset() => {
+                Ok(Self::try_call_direct_deque_op_1arg(op, receiver, arg))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Single-borrow fast dispatch for hot non-reentrant bound built-in
     /// methods at `Insn::Call` (`list.append`, `list.pop`, `dict.get`,
     /// `set.add`, `str.split`/`rsplit`/`join`, `xs.__len__`, `deque.append`/
@@ -1179,31 +1319,28 @@ impl Interpreter {
         args: &[Value],
     ) -> Result<Option<Value>> {
         match pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
-            match (handle.0, args) {
-                (DirectBoundMethodRoute::Container(c), [arg]) if !arg.is_unset() => {
-                    Self::try_call_direct_container_method_1arg_direct(c, receiver, arg)
-                }
-                (DirectBoundMethodRoute::Len(kind), []) => Ok(kind.try_len(receiver)),
-                (DirectBoundMethodRoute::Container(c), []) => {
-                    Self::try_call_direct_container_method_0arg(c, receiver)
-                }
-                (DirectBoundMethodRoute::Container(c), [arg0, arg1])
-                    if !arg0.is_unset() && !arg1.is_unset() =>
-                {
-                    Self::try_call_direct_container_method_2arg_ref(c, receiver, arg0, arg1)
-                }
-                (DirectBoundMethodRoute::Deque(op), []) => {
-                    Self::try_call_direct_deque_op_0arg(op, receiver)
-                }
-                (DirectBoundMethodRoute::Deque(op), [arg]) if !arg.is_unset() => {
-                    Ok(Self::try_call_direct_deque_op_1arg(op, receiver, arg))
-                }
-                _ => Ok(None),
-            }
+            Self::try_call_direct_bound_method_fast_receiver(handle, receiver, args)
         }) {
             Some(result) => result,
             None => Ok(None),
         }
+    }
+
+    /// Single-lookup form of [`Self::try_call_direct_bound_method_fast`] that
+    /// reads `&BoundMethodState` directly from an already-matched
+    /// `BuiltinState` cell, skipping `function.kind()` re-decoding (#4141).
+    #[inline(always)]
+    pub(crate) fn try_call_direct_bound_method_fast_state(
+        handle: DirectBoundMethod,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        let borrow = state.borrow();
+        let Some(bound) = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()
+        else {
+            return Ok(None);
+        };
+        Self::try_call_direct_bound_method_fast_receiver(handle, &bound.receiver, args)
     }
 
     #[inline(always)]
@@ -1273,10 +1410,12 @@ impl Interpreter {
                 self.call_direct_container_method(c, receiver, args)
             }
             // A `Native` handle dispatches through its cached route
-            // (`call_direct_bound_native_method`); without it, generically.
+            // (`call_direct_bound_native_method`); `GenSend` enters the
+            // generator-drive trampoline or falls back generically here.
             DirectBoundMethodRoute::Len(_)
             | DirectBoundMethodRoute::Deque(_)
-            | DirectBoundMethodRoute::Native => {
+            | DirectBoundMethodRoute::Native
+            | DirectBoundMethodRoute::GenSend => {
                 self.call_direct_bound_method_generic(function, args)
             }
         }
@@ -1822,5 +1961,51 @@ m_b = b.readline
         assert!(!handle.matches_bound_method(&get(&mut interp, "m_b"), native));
         // Without its cached route a `Native` handle never matches.
         assert!(!handle.matches_bound_method(&get(&mut interp, "m_a2"), None));
+    }
+
+    #[test]
+    fn bound_gen_send_populates_gen_send_route() {
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+def gen():
+    x = yield 0
+    for _ in range(5):
+        x = yield x * 2
+
+def drive(fn, v):
+    return fn(v)
+
+g = gen()
+s = g.send
+assert drive(s, None) == 0
+assert [drive(s, i) for i in range(1, 5)] == [2, 4, 6, 8]
+"#,
+        );
+        let func = interp
+            .lookup_name("drive")
+            .expect("lookup succeeds")
+            .expect("drive must be defined");
+        let ValueKind::UserFunction(f) = func.kind() else {
+            panic!("drive must be a UserFunction");
+        };
+        let code = f
+            .precompiled_code
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+            .expect("FnCode");
+        let pc = code
+            .insns
+            .iter()
+            .position(|insn| matches!(insn, crate::bytecode::Insn::Call(..)))
+            .expect("plain Call site");
+        match code.call_builtin_cache.borrow().get(pc) {
+            Some(CallBuiltinCacheEntry::BoundMethod(entry)) => {
+                assert!(entry.handle.is_gen_send(), "expected GenSend handle");
+                assert!(entry.native.is_none(), "GenSend has no native route");
+            }
+            other => panic!("expected BoundMethod(GenSend), got {other:?}"),
+        }
     }
 }

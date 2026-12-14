@@ -64,6 +64,19 @@ pub(super) enum BuiltinCallProbe {
     EligibleMiss(BuiltinCallCacheMiss),
 }
 
+/// Outcome of the single-borrow `ValueKind::BuiltinObject` bound-method fast
+/// lane at `Insn::Call` / `CallSpecialForWith` (#4141).
+pub(super) enum BoundObjectCallOutcome {
+    /// Executed directly (`BoundMethod` or `BoundNativeMethod`); store value in `regs[func_reg]`.
+    Done(Value),
+    /// Cache matched a bound plain-generator `.send` with `argc == 1` and frame
+    /// hooks clear; caller enters `vm_try_enter_bound_send_drive`.
+    GenSend,
+    /// Cache miss, stale native route, or non-bound `BuiltinObject`; caller
+    /// falls through to `probe_builtin_vectorcall` / `call_positional_cached`.
+    Miss,
+}
+
 /// Plain `Call` carries an already-probed token. `CallMemo` bypasses have not
 /// visited this independent cache and request exactly one internal probe.
 #[derive(Clone)]
@@ -311,7 +324,7 @@ impl Interpreter {
                         if entry.state_ptr.as_ptr() == std::rc::Rc::as_ptr(state)
                             || entry
                                 .handle
-                                .matches_bound_method(function, entry.native.as_deref()) =>
+                                .matches_bound_method_state(state, entry.native.as_deref()) =>
                     {
                         match &entry.native {
                             None => BuiltinCallProbe::BoundMethod(entry.handle),
@@ -653,35 +666,6 @@ impl Interpreter {
         self.call_function_expanded(function, arguments)
     }
 
-    /// Warm per-site hit on a bound built-in method at `Insn::Call` (#3678).
-    /// Keeps hot 0/1/2-arg non-reentrant calls single-borrow and allocation-free,
-    /// out of line from the main VM loop body.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_bound_builtin_method_hit(
-        &mut self,
-        regs: &RegSlice,
-        num_locals: crate::bytecode::Reg,
-        func_reg: crate::bytecode::Reg,
-        argc: u8,
-        handle: crate::interpreter::DirectBoundMethod,
-        code: &crate::bytecode::FnCode,
-        call_site_pc: usize,
-    ) -> Result<Value> {
-        let args_base = (func_reg + 1) as usize;
-        let args_end = args_base + argc as usize;
-        let function = &regs[func_reg as usize];
-        if let Some(result) = Self::try_call_direct_bound_method_fast(
-            handle,
-            function,
-            &(**regs)[args_base..args_end],
-        )? {
-            return Ok(result);
-        }
-        let args = Self::read_call_method_args(regs, func_reg + 1, argc, num_locals)?;
-        self.exec_bound_builtin_method_slow(regs, function, args, handle, code, call_site_pc)
-    }
-
     #[cold]
     #[inline(never)]
     fn exec_bound_builtin_method_slow(
@@ -825,6 +809,414 @@ impl Interpreter {
         } else {
             buffer.clear();
         }
+        self.call_arg_buf = buffer;
+        result
+    }
+
+    /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinObject` bound
+    /// methods at `Insn::Call` and `CallSpecialForWith` (#4141).
+    ///
+    /// Keeps `run_bytecode_inner_impl` frame size unchanged (`#[inline(never)]`)
+    /// while eliminating redundant `function.kind()` decodes, `BoundMethodOps`
+    /// `TypeId` checks, `Rc::clone(route)`, `Value::clone(function)`, and
+    /// `call_arg_buf`/`invoke_arg_buf` churn on warm bound-method hits.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_bound_object_call(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        state_ptr: *const std::cell::RefCell<Box<dyn std::any::Any>>,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        // SAFETY: `regs[func_reg]` holds the live `Rc<BuiltinState>` for
+        // `state_ptr` and is immutable for the duration of this borrow. All
+        // borrows of `state_ref` end before any `&mut self` call that may run
+        // Python code.
+        let state_ref = unsafe { &*state_ptr };
+        enum Matched {
+            Bound(crate::interpreter::DirectBoundMethod),
+            GenSend,
+            NativeDispatch {
+                registration: &'static crate::builtin_registry::BuiltinReg,
+                receiver: Value,
+                publishes_vm_line: bool,
+            },
+            GenericFallback,
+            Miss,
+        }
+        let matched = {
+            let cache = code.call_builtin_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(CallBuiltinCacheEntry::BoundMethod(entry))
+                    if entry.state_ptr.as_ptr() == state_ptr
+                        || entry
+                            .handle
+                            .matches_bound_method_state(state_ref, entry.native.as_deref()) =>
+                {
+                    match &entry.native {
+                        None => {
+                            if entry.handle.is_gen_send() {
+                                if argc == 1 {
+                                    Matched::GenSend
+                                } else {
+                                    Matched::GenericFallback
+                                }
+                            } else {
+                                Matched::Bound(entry.handle)
+                            }
+                        }
+                        Some(route) => match route.validate_from_state(state_ref) {
+                            Some(Some((registration, receiver, publishes_vm_line))) => {
+                                Matched::NativeDispatch {
+                                    registration,
+                                    receiver,
+                                    publishes_vm_line,
+                                }
+                            }
+                            Some(None) => Matched::GenericFallback,
+                            None => Matched::Miss,
+                        },
+                    }
+                }
+                _ => Matched::Miss,
+            }
+        };
+        match matched {
+            Matched::Bound(handle) => {
+                let args_base = (func_reg + 1) as usize;
+                let args_end = args_base + argc as usize;
+                if let Some(result) = Self::try_call_direct_bound_method_fast_state(
+                    handle,
+                    state_ref,
+                    &(**regs)[args_base..args_end],
+                )? {
+                    return Ok(BoundObjectCallOutcome::Done(result));
+                }
+                let function = &regs[func_reg as usize];
+                let args = Self::read_call_method_args(regs, func_reg + 1, argc, num_locals)?;
+                let result = self.exec_bound_builtin_method_slow(
+                    regs,
+                    function,
+                    args,
+                    handle,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(BoundObjectCallOutcome::Done(result))
+            }
+            Matched::GenSend => Ok(BoundObjectCallOutcome::GenSend),
+            Matched::NativeDispatch {
+                registration,
+                receiver,
+                publishes_vm_line,
+            } => self.exec_bound_native_method_hit(
+                regs,
+                num_locals,
+                func_reg,
+                argc,
+                registration,
+                receiver,
+                publishes_vm_line,
+                code,
+                call_site_pc,
+            ),
+            Matched::GenericFallback => {
+                let result = self.exec_bound_object_generic_fallback(
+                    regs,
+                    num_locals,
+                    func_reg,
+                    argc,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(BoundObjectCallOutcome::Done(result))
+            }
+            Matched::Miss => Ok(BoundObjectCallOutcome::Miss),
+        }
+    }
+
+    /// Out-of-line direct dispatch for a validated bound native method
+    /// (`rl = sio.readline; rl()`, `ap = arr.append; ap(x)`, #4141).
+    ///
+    /// Fast-paths 0-arg calls (`[ExpandedCallArg; 1]`) and stages 1..=3
+    /// positional arguments on the stack (`[ExpandedCallArg; 4]`) without
+    /// touching `self.call_arg_buf` or `self.cold.invoke_arg_buf`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_native_method_hit(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        reg: &'static crate::builtin_registry::BuiltinReg,
+        receiver: Value,
+        publishes_vm_line: bool,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        if let Some(fast) = reg.fast {
+            return self.exec_bound_native_fast_from_regs(
+                regs,
+                num_locals,
+                func_reg,
+                argc,
+                fast,
+                reg.min_arity,
+                reg.max_arity,
+                receiver,
+                publishes_vm_line,
+                code,
+                call_site_pc,
+            );
+        }
+        if argc == 0 {
+            let stack_args = [ExpandedCallArg {
+                name: None,
+                value: receiver,
+            }];
+            let cur_line = code.line_at(call_site_pc);
+            if publishes_vm_line {
+                pyrust_core::set_current_vm_line(cur_line);
+                pyrust_core::set_current_vm_pc(call_site_pc as u32);
+            }
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let result = (reg.dispatch)(self, &stack_args);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return Ok(BoundObjectCallOutcome::Done(result?));
+        }
+        self.exec_bound_native_method_with_args(
+            regs,
+            num_locals,
+            func_reg,
+            argc,
+            reg.dispatch,
+            receiver,
+            publishes_vm_line,
+            code,
+            call_site_pc,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_native_method_with_args(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        receiver: Value,
+        publishes_vm_line: bool,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        if argc > 3 {
+            let result = self.exec_bound_native_method_many(
+                regs,
+                num_locals,
+                func_reg,
+                argc,
+                dispatch,
+                receiver,
+                publishes_vm_line,
+                code,
+                call_site_pc,
+            )?;
+            return Ok(BoundObjectCallOutcome::Done(result));
+        }
+        let argc_usize = usize::from(argc);
+        let mut stack_args = [
+            ExpandedCallArg {
+                name: None,
+                value: receiver,
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::unset(),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::unset(),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: Value::unset(),
+            },
+        ];
+        for i in 0..argc_usize {
+            stack_args[1 + i].value =
+                vm_read(regs, func_reg + 1 + i as crate::bytecode::Reg, num_locals)?;
+        }
+        let cur_line = code.line_at(call_site_pc);
+        if publishes_vm_line {
+            pyrust_core::set_current_vm_line(cur_line);
+            pyrust_core::set_current_vm_pc(call_site_pc as u32);
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = dispatch(self, &stack_args[..1 + argc_usize]);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        Ok(BoundObjectCallOutcome::Done(result?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_native_fast_from_regs(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        fast: BuiltinVectorcallDispatch,
+        min_arity: u8,
+        max_arity: u8,
+        receiver: Value,
+        publishes_vm_line: bool,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        let total_argc = usize::from(argc) + 1;
+        if !(usize::from(min_arity)..=usize::from(max_arity)).contains(&total_argc) {
+            drop(receiver);
+            let result = self.exec_bound_object_generic_fallback(
+                regs,
+                num_locals,
+                func_reg,
+                argc,
+                code,
+                call_site_pc,
+            )?;
+            return Ok(BoundObjectCallOutcome::Done(result));
+        }
+        let mut vals: smallvec::SmallVec<[Value; 5]> =
+            smallvec::SmallVec::with_capacity(total_argc);
+        vals.push(receiver);
+        for offset in 0..crate::bytecode::Reg::from(argc) {
+            vals.push(vm_read(regs, func_reg + 1 + offset, num_locals)?);
+        }
+        let cur_line = code.line_at(call_site_pc);
+        if publishes_vm_line {
+            pyrust_core::set_current_vm_line(cur_line);
+            pyrust_core::set_current_vm_pc(call_site_pc as u32);
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = fast(self, &vals);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        Ok(BoundObjectCallOutcome::Done(result?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_native_method_many(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        receiver: Value,
+        publishes_vm_line: bool,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let mut combined = std::mem::take(&mut self.cold.invoke_arg_buf);
+        combined.clear();
+        combined.push(ExpandedCallArg {
+            name: None,
+            value: receiver,
+        });
+        for offset in 0..crate::bytecode::Reg::from(argc) {
+            match vm_read(regs, func_reg + 1 + offset, num_locals) {
+                Ok(value) => combined.push(ExpandedCallArg { name: None, value }),
+                Err(error) => {
+                    combined.clear();
+                    self.cold.invoke_arg_buf = combined;
+                    return Err(error);
+                }
+            }
+        }
+        let cur_line = code.line_at(call_site_pc);
+        if publishes_vm_line {
+            pyrust_core::set_current_vm_line(cur_line);
+            pyrust_core::set_current_vm_pc(call_site_pc as u32);
+        }
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = dispatch(self, &combined);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        combined.clear();
+        self.cold.invoke_arg_buf = combined;
+        result
+    }
+
+    /// Cold generic call tail for declined native routes, `reg.fast` arity
+    /// mismatches, and non-1-arg bound `generator.send` calls.
+    #[cold]
+    #[inline(never)]
+    fn exec_bound_object_generic_fallback(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let mut buffer = std::mem::take(&mut self.call_arg_buf);
+        buffer.clear();
+        for offset in 0..crate::bytecode::Reg::from(argc) {
+            match vm_read(regs, func_reg + 1 + offset, num_locals) {
+                Ok(value) => buffer.push(ExpandedCallArg { name: None, value }),
+                Err(error) => {
+                    buffer.clear();
+                    self.call_arg_buf = buffer;
+                    return Err(error);
+                }
+            }
+        }
+        let function = regs[func_reg as usize].clone();
+        Self::publish_frame_line_for_builtin(&function, code, call_site_pc);
+        let cur_line = code.line_at(call_site_pc);
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.call_function_expanded(function, &buffer);
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        buffer.clear();
         self.call_arg_buf = buffer;
         result
     }
