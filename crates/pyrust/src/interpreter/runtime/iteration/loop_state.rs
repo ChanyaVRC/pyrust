@@ -201,6 +201,10 @@ pub(crate) enum IterState {
     /// (#4114). Demoted to `UserDefined` the moment the hook cannot stand in
     /// for `__next__`.
     NativeStep(Box<NativeStepCursor>),
+    /// Plain Python generator (`def` body with `yield`) driven directly on the
+    /// generator trampoline without `UserDefined` / `iter_next_cache`
+    /// classification overhead (#4133).
+    PlainGenerator(Rc<GeneratorCell>),
     /// Shared unguarded [`NativeIterFrame`] cell (`iter(list)`, `iter(tuple)`,
     /// `reversed(list)`, `reversed(tuple)`, `iter(str)`, `iter(bytes)`,
     /// `iter(bytearray)`, etc.). The cursor position stays inside the Python
@@ -228,10 +232,11 @@ pub(crate) enum IterState {
     DictViewGuarded(Box<DictViewGuardedState>),
 }
 
-// `IterState::NativeStep` keeps its payload boxed (#4114): the slot stays the
-// 32 B that `Materialized(Vec<Value>, usize)` alone already needs, with the
-// `Option` niche intact, so frames and generator drive cycles do not grow.
-const _: () = assert!(std::mem::size_of::<IterState>() <= 32);
+// `IterState::NativeStep` keeps its payload boxed (#4114) and
+// `IterState::PlainGenerator` carries an 8 B `Rc` (#4133): the slot stays the
+// exact 32 B that `Materialized(Vec<Value>, usize)` alone already needs, with
+// the `Option` niche intact, so frames and generator drive cycles do not grow.
+const _: () = assert!(std::mem::size_of::<IterState>() == 32);
 const _: () = assert!(std::mem::size_of::<Option<IterState>>() <= 32);
 
 impl IterState {
@@ -267,7 +272,9 @@ impl IterState {
                 }
                 pyrust_core::GcTraverse::Complete
             }
-            IterState::NativeElementFrame(cell) | IterState::RangeCell(cell) => {
+            IterState::PlainGenerator(cell)
+            | IterState::NativeElementFrame(cell)
+            | IterState::RangeCell(cell) => {
                 visitor.generator(cell);
                 pyrust_core::GcTraverse::Complete
             }
@@ -685,37 +692,41 @@ impl Interpreter {
 /// `map`, `filter`, `BigRangeIter`, provider iterators, and user iterators stay
 /// on `IterState::UserDefined`.
 fn classify_generator_loop_cursor(source: Value) -> IterState {
-    if let ValueKind::Generator(cell) = source.kind()
-        && cell.kind() == pyrust_core::GeneratorKind::Iterator
-        && let Ok(borrow) = cell.try_borrow()
-    {
-        if let Some(frame) = borrow.downcast_ref::<NativeIterFrame>() {
-            if frame.is_unguarded_element_source() {
+    if let ValueKind::Generator(cell) = source.kind() {
+        if cell.kind() == pyrust_core::GeneratorKind::Generator {
+            return IterState::PlainGenerator(Rc::clone(cell));
+        }
+        if cell.kind() == pyrust_core::GeneratorKind::Iterator
+            && let Ok(borrow) = cell.try_borrow()
+        {
+            if let Some(frame) = borrow.downcast_ref::<NativeIterFrame>() {
+                if frame.is_unguarded_element_source() {
+                    let cell = Rc::clone(cell);
+                    drop(borrow);
+                    return IterState::NativeElementFrame(cell);
+                }
+            } else if borrow.is::<RangeIter>() {
                 let cell = Rc::clone(cell);
                 drop(borrow);
-                return IterState::NativeElementFrame(cell);
-            }
-        } else if borrow.is::<RangeIter>() {
-            let cell = Rc::clone(cell);
-            drop(borrow);
-            return IterState::RangeCell(cell);
-        } else if let Some(enumerate) = borrow.downcast_ref::<EnumerateIter>() {
-            let enumerate_cell = Rc::clone(cell);
-            let inner = enumerate.source.clone();
-            drop(borrow);
-            if let Some(cursor) = classify_enumerate_inner(enumerate_cell, &inner) {
-                return IterState::EnumerateElements(cursor);
-            }
-        } else if let Some(zip) = borrow.downcast_ref::<ZipIter>()
-            && !zip.strict
-            && let [first, second] = zip.sources.as_slice()
-        {
-            let zip_cell = Rc::clone(cell);
-            let first = first.clone();
-            let second = second.clone();
-            drop(borrow);
-            if let Some(cursor) = classify_zip_pair_sources(zip_cell, &first, &second) {
-                return IterState::ZipPair(cursor);
+                return IterState::RangeCell(cell);
+            } else if let Some(enumerate) = borrow.downcast_ref::<EnumerateIter>() {
+                let enumerate_cell = Rc::clone(cell);
+                let inner = enumerate.source.clone();
+                drop(borrow);
+                if let Some(cursor) = classify_enumerate_inner(enumerate_cell, &inner) {
+                    return IterState::EnumerateElements(cursor);
+                }
+            } else if let Some(zip) = borrow.downcast_ref::<ZipIter>()
+                && !zip.strict
+                && let [first, second] = zip.sources.as_slice()
+            {
+                let zip_cell = Rc::clone(cell);
+                let first = first.clone();
+                let second = second.clone();
+                drop(borrow);
+                if let Some(cursor) = classify_zip_pair_sources(zip_cell, &first, &second) {
+                    return IterState::ZipPair(cursor);
+                }
             }
         }
     } else if let ValueKind::PyInstance(instance) = source.kind()

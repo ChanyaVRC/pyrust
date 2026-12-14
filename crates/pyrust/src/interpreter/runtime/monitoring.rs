@@ -662,10 +662,11 @@ impl Interpreter {
                 Insn::ForIter(_, slot, _)
                 | Insn::ForIterBack(_, slot, _)
                 | Insn::ForIterBackInt(_, slot, _) => (
-                    matches!(
-                        iters.get(usize::from(*slot)).and_then(Option::as_ref),
-                        Some(IterState::UserDefined(it)) if is_plain_generator_value(it)
-                    ),
+                    match iters.get(usize::from(*slot)).and_then(Option::as_ref) {
+                        Some(IterState::PlainGenerator(_)) => true,
+                        Some(IterState::UserDefined(it)) => is_plain_generator_value(it),
+                        _ => false,
+                    },
                     false,
                 ),
                 Insn::YieldFrom { iter_reg, .. } => (

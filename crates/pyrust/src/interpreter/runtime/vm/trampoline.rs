@@ -367,7 +367,7 @@ impl Interpreter {
     ) {
         let parked = ParkedIterSlots {
             iters: std::mem::replace(iters, smallvec::smallvec![None; num_iters]),
-            next_cache: std::mem::replace(iter_next_cache, smallvec::smallvec![None; num_iters]),
+            next_cache: std::mem::take(iter_next_cache),
         };
         let handle = PARKED_ITER_SLOTS.with_borrow_mut(|stack| {
             let handle = stack.len();
@@ -1589,7 +1589,7 @@ impl Interpreter {
             && self
                 .gen_drive_stack
                 .last()
-                .is_some_and(|g| g.tramp_floor == self.tramp_stack.len())
+                .is_some_and(|g| g.tramp_floor as usize == self.tramp_stack.len())
         {
             self.vm_gen_drive_return(value, st);
             return None;
@@ -1797,17 +1797,33 @@ impl Interpreter {
         }
         gd.gframe.done = true;
         gd.gframe.last_return_value = Some(value);
-        self.sync_top_generator_frame_cache_if_present();
+        if gd
+            .gframe
+            .cold
+            .get_mut()
+            .as_ref()
+            .is_some_and(|c| c.frame_cache.is_some())
+        {
+            self.sync_top_generator_frame_cache_if_present();
+        }
         self.vm_gen_drive_pop_frame_view();
         *st.regs = gd.saved_regs;
         *st.cells = gd.saved_cells;
         *st.pc = gd.exit_pc;
         *st.code_ptr = gd.saved_code_ptr;
         *st.num_locals = gd.saved_num_locals;
-        self.env = gd.saved_env;
-        *st.iters = gd.saved_iters;
-        *st.iter_next_cache = gd.saved_iter_cache;
-        *st.exc_handlers = gd.saved_exc_handlers;
+        if let Some(saved_env) = gd.saved_env {
+            self.env = saved_env;
+        }
+        if gd.gframe.code.num_iters != 0 {
+            *st.iters = std::mem::take(&mut gd.gframe.iters);
+            if gd.parked_iter_cache != NO_PARKED_ITER_CACHE {
+                Self::vm_gen_drive_unpark_iter_cache(gd.parked_iter_cache, st.iter_next_cache);
+            } else if !st.iter_next_cache.is_empty() {
+                st.iter_next_cache.clear();
+            }
+        }
+        debug_assert!(st.exc_handlers.is_empty());
         *st.tramp_active_base = gd.saved_base;
         if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
             gd.gframe.release_locals();
@@ -1833,19 +1849,35 @@ impl Interpreter {
     ) {
         gd.gframe.done = true;
         gd.gframe.last_return_value = Some(value.clone());
-        self.sync_top_generator_frame_cache_if_present();
+        let has_frame_cache = gd
+            .gframe
+            .cold
+            .get_mut()
+            .as_ref()
+            .is_some_and(|c| c.frame_cache.is_some());
+        if has_frame_cache {
+            self.sync_top_generator_frame_cache_if_present();
+        }
         self.vm_gen_drive_pop_frame_view();
         *st.regs = gd.saved_regs;
         *st.cells = gd.saved_cells;
         *st.pc = gd.saved_pc;
         *st.code_ptr = gd.saved_code_ptr;
         *st.num_locals = gd.saved_num_locals;
-        self.env = gd.saved_env;
-        *st.iters = gd.saved_iters;
-        *st.iter_next_cache = gd.saved_iter_cache;
-        *st.exc_handlers = gd.saved_exc_handlers;
+        if let Some(saved_env) = gd.saved_env {
+            self.env = saved_env;
+        }
+        if gd.gframe.code.num_iters != 0 {
+            *st.iters = std::mem::take(&mut gd.gframe.iters);
+            if gd.parked_iter_cache != NO_PARKED_ITER_CACHE {
+                Self::vm_gen_drive_unpark_iter_cache(gd.parked_iter_cache, st.iter_next_cache);
+            } else if !st.iter_next_cache.is_empty() {
+                st.iter_next_cache.clear();
+            }
+        }
+        debug_assert!(st.exc_handlers.is_empty());
         *st.tramp_active_base = gd.saved_base;
-        if gd.gframe.has_frame_cache() {
+        if has_frame_cache {
             self.link_finished_generator_frame_back(&gd.gframe);
         }
         if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
@@ -1871,14 +1903,10 @@ impl Interpreter {
         *st.pc = VM_PC_PENDING_RAISE;
     }
 
-    /// Canonical `next(g)` / `next(g, default)` (#3638). A plain generator
-    /// resumes on the generator trampoline, as a `for` loop drives it, instead
-    /// of through the builtin and a nested native VM entry; a finished one
-    /// hands back the default without building the `StopIteration` the
-    /// builtin would discard. [`NextCallOutcome::Generic`] leaves the call to
-    /// the generic path: any other iterator, a missing default on a finished
-    /// generator, an unset argument register, or trace/profile hooks (which
-    /// observe the builtin call).
+    /// Canonical `next(g)` / `next(g, default)` (#3638, #4133). A plain
+    /// generator resumes on the generator trampoline under a single cell
+    /// borrow; a finished one hands back the default without building the
+    /// `StopIteration` the builtin would discard.
     #[inline(never)]
     fn vm_exec_next_call(
         &mut self,
@@ -1890,17 +1918,13 @@ impl Interpreter {
             return Ok(NextCallOutcome::Generic);
         }
         let base = func_reg as usize + 1;
-        let state_rc = match classify_generator_call_drive(&st.regs[base], None) {
-            GeneratorCallDrive::Drive(state_rc) => state_rc,
-            GeneratorCallDrive::Exhausted if argc == 2 => {
-                return Ok(match st.regs[base + 1].as_some() {
-                    Some(default) => NextCallOutcome::Done(default.clone()),
-                    None => NextCallOutcome::Generic,
-                });
+        let state_rc = match st.regs[base].as_some().map(Value::kind) {
+            Some(ValueKind::Generator(state))
+                if state.kind() == pyrust_core::GeneratorKind::Generator =>
+            {
+                Rc::clone(state)
             }
-            GeneratorCallDrive::Exhausted | GeneratorCallDrive::Other => {
-                return Ok(NextCallOutcome::Generic);
-            }
+            _ => return Ok(NextCallOutcome::Generic),
         };
         let call_default = if argc == 2 {
             match st.regs[base + 1].as_some() {
@@ -1910,18 +1934,26 @@ impl Interpreter {
         } else {
             Value::unset()
         };
-        self.vm_enter_gen_drive(state_rc, func_reg, GEN_DRIVE_EXIT_CALL, st)?;
-        if !call_default.is_unset()
-            && let Some(drive) = self.gen_drive_stack.last_mut()
-        {
-            drive.call_default = call_default;
+        match self.vm_try_enter_gen_drive(
+            state_rc,
+            None,
+            call_default,
+            func_reg,
+            GEN_DRIVE_EXIT_CALL,
+            st,
+        )? {
+            GenDriveEnter::Entered => Ok(NextCallOutcome::Driving),
+            GenDriveEnter::Exhausted if argc == 2 => {
+                Ok(NextCallOutcome::Done(st.regs[base + 1].clone()))
+            }
+            GenDriveEnter::Exhausted | GenDriveEnter::Fallback(_) => Ok(NextCallOutcome::Generic),
         }
-        Ok(NextCallOutcome::Driving)
     }
 
-    /// `g.send(v)` on a plain generator (#3638): resume it on the generator
-    /// trampoline with `v` delivered to its suspended `yield`. `Ok(false)`
-    /// leaves the call to the generic method path.
+    /// `g.send(v)` on a plain generator (#3638, #4133): resume it on the
+    /// generator trampoline under a single cell borrow with `v` delivered to
+    /// its suspended `yield`. `Ok(false)` leaves the call to the generic
+    /// method path.
     #[inline(never)]
     fn vm_try_enter_send_drive(
         &mut self,
@@ -1936,25 +1968,32 @@ impl Interpreter {
         let Some(sent) = st.regs[arg as usize].as_some().cloned() else {
             return Ok(false);
         };
-        let GeneratorCallDrive::Drive(state_rc) =
-            classify_generator_call_drive(&st.regs[obj as usize], Some(&sent))
-        else {
-            return Ok(false);
+        let state_rc = match st.regs[obj as usize].as_some().map(Value::kind) {
+            Some(ValueKind::Generator(state))
+                if state.kind() == pyrust_core::GeneratorKind::Generator =>
+            {
+                Rc::clone(state)
+            }
+            _ => return Ok(false),
         };
-        self.vm_enter_gen_drive(state_rc, dst, GEN_DRIVE_EXIT_CALL, st)?;
-        // Deliver `v` where the entry delivered the implicit `None` (a fresh
-        // generator only gets here with `v is None`, and has no yield yet).
-        if let Some(drive) = self.gen_drive_stack.last()
-            && drive.gframe.pc != 0
-        {
-            st.regs[drive.gframe.yield_dst as usize] = sent;
+        match self.vm_try_enter_gen_drive(
+            state_rc,
+            Some(sent),
+            Value::unset(),
+            dst,
+            GEN_DRIVE_EXIT_CALL,
+            st,
+        )? {
+            GenDriveEnter::Entered => Ok(true),
+            GenDriveEnter::Exhausted | GenDriveEnter::Fallback(_) => Ok(false),
         }
-        Ok(true)
     }
 
-    /// Driven generator suspended (`Yield` / `YieldFrom`, #2253 / #2338): save
-    /// its resume state, restore its consumer, and deliver `yielded` to the
-    /// consumer's `ForIter` destination register.
+    /// Driven generator suspended (`Yield` / `YieldFrom`, #2253 / #2338 / #4133):
+    /// read fields directly from the top `GenDriveFrame` slot (no full-struct
+    /// pop copy), check `gframe.cold.get_mut()` directly (no `RefCell::borrow`),
+    /// swap `iters` in place only when `num_iters != 0`, and deliver `yielded`
+    /// to the consumer's destination register.
     #[inline(always)]
     fn vm_gen_drive_yield(
         &mut self,
@@ -1964,30 +2003,76 @@ impl Interpreter {
         suspended_pc: u32,
         st: &mut UnwindState,
     ) {
-        let mut gd = self.vm_gen_drive_pop();
-        gd.gframe.pc = resume_pc;
-        gd.gframe.iters = std::mem::take(st.iters);
-        gd.gframe
-            .store_exc_handlers(std::mem::take(st.exc_handlers));
-        gd.gframe.yield_dst = yield_dst;
-        // Issue #2445: persist the yield / yield-from site so a later
-        // `generator.throw()` reports its line.
-        gd.gframe.suspended_pc = suspended_pc;
-        self.sync_top_generator_frame_cache_if_present();
+        let len = self
+            .gen_drive_stack
+            .len()
+            .checked_sub(1)
+            .expect("vm_gen_drive_yield on an empty gen_drive_stack");
+        // Persist resume metadata and check for a materialized frame cache
+        // directly through `gframe.cold.get_mut()` before popping the view
+        // (0 `vm_frame_views` index, 0 `RefCell::borrow` on the common path).
+        let has_frame_cache = {
+            // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
+            let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
+            top.gframe.pc = resume_pc;
+            top.gframe.yield_dst = yield_dst;
+            top.gframe.suspended_pc = suspended_pc;
+            top.gframe
+                .cold
+                .get_mut()
+                .as_ref()
+                .is_some_and(|c| c.frame_cache.is_some())
+        };
+        if has_frame_cache {
+            self.sync_top_generator_frame_cache_if_present();
+        }
         self.vm_gen_drive_pop_frame_view();
-        let dst_reg = gd.dst as usize;
-        *st.regs = gd.saved_regs;
-        *st.cells = gd.saved_cells;
-        *st.pc = gd.saved_pc;
-        *st.code_ptr = gd.saved_code_ptr;
-        *st.num_locals = gd.saved_num_locals;
-        self.env = gd.saved_env;
-        *st.iters = gd.saved_iters;
-        *st.iter_next_cache = gd.saved_iter_cache;
-        *st.exc_handlers = gd.saved_exc_handlers;
-        *st.tramp_active_base = gd.saved_base;
-        let boxed: Box<dyn std::any::Any> = gd.gframe;
-        *gd.state_rc.borrow_mut() = boxed;
+        // SAFETY: the slot at `len` is the initialized top frame. `set_len`
+        // transfers ownership to the field reads below; every non-Copy field
+        // (`_depth_guard`, `state_rc`, `gframe`, `call_default`, `saved_env`)
+        // is read and consumed/dropped exactly once.
+        let (state_rc, gframe, dst_reg, call_default, saved_env, _depth_guard) = unsafe {
+            use std::ptr::{addr_of, read};
+            self.gen_drive_stack.set_len(len);
+            let top = self.gen_drive_stack.as_ptr().add(len);
+            let depth_guard = read(addr_of!((*top)._depth_guard));
+            let state_rc = read(addr_of!((*top).state_rc));
+            let mut gframe = read(addr_of!((*top).gframe));
+            *st.regs = read(addr_of!((*top).saved_regs));
+            *st.cells = read(addr_of!((*top).saved_cells));
+            *st.pc = read(addr_of!((*top).saved_pc));
+            let call_default = read(addr_of!((*top).call_default));
+            let dst_reg = read(addr_of!((*top).dst)) as usize;
+            *st.tramp_active_base = read(addr_of!((*top).saved_base));
+            *st.code_ptr = read(addr_of!((*top).saved_code_ptr));
+            *st.num_locals = read(addr_of!((*top).saved_num_locals));
+            let saved_env = read(addr_of!((*top).saved_env));
+            let parked_iter_cache = read(addr_of!((*top).parked_iter_cache));
+            // `exit_pc` and `tramp_floor` are `Copy` and unused on yield.
+            if gframe.code.num_iters != 0 {
+                std::mem::swap(st.iters, &mut gframe.iters);
+                if parked_iter_cache != NO_PARKED_ITER_CACHE {
+                    Self::vm_gen_drive_unpark_iter_cache(parked_iter_cache, st.iter_next_cache);
+                } else if !st.iter_next_cache.is_empty() {
+                    st.iter_next_cache.clear();
+                }
+            }
+            (
+                state_rc,
+                gframe,
+                dst_reg,
+                call_default,
+                saved_env,
+                depth_guard,
+            )
+        };
+        debug_assert!(st.exc_handlers.is_empty());
+        if let Some(saved_env) = saved_env {
+            self.env = saved_env;
+        }
+        let boxed: Box<dyn std::any::Any> = gframe;
+        *state_rc.borrow_mut() = boxed;
+        drop(call_default);
         st.regs[dst_reg] = yielded;
     }
 

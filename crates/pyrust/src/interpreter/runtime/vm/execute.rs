@@ -24,11 +24,7 @@ impl Interpreter {
         let mut code_ptr: *const crate::bytecode::FnCode = code;
         let mut num_locals = code.num_locals;
         let mut iters: ItersBuf = iters_init;
-        let mut iter_next_cache: IterCacheBuf = if iters.is_empty() {
-            IterCacheBuf::new()
-        } else {
-            smallvec::smallvec![None; iters.len()]
-        };
+        let mut iter_next_cache: IterCacheBuf = IterCacheBuf::new();
         let mut exc_handlers: ExcHandlersBuf = exc_handlers_init;
         let mut pc: usize = start_pc;
         // Safepoint epoch this activation last released its dead temporaries at;
@@ -167,7 +163,7 @@ impl Interpreter {
                         && self
                             .gen_drive_stack
                             .last()
-                            .is_some_and(|__g| __g.tramp_floor == self.tramp_stack.len())
+                            .is_some_and(|__g| __g.tramp_floor as usize == self.tramp_stack.len())
                     {
                         let mut __st = unwind_state!();
                         self.vm_gen_drive_yield(
@@ -1272,33 +1268,52 @@ impl Interpreter {
                 }
                 Insn::GetIter(slot, src) => {
                     let src_val = vm_try!(vm_read(&regs, *src, num_locals));
-                    iters[*slot as usize] = Some(vm_try!(self.make_loop_iter_state(src_val)));
-                    iter_next_cache[*slot as usize] = None;
+                    let slot_idx = *slot as usize;
+                    iters[slot_idx] = Some(vm_try!(self.make_loop_iter_state(src_val)));
+                    if slot_idx < iter_next_cache.len() {
+                        iter_next_cache[slot_idx] = None;
+                    }
                 }
                 Insn::ForIter(dst, slot, offset) => {
-                    let mut to_enter: Option<ForIterFrame> = None;
+                    let mut plain_next: Option<Rc<pyrust_core::UserFunction>> = None;
                     match iters[*slot as usize].as_mut() {
                         Some(state) => {
                             match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
                                 LoopFastOutcome::Advanced => {}
                                 LoopFastOutcome::Exhausted => pc = jump_pc!(*offset),
                                 LoopFastOutcome::Error(error) => vm_try!(Err(error)),
+                                LoopFastOutcome::PlainGenerator => {
+                                    let exit_pc = jump_pc!(*offset);
+                                    let mut st = unwind_state!();
+                                    vm_try!(
+                                        self.exec_for_iter_plain_gen(*dst, *slot, exit_pc, &mut st)
+                                    );
+                                    continue 'vm;
+                                }
                                 LoopFastOutcome::UserDefined => {
-                                    let cached = &mut iter_next_cache[*slot as usize];
+                                    let slot_idx = *slot as usize;
+                                    if iter_next_cache.len() <= slot_idx {
+                                        iter_next_cache.resize(slot_idx + 1, None);
+                                    }
+                                    let cached = &mut iter_next_cache[slot_idx];
                                     match vm_try!(self.exec_for_iter_user(state, cached)) {
                                         ForIterUserOutcome::Item(v) => regs[*dst as usize] = v,
                                         ForIterUserOutcome::Exhausted => pc = jump_pc!(*offset),
-                                        ForIterUserOutcome::Enter(frame) => to_enter = Some(frame),
+                                        ForIterUserOutcome::PlainNext(func) => {
+                                            plain_next = Some(func);
+                                        }
                                     }
                                 }
                             }
                         }
                         None => pc = jump_pc!(*offset),
                     }
-                    if let Some(frame) = to_enter {
+                    if let Some(function) = plain_next {
                         let exit_pc = jump_pc!(*offset);
                         let mut st = unwind_state!();
-                        vm_try!(self.vm_enter_for_iter_frame(frame, *dst, *slot, exit_pc, &mut st));
+                        vm_try!(
+                            self.exec_for_iter_plain_next(*dst, *slot, exit_pc, function, &mut st)
+                        );
                         continue 'vm;
                     }
                 }
@@ -1309,8 +1324,9 @@ impl Interpreter {
                     // the loop exit right after us.  Only the inline fast
                     // iterator states are stepped here: a user iterator or
                     // drivable generator re-dispatches the header itself
-                    // (the unrotated path), which keeps the cold user /
-                    // generator-drive machinery out of this arm.
+                    // (the unrotated path), keeping `ForIterBack` free of
+                    // `UnwindState` / error-path spills so tight `range`/`list`
+                    // loops stay neutral (#4133).
                     let exit_pc = pc;
                     pc = jump_pc!(*offset);
                     match iters[*slot as usize].as_mut() {
@@ -1319,7 +1335,9 @@ impl Interpreter {
                                 LoopFastOutcome::Advanced => {}
                                 LoopFastOutcome::Exhausted => pc = exit_pc,
                                 LoopFastOutcome::Error(error) => vm_try!(Err(error)),
-                                LoopFastOutcome::UserDefined => pc -= 1,
+                                LoopFastOutcome::PlainGenerator | LoopFastOutcome::UserDefined => {
+                                    pc -= 1
+                                }
                             }
                         }
                         None => pc = exit_pc,
@@ -1350,7 +1368,9 @@ impl Interpreter {
                                 }
                                 LoopFastOutcome::Exhausted => pc = exit_pc,
                                 LoopFastOutcome::Error(error) => vm_try!(Err(error)),
-                                LoopFastOutcome::UserDefined => pc -= 1,
+                                LoopFastOutcome::PlainGenerator | LoopFastOutcome::UserDefined => {
+                                    pc -= 1
+                                }
                             }
                         }
                         None => pc = exit_pc,

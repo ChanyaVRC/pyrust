@@ -12,6 +12,7 @@
 pub(super) enum LoopFastOutcome {
     Advanced,
     Exhausted,
+    PlainGenerator,
     UserDefined,
     Error(PyError),
 }
@@ -97,6 +98,7 @@ pub(super) fn advance_loop_fast_state(
                 }
             }
         }
+        IterState::PlainGenerator(_) => LoopFastOutcome::PlainGenerator,
         IterState::UserDefined(_) => LoopFastOutcome::UserDefined,
         other => advance_loop_fast_state_slow(other, code, regs, pc, dst),
     }
@@ -347,7 +349,10 @@ fn advance_loop_fast_state_slow(
                 None => LoopFastOutcome::Exhausted,
             }
         }
-        IterState::Range { .. } | IterState::ValueIndexed { .. } | IterState::UserDefined(_) => {
+        IterState::Range { .. }
+        | IterState::ValueIndexed { .. }
+        | IterState::PlainGenerator(_)
+        | IterState::UserDefined(_) => {
             unreachable!("hot IterState variants are handled inline in advance_loop_fast_state")
         }
     }
