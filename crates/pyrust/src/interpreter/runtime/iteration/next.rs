@@ -122,10 +122,13 @@ impl Interpreter {
             any_ref.type_id()
         };
 
+        if tid == TypeId::of::<MapIter>() {
+            self.for_each_map_iter(&state_rc, each)?;
+            return Ok(true);
+        }
+
         type Step = fn(&mut Interpreter, &Rc<GeneratorCell>) -> Result<Option<Value>>;
-        let step: Step = if tid == TypeId::of::<MapIter>() {
-            Interpreter::step_map_iter
-        } else if tid == TypeId::of::<FilterIter>() {
+        let step: Step = if tid == TypeId::of::<FilterIter>() {
             Interpreter::step_filter_iter
         } else if tid == TypeId::of::<EnumerateIter>() {
             Interpreter::step_enumerate_iter
@@ -153,6 +156,247 @@ impl Interpreter {
                 Err(error) if is_stop_iteration_error(&error) => {
                     pyrust_core::restore_captured_error_frames(saved);
                     return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            each(self, item)?;
+        }
+    }
+
+    /// Drain a [`MapIter`] cell through `each`, hoisting single-source
+    /// [`crate::builtin_registry::BuiltinFastDispatchFn`] resolution and inner
+    /// cursor classification outside the per-element loop (#4139).
+    ///
+    /// Shared by [`Self::for_each_native_step`] (`sum(map(...))`) and
+    /// [`Self::collect_iterable`] (`list(map(...))`, `tuple(map(...))`, ...).
+    ///
+    /// Preserves 100% CPython 3.12.3 semantics:
+    /// - Re-entrancy: every `RefCell` borrow (`state_rc`, inner cursor, backing
+    ///   list) is released before invoking `fast` or `each`, so a re-entrant
+    ///   `next(m)` or live list mutation observes the exact live cursor.
+    /// - Exceptions: a non-`StopIteration` error leaves `MapIter.done == false`
+    ///   with the inner cursor already advanced past the offending element; a
+    ///   `StopIteration` raised by `fast` terminates cleanly without latching
+    ///   `MapIter.done`, restoring any outer captured traceback frames.
+    /// - Frame hooks (`sys.setprofile` / `sys.settrace` / `sys.monitoring`):
+    ///   checked before entry and on each step; if armed before or mid-loop,
+    ///   execution falls back seamlessly to `step_map_iter` so `c_call` /
+    ///   `c_return` events fire identically to CPython.
+    #[inline(never)]
+    pub(crate) fn for_each_map_iter(
+        &mut self,
+        state_rc: &Rc<GeneratorCell>,
+        mut each: impl FnMut(&mut Self, Value) -> Result<()>,
+    ) -> Result<()> {
+        enum HoistedMapInner {
+            List {
+                src_rc: Rc<GeneratorCell>,
+                list: Value,
+            },
+            Tuple {
+                src_rc: Rc<GeneratorCell>,
+                tuple: Value,
+            },
+            Range {
+                src_rc: Rc<GeneratorCell>,
+            },
+            NativeFrame {
+                src_rc: Rc<GeneratorCell>,
+            },
+        }
+
+        enum HoistedClassify {
+            AlreadyDone,
+            MarkDone,
+            Hoisted(
+                crate::builtin_registry::BuiltinFastDispatchFn,
+                HoistedMapInner,
+            ),
+            Fallback,
+        }
+
+        let classified =
+            if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS == 0 {
+                let borrow = state_rc.borrow();
+                let map_iter = borrow.downcast_ref::<MapIter>().ok_or_else(|| {
+                    PyError::runtime("for_each_map_iter on non-MapIter state".to_string())
+                })?;
+                if map_iter.done {
+                    HoistedClassify::AlreadyDone
+                } else if let (Some(fast), [source]) = (map_iter.fast, map_iter.sources.as_slice())
+                {
+                    if let ValueKind::Generator(src_rc) = source.kind()
+                        && let Ok(src_borrow) = src_rc.try_borrow()
+                    {
+                        if let Some(frame) = src_borrow.downcast_ref::<NativeIterFrame>() {
+                            if frame.is_unguarded_element_source() {
+                                if frame.exhausted {
+                                    HoistedClassify::MarkDone
+                                } else {
+                                    let inner = match &frame.source {
+                                        NativeIterSource::Indexed(seq) if seq.is_list() => {
+                                            HoistedMapInner::List {
+                                                src_rc: Rc::clone(src_rc),
+                                                list: seq.clone(),
+                                            }
+                                        }
+                                        NativeIterSource::Indexed(seq)
+                                            if seq.as_tuple().is_some() =>
+                                        {
+                                            HoistedMapInner::Tuple {
+                                                src_rc: Rc::clone(src_rc),
+                                                tuple: seq.clone(),
+                                            }
+                                        }
+                                        _ => HoistedMapInner::NativeFrame {
+                                            src_rc: Rc::clone(src_rc),
+                                        },
+                                    };
+                                    HoistedClassify::Hoisted(fast, inner)
+                                }
+                            } else {
+                                HoistedClassify::Fallback
+                            }
+                        } else if src_borrow.is::<RangeIter>() {
+                            HoistedClassify::Hoisted(
+                                fast,
+                                HoistedMapInner::Range {
+                                    src_rc: Rc::clone(src_rc),
+                                },
+                            )
+                        } else {
+                            HoistedClassify::Fallback
+                        }
+                    } else {
+                        HoistedClassify::Fallback
+                    }
+                } else {
+                    HoistedClassify::Fallback
+                }
+            } else {
+                HoistedClassify::Fallback
+            };
+
+        let hoisted = match classified {
+            HoistedClassify::AlreadyDone => return Ok(()),
+            HoistedClassify::MarkDone => {
+                state_rc
+                    .borrow_mut()
+                    .downcast_mut::<MapIter>()
+                    .unwrap()
+                    .done = true;
+                return Ok(());
+            }
+            HoistedClassify::Hoisted(fast, inner) => Some((fast, inner)),
+            HoistedClassify::Fallback => None,
+        };
+
+        let saved = pyrust_core::take_captured_error_frames();
+
+        if saved.is_none()
+            && let Some((fast, inner)) = hoisted
+        {
+            loop {
+                if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS != 0 {
+                    break;
+                }
+                let stepped: Option<Result<Value>> = match &inner {
+                    HoistedMapInner::List { src_rc, list } => {
+                        let item = {
+                            let mut src_borrow = src_rc.borrow_mut();
+                            let frame = src_borrow
+                                .downcast_mut::<NativeIterFrame>()
+                                .expect("classified native element cursor keeps its frame type");
+                            if frame.exhausted {
+                                None
+                            } else {
+                                let pos = frame.pos;
+                                match list.as_list().and_then(|items| items.get(pos).cloned()) {
+                                    Some(v) => {
+                                        frame.pos = pos + 1;
+                                        Some(v)
+                                    }
+                                    None => {
+                                        frame.latch_exhausted();
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        item.map(|v| fast(self, std::slice::from_ref(&v)))
+                    }
+                    HoistedMapInner::Tuple { src_rc, tuple } => {
+                        let slice = tuple
+                            .as_tuple()
+                            .expect("classified tuple source keeps its tuple backing");
+                        let next_pos = {
+                            let mut src_borrow = src_rc.borrow_mut();
+                            let frame = src_borrow
+                                .downcast_mut::<NativeIterFrame>()
+                                .expect("classified native element cursor keeps its frame type");
+                            if frame.exhausted {
+                                None
+                            } else {
+                                let pos = frame.pos;
+                                if pos < slice.len() {
+                                    frame.pos = pos + 1;
+                                    Some(pos)
+                                } else {
+                                    frame.latch_exhausted();
+                                    None
+                                }
+                            }
+                        };
+                        next_pos.map(|pos| fast(self, std::slice::from_ref(&slice[pos])))
+                    }
+                    HoistedMapInner::Range { src_rc } => {
+                        advance_range_cell(src_rc).map(|v| fast(self, std::slice::from_ref(&v)))
+                    }
+                    HoistedMapInner::NativeFrame { src_rc } => advance_native_element_frame(src_rc)
+                        .map(|v| fast(self, std::slice::from_ref(&v))),
+                };
+                let Some(mapped) = stepped else {
+                    state_rc
+                        .borrow_mut()
+                        .downcast_mut::<MapIter>()
+                        .unwrap()
+                        .done = true;
+                    return Ok(());
+                };
+                let value = match mapped {
+                    Ok(v) => v,
+                    Err(error) if is_stop_iteration_error(&error) => {
+                        pyrust_core::restore_captured_error_frames(None);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                each(self, value)?;
+            }
+        }
+
+        // Generic fallback: multi-source map, non-fast callable, guarded or
+        // generator source, outer captured error frames, or frame hooks armed
+        // before or mid-loop.
+        if saved.is_some() {
+            pyrust_core::restore_captured_error_frames(saved);
+        }
+        loop {
+            let step_saved = pyrust_core::take_captured_error_frames();
+            let item = match self.step_map_iter(state_rc) {
+                Ok(Some(item)) => {
+                    if step_saved.is_some() {
+                        pyrust_core::restore_captured_error_frames(step_saved);
+                    }
+                    item
+                }
+                Ok(None) => {
+                    pyrust_core::restore_captured_error_frames(step_saved);
+                    return Ok(());
+                }
+                Err(error) if is_stop_iteration_error(&error) => {
+                    pyrust_core::restore_captured_error_frames(step_saved);
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
             };
