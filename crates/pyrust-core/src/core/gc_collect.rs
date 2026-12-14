@@ -853,7 +853,6 @@ pub fn gc_collect_begin(_guard: &GcCollectingGuard, options: GcCollectOptions<'_
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, HashSet};
     use std::rc::{Rc, Weak};
 
     use indexmap::IndexMap;
@@ -923,23 +922,18 @@ mod tests {
         let rc = Rc::new(UserFunction {
             id: crate::next_fn_id(),
             kind: UserFunctionKind::Regular,
-            name: Rc::from("f"),
-            qualname: Rc::from("f"),
+            cold_meta: Rc::new(crate::FnColdMeta::empty("f", "f")),
             name_overrides: RefCell::new(None),
             module: RefCell::new(Value::unset()),
             doc: RefCell::new(Value::unset()),
             attrs: RefCell::new(None),
             annotations: RefCell::new(Value::unset()),
             defaults_override: RefCell::new(None),
-            params: Vec::new(),
+            params: crate::UserFunctionParams::empty(),
             param_binds: Rc::new(Vec::new()),
             memo_positional_parameter_count: 0,
             trampoline_arity: Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
             self_bind: None,
-            local_names: Rc::new(HashSet::new()),
-            local_index: Rc::new(HashMap::new()),
-            global_names: Rc::new(HashSet::new()),
-            nonlocal_names: Rc::new(HashSet::new()),
             env: Environment::new(None),
             closure_cells,
             is_memo_pure: Cell::new(false),

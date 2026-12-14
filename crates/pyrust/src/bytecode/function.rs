@@ -1,9 +1,9 @@
 //! Function prototype metadata and compile-time parameter binding plans.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use pyrust_core::Symbol;
+use pyrust_core::{FnColdMeta, Symbol, UserFunction, UserFunctionParam, UserFunctionParams};
 use smallvec::SmallVec;
 
 use super::{FnCode, Reg};
@@ -60,35 +60,38 @@ pub struct FnParamSpec {
 /// / `MakeClass`.
 #[derive(Debug, Clone)]
 pub struct FnProto {
-    /// `Rc<str>` (#2256): every `UserFunction` built from this prototype
-    /// `Rc::clone`s these names instead of allocating its own `String`, so all
-    /// closures of one `def` share a single name/qualname allocation.
-    pub name: Rc<str>,
-    /// Fully-qualified name (dotted path) computed at compile time.
-    /// For a top-level `class Foo`, this equals `name`.
-    /// For `class Outer: class Inner`, this equals `"Outer.Inner"`.
-    /// For a class defined inside a function, this equals `"fn.<locals>.ClassName"`.
-    /// Used by `MakeClass` to pre-populate the `__qualname__` register slot.
-    pub qualname: Rc<str>,
-    /// Shared param metadata — `Rc::clone` in `MakeFunction` instead of four `Vec::clone`s.
+    /// Shared immutable cold prototype metadata (`name`, `qualname`,
+    /// `local_names`, `local_index`, `global_names`, `nonlocal_names`),
+    /// exposed directly via `Deref<Target = FnColdMeta>` (#4134).
+    /// Every `UserFunction` built from this prototype clones this single `Rc`
+    /// instead of 6 separate `Rc`s.
+    pub cold_meta: Rc<FnColdMeta>,
+    /// Shared param metadata — used by `MakeFunction` when defaults are present
+    /// and by `dis` / optimizer passes.
     pub param_spec: Rc<FnParamSpec>,
+    /// Compile-time precomputed parameter slice when the function has NO
+    /// default values (`!param_spec.has_default.iter().any(|&d| d)`), #4134.
+    /// `MakeFunction` clones this single `Rc` instead of allocating and
+    /// building `UserFunctionParam` entries on every closure instantiation.
+    pub static_params: Option<UserFunctionParams>,
     pub code: Rc<FnCode>,
-    pub local_index: Rc<HashMap<String, Reg>>,
     /// Precomputed bind target for each parameter (parallel to
     /// `param_spec.names`), resolved once at compile time so the call path binds
     /// positional arguments by register index instead of hashing the parameter
     /// name on every call (issue #1918).  Shared via `Rc` onto every
     /// `UserFunction` built from this prototype.
     pub param_binds: Rc<Vec<pyrust_core::ParamBind>>,
+    /// Precomputed number of positional-or-keyword / positional-only parameters
+    /// for `CallMemo` (#4134).
+    pub memo_positional_parameter_count: u16,
+    /// Precomputed VM call-trampoline eligibility/arity (#3159, #4134).
+    /// Computed at prototype build time and refreshed by `optimize_fn_code`
+    /// once the optimizer finalizes `code.has_exc_handlers`.
+    pub trampoline_arity: u16,
     /// Precomputed self-reference register (the slot the recursive-call name
     /// binds to), or `None` when the function name has no local register slot
     /// or is a cell var.
     pub self_bind: Option<Reg>,
-    /// Pre-computed set of local variable names (keys of `local_index`).
-    /// Avoids an O(n) `HashSet` rebuild on every `MakeFunction` call.
-    pub local_names: Rc<HashSet<String>>,
-    pub global_names: Rc<HashSet<String>>,
-    pub nonlocal_names: Rc<HashSet<String>>,
     /// True when a call to this function may have its result *cached and reused*
     /// for equal arguments (issue #2523).  Read by the VM's `CallMemo` result
     /// cache (`vm.rs::Insn::CallMemo`). The cache only fires for all-integer
@@ -124,7 +127,81 @@ pub struct FnProto {
     pub closure_capture_map: SmallVec<[CaptureSource; 4]>,
 }
 
+impl std::ops::Deref for FnProto {
+    type Target = FnColdMeta;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold_meta
+    }
+}
+
 impl FnProto {
+    /// Precompute an immutable `UserFunctionParams` slice when none of the
+    /// prototype's parameters carry default expressions (#4134).
+    pub fn compute_static_params(param_spec: &FnParamSpec) -> Option<UserFunctionParams> {
+        if param_spec.has_default.iter().any(|&has_def| has_def) {
+            return None;
+        }
+        let params: UserFunctionParams = (0..param_spec.names.len())
+            .map(|i| UserFunctionParam {
+                name: param_spec.names[i],
+                default: None,
+                is_args: param_spec.is_args[i],
+                is_kwargs: param_spec.is_kwargs[i],
+                is_keyword_only: param_spec.is_keyword_only[i],
+                is_positional_only: param_spec.is_positional_only[i],
+            })
+            .collect();
+        Some(params)
+    }
+
+    /// Precompute `UserFunction::memo_positional_parameter_count` from static
+    /// parameter flags (#4134).
+    pub fn compute_memo_positional_parameter_count(param_spec: &FnParamSpec) -> u16 {
+        let mut positional_count = 0usize;
+        for i in 0..param_spec.names.len() {
+            if !param_spec.is_args[i] && !param_spec.is_kwargs[i] && !param_spec.is_keyword_only[i]
+            {
+                positional_count += 1;
+            }
+        }
+        u16::try_from(positional_count).unwrap_or(u16::MAX)
+    }
+
+    /// Precompute `UserFunction::trampoline_arity` from static parameter flags
+    /// and compiled `FnCode` metadata (#3159, #4134).
+    pub fn compute_trampoline_arity(param_spec: &FnParamSpec, code: &FnCode) -> u16 {
+        let n = param_spec.names.len();
+        let has_non_plain_param = (0..n).any(|i| {
+            param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
+        });
+        // A `global` declaration does not disqualify a callee (#3423): the
+        // trampoline swaps in the callee's defining env and publishes its
+        // function frame view exactly like a native call, which is all
+        // `active_frame_declares_global` consults.
+        if !has_non_plain_param
+            && !code.is_generator
+            && !code.is_coroutine
+            && !code.has_exc_handlers
+            && !code.has_own_cells()
+        {
+            u16::try_from(n)
+                .ok()
+                .filter(|&arity| arity < UserFunction::TRAMPOLINE_INELIGIBLE)
+                .unwrap_or(UserFunction::TRAMPOLINE_INELIGIBLE)
+        } else {
+            UserFunction::TRAMPOLINE_INELIGIBLE
+        }
+    }
+
+    /// Recompute `trampoline_arity` after `self.code` is replaced by the
+    /// optimizer (which computes the exact `has_exc_handlers` flag).
+    #[inline]
+    pub fn refresh_trampoline_arity(&mut self) {
+        self.trampoline_arity = Self::compute_trampoline_arity(&self.param_spec, &self.code);
+    }
+
     /// Return the shared docstring `Value` for `MakeFunction` (`Value::none()`
     /// when no docstring is present). Materializes the `Value` once per
     /// `FnProto` so repeated closures share the same `str` object (#4014).

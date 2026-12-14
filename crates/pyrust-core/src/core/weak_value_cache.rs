@@ -251,31 +251,27 @@ impl WeakValueCache {
 #[cfg(test)]
 mod weak_value_cache_tests {
     use super::{
-        Environment, HashMap, HashSet, IndexMap, InstanceAttrs, PyClass, PyInstance, Rc, RefCell,
-        UserFunction, UserFunctionKind, Value, ValueKind, WeakValueCache, next_fn_id,
+        Environment, FnColdMeta, IndexMap, InstanceAttrs, PyClass, PyInstance, Rc, RefCell,
+        UserFunction, UserFunctionKind, UserFunctionParams, Value, ValueKind, WeakValueCache,
+        next_fn_id,
     };
 
     fn make_cache_user_function() -> Rc<UserFunction> {
         Rc::new(UserFunction {
             id: next_fn_id(),
             kind: UserFunctionKind::Regular,
-            name: Rc::from("f"),
-            qualname: Rc::from("f"),
+            cold_meta: Rc::new(FnColdMeta::empty("f", "f")),
             name_overrides: RefCell::new(None),
             module: RefCell::new(Value::unset()),
             doc: RefCell::new(Value::none()),
             attrs: RefCell::new(None),
             annotations: RefCell::new(Value::unset()),
             defaults_override: RefCell::new(None),
-            params: Vec::new(),
+            params: UserFunctionParams::empty(),
             param_binds: Rc::new(Vec::new()),
             memo_positional_parameter_count: 0,
             trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
             self_bind: None,
-            local_names: Rc::new(HashSet::new()),
-            local_index: Rc::new(HashMap::new()),
-            global_names: Rc::new(HashSet::new()),
-            nonlocal_names: Rc::new(HashSet::new()),
             env: Environment::new(None),
             closure_cells: smallvec::SmallVec::new(),
             is_memo_pure: std::cell::Cell::new(false),

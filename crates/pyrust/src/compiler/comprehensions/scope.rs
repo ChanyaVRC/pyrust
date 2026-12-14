@@ -370,17 +370,28 @@ impl Compiler {
             inner_code.own_cell_slots(),
         );
         let proto_qualname = cfg.qualname.unwrap_or(cfg.display_name);
-        self.fn_protos.push(FnProto {
+        let static_params = FnProto::compute_static_params(&param_spec);
+        let memo_positional_parameter_count =
+            FnProto::compute_memo_positional_parameter_count(&param_spec);
+        let code = Rc::new(inner_code);
+        let trampoline_arity = FnProto::compute_trampoline_arity(&param_spec, &code);
+        let cold_meta = Rc::new(pyrust_core::FnColdMeta {
             name: Rc::from(cfg.display_name),
             qualname: Rc::from(proto_qualname),
-            param_spec,
-            code: Rc::new(inner_code),
-            local_index: inner_index_rc,
-            param_binds,
-            self_bind,
             local_names,
+            local_index: inner_index_rc,
             global_names: inner_global_rc,
             nonlocal_names: inner_nonlocal_rc,
+        });
+        self.fn_protos.push(FnProto {
+            cold_meta,
+            param_spec,
+            static_params,
+            code,
+            param_binds,
+            memo_positional_parameter_count,
+            trampoline_arity,
+            self_bind,
             // Lambdas / comprehensions are never pure (fresh-closure identity).
             is_memo_pure: false,
             annotation_keys: SmallVec::new(),

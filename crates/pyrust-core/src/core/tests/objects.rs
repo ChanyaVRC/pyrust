@@ -790,23 +790,18 @@ fn make_user_function() -> Rc<UserFunction> {
     Rc::new(UserFunction {
         id: next_fn_id(),
         kind: UserFunctionKind::Regular,
-        name: Rc::from("f"),
-        qualname: Rc::from("f"),
+        cold_meta: Rc::new(FnColdMeta::empty("f", "f")),
         name_overrides: RefCell::new(None),
         module: RefCell::new(Value::unset()),
         doc: RefCell::new(Value::none()),
         attrs: RefCell::new(None),
         annotations: RefCell::new(Value::unset()),
         defaults_override: RefCell::new(None),
-        params: Vec::new(),
+        params: UserFunctionParams::empty(),
         param_binds: Rc::new(Vec::new()),
         memo_positional_parameter_count: 0,
         trampoline_arity: std::cell::Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
         self_bind: None,
-        local_names: Rc::new(HashSet::new()),
-        local_index: Rc::new(HashMap::new()),
-        global_names: Rc::new(HashSet::new()),
-        nonlocal_names: Rc::new(HashSet::new()),
         env: Environment::new(None),
         closure_cells: smallvec::SmallVec::new(),
         is_memo_pure: std::cell::Cell::new(false),
@@ -1473,4 +1468,32 @@ fn v14_a1_instance_attrs_aux_size_and_recycling() {
     })
     .join()
     .expect("v14_a1 aux & entries recycling must not panic");
+}
+
+#[test]
+fn user_function_cold_meta_shares_and_cows_without_sibling_leak() {
+    let f1 = make_user_function();
+    let mut f2 = (*f1).clone();
+    assert!(Rc::ptr_eq(&f1.cold_meta, &f2.cold_meta));
+    // Mutating through DerefMut triggers Rc::make_mut copy-on-write so f1 is untouched.
+    f2.name = Rc::from("mutated");
+    f2.qualname = Rc::from("mod.mutated");
+    assert!(!Rc::ptr_eq(&f1.cold_meta, &f2.cold_meta));
+    assert_eq!(f1.name.as_ref(), "f");
+    assert_eq!(f1.qualname.as_ref(), "f");
+    assert_eq!(f2.name.as_ref(), "mutated");
+    assert_eq!(f2.qualname.as_ref(), "mod.mutated");
+    eprintln!(
+        "v14_a6 sizes: UserFunction={} FnColdMeta={} UserFunctionParams={}",
+        std::mem::size_of::<UserFunction>(),
+        std::mem::size_of::<FnColdMeta>(),
+        std::mem::size_of::<UserFunctionParams>(),
+    );
+    // Grouping the 6 cold fields into Rc<FnColdMeta> + Rc<[UserFunctionParam]>
+    // trims UserFunction well below the pre-#4134 layout.
+    assert!(
+        std::mem::size_of::<UserFunction>() <= 288,
+        "UserFunction unexpectedly grew to {} bytes",
+        std::mem::size_of::<UserFunction>()
+    );
 }
