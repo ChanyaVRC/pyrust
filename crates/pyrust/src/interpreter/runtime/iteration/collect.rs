@@ -216,7 +216,12 @@ impl Interpreter {
                 collect_steps!(step_getitem_iter);
             }
             if tid == TypeId::of::<MapIter>() {
-                collect_steps!(step_map_iter);
+                let mut items = Vec::new();
+                self.for_each_map_iter(&state_rc, |_, value| {
+                    items.push(value);
+                    Ok(())
+                })?;
+                return Ok(items);
             }
             if tid == TypeId::of::<FilterIter>() {
                 collect_steps!(step_filter_iter);

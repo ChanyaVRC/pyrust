@@ -1,3 +1,4 @@
+use super::PyValueRef;
 use pyrust_derive::pyrust_module;
 
 pyrust_module! {
@@ -19,8 +20,9 @@ pyrust_module! {
     /// CPython: id(object) — identity (CPython returns memory address).
     /// <https://docs.python.org/3/library/functions.html#id>
     ///
-    /// Migrated to the typed-signature dialect (#400).  `PyValue` is the
-    /// catch-all wrapper since `id` accepts every Python object.
+    /// Migrated to the typed-signature dialect (#400).  `PyValueRef` is the
+    /// catch-all borrowed wrapper since `id` accepts every Python object
+    /// without cloning it (#4139).
     ///
     /// The identity itself is [`Value::object_id`] — the single definition
     /// `is` is built on.  This body used to re-derive one per kind and fell
@@ -32,7 +34,7 @@ pyrust_module! {
     /// `#[arity_style(takes_exactly_one)]` (#400/#2331) reproduces the
     /// METH_O wording `id() takes exactly one argument (N given)`.
     #[arity_style(takes_exactly_one)]
-    fn id(#[positional_only] obj: PyValue) -> Result<Value> {
+    fn id(#[positional_only] obj: PyValueRef) -> Result<Value> {
         let id_val = obj.0.object_id();
         _interp.emit_audit_event("builtins.id", std::slice::from_ref(&id_val))?;
         Ok(id_val)
