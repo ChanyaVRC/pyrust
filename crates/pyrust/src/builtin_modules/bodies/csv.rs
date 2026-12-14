@@ -28,7 +28,7 @@ use std::rc::Rc;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::{
-    has_native_state, set_native_state, with_native_state, with_native_state_mut,
+    has_native_state, set_native_state, with_native_state,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyValue, PyValueRef};
@@ -296,13 +296,6 @@ fn with_reader_state<R>(this: &Value, f: impl FnOnce(&ReaderState) -> Result<R>)
     with_native_state::<ReaderState, _>(this, "_csv.reader", f)
 }
 
-fn with_reader_state_mut<R>(
-    this: &Value,
-    f: impl FnOnce(&mut ReaderState) -> Result<R>,
-) -> Result<R> {
-    with_native_state_mut::<ReaderState, _>(this, "_csv.reader", f)
-}
-
 fn with_writer_state<R>(this: &Value, f: impl FnOnce(&WriterState) -> Result<R>) -> Result<R> {
     with_native_state::<WriterState, _>(this, "_csv.writer", f)
 }
@@ -362,7 +355,7 @@ fn make_reader(interp: &mut Interpreter, call_args: &[ExpandedCallArg]) -> Resul
             input_iter,
             dialect,
             cfg,
-            line_num: 0,
+            line_num: Cell::new(0),
         },
     )?;
     Ok(inst)
@@ -990,7 +983,7 @@ pyrust_module! {
 
         #[getter]
         fn line_num(#[state] st: &ReaderState) -> Result<Value> {
-            Ok(Value::int(st.line_num as i64))
+            Ok(Value::int(st.line_num.get() as i64))
         }
 
         #[setter("line_num")]

@@ -109,12 +109,29 @@ fn parse_init_args(user: &[ExpandedCallArg]) -> Result<(String, Newline)> {
 
 pub(super) fn init(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    let (initial, newline) = parse_init_args(&args[1..])?;
-    string_buffer::initialize(&inst, &initial, newline)?;
+    match &args[1..] {
+        [] => string_buffer::initialize(&inst, "", Newline::Lf)?,
+        [arg] if arg.name.is_none() => match arg.value.kind() {
+            ValueKind::Str(s) => string_buffer::initialize(&inst, s, Newline::Lf)?,
+            ValueKind::None => string_buffer::initialize(&inst, "", Newline::Lf)?,
+            _ => {
+                let (initial, newline) = parse_init_args(&args[1..])?;
+                string_buffer::initialize(&inst, &initial, newline)?;
+            }
+        },
+        user => {
+            let (initial, newline) = parse_init_args(user)?;
+            string_buffer::initialize(&inst, &initial, newline)?;
+        }
+    }
     Ok(Value::none())
 }
 
 pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return string_buffer::read(&inst, None, fn_name);
+    }
     let inst = open_self(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size = parse_optional_size(user, fn_name)?;
@@ -122,6 +139,10 @@ pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 }
 
 pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return string_buffer::read_line(&inst, None, fn_name);
+    }
     let inst = open_self(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size_limit = parse_optional_size(user, fn_name)?;
@@ -163,6 +184,13 @@ pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value
 }
 
 pub(super) fn write(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 2
+        && let ValueKind::Str(s) = args[1].value.kind()
+    {
+        let inst = expect_self(args, fn_name)?;
+        let n_written = string_buffer::write(&inst, s)?;
+        return Ok(Value::int(n_written as i64));
+    }
     let inst = open_self(args, fn_name)?;
     require_one_arg(args, fn_name)?;
     let n_written = match args[1].value.kind() {
@@ -178,6 +206,10 @@ pub(super) fn write(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 }
 
 pub(super) fn getvalue(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return string_buffer::getvalue(&inst);
+    }
     let inst = open_self(args, fn_name)?;
     require_no_args(args, fn_name)?;
     string_buffer::getvalue(&inst)
@@ -236,7 +268,7 @@ pub(super) fn flush(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 
 /// CPython's `StringIO.__next__` closed-file error omits the trailing period.
 pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    let inst = open_self(args, fn_name)?;
+    let inst = expect_self(args, fn_name)?;
     match string_buffer::next_line(&inst, fn_name)? {
         Some(line) => Ok(line),
         None => Err(PyError::named("StopIteration", String::new())),

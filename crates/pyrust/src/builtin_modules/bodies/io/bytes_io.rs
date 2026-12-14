@@ -31,17 +31,20 @@ pub(super) fn init(
         ));
     }
     let initial: Vec<u8> = match user.first() {
-        Some(a) => match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
-            Some(bytes) => bytes,
-            None => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!(
-                        "{fn_name}() initial_bytes must be a bytes-like object, not {}",
-                        pyrust_core::builtin_type_name(&a.value)
-                    ),
-                ));
-            }
+        Some(a) => match a.value.kind() {
+            ValueKind::Bytes(bytes) => bytes.to_vec(),
+            _ => match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "{fn_name}() initial_bytes must be a bytes-like object, not {}",
+                            pyrust_core::builtin_type_name(&a.value)
+                        ),
+                    ));
+                }
+            },
         },
         None => Vec::new(),
     };
@@ -50,6 +53,10 @@ pub(super) fn init(
 }
 
 pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return Ok(Value::bytes(bytes_buffer::read(&inst, None, fn_name)?));
+    }
     let inst = open_self_dot(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size = parse_optional_size(user, fn_name)?;
@@ -57,6 +64,10 @@ pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 }
 
 pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return Ok(Value::bytes(bytes_buffer::read_line(&inst, None, fn_name)?));
+    }
     let inst = open_self_dot(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size_limit = parse_optional_size(user, fn_name)?;
@@ -117,6 +128,13 @@ pub(super) fn write(
     args: &[ExpandedCallArg],
     fn_name: &str,
 ) -> Result<Value> {
+    if args.len() == 2
+        && let ValueKind::Bytes(bytes) = args[1].value.kind()
+    {
+        let inst = expect_self(args, fn_name)?;
+        let n_written = bytes_buffer::write(&inst, bytes)?;
+        return Ok(Value::int(n_written as i64));
+    }
     let inst = open_self_dot(args, fn_name)?;
     require_one_arg(args, fn_name)?;
     let data: Vec<u8> = match crate::interpreter::try_extract_buffer_bytes(interp, &args[1].value)?
@@ -134,6 +152,10 @@ pub(super) fn write(
 }
 
 pub(super) fn getvalue(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return Ok(Value::bytes(bytes_buffer::contents(&inst, fn_name)?));
+    }
     let inst = open_self_dot(args, fn_name)?;
     require_no_args(args, fn_name)?;
     Ok(Value::bytes(bytes_buffer::contents(&inst, fn_name)?))
@@ -155,19 +177,13 @@ pub(super) fn getbuffer(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value
 pub(super) fn close(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    bytes_buffer::check_no_exports(&inst)?;
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_closed", Value::bool_(true));
+    bytes_buffer::close(&inst)?;
     Ok(Value::none())
 }
 
 pub(super) fn exit(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    bytes_buffer::check_no_exports(&inst)?;
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_closed", Value::bool_(true));
+    bytes_buffer::close(&inst)?;
     Ok(Value::bool_(false))
 }
 
@@ -289,7 +305,7 @@ pub(super) fn flush(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 }
 
 pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    let inst = open_self_dot(args, fn_name)?;
+    let inst = expect_self(args, fn_name)?;
     match bytes_buffer::next_line(&inst, fn_name)? {
         Some(line) => Ok(Value::bytes(line)),
         None => Err(PyError::named("StopIteration", String::new())),

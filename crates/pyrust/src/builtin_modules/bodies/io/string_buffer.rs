@@ -5,18 +5,19 @@
 //! translation / line-splitting policy (CPython's `Modules/_io/stringio.c`), and
 //! the per-instance buffer state.
 //!
-//! # State layout (#4009)
+//! # State layout (#4009, #4137)
 //!
-//! The text, its codepoint length, the `newline` mode, and the line endings
-//! seen so far live in a [`StringIoState`] attached with
-//! [`set_native_state`]: an invisible native slot, so nothing about it shows
+//! The text, its codepoint length, the `newline` mode, the line endings seen
+//! so far, the character cursor `pos`, and the `closed` flag all live in a
+//! [`StringIoState`] attached with [`set_native_state_with_ops`]
+//! (`STRINGIO_STATE_OPS`): an invisible native slot, so nothing about it shows
 //! through `vars()`, `dir()`, or `hasattr()`. A missing state means `__new__`
 //! ran without `__init__` (CPython's `CHECK_INITIALIZED`).
 //!
-//! The character cursor stays in the `_pos` slot and the closed flag in the
-//! `_closed` slot: the stream helpers shared with `BytesIO`
-//! (`open_helpers`: `tell()`, `truncate()` without an argument, the closed
-//! checks) read them there, so each has exactly one home.
+//! `STRINGIO_STATE_OPS` publishes [`BuiltinTypeOps::loop_step`] so `for line
+//! in sio:` steps directly through `IterState::NativeStep` while sharing `pos`
+//! and `closed` with `readline()`, `next()`, `tell()`, `seek()`, `truncate()`,
+//! and `close()`.
 //!
 //! # Linear-time cursor
 //!
@@ -39,12 +40,18 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pyrust_core::{str_codepoint_count, str_codepoint_offset};
+use pyrust_core::{
+    BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, NativeLoopStep, str_codepoint_count,
+    str_codepoint_offset,
+};
 
+use crate::builtin_modules::macros::native_state::{
+    NATIVE_STATE_TYPE_NAME, set_native_state_with_ops,
+};
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value};
+use crate::value::{PyInstance, Value, ValueKind};
 
-use super::{get_pos, set_pos};
+use super::open_helpers::{closed_error, closed_error_dot};
 
 /// The `newline` mode of a `StringIO`: CPython's `readuniversal` /
 /// `readtranslate` / `readnl` / `writenl` quadruple.
@@ -108,6 +115,10 @@ pub(super) struct StringIoState {
     newline: Newline,
     /// `SEEN_*` bits: the line endings written so far.
     seen: u8,
+    /// Current character cursor (non-negative; may exceed `char_len`).
+    pub(super) pos: i64,
+    /// True once `close()` / `__exit__()` has closed the stream.
+    pub(super) closed: bool,
 }
 
 impl StringIoState {
@@ -120,7 +131,38 @@ impl StringIoState {
             memo_byte: 0,
             newline,
             seen: 0,
+            pos: 0,
+            closed: false,
         }
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<usize> {
+        if text.is_empty() {
+            return Ok(0);
+        }
+        let text_ascii = text.is_ascii();
+        let input_len = if text_ascii {
+            text.len()
+        } else {
+            str_codepoint_count(text)
+        };
+        let (stored, seen) = translate_for_write(self.newline, text);
+        let written_len = match &stored {
+            Cow::Borrowed(_) => input_len,
+            Cow::Owned(stored) if text_ascii => stored.len(),
+            Cow::Owned(stored) => str_codepoint_count(stored),
+        };
+        let written_len_i64 = i64::try_from(written_len).map_err(|_| position_too_large())?;
+        let pos_i64 = self.pos;
+        let new_pos_i64 = pos_i64
+            .checked_add(written_len_i64)
+            .ok_or_else(position_too_large)?;
+        let pos = usize::try_from(pos_i64).map_err(|_| position_too_large())?;
+        let new_pos = usize::try_from(new_pos_i64).map_err(|_| position_too_large())?;
+        self.splice(pos, new_pos, &stored, text_ascii)?;
+        self.seen |= seen;
+        self.pos = new_pos_i64;
+        Ok(input_len)
     }
 
     /// Replace the contents verbatim (`__setstate__`).
@@ -313,7 +355,81 @@ fn reserve(buf: &mut String, capacity: usize) -> Result<()> {
         .map_err(|_| PyError::named("MemoryError", String::new()))
 }
 
+struct StringIoOps;
+
+static STRINGIO_STATE_OPS: StringIoOps = StringIoOps;
+
+#[inline]
+pub(super) fn is_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    pyrust_core::builtin_ops_is::<StringIoOps>(ops)
+}
+
+impl BuiltinTypeOps for StringIoOps {
+    fn type_name(&self) -> &'static str {
+        NATIVE_STATE_TYPE_NAME
+    }
+
+    fn is_internal_storage(&self) -> bool {
+        true
+    }
+
+    fn is_internal_gc_helper(&self) -> bool {
+        true
+    }
+
+    fn gc_traverse(&self, _state: &BuiltinState, _visitor: &mut GcVisitor<'_>) -> GcTraverse {
+        GcTraverse::Complete
+    }
+
+    fn copy_storage(&self, state: &BuiltinState) -> Option<Value> {
+        let borrow = state.borrow();
+        let st = borrow.downcast_ref::<StringIoState>()?;
+        let cloned = StringIoState {
+            buf: st.buf.clone(),
+            char_len: st.char_len,
+            ascii: st.ascii,
+            memo_char: st.memo_char,
+            memo_byte: st.memo_byte,
+            newline: st.newline,
+            seen: st.seen,
+            pos: st.pos,
+            closed: st.closed,
+        };
+        Some(Value::builtin_object(&STRINGIO_STATE_OPS, Box::new(cloned)))
+    }
+
+    fn loop_step(&self) -> Option<pyrust_core::NativeLoopStepFn> {
+        Some(stringio_loop_step)
+    }
+
+    fn loop_step_next_name(&self) -> Option<&'static str> {
+        Some(super::__pyfn_StringIO____next___NAME)
+    }
+}
+
+fn stringio_loop_step(state: &BuiltinState) -> NativeLoopStep {
+    let Ok(mut borrow) = state.try_borrow_mut() else {
+        return NativeLoopStep::Fallback;
+    };
+    let Some(st) = borrow.downcast_mut::<StringIoState>() else {
+        return NativeLoopStep::Fallback;
+    };
+    if st.closed {
+        return NativeLoopStep::Error(closed_error());
+    }
+    let start = clamp_start(st.pos, st.char_len);
+    if start >= st.char_len {
+        return NativeLoopStep::Exhausted;
+    }
+    let (start_byte, end_byte, end) = st.line_span(start, None);
+    let line = Value::string(&st.buf[start_byte..end_byte]);
+    st.pos = end as i64;
+    NativeLoopStep::Item(line)
+}
+
 /// CPython's `CHECK_INITIALIZED` error (`__new__` ran but `__init__` did not).
+#[cold]
+#[inline(never)]
 fn uninitialized() -> PyError {
     PyError::named(
         "ValueError",
@@ -321,52 +437,46 @@ fn uninitialized() -> PyError {
     )
 }
 
+#[cold]
+#[inline(never)]
+fn reentrant_error() -> PyError {
+    PyError::named(
+        "RuntimeError",
+        "reentrant mutable borrow of 'StringIO' internal state".to_string(),
+    )
+}
+
 /// Run `f` on the native state of `inst`. A missing state is CPython's
-/// `CHECK_INITIALIZED` error. `f` never calls back into Python, so the state
-/// borrow cannot be re-entered.
+/// `CHECK_INITIALIZED` error. `f` never calls back into Python or borrows
+/// `inst`, so the state borrow cannot be re-entered and no `Rc::clone` is
+/// needed.
+#[inline]
 fn with_state<R>(
     inst: &Rc<RefCell<PyInstance>>,
     f: impl FnOnce(&mut StringIoState) -> R,
 ) -> Result<R> {
-    let handle = {
-        let borrow = inst.borrow();
-        match borrow.attrs.native_state_inline() {
-            Some(state) => Rc::clone(state),
-            None => return Err(uninitialized()),
-        }
+    let inst_borrow = inst.borrow();
+    let Some(ValueKind::BuiltinObject { ops, state }) =
+        inst_borrow.attrs.native_state().map(Value::kind)
+    else {
+        return Err(uninitialized());
     };
-    let mut guard = handle.try_borrow_mut().map_err(|_| {
-        PyError::named(
-            "RuntimeError",
-            "reentrant mutable borrow of 'StringIO' internal state".to_string(),
-        )
-    })?;
-    match guard.downcast_mut::<StringIoState>() {
-        Some(state) => Ok(f(state)),
-        None => Err(uninitialized()),
+    if !is_ops(ops) {
+        return Err(uninitialized());
     }
+    let mut guard = state.try_borrow_mut().map_err(|_| reentrant_error())?;
+    let st = guard
+        .downcast_mut::<StringIoState>()
+        .ok_or_else(uninitialized)?;
+    Ok(f(st))
 }
 
-/// The `_pos` cursor clamped into the buffer, as CPython's overseek checks
-/// see it.
+/// The cursor clamped into the buffer, as CPython's overseek checks see it.
+#[inline]
 fn clamp_start(position: i64, char_len: usize) -> usize {
     usize::try_from(position)
         .unwrap_or(usize::MAX)
         .min(char_len)
-}
-
-/// Reset the stream: empty buffer, cursor 0, open, nothing seen, `newline`
-/// mode. A fresh state also detaches any state another instance shares.
-fn reset(inst: &Rc<RefCell<PyInstance>>, newline: Newline) -> Result<()> {
-    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(StringIoState::new(newline)));
-    let replaced = {
-        let mut attrs = inst.borrow_mut();
-        attrs.attrs.insert_slot("_pos", Value::int(0));
-        attrs.attrs.insert_slot("_closed", Value::bool_(false));
-        attrs.attrs.set_native_state_inline(state)
-    };
-    drop(replaced);
-    Ok(())
 }
 
 /// `StringIO.__init__` state set-up: the initial value goes through the same
@@ -376,10 +486,13 @@ pub(super) fn initialize(
     initial: &str,
     newline: Newline,
 ) -> Result<()> {
-    reset(inst, newline)?;
-    write(inst, initial)?;
-    set_pos(inst, 0);
-    Ok(())
+    let mut state = StringIoState::new(newline);
+    if !initial.is_empty() {
+        state.write_text(initial)?;
+        state.pos = 0;
+    }
+    let this = Value::py_instance(Rc::clone(inst));
+    set_native_state_with_ops(&this, &STRINGIO_STATE_OPS, state)
 }
 
 /// `StringIO.__setstate__`: re-run `__init__(initial, newline)`, then keep the
@@ -389,8 +502,14 @@ pub(super) fn restore(
     initial: &str,
     newline: Newline,
 ) -> Result<()> {
-    initialize(inst, initial, newline)?;
-    with_state(inst, |state| state.replace_buffer(initial))
+    let mut state = StringIoState::new(newline);
+    if !initial.is_empty() {
+        state.write_text(initial)?;
+        state.pos = 0;
+        state.replace_buffer(initial);
+    }
+    let this = Value::py_instance(Rc::clone(inst));
+    set_native_state_with_ops(&this, &STRINGIO_STATE_OPS, state)
 }
 
 /// The `readnl` item of `__getstate__`.
@@ -400,6 +519,12 @@ pub(super) fn newline_state(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
 
 pub(super) fn is_initialized(inst: &Rc<RefCell<PyInstance>>) -> bool {
     with_state(inst, |_| ()).is_ok()
+}
+
+pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) {
+    let _ = with_state(inst, |state| {
+        state.closed = true;
+    });
 }
 
 /// The `newlines` property: the line endings seen so far, in the order
@@ -479,11 +604,12 @@ fn replace_lf<'a>(text: &'a str, with: &str) -> Cow<'a, str> {
 
 /// `getvalue()` / the `value` item of `__getstate__`.
 pub(super) fn getvalue(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
-    with_state(inst, |state| Value::string(&state.buf))
-}
-
-fn character_len(inst: &Rc<RefCell<PyInstance>>) -> Result<usize> {
-    with_state(inst, |state| state.char_len)
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
+        Ok(Value::string(&state.buf))
+    })?
 }
 
 /// Byte length of the line at the start of `window` (CPython's
@@ -550,16 +676,19 @@ pub(super) fn read(
     size: Option<usize>,
     _fn_name: &str,
 ) -> Result<Value> {
-    let position = get_pos(inst);
-    let (result, end, total) = with_state(inst, |state| {
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
+        let position = state.pos;
         let total = state.char_len;
         let (start_byte, end_byte, end) = state.read_span(clamp_start(position, total), size);
-        (Value::string(&state.buf[start_byte..end_byte]), end, total)
-    })?;
-    if position <= total as i64 {
-        set_pos(inst, end as i64);
-    }
-    Ok(result)
+        let result = Value::string(&state.buf[start_byte..end_byte]);
+        if position <= total as i64 {
+            state.pos = end as i64;
+        }
+        Ok(result)
+    })?
 }
 
 pub(super) fn read_line(
@@ -567,16 +696,19 @@ pub(super) fn read_line(
     size_limit: Option<usize>,
     _fn_name: &str,
 ) -> Result<Value> {
-    let position = get_pos(inst);
-    let (line, end, total) = with_state(inst, |state| {
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
+        let position = state.pos;
         let total = state.char_len;
         let (start_byte, end_byte, end) = state.line_span(clamp_start(position, total), size_limit);
-        (Value::string(&state.buf[start_byte..end_byte]), end, total)
-    })?;
-    if position <= total as i64 {
-        set_pos(inst, end as i64);
-    }
-    Ok(line)
+        let line = Value::string(&state.buf[start_byte..end_byte]);
+        if position <= total as i64 {
+            state.pos = end as i64;
+        }
+        Ok(line)
+    })?
 }
 
 /// `readlines(hint)`: whole lines until their accumulated length would exceed
@@ -587,8 +719,11 @@ pub(super) fn read_lines(
     hint: i64,
     _fn_name: &str,
 ) -> Result<Vec<Value>> {
-    let position = get_pos(inst);
-    let (lines, end, total) = with_state(inst, |state| {
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error_dot());
+        }
+        let position = state.pos;
         let total = state.char_len;
         let start = clamp_start(position, total);
         let mut offset = state.byte_offset(start);
@@ -610,55 +745,23 @@ pub(super) fn read_lines(
             }
         }
         state.remember(end, offset);
-        (lines, end, total)
-    })?;
-    if position <= total as i64 {
-        set_pos(inst, end as i64);
-    }
-    Ok(lines)
+        if position <= total as i64 {
+            state.pos = end as i64;
+        }
+        Ok(lines)
+    })?
 }
 
 /// `StringIO.write`: translate per the `newline` mode, record the line endings
 /// seen, splice the result at the cursor, and return the length of the
 /// *input* text (not of what was stored).
 pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, text: &str) -> Result<usize> {
-    let pos_i64 = get_pos(inst);
-    let written = with_state(inst, |state| -> Result<Option<(usize, i64)>> {
-        // CPython leaves both the cursor and backing buffer untouched for an
-        // empty write, including when the cursor is positioned far beyond EOF
-        // (but still rejects an uninitialized object first).
-        if text.is_empty() {
-            return Ok(None);
+    with_state(inst, |state| -> Result<usize> {
+        if state.closed {
+            return Err(closed_error());
         }
-        let text_ascii = text.is_ascii();
-        let input_len = if text_ascii {
-            text.len()
-        } else {
-            str_codepoint_count(text)
-        };
-        let (stored, seen) = translate_for_write(state.newline, text);
-        let written_len = match &stored {
-            Cow::Borrowed(_) => input_len,
-            Cow::Owned(stored) if text_ascii => stored.len(),
-            Cow::Owned(stored) => str_codepoint_count(stored),
-        };
-        let written_len_i64 = i64::try_from(written_len).map_err(|_| position_too_large())?;
-        let new_pos_i64 = pos_i64
-            .checked_add(written_len_i64)
-            .ok_or_else(position_too_large)?;
-        let pos = usize::try_from(pos_i64).map_err(|_| position_too_large())?;
-        let new_pos = usize::try_from(new_pos_i64).map_err(|_| position_too_large())?;
-        state.splice(pos, new_pos, &stored, text_ascii)?;
-        state.seen |= seen;
-        Ok(Some((input_len, new_pos_i64)))
-    })??;
-    match written {
-        Some((input_len, new_pos)) => {
-            set_pos(inst, new_pos);
-            Ok(input_len)
-        }
-        None => Ok(0),
-    }
+        state.write_text(text)
+    })?
 }
 
 /// `StringIO.seek`, with `_io_StringIO_seek_impl`'s check order and wording
@@ -669,61 +772,67 @@ pub(super) fn seek(
     whence: i64,
     _fn_name: &str,
 ) -> Result<i64> {
-    let char_len = i64::try_from(character_len(inst)?).map_err(|_| position_too_large())?;
-    if !(0..=2).contains(&whence) {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Invalid whence ({whence}, should be 0, 1 or 2)"),
-        ));
-    }
-    if whence == 0 && offset < 0 {
-        return Err(PyError::named(
-            "ValueError",
-            format!("Negative seek position {offset}"),
-        ));
-    }
-    if whence != 0 && offset != 0 {
-        return Err(PyError::named(
-            "OSError",
-            "Can't do nonzero cur-relative seeks".to_string(),
-        ));
-    }
-    let new_pos = match whence {
-        0 => offset,
-        1 => get_pos(inst),
-        _ => char_len,
-    };
-    set_pos(inst, new_pos);
-    Ok(new_pos)
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
+        let char_len = i64::try_from(state.char_len).map_err(|_| position_too_large())?;
+        if !(0..=2).contains(&whence) {
+            return Err(PyError::named(
+                "ValueError",
+                format!("Invalid whence ({whence}, should be 0, 1 or 2)"),
+            ));
+        }
+        if whence == 0 && offset < 0 {
+            return Err(PyError::named(
+                "ValueError",
+                format!("Negative seek position {offset}"),
+            ));
+        }
+        if whence != 0 && offset != 0 {
+            return Err(PyError::named(
+                "OSError",
+                "Can't do nonzero cur-relative seeks".to_string(),
+            ));
+        }
+        let new_pos = match whence {
+            0 => offset,
+            1 => state.pos,
+            _ => char_len,
+        };
+        state.pos = new_pos;
+        Ok(new_pos)
+    })?
 }
 
 pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, _fn_name: &str) -> Result<i64> {
     with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
         if size < state.char_len as i64 {
             let new_len =
                 usize::try_from(size).expect("truncate size is validated as non-negative");
             state.truncate(new_len);
         }
-    })?;
-    // CPython reports the requested size even though truncating past EOF does
-    // not extend an in-memory stream.
-    Ok(size)
+        Ok(size)
+    })?
 }
 
 pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, _fn_name: &str) -> Result<Option<Value>> {
-    let position = get_pos(inst);
-    let line = with_state(inst, |state| {
-        let start = clamp_start(position, state.char_len);
+    with_state(inst, |state| {
+        if state.closed {
+            return Err(closed_error());
+        }
+        let start = clamp_start(state.pos, state.char_len);
         if start >= state.char_len {
-            return None;
+            return Ok(None);
         }
         let (start_byte, end_byte, end) = state.line_span(start, None);
-        Some((Value::string(&state.buf[start_byte..end_byte]), end))
-    })?;
-    Ok(line.map(|(line, end)| {
-        set_pos(inst, end as i64);
-        line
-    }))
+        let line = Value::string(&state.buf[start_byte..end_byte]);
+        state.pos = end as i64;
+        Ok(Some(line))
+    })?
 }
 
 #[cfg(test)]
@@ -1119,5 +1228,22 @@ mod tests {
         );
         assert_eq!(state.buf, "ab");
         assert_eq!(state.char_len, 2);
+    }
+
+    #[test]
+    fn loop_step_names_the_wired_stringio_next() {
+        let mut interp = crate::interpreter::Interpreter::default();
+        let io_mod = interp.load_module("io").expect("io module");
+        let cls_val = interp.get_attr(&io_mod, "StringIO").expect("StringIO class");
+        let ValueKind::PyClass(class) = cls_val.kind() else {
+            panic!("io.StringIO must be a class");
+        };
+        let next =
+            crate::interpreter::lookup_class_attr(class, "__next__").expect("StringIO.__next__");
+        let ValueKind::BuiltinFunction(name) = next.kind() else {
+            panic!("StringIO.__next__ must be a native method");
+        };
+        assert_eq!(Some(name), STRINGIO_STATE_OPS.loop_step_next_name());
+        assert!(STRINGIO_STATE_OPS.loop_step().is_some());
     }
 }
