@@ -82,7 +82,11 @@ pyrust_module! {
         }
 
         fn __repr__(args) -> Result<Value> {
-            infinite::count_repr(args, FN_NAME)
+            infinite::count_repr(_interp, args, FN_NAME)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            infinite::count_reduce(args, FN_NAME)
         }
     }
 
@@ -102,6 +106,10 @@ pyrust_module! {
 
         fn __length_hint__(args) -> Result<Value> {
             infinite::repeat_length_hint(args, FN_NAME)
+        }
+
+        fn __reduce__(args) -> Result<Value> {
+            infinite::repeat_reduce(args, FN_NAME)
         }
     }
 

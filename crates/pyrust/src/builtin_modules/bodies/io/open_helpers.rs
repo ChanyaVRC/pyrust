@@ -38,22 +38,67 @@ pub(super) fn expect_self(
     }
 }
 
-pub(super) fn is_closed(inst: &Rc<RefCell<PyInstance>>) -> bool {
-    matches!(
-        inst.borrow().attrs.get_slot("_closed").map(|v| v.kind()),
-        Some(ValueKind::Bool(true))
-    )
-}
-
-pub(super) fn get_pos(inst: &Rc<RefCell<PyInstance>>) -> i64 {
-    match inst.borrow().attrs.get_slot("_pos").map(|v| v.kind()) {
-        Some(ValueKind::Int(n)) => n,
-        _ => 0,
+/// Read `(closed, pos)` directly from `StringIoState` or `BytesIoState` in a
+/// single instance borrow, returning `(false, 0)` when the stream has not been
+/// initialized yet.
+#[inline]
+fn stream_state_flags(inst: &Rc<RefCell<PyInstance>>) -> (bool, i64) {
+    let borrow = inst.borrow();
+    let Some(ValueKind::BuiltinObject { ops, state }) =
+        borrow.attrs.native_state().map(Value::kind)
+    else {
+        return (false, 0);
+    };
+    if super::string_buffer::is_ops(ops) {
+        state
+            .try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.downcast_ref::<super::string_buffer::StringIoState>()
+                    .map(|s| (s.closed, s.pos))
+            })
+            .unwrap_or((false, 0))
+    } else if super::bytes_buffer::is_ops(ops) {
+        state
+            .try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.downcast_ref::<super::bytes_buffer::BytesIoState>()
+                    .map(|s| (s.closed, s.pos))
+            })
+            .unwrap_or((false, 0))
+    } else {
+        (false, 0)
     }
 }
 
+pub(super) fn is_closed(inst: &Rc<RefCell<PyInstance>>) -> bool {
+    stream_state_flags(inst).0
+}
+
+pub(super) fn get_pos(inst: &Rc<RefCell<PyInstance>>) -> i64 {
+    stream_state_flags(inst).1
+}
+
 pub(super) fn set_pos(inst: &Rc<RefCell<PyInstance>>, pos: i64) {
-    inst.borrow_mut().attrs.insert_slot("_pos", Value::int(pos));
+    let borrow = inst.borrow();
+    let Some(ValueKind::BuiltinObject { ops, state }) =
+        borrow.attrs.native_state().map(Value::kind)
+    else {
+        return;
+    };
+    if super::string_buffer::is_ops(ops) {
+        if let Ok(mut g) = state.try_borrow_mut()
+            && let Some(st) = g.downcast_mut::<super::string_buffer::StringIoState>()
+        {
+            st.pos = pos;
+        }
+    } else if super::bytes_buffer::is_ops(ops)
+        && let Ok(mut g) = state.try_borrow_mut()
+        && let Some(st) = g.downcast_mut::<super::bytes_buffer::BytesIoState>()
+    {
+        st.pos = pos;
+    }
 }
 
 /// Resolve `self` and reject operations on a closed stream (no trailing period).
@@ -235,21 +280,23 @@ fn parse_truncate_size(value: &Value, fn_name: &str) -> Result<i64> {
 // ── Shared stream lifecycle / query methods ───────────────────────────────────
 
 pub(super) fn stream_tell(args: &[ExpandedCallArg], fn_name: &str, dot: bool) -> Result<Value> {
-    let inst = if dot {
-        open_self_dot(args, fn_name)?
-    } else {
-        open_self(args, fn_name)?
-    };
+    let inst = expect_self(args, fn_name)?;
+    let (closed, pos) = stream_state_flags(&inst);
+    if closed {
+        return Err(if dot {
+            closed_error_dot()
+        } else {
+            closed_error()
+        });
+    }
     require_no_args(args, fn_name)?;
-    Ok(Value::int(get_pos(&inst)))
+    Ok(Value::int(pos))
 }
 
 pub(super) fn stream_close(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_closed", Value::bool_(true));
+    super::string_buffer::close(&inst);
     Ok(Value::none())
 }
 
@@ -260,9 +307,7 @@ pub(super) fn stream_enter(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
 
 pub(super) fn stream_exit(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    inst.borrow_mut()
-        .attrs
-        .insert_slot("_closed", Value::bool_(true));
+    super::string_buffer::close(&inst);
     Ok(Value::bool_(false))
 }
 

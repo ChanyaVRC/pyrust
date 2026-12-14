@@ -5,11 +5,12 @@
 //! input iterator, so a quoted field or an escaped newline can span several
 //! lines; `EOL` (`None` here) is fed after the last character of each line.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::error::Result;
 use crate::interpreter::{Interpreter, is_stop_iteration_error};
-use crate::value::Value;
+use crate::value::{Value, ValueKind};
 
 use super::dialect::{DialectCfg, Quoting};
 
@@ -18,7 +19,7 @@ pub(super) struct ReaderState {
     pub(super) input_iter: Value,
     pub(super) dialect: Value,
     pub(super) cfg: Rc<DialectCfg>,
-    pub(super) line_num: u64,
+    pub(super) line_num: Cell<usize>,
 }
 
 /// `ParserState`.
@@ -248,11 +249,146 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Fast unquoted ASCII/UTF-8 single-line scan using SIMD `memchr3`/`memchr`.
+///
+/// Returns `Some(fields)` only when the dialect has no escapechar, no
+/// `QUOTE_NONNUMERIC`, no `skipinitialspace`, ASCII delimiter/quotechar, and
+/// the line (after stripping at most one trailing `\r\n`, `\n`, or `\r`)
+/// contains no quote character, no embedded `\r`/`\n`, and every field's byte
+/// length is within `field_limit` (guaranteeing its char length is too).
+/// Any special byte or oversized field returns `None` so the caller falls back
+/// to the exact [`Parser::process_char`] state machine.
+fn try_fast_unquoted_line(text: &str, cfg: &DialectCfg, field_limit: i64) -> Option<Vec<Value>> {
+    if cfg.escapechar.is_some()
+        || cfg.quoting == Quoting::NonNumeric
+        || cfg.skipinitialspace
+        || !cfg.delimiter.is_ascii()
+    {
+        return None;
+    }
+    let delim_b = cfg.delimiter as u8;
+    if delim_b == b'\n' || delim_b == b'\r' {
+        return None;
+    }
+    let quote_b = if cfg.quoting == Quoting::None {
+        None
+    } else {
+        let q = cfg.quotechar?;
+        if !q.is_ascii() {
+            return None;
+        }
+        let qb = q as u8;
+        if qb == delim_b {
+            return None;
+        }
+        Some(qb)
+    };
+
+    let bytes = text.as_bytes();
+    let body = if let Some(b) = bytes.strip_suffix(b"\r\n") {
+        b
+    } else if let Some(b) = bytes.strip_suffix(b"\n") {
+        b
+    } else if let Some(b) = bytes.strip_suffix(b"\r") {
+        b
+    } else {
+        bytes
+    };
+
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+
+    if let Some(qb) = quote_b {
+        if memchr::memchr3(qb, b'\n', b'\r', body).is_some() {
+            return None;
+        }
+    } else if memchr::memchr2(b'\n', b'\r', body).is_some() {
+        return None;
+    }
+
+    let mut fields = Vec::with_capacity(8);
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memchr(delim_b, &body[start..]) {
+        let end = start + rel;
+        let slice = &text[start..end];
+        if !slice.is_empty() && (slice.len() as i64) > field_limit {
+            return None;
+        }
+        fields.push(Value::string(slice));
+        start = end + 1;
+    }
+    let last = &text[start..body.len()];
+    if !last.is_empty() && (last.len() as i64) > field_limit {
+        return None;
+    }
+    fields.push(Value::string(last));
+    Some(fields)
+}
+
+#[inline]
+fn bump_line_num(
+    this: &Value,
+    inline_state: Option<&Rc<std::cell::RefCell<dyn std::any::Any>>>,
+) -> Result<()> {
+    if let Some(rc) = inline_state
+        && let Ok(guard) = rc.try_borrow()
+        && let Some(st) = guard.downcast_ref::<ReaderState>()
+    {
+        st.line_num.set(st.line_num.get() + 1);
+        return Ok(());
+    }
+    super::with_reader_state(this, |st| {
+        st.line_num.set(st.line_num.get() + 1);
+        Ok(())
+    })
+}
+
 /// `Reader_iternext`: parse and return the next record.
 pub(super) fn next_record(interp: &mut Interpreter, this: &Value) -> Result<Value> {
-    let (input_iter, cfg) =
-        super::with_reader_state(this, |st| Ok((st.input_iter.clone(), Rc::clone(&st.cfg))))?;
+    let inline_state = match this.kind() {
+        ValueKind::PyInstance(inst) => inst.borrow().attrs.native_state_inline().cloned(),
+        _ => None,
+    };
+    let (input_iter, cfg) = if let Some(rc) = &inline_state
+        && let Ok(guard) = rc.try_borrow()
+        && let Some(st) = guard.downcast_ref::<ReaderState>()
+    {
+        (st.input_iter.clone(), Rc::clone(&st.cfg))
+    } else {
+        super::with_reader_state(this, |st| Ok((st.input_iter.clone(), Rc::clone(&st.cfg))))?
+    };
+
+    // Pull the first physical line before constructing `Parser`: simple
+    // unquoted rows complete in one SIMD scan without allocating a scratch
+    // field buffer or running `process_char`.
+    let saved = pyrust_core::take_captured_error_frames();
+    let first_line = interp.call_next(&input_iter, None)?;
+    if saved.is_some() {
+        pyrust_core::restore_captured_error_frames(saved);
+    }
+    let Some(first_text) = super::str_text(&first_line) else {
+        return Err(super::csv_error(format!(
+            "iterator should return strings, not {} (the file should be opened in text mode)",
+            super::type_name(&first_line)
+        )));
+    };
+    bump_line_num(this, inline_state.as_ref())?;
+    let field_limit = super::field_limit();
+    if let Some(fields) = try_fast_unquoted_line(&first_text, &cfg, field_limit) {
+        return Ok(Value::list(fields));
+    }
+
     let mut parser = Parser::new(&cfg);
+    parser.field_limit = field_limit;
+    for ch in first_text.chars() {
+        parser.process_char(interp, Some(ch))?;
+    }
+    parser.process_char(interp, None)?;
+    if parser.state == State::StartRecord {
+        return Ok(Value::list(parser.fields));
+    }
+
     loop {
         let saved = pyrust_core::take_captured_error_frames();
         let line = match interp.call_next(&input_iter, None) {
@@ -282,10 +418,7 @@ pub(super) fn next_record(interp: &mut Interpreter, this: &Value) -> Result<Valu
                 super::type_name(&line)
             )));
         };
-        super::with_reader_state_mut(this, |st| {
-            st.line_num += 1;
-            Ok(())
-        })?;
+        bump_line_num(this, inline_state.as_ref())?;
         parser.field_limit = super::field_limit();
         for ch in text.chars() {
             parser.process_char(interp, Some(ch))?;

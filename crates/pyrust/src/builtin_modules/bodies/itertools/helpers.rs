@@ -59,19 +59,46 @@ pub(super) fn check_not_exhausted(inst: &Rc<RefCell<PyInstance>>, flag: &str) ->
     Ok(())
 }
 
-/// `count.__init__` validation — start/step must be numeric. BigInt remains
-/// accepted because `eval_binary(Add)` handles arbitrary-precision progress.
+/// `count.__init__` validation — CPython's `PyNumber_Check` (exact numeric
+/// primitives, subclasses of `int`/`float`/`complex`, and custom types defining
+/// `__index__`, `__int__`, or `__float__`, such as `Decimal` and `Fraction`).
 pub(super) fn require_numeric(value: &Value) -> Result<()> {
-    if matches!(
-        value.kind(),
-        ValueKind::Int(_) | ValueKind::Float(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
-    ) {
-        Ok(())
-    } else {
-        Err(PyError::named(
+    match value.kind() {
+        ValueKind::Int(_)
+        | ValueKind::Float(_)
+        | ValueKind::Bool(_)
+        | ValueKind::BigInt(_)
+        | ValueKind::Complex(_, _) => Ok(()),
+        ValueKind::PyInstance(inst_rc) => {
+            if let Some(backing) = crate::interpreter::builtin_data_backing(value)
+                && matches!(
+                    backing.kind(),
+                    ValueKind::Int(_)
+                        | ValueKind::Float(_)
+                        | ValueKind::Bool(_)
+                        | ValueKind::BigInt(_)
+                        | ValueKind::Complex(_, _)
+                )
+            {
+                return Ok(());
+            }
+            let class = Rc::clone(&inst_rc.borrow().class);
+            if crate::interpreter::lookup_class_attr(&class, "__index__").is_some()
+                || crate::interpreter::lookup_class_attr(&class, "__int__").is_some()
+                || crate::interpreter::lookup_class_attr(&class, "__float__").is_some()
+            {
+                Ok(())
+            } else {
+                Err(PyError::named(
+                    "TypeError",
+                    "a number is required".to_string(),
+                ))
+            }
+        }
+        _ => Err(PyError::named(
             "TypeError",
             "a number is required".to_string(),
-        ))
+        )),
     }
 }
 
