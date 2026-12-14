@@ -684,6 +684,35 @@ impl Interpreter {
             };
             return Ok(Self::vm_store_special_call_result(st, func, result));
         }
+        let bound_state_ptr = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+            match st.regs[func].kind() {
+                ValueKind::BuiltinObject { state, .. } => Some(Rc::as_ptr(state)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(state_ptr) = bound_state_ptr {
+            use super::fast_path::BoundObjectCallOutcome;
+
+            match self.try_exec_bound_object_call(
+                st.regs,
+                num_locals,
+                func_reg,
+                argc,
+                state_ptr,
+                code,
+                call_site_pc,
+            ) {
+                Ok(BoundObjectCallOutcome::Done(value)) => {
+                    return Ok(Self::vm_store_special_call_result(st, func, Ok(value)));
+                }
+                Err(error) => {
+                    return Ok(Self::vm_store_special_call_result(st, func, Err(error)));
+                }
+                Ok(BoundObjectCallOutcome::GenSend | BoundObjectCallOutcome::Miss) => {}
+            }
+        }
         let probe = {
             let function = &st.regs[func];
             let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
@@ -697,9 +726,6 @@ impl Interpreter {
             ) {
                 BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
                     PlainCallProbe::Fast(dispatch)
-                }
-                BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
-                    PlainCallProbe::BoundMethod(handle)
                 }
                 cache_probe => PlainCallProbe::Slow {
                     function: function.clone(),
@@ -715,18 +741,6 @@ impl Interpreter {
             PlainCallProbe::Fast(dispatch) => {
                 let base = func + 1;
                 let result = dispatch(self, &(**st.regs)[base..(base + argc as usize)]);
-                return Ok(Self::vm_store_special_call_result(st, func, result));
-            }
-            PlainCallProbe::BoundMethod(handle) => {
-                let result = self.exec_bound_builtin_method_hit(
-                    st.regs,
-                    num_locals,
-                    func_reg,
-                    argc,
-                    handle,
-                    code,
-                    call_site_pc,
-                );
                 return Ok(Self::vm_store_special_call_result(st, func, result));
             }
             PlainCallProbe::Slow {

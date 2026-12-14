@@ -602,6 +602,7 @@ impl Interpreter {
                         User(Rc<pyrust_core::UserFunction>),
                         Builtin(&'static str),
                         PyClass(usize),
+                        BuiltinObject(*const std::cell::RefCell<Box<dyn std::any::Any>>),
                         Other,
                     }
                     let fast_callee = match regs[*func_reg as usize].kind() {
@@ -611,6 +612,11 @@ impl Interpreter {
                             if *argc == 1 && self.vm_hooks_flags & VM_HOOK_PROFILE == 0 =>
                         {
                             CallFastCallee::PyClass(Rc::as_ptr(class) as usize)
+                        }
+                        ValueKind::BuiltinObject { state, .. }
+                            if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 =>
+                        {
+                            CallFastCallee::BuiltinObject(Rc::as_ptr(state))
                         }
                         _ => CallFastCallee::Other,
                     };
@@ -719,6 +725,40 @@ impl Interpreter {
                                 continue 'vm;
                             }
                         }
+                        CallFastCallee::BuiltinObject(state_ptr) => {
+                            use super::fast_path::BoundObjectCallOutcome;
+
+                            let outcome = match self.try_exec_bound_object_call(
+                                &regs,
+                                num_locals,
+                                *func_reg,
+                                *argc,
+                                state_ptr,
+                                code,
+                                pc - 1,
+                            ) {
+                                Ok(BoundObjectCallOutcome::Done(value)) => Ok(Some(value)),
+                                Ok(BoundObjectCallOutcome::GenSend) => {
+                                    let mut st = unwind_state!();
+                                    match self.vm_try_enter_bound_send_drive(
+                                        *func_reg,
+                                        *func_reg + 1,
+                                        state_ptr,
+                                        &mut st,
+                                    ) {
+                                        Ok(true) => continue 'vm,
+                                        Ok(false) => Ok(None),
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Ok(BoundObjectCallOutcome::Miss) => Ok(None),
+                                Err(err) => Err(err),
+                            };
+                            if let Some(value) = vm_try!(outcome) {
+                                regs[*func_reg as usize] = value;
+                                continue 'vm;
+                            }
+                        }
                         CallFastCallee::Other => {}
                     }
                     let probe = {
@@ -735,9 +775,6 @@ impl Interpreter {
                             BuiltinCallProbe::Vector(dispatch) if profile_disabled => {
                                 PlainCallProbe::Fast(dispatch)
                             }
-                            BuiltinCallProbe::BoundMethod(handle) if profile_disabled => {
-                                PlainCallProbe::BoundMethod(handle)
-                            }
                             cache_probe => PlainCallProbe::Slow {
                                 function: function.clone(),
                                 cache_probe: if profile_disabled {
@@ -752,19 +789,6 @@ impl Interpreter {
                         PlainCallProbe::Fast(dispatch) => {
                             let base = (*func_reg + 1) as usize;
                             let res = dispatch(self, &(*regs)[base..(base + *argc as usize)]);
-                            regs[*func_reg as usize] = vm_try!(res);
-                            continue 'vm;
-                        }
-                        PlainCallProbe::BoundMethod(handle) => {
-                            let res = self.exec_bound_builtin_method_hit(
-                                &regs,
-                                num_locals,
-                                *func_reg,
-                                *argc,
-                                handle,
-                                code,
-                                pc - 1,
-                            );
                             regs[*func_reg as usize] = vm_try!(res);
                             continue 'vm;
                         }

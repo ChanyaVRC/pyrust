@@ -5,7 +5,6 @@
 /// Result of the execution-free plain `Insn::Call` callee probe.
 enum PlainCallProbe {
     Fast(BuiltinVectorcallDispatch),
-    BoundMethod(crate::interpreter::DirectBoundMethod),
     Slow {
         function: Value,
         cache_probe: BuiltinCallProbe,
@@ -1981,6 +1980,45 @@ impl Interpreter {
             Some(sent),
             Value::unset(),
             dst,
+            GEN_DRIVE_EXIT_CALL,
+            st,
+        )? {
+            GenDriveEnter::Entered => Ok(true),
+            GenDriveEnter::Exhausted | GenDriveEnter::Fallback(_) => Ok(false),
+        }
+    }
+
+    /// Bound `send = g.send; send(v)` on a plain generator (#4141): resume the
+    /// captured generator on the generator trampoline under a single cell borrow
+    /// with `v` delivered to its suspended `yield`. `Ok(false)` leaves the call
+    /// to the generic bound-method path.
+    #[inline(never)]
+    fn vm_try_enter_bound_send_drive(
+        &mut self,
+        func_reg: crate::bytecode::Reg,
+        arg_reg: crate::bytecode::Reg,
+        state_ptr: *const std::cell::RefCell<Box<dyn std::any::Any>>,
+        st: &mut UnwindState,
+    ) -> Result<bool> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(false);
+        }
+        let Some(sent) = st.regs[arg_reg as usize].as_some().cloned() else {
+            return Ok(false);
+        };
+        // SAFETY: `st.regs[func_reg]` holds the live `Rc<BuiltinState>` for
+        // `state_ptr` and is not mutated until the generator yields or returns.
+        let state_ref = unsafe { &*state_ptr };
+        let Some(state_rc) =
+            crate::interpreter::DirectBoundMethod::extract_bound_plain_generator_send(state_ref)
+        else {
+            return Ok(false);
+        };
+        match self.vm_try_enter_gen_drive_impl(
+            state_rc,
+            Some(sent),
+            Value::unset(),
+            func_reg,
             GEN_DRIVE_EXIT_CALL,
             st,
         )? {
