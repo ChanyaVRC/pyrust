@@ -25,6 +25,7 @@ def write_file(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+    importlib.invalidate_caches()
 
 
 # 1. Native module GetAttr warm reads, monkeypatch, del, and restore.
@@ -446,7 +447,6 @@ class Box:
         self.v = ("b2", x + 10)
 """,
         )
-        importlib.invalidate_caches()
         importlib.reload(m_rel)
         rel_after = [(read_ver(m_rel), call_rel_fn(m_rel, i), call_rel_box(m_rel, i)) for i in range(3)]
         print("reload", rel_before, rel_after)
