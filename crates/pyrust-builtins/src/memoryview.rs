@@ -8,6 +8,8 @@ mod format;
 mod indexing;
 mod methods;
 
+pub use indexing::try_fast_byte_index;
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

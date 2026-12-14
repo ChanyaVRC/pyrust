@@ -387,13 +387,58 @@ const TIER1_LEN: usize = count_regs(
     crate::builtin_modules::TIER1_EXTRA_REGS,
 );
 
+/// 1-argument vectorcall fast entry for `type(x)` in the registry (#4131).
+///
+/// Mirrors CPython's `CALL_NO_KW_TYPE_1`: 1 positional argument returns the
+/// runtime class via `value_class` without staging `ExpandedCallArg`s.  All
+/// other arities (including 3-argument class creation `type(name, bases, ns)`)
+/// and keyword calls miss the `1..=1` arity guard and route to `r#type(args)`.
+pub(crate) fn fast_type_1arg(_interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    debug_assert_eq!(args.len(), 1);
+    Ok(crate::interpreter::value_class(&args[0]))
+}
+
+const fn name_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Attach hand-written `BuiltinReg::fast` vectorcall entries to Tier-1
+/// multi-arity builtins whose macro dialect is `fn name(args)` (#4131).
+const fn patch_tier1_fast_entries<const N: usize>(mut rows: [BuiltinReg; N]) -> [BuiltinReg; N] {
+    let mut patched_type = false;
+    let mut i = 0;
+    while i < N {
+        if name_eq(rows[i].name, "type") {
+            rows[i].fast = Some(fast_type_1arg);
+            rows[i].min_arity = 1;
+            rows[i].max_arity = 1;
+            patched_type = true;
+            break;
+        }
+        i += 1;
+    }
+    assert!(patched_type, "tier 1 registry must contain `type`");
+    rows
+}
+
 /// Tier 1: every callable a bare interpreter can reach before any import —
 /// the `builtins` families plus the shared `_structseq` hooks.  Sorted and
 /// checked for duplicates at compile time.
-static TIER1: [BuiltinReg; TIER1_LEN] = sorted_regs(
+static TIER1: [BuiltinReg; TIER1_LEN] = patch_tier1_fast_entries(sorted_regs(
     crate::builtin_modules::TIER1_REG_FAMILIES,
     crate::builtin_modules::TIER1_EXTRA_REGS,
-);
+));
 
 /// The docstring of a native-Rust callable (`cmd.Cmd.do_help`), by registry
 /// name: `None` when no docs are registered for it, `Some(None)` when it is

@@ -59,44 +59,42 @@ impl Interpreter {
         obj: crate::bytecode::Reg,
         idx: crate::bytecode::Reg,
     ) -> Result<Value> {
-        let fast_int_idx = regs[idx as usize].as_int();
-        if let Some(raw_i) = fast_int_idx {
-            enum Got {
-                Item(Value),
-                ListOOR,
-                TupleOOR,
-                None,
-            }
-            let got = match regs[obj as usize].as_some().map(|v| v.kind()) {
-                Some(ValueKind::List(items)) => {
+        if let Some(raw_i) = regs[idx as usize].as_int()
+            && let Some(ov) = regs[obj as usize].as_some()
+        {
+            match ov.kind() {
+                ValueKind::List(items) => {
                     let len = items.len() as i64;
                     let j = if raw_i < 0 { raw_i + len } else { raw_i };
                     if j >= 0 && (j as usize) < items.len() {
-                        Got::Item(items[j as usize].clone())
-                    } else {
-                        Got::ListOOR
+                        return Ok(items[j as usize].clone());
                     }
-                }
-                Some(ValueKind::Tuple(items)) => {
-                    let len = items.len() as i64;
-                    let j = if raw_i < 0 { raw_i + len } else { raw_i };
-                    if j >= 0 && (j as usize) < items.len() {
-                        Got::Item(items[j as usize].clone())
-                    } else {
-                        Got::TupleOOR
-                    }
-                }
-                _ => Got::None,
-            };
-            match got {
-                Got::Item(v) => return Ok(v),
-                Got::ListOOR => {
                     return Err(pyrust_core::index_err!("list index out of range"));
                 }
-                Got::TupleOOR => {
+                ValueKind::Tuple(items) => {
+                    let len = items.len() as i64;
+                    let j = if raw_i < 0 { raw_i + len } else { raw_i };
+                    if j >= 0 && (j as usize) < items.len() {
+                        return Ok(items[j as usize].clone());
+                    }
                     return Err(pyrust_core::index_err!("tuple index out of range"));
                 }
-                Got::None => {}
+                ValueKind::Bytes(rc) => {
+                    let len = rc.len() as i64;
+                    let j = if raw_i < 0 { raw_i + len } else { raw_i };
+                    if j >= 0 && (j as usize) < rc.len() {
+                        return Ok(Value::int(rc[j as usize] as i64));
+                    }
+                    return Err(pyrust_core::index_err!("index out of range"));
+                }
+                ValueKind::BuiltinObject { ops, state } => {
+                    if let Some(res) =
+                        pyrust_builtins::memoryview::try_fast_byte_index(ops, state, raw_i)
+                    {
+                        return res;
+                    }
+                }
+                _ => {}
             }
         }
 

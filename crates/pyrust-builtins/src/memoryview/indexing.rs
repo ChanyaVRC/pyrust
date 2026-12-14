@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use pyrust_core::{BuiltinState, PyError, Result, Value, ValueKind};
+use pyrust_core::{BuiltinState, BuiltinTypeOps, PyError, Result, Value, ValueKind};
 
 use super::format::{NativeFormat, pack_element, unpack_element};
 use super::{BufferBacking, MEMORYVIEW_OPS, MemoryViewState, is_memoryview_ops, released_error};
@@ -72,6 +72,56 @@ fn slice_count(start: i64, stop: i64, step: i64) -> usize {
         0
     };
     count.max(0) as usize
+}
+
+#[cold]
+#[inline(never)]
+fn dim1_index_out_of_bounds() -> PyError {
+    PyError::named(
+        "IndexError",
+        "index out of bounds on dimension 1".to_string(),
+    )
+}
+
+/// Fast integer indexing for contiguous 1-D unsigned-byte (`format == "B"`)
+/// `memoryview` objects (#4131).
+///
+/// Called directly from the VM's `exec_get_item` fast integer path without
+/// constructing a key `Value` or dispatching through `eval_index`.  Returns
+/// `None` for any non-memoryview, released view, non-1D view, non-`'B'`
+/// format, or non-unit stride so the caller falls through to `eval_index` with
+/// 100% identical semantics and diagnostics.
+#[inline(never)]
+pub fn try_fast_byte_index(
+    ops: &dyn BuiltinTypeOps,
+    state: &BuiltinState,
+    raw_i: i64,
+) -> Option<Result<Value>> {
+    if !is_memoryview_ops(ops) {
+        return None;
+    }
+    let borrow = state.borrow();
+    let mv = borrow.downcast_ref::<MemoryViewState>()?;
+    if mv.released
+        || mv.shape.len() != 1
+        || !mv.parsed_format.is_unsigned_byte()
+        || mv.itemsize != 1
+        || mv.strides.first() != Some(&1)
+    {
+        return None;
+    }
+    let len = mv.shape[0];
+    let j = if raw_i < 0 {
+        raw_i + (len as i64)
+    } else {
+        raw_i
+    };
+    if j < 0 || (j as usize) >= len {
+        return Some(Err(dim1_index_out_of_bounds()));
+    }
+    let pos = (mv.offset + (j as isize)) as usize;
+    let byte = mv.with_bytes(|buf| buf[pos]);
+    Some(Ok(Value::int(i64::from(byte))))
 }
 
 pub(super) fn get_item(state: &BuiltinState, mv: &MemoryViewState, key: &Value) -> Result<Value> {

@@ -1,3 +1,93 @@
+/// Fast path for zero-width `%b`/`%s` (exact `bytes`, no precision) and
+/// `%d`/`%i`/`%u` (exact `int`, no precision/flags): writes straight into `out`
+/// without cloning `arg` or allocating a per-conversion temporary `String` or
+/// `Vec<u8>` (#4131).
+#[inline]
+fn try_fast_bytes_printf_arg(
+    out: &mut smallvec::SmallVec<[u8; 64]>,
+    conv: u8,
+    arg: &Value,
+) -> bool {
+    match conv {
+        b'b' | b's' => {
+            if let ValueKind::Bytes(rc) = arg.kind() {
+                out.extend_from_slice(rc);
+                return true;
+            }
+        }
+        b'd' | b'i' | b'u' => {
+            if let ValueKind::Int(n) = arg.kind() {
+                push_i64_decimal(out, n);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Multi-specifier fast path for `bytes % args` / `bytearray % args` (#4131):
+/// handles literal runs (via `memchr`), `%%` escapes, and plain positional
+/// `%d`/`%i`/`%u` (exact `int`) and `%s`/`%b` (exact `bytes`) into a
+/// stack-inline `SmallVec<[u8; 64]>`.  Any named key `%(...)`, flag, width,
+/// precision, non-exact argument (`bool`, `BigInt`, `int`/`bytes` subclass,
+/// `bytearray`, `__index__`, `__bytes__`, `str`, mapping), missing/excess
+/// argument, or incomplete format returns `None` with zero side effects so the
+/// general slow path handles every edge case and diagnostic identically to
+/// CPython 3.12.3.
+#[inline]
+fn try_fast_bytes_printf(fmt: &[u8], args: &Value, as_bytearray: bool) -> Option<Value> {
+    let positional: &[Value] = match args.kind() {
+        ValueKind::Tuple(items) => items,
+        ValueKind::Int(_) | ValueKind::Bytes(_) => std::slice::from_ref(args),
+        _ => return None,
+    };
+    let len = fmt.len();
+    let extra = 16usize.saturating_mul(positional.len().min(64));
+    let mut out: smallvec::SmallVec<[u8; 64]> =
+        smallvec::SmallVec::with_capacity(len.saturating_add(extra));
+    let mut i = 0;
+    let mut pos_idx = 0;
+
+    while i < len {
+        let Some(rel) = memchr::memchr(b'%', &fmt[i..]) else {
+            out.extend_from_slice(&fmt[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.extend_from_slice(&fmt[i..i + rel]);
+        }
+        i += rel + 1; // consume '%'
+        if i >= len {
+            return None;
+        }
+        let spec = fmt[i];
+        if spec == b'%' {
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+        if pos_idx >= positional.len() {
+            return None;
+        }
+        if !try_fast_bytes_printf_arg(&mut out, spec, &positional[pos_idx]) {
+            return None;
+        }
+        pos_idx += 1;
+        i += 1;
+    }
+
+    if pos_idx != positional.len() {
+        return None;
+    }
+    let bytes = out.into_vec();
+    Some(if as_bytearray {
+        pyrust_builtins::bytearray::bytearray(bytes)
+    } else {
+        Value::bytes(bytes)
+    })
+}
+
 impl Interpreter {
     /// `bytes % args` / `bytearray % args` — PEP 461 printf-style formatting
     /// (#1883).  Mirrors [`Self::str_printf_format`]'s flag / width / precision
@@ -12,30 +102,91 @@ impl Interpreter {
     /// - numeric / float codes (`%d %i %u %o %x %X %e %E %f %F %g %G`): reuse
     ///   the shared [`Self::str_printf_convert`] machinery — the output is pure
     ///   ASCII and identical to the `str %` path.
+    #[inline(never)]
     pub(super) fn bytes_printf_format(
         &mut self,
         fmt: &[u8],
-        args: Value,
+        args: &Value,
         as_bytearray: bool,
     ) -> Result<Value> {
-        // Mapping mode is triggered by a %(key) code in the format string,
-        // exactly as in str %; the keys are bytes, not str.
-        let has_named_key = {
+        let len = fmt.len();
+
+        // Single-specifier fast paths (`b"%d" % i`, `b"%s" % b`, `b"%b" % b`)
+        // on exact `int` / `bytes` (#4131): bypasses scanning, mapping probes,
+        // and temporary `String` allocations.  Exact `ValueKind::Int` excludes
+        // `bool`, `BigInt`, `int` subclasses, and tuples; exact
+        // `ValueKind::Bytes` excludes `bytes` subclasses, `bytearray`, `str`,
+        // and tuples.
+        if len == 2 && fmt[0] == b'%' {
+            match fmt[1] {
+                b'd' | b'i' | b'u' => {
+                    if let ValueKind::Int(n) = args.kind() {
+                        let mut buf: smallvec::SmallVec<[u8; 64]> = smallvec::SmallVec::new();
+                        push_i64_decimal(&mut buf, n);
+                        let bytes = buf.into_vec();
+                        return Ok(if as_bytearray {
+                            pyrust_builtins::bytearray::bytearray(bytes)
+                        } else {
+                            Value::bytes(bytes)
+                        });
+                    }
+                }
+                b's' | b'b' => {
+                    if let ValueKind::Bytes(rc) = args.kind() {
+                        return Ok(if as_bytearray {
+                            pyrust_builtins::bytearray::bytearray(rc.to_vec())
+                        } else {
+                            args.clone()
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(fast_res) = try_fast_bytes_printf(fmt, args, as_bytearray) {
+            return Ok(fast_res);
+        }
+
+        self.bytes_printf_format_slow(fmt, args, as_bytearray)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bytes_printf_format_slow(
+        &mut self,
+        fmt: &[u8],
+        args: &Value,
+        as_bytearray: bool,
+    ) -> Result<Value> {
+        let len = fmt.len();
+
+        // Mapping mode is triggered by an unescaped `%(key)` specifier in the
+        // format string, exactly as in `str %`; the keys are bytes, not str.
+        let has_named_key = if memchr::memchr(b'(', fmt).is_some() {
             let mut found = false;
             let mut j = 0;
-            while j + 1 < fmt.len() {
-                if fmt[j] == b'%' && fmt[j + 1] == b'(' {
-                    found = true;
-                    break;
+            while j + 1 < len {
+                if fmt[j] == b'%' {
+                    if fmt[j + 1] == b'%' {
+                        j += 2;
+                        continue;
+                    }
+                    if fmt[j + 1] == b'(' {
+                        found = true;
+                        break;
+                    }
                 }
                 j += 1;
             }
             found
+        } else {
+            false
         };
         // Same mapping rule as the str path (issue #2089); the subclass /
         // custom-mapping lookup routes through `__getitem__` so `__missing__`
         // is honoured.
-        let is_mapping = has_named_key && is_percent_format_mapping(&args);
+        let is_mapping = has_named_key && is_percent_format_mapping(args);
         let tuple_backing: Option<Value> = if is_mapping {
             None
         } else {
@@ -43,7 +194,7 @@ impl Interpreter {
                 ValueKind::PyInstance(inst)
                     if find_immutable_primitive_base(&inst.borrow().class) == Some("tuple") =>
                 {
-                    builtin_data_backing(&args)
+                    builtin_data_backing(args)
                 }
                 _ => None,
             }
@@ -53,18 +204,17 @@ impl Interpreter {
         } else if let Some(backing) = tuple_backing.as_ref() {
             match backing.kind() {
                 ValueKind::Tuple(items) => Some(items),
-                _ => Some(std::slice::from_ref(&args)),
+                _ => Some(std::slice::from_ref(args)),
             }
         } else {
             match args.kind() {
                 ValueKind::Tuple(items) => Some(items),
-                _ => Some(std::slice::from_ref(&args)),
+                _ => Some(std::slice::from_ref(args)),
             }
         };
         let mut pos_idx: usize = 0;
 
-        let mut out: Vec<u8> = Vec::with_capacity(fmt.len());
-        let len = fmt.len();
+        let mut out: Vec<u8> = Vec::with_capacity(len);
         let mut i = 0;
 
         while i < len {
@@ -212,7 +362,7 @@ impl Interpreter {
                         // dict subclass / custom mapping: subscript via
                         // `__getitem__` (bytes key) so `__missing__` and a custom
                         // `KeyError` are honoured (issue #2089).
-                        _ => self.eval_index(&args, Value::bytes(key.to_vec()))?,
+                        _ => self.eval_index(args, Value::bytes(key.to_vec()))?,
                     }
                 } else {
                     return Err(pyrust_core::type_err!("format requires a mapping"));
@@ -263,9 +413,11 @@ impl Interpreter {
             }
         }
 
-        // Unconsumed positional arguments: raise TypeError.
+        // Unconsumed positional arguments: raise TypeError, except when the
+        // RHS is a mapping (matching CPython's `if (argidx < arglen && !dict)`).
         if let Some(pos) = positional
             && pos_idx < pos.len()
+            && !is_percent_format_mapping(args)
         {
             return Err(pyrust_core::type_err!(
                 "not all arguments converted during bytes formatting"
