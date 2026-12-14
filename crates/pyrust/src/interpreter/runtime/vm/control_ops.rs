@@ -69,16 +69,8 @@ fn vm_cell_unbound_err(code: &crate::bytecode::FnCode, cell_idx: u16) -> PyError
 enum ForIterUserOutcome {
     Item(Value),
     Exhausted,
-    /// Step the loop by switching the dispatch loop into a new frame.
-    Enter(ForIterFrame),
-}
-
-/// Frame a `for` loop step switches the dispatch loop into.
-enum ForIterFrame {
-    /// The driven generator's own frame (#2253).
-    DriveGenerator(Rc<GeneratorCell>),
-    /// This plain Python function, the `__next__` of the Python-class
-    /// iterator in the loop slot, called on the trampoline (#3682).
+    /// Step the loop by switching the dispatch loop into a trampolined
+    /// Python-class `__next__` frame (#3682).
     PlainNext(Rc<pyrust_core::UserFunction>),
 }
 
@@ -125,11 +117,74 @@ enum YieldFromStep {
 }
 
 impl Interpreter {
+    /// Step a `for` loop over an [`IterState::PlainGenerator`] slot (#4133):
+    /// attempts single-borrow trampoline entry directly and falls back out of
+    /// line only when hooks are armed, the consumer has dynamic `exc_handlers`,
+    /// or the generator itself is ineligible / re-entrantly running.
+    #[inline(never)]
+    fn exec_for_iter_plain_gen(
+        &mut self,
+        dst: crate::bytecode::Reg,
+        slot: u8,
+        exit_pc: usize,
+        st: &mut UnwindState,
+    ) -> Result<()> {
+        let state_rc = match st.iters[slot as usize].as_ref() {
+            Some(IterState::PlainGenerator(cell)) => Rc::clone(cell),
+            _ => unreachable!("exec_for_iter_plain_gen only called for IterState::PlainGenerator"),
+        };
+        match self.vm_try_enter_gen_drive_impl(state_rc, None, Value::unset(), dst, exit_pc, st)? {
+            GenDriveEnter::Entered => Ok(()),
+            GenDriveEnter::Exhausted => {
+                *st.pc = exit_pc;
+                Ok(())
+            }
+            GenDriveEnter::Fallback(state_rc) => {
+                self.exec_for_iter_plain_gen_fallback(state_rc, dst, exit_pc, st)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_for_iter_plain_gen_fallback(
+        &mut self,
+        state_rc: Rc<GeneratorCell>,
+        dst: crate::bytecode::Reg,
+        exit_pc: usize,
+        st: &mut UnwindState,
+    ) -> Result<()> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            let gen_val = Value::generator_shared(state_rc);
+            match self.try_call_next(&gen_val)? {
+                Some(value) => st.regs[dst as usize] = value,
+                None => *st.pc = exit_pc,
+            }
+            return Ok(());
+        }
+        let saved = pyrust_core::take_captured_error_frames();
+        match self.advance_generator_backed_iterator(&state_rc) {
+            Ok(value) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                st.regs[dst as usize] = value;
+                Ok(())
+            }
+            Err(error) if is_stop_iteration_error(&error) => {
+                let _ = for_iter_exhausted(error, saved);
+                *st.pc = exit_pc;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Cold fallback for `Insn::ForIter` when the slot holds a user-defined
-    /// iterator or drivable generator.
+    /// iterator.
     ///
     /// A Python-class iterator whose `__next__` is a plain Python function is
-    /// handed back as [`ForIterFrame::PlainNext`] to run on the call
+    /// handed back as [`ForIterUserOutcome::PlainNext`] to run on the call
     /// trampoline (#3682); everything else (and every step while tracing or
     /// profiling) takes the generic dispatch here, as before.
     #[inline(never)]
@@ -147,26 +202,10 @@ impl Interpreter {
                 None => Ok(ForIterUserOutcome::Exhausted),
             };
         }
-        // `for x in gen():` (#4028): a plain generator the trampoline can carry
-        // resumes on it straight away. The call-drive classifier accepts only
-        // generators the generic classification below would also hand back as
-        // `DriveGenerator`, so this skips steps that are no-ops for them: the
-        // Python-class `__next__` probe (`None` for a generator), saving and
-        // restoring the captured traceback frames (classifying raises nothing,
-        // so the restore put back what the save took) and the generic
-        // dispatch. A finished, running or handler-carrying generator, and
-        // every other iterator, keeps the generic path.
-        if is_plain_generator_value(iterator)
-            && let GeneratorCallDrive::Drive(state) = classify_generator_call_drive(iterator, None)
-        {
-            return Ok(ForIterUserOutcome::Enter(ForIterFrame::DriveGenerator(
-                state,
-            )));
-        }
         if let Some(function) =
             crate::interpreter::iteration::loop_iterator_plain_next(iterator, cached_next)
         {
-            return Ok(ForIterUserOutcome::Enter(ForIterFrame::PlainNext(function)));
+            return Ok(ForIterUserOutcome::PlainNext(function));
         }
         self.exec_for_iter_generic(iterator, cached_next)
     }
@@ -181,14 +220,6 @@ impl Interpreter {
     ) -> Result<ForIterUserOutcome> {
         let saved = pyrust_core::take_captured_error_frames();
         match self.advance_loop_iterator(iterator, cached_next) {
-            LoopIteratorAdvance::DriveGenerator(state) => {
-                if saved.is_some() {
-                    pyrust_core::restore_captured_error_frames(saved);
-                }
-                Ok(ForIterUserOutcome::Enter(ForIterFrame::DriveGenerator(
-                    state,
-                )))
-            }
             LoopIteratorAdvance::Item(value) => {
                 if saved.is_some() {
                     pyrust_core::restore_captured_error_frames(saved);
@@ -207,26 +238,6 @@ impl Interpreter {
                     "iter() returned non-iterator of type '{}'",
                     value_type_name_str(iterator),
                 ))
-            }
-        }
-    }
-
-    /// Switch the dispatch loop into the frame a `for` loop step needs:
-    /// the driven generator, or the trampolined `__next__`. Inlined into the
-    /// `ForIter` arm so it keeps a single frame-switch tail for both.
-    #[inline(always)]
-    fn vm_enter_for_iter_frame(
-        &mut self,
-        frame: ForIterFrame,
-        dst: crate::bytecode::Reg,
-        slot: u8,
-        exit_pc: usize,
-        st: &mut UnwindState,
-    ) -> Result<()> {
-        match frame {
-            ForIterFrame::DriveGenerator(state) => self.vm_enter_gen_drive(state, dst, exit_pc, st),
-            ForIterFrame::PlainNext(function) => {
-                self.exec_for_iter_plain_next(dst, slot, exit_pc, function, st)
             }
         }
     }
@@ -279,11 +290,14 @@ impl Interpreter {
         let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
             unreachable!("the trampoline declined without touching the slot");
         };
+        if st.iter_next_cache.len() <= slot {
+            st.iter_next_cache.resize(slot + 1, None);
+        }
         match self.exec_for_iter_generic(iterator, &mut st.iter_next_cache[slot])? {
             ForIterUserOutcome::Item(value) => st.regs[dst as usize] = value,
             ForIterUserOutcome::Exhausted => *st.pc = exit_pc,
-            ForIterUserOutcome::Enter(_) => {
-                unreachable!("a Python-class instance is never a driven generator")
+            ForIterUserOutcome::PlainNext(_) => {
+                unreachable!("exec_for_iter_generic never returns PlainNext")
             }
         }
         Ok(())
@@ -774,7 +788,7 @@ impl Interpreter {
                 // (#3682, #3828): the error is immediately discarded, so skip
                 // line/caret lookups and implicit-context checks.
                 let floor = if self.gen_drive_stack.len() > st.gen_base {
-                    self.gen_drive_stack.last().unwrap().tramp_floor
+                    self.gen_drive_stack.last().unwrap().tramp_floor as usize
                 } else {
                     st.tramp_base
                 };

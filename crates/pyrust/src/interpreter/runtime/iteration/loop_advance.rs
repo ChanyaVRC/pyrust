@@ -3,7 +3,6 @@
 pub(crate) enum LoopIteratorAdvance {
     Item(Value),
     Error(PyError),
-    DriveGenerator(Rc<GeneratorCell>),
     NotIterator,
 }
 
@@ -167,9 +166,6 @@ impl Interpreter {
     ) -> LoopIteratorAdvance {
         match iterator.kind() {
             ValueKind::Generator(state) => {
-                if let Some(decision) = classify_generator_loop_state(state) {
-                    return decision;
-                }
                 loop_advance_result(self.advance_generator_backed_iterator(state))
             }
             _ => self.advance_loop_iterator_slow(iterator, cached_next),
@@ -349,46 +345,6 @@ impl Interpreter {
     }
 }
 
-#[inline]
-fn classify_generator_loop_state(state: &Rc<GeneratorCell>) -> Option<LoopIteratorAdvance> {
-    if state.kind() == pyrust_core::GeneratorKind::Iterator {
-        return None;
-    }
-    match state.try_borrow() {
-        Ok(borrowed) => {
-            if let Some(frame) = borrowed.downcast_ref::<GeneratorFrame>() {
-                let drivable = !frame.done
-                    && !frame.code.has_exc_handlers
-                    && !frame.has_exc_state()
-                    && !matches!(
-                        frame.code.insns.get(frame.pc),
-                        Some(crate::bytecode::Insn::YieldFrom { .. })
-                    );
-                if drivable {
-                    return Some(LoopIteratorAdvance::DriveGenerator(Rc::clone(state)));
-                }
-            } else if borrowed.is::<GenDriving>() {
-                return Some(generator_already_executing());
-            }
-            None
-        }
-        Err(_) => Some(generator_already_executing()),
-    }
-}
-
-/// How a canonical `next(g)` / `next(g, default)` / `g.send(v)` call (#3638)
-/// can advance its receiver.
-pub(crate) enum GeneratorCallDrive {
-    /// A suspended or fresh plain generator the VM can resume on its generator
-    /// trampoline.
-    Drive(Rc<GeneratorCell>),
-    /// A plain generator that already finished: the call's result is its
-    /// default, or a bare `StopIteration`.
-    Exhausted,
-    /// Anything else; the generic call path owns its result or error.
-    Other,
-}
-
 /// Is `value` a plain generator object (a `def` body containing `yield`)?
 ///
 /// The VM's cheap gate for the `next(g)` / `g.send(v)` generator paths
@@ -405,65 +361,12 @@ pub(crate) fn is_plain_generator_value(value: &Value) -> bool {
         )
 }
 
-/// Classify the receiver of a canonical `next(g)` / `next(g, default)` /
-/// `g.send(v)` call (#3638).
-///
-/// A plain generator is driven under the same conditions as a `for` loop's
-/// drive ([`classify_generator_loop_state`]). `sent` is the value `send()`
-/// delivers (`None` for `next`): a just-started generator only accepts
-/// `None`. A running, coroutine or async generator, a generator the
-/// trampoline cannot carry, or any other iterator is
-/// [`GeneratorCallDrive::Other`].
-#[inline]
-pub(crate) fn classify_generator_call_drive(
-    value: &Value,
-    sent: Option<&Value>,
-) -> GeneratorCallDrive {
-    let Some(ValueKind::Generator(state)) = value.as_some().map(Value::kind) else {
-        return GeneratorCallDrive::Other;
-    };
-    if state.kind() != pyrust_core::GeneratorKind::Generator {
-        return GeneratorCallDrive::Other;
-    }
-    let Ok(borrowed) = state.try_borrow() else {
-        return GeneratorCallDrive::Other;
-    };
-    let Some(frame) = borrowed.downcast_ref::<GeneratorFrame>() else {
-        return GeneratorCallDrive::Other;
-    };
-    if frame.is_coroutine {
-        return GeneratorCallDrive::Other;
-    }
-    if frame.done {
-        return GeneratorCallDrive::Exhausted;
-    }
-    let drivable = !frame.code.has_exc_handlers
-        && (frame.pc != 0 || sent.is_none_or(Value::is_none))
-        && !frame.has_exc_state()
-        && !matches!(
-            frame.code.insns.get(frame.pc),
-            Some(crate::bytecode::Insn::YieldFrom { .. })
-        );
-    if drivable {
-        GeneratorCallDrive::Drive(Rc::clone(state))
-    } else {
-        GeneratorCallDrive::Other
-    }
-}
-
 fn require_iterator_item(item: Option<Value>) -> Result<Value> {
     item.ok_or_else(stop_iteration)
 }
 
 fn stop_iteration() -> PyError {
     pyrust_core::py_err!("StopIteration", String::new())
-}
-
-fn generator_already_executing() -> LoopIteratorAdvance {
-    LoopIteratorAdvance::Error(pyrust_core::py_err!(
-        "ValueError",
-        "generator already executing".to_string()
-    ))
 }
 
 #[cfg(test)]

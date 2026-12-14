@@ -285,9 +285,22 @@ impl GeneratorFrame {
     /// True if this suspended generator carries any persisted PEP 3134
     /// exception context (`handled_exc_slice`, `active_exception`, or
     /// `exc_saved_active_slice`).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_exc_state(&self) -> bool {
         self.cold.borrow().as_ref().is_some_and(|cold| {
+            !cold.handled_exc_slice.is_empty()
+                || cold.active_exception.is_some()
+                || !cold.exc_saved_active_slice.is_empty()
+        })
+    }
+
+    /// True if this suspended generator carries any persisted PEP 3134
+    /// exception context, checked via `RefCell::get_mut` (zero runtime
+    /// borrow-check overhead on the generator-drive hot path, #4133).
+    #[inline(always)]
+    pub(crate) fn has_exc_state_mut(&mut self) -> bool {
+        self.cold.get_mut().as_ref().is_some_and(|cold| {
             !cold.handled_exc_slice.is_empty()
                 || cold.active_exception.is_some()
                 || !cold.exc_saved_active_slice.is_empty()
@@ -322,33 +335,6 @@ impl GeneratorFrame {
         let mut cold = self.cold.borrow_mut();
         let state = cold.get_or_insert_with(|| Box::new(GenColdState::default()));
         update(&mut state.frame_cache)
-    }
-
-    /// Take the generator's persisted `exc_handlers` without allocating cold
-    /// state on the common handler-free path.
-    #[inline]
-    pub(crate) fn take_exc_handlers(&mut self) -> ExcHandlersBuf {
-        match self.cold.get_mut().as_deref_mut() {
-            Some(cold) => std::mem::take(&mut cold.exc_handlers),
-            None => ExcHandlersBuf::new(),
-        }
-    }
-
-    /// Persist `exc_handlers` on suspension without allocating `GenColdState`
-    /// when `exc_handlers` is empty.
-    #[inline]
-    pub(crate) fn store_exc_handlers(&mut self, exc_handlers: ExcHandlersBuf) {
-        if exc_handlers.is_empty() {
-            if let Some(cold) = self.cold.get_mut().as_deref_mut() {
-                cold.exc_handlers.clear();
-            }
-        } else {
-            let cold = self
-                .cold
-                .get_mut()
-                .get_or_insert_with(|| Box::new(GenColdState::default()));
-            cold.exc_handlers = exc_handlers;
-        }
     }
 
     /// Take all persisted exception state needed to resume this generator,
@@ -696,9 +682,43 @@ enum NextCallOutcome {
     Generic,
 }
 
-/// Generator-trampoline frame (#2253): the generator's checked-out frame plus
-/// the consumer state restored when the generator yields / returns / raises.
-/// Owned by `Interpreter::gen_drive_stack` across nested VM entries (#3159).
+/// [`GenDriveFrame::parked_iter_cache`] sentinel when the consumer had no
+/// populated `UserDefined` iterator cache to park (or the driven generator is
+/// loop-free, #4133).
+const NO_PARKED_ITER_CACHE: u32 = u32::MAX;
+
+thread_local! {
+    /// Consumers' non-empty `iter_next_cache` buffers parked while a
+    /// loop-bearing generator drives on `gen_drive_stack` (#4133), innermost
+    /// last. Strictly LIFO on one OS thread, matching [`PARKED_ITER_SLOTS`].
+    static PARKED_ITER_CACHES: std::cell::RefCell<Vec<IterCacheBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Outcome of attempting to switch the dispatch loop into a plain generator
+/// via [`Interpreter::vm_try_enter_gen_drive`] (#4133).
+enum GenDriveEnter {
+    /// Generator frame checked out and installed on `gen_drive_stack`.
+    Entered,
+    /// Generator is already exhausted (`frame.done == true`).
+    Exhausted,
+    /// Generator cannot be driven on the trampoline (hooks armed, dynamic
+    /// `exc_handlers`, `has_exc_handlers`, `YieldFrom`, re-entrant running,
+    /// non-`None` sent to fresh generator, etc.); caller runs generic fallback.
+    Fallback(Rc<GeneratorCell>),
+}
+
+/// Generator-trampoline frame (#2253, slimmed in #4133): the generator's
+/// checked-out frame plus the consumer state restored when the generator
+/// yields / returns / raises. Owned by `Interpreter::gen_drive_stack` across
+/// nested VM entries (#3159).
+///
+/// - Consumer `iters` are swapped in place with `gframe.iters` when
+///   `gframe.code.num_iters != 0` (untouched for loop-free generators).
+/// - Consumer `iter_next_cache` is parked out-of-line on
+///   [`PARKED_ITER_CACHES`] only when non-empty and `num_iters != 0`.
+/// - Consumer dynamic `exc_handlers` are gated empty on entry, matching
+///   [`TrampFrame`].
 pub(crate) struct GenDriveFrame {
     /// Counts this generator frame in the same thread-wide recursion depth as
     /// native and call-trampolined Python frames.
@@ -728,13 +748,17 @@ pub(crate) struct GenDriveFrame {
     saved_base: usize,
     saved_code_ptr: *const crate::bytecode::FnCode,
     saved_num_locals: u32,
-    saved_env: EnvRef,
-    saved_iters: ItersBuf,
-    saved_iter_cache: IterCacheBuf,
-    saved_exc_handlers: ExcHandlersBuf,
+    /// `None` when the generator shares the consumer's environment
+    /// (`Rc::ptr_eq`), avoiding `Rc::clone` + `Rc::drop` on intra-module
+    /// yields (#4133).
+    saved_env: Option<EnvRef>,
+    /// Handle into [`PARKED_ITER_CACHES`], or [`NO_PARKED_ITER_CACHE`].
+    parked_iter_cache: u32,
     /// `tramp_stack` depth at switch-in (error-unwind floor for this generator).
-    tramp_floor: usize,
+    tramp_floor: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<GenDriveFrame>() == 112);
 
 impl GenDriveFrame {
     #[inline]

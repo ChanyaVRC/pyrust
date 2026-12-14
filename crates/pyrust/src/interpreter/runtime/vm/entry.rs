@@ -656,102 +656,164 @@ impl Interpreter {
         result
     }
 
-    /// Switch the active dispatch frame to a drivable generator (#2253): check
-    /// its `GeneratorFrame` out of its `Value` (leaving a placeholder so the
-    /// frame's heap address stays stable and a re-entrant self-drive errors
-    /// cleanly), publish its frame view, save the consumer onto `gen_drive_stack`,
-    /// and rebind the dispatch state to the generator.  On `Ok(())` the caller
-    /// `continue`s the loop in the generator; on `Err` (recursion limit) the
-    /// caller routes it through the normal error path.
-    ///
-    /// `#[inline(never)]` keeps this setup out of the `ForIter` stack frame
-    /// without marking it `#[cold]` (which pushed hot generator-drive loops
-    /// into `.text.unlikely`, #2906).
+    /// Park a consumer's non-empty `iter_next_cache` on [`PARKED_ITER_CACHES`]
+    /// while a loop-bearing generator drives on `gen_drive_stack` (#4133).
+    #[cold]
     #[inline(never)]
-    fn vm_enter_gen_drive(
+    fn vm_gen_drive_park_iter_cache(iter_next_cache: &mut IterCacheBuf) -> u32 {
+        let cache = std::mem::take(iter_next_cache);
+        PARKED_ITER_CACHES.with_borrow_mut(|stack| {
+            let handle = stack.len();
+            debug_assert!(handle < NO_PARKED_ITER_CACHE as usize);
+            stack.push(cache);
+            handle as u32
+        })
+    }
+
+    /// Restore a consumer's parked `iter_next_cache` from
+    /// [`PARKED_ITER_CACHES`] when the driven generator yields, returns, or
+    /// unwinds (#4133).
+    #[cold]
+    #[inline(never)]
+    fn vm_gen_drive_unpark_iter_cache(handle: u32, iter_next_cache: &mut IterCacheBuf) {
+        let parked = PARKED_ITER_CACHES.with_borrow_mut(|stack| {
+            stack.truncate(handle as usize + 1);
+            debug_assert_eq!(stack.len(), handle as usize + 1);
+            stack.pop()
+        });
+        if let Some(cache) = parked {
+            *iter_next_cache = cache;
+        }
+    }
+
+    /// Single-borrow generator-drive entry (#2253, #4133): verify eligibility
+    /// and check out the generator's `GeneratorFrame` under one
+    /// `try_borrow_mut()`, swap `iters` in place (only when `num_iters != 0`),
+    /// park `iter_next_cache` only when non-empty, avoid `Env` RC churn when
+    /// `Rc::ptr_eq`, and publish the slim `GenDriveFrame` + `VmFrameView`.
+    ///
+    /// Returns:
+    /// - `Ok(GenDriveEnter::Entered)` — dispatch state switched to generator.
+    /// - `Ok(GenDriveEnter::Exhausted)` — generator already finished.
+    /// - `Ok(GenDriveEnter::Fallback(state_rc))` — ineligible; caller uses
+    ///   generic resume.
+    /// - `Err(err)` — recursion limit reached.
+    #[inline(always)]
+    fn vm_try_enter_gen_drive_impl(
         &mut self,
         state_rc: Rc<GeneratorCell>,
+        sent: Option<Value>,
+        call_default: Value,
         dst: u32,
         exit_pc: usize,
         st: &mut UnwindState,
-    ) -> Result<()> {
-        // Every native, call-trampolined, and generator-driven frame owns a
-        // CallDepthGuard, so the TLS value remains complete even when an arena
-        // boundary creates a nested native VM entry. One TLS access checks the
-        // limit and takes the slot (#3638).
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
-            return Err(self.recursion_limit_error()?);
-        };
-        // Check the generator frame out of its `Value`.
-        let mut gframe: Box<GeneratorFrame> = {
-            let mut b = state_rc.borrow_mut();
+    ) -> Result<GenDriveEnter> {
+        // Gate matching `TrampFrame`: decline when frame hooks are armed or
+        // the consumer holds active dynamic `exc_handlers` (zero-cost-table
+        // `try:` leaves `exc_handlers` empty and stays eligible!).
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || !st.exc_handlers.is_empty() {
+            return Ok(GenDriveEnter::Fallback(state_rc));
+        }
+        // Single `try_borrow_mut()` checkout: classify eligibility, claim a
+        // recursion-depth slot, replace with ZST `GenDriving`, and downcast
+        // once without a second borrow.
+        let (depth_guard, mut gframe) = {
+            let Ok(mut b) = state_rc.try_borrow_mut() else {
+                return Ok(GenDriveEnter::Fallback(state_rc));
+            };
+            let Some(frame) = b.downcast_mut::<GeneratorFrame>() else {
+                drop(b);
+                return Ok(GenDriveEnter::Fallback(state_rc));
+            };
+            if frame.is_coroutine {
+                drop(b);
+                return Ok(GenDriveEnter::Fallback(state_rc));
+            }
+            if frame.done {
+                return Ok(GenDriveEnter::Exhausted);
+            }
+            if frame.code.has_exc_handlers
+                || (frame.pc == 0 && sent.as_ref().is_some_and(|v| !v.is_none()))
+                || frame.has_exc_state_mut()
+                || matches!(
+                    frame.code.insns.get(frame.pc),
+                    Some(crate::bytecode::Insn::YieldFrom { .. })
+                )
+            {
+                drop(b);
+                return Ok(GenDriveEnter::Fallback(state_rc));
+            }
+            let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+                drop(b);
+                return Err(self.recursion_limit_error()?);
+            };
             let taken = std::mem::replace(&mut *b, Box::new(GenDriving) as Box<dyn std::any::Any>);
-            match taken.downcast::<GeneratorFrame>() {
+            drop(b);
+            let gframe = match taken.downcast::<GeneratorFrame>() {
                 Ok(g) => g,
                 Err(orig) => {
-                    *b = orig;
-                    unreachable!("vm_enter_gen_drive on a non-GeneratorFrame")
+                    *state_rc.borrow_mut() = orig;
+                    unreachable!("vm_try_enter_gen_drive on a non-GeneratorFrame")
                 }
-            }
+            };
+            (depth_guard, gframe)
         };
-        // Deliver the implicit `None` sent value to a suspended generator
-        // (skipped for a fresh one, pc == 0, whose yield_dst is not yet meaningful).
-        // A `g.send(v)` drive (#3638) overwrites it once entered.
+        // Deliver the sent value (`None` for `for`/`next()`, caller's argument
+        // for `g.send(v)`) to a suspended generator (skipped for fresh `pc == 0`).
         if gframe.pc != 0 {
             let yd = gframe.yield_dst as usize;
-            gframe.regs[yd] = Value::none();
+            gframe.regs[yd] = sent.unwrap_or_else(Value::none);
         }
         let gen_regs_ptr = unsafe { std::ptr::NonNull::new_unchecked(gframe.regs.as_mut_ptr()) };
         let gen_regs_len = gframe.regs.len();
         let gen_cells_slice = CellSlice::from_slice(&gframe.cells);
-        // Every resume pushes one frame view and one `GenDriveFrame` (#4028).
-        // Reserving both slots first leaves no call between building each
-        // value and storing it, so neither goes through a stack temporary:
-        // `Vec::push` kept the value live across its grow check and copied
-        // the ~230-byte `GenDriveFrame` with an out-of-line `memcpy`, about a
-        // sixth of a `for x in gen():` step.
+        // Reserve both slots first so neither `VmFrameView` nor `GenDriveFrame`
+        // passes through a stack temporary (#4028).
         self.vm_frame_views.reserve(1);
         self.gen_drive_stack.reserve(1);
-        // Publish the generator's frame view (mirrors `resume_generator_with_exc`).
-        // `gframe` is a `Box<GeneratorFrame>` whose heap allocation is stable
-        // across the move into `GenDriveFrame::gframe` below (only the box
-        // pointer moves), so the pointer remains valid while this view is on
-        // the stack (issues #2445/#2471/#3159).
         let view = VmFrameView::generator_frame(
             gen_regs_ptr,
             gen_regs_len,
             gen_cells_slice,
             std::ptr::NonNull::from(&*gframe),
         );
-        // SAFETY: `reserve(1)` above guarantees a spare slot at `len()`, and
-        // the slot is published only after it holds the fully built view.
+        // SAFETY: `reserve(1)` above guarantees a spare slot at `len()`.
         unsafe {
             let len = self.vm_frame_views.len();
             self.vm_frame_views.as_mut_ptr().add(len).write(view);
             self.vm_frame_views.set_len(len + 1);
         }
         // SAFETY: `gframe` lives inside `GenDriveFrame::gframe` on
-        // `gen_drive_stack` for the entire drive (until `Yield`, `YieldFrom`,
-        // return, or unwind restores `saved_code_ptr`), keeping `gframe.code`
-        // alive without cloning and dropping its `Rc` on every drive cycle.
+        // `gen_drive_stack` for the entire drive, keeping `gframe.code` alive
+        // without cloning/dropping its `Rc`.
         let gen_code_ptr: *const crate::bytecode::FnCode = Rc::as_ptr(&gframe.code);
         let gen_num_locals = gframe.code.num_locals;
         let gen_pc = gframe.pc;
-        let gen_iters = std::mem::take(&mut gframe.iters);
-        let gen_exc_handlers = gframe.take_exc_handlers();
-        let gen_env = Rc::clone(&gframe.function.env);
-        let gen_iters_len = gen_iters.len();
-        let gen_iter_cache = if gen_iters_len == 0 {
-            IterCacheBuf::new()
+        let saved_env = if Rc::ptr_eq(&self.env, &gframe.function.env) {
+            None
         } else {
-            smallvec::smallvec![None; gen_iters_len]
+            Some(std::mem::replace(
+                &mut self.env,
+                Rc::clone(&gframe.function.env),
+            ))
         };
-        let tramp_floor = self.tramp_stack.len();
+        let parked_iter_cache = if gframe.code.num_iters != 0 {
+            debug_assert_eq!(gframe.iters.len(), gframe.code.num_iters as usize);
+            std::mem::swap(st.iters, &mut gframe.iters);
+            if st.iter_next_cache.is_empty() {
+                NO_PARKED_ITER_CACHE
+            } else {
+                Self::vm_gen_drive_park_iter_cache(st.iter_next_cache)
+            }
+        } else {
+            NO_PARKED_ITER_CACHE
+        };
+        debug_assert!(self.tramp_stack.len() <= u32::MAX as usize);
+        let tramp_floor = self.tramp_stack.len() as u32;
         let gen_regs = unsafe { RegSlice::from_raw(gen_regs_ptr.as_ptr(), gen_regs_len) };
         // Save the consumer onto `gen_drive_stack`, one field at a time into
-        // the slot reserved above (#4028). Every field is written exactly once
-        // ([`gen_drive_frame_fields`] lists them all and stops compiling when
-        // one is added), and nothing between the writes can unwind.
+        // the slot reserved above (#4028). [`gen_drive_frame_fields`] enforces
+        // exhaustiveness at compile time.
         // SAFETY: the slot at `len()` is spare capacity, written in full
         // before `set_len` publishes it.
         unsafe {
@@ -765,33 +827,40 @@ impl Interpreter {
             addr_of_mut!((*frame).saved_cells).write(std::mem::replace(st.cells, gen_cells_slice));
             addr_of_mut!((*frame).saved_pc).write(*st.pc);
             addr_of_mut!((*frame).exit_pc).write(exit_pc);
-            addr_of_mut!((*frame).call_default).write(Value::unset());
+            addr_of_mut!((*frame).call_default).write(call_default);
             addr_of_mut!((*frame).dst).write(dst);
             addr_of_mut!((*frame).saved_base).write(*st.tramp_active_base);
             addr_of_mut!((*frame).saved_code_ptr).write(*st.code_ptr);
             addr_of_mut!((*frame).saved_num_locals).write(*st.num_locals);
-            addr_of_mut!((*frame).saved_env).write(std::mem::replace(&mut self.env, gen_env));
-            addr_of_mut!((*frame).saved_iters).write(std::mem::replace(st.iters, gen_iters));
-            addr_of_mut!((*frame).saved_iter_cache)
-                .write(std::mem::replace(st.iter_next_cache, gen_iter_cache));
-            addr_of_mut!((*frame).saved_exc_handlers)
-                .write(std::mem::replace(st.exc_handlers, gen_exc_handlers));
+            addr_of_mut!((*frame).saved_env).write(saved_env);
+            addr_of_mut!((*frame).parked_iter_cache).write(parked_iter_cache);
             addr_of_mut!((*frame).tramp_floor).write(tramp_floor);
             self.gen_drive_stack.set_len(len + 1);
         }
-        // Rebind the dispatch state to the generator.  `regs` / `iters` /
-        // `iter_next_cache` / `exc_handlers` were swapped in place above.
         *st.code_ptr = gen_code_ptr;
         *st.num_locals = gen_num_locals;
         *st.tramp_active_base = usize::MAX;
         *st.pc = gen_pc;
-        Ok(())
+        Ok(GenDriveEnter::Entered)
     }
 
-    /// Pop the top [`GenDriveFrame`] when its generator yields or returns
-    /// (#4028), reading it out of its slot field by field. `Vec::pop` moved
-    /// the whole ~230-byte frame through an out-of-line `memcpy` on every
-    /// switch back to the consumer, which then took the fields apart anyway.
+    /// Out-of-line entry point for [`Self::vm_try_enter_gen_drive_impl`] used
+    /// by `next(g)` and `g.send(v)` call drives.
+    #[inline(never)]
+    fn vm_try_enter_gen_drive(
+        &mut self,
+        state_rc: Rc<GeneratorCell>,
+        sent: Option<Value>,
+        call_default: Value,
+        dst: u32,
+        exit_pc: usize,
+        st: &mut UnwindState,
+    ) -> Result<GenDriveEnter> {
+        self.vm_try_enter_gen_drive_impl(state_rc, sent, call_default, dst, exit_pc, st)
+    }
+
+    /// Pop the top [`GenDriveFrame`] when its generator returns (#4028),
+    /// reading it out of its slot field by field.
     #[inline(always)]
     fn vm_gen_drive_pop(&mut self) -> GenDriveFrame {
         let len = self
@@ -820,9 +889,7 @@ impl Interpreter {
                 saved_code_ptr: read(addr_of!((*top).saved_code_ptr)),
                 saved_num_locals: read(addr_of!((*top).saved_num_locals)),
                 saved_env: read(addr_of!((*top).saved_env)),
-                saved_iters: read(addr_of!((*top).saved_iters)),
-                saved_iter_cache: read(addr_of!((*top).saved_iter_cache)),
-                saved_exc_handlers: read(addr_of!((*top).saved_exc_handlers)),
+                parked_iter_cache: read(addr_of!((*top).parked_iter_cache)),
                 tramp_floor: read(addr_of!((*top).tramp_floor)),
             }
         }
@@ -885,7 +952,7 @@ impl Interpreter {
     ) -> UnwindOutcome {
         loop {
             let floor = if self.gen_drive_stack.len() > st.gen_base {
-                self.gen_drive_stack.last().unwrap().tramp_floor
+                self.gen_drive_stack.last().unwrap().tramp_floor as usize
             } else {
                 st.tramp_base
             };
@@ -1075,10 +1142,20 @@ impl Interpreter {
             *st.cells = gd.saved_cells;
             *st.code_ptr = gd.saved_code_ptr;
             *st.num_locals = gd.saved_num_locals;
-            self.env = gd.saved_env;
-            *st.iters = gd.saved_iters;
-            *st.iter_next_cache = gd.saved_iter_cache;
-            *st.exc_handlers = gd.saved_exc_handlers;
+            if let Some(saved_env) = gd.saved_env {
+                self.env = saved_env;
+            }
+            if gd.gframe.code.num_iters != 0 {
+                // Hand the consumer's `iters` back and drop any loop iterators
+                // left active in the unwinding generator body (#4133).
+                *st.iters = std::mem::take(&mut gd.gframe.iters);
+                if gd.parked_iter_cache != NO_PARKED_ITER_CACHE {
+                    Self::vm_gen_drive_unpark_iter_cache(gd.parked_iter_cache, st.iter_next_cache);
+                } else if !st.iter_next_cache.is_empty() {
+                    st.iter_next_cache.clear();
+                }
+            }
+            debug_assert!(st.exc_handlers.is_empty());
             *st.tramp_active_base = gd.saved_base;
             let boxed: Box<dyn std::any::Any> = gd.gframe;
             *gd.state_rc.borrow_mut() = boxed;
@@ -1290,10 +1367,10 @@ impl Drop for CollectSinkScope<'_> {
     }
 }
 
-/// The fields `Interpreter::vm_enter_gen_drive` writes one by one into a
-/// reserved `gen_drive_stack` slot (#4028). This exhaustive pattern stops
-/// compiling when a `GenDriveFrame` field is added or renamed, so that write
-/// list cannot silently leave one uninitialized.
+/// The fields `Interpreter::vm_try_enter_gen_drive_impl` writes one by one
+/// into a reserved `gen_drive_stack` slot (#4028, #4133). This exhaustive
+/// pattern stops compiling when a `GenDriveFrame` field is added or renamed,
+/// so that write list cannot silently leave one uninitialized.
 #[allow(dead_code)]
 fn gen_drive_frame_fields(frame: GenDriveFrame) {
     let GenDriveFrame {
@@ -1310,9 +1387,7 @@ fn gen_drive_frame_fields(frame: GenDriveFrame) {
         saved_code_ptr: _,
         saved_num_locals: _,
         saved_env: _,
-        saved_iters: _,
-        saved_iter_cache: _,
-        saved_exc_handlers: _,
+        parked_iter_cache: _,
         tramp_floor: _,
     } = frame;
 }
