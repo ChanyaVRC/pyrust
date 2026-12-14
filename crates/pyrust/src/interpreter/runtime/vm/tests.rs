@@ -1998,6 +1998,12 @@ def eligible_default(a, b=10):
     return a + b
 def has_args(*args):
     return args
+def has_fixed_and_args(a, b=10, *args):
+    return (a, b, args)
+def has_args_and_kwargs(*args, **kwargs):
+    return (args, kwargs)
+def has_args_and_kwonly(*args, k=1):
+    return (args, k)
 def has_kwargs(**kwargs):
     return kwargs
 def has_kwonly(a, *, b):
@@ -2068,7 +2074,19 @@ cm_fn = C.__dict__['cm']
         assert_eq!(arity_of("eligible2"), 2);
         assert_eq!(arity_of("eligible_default"), 2);
         assert_eq!(arity_of("closure_no_own_cells"), 1);
-        assert_eq!(arity_of("has_args"), UserFunction::TRAMPOLINE_INELIGIBLE);
+        assert_eq!(arity_of("has_args"), UserFunction::TRAMPOLINE_VARARGS_FLAG);
+        assert_eq!(
+            arity_of("has_fixed_and_args"),
+            UserFunction::TRAMPOLINE_VARARGS_FLAG | 2
+        );
+        assert_eq!(
+            arity_of("has_args_and_kwargs"),
+            UserFunction::TRAMPOLINE_INELIGIBLE
+        );
+        assert_eq!(
+            arity_of("has_args_and_kwonly"),
+            UserFunction::TRAMPOLINE_INELIGIBLE
+        );
         assert_eq!(arity_of("has_kwargs"), UserFunction::TRAMPOLINE_INELIGIBLE);
         assert_eq!(arity_of("has_kwonly"), UserFunction::TRAMPOLINE_INELIGIBLE);
         // A `global` declaration no longer disqualifies a callee (#3423).

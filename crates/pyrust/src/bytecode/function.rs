@@ -170,36 +170,71 @@ impl FnProto {
     }
 
     /// Precompute `UserFunction::trampoline_arity` from static parameter flags
-    /// and compiled `FnCode` metadata (#3159, #4134).
+    /// and compiled `FnCode` metadata (#3159, #4134, #4144).
+    ///
+    /// - Plain positional-only / positional-or-keyword callees (no `*args`,
+    ///   `**kwargs`, or keyword-only parameters) encode `n` (`< 0x8000`).
+    /// - Positional `*args`-only callees (plain positional prefix `0..nfixed`
+    ///   followed by `*args` as the last parameter) encode
+    ///   `UserFunction::TRAMPOLINE_VARARGS_FLAG | nfixed`.
+    /// - All other callees encode `UserFunction::TRAMPOLINE_INELIGIBLE`.
     pub fn compute_trampoline_arity(param_spec: &FnParamSpec, code: &FnCode) -> u16 {
         let n = param_spec.names.len();
-        let has_non_plain_param = (0..n).any(|i| {
-            param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
-        });
         // A `global` declaration does not disqualify a callee (#3423): the
         // trampoline swaps in the callee's defining env and publishes its
         // function frame view exactly like a native call, which is all
         // `active_frame_declares_global` consults.
-        if !has_non_plain_param
-            && !code.is_generator
-            && !code.is_coroutine
-            && !code.has_exc_handlers
-            && !code.has_own_cells()
+        if code.is_generator
+            || code.is_coroutine
+            || code.has_exc_handlers
+            || code.has_own_cells()
+            || n > code.num_regs as usize
         {
+            return UserFunction::TRAMPOLINE_INELIGIBLE;
+        }
+        let has_non_plain_param = (0..n).any(|i| {
+            param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
+        });
+        if !has_non_plain_param {
             u16::try_from(n)
                 .ok()
-                .filter(|&arity| arity < UserFunction::TRAMPOLINE_INELIGIBLE)
+                .filter(|&arity| arity < UserFunction::TRAMPOLINE_VARARGS_FLAG)
                 .unwrap_or(UserFunction::TRAMPOLINE_INELIGIBLE)
+        } else if n >= 1
+            && param_spec.is_args[n - 1]
+            && !(0..n - 1).any(|i| {
+                param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
+            })
+        {
+            let nfixed = n - 1;
+            u16::try_from(nfixed)
+                .ok()
+                .filter(|&arity| arity < UserFunction::TRAMPOLINE_ARITY_MASK)
+                .map_or(UserFunction::TRAMPOLINE_INELIGIBLE, |arity| {
+                    UserFunction::TRAMPOLINE_VARARGS_FLAG | arity
+                })
         } else {
             UserFunction::TRAMPOLINE_INELIGIBLE
         }
     }
 
     /// Recompute `trampoline_arity` after `self.code` is replaced by the
-    /// optimizer (which computes the exact `has_exc_handlers` flag).
+    /// optimizer (which computes the exact `has_exc_handlers` flag) and verify
+    /// sequential `ParamBind::Reg(0..n)` parameter slots (#4144).
     #[inline]
     pub fn refresh_trampoline_arity(&mut self) {
-        self.trampoline_arity = Self::compute_trampoline_arity(&self.param_spec, &self.code);
+        let n = self.param_spec.names.len();
+        let sequential_reg_binds = self.param_binds.len() == n
+            && self
+                .param_binds
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == pyrust_core::ParamBind::Reg(i as u32));
+        self.trampoline_arity = if sequential_reg_binds {
+            Self::compute_trampoline_arity(&self.param_spec, &self.code)
+        } else {
+            UserFunction::TRAMPOLINE_INELIGIBLE
+        };
     }
 
     /// Return the shared docstring `Value` for `MakeFunction` (`Value::none()`

@@ -558,6 +558,29 @@ pub(crate) struct TrampFrame {
     parked_iter_slots: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<TrampFrame>() == 88);
+
+/// The fields `Interpreter::vm_tramp_commit_frame` writes one by one into a
+/// reserved `tramp_stack` slot and `Interpreter::vm_tramp_return` reads back
+/// field by field (#4144). This exhaustive pattern stops compiling when a
+/// `TrampFrame` field is added or renamed, so neither list can silently drift.
+#[allow(dead_code)]
+fn tramp_frame_fields(frame: TrampFrame) {
+    let TrampFrame {
+        _depth_guard,
+        saved_regs: _,
+        saved_cells: _,
+        saved_pc: _,
+        dst: _,
+        saved_base: _,
+        saved_code_ptr: _,
+        saved_num_locals: _,
+        saved_env: _,
+        memo_key: _,
+        parked_iter_slots: _,
+    } = frame;
+}
+
 /// [`TrampFrame::parked_iter_slots`] value for a callee without `for` loops.
 const NO_PARKED_ITER_SLOTS: u32 = u32::MAX;
 
