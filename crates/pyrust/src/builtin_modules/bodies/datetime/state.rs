@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::builtin_modules::macros::native_state::{set_native_state, try_with_native_state};
+use crate::builtin_modules::macros::native_state::try_with_native_state;
 use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, class_is_subclass_of, error_type_name_str, render_value_repr,
@@ -367,18 +367,14 @@ pub(super) fn utc() -> Result<Value> {
 
 /// A new instance of `class` holding `payload` (`tp_alloc` + field setup).
 pub(super) fn alloc(class: &ClassRc, payload: Payload) -> Result<Value> {
-    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(DtState {
+        payload,
+        hash: Cell::new(None),
+    }));
+    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(class),
-        attrs: InstanceAttrs::new(),
-    })));
-    set_native_state(
-        &instance,
-        DtState {
-            payload,
-            hash: Cell::new(None),
-        },
-    )?;
-    Ok(instance)
+        attrs: InstanceAttrs::from_native_state_inline(state),
+    }))))
 }
 
 pub(super) fn call(interp: &mut Interpreter, callee: Value, args: Vec<Value>) -> Result<Value> {

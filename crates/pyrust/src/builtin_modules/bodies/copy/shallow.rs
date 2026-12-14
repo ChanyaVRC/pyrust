@@ -196,7 +196,7 @@ fn detach_internal_storage_shallow(
         (
             borrow.attrs.builtin_data().cloned(),
             borrow.attrs.slots_snapshot(),
-            borrow.attrs.native_state().cloned(),
+            borrow.attrs.native_state_payload().cloned(),
         )
     };
     if let Some(backing) = builtin_data {
@@ -207,11 +207,24 @@ fn detach_internal_storage_shallow(
         let copied = shallow_copy_native_payload(value, interp)?;
         new_rc.borrow_mut().attrs.insert_slot(name.as_ref(), copied);
     }
-    // The typed native state (#4105) keeps the treatment it had as the
+    // The typed native state (#4105, #4130) keeps the treatment it had as the
     // `__pyrust_native_state__` slot: shared unless it is internal storage.
-    if let Some(value) = native_state {
-        let copied = shallow_copy_native_payload(value, interp)?;
-        new_rc.borrow_mut().attrs.set_native_state(copied);
+    if let Some(payload) = native_state {
+        let copied = match payload {
+            pyrust_core::NativeStatePayload::Inline(rc) => {
+                pyrust_core::NativeStatePayload::Inline(rc)
+            }
+            pyrust_core::NativeStatePayload::Builtin(value) => {
+                pyrust_core::NativeStatePayload::Builtin(shallow_copy_native_payload(
+                    value, interp,
+                )?)
+            }
+            pyrust_core::NativeStatePayload::None => pyrust_core::NativeStatePayload::None,
+        };
+        if copied.is_some() {
+            let replaced = new_rc.borrow_mut().attrs.set_native_state_payload(copied);
+            drop(replaced);
+        }
     }
     Ok(())
 }

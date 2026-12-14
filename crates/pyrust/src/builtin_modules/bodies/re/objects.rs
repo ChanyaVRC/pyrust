@@ -12,7 +12,7 @@ use super::compiler::Program;
 use super::template::{self, Filter};
 use super::vm::{Bytes, Exec, Machine, Text, Utf8};
 use crate::builtin_modules::bz2::support::call;
-use crate::builtin_modules::macros::native_state::{set_native_state, try_with_native_state};
+use crate::builtin_modules::macros::native_state::try_with_native_state;
 use crate::builtin_modules::threading::args::{parse_optional, receiver};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{FromValue, PyBytesLike, PyIndex};
@@ -116,10 +116,7 @@ pub(super) fn pattern_data(value: &Value) -> Option<Rc<PatternData>> {
         return None;
     };
     let inst = inst_rc.borrow();
-    let slot_val = inst.attrs.native_state()?;
-    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
-        return None;
-    };
+    let state = inst.attrs.native_state_inline()?;
     let borrow = state.try_borrow().ok()?;
     borrow.downcast_ref::<Rc<PatternData>>().map(Rc::clone)
 }
@@ -134,12 +131,12 @@ pub(crate) fn new_pattern_with_data(mut data: PatternData) -> Result<(Value, Rc<
     let state = api::state()?;
     data.match_class = Some(Rc::clone(&state.match_class));
     data.scanner_class = Some(Rc::clone(&state.scanner_class));
+    let data = Rc::new(data);
+    let payload: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(Rc::clone(&data)));
     let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: Rc::clone(&state.pattern_class),
-        attrs: pyrust_core::InstanceAttrs::new(),
+        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(payload),
     })));
-    let data = Rc::new(data);
-    set_native_state(&instance, Rc::clone(&data))?;
     Ok((instance, data))
 }
 
@@ -495,12 +492,11 @@ fn build_match_regs(
 /// Wrap `MatchData` in a new `re.Match` instance using the pattern's cached class.
 #[inline]
 fn wrap_match(match_class: Rc<RefCell<PyClass>>, data: MatchData) -> Result<Value> {
-    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(data));
+    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: match_class,
-        attrs: pyrust_core::InstanceAttrs::new(),
-    })));
-    set_native_state(&instance, data)?;
-    Ok(instance)
+        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(state),
+    }))))
 }
 
 /// A matcher state over one subject (`SRE_STATE`).
@@ -1456,18 +1452,14 @@ pub(super) fn pattern_scanner(interp: &mut Interpreter, args: &[ExpandedCallArg]
 
 fn new_scanner(pattern: &Value, scan: Scan) -> Result<Value> {
     let scanner_class = scan.pat.scanner_class()?;
-    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
+    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(ScannerData {
+        pattern: pattern.clone(),
+        scan: RefCell::new(scan),
+    }));
+    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
         class: scanner_class,
-        attrs: pyrust_core::InstanceAttrs::new(),
-    })));
-    set_native_state(
-        &instance,
-        ScannerData {
-            pattern: pattern.clone(),
-            scan: RefCell::new(scan),
-        },
-    )?;
-    Ok(instance)
+        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(state),
+    }))))
 }
 
 #[inline]
@@ -1480,10 +1472,7 @@ fn with_scanner_self<R>(
         return Err(descriptor_error(method, SCANNER_TP_NAME, value));
     };
     let inst = inst_rc.borrow();
-    let Some(slot_val) = inst.attrs.native_state() else {
-        return Err(descriptor_error(method, SCANNER_TP_NAME, value));
-    };
-    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
+    let Some(state) = inst.attrs.native_state_inline() else {
         return Err(descriptor_error(method, SCANNER_TP_NAME, value));
     };
     let Ok(borrow) = state.try_borrow() else {
@@ -1756,8 +1745,8 @@ pub(super) fn class_getitem(
 // Match objects
 // ---------------------------------------------------------------------------
 
-/// The spans of a match: the whole match and a few groups fit inline.
-type Regs = SmallVec<[(isize, isize); 4]>;
+/// The spans of a match: the whole match and up to 7 groups fit inline (#4130).
+type Regs = SmallVec<[(isize, isize); 8]>;
 /// The UTF-8 unit spans of a wide match: empty for ASCII / `bytes` subjects.
 type URegs = SmallVec<[(usize, usize); 4]>;
 
@@ -1809,10 +1798,7 @@ fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> 
         return None;
     };
     let inst = inst_rc.borrow();
-    let slot_val = inst.attrs.native_state()?;
-    let ValueKind::BuiltinObject { state, .. } = slot_val.kind() else {
-        return None;
-    };
+    let state = inst.attrs.native_state_inline()?;
     let borrow = state.try_borrow().ok()?;
     borrow.downcast_ref::<MatchData>().map(f)
 }

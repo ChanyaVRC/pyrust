@@ -80,6 +80,14 @@ const INSTANCE_DICT_EXPOSED_BIT: u8 = 1;
 /// Bit 1 of `InstanceAttrs::dict_gc_flags`: the exposed `instance_dict` proxy
 /// has held at least one GC-trackable value (CPython `MAINTAIN_TRACKING`).
 const INSTANCE_DICT_TRACKED_BIT: u8 = 2;
+/// Mask for the two `__dict__` exposure/tracking bits.
+const INSTANCE_DICT_BITS: u8 = INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT;
+/// Bit 2 of `InstanceAttrs::dict_gc_flags`: PEP 442 — the instance's `__del__`
+/// has run, or is queued to run, and must not run again (#3341, #4130).
+/// Kept in the existing flags byte so `is_finalized` needs zero pointer chases,
+/// `mark_finalized` needs zero heap allocation, and `InstanceAttrsAux` stays
+/// exactly 112 bytes.
+const INSTANCE_FINALIZED_BIT: u8 = 4;
 
 impl Default for InstanceAttrs {
     #[inline]
@@ -88,65 +96,174 @@ impl Default for InstanceAttrs {
     }
 }
 
+/// Typed Rust payload attached to a `PyInstance` via `#[native_state(T)]`
+/// (#4105, #4130).
+///
+/// Untraced payloads use [`Self::Inline`] directly (`Rc<RefCell<dyn Any>>` with
+/// no `OpaqueSlot` or inner `Box<dyn Any>` indirection); GC-traced and
+/// provider-ops payloads (`set_native_state_traced`, `set_native_state_with_ops`)
+/// keep [`Self::Builtin`] carrying a `BuiltinObject` `Value`.
+#[derive(Debug, Clone, Default)]
+pub enum NativeStatePayload {
+    #[default]
+    None,
+    /// Untraced typed Rust payload stored directly without an `OpaqueSlot`.
+    Inline(Rc<RefCell<dyn std::any::Any>>),
+    /// GC-traced or provider-ops-backed payload carried in a `BuiltinObject` `Value`.
+    Builtin(Value),
+}
+
+impl NativeStatePayload {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+
+    #[inline]
+    pub fn as_inline(&self) -> Option<&Rc<RefCell<dyn std::any::Any>>> {
+        match self {
+            Self::Inline(rc) => Some(rc),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_builtin(&self) -> Option<&Value> {
+        match self {
+            Self::Builtin(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_builtin_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Builtin(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn into_builtin(self) -> Option<Value> {
+        match self {
+            Self::Builtin(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
 /// Uncommon per-instance state.
 ///
-/// `index` accelerates wide visible dictionaries. `native_slots` stores
-/// interpreter-owned named fields such as BaseException's C-style members and
-/// opaque stdlib payloads (`_cursor`, `_items`, `_buf`). `member_slots` stores
-/// Python `__slots__` cells by descriptor identity. `builtin_data` stores the
-/// opaque backing value for built-in subclasses (`list`, `dict`, `set`,
-/// `bytearray`, `int`, `str`, …). All are physically separate from each other
-/// and from the Python-visible `__dict__` (#2968).
+/// `index` accelerates wide visible dictionaries (boxed so small/slotted
+/// instances pay only 8 B instead of a 48 B inline `HashMap`). `native_slots`
+/// stores interpreter-owned named fields such as BaseException's C-style
+/// members and opaque stdlib payloads (`_cursor`, `_items`, `_buf`).
+/// `member_slots` stores Python `__slots__` cells by descriptor identity.
+/// `builtin_data` stores the opaque backing value for built-in subclasses
+/// (`list`, `dict`, `set`, `bytearray`, `int`, `str`, …) using `Value::unset()`
+/// as its empty sentinel (8 B instead of 16 B). All are physically separate
+/// from each other and from the Python-visible `__dict__` (#2968).
 ///
 /// `native_state` holds the typed Rust payload of a `#[native_state(T)]`
-/// class (#4105). It used to be the `"__pyrust_native_state__"` entry of
-/// `native_slots`; a dedicated field drops the per-access name scan. It is
-/// declared directly after `native_slots` so drop order, GC edge order and
-/// `gc.get_referents` order are unchanged from that slot position, and it
-/// is never counted by `slot_len` nor reachable through `get_slot`.
-#[derive(Debug, Clone, Default)]
-struct InstanceAttrsAux {
-    index: Option<HashMap<Rc<str>, usize, FxBuildHasher>>,
+/// class (#4105, #4130). It is declared directly after `native_slots` so drop
+/// order, GC edge order and `gc.get_referents` order are unchanged from that
+/// slot position, and it is never counted by `slot_len` nor reachable through
+/// `get_slot`.
+#[derive(Debug, Clone)]
+pub(crate) struct InstanceAttrsAux {
+    // Boxed intentionally: wide dicts (>16 attrs) are rare, while boxing keeps
+    // `InstanceAttrsAux` at 112 B (2 cache lines) for all slotted / native-state
+    // / exception instances (#4130).
+    #[allow(clippy::box_collection)]
+    index: Option<Box<HashMap<Rc<str>, usize, FxBuildHasher>>>,
     native_slots: Vec<(Rc<str>, Value)>,
-    native_state: Option<Value>,
+    native_state: NativeStatePayload,
     member_slots: smallvec::SmallVec<[(MemberSlotId, Value); 2]>,
-    builtin_data: Option<Value>,
-    /// PEP 442: the instance's `__del__` has run, or is queued to run, and
-    /// must not run again. Kept here so ordinary instances pay nothing (#3341).
-    finalized: bool,
+    builtin_data: Value,
+}
+
+impl Default for InstanceAttrsAux {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            index: None,
+            native_slots: Vec::new(),
+            native_state: NativeStatePayload::None,
+            member_slots: smallvec::SmallVec::new(),
+            builtin_data: Value::unset(),
+        }
+    }
 }
 
 // `native_state` (#4105) lives behind the `aux` box, so plain instances keep
-// their 48-byte footprint.
+// their 48-byte footprint, and `InstanceAttrsAux` stays <= 112 B (well inside
+// the 112/128-byte allocator class / 2 cache lines, #4130).
 const _: () = assert!(std::mem::size_of::<InstanceAttrs>() == 48);
+const _: () = assert!(std::mem::size_of::<InstanceAttrsAux>() <= 112);
 
 /// Number of emptied slot-storage blocks kept per thread for reuse.
 const SPARE_SLOT_STORAGE_LIMIT: usize = 16;
 /// A block whose slot vector grew past this many entries is freed instead of
 /// parked, so an unusually wide instance cannot pin its buffer.
 const SPARE_SLOT_STORAGE_MAX_SLOTS: usize = 8;
+/// Number of emptied zero-slot aux blocks (used by `native_state` and
+/// `__slots__` member-slot instances) kept per thread for reuse (#4130).
+const SPARE_NATIVE_STATE_AUX_LIMIT: usize = 16;
+/// Number of emptied small inline `entries` vectors kept per thread for reuse (#4130).
+const SPARE_INLINE_ENTRIES_LIMIT: usize = 16;
+/// Maximum capacity of a recycled inline `entries` vector so wide instances
+/// cannot pin large buffers in the pool.
+const SPARE_INLINE_ENTRIES_MAX_CAP: usize = 8;
+
+/// Emptied inline attribute storage vector recycled via `SPARE_INLINE_ENTRIES`.
+type InlineEntriesVec = Vec<(Rc<str>, Value)>;
 
 // Thread-local justification:
-// (a) Why `thread_local!`: the parked blocks are emptied scratch memory (no
-//     `Value`, no key handle) reused as an allocator optimisation, so the
-//     pool needs neither atomics nor a lock and matches `Value`'s
-//     thread-confined ownership model.
+// (a) Why `thread_local!`: the parked blocks and vectors are emptied scratch
+//     memory (no `Value`, no key handle, no native payload) reused as an
+//     allocator optimisation, so the pools need neither atomics nor a lock and
+//     match `Value`'s thread-confined ownership model.
 // (b) Multi-interpreter / multi-threaded impact: interpreters on one thread
-//     share the bounded pool, which carries no Python-observable state; each
-//     OS thread owns an independent pool that is freed on exit.
+//     share the bounded pools, which carry no Python-observable state; each
+//     OS thread owns independent pools that are freed on exit.
 thread_local! {
-    /// Emptied [`InstanceAttrsAux`] blocks (with their slot vectors' buffers)
-    /// left behind by dropped slot-only instances, reused by
-    /// [`InstanceAttrs::from_native_slots`] (issue #3426).
+    /// Emptied [`InstanceAttrsAux`] blocks with `1..=8` `native_slots` capacity
+    /// left behind by dropped slot-bearing instances (exceptions, streams),
+    /// reused by [`InstanceAttrs::from_native_slots`] and
+    /// [`InstanceAttrs::insert_slot`] (issue #3426, #4130).
     ///
     /// The boxes are the point: each parked entry is the very heap block an
     /// instance's `aux` pointer will own again, so the pool must hold boxes.
     #[allow(clippy::vec_box)]
     static SPARE_SLOT_STORAGE: RefCell<Vec<Box<InstanceAttrsAux>>> =
         const { RefCell::new(Vec::new()) };
+
+    /// Emptied [`InstanceAttrsAux`] blocks with `native_slots.capacity() == 0`
+    /// and unspilled `member_slots`, reused by
+    /// [`InstanceAttrs::from_native_state_inline`], `set_native_state*`, and
+    /// `insert_member_slot` (v14 A1, #4130).
+    #[allow(clippy::vec_box)]
+    static SPARE_NATIVE_STATE_AUX: RefCell<Vec<Box<InstanceAttrsAux>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// Emptied small inline attribute vectors (`1..=8` capacity), reused by
+    /// [`InstanceAttrs::append_first_inline_keyed`] (v14 A1, #4130).
+    static SPARE_INLINE_ENTRIES: RefCell<Vec<InlineEntriesVec>> =
+        const { RefCell::new(Vec::new()) };
 }
 
-/// Take a parked, empty slot-storage block, if this thread has one.
+/// Take a parked, empty slot-storage block (`native_slots.capacity() in 1..=8`),
+/// if this thread has one.
 fn take_spare_slot_storage() -> Option<Box<InstanceAttrsAux>> {
     SPARE_SLOT_STORAGE
         .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
@@ -154,33 +271,88 @@ fn take_spare_slot_storage() -> Option<Box<InstanceAttrsAux>> {
         .flatten()
 }
 
-/// Park the slot storage of an instance that is being dropped.
+/// Take a parked, empty aux block (`native_slots.capacity() == 0`, unspilled
+/// `member_slots`), if this thread has one.
+#[inline]
+fn take_spare_native_state_aux() -> Option<Box<InstanceAttrsAux>> {
+    SPARE_NATIVE_STATE_AUX
+        .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+}
+
+/// Take a parked zero-slot aux block or allocate a fresh default one.
+#[inline(never)]
+fn take_spare_native_state_aux_or_default() -> Box<InstanceAttrsAux> {
+    take_spare_native_state_aux().unwrap_or_default()
+}
+
+/// Take a parked, empty inline `entries` vector (`cap <= 8`), if this thread
+/// has one.
+#[inline]
+fn take_spare_inline_entries() -> Option<Vec<(Rc<str>, Value)>> {
+    SPARE_INLINE_ENTRIES
+        .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+}
+
+/// Park the aux storage of an instance that is being dropped.
 ///
-/// A built-in exception's storage is one `InstanceAttrsAux` block plus its
-/// slot vector's buffer; a `try` / `except` loop used to allocate and free
-/// both for every exception raised.  Only that shape — named slots and
-/// nothing else — is parked: everything it owns is released here, before the
-/// pool is touched, because dropping a slot value may drop further instances
-/// and re-enter this function.  A typed native-state payload (#4105) is
-/// released right after the named slots, the same point at which it dropped
-/// while it was itself a named slot, so a parked block never carries one.
+/// Everything `aux` owns is released here in exact field order *before* any
+/// TLS pool is touched, because dropping a slot/member/native-state value may
+/// drop further instances (or queue `__del__` finalizers) and re-enter this
+/// function.
+///
+/// - Blocks with `native_slots.capacity() in 1..=8` park into
+///   `SPARE_SLOT_STORAGE` (reused by exceptions / native-slot instances).
+/// - Blocks with `native_slots.capacity() == 0` and unspilled `member_slots`
+///   park into `SPARE_NATIVE_STATE_AUX` (reused by `#[native_state]` and
+///   `__slots__` instances, #4130).
+#[inline(never)]
 fn recycle_slot_storage(mut aux: Box<InstanceAttrsAux>) {
     if aux.index.is_some()
-        || aux.builtin_data.is_some()
-        || !aux.member_slots.is_empty()
-        || aux.native_slots.capacity() == 0
+        || !aux.builtin_data.is_unset()
+        || aux.member_slots.spilled()
         || aux.native_slots.capacity() > SPARE_SLOT_STORAGE_MAX_SLOTS
     {
         return;
     }
+    let native_cap = aux.native_slots.capacity();
     aux.native_slots.clear();
     drop(aux.native_state.take());
-    aux.finalized = false;
-    let _ = SPARE_SLOT_STORAGE.try_with(|pool| {
+    aux.member_slots.clear();
+    if native_cap == 0 {
+        let _ = SPARE_NATIVE_STATE_AUX.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < SPARE_NATIVE_STATE_AUX_LIMIT
+            {
+                pool.push(aux);
+            }
+        });
+    } else {
+        let _ = SPARE_SLOT_STORAGE.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < SPARE_SLOT_STORAGE_LIMIT
+            {
+                pool.push(aux);
+            }
+        });
+    }
+}
+
+/// Park an emptied small inline `entries` vector (`cap <= 8`) for reuse.
+///
+/// Clears all `(Rc<str>, Value)` entries *before* touching `SPARE_INLINE_ENTRIES`
+/// so re-entrant drops or `__del__` queueing cannot contend on the TLS `RefCell`.
+#[inline(never)]
+fn recycle_inline_entries(mut entries: Vec<(Rc<str>, Value)>) {
+    entries.clear();
+    let _ = SPARE_INLINE_ENTRIES.try_with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < SPARE_SLOT_STORAGE_LIMIT
+            && pool.len() < SPARE_INLINE_ENTRIES_LIMIT
         {
-            pool.push(aux);
+            pool.push(entries);
         }
     });
 }
@@ -190,6 +362,11 @@ impl Drop for InstanceAttrs {
         gc_untrack(&self.gc);
         if let Some(aux) = self.aux.take() {
             recycle_slot_storage(aux);
+        }
+        let cap = self.entries.capacity();
+        if cap > 0 && cap <= SPARE_INLINE_ENTRIES_MAX_CAP {
+            let entries = std::mem::take(&mut self.entries);
+            recycle_inline_entries(entries);
         }
     }
 }
@@ -230,11 +407,26 @@ impl InstanceAttrs {
             aux: Some(Box::new(InstanceAttrsAux {
                 index: None,
                 native_slots: Vec::with_capacity(cap),
-                native_state: None,
+                native_state: NativeStatePayload::None,
                 member_slots: smallvec::SmallVec::new(),
-                builtin_data: None,
-                finalized: false,
+                builtin_data: Value::unset(),
             })),
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
+        }
+    }
+
+    /// Construct storage directly with an inline untraced native-state payload,
+    /// reusing a parked zero-slot [`InstanceAttrsAux`] block from
+    /// `SPARE_NATIVE_STATE_AUX` (v14 A1, #4130).
+    #[inline]
+    pub fn from_native_state_inline(rc: Rc<RefCell<dyn std::any::Any>>) -> Self {
+        let mut aux = take_spare_native_state_aux_or_default();
+        aux.native_state = NativeStatePayload::Inline(rc);
+        InstanceAttrs {
+            entries: Vec::new(),
+            aux: Some(aux),
             dict_ref: Value::unset(),
             gc: GcLink::new(),
             dict_gc_flags: Cell::new(0),
@@ -295,13 +487,15 @@ impl InstanceAttrs {
     /// attribute value is GC-trackable.
     #[inline]
     pub fn mark_dict_exposed(&self) {
-        if (self.dict_gc_flags.get() & INSTANCE_DICT_EXPOSED_BIT) == 0 {
+        let flags = self.dict_gc_flags.get();
+        if (flags & INSTANCE_DICT_EXPOSED_BIT) == 0 {
             let tracked = if self.entries.iter().any(|(_, v)| value_gc_may_be_tracked(v)) {
                 INSTANCE_DICT_TRACKED_BIT
             } else {
                 0
             };
-            self.dict_gc_flags.set(INSTANCE_DICT_EXPOSED_BIT | tracked);
+            self.dict_gc_flags
+                .set(flags | INSTANCE_DICT_EXPOSED_BIT | tracked);
         }
     }
 
@@ -310,20 +504,23 @@ impl InstanceAttrs {
     /// compare.
     #[inline(always)]
     fn note_inline_gc_value(&self, value: &Value) {
-        if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT && value_gc_may_be_tracked(value) {
-            self.dict_gc_flags
-                .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+        let flags = self.dict_gc_flags.get();
+        if (flags & INSTANCE_DICT_BITS) == INSTANCE_DICT_EXPOSED_BIT
+            && value_gc_may_be_tracked(value)
+        {
+            self.dict_gc_flags.set(flags | INSTANCE_DICT_TRACKED_BIT);
         }
     }
 
     /// Visit every value stored in C-style native slots, the typed native
-    /// state, and Python `__slots__` member cells (independent of `__dict__`).
+    /// state (when backed by a `BuiltinObject` `Value`), and Python `__slots__`
+    /// member cells (independent of `__dict__`).
     pub fn for_each_slot_value(&self, mut f: impl FnMut(&Value)) {
         if let Some(aux) = self.aux.as_deref() {
             for (_, v) in &aux.native_slots {
                 f(v);
             }
-            if let Some(v) = &aux.native_state {
+            if let NativeStatePayload::Builtin(v) = &aux.native_state {
                 f(v);
             }
             for (_, v) in &aux.member_slots {
@@ -412,7 +609,7 @@ impl InstanceAttrs {
         let name = name.as_ref();
         let aux = self
             .aux
-            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()));
+            .get_or_insert_with(|| take_spare_slot_storage().unwrap_or_default());
         if let Some((_, old)) = aux
             .native_slots
             .iter_mut()
@@ -455,66 +652,125 @@ impl InstanceAttrs {
             .unwrap_or_default()
     }
 
-    /// Read the typed native-state payload of a `#[native_state(T)]` class
-    /// instance (#4105). Physically separate from named slots, member cells
-    /// and `__dict__`, so no Python attribute name can reach it.
+    /// Read the typed native-state payload (`Inline` or `Builtin`) of a
+    /// `#[native_state(T)]` class instance (#4105, #4130).
+    #[inline]
+    pub fn native_state_payload(&self) -> Option<&NativeStatePayload> {
+        let payload = &self.aux.as_deref()?.native_state;
+        payload.is_some().then_some(payload)
+    }
+
+    /// True when this instance carries any typed native-state payload
+    /// (`Inline` or `Builtin`).
+    #[inline]
+    pub fn has_native_state(&self) -> bool {
+        self.aux
+            .as_deref()
+            .is_some_and(|aux| aux.native_state.is_some())
+    }
+
+    /// Read the inline untraced native-state `Rc<RefCell<dyn Any>>`, if present.
+    #[inline]
+    pub fn native_state_inline(&self) -> Option<&Rc<RefCell<dyn std::any::Any>>> {
+        self.aux.as_deref()?.native_state.as_inline()
+    }
+
+    /// Read the `BuiltinObject`-backed typed native-state `Value`, if present
+    /// (`set_native_state_traced` / `set_native_state_with_ops`).
     #[inline]
     pub fn native_state(&self) -> Option<&Value> {
-        self.aux.as_deref()?.native_state.as_ref()
+        self.aux.as_deref()?.native_state.as_builtin()
     }
 
-    /// Mutable access to the typed native-state payload.
+    /// Mutable access to the `BuiltinObject`-backed typed native-state `Value`.
     #[inline]
     pub fn native_state_mut(&mut self) -> Option<&mut Value> {
-        self.aux.as_deref_mut()?.native_state.as_mut()
+        self.aux.as_deref_mut()?.native_state.as_builtin_mut()
     }
 
-    /// Store or replace the typed native-state payload, returning the
-    /// previous one. Callers holding a `RefCell<PyInstance>` borrow should
-    /// drop the returned value only after releasing that borrow.
+    /// Store or replace the typed native-state payload (`Inline`, `Builtin`, or
+    /// `None`), returning the previous payload. Callers holding a
+    /// `RefCell<PyInstance>` borrow should drop the returned payload only after
+    /// releasing that borrow.
+    #[inline]
+    pub fn set_native_state_payload(&mut self, payload: NativeStatePayload) -> NativeStatePayload {
+        if payload.is_none() {
+            return self.take_native_state_payload();
+        }
+        let aux = self
+            .aux
+            .get_or_insert_with(take_spare_native_state_aux_or_default);
+        std::mem::replace(&mut aux.native_state, payload)
+    }
+
+    /// Store or replace an inline untraced native-state payload, returning the
+    /// previous payload.
+    #[inline]
+    pub fn set_native_state_inline(
+        &mut self,
+        rc: Rc<RefCell<dyn std::any::Any>>,
+    ) -> NativeStatePayload {
+        self.set_native_state_payload(NativeStatePayload::Inline(rc))
+    }
+
+    /// Store or replace a `BuiltinObject`-backed native-state payload,
+    /// returning any previous `Builtin` value.
     #[inline]
     pub fn set_native_state(&mut self, value: Value) -> Option<Value> {
-        self.aux
-            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()))
-            .native_state
-            .replace(value)
+        self.set_native_state_payload(NativeStatePayload::Builtin(value))
+            .into_builtin()
     }
 
-    /// Remove the typed native-state payload, if present.
+    /// Remove the typed native-state payload (`Inline` or `Builtin`), if present.
     #[inline]
-    pub fn take_native_state(&mut self) -> Option<Value> {
-        let removed = self.aux.as_mut()?.native_state.take();
+    pub fn take_native_state_payload(&mut self) -> NativeStatePayload {
+        let Some(aux) = self.aux.as_mut() else {
+            return NativeStatePayload::None;
+        };
+        let removed = aux.native_state.take();
         if removed.is_some() {
             self.drop_empty_aux();
         }
         removed
+    }
+
+    /// Remove the `BuiltinObject`-backed typed native-state payload, if present.
+    #[inline]
+    pub fn take_native_state(&mut self) -> Option<Value> {
+        self.take_native_state_payload().into_builtin()
     }
 
     /// Read the opaque built-in subclass backing value (physically separate
     /// from Python-visible `__dict__` / `vars()` / `dir()`, issue #2968).
     #[inline]
     pub fn builtin_data(&self) -> Option<&Value> {
-        self.aux.as_ref()?.builtin_data.as_ref()
+        let value = &self.aux.as_ref()?.builtin_data;
+        (!value.is_unset()).then_some(value)
     }
 
     /// Store or replace the opaque built-in subclass backing value without
     /// touching the Python-visible attribute mapping (#2968).
     #[inline]
     pub fn set_builtin_data(&mut self, value: Value) -> Option<Value> {
-        self.aux
-            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()))
-            .builtin_data
-            .replace(value)
+        debug_assert!(!value.is_unset());
+        let slot = &mut self
+            .aux
+            .get_or_insert_with(take_spare_native_state_aux_or_default)
+            .builtin_data;
+        let prev = std::mem::replace(slot, value);
+        (!prev.is_unset()).then_some(prev)
     }
 
     /// Remove the opaque built-in subclass backing value, if present.
     #[inline]
     pub fn remove_builtin_data(&mut self) -> Option<Value> {
-        let removed = self.aux.as_mut()?.builtin_data.take();
-        if removed.is_some() {
-            self.drop_empty_aux();
+        let slot = &mut self.aux.as_mut()?.builtin_data;
+        if slot.is_unset() {
+            return None;
         }
-        removed
+        let removed = std::mem::replace(slot, Value::unset());
+        self.drop_empty_aux();
+        Some(removed)
     }
 
     /// Read one Python member-descriptor cell by its physical identity.
@@ -532,7 +788,7 @@ impl InstanceAttrs {
     pub fn insert_member_slot(&mut self, id: MemberSlotId, value: Value) -> Option<Value> {
         let aux = self
             .aux
-            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()));
+            .get_or_insert_with(take_spare_native_state_aux_or_default);
         if let Some((_, old)) = aux
             .member_slots
             .iter_mut()
@@ -618,19 +874,20 @@ impl InstanceAttrs {
             index.insert(Rc::clone(k), i);
         }
         self.aux
-            .get_or_insert_with(|| Box::new(InstanceAttrsAux::default()))
-            .index = Some(index);
+            .get_or_insert_with(take_spare_native_state_aux_or_default)
+            .index = Some(Box::new(index));
     }
 
     /// Whether `__del__` already ran (or is queued) for this instance (PEP 442).
     #[inline]
     pub fn is_finalized(&self) -> bool {
-        self.aux.as_ref().is_some_and(|aux| aux.finalized)
+        (self.dict_gc_flags.get() & INSTANCE_FINALIZED_BIT) != 0
     }
 
     /// Record that `__del__` must not run (again) for this instance.
+    #[inline]
     pub fn mark_finalized(&mut self) {
-        self.aux.get_or_insert_with(Default::default).finalized = true;
+        *self.dict_gc_flags.get_mut() |= INSTANCE_FINALIZED_BIT;
     }
 
     /// Release the uncommon allocation after its final index/slot is removed.
@@ -641,8 +898,7 @@ impl InstanceAttrs {
                 && aux.native_slots.is_empty()
                 && aux.native_state.is_none()
                 && aux.member_slots.is_empty()
-                && aux.builtin_data.is_none()
-                && !aux.finalized
+                && aux.builtin_data.is_unset()
         }) {
             self.aux = None;
         }
@@ -776,6 +1032,9 @@ impl InstanceAttrs {
     fn append_new_inline_keyed(&mut self, key: Rc<str>, value: Value) {
         self.note_inline_gc_value(&value);
         let slot = self.entries.len();
+        if slot == 0 && self.entries.capacity() == 0 {
+            self.alloc_first_inline_entries(4);
+        }
         if let Some(index) = self.aux.as_mut().and_then(|aux| aux.index.as_mut()) {
             index.insert(Rc::clone(&key), slot);
         }
@@ -790,8 +1049,9 @@ impl InstanceAttrs {
     }
 
     /// Inline fast path for the first attribute store on an empty inline
-    /// `InstanceAttrs`: reserves `max(4, reserve_cap)` once and appends the
-    /// pre-interned key with zero lookup or TLS interning (#3924, #4021).
+    /// `InstanceAttrs`: reserves `max(4, reserve_cap)` once (reusing a parked
+    /// `SPARE_INLINE_ENTRIES` buffer when available) and appends the
+    /// pre-interned key with zero lookup or TLS interning (#3924, #4021, #4130).
     ///
     /// Callers must ensure `!self.is_dict_backed()` and `self.inline_len() == 0`.
     #[inline(always)]
@@ -802,9 +1062,24 @@ impl InstanceAttrs {
         self.note_inline_gc_value(&value);
         let cap = reserve_cap.max(4);
         if self.entries.capacity() < cap {
-            self.entries.reserve(cap);
+            self.alloc_first_inline_entries(cap);
         }
         self.entries.push((Rc::clone(key), value));
+    }
+
+    #[inline(never)]
+    fn alloc_first_inline_entries(&mut self, cap: usize) {
+        if self.entries.capacity() == 0
+            && cap <= SPARE_INLINE_ENTRIES_MAX_CAP
+            && let Some(mut recycled) = take_spare_inline_entries()
+        {
+            if recycled.capacity() < cap {
+                recycled.reserve(cap);
+            }
+            self.entries = recycled;
+            return;
+        }
+        self.entries.reserve(cap);
     }
 
     /// Inline fast path for appending a pre-interned key at the predicted
@@ -883,11 +1158,11 @@ impl InstanceAttrs {
             && let Some((k, slot)) = self.entries.get_mut(usize::from(hint.get()))
             && k.as_ref() == name
         {
-            if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT
+            let flags = self.dict_gc_flags.get();
+            if (flags & INSTANCE_DICT_BITS) == INSTANCE_DICT_EXPOSED_BIT
                 && value_gc_may_be_tracked(&value)
             {
-                self.dict_gc_flags
-                    .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+                self.dict_gc_flags.set(flags | INSTANCE_DICT_TRACKED_BIT);
             }
             return Some(std::mem::replace(slot, value));
         }
@@ -946,11 +1221,11 @@ impl InstanceAttrs {
             if hint_idx < len {
                 let (k, slot) = &mut self.entries[hint_idx];
                 if Rc::ptr_eq(k, key) || (!key_interned && k.as_ref() == key.as_ref()) {
-                    if self.dict_gc_flags.get() == INSTANCE_DICT_EXPOSED_BIT
+                    let flags = self.dict_gc_flags.get();
+                    if (flags & INSTANCE_DICT_BITS) == INSTANCE_DICT_EXPOSED_BIT
                         && value_gc_may_be_tracked(&value)
                     {
-                        self.dict_gc_flags
-                            .set(INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED_BIT);
+                        self.dict_gc_flags.set(flags | INSTANCE_DICT_TRACKED_BIT);
                     }
                     return Some(std::mem::replace(slot, value));
                 }
@@ -1071,10 +1346,15 @@ impl InstanceAttrs {
                     std::mem::take(&mut aux.native_slots),
                     aux.native_state.take(),
                     std::mem::take(&mut aux.member_slots),
-                    aux.builtin_data.take(),
+                    std::mem::replace(&mut aux.builtin_data, Value::unset()),
                 )
             } else {
-                (Vec::new(), None, smallvec::SmallVec::new(), None)
+                (
+                    Vec::new(),
+                    NativeStatePayload::None,
+                    smallvec::SmallVec::new(),
+                    Value::unset(),
+                )
             };
         self.drop_empty_aux();
         (

@@ -20,6 +20,14 @@
 crate::gil_local! {
     static LIVE_FINALIZABLE: Cell<usize> = const { Cell::new(0) };
     static PENDING_FINALIZERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// 2-entry cache for [`is_exact_memory_stream_without_finalizer`]
+    /// (`_io.BytesIO` and `_io.StringIO`), keyed by
+    /// `(class_ptr, mutation_version, class_epoch)`. Kept separate from
+    /// `PyClass::del_slot_cache` so `resolve_del_slot` still observes
+    /// `IOBase.__del__` when a user defines `class Sub(io.BytesIO)` and needs
+    /// `arm_finalizers_for_inherited_del` to arm finalizers (#4130).
+    static MEMORY_STREAM_NO_FINALIZER_CACHE: Cell<[(usize, u64, u64, bool); 2]> =
+        const { Cell::new([(0, u64::MAX, u64::MAX, false); 2]) };
 }
 
 // Thread-local justification:
@@ -119,6 +127,89 @@ pub fn take_pending_finalizers() -> Vec<Value> {
     PENDING_FINALIZERS.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
+/// Whether `class` is exact `_io.BytesIO` or `_io.StringIO` whose effective
+/// `__del__` is solely the unmodified built-in `io.IOBase.__del__` (which is a
+/// no-op on dealloc for exact memory streams, matching CPython's `tp_dealloc`,
+/// while explicit `stream.__del__()` and subclasses still run `IOBase.__del__`,
+/// #4130).
+#[inline]
+pub fn is_exact_memory_stream_without_finalizer(class: &Rc<RefCell<PyClass>>) -> bool {
+    let Ok(borrowed) = class.try_borrow() else {
+        return false;
+    };
+    is_exact_memory_stream_without_finalizer_borrowed(class, &borrowed)
+}
+
+#[inline]
+fn is_exact_memory_stream_without_finalizer_borrowed(
+    class: &Rc<RefCell<PyClass>>,
+    borrowed: &PyClass,
+) -> bool {
+    let Some(error_name) = borrowed.error_name else {
+        return false;
+    };
+    let slot = match error_name {
+        "_io.BytesIO" => 0,
+        "_io.StringIO" => 1,
+        _ => return false,
+    };
+    let ptr = Rc::as_ptr(class) as usize;
+    let version = borrowed.mutation_version.get();
+    if let Some(tls) = crate::gil_tls::peek_active_tls() {
+        let epoch = tls.class_mutation_epoch.get();
+        if let Ok(entries) = MEMORY_STREAM_NO_FINALIZER_CACHE.try_with(Cell::get) {
+            let (c_ptr, c_ver, c_epoch, skip) = entries[slot];
+            if c_ptr == ptr && c_ver == version && c_epoch == epoch && version != u64::MAX {
+                return skip;
+            }
+        }
+    }
+    is_exact_memory_stream_without_finalizer_slow(borrowed, slot, ptr, version)
+}
+
+#[cold]
+#[inline(never)]
+fn is_exact_memory_stream_without_finalizer_slow(
+    borrowed: &PyClass,
+    slot: usize,
+    ptr: usize,
+    version: u64,
+) -> bool {
+    let skip = if borrowed.attrs.contains_key("__del__") || !borrowed.extra_bases.is_empty() {
+        false
+    } else {
+        let mut cur = borrowed.base.clone();
+        let mut ok = true;
+        while let Some(base_rc) = cur {
+            let Ok(base) = base_rc.try_borrow() else {
+                ok = false;
+                break;
+            };
+            if !base.extra_bases.is_empty() {
+                ok = false;
+                break;
+            }
+            if let Some(del_val) = base.attrs.get("__del__") {
+                ok = matches!(
+                    del_val.kind(),
+                    ValueKind::BuiltinFunction("io.IOBase.__del__")
+                );
+                break;
+            }
+            cur = base.base.clone();
+        }
+        ok
+    };
+    if let Some((version, epoch)) = crate::class_cache_stamp(version) {
+        let _ = MEMORY_STREAM_NO_FINALIZER_CACHE.try_with(|cache| {
+            let mut entries = cache.get();
+            entries[slot] = (ptr, version, epoch, skip);
+            cache.set(entries);
+        });
+    }
+    skip
+}
+
 /// Whether `class` or one of its bases defines `__del__`, memoized in
 /// `PyClass::del_slot_cache`. A class that is mutably borrowed right now is
 /// reported as having none: the instance is then freed without finalization
@@ -131,6 +222,9 @@ fn class_has_finalizer(class: &Rc<RefCell<PyClass>>) -> bool {
     let Ok(borrowed) = class.try_borrow() else {
         return false;
     };
+    if is_exact_memory_stream_without_finalizer_borrowed(class, &borrowed) {
+        return false;
+    }
     let version = borrowed.mutation_version.get();
     if let Some((cached_version, cached_epoch, has_del)) = borrowed.del_slot_cache.get()
         && cached_version != u64::MAX
