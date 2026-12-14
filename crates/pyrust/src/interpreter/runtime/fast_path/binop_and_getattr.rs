@@ -281,7 +281,7 @@ impl Interpreter {
                     return Ok(None);
                 }
                 let bytes_res = if let ValueKind::Bytes(rc) = left.kind() {
-                    Some(self.bytes_printf_format(rc, right.clone(), false)?)
+                    Some(self.bytes_printf_format(rc, right, false)?)
                 } else {
                     None
                 };

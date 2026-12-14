@@ -164,10 +164,10 @@ impl Interpreter {
                 // bytearray (result type follows the left operand); bytes and
                 // bytes subclasses return plain bytes.
                 if let ValueKind::Bytes(rc) = left.kind() {
-                    return self.bytes_printf_format(rc, right, false);
+                    return self.bytes_printf_format(rc, &right, false);
                 }
                 if let Some(data) = pyrust_builtins::bytearray::as_bytearray_snapshot(&left) {
-                    return self.bytes_printf_format(&data, right, true);
+                    return self.bytes_printf_format(&data, &right, true);
                 }
                 // str / bytes subclasses (`PyInstance` with Str/Bytes backing):
                 // if the subclass does NOT override `__mod__` (and we aren't
@@ -192,7 +192,7 @@ impl Interpreter {
                     if let ValueKind::Bytes(rc) = backing.kind()
                         && owner_kind == Some(pyrust_core::CanonicalClassTag::Bytes)
                     {
-                        return self.bytes_printf_format(rc, right, false);
+                        return self.bytes_printf_format(rc, &right, false);
                     }
                 }
                 if let Some(r) =

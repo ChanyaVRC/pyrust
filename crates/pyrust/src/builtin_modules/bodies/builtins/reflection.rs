@@ -61,25 +61,11 @@ pyrust_module! {
     /// The 3-arg form runs class-creation hooks (`__set_name__`,
     /// `__init_subclass__`) which may execute arbitrary user code (#2129/#2130).
     fn r#type(args) -> Result<Value> {
-        // The 3-arg form `type(name, bases, ns, **kwds)` forwards keyword args
-        // to `__init_subclass__` (so a bad kwarg surfaces as
-        // `X.__init_subclass__() takes no keyword arguments`, matching CPython);
-        // the 1-arg form `type(obj)` takes none.  Split positional / keyword
-        // accordingly instead of rejecting all kwargs up front.
-        let positional: Vec<&ExpandedCallArg> =
-            args.iter().filter(|a| a.name.is_none()).collect();
-        if positional.len() == 3 {
-            return _interp.type_call_three_arg(args);
-        }
-        // The 1-arg form `type(obj)` accepts no keyword arguments.
-        reject_keyword_args_expanded(FN_NAME, args)?;
-        if positional.len() != 1 {
-            return Err(PyError::named(
-                "TypeError",
-                format!("{FN_NAME}() takes 1 or 3 arguments"),
-            ));
-        }
-        let obj = &positional[0].value;
+        // Fast 1-arg positional path (#4131): avoid heap-allocating a
+        // `Vec<&ExpandedCallArg>` on every `type(x)` call that reaches the
+        // expanded dispatcher (e.g. under `sys.setprofile`, `map(type, ...)`,
+        // or `type(*args)`).
+        //
         // For user-defined class instances return the actual Rc so that
         // `type(x) is type(x)` works via Rc::ptr_eq.
         //
@@ -91,7 +77,28 @@ pyrust_module! {
         // Remaining variants (functions, modules, ranges, generators, …)
         // still emit a `BuiltinFunction(name)` sentinel — they're not part
         // of the primitive-class migration.
-        Ok(value_class(obj))
+        if let [a0] = args
+            && a0.name.is_none()
+        {
+            return Ok(value_class(&a0.value));
+        }
+        // The 3-arg form `type(name, bases, ns, **kwds)` forwards keyword args
+        // to `__init_subclass__` (so a bad kwarg surfaces as
+        // `X.__init_subclass__() takes no keyword arguments`, matching CPython);
+        // the 1-arg form `type(obj)` takes none.
+        let pos_count = args.iter().filter(|a| a.name.is_none()).count();
+        if pos_count == 3 {
+            return _interp.type_call_three_arg(args);
+        }
+        if pos_count != 1 {
+            return Err(PyError::named(
+                "TypeError",
+                format!("{FN_NAME}() takes 1 or 3 arguments"),
+            ));
+        }
+        // The 1-arg form `type(obj)` accepts no keyword arguments.
+        reject_keyword_args_expanded(FN_NAME, args)?;
+        Ok(value_class(&args[0].value))
     }
 
     /// CPython: hasattr(obj, name) — true if `getattr(obj, name)` would succeed.
