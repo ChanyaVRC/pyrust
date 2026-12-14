@@ -792,7 +792,10 @@ impl Interpreter {
         let saved_env = if Rc::ptr_eq(&self.env, &gframe.function.env) {
             None
         } else {
-            Some(std::mem::replace(&mut self.env, Rc::clone(&gframe.function.env)))
+            Some(std::mem::replace(
+                &mut self.env,
+                Rc::clone(&gframe.function.env),
+            ))
         };
         let parked_iter_cache = if gframe.code.num_iters != 0 {
             debug_assert_eq!(gframe.iters.len(), gframe.code.num_iters as usize);

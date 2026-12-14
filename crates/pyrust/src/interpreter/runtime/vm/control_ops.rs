@@ -133,14 +133,7 @@ impl Interpreter {
             Some(IterState::PlainGenerator(cell)) => Rc::clone(cell),
             _ => unreachable!("exec_for_iter_plain_gen only called for IterState::PlainGenerator"),
         };
-        match self.vm_try_enter_gen_drive_impl(
-            state_rc,
-            None,
-            Value::unset(),
-            dst,
-            exit_pc,
-            st,
-        )? {
+        match self.vm_try_enter_gen_drive_impl(state_rc, None, Value::unset(), dst, exit_pc, st)? {
             GenDriveEnter::Entered => Ok(()),
             GenDriveEnter::Exhausted => {
                 *st.pc = exit_pc;
