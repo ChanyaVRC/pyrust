@@ -1234,7 +1234,9 @@ mod tests {
     fn loop_step_names_the_wired_stringio_next() {
         let mut interp = crate::interpreter::Interpreter::default();
         let io_mod = interp.load_module("io").expect("io module");
-        let cls_val = interp.get_attr(&io_mod, "StringIO").expect("StringIO class");
+        let cls_val = interp
+            .get_attr(&io_mod, "StringIO")
+            .expect("StringIO class");
         let ValueKind::PyClass(class) = cls_val.kind() else {
             panic!("io.StringIO must be a class");
         };

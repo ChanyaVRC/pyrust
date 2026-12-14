@@ -311,7 +311,8 @@ pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
         Some(res) => res,
         None => {
             let this = Value::py_instance(Rc::clone(inst));
-            let _ = set_native_state_with_ops(&this, &BYTESIO_STATE_OPS, BytesIoState::new_closed());
+            let _ =
+                set_native_state_with_ops(&this, &BYTESIO_STATE_OPS, BytesIoState::new_closed());
             Ok(())
         }
     }

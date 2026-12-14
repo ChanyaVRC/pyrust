@@ -111,12 +111,12 @@ fn try_step_count_fast(st: &mut CountState) -> Option<Value> {
         Float { out: Value, next: f64 },
     }
     let fast = match (st.cur.kind(), st.step.kind()) {
-        (ValueKind::Int(cur), ValueKind::Int(step)) => cur.checked_add(step).map(|next| {
-            FastNext::Int {
+        (ValueKind::Int(cur), ValueKind::Int(step)) => {
+            cur.checked_add(step).map(|next| FastNext::Int {
                 out: st.cur.clone(),
                 next,
-            }
-        }),
+            })
+        }
         (ValueKind::Float(cur), ValueKind::Float(step)) => Some(FastNext::Float {
             out: st.cur.clone(),
             next: cur + step,
@@ -469,9 +469,8 @@ pub(super) fn repeat_repr(
     fn_name: &str,
 ) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    let (object, remaining) = with_repeat_state(&inst, fn_name, |st| {
-        (st.object.clone(), st.remaining)
-    })?;
+    let (object, remaining) =
+        with_repeat_state(&inst, fn_name, |st| (st.object.clone(), st.remaining))?;
     let obj_repr = crate::interpreter::render_value_repr(interp, &object)?;
     match remaining {
         Some(n) => Ok(Value::string(format!("repeat({obj_repr}, {n})"))),
@@ -516,9 +515,8 @@ pub(super) fn repeat_reduce(args: &[ExpandedCallArg], fn_name: &str) -> Result<V
         ));
     }
     let class = Value::py_class(Rc::clone(&inst.borrow().class));
-    let (object, remaining) = with_repeat_state(&inst, fn_name, |st| {
-        (st.object.clone(), st.remaining)
-    })?;
+    let (object, remaining) =
+        with_repeat_state(&inst, fn_name, |st| (st.object.clone(), st.remaining))?;
     let ctor_args = match remaining {
         Some(n) => Value::tuple(vec![object, Value::int(n as i64)]),
         None => Value::tuple(vec![object]),
