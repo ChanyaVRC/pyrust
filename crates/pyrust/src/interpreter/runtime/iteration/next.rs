@@ -215,58 +215,54 @@ impl Interpreter {
             Fallback,
         }
 
-        let classified =
-            if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS == 0 {
-                let borrow = state_rc.borrow();
-                let map_iter = borrow.downcast_ref::<MapIter>().ok_or_else(|| {
-                    PyError::runtime("for_each_map_iter on non-MapIter state".to_string())
-                })?;
-                if map_iter.done {
-                    HoistedClassify::AlreadyDone
-                } else if let (Some(fast), [source]) = (map_iter.fast, map_iter.sources.as_slice())
+        let classified = if self.vm_hooks_flags
+            & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS
+            == 0
+        {
+            let borrow = state_rc.borrow();
+            let map_iter = borrow.downcast_ref::<MapIter>().ok_or_else(|| {
+                PyError::runtime("for_each_map_iter on non-MapIter state".to_string())
+            })?;
+            if map_iter.done {
+                HoistedClassify::AlreadyDone
+            } else if let (Some(fast), [source]) = (map_iter.fast, map_iter.sources.as_slice()) {
+                if let ValueKind::Generator(src_rc) = source.kind()
+                    && let Ok(src_borrow) = src_rc.try_borrow()
                 {
-                    if let ValueKind::Generator(src_rc) = source.kind()
-                        && let Ok(src_borrow) = src_rc.try_borrow()
-                    {
-                        if let Some(frame) = src_borrow.downcast_ref::<NativeIterFrame>() {
-                            if frame.is_unguarded_element_source() {
-                                if frame.exhausted {
-                                    HoistedClassify::MarkDone
-                                } else {
-                                    let inner = match &frame.source {
-                                        NativeIterSource::Indexed(seq) if seq.is_list() => {
-                                            HoistedMapInner::List {
-                                                src_rc: Rc::clone(src_rc),
-                                                list: seq.clone(),
-                                            }
-                                        }
-                                        NativeIterSource::Indexed(seq)
-                                            if seq.as_tuple().is_some() =>
-                                        {
-                                            HoistedMapInner::Tuple {
-                                                src_rc: Rc::clone(src_rc),
-                                                tuple: seq.clone(),
-                                            }
-                                        }
-                                        _ => HoistedMapInner::NativeFrame {
-                                            src_rc: Rc::clone(src_rc),
-                                        },
-                                    };
-                                    HoistedClassify::Hoisted(fast, inner)
-                                }
+                    if let Some(frame) = src_borrow.downcast_ref::<NativeIterFrame>() {
+                        if frame.is_unguarded_element_source() {
+                            if frame.exhausted {
+                                HoistedClassify::MarkDone
                             } else {
-                                HoistedClassify::Fallback
+                                let inner = match &frame.source {
+                                    NativeIterSource::Indexed(seq) if seq.is_list() => {
+                                        HoistedMapInner::List {
+                                            src_rc: Rc::clone(src_rc),
+                                            list: seq.clone(),
+                                        }
+                                    }
+                                    NativeIterSource::Indexed(seq) if seq.as_tuple().is_some() => {
+                                        HoistedMapInner::Tuple {
+                                            src_rc: Rc::clone(src_rc),
+                                            tuple: seq.clone(),
+                                        }
+                                    }
+                                    _ => HoistedMapInner::NativeFrame {
+                                        src_rc: Rc::clone(src_rc),
+                                    },
+                                };
+                                HoistedClassify::Hoisted(fast, inner)
                             }
-                        } else if src_borrow.is::<RangeIter>() {
-                            HoistedClassify::Hoisted(
-                                fast,
-                                HoistedMapInner::Range {
-                                    src_rc: Rc::clone(src_rc),
-                                },
-                            )
                         } else {
                             HoistedClassify::Fallback
                         }
+                    } else if src_borrow.is::<RangeIter>() {
+                        HoistedClassify::Hoisted(
+                            fast,
+                            HoistedMapInner::Range {
+                                src_rc: Rc::clone(src_rc),
+                            },
+                        )
                     } else {
                         HoistedClassify::Fallback
                     }
@@ -275,7 +271,10 @@ impl Interpreter {
                 }
             } else {
                 HoistedClassify::Fallback
-            };
+            }
+        } else {
+            HoistedClassify::Fallback
+        };
 
         let hoisted = match classified {
             HoistedClassify::AlreadyDone => return Ok(()),
