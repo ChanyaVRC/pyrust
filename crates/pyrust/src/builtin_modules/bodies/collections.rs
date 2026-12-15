@@ -604,6 +604,15 @@ pyrust_module! {
 
         fn __len__(args) -> Result<Value> {
             let inst = expect_self(args, FN_NAME)?;
+            if args.len() != 1 {
+                return Err(PyError::named(
+                    "TypeError",
+                    format!("expected 0 arguments, got {}", args.len() - 1),
+                ));
+            }
+            if let Some(len) = pyrust_builtins::deque_storage::try_instance_len(&inst.borrow()) {
+                return Ok(Value::int(len as i64));
+            }
             Ok(Value::int(deque_items_data(&inst)?.borrow().len() as i64))
         }
 

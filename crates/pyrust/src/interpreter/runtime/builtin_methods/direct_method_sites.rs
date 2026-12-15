@@ -67,10 +67,11 @@ enum DirectContainerRoute {
     Dict(pyrust_builtins::dict::MethodSpec),
     Set(pyrust_builtins::set::MethodSpec),
     Str(DirectStrMethod),
+    Len(DirectLenKind),
 }
 
-/// A non-dunder method on an exact built-in container receiver, resolved once
-/// for a `CallMethod` site.
+/// A method on an exact built-in container receiver, resolved once for a
+/// `CallMethod` site.
 ///
 /// The handle is valid only for a receiver of the same [`BuiltinContainerKind`]
 /// (checked by [`Self::receiver_matches`]); the method name is captured by
@@ -84,13 +85,29 @@ pub(crate) struct DirectContainerMethod {
 impl DirectContainerMethod {
     /// Resolve `method` on an exact built-in container `receiver`.
     ///
+    /// All six exact container types (`list`, `tuple`, `dict`, `set`, `str`,
+    /// `bytes`) resolve `"__len__"` onto [`DirectContainerRoute::Len`] (#4162).
     /// `list` / `dict` / `set` publish full typed method specs; `str` caches
     /// its hottest methods (`upper`, `lower`, `strip`, `split`, `rsplit`,
     /// `join`, `startswith`, `endswith`, `replace`, `find`, `format`,
-    /// #3634, #3829).  Returns `None` for other receivers/names (`tuple` /
-    /// `bytes`, colder `str` methods, dunder names, and unknown names).
+    /// #3634, #3829).  Returns `None` for other receivers/names (non-`__len__`
+    /// dunder names, colder `str` / `tuple` / `bytes` methods, unknown names).
     pub(crate) fn resolve(receiver: &Value, method: &str) -> Option<Self> {
         let kind = BuiltinContainerKind::classify(Some(receiver))?;
+        if method == "__len__" {
+            let len_kind = match kind {
+                BuiltinContainerKind::List => DirectLenKind::List,
+                BuiltinContainerKind::Tuple => DirectLenKind::Tuple,
+                BuiltinContainerKind::Dict => DirectLenKind::Dict,
+                BuiltinContainerKind::Set => DirectLenKind::Set,
+                BuiltinContainerKind::Str => DirectLenKind::Str,
+                BuiltinContainerKind::Bytes => DirectLenKind::Bytes,
+            };
+            return Some(Self {
+                kind,
+                route: DirectContainerRoute::Len(len_kind),
+            });
+        }
         if method.starts_with("__") {
             return None;
         }
@@ -127,6 +144,7 @@ impl DirectContainerMethod {
             DirectContainerRoute::Dict(spec) => spec.method().name(),
             DirectContainerRoute::Set(spec) => spec.method().name(),
             DirectContainerRoute::Str(method) => method.name(),
+            DirectContainerRoute::Len(_) => "__len__",
         }
     }
 }
@@ -142,20 +160,38 @@ enum DirectDequeOp {
     PopLeft,
 }
 
-impl DirectDequeOp {
-    #[inline(always)]
-    const fn method_name(self) -> &'static str {
-        match self {
-            Self::Append => "append",
-            Self::AppendLeft => "appendleft",
-            Self::Pop => "pop",
-            Self::PopLeft => "popleft",
-        }
-    }
+/// Register-window fast path for a cached native-class `MethodDescriptor`
+/// (`re.Match.{span, start, end, group}`, #4162).
+///
+/// Invoked straight from the caller's register slice with `&receiver` and
+/// `&args` when `VM_HOOK_FRAME_EVENTS == 0` and no argument register is unset.
+///
+/// Contract:
+/// - `Ok(Some(val))`: handled completely without Python callbacks.
+/// - `Ok(None)`: fall back to the generic `BuiltinDispatchFn` path with zero
+///   observable side effects.
+/// - `Err(err)`: canonical exception (e.g. `IndexError("no such group")`).
+pub(crate) type DirectNativeMethodFastFn =
+    fn(&mut Interpreter, &Value, &[Value]) -> Result<Option<Value>>;
+
+/// Process-wide table of register-window fast paths for native-class methods.
+/// Read only when a `DirectNativeMethod` or `DirectBoundNativeRoute` is
+/// resolved, keeping `interpreter/runtime/` decoupled from `builtin_modules/`.
+static DIRECT_NATIVE_METHOD_FAST_FNS: std::sync::RwLock<
+    Vec<(&'static str, DirectNativeMethodFastFn)>,
+> = std::sync::RwLock::new(Vec::new());
+
+/// Specialized fast-dispatch payload carried by [`DirectNativeMethod`].
+#[derive(Clone, Copy, Debug)]
+enum DirectNativeFast {
+    None,
+    Deque(DirectDequeOp),
+    Fn(DirectNativeMethodFastFn),
 }
 
 /// A native-class instance method (`collections.deque.append`,
-/// `Counter.most_common`, …) resolved once for a `CallMethod` site.
+/// `re.Match.span`, `Counter.most_common`, …) resolved once for a `CallMethod`
+/// site.
 ///
 /// Holds the registry dispatch entry that [`invoke_class_method`] would reach
 /// for the resolved unbound `BuiltinFunction`: a method descriptor with no
@@ -167,10 +203,30 @@ impl DirectDequeOp {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirectNativeMethod {
     dispatch: crate::builtin_registry::BuiltinDispatchFn,
-    deque_op: Option<DirectDequeOp>,
+    fast: DirectNativeFast,
 }
 
 impl DirectNativeMethod {
+    /// Register a register-window fast path for the native `MethodDescriptor`
+    /// registered under `registry_name` (idempotent: first install wins, #4162).
+    pub(crate) fn install_fast_method(registry_name: &'static str, fast: DirectNativeMethodFastFn) {
+        let Ok(mut table) = DIRECT_NATIVE_METHOD_FAST_FNS.write() else {
+            return;
+        };
+        if !table.iter().any(|(name, _)| *name == registry_name) {
+            table.push((registry_name, fast));
+        }
+    }
+
+    fn lookup_fast_method(registry_name: &str) -> Option<DirectNativeMethodFastFn> {
+        DIRECT_NATIVE_METHOD_FAST_FNS
+            .read()
+            .ok()?
+            .iter()
+            .find(|(name, _)| *name == registry_name)
+            .map(|(_, fast)| *fast)
+    }
+
     /// Resolve the unbound class attribute a `CallMethod` inline cache
     /// approved for a user/native-class instance.
     pub(crate) fn resolve(unbound: &Value) -> Option<Self> {
@@ -188,16 +244,18 @@ impl DirectNativeMethod {
         {
             return None;
         }
-        let deque_op = match name {
-            "collections.deque.append" => Some(DirectDequeOp::Append),
-            "collections.deque.appendleft" => Some(DirectDequeOp::AppendLeft),
-            "collections.deque.pop" => Some(DirectDequeOp::Pop),
-            "collections.deque.popleft" => Some(DirectDequeOp::PopLeft),
-            _ => None,
+        let fast = match name {
+            "collections.deque.append" => DirectNativeFast::Deque(DirectDequeOp::Append),
+            "collections.deque.appendleft" => DirectNativeFast::Deque(DirectDequeOp::AppendLeft),
+            "collections.deque.pop" => DirectNativeFast::Deque(DirectDequeOp::Pop),
+            "collections.deque.popleft" => DirectNativeFast::Deque(DirectDequeOp::PopLeft),
+            _ => Self::lookup_fast_method(name)
+                .map(DirectNativeFast::Fn)
+                .unwrap_or(DirectNativeFast::None),
         };
         Some(Self {
             dispatch: registration.dispatch,
-            deque_op,
+            fast,
         })
     }
 
@@ -319,6 +377,15 @@ fn resolve_bound_native_registration(
     Some(registration)
 }
 
+/// Validated dispatch payload returned by
+/// [`DirectBoundNativeRoute::validate_from_verified_state`].
+type ValidatedBoundNativeHit = (
+    &'static crate::builtin_registry::BuiltinReg,
+    Option<DirectNativeMethodFastFn>,
+    Value,
+    bool,
+);
+
 /// Receiver check of a [`DirectBoundNativeRoute`] at call time.
 enum NativeRouteGuard {
     /// Same class allocation and class stamp: the resolved decision holds.
@@ -358,6 +425,9 @@ pub(crate) struct DirectBoundNativeRoute {
     class_version: std::cell::Cell<u64>,
     epoch: std::cell::Cell<u64>,
     registration: Option<&'static crate::builtin_registry::BuiltinReg>,
+    /// Optional register-window fast path installed for `registration.name`
+    /// (e.g. `re.Match.{span, start, end, group}`, #4162).
+    fast_method: Option<DirectNativeMethodFastFn>,
     /// Whether this bound native method reads the caller's live VM line/PC
     /// (`logging.Logger.*` / `logging.LoggerAdapter.*`, mirroring
     /// `publish_frame_line_for_builtin`).
@@ -410,12 +480,15 @@ impl DirectBoundNativeRoute {
                     | "findCaller"
             ) && reg.name.starts_with("logging.")
         });
+        let fast_method =
+            registration.and_then(|reg| DirectNativeMethod::lookup_fast_method(reg.name));
         Some(Self {
             method: method.into(),
             class_ptr: Rc::downgrade(&class),
             class_version: std::cell::Cell::new(class_version),
             epoch: std::cell::Cell::new(epoch),
             registration,
+            fast_method,
             publishes_vm_line,
         })
     }
@@ -499,33 +572,41 @@ impl DirectBoundNativeRoute {
         unchanged
     }
 
-    /// Validate this cached native route directly from a matched
-    /// `BoundMethodState` cell under one `state.borrow()` (#4141).
+    /// Validate this cached native route directly from a `BuiltinState` cell
+    /// already proved to hold `BoundMethodState` under one `state.borrow()`
+    /// (#4141, #4162), without a `<dyn Any>::type_id()` virtual call.
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
     ///
     /// Returns:
-    /// - `Some(Some((registration, receiver, publishes_vm_line)))` — valid
-    ///   dispatching hit ready to invoke without re-reading the call cache.
+    /// - `Some(Some((registration, fast_method, receiver, publishes_vm_line)))` —
+    ///   valid dispatching hit ready to invoke without re-reading the call cache.
     /// - `Some(None)` — valid declined route (Python override or primitive
     ///   backing method); caller invokes generically without re-probing.
     /// - `None` — receiver class or class lookup changed; site must re-resolve.
     #[inline(always)]
-    pub(crate) fn validate_from_state(
+    pub(crate) unsafe fn validate_from_verified_state(
         &self,
         state: &std::cell::RefCell<Box<dyn std::any::Any>>,
-    ) -> Option<Option<(&'static crate::builtin_registry::BuiltinReg, Value, bool)>> {
-        let borrow = state.borrow();
-        let bound = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()?;
-        let receiver = &bound.receiver;
-        let guard = match self.guard(receiver) {
-            NativeRouteGuard::Stale if self.refresh(receiver) => self.guard(receiver),
-            guard => guard,
-        };
-        match guard {
-            NativeRouteGuard::Valid(receiver) => Some(
-                self.registration
-                    .map(|reg| (reg, receiver, self.publishes_vm_line)),
-            ),
-            NativeRouteGuard::OtherClass | NativeRouteGuard::Stale => None,
+    ) -> Option<Option<ValidatedBoundNativeHit>> {
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                let receiver = &bound.receiver;
+                let guard = match self.guard(receiver) {
+                    NativeRouteGuard::Stale if self.refresh(receiver) => self.guard(receiver),
+                    guard => guard,
+                };
+                match guard {
+                    NativeRouteGuard::Valid(receiver) => Some(
+                        self.registration
+                            .map(|reg| (reg, self.fast_method, receiver, self.publishes_vm_line)),
+                    ),
+                    NativeRouteGuard::OtherClass | NativeRouteGuard::Stale => None,
+                }
+            })
         }
     }
 }
@@ -582,11 +663,49 @@ impl DirectLenKind {
     }
 }
 
+/// Pre-resolved compact opaque dispatch handle for a bound built-in method
+/// called at an `Insn::Call` site (`ap = out.append; ap(x)`,
+/// `f = xs.__len__; f()`, `da = dq.append; da(x)`, issue #3678;
+/// `m = sio.readline; m()`, issue #4024).
+///
+/// Flattened into a single `Copy` enum (`<= 8 B`, #4162) so hot bound-method
+/// dispatch executes one flat jump-table switch without nested route/kind/spec
+/// branches. Explicit descriptor bindings (`target_descriptor.is_some()`),
+/// dunder methods of `PyInstance` receivers, and non-`PyInstance` receivers
+/// without a typed route decline to resolve and stay on the generic path.
 #[derive(Clone, Copy, Debug)]
-enum DirectBoundMethodRoute {
-    Container(DirectContainerMethod),
-    Len(DirectLenKind),
-    Deque(DirectDequeOp),
+pub(crate) enum DirectBoundMethod {
+    // Hot container & deque mutators / lookups
+    ListAppend,
+    DictGet,
+    SetAdd,
+    DequeAppend,
+    DequeAppendLeft,
+    ListPop,
+    DequePop,
+    DequePopLeft,
+    // Direct 0-arg `__len__`
+    LenList,
+    LenTuple,
+    LenDict,
+    LenSet,
+    LenStr,
+    LenBytes,
+    LenRange,
+    LenDeque,
+    // Hot exact-`str` methods
+    StrUpper,
+    StrLower,
+    StrStrip,
+    StrSplit,
+    StrRSplit,
+    StrJoin,
+    StrStartsWith,
+    StrEndsWith,
+    StrReplace,
+    StrFind,
+    // Colder container methods that keep their typed `DirectContainerMethod`
+    ColdContainer(DirectContainerMethod),
     /// Bound method of a native-class (or other `PyInstance`) receiver
     /// (#4024).  The guarded [`DirectBoundNativeRoute`] lives beside this
     /// marker in the call-site cache entry, and the probe hands it out as its
@@ -597,18 +716,123 @@ enum DirectBoundMethodRoute {
     GenSend,
 }
 
-/// Pre-resolved compact opaque dispatch handle for a bound built-in method
-/// called at an `Insn::Call` site (`ap = out.append; ap(x)`,
-/// `f = xs.__len__; f()`, `da = dq.append; da(x)`, issue #3678;
-/// `m = sio.readline; m()`, issue #4024).
-///
-/// Explicit descriptor bindings (`target_descriptor.is_some()`), dunder
-/// methods of `PyInstance` receivers, and non-`PyInstance` receivers without
-/// a typed route decline to resolve and stay on the generic path.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DirectBoundMethod(DirectBoundMethodRoute);
-
 impl DirectBoundMethod {
+    #[inline]
+    const fn from_container(c: DirectContainerMethod) -> Self {
+        match c.route {
+            DirectContainerRoute::List(spec) => match spec.method() {
+                pyrust_builtins::list::Method::Append => Self::ListAppend,
+                pyrust_builtins::list::Method::Pop => Self::ListPop,
+                _ => Self::ColdContainer(c),
+            },
+            DirectContainerRoute::Dict(spec) => match spec.method() {
+                pyrust_builtins::dict::Method::Get => Self::DictGet,
+                _ => Self::ColdContainer(c),
+            },
+            DirectContainerRoute::Set(spec) => match spec.method() {
+                pyrust_builtins::set::Method::Add => Self::SetAdd,
+                _ => Self::ColdContainer(c),
+            },
+            DirectContainerRoute::Str(method) => match method {
+                DirectStrMethod::Upper => Self::StrUpper,
+                DirectStrMethod::Lower => Self::StrLower,
+                DirectStrMethod::Strip => Self::StrStrip,
+                DirectStrMethod::Split => Self::StrSplit,
+                DirectStrMethod::RSplit => Self::StrRSplit,
+                DirectStrMethod::Join => Self::StrJoin,
+                DirectStrMethod::StartsWith => Self::StrStartsWith,
+                DirectStrMethod::EndsWith => Self::StrEndsWith,
+                DirectStrMethod::Replace => Self::StrReplace,
+                DirectStrMethod::Find => Self::StrFind,
+                DirectStrMethod::Format => Self::ColdContainer(c),
+            },
+            DirectContainerRoute::Len(kind) => Self::from_len_kind(kind),
+        }
+    }
+
+    #[inline]
+    const fn from_len_kind(kind: DirectLenKind) -> Self {
+        match kind {
+            DirectLenKind::List => Self::LenList,
+            DirectLenKind::Tuple => Self::LenTuple,
+            DirectLenKind::Dict => Self::LenDict,
+            DirectLenKind::Set => Self::LenSet,
+            DirectLenKind::Str => Self::LenStr,
+            DirectLenKind::Bytes => Self::LenBytes,
+            DirectLenKind::Range => Self::LenRange,
+            DirectLenKind::Deque => Self::LenDeque,
+        }
+    }
+
+    /// Reconstruct the [`DirectContainerMethod`] for any flattened container
+    /// variant on the cold fallback path (`call_direct_bound_method_slow`),
+    /// preserving exact `TypeError` arity diagnostics without growing
+    /// `DirectBoundMethod` beyond 8 bytes.
+    #[cold]
+    fn to_container(self) -> Option<DirectContainerMethod> {
+        let (kind, route) = match self {
+            Self::ListAppend => (
+                BuiltinContainerKind::List,
+                DirectContainerRoute::List(pyrust_builtins::list::method_spec("append")?),
+            ),
+            Self::ListPop => (
+                BuiltinContainerKind::List,
+                DirectContainerRoute::List(pyrust_builtins::list::method_spec("pop")?),
+            ),
+            Self::DictGet => (
+                BuiltinContainerKind::Dict,
+                DirectContainerRoute::Dict(pyrust_builtins::dict::method_spec("get")?),
+            ),
+            Self::SetAdd => (
+                BuiltinContainerKind::Set,
+                DirectContainerRoute::Set(pyrust_builtins::set::method_spec("add")?),
+            ),
+            Self::StrUpper => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Upper),
+            ),
+            Self::StrLower => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Lower),
+            ),
+            Self::StrStrip => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Strip),
+            ),
+            Self::StrSplit => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Split),
+            ),
+            Self::StrRSplit => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::RSplit),
+            ),
+            Self::StrJoin => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Join),
+            ),
+            Self::StrStartsWith => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::StartsWith),
+            ),
+            Self::StrEndsWith => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::EndsWith),
+            ),
+            Self::StrReplace => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Replace),
+            ),
+            Self::StrFind => (
+                BuiltinContainerKind::Str,
+                DirectContainerRoute::Str(DirectStrMethod::Find),
+            ),
+            Self::ColdContainer(c) => return Some(c),
+            _ => return None,
+        };
+        Some(DirectContainerMethod { kind, route })
+    }
+
     /// Whether `value` is a bound built-in method object (`BoundMethodOps`).
     #[inline]
     pub(crate) fn is_bound_builtin_method(value: &Value) -> bool {
@@ -618,7 +842,7 @@ impl DirectBoundMethod {
     /// Whether this handle represents a bound plain-generator `.send` method (#4141).
     #[inline(always)]
     pub(crate) const fn is_gen_send(self) -> bool {
-        matches!(self.0, DirectBoundMethodRoute::GenSend)
+        matches!(self, Self::GenSend)
     }
 
     /// Extract the plain `GeneratorCell` from a bound `.send` method's
@@ -653,29 +877,29 @@ impl DirectBoundMethod {
                     return None;
                 }
                 if method == "send" && crate::interpreter::is_plain_generator_value(receiver) {
-                    return Some((Self(DirectBoundMethodRoute::GenSend), None));
+                    return Some((Self::GenSend, None));
                 }
                 if method == "__len__" {
                     return DirectLenKind::classify(receiver)
-                        .map(|k| (Self(DirectBoundMethodRoute::Len(k)), None));
+                        .map(|k| (Self::from_len_kind(k), None));
                 }
                 if let Some(container) = DirectContainerMethod::resolve(receiver, method) {
-                    return Some((Self(DirectBoundMethodRoute::Container(container)), None));
+                    return Some((Self::from_container(container), None));
                 }
                 if crate::interpreter::is_exact_deque_value(receiver) {
-                    let op = match method {
-                        "append" => Some(DirectDequeOp::Append),
-                        "appendleft" => Some(DirectDequeOp::AppendLeft),
-                        "pop" => Some(DirectDequeOp::Pop),
-                        "popleft" => Some(DirectDequeOp::PopLeft),
+                    let handle = match method {
+                        "append" => Some(Self::DequeAppend),
+                        "appendleft" => Some(Self::DequeAppendLeft),
+                        "pop" => Some(Self::DequePop),
+                        "popleft" => Some(Self::DequePopLeft),
                         _ => None,
                     };
-                    if let Some(op) = op {
-                        return Some((Self(DirectBoundMethodRoute::Deque(op)), None));
+                    if let Some(handle) = handle {
+                        return Some((handle, None));
                     }
                 }
                 DirectBoundNativeRoute::resolve(method, receiver)
-                    .map(|route| (Self(DirectBoundMethodRoute::Native), Some(Rc::new(route))))
+                    .map(|route| (Self::Native, Some(Rc::new(route))))
             },
         )
         .flatten()
@@ -686,6 +910,18 @@ impl DirectBoundMethod {
     /// and receiver kind as this cached handle.  A `Native` handle matches
     /// through its cached `native` route: same method name and the receiver
     /// is an instance of the route's class.
+    #[inline]
+    pub(crate) fn matches_bound_method_value(
+        self,
+        function: &Value,
+        native: Option<&DirectBoundNativeRoute>,
+    ) -> bool {
+        let ValueKind::BuiltinObject { ops, state } = function.kind() else {
+            return false;
+        };
+        self.matches_bound_method_ops_state(ops, state, native)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn matches_bound_method(
@@ -693,47 +929,95 @@ impl DirectBoundMethod {
         function: &Value,
         native: Option<&DirectBoundNativeRoute>,
     ) -> bool {
-        let ValueKind::BuiltinObject { state, .. } = function.kind() else {
-            return false;
-        };
-        self.matches_bound_method_state(state, native)
+        self.matches_bound_method_value(function, native)
     }
 
-    /// Direct `BuiltinState` form of [`Self::matches_bound_method`], skipping
-    /// redundant `Value::kind()` decoding and `BoundMethodOps` `TypeId` checks
-    /// when the caller already matched `ValueKind::BuiltinObject` (#4141).
+    /// Zero-`TypeId` `BuiltinObject` form of [`Self::matches_bound_method_value`]
+    /// using verified `BoundMethodOps` pointer identity (#4162).
     #[inline]
-    pub(crate) fn matches_bound_method_state(
+    pub(crate) fn matches_bound_method_ops_state(
         self,
+        ops: &dyn pyrust_core::BuiltinTypeOps,
         state: &std::cell::RefCell<Box<dyn std::any::Any>>,
         native: Option<&DirectBoundNativeRoute>,
     ) -> bool {
-        let borrow = state.borrow();
-        let Some(bound) = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()
-        else {
-            return false;
-        };
-        if bound.target_descriptor.is_some() {
+        if !pyrust_builtins::bound_method::is_bound_method_ops(ops) {
             return false;
         }
-        let method = bound.name.as_str();
-        let receiver = &bound.receiver;
-        match self.0 {
-            DirectBoundMethodRoute::Container(handle) => {
-                method == handle.method_name() && handle.receiver_matches(Some(receiver))
-            }
-            DirectBoundMethodRoute::Len(kind) => {
-                method == "__len__" && DirectLenKind::classify(receiver) == Some(kind)
-            }
-            DirectBoundMethodRoute::Deque(op) => {
-                method == op.method_name() && crate::interpreter::is_exact_deque_value(receiver)
-            }
-            DirectBoundMethodRoute::Native => {
-                native.is_some_and(|route| *route.method == *method && route.is_class_of(receiver))
-            }
-            DirectBoundMethodRoute::GenSend => {
-                method == "send" && crate::interpreter::is_plain_generator_value(receiver)
-            }
+        // SAFETY: `is_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                if bound.target_descriptor.is_some() {
+                    return false;
+                }
+                let method = bound.name.as_str();
+                let receiver = &bound.receiver;
+                match self {
+                    Self::ListAppend => {
+                        method == "append" && matches!(receiver.kind(), ValueKind::List(_))
+                    }
+                    Self::ListPop => {
+                        method == "pop" && matches!(receiver.kind(), ValueKind::List(_))
+                    }
+                    Self::DictGet => {
+                        method == "get" && matches!(receiver.kind(), ValueKind::Dict(_))
+                    }
+                    Self::SetAdd => method == "add" && matches!(receiver.kind(), ValueKind::Set(_)),
+                    Self::DequeAppend => {
+                        method == "append" && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                    Self::DequeAppendLeft => {
+                        method == "appendleft" && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                    Self::DequePop => {
+                        method == "pop" && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                    Self::DequePopLeft => {
+                        method == "popleft" && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                    Self::LenList => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::List(_))
+                    }
+                    Self::LenTuple => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::Tuple(_))
+                    }
+                    Self::LenDict => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::Dict(_))
+                    }
+                    Self::LenSet => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::Set(_))
+                    }
+                    Self::LenStr => method == "__len__" && receiver.is_str(),
+                    Self::LenBytes => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::Bytes(_))
+                    }
+                    Self::LenRange => {
+                        method == "__len__" && matches!(receiver.kind(), ValueKind::Range { .. })
+                    }
+                    Self::LenDeque => {
+                        method == "__len__" && crate::interpreter::is_exact_deque_value(receiver)
+                    }
+                    Self::StrUpper => method == "upper" && receiver.is_str(),
+                    Self::StrLower => method == "lower" && receiver.is_str(),
+                    Self::StrStrip => method == "strip" && receiver.is_str(),
+                    Self::StrSplit => method == "split" && receiver.is_str(),
+                    Self::StrRSplit => method == "rsplit" && receiver.is_str(),
+                    Self::StrJoin => method == "join" && receiver.is_str(),
+                    Self::StrStartsWith => method == "startswith" && receiver.is_str(),
+                    Self::StrEndsWith => method == "endswith" && receiver.is_str(),
+                    Self::StrReplace => method == "replace" && receiver.is_str(),
+                    Self::StrFind => method == "find" && receiver.is_str(),
+                    Self::ColdContainer(handle) => {
+                        method == handle.method_name() && handle.receiver_matches(Some(receiver))
+                    }
+                    Self::Native => native.is_some_and(|route| {
+                        *route.method == *method && route.is_class_of(receiver)
+                    }),
+                    Self::GenSend => {
+                        method == "send" && crate::interpreter::is_plain_generator_value(receiver)
+                    }
+                }
+            })
         }
     }
 }
@@ -1051,20 +1335,24 @@ impl Interpreter {
                 self.format_str_template(template, &pos, &[])
             }
             DirectContainerRoute::Str(method) => self.call_str_method(method.name(), receiver, pos),
+            DirectContainerRoute::Len(_) => {
+                self.dispatch_builtin_protocol_dunder("__len__", receiver, pos.into_vec())
+            }
         }
     }
 
     /// Allocation-free zero-argument form of [`Self::call_direct_container_method`]
-    /// for hot non-reentrant container methods (`str.upper()`, `str.lower()`,
-    /// `str.strip()`, `str.split()`, `str.rsplit()`, `list.pop()`,
-    /// #3634, #3678, #3829). Returns `Ok(None)` when the handle has no 0-arg
-    /// fast body or needs slow-path error reporting.
+    /// for hot non-reentrant container methods (`__len__()`, `str.upper()`,
+    /// `str.lower()`, `str.strip()`, `str.split()`, `str.rsplit()`, `list.pop()`,
+    /// #3634, #3678, #3829, #4162). Returns `Ok(None)` when the handle has no
+    /// 0-arg fast body or needs slow-path error reporting.
     #[inline]
     pub(crate) fn try_call_direct_container_method_0arg(
         handle: DirectContainerMethod,
         receiver: &Value,
     ) -> Result<Option<Value>> {
         match handle.route {
+            DirectContainerRoute::Len(kind) => Ok(kind.try_len(receiver)),
             DirectContainerRoute::Str(DirectStrMethod::Upper) => {
                 Ok(Some(str_upper_exact(receiver)))
             }
@@ -1179,77 +1467,86 @@ impl Interpreter {
         }
     }
 
-    /// Allocation-free zero-argument form of [`Self::call_direct_native_method`]
-    /// for hot non-reentrant native methods (`collections.deque.pop`,
-    /// `collections.deque.popleft`, #3632).
+    /// Register-window fast dispatch for cached native-class methods
+    /// (`collections.deque.{append,appendleft,pop,popleft}` and any method
+    /// installed via [`DirectNativeMethod::install_fast_method`], e.g.
+    /// `re.Match.{span,start,end,group}`, #3632, #4162).
     ///
     /// Returns `Ok(Some(value))` when handled directly, `Ok(None)` when the
-    /// handle has no 0-arg fast body or needs slow-path initialization/error
-    /// reporting, and `Err(err)` for canonical empty-deque `IndexError`.
-    #[inline]
-    pub(crate) fn try_call_direct_native_method_0arg(
+    /// caller should fall back to `exec_builtin_native_site_slow_from_regs`
+    /// (unset arg, unsupported arity, `__index__`, uninitialized deque, or
+    /// generic native method), and `Err(err)` for canonical fast-path errors.
+    #[inline(always)]
+    pub(crate) fn try_call_direct_native_method_fast(
+        &mut self,
         handle: DirectNativeMethod,
         receiver: &Value,
+        args: &[Value],
     ) -> Result<Option<Value>> {
-        let left = match handle.deque_op {
-            Some(DirectDequeOp::Pop) => false,
-            Some(DirectDequeOp::PopLeft) => true,
-            _ => return Ok(None),
-        };
-        let Some(inst_rc) = receiver.as_py_instance_rc() else {
-            return Ok(None);
-        };
-        let popped = {
-            let inst = inst_rc.borrow();
-            pyrust_builtins::deque_storage::try_pop_end(&inst, left)
-        };
-        match popped {
-            Some(Ok(value)) => Ok(Some(value)),
-            Some(Err(())) => Err(PyError::named(
-                "IndexError",
-                "pop from an empty deque".to_string(),
-            )),
-            None => Ok(None),
+        match handle.fast {
+            DirectNativeFast::Deque(op) => match (op, args) {
+                (DirectDequeOp::Append, [arg]) if !arg.is_unset() => {
+                    Ok(Self::try_call_direct_deque_push(receiver, arg, false))
+                }
+                (DirectDequeOp::AppendLeft, [arg]) if !arg.is_unset() => {
+                    Ok(Self::try_call_direct_deque_push(receiver, arg, true))
+                }
+                (DirectDequeOp::Pop, []) => Self::try_call_direct_deque_pop(receiver, false),
+                (DirectDequeOp::PopLeft, []) => Self::try_call_direct_deque_pop(receiver, true),
+                _ => Ok(None),
+            },
+            DirectNativeFast::Fn(fast_fn) => {
+                if args.iter().any(Value::is_unset) {
+                    return Ok(None);
+                }
+                fast_fn(self, receiver, args)
+            }
+            DirectNativeFast::None => Ok(None),
         }
     }
 
-    /// Allocation-free single-argument form of
-    /// [`Self::call_direct_native_method`] for hot non-reentrant native methods
-    /// (`collections.deque.append`, `collections.deque.appendleft`, #3632).
-    ///
-    /// Returns `Ok(value)` when handled directly, or `Err(arg)` to hand `arg`
-    /// back to the general native dispatch path without cloning.
+    /// Execute a cached 0-arg native-class instance method with stack-staged
+    /// `[ExpandedCallArg; 1]` (zero `SmallVec` and zero `invoke_arg_buf` churn).
     #[inline]
-    pub(crate) fn try_call_direct_native_method_1arg(
+    pub(crate) fn call_direct_native_method_0arg(
+        &mut self,
         handle: DirectNativeMethod,
-        receiver: &Value,
+        receiver: Value,
+    ) -> Result<Value> {
+        let stack_args = [ExpandedCallArg {
+            name: None,
+            value: receiver,
+        }];
+        (handle.dispatch)(self, &stack_args)
+    }
+
+    /// Execute a cached 1-arg native-class instance method (`p.search(s)`,
+    /// `arr.append(x)`, …) with stack-staged `[ExpandedCallArg; 2]` (zero
+    /// `SmallVec` and zero `invoke_arg_buf` take/clear/restore churn, #4162).
+    #[inline]
+    pub(crate) fn call_direct_native_method_1arg(
+        &mut self,
+        handle: DirectNativeMethod,
+        receiver: Value,
         arg: Value,
-    ) -> std::result::Result<Value, Value> {
-        let left = match handle.deque_op {
-            Some(DirectDequeOp::Append) => false,
-            Some(DirectDequeOp::AppendLeft) => true,
-            _ => return Err(arg),
-        };
-        let Some(inst_rc) = receiver.as_py_instance_rc() else {
-            return Err(arg);
-        };
-        let pushed = {
-            let inst = inst_rc.borrow();
-            pyrust_builtins::deque_storage::try_push_end(&inst, arg, left)
-        };
-        match pushed {
-            Ok(evicted) => {
-                drop(evicted);
-                Ok(Value::none())
-            }
-            Err(arg) => Err(arg),
-        }
+    ) -> Result<Value> {
+        let stack_args = [
+            ExpandedCallArg {
+                name: None,
+                value: receiver,
+            },
+            ExpandedCallArg {
+                name: None,
+                value: arg,
+            },
+        ];
+        (handle.dispatch)(self, &stack_args)
     }
 
     /// Execute a cached native-class instance method: `receiver` followed by
     /// the positional `args`, exactly as `invoke_class_method` would pass them
-    /// to the registry entry. Stages 0-arg calls (`sio.readline()`, `m.group()`)
-    /// on the stack to avoid `self.cold.invoke_arg_buf` take/put churn (#4141).
+    /// to the registry entry. Stages 0-arg and 1-arg calls on the stack to
+    /// avoid `self.cold.invoke_arg_buf` take/put churn (#4141, #4162).
     pub(crate) fn call_direct_native_method(
         &mut self,
         handle: DirectNativeMethod,
@@ -1257,11 +1554,7 @@ impl Interpreter {
         args: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
         if args.is_empty() {
-            let stack_args = [ExpandedCallArg {
-                name: None,
-                value: receiver,
-            }];
-            return (handle.dispatch)(self, &stack_args);
+            return self.call_direct_native_method_0arg(handle, receiver);
         }
         let mut combined = std::mem::take(&mut self.cold.invoke_arg_buf);
         combined.clear();
@@ -1279,39 +1572,257 @@ impl Interpreter {
         result
     }
 
-    #[inline(always)]
-    fn try_call_direct_bound_method_fast_receiver(
+    /// Out-of-line fast dispatch for bound exact-`str` methods so the main
+    /// `try_call_direct_bound_method_fast_op` jump table stays compact and
+    /// register-lean for `list.append`, `dict.get`, `set.add`, `deque.*`, and
+    /// `__len__` (#4162).
+    #[inline(never)]
+    fn try_call_direct_bound_str_fast_op(
         handle: DirectBoundMethod,
         receiver: &Value,
         args: &[Value],
     ) -> Result<Option<Value>> {
-        match (handle.0, args) {
-            (DirectBoundMethodRoute::Container(c), [arg]) if !arg.is_unset() => {
-                Self::try_call_direct_container_method_1arg_direct(c, receiver, arg)
+        match handle {
+            DirectBoundMethod::StrUpper => {
+                if args.is_empty() {
+                    return Ok(Some(str_upper_exact(receiver)));
+                }
+                Ok(None)
             }
-            (DirectBoundMethodRoute::Len(kind), []) => Ok(kind.try_len(receiver)),
-            (DirectBoundMethodRoute::Container(c), []) => {
-                Self::try_call_direct_container_method_0arg(c, receiver)
+            DirectBoundMethod::StrLower => {
+                if args.is_empty() {
+                    return Ok(Some(str_lower_exact(receiver)));
+                }
+                Ok(None)
             }
-            (DirectBoundMethodRoute::Container(c), [arg0, arg1])
-                if !arg0.is_unset() && !arg1.is_unset() =>
-            {
-                Self::try_call_direct_container_method_2arg_ref(c, receiver, arg0, arg1)
+            DirectBoundMethod::StrStrip => match args {
+                [] => Ok(Some(str_strip_whitespace_exact(receiver))),
+                [arg] if !arg.is_unset() => Ok(try_str_strip_1arg(receiver, arg)),
+                _ => Ok(None),
+            },
+            DirectBoundMethod::StrSplit => match args {
+                [] => Ok(Some(pyrust_builtins::string::split_0arg(receiver))),
+                [arg] if !arg.is_unset() => pyrust_builtins::string::try_split_1arg(receiver, arg),
+                _ => Ok(None),
+            },
+            DirectBoundMethod::StrRSplit => match args {
+                [] => Ok(Some(pyrust_builtins::string::rsplit_0arg(receiver))),
+                [arg] if !arg.is_unset() => pyrust_builtins::string::try_rsplit_1arg(receiver, arg),
+                _ => Ok(None),
+            },
+            DirectBoundMethod::StrJoin => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return pyrust_builtins::string::try_join_exact_seq(receiver, arg);
+                }
+                Ok(None)
             }
-            (DirectBoundMethodRoute::Deque(op), []) => {
-                Self::try_call_direct_deque_op_0arg(op, receiver)
+            DirectBoundMethod::StrStartsWith => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return Ok(try_str_affix_1arg(receiver, arg, true));
+                }
+                Ok(None)
             }
-            (DirectBoundMethodRoute::Deque(op), [arg]) if !arg.is_unset() => {
-                Ok(Self::try_call_direct_deque_op_1arg(op, receiver, arg))
+            DirectBoundMethod::StrEndsWith => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return Ok(try_str_affix_1arg(receiver, arg, false));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::StrReplace => {
+                if let [arg0, arg1] = args
+                    && !arg0.is_unset()
+                    && !arg1.is_unset()
+                {
+                    return Ok(try_str_replace_2arg(receiver, arg0, arg1));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::StrFind => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return Ok(try_str_find_1arg(receiver, arg));
+                }
+                Ok(None)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Single flat jump-table switch over [`DirectBoundMethod`] (#4162).
+    #[inline(always)]
+    fn try_call_direct_bound_method_fast_op(
+        handle: DirectBoundMethod,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        match handle {
+            DirectBoundMethod::ListAppend => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    receiver.list_push(arg.clone())?;
+                    return Ok(Some(Value::none()));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::DictGet => match args {
+                [key] if !key.is_unset() => Ok(try_pure_dict_get(receiver, key, None)),
+                [key, default] if !key.is_unset() && !default.is_unset() => {
+                    Ok(try_pure_dict_get(receiver, key, Some(default)))
+                }
+                _ => Ok(None),
+            },
+            DirectBoundMethod::SetAdd => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    // A set holding an Object key (`Decimal(1)`, user `__eq__`)
+                    // may already contain a Python-equal entry; such sets take
+                    // the general deduplicating path (#3714).
+                    let key = if let Some(i) = arg.as_int() {
+                        PyKey::Int(i)
+                    } else if arg.is_str() {
+                        PyKey::Str(arg.clone())
+                    } else {
+                        return Ok(None);
+                    };
+                    return Ok(receiver
+                        .set_add_unless_crossing(key)?
+                        .is_none()
+                        .then(Value::none));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::DequeAppend => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return Ok(Self::try_call_direct_deque_push(receiver, arg, false));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::DequeAppendLeft => {
+                if let [arg] = args
+                    && !arg.is_unset()
+                {
+                    return Ok(Self::try_call_direct_deque_push(receiver, arg, true));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::ListPop => {
+                if args.is_empty() {
+                    return Ok(receiver.list_with_mut(|items| items.pop()).flatten());
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::DequePop => {
+                if args.is_empty() {
+                    return Self::try_call_direct_deque_pop(receiver, false);
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::DequePopLeft => {
+                if args.is_empty() {
+                    return Self::try_call_direct_deque_pop(receiver, true);
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenList => {
+                if args.is_empty()
+                    && let ValueKind::List(items) = receiver.kind()
+                {
+                    return Ok(Some(Value::int(items.len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenTuple => {
+                if args.is_empty()
+                    && let ValueKind::Tuple(items) = receiver.kind()
+                {
+                    return Ok(Some(Value::int(items.len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenDict => {
+                if args.is_empty()
+                    && let ValueKind::Dict(items) = receiver.kind()
+                {
+                    return Ok(Some(Value::int(items.len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenSet => {
+                if args.is_empty()
+                    && let ValueKind::Set(items) = receiver.kind()
+                {
+                    return Ok(Some(Value::int(items.len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenStr => {
+                if args.is_empty() && receiver.is_str() {
+                    return Ok(Some(Value::int(receiver.str_codepoint_len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenBytes => {
+                if args.is_empty()
+                    && let ValueKind::Bytes(rc) = receiver.kind()
+                {
+                    return Ok(Some(Value::int(rc.len() as i64)));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenRange => {
+                if args.is_empty()
+                    && let ValueKind::Range { start, stop, step } = receiver.kind()
+                {
+                    return Ok(i64::try_from(crate::value::range_len(start, stop, step))
+                        .ok()
+                        .map(Value::int));
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::LenDeque => {
+                if args.is_empty()
+                    && let ValueKind::PyInstance(inst) = receiver.kind()
+                {
+                    return Ok(
+                        pyrust_builtins::deque_storage::try_instance_len(&inst.borrow())
+                            .map(|len| Value::int(len as i64)),
+                    );
+                }
+                Ok(None)
+            }
+            DirectBoundMethod::StrUpper
+            | DirectBoundMethod::StrLower
+            | DirectBoundMethod::StrStrip
+            | DirectBoundMethod::StrSplit
+            | DirectBoundMethod::StrRSplit
+            | DirectBoundMethod::StrJoin
+            | DirectBoundMethod::StrStartsWith
+            | DirectBoundMethod::StrEndsWith
+            | DirectBoundMethod::StrReplace
+            | DirectBoundMethod::StrFind => {
+                Self::try_call_direct_bound_str_fast_op(handle, receiver, args)
+            }
+            DirectBoundMethod::ColdContainer(_)
+            | DirectBoundMethod::Native
+            | DirectBoundMethod::GenSend => Ok(None),
         }
     }
 
     /// Single-borrow fast dispatch for hot non-reentrant bound built-in
     /// methods at `Insn::Call` (`list.append`, `list.pop`, `dict.get`,
     /// `set.add`, `str.split`/`rsplit`/`join`, `xs.__len__`, `deque.append`/
-    /// `appendleft`/`pop`/`popleft`, #3678).
+    /// `appendleft`/`pop`/`popleft`, #3678, #4162).
     #[inline(always)]
     pub(crate) fn try_call_direct_bound_method_fast(
         handle: DirectBoundMethod,
@@ -1319,37 +1830,44 @@ impl Interpreter {
         args: &[Value],
     ) -> Result<Option<Value>> {
         match pyrust_builtins::bound_method::with_bound_receiver(function, |receiver| {
-            Self::try_call_direct_bound_method_fast_receiver(handle, receiver, args)
+            Self::try_call_direct_bound_method_fast_op(handle, receiver, args)
         }) {
             Some(result) => result,
             None => Ok(None),
         }
     }
 
-    /// Single-lookup form of [`Self::try_call_direct_bound_method_fast`] that
-    /// reads `&BoundMethodState` directly from an already-matched
-    /// `BuiltinState` cell, skipping `function.kind()` re-decoding (#4141).
+    /// Zero-`TypeId` single-borrow form of [`Self::try_call_direct_bound_method_fast`]
+    /// operating directly on a `BuiltinState` cell already proved to hold
+    /// `BoundMethodState` (#4141, #4162).
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
     #[inline(always)]
-    pub(crate) fn try_call_direct_bound_method_fast_state(
+    pub(crate) unsafe fn try_call_direct_bound_method_fast_state_verified(
         handle: DirectBoundMethod,
         state: &std::cell::RefCell<Box<dyn std::any::Any>>,
         args: &[Value],
     ) -> Result<Option<Value>> {
-        let borrow = state.borrow();
-        let Some(bound) = borrow.downcast_ref::<pyrust_builtins::bound_method::BoundMethodState>()
-        else {
+        if matches!(
+            handle,
+            DirectBoundMethod::ColdContainer(_)
+                | DirectBoundMethod::Native
+                | DirectBoundMethod::GenSend
+        ) {
             return Ok(None);
-        };
-        Self::try_call_direct_bound_method_fast_receiver(handle, &bound.receiver, args)
+        }
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                Self::try_call_direct_bound_method_fast_op(handle, &bound.receiver, args)
+            })
+        }
     }
 
     #[inline(always)]
-    fn try_call_direct_deque_op_0arg(op: DirectDequeOp, receiver: &Value) -> Result<Option<Value>> {
-        let left = match op {
-            DirectDequeOp::Pop => false,
-            DirectDequeOp::PopLeft => true,
-            DirectDequeOp::Append | DirectDequeOp::AppendLeft => return Ok(None),
-        };
+    fn try_call_direct_deque_pop(receiver: &Value, left: bool) -> Result<Option<Value>> {
         let Some(inst_rc) = receiver.as_py_instance_rc() else {
             return Ok(None);
         };
@@ -1368,16 +1886,7 @@ impl Interpreter {
     }
 
     #[inline(always)]
-    fn try_call_direct_deque_op_1arg(
-        op: DirectDequeOp,
-        receiver: &Value,
-        arg: &Value,
-    ) -> Option<Value> {
-        let left = match op {
-            DirectDequeOp::Append => false,
-            DirectDequeOp::AppendLeft => true,
-            DirectDequeOp::Pop | DirectDequeOp::PopLeft => return None,
-        };
+    fn try_call_direct_deque_push(receiver: &Value, arg: &Value, left: bool) -> Option<Value> {
         let inst_rc = receiver.as_py_instance_rc()?;
         let pushed = {
             let inst = inst_rc.borrow();
@@ -1401,24 +1910,14 @@ impl Interpreter {
         function: &Value,
         args: smallvec::SmallVec<[Value; 4]>,
     ) -> Result<Value> {
-        match handle.0 {
-            DirectBoundMethodRoute::Container(c) => {
-                let Some(receiver) = pyrust_builtins::bound_method::clone_bound_receiver(function)
-                else {
-                    return self.call_direct_bound_method_generic(function, args);
-                };
-                self.call_direct_container_method(c, receiver, args)
-            }
-            // A `Native` handle dispatches through its cached route
-            // (`call_direct_bound_native_method`); `GenSend` enters the
-            // generator-drive trampoline or falls back generically here.
-            DirectBoundMethodRoute::Len(_)
-            | DirectBoundMethodRoute::Deque(_)
-            | DirectBoundMethodRoute::Native
-            | DirectBoundMethodRoute::GenSend => {
-                self.call_direct_bound_method_generic(function, args)
-            }
+        if let Some(c) = handle.to_container() {
+            let Some(receiver) = pyrust_builtins::bound_method::clone_bound_receiver(function)
+            else {
+                return self.call_direct_bound_method_generic(function, args);
+            };
+            return self.call_direct_container_method(c, receiver, args);
         }
+        self.call_direct_bound_method_generic(function, args)
     }
 
     fn call_direct_bound_method_generic(
@@ -1564,9 +2063,25 @@ mod direct_str_method_site_tests {
             assert!(!handle.receiver_matches(Some(&Value::int(0))));
             assert!(!handle.receiver_matches(None));
         }
-        assert!(DirectContainerMethod::resolve(&s, "__len__").is_none());
+        let len_handle = DirectContainerMethod::resolve(&s, "__len__")
+            .expect("expected DirectContainerMethod for str.__len__");
+        assert_eq!(len_handle.method_name(), "__len__");
+        assert!(DirectContainerMethod::resolve(&s, "__repr__").is_none());
         assert!(DirectContainerMethod::resolve(&s, "no_such_method").is_none());
         assert!(DirectContainerMethod::resolve(&Value::bytes(b"hi".to_vec()), "upper").is_none());
+        for container in [
+            Value::list(vec![Value::int(1)]),
+            Value::tuple(vec![Value::int(1)]),
+            Value::dict(crate::value::PyDict::default()),
+            Value::set(crate::value::PySet::default()),
+            Value::string("hi"),
+            Value::bytes(b"hi".to_vec()),
+        ] {
+            let h = DirectContainerMethod::resolve(&container, "__len__")
+                .expect("exact builtin containers must resolve __len__");
+            assert_eq!(h.method_name(), "__len__");
+            assert!(h.receiver_matches(Some(&container)));
+        }
     }
 
     #[test]
@@ -1704,7 +2219,7 @@ mod direct_bound_native_route_tests {
                 // The native route and its handle marker are stored together.
                 assert_eq!(
                     route.is_some(),
-                    matches!(entry.handle.0, super::DirectBoundMethodRoute::Native)
+                    matches!(entry.handle, super::DirectBoundMethod::Native)
                 );
                 Some(route)
             }
@@ -2006,6 +2521,91 @@ assert [drive(s, i) for i in range(1, 5)] == [2, 4, 6, 8]
                 assert!(entry.native.is_none(), "GenSend has no native route");
             }
             other => panic!("expected BoundMethod(GenSend), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bound_deque_ops_route_to_direct_deque_not_native_dispatch() {
+        assert!(
+            std::mem::size_of::<super::DirectBoundMethod>() <= 8,
+            "DirectBoundMethod grew to {} B",
+            std::mem::size_of::<super::DirectBoundMethod>()
+        );
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import collections
+
+def call_ap(fn, x):
+    return fn(x)
+
+def call_pl(fn):
+    return fn()
+
+dq = collections.deque()
+ap = dq.append
+pl = dq.popleft
+for i in range(4):
+    call_ap(ap, i)
+    assert call_pl(pl) == i
+"#,
+        );
+        // `call_site_route` returns `Some(None)` for typed bound routes (`native.is_none()`).
+        assert_eq!(call_site_route(&mut interp, "call_ap"), Some(None));
+        assert_eq!(call_site_route(&mut interp, "call_pl"), Some(None));
+    }
+
+    #[test]
+    fn re_match_fast_methods_install_on_direct_native_method() {
+        let mut interp = Interpreter::default();
+        run(
+            &mut interp,
+            r#"
+import re
+
+def get_span(m):
+    return m.span()
+
+def get_group(m, g):
+    return m.group(g)
+
+p = re.compile(r"(?P<num>\d+)")
+m = p.search("abc123def")
+for _ in range(3):
+    assert get_span(m) == (3, 6)
+    assert get_group(m, 1) == "123"
+    assert get_group(m, "num") == "123"
+"#,
+        );
+        for fn_name in ["get_span", "get_group"] {
+            let func = interp
+                .lookup_name(fn_name)
+                .expect("lookup succeeds")
+                .unwrap_or_else(|| panic!("{fn_name} must be defined"));
+            let ValueKind::UserFunction(f) = func.kind() else {
+                panic!("{fn_name} must be a UserFunction");
+            };
+            let code = f
+                .precompiled_code
+                .as_deref()
+                .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+                .expect("FnCode");
+            let pc = code
+                .insns
+                .iter()
+                .position(|insn| matches!(insn, crate::bytecode::Insn::CallMethod { .. }))
+                .expect("CallMethod site");
+            match code.builtin_method_cache.borrow().get(pc) {
+                Some(crate::bytecode::BuiltinMethodCacheEntry::NativeMethod(entry)) => {
+                    assert!(
+                        matches!(entry.method.fast, super::DirectNativeFast::Fn(_)),
+                        "{fn_name} must install DirectNativeFast::Fn, got {:?}",
+                        entry.method.fast
+                    );
+                }
+                other => panic!("{fn_name} expected NativeMethod cache entry, got {other:?}"),
+            }
         }
     }
 }
