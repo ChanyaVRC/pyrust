@@ -32,6 +32,7 @@ fn may_invalidate_named_locals(insn: &crate::bytecode::Insn) -> bool {
             | BuildList(..)
             | BuildListReserve(..)
             | BuildDictReserve(..)
+            | BuildConstKeyDict { .. }
             | BuildTuple(..)
             | BuildString(..)
             | BuildSlice(..)
@@ -140,6 +141,7 @@ fn insn_may_raise(insn: &Insn) -> bool {
             | Insn::BuildList(..)
             | Insn::BuildListReserve(..)
             | Insn::BuildDictReserve(..)
+            | Insn::BuildConstKeyDict { .. }
             | Insn::BuildTuple(..)
             | Insn::BuildString(..)
             | Insn::BuildSlice(..)

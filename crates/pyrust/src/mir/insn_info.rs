@@ -30,7 +30,10 @@ pub(crate) fn insn_desc_idx(insn: &Insn) -> Option<DescIdx> {
         | Insn::MakeClass(idx)
         | Insn::ListExtendCall(idx)
         | Insn::DictMergeKwCall(idx)
-        | Insn::SetItemKwCall(idx) => Some(*idx),
+        | Insn::SetItemKwCall(idx)
+        | Insn::BuildConstKeyDict {
+            template_idx: idx, ..
+        } => Some(*idx),
         _ => None,
     }
 }
@@ -51,7 +54,10 @@ pub(crate) fn set_insn_desc_idx(insn: &mut Insn, new_idx: DescIdx) {
         | Insn::MakeClass(idx)
         | Insn::ListExtendCall(idx)
         | Insn::DictMergeKwCall(idx)
-        | Insn::SetItemKwCall(idx) => *idx = new_idx,
+        | Insn::SetItemKwCall(idx)
+        | Insn::BuildConstKeyDict {
+            template_idx: idx, ..
+        } => *idx = new_idx,
         _ => {}
     }
 }
@@ -72,6 +78,7 @@ pub(crate) fn insn_may_invalidate_named_locals(insn: &Insn) -> bool {
             | BuildList(..)
             | BuildListReserve(..)
             | BuildDictReserve(..)
+            | BuildConstKeyDict { .. }
             | BuildTuple(..)
             | BuildString(..)
             | BuildSlice(..)
@@ -419,6 +426,15 @@ macro_rules! dispatch_insn_operands {
             }
             BuildDict(d, base, n, _) => {
                 $v.read_window(base, 2 * *n);
+                $v.write_reg(d);
+            }
+            BuildConstKeyDict {
+                dst: d, val_base, ..
+            } => {
+                let Some(InsnDesc::ConstKeyDict(template)) = $desc else {
+                    unreachable!("BuildConstKeyDict missing descriptor");
+                };
+                $v.read_window(val_base, template.keys.len() as u32);
                 $v.write_reg(d);
             }
             CallMethod {

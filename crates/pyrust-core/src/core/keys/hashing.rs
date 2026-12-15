@@ -247,6 +247,19 @@ const fn int_key_bucket_hash(value: i64) -> u64 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PyKeyHasher;
 
+impl PyKeyHasher {
+    /// Precompute the exact [`IndexMap`]/[`IndexSet`] bucket hash for a
+    /// [`PyKey::Str`] holding `s`, matching `BuildHasher::hash_one(&PyKeyHasher, StrKey(s))`.
+    #[inline]
+    pub fn hash_str(s: &str) -> u64 {
+        use std::hash::BuildHasher;
+        let mut state = PyKeyHasher.build_hasher();
+        2u8.hash(&mut state);
+        s.hash(&mut state);
+        state.finish()
+    }
+}
+
 impl std::hash::BuildHasher for PyKeyHasher {
     type Hasher = PyKeyHashState;
 

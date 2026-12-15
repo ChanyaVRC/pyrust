@@ -176,6 +176,14 @@ fn insn_reads_reg(insn: &Insn, descs: &[InsnDesc], r: u32) -> bool {
         // BuildDict stores n key-value PAIRS — each pair occupies 2 registers,
         // so the live range is base .. base + 2*n (not base + n).
         BuildDict(_, base, n, _) => r >= *base && r < *base + 2 * *n,
+        BuildConstKeyDict {
+            val_base,
+            template_idx,
+            ..
+        } => {
+            let n = descs[*template_idx as usize].as_const_key_dict().keys.len() as u32;
+            r >= *val_base && r < *val_base + n
+        }
 
         CallMethod {
             obj,
@@ -438,6 +446,16 @@ fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         }
         BuildDict(_, base, n, _) => {
             for r in *base..*base + 2 * *n {
+                f(r);
+            }
+        }
+        BuildConstKeyDict {
+            val_base,
+            template_idx,
+            ..
+        } => {
+            let n = descs[*template_idx as usize].as_const_key_dict().keys.len() as u32;
+            for r in *val_base..*val_base + n {
                 f(r);
             }
         }

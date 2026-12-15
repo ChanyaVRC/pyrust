@@ -285,6 +285,57 @@ impl Compiler {
 
     fn compile_dict_literal(&mut self, items: &[DictItem]) -> Reg {
         let has_splat = items.iter().any(|i| matches!(i, DictItem::DoubleSplat(_)));
+        if !has_splat
+            && (1..=255).contains(&items.len())
+            && items
+                .iter()
+                .all(|item| matches!(item, DictItem::Pair(Expr::Str(_), _)))
+        {
+            let n = items.len() as Reg;
+            let base = self.next_temp;
+            if base.checked_add(n).is_none() {
+                self.failed = true;
+                if self.error_msg.is_none() {
+                    self.error_msg = Some("too many entries in dict literal".to_string());
+                }
+                return 0;
+            }
+            self.next_temp = base + n;
+            if base + n - 1 > self.max_reg {
+                self.max_reg = base + n - 1;
+            }
+            for (i, item) in (0u32..).zip(items.iter()) {
+                let DictItem::Pair(_, val_expr) = item else {
+                    unreachable!("verified all DictItem::Pair");
+                };
+                let v_slot = base + i;
+                let saved = self.next_temp;
+                let insn_before = self.insns.len();
+                let vr = self.compile_expr(val_expr);
+                if vr != v_slot {
+                    let single = self.insns.len() == insn_before + 1;
+                    if single && vr >= self.base_temp && self.retarget_last(vr, v_slot) {
+                        // retargeted in place — no Move needed
+                    } else {
+                        self.emit(Insn::Move(v_slot, vr));
+                    }
+                }
+                self.next_temp = saved;
+            }
+            let template_idx = self.push_desc(InsnDesc::const_key_dict(items.iter().map(|item| {
+                let DictItem::Pair(Expr::Str(s), _) = item else {
+                    unreachable!("verified all Expr::Str keys");
+                };
+                s.as_str()
+            })));
+            self.emit(Insn::BuildConstKeyDict {
+                dst: base,
+                val_base: base,
+                template_idx,
+            });
+            self.next_temp = base + 1;
+            return base;
+        }
         if !has_splat {
             let n = items.len() as Reg;
             let base = self.next_temp;

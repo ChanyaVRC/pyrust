@@ -310,6 +310,23 @@ fn insn_reg_access(
                 RegAccess::None
             }
         }
+        Insn::BuildConstKeyDict {
+            dst,
+            val_base,
+            template_idx,
+        } => {
+            let n = code.descs[*template_idx as usize]
+                .as_const_key_dict()
+                .keys
+                .len() as u32;
+            if reg_in_range(target, *val_base, n) {
+                RegAccess::Reads
+            } else if *dst == target {
+                RegAccess::WritesOnly
+            } else {
+                RegAccess::None
+            }
+        }
         Insn::Unpack(dst_base, src, n) => {
             if *src == target {
                 RegAccess::Reads

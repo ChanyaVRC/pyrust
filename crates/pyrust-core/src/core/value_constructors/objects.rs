@@ -275,6 +275,89 @@ impl Value {
         Ok(Value::opaque(Opaque::Dict(body)))
     }
 
+    /// Build a dict from compile-time constant string keys with precomputed
+    /// [`PyKeyHasher`] hashes and a parallel slice of already-validated values.
+    ///
+    /// Reuses a parked body from `POOL_DICT` when available, skips runtime key
+    /// hashing and per-key metadata/Unicode-kind checks, and checks GC
+    /// trackability on values only (`str` keys are never GC-trackable).
+    #[inline]
+    pub fn dict_const_str_keys(
+        keys: &[(Value, u64)],
+        values: &[Value],
+        all_distinct: bool,
+    ) -> Self {
+        debug_assert_eq!(keys.len(), values.len());
+        debug_assert!(!keys.is_empty());
+        let n = keys.len();
+        let mut body = match pool_dict_take() {
+            Some(body) => body,
+            None => Rc::new(RefCell::new(PyDict::with_capacity_and_hasher(
+                n,
+                PyKeyHasher,
+            ))),
+        };
+        let dict = Rc::get_mut(&mut body)
+            .expect("fresh dict body is uniquely owned")
+            .get_mut();
+        let needs_gc_track = if all_distinct {
+            dict.fill_distinct_prehashed_str_keys(keys, values)
+        } else {
+            dict.fill_prehashed_str_keys(keys, values)
+        };
+        debug_assert!(!dict.gc.is_tracked());
+        if needs_gc_track {
+            gc_track(&body);
+        } else {
+            gc_note_untracked_alloc(&dict.gc);
+        }
+        Value::opaque(Opaque::Dict(body))
+    }
+
+    /// Build an empty `dict`, reusing a parked body from `POOL_DICT` when
+    /// available. Recycled bodies already hold clean empty-dict `Unicode`
+    /// metadata, skipping `reinit_with_known_key_kind`.
+    #[inline]
+    pub fn dict_empty_pooled() -> Self {
+        let mut body = match pool_dict_take() {
+            Some(body) => body,
+            None => Rc::new(RefCell::new(PyDict::default())),
+        };
+        let dict = Rc::get_mut(&mut body)
+            .expect("fresh dict body is uniquely owned")
+            .get_mut();
+        debug_assert!(dict.is_empty());
+        debug_assert!(!dict.gc.is_tracked());
+        gc_note_untracked_alloc(&dict.gc);
+        Value::opaque(Opaque::Dict(body))
+    }
+
+    /// Build a `dict` from a flat `[k0, v0, k1, v1, ...]` slice where every
+    /// key has been verified to be an inline exact `int` and no value is unset.
+    #[inline]
+    pub fn dict_from_inline_int_pairs(pairs: &[Value]) -> Self {
+        debug_assert!(pairs.len().is_multiple_of(2) && !pairs.is_empty());
+        let n = pairs.len() / 2;
+        let mut body = match pool_dict_take() {
+            Some(body) => body,
+            None => Rc::new(RefCell::new(PyDict::with_capacity_and_hasher(
+                n,
+                PyKeyHasher,
+            ))),
+        };
+        let dict = Rc::get_mut(&mut body)
+            .expect("fresh dict body is uniquely owned")
+            .get_mut();
+        let needs_gc_track = dict.fill_inline_int_pairs(pairs);
+        debug_assert!(!dict.gc.is_tracked());
+        if needs_gc_track {
+            gc_track(&body);
+        } else {
+            gc_note_untracked_alloc(&dict.gc);
+        }
+        Value::opaque(Opaque::Dict(body))
+    }
+
     pub fn dict(d: PyDict) -> Self {
         if d.gc.needs_atomic_check() {
             gc_note_untracked_alloc(&d.gc);
