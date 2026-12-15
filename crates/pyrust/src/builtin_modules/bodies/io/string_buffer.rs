@@ -711,6 +711,44 @@ pub(super) fn read_lines(
         let total = state.char_len;
         let start = clamp_start(position, total);
         let mut offset = state.byte_offset(start);
+        let buf_len = state.buf.len();
+        if offset >= buf_len {
+            state.remember(start, offset);
+            if position <= total as i64 {
+                state.pos = start as i64;
+            }
+            return Ok(Vec::new());
+        }
+        // Fast path (#4159): `Lf` / `Universal` (already translated to `\n` on
+        // write) with `hint <= 0` reads every remaining line to EOF. `b'\n'` is
+        // never a UTF-8 or CESU-8 continuation byte, so `memchr_iter` splits
+        // cleanly for both ASCII and non-ASCII/surrogate buffers without
+        // per-line mode branching or `Vec` reallocations.
+        if hint <= 0 && matches!(state.newline, Newline::Lf | Newline::Universal) {
+            let remaining = &state.buf[offset..];
+            let bytes = remaining.as_bytes();
+            let cap = if bytes.len() >= 64 {
+                memchr::memchr_iter(b'\n', bytes).count()
+                    + usize::from(bytes.last() != Some(&b'\n'))
+            } else {
+                4
+            };
+            let mut lines = Vec::with_capacity(cap);
+            let mut line_start = 0usize;
+            for nl in memchr::memchr_iter(b'\n', bytes) {
+                let line_end = nl + 1;
+                lines.push(Value::string(&remaining[line_start..line_end]));
+                line_start = line_end;
+            }
+            if line_start < bytes.len() {
+                lines.push(Value::string(&remaining[line_start..]));
+            }
+            state.remember(total, buf_len);
+            if position <= total as i64 {
+                state.pos = total as i64;
+            }
+            return Ok(lines);
+        }
         let mut end = start;
         let mut lines = Vec::new();
         let mut length = 0i64;

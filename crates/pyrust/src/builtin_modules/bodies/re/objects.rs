@@ -19,7 +19,7 @@ use crate::interpreter::builtin_args::{FromValue, PyBytesLike, PyIndex};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, ProviderIterator, builtin_data_backing, value_type_name_str,
 };
-use crate::value::{PyClass, PyDict, PyInstance, PyKey, Value, ValueKind};
+use crate::value::{PyClass, PyDict, PyKey, Value, ValueKind};
 
 /// What a compiled pattern can be matched against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,10 +133,7 @@ pub(crate) fn new_pattern_with_data(mut data: PatternData) -> Result<(Value, Rc<
     data.scanner_class = Some(Rc::clone(&state.scanner_class));
     let data = Rc::new(data);
     let payload: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(Rc::clone(&data)));
-    let instance = Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: Rc::clone(&state.pattern_class),
-        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(payload),
-    })));
+    let instance = Value::py_instance_native_state_inline(Rc::clone(&state.pattern_class), payload);
     Ok((instance, data))
 }
 
@@ -160,8 +157,8 @@ pub(super) struct Subject {
     /// The object passed by the caller (`Match.string`).
     pub(super) original: Value,
     /// Backing exact `str` or `bytes` when `original` is a `str` subclass or
-    /// non-`bytes` bytes-like object (`None` when `original` is exact).
-    backing: Option<Value>,
+    /// non-`bytes` bytes-like object (`Value::unset()` when `original` is exact).
+    backing: Value,
     pub(super) is_bytes: bool,
     /// A non-ASCII `str`: positions are UTF-8 byte offsets.
     pub(super) wide: bool,
@@ -186,7 +183,7 @@ impl Subject {
                 let byte_len = text.len();
                 return Ok(Subject {
                     original: string.clone(),
-                    backing: None,
+                    backing: Value::unset(),
                     is_bytes: false,
                     wide,
                     byte_len,
@@ -201,7 +198,7 @@ impl Subject {
                 let byte_len = bytes.len();
                 return Ok(Subject {
                     original: string.clone(),
-                    backing: None,
+                    backing: Value::unset(),
                     is_bytes: true,
                     wide: false,
                     byte_len,
@@ -248,7 +245,7 @@ impl Subject {
         };
         Ok(Subject {
             original: string.clone(),
-            backing: Some(data),
+            backing: data,
             is_bytes,
             wide,
             byte_len,
@@ -257,12 +254,16 @@ impl Subject {
 
     #[inline]
     fn data(&self) -> &Value {
-        self.backing.as_ref().unwrap_or(&self.original)
+        if self.backing.is_unset() {
+            &self.original
+        } else {
+            &self.backing
+        }
     }
 
     #[inline]
     fn exact(&self) -> bool {
-        self.backing.is_none()
+        self.backing.is_unset()
     }
 
     /// Length of the subject in characters (computed lazily for non-ASCII `str`).
@@ -428,7 +429,7 @@ fn build_match_regs(
     groups: usize,
     found: (usize, usize),
     anchor: &mut (usize, usize),
-) -> Result<(Regs, URegs)> {
+) -> Result<(Regs, Option<Box<URegs>>)> {
     let mut regs: Regs = SmallVec::with_capacity(groups + 1);
     if !subj.wide {
         regs.push((found.0 as isize, found.1 as isize));
@@ -447,7 +448,7 @@ fn build_match_regs(
                 None => regs.push((-1, -1)),
             }
         }
-        return Ok((regs, SmallVec::new()));
+        return Ok((regs, None));
     }
     let text = subj.data().as_str().unwrap_or("");
     let char_of = |anchor: (usize, usize), unit: usize| -> usize {
@@ -486,17 +487,15 @@ fn build_match_regs(
         }
     }
     *anchor = (found.1, c1);
-    Ok((regs, uregs))
+    Ok((regs, Some(Box::new(uregs))))
 }
 
-/// Wrap `MatchData` in a new `re.Match` instance using the pattern's cached class.
+/// Wrap `MatchData` in a new `re.Match` instance using the pattern's cached class,
+/// reusing a parked shell from `POOL_INSTANCE_AUX` without GC-slab churn (#4159).
 #[inline]
 fn wrap_match(match_class: Rc<RefCell<PyClass>>, data: MatchData) -> Result<Value> {
     let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(data));
-    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: match_class,
-        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(state),
-    }))))
+    Ok(Value::py_instance_native_state_inline(match_class, state))
 }
 
 /// A matcher state over one subject (`SRE_STATE`).
@@ -645,7 +644,7 @@ impl Scan {
             regs,
             uregs,
             lastindex,
-            regs_value: RefCell::new(None),
+            regs_value: RefCell::new(Value::unset()),
         };
         wrap_match(match_class, data)
     }
@@ -869,7 +868,7 @@ pub(super) fn match_once(
         regs,
         uregs,
         lastindex,
-        regs_value: RefCell::new(None),
+        regs_value: RefCell::new(Value::unset()),
     };
     wrap_match(match_class, data)
 }
@@ -1456,10 +1455,7 @@ fn new_scanner(pattern: &Value, scan: Scan) -> Result<Value> {
         pattern: pattern.clone(),
         scan: RefCell::new(scan),
     }));
-    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: scanner_class,
-        attrs: pyrust_core::InstanceAttrs::from_native_state_inline(state),
-    }))))
+    Ok(Value::py_instance_native_state_inline(scanner_class, state))
 }
 
 #[inline]
@@ -1745,9 +1741,9 @@ pub(super) fn class_getitem(
 // Match objects
 // ---------------------------------------------------------------------------
 
-/// The spans of a match: the whole match and up to 7 groups fit inline (#4130).
-type Regs = SmallVec<[(isize, isize); 8]>;
-/// The UTF-8 unit spans of a wide match: empty for ASCII / `bytes` subjects.
+/// The spans of a match: the whole match and up to 3 groups fit inline (#4159).
+type Regs = SmallVec<[(isize, isize); 4]>;
+/// The UTF-8 unit spans of a wide match: allocated lazily only for non-ASCII `str` subjects.
 type URegs = SmallVec<[(usize, usize); 4]>;
 
 /// The state of a `re.Match` object.
@@ -1759,10 +1755,10 @@ pub(super) struct MatchData {
     endpos: usize,
     /// `mark`: the character span of every group, `(-1, -1)` when unmatched.
     regs: Regs,
-    /// The unit spans, when they differ from the character spans (empty when `!wide`).
-    uregs: URegs,
+    /// The unit spans, when they differ from the character spans (`None` when `!wide`).
+    uregs: Option<Box<URegs>>,
     lastindex: i32,
-    regs_value: RefCell<Option<Value>>,
+    regs_value: RefCell<Value>,
 }
 
 impl MatchData {
@@ -1773,10 +1769,9 @@ impl MatchData {
         if from < 0 {
             return None;
         }
-        Some(if !self.uregs.is_empty() {
-            self.uregs[index]
-        } else {
-            (from as usize, to as usize)
+        Some(match &self.uregs {
+            Some(uregs) => uregs[index],
+            None => (from as usize, to as usize),
         })
     }
 
@@ -2182,8 +2177,11 @@ pub(super) fn match_attr(this: &Value, name: &str) -> Result<Value> {
         }
         _ => {
             // `regs`: built once.
-            if let Some(regs) = data.regs_value.borrow().as_ref() {
-                return regs.clone();
+            {
+                let cached = data.regs_value.borrow();
+                if !cached.is_unset() {
+                    return cached.clone();
+                }
             }
             let pair = |(from, to): (isize, isize)| {
                 Value::tuple_pair(Value::int(from as i64), Value::int(to as i64))
@@ -2194,7 +2192,7 @@ pub(super) fn match_attr(this: &Value, name: &str) -> Result<Value> {
                 [r0, r1, r2] => Value::tuple_triple(pair(*r0), pair(*r1), pair(*r2)),
                 slice => Value::tuple(slice.iter().copied().map(pair).collect()),
             };
-            *data.regs_value.borrow_mut() = Some(regs.clone());
+            *data.regs_value.borrow_mut() = regs.clone();
             regs
         }
     })
@@ -2212,4 +2210,18 @@ pub(super) fn match_repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
             "<re.Match object; span=({from}, {to}), match={repr}>"
         )))
     })
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::MatchData;
+
+    #[test]
+    fn match_data_compact_size() {
+        assert!(
+            std::mem::size_of::<MatchData>() <= 176,
+            "MatchData grew to {} bytes",
+            std::mem::size_of::<MatchData>()
+        );
+    }
 }

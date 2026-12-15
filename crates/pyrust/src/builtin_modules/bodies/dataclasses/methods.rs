@@ -1415,80 +1415,244 @@ fn init_body_slow(
 // __repr__
 // ---------------------------------------------------------------------------
 
-/// `type(this).__qualname__` when `this` is a plain instance whose
-/// `__class__`, `__qualname__`, and every `repr` field read without running
-/// Python code (#4078): an exact, metaclass-free class with the stamped plain
-/// read plan.  `None` leaves everything to the generic `get_attr` path.
-fn plain_repr_prefix(instance: &Rc<RefCell<PyInstance>>, spec: &ClassSpec) -> Option<String> {
-    let (class_ptr, version) = {
-        let inst = instance.borrow();
-        (
-            Rc::as_ptr(&inst.class),
-            inst.class.borrow().mutation_version.get(),
-        )
-    };
-    let fresh = spec
-        .plain_reads
-        .borrow()
-        .as_ref()
-        .is_some_and(|stamp| stamp.holds_for_ptr_version(class_ptr, version));
-    if !fresh {
-        let class = Rc::clone(&instance.borrow().class);
-        refresh_plain_stamp(&class, spec);
+/// Format an `i64` directly into `out` without allocating a temporary `String`.
+#[inline]
+fn push_i64(out: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut u = n.unsigned_abs();
+    if u == 0 {
+        out.push('0');
+        return;
     }
-    let stamp = spec.plain_reads.borrow();
-    let stamp = stamp.as_ref()?;
-    if !stamp.repr_plain || !stamp.holds_for_ptr_version(class_ptr, version) {
-        return None;
+    while u > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
     }
-    let inst = instance.borrow();
-    let class = inst.class.borrow();
-    // A metaclass may define `__qualname__` (or `__getattribute__` for the
-    // class object) itself: only `type`'s own getset is a plain read.
-    class.metatype.is_none().then(|| class.qualname.clone())
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: `buf[pos..]` holds only ASCII digits and an optional leading '-'.
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+    out.push_str(s);
 }
 
-/// `this.<repr field idx>` as a plain read, re-validated against the class
-/// stamp on every call: an earlier field's `__repr__` is arbitrary Python code
-/// that may mutate the class or the instance.
+/// Append `repr(value)` directly into `out` when `value` is an exact built-in
+/// primitive whose `repr` cannot execute Python code (#4159).
+///
+/// Returns `true` if formatted (zero Python code executed, so active class
+/// stamps stay valid), or `false` if `value` may run user `__repr__`
+/// (`PyInstance` including `int`/`str`/`float` subclasses, containers, etc.).
 #[inline]
-fn plain_repr_field(
-    instance: &Rc<RefCell<PyInstance>>,
-    spec: &ClassSpec,
-    idx: usize,
-) -> Option<Value> {
-    let stamp = spec.plain_reads.borrow();
-    let stamp = stamp.as_ref()?;
-    let inst = instance.borrow();
-    let version = inst.class.borrow().mutation_version.get();
-    if !stamp.repr_plain || !stamp.holds_for_ptr_version(Rc::as_ptr(&inst.class), version) {
-        return None;
+fn push_primitive_repr(out: &mut String, value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::Int(n) => {
+            push_i64(out, n);
+            true
+        }
+        ValueKind::Bool(b) => {
+            out.push_str(if b { "True" } else { "False" });
+            true
+        }
+        ValueKind::None => {
+            out.push_str("None");
+            true
+        }
+        ValueKind::Float(f) => {
+            if f.is_nan() {
+                out.push_str("nan");
+            } else if f.is_infinite() {
+                out.push_str(if f > 0.0 { "inf" } else { "-inf" });
+            } else if f == 0.0 {
+                out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+            } else if f.fract() == 0.0 && f.abs() < 1e12 {
+                push_i64(out, f as i64);
+                out.push_str(".0");
+            } else {
+                out.push_str(&value.repr_raw());
+            }
+            true
+        }
+        ValueKind::Str(s) => {
+            let bytes = s.as_bytes();
+            let mut has_single = false;
+            let mut has_double = false;
+            let mut simple = true;
+            for &b in bytes {
+                if !(0x20..=0x7E).contains(&b) || b == b'\\' {
+                    simple = false;
+                    break;
+                }
+                if b == b'\'' {
+                    has_single = true;
+                } else if b == b'"' {
+                    has_double = true;
+                }
+            }
+            if simple && (!has_single || !has_double) {
+                let quote = if has_single { '"' } else { '\'' };
+                out.push(quote);
+                out.push_str(s);
+                out.push(quote);
+            } else {
+                out.push_str(&value.repr_raw());
+            }
+            true
+        }
+        ValueKind::BigInt(_)
+        | ValueKind::Bytes(_)
+        | ValueKind::Complex(_, _)
+        | ValueKind::Ellipsis
+        | ValueKind::NotImplemented => {
+            out.push_str(&value.repr_raw());
+            true
+        }
+        _ => false,
     }
-    let read = stamp.repr_fields.get(idx)?;
-    read_eq_field_ref(&inst.attrs, spec.repr_fields.get(idx)?, read).cloned()
+}
+
+/// Outcome of a borrow-held plain-read run of `repr_body` (#4159).
+enum ReprRunStep {
+    /// All remaining fields were pure primitives and have been written.
+    Done,
+    /// `", "` (if `idx > 0`) and `"{name}="` have been written; `value` needs
+    /// `repr_of` after releasing borrows.
+    NeedRepr(usize, Value),
+    /// Field `idx` was absent from inline/slot storage or the class stamp
+    /// became invalid; needs `interp.get_attr` after releasing borrows.
+    NeedGetAttr(usize),
+}
+
+#[inline]
+fn format_plain_repr_run(
+    text: &mut String,
+    inst: &PyInstance,
+    stamp: &PlainStamp,
+    spec: &ClassSpec,
+    start: usize,
+) -> ReprRunStep {
+    for (idx, name) in spec.repr_fields.iter().enumerate().skip(start) {
+        let Some(read) = stamp.repr_fields.get(idx) else {
+            return ReprRunStep::NeedGetAttr(idx);
+        };
+        let Some(val) = read_eq_field_ref(&inst.attrs, name, read) else {
+            return ReprRunStep::NeedGetAttr(idx);
+        };
+        if idx > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(name);
+        text.push('=');
+        if !push_primitive_repr(text, val) {
+            return ReprRunStep::NeedRepr(idx, val.clone());
+        }
+    }
+    ReprRunStep::Done
 }
 
 fn repr_body(interp: &mut Interpreter, this: &Value, spec: &ClassSpec) -> Result<Value> {
-    if let ValueKind::PyInstance(instance) = this.kind()
-        && let Some(prefix) = plain_repr_prefix(instance, spec)
-    {
-        let mut text = String::with_capacity(prefix.len() + 2 + spec.repr_fields.len() * 16);
-        text.push_str(&prefix);
-        text.push('(');
-        for (i, name) in spec.repr_fields.iter().enumerate() {
-            if i > 0 {
-                text.push_str(", ");
-            }
-            let value = match plain_repr_field(instance, spec, i) {
-                Some(value) => value,
-                None => interp.get_attr(this, name)?,
-            };
-            text.push_str(name);
-            text.push('=');
-            text.push_str(&repr_of(interp, &value)?);
+    if let ValueKind::PyInstance(instance) = this.kind() {
+        enum StartPlain {
+            Run(ReprRunStep),
+            NeedRefresh,
+            Generic,
         }
-        text.push(')');
-        return Ok(Value::string(text));
+
+        let mut text = String::new();
+        let mut start = {
+            let stamp_borrow = spec.plain_reads.borrow();
+            let inst = instance.borrow();
+            let class = inst.class.borrow();
+            let class_ptr = Rc::as_ptr(&inst.class);
+            let version = class.mutation_version.get();
+            match stamp_borrow.as_ref() {
+                Some(stamp) if stamp.holds_for_ptr_version(class_ptr, version) => {
+                    // A metaclass may define `__qualname__` (or `__getattribute__`
+                    // for the class object) itself: only `type`'s own getset is
+                    // a plain read.
+                    if stamp.repr_plain && class.metatype.is_none() {
+                        text.reserve(class.qualname.len() + 2 + spec.repr_fields.len() * 16);
+                        text.push_str(&class.qualname);
+                        text.push('(');
+                        drop(class);
+                        StartPlain::Run(format_plain_repr_run(&mut text, &inst, stamp, spec, 0))
+                    } else {
+                        StartPlain::Generic
+                    }
+                }
+                _ => StartPlain::NeedRefresh,
+            }
+        };
+        if matches!(start, StartPlain::NeedRefresh) {
+            let class = Rc::clone(&instance.borrow().class);
+            refresh_plain_stamp(&class, spec);
+            let stamp_borrow = spec.plain_reads.borrow();
+            let inst = instance.borrow();
+            let class = inst.class.borrow();
+            start = if let Some(stamp) = stamp_borrow.as_ref()
+                && stamp.repr_plain
+                && stamp
+                    .holds_for_ptr_version(Rc::as_ptr(&inst.class), class.mutation_version.get())
+                && class.metatype.is_none()
+            {
+                text.reserve(class.qualname.len() + 2 + spec.repr_fields.len() * 16);
+                text.push_str(&class.qualname);
+                text.push('(');
+                drop(class);
+                StartPlain::Run(format_plain_repr_run(&mut text, &inst, stamp, spec, 0))
+            } else {
+                StartPlain::Generic
+            };
+        }
+
+        if let StartPlain::Run(mut step) = start {
+            loop {
+                let next_idx = match step {
+                    ReprRunStep::Done => {
+                        text.push(')');
+                        return Ok(Value::string(text));
+                    }
+                    ReprRunStep::NeedRepr(idx, value) => {
+                        text.push_str(&repr_of(interp, &value)?);
+                        idx + 1
+                    }
+                    ReprRunStep::NeedGetAttr(idx) => {
+                        if idx > 0 {
+                            text.push_str(", ");
+                        }
+                        let name = &spec.repr_fields[idx];
+                        let value = interp.get_attr(this, name)?;
+                        text.push_str(name);
+                        text.push('=');
+                        if !push_primitive_repr(&mut text, &value) {
+                            text.push_str(&repr_of(interp, &value)?);
+                        }
+                        idx + 1
+                    }
+                };
+                if next_idx >= spec.repr_fields.len() {
+                    text.push(')');
+                    return Ok(Value::string(text));
+                }
+                // Re-validate the class stamp after any Python code (`__repr__`
+                // or `get_attr`) could have mutated the instance or class.
+                step = {
+                    let stamp_borrow = spec.plain_reads.borrow();
+                    let inst = instance.borrow();
+                    let version = inst.class.borrow().mutation_version.get();
+                    if let Some(stamp) = stamp_borrow.as_ref()
+                        && stamp.repr_plain
+                        && stamp.holds_for_ptr_version(Rc::as_ptr(&inst.class), version)
+                    {
+                        format_plain_repr_run(&mut text, &inst, stamp, spec, next_idx)
+                    } else {
+                        ReprRunStep::NeedGetAttr(next_idx)
+                    }
+                };
+            }
+        }
     }
     repr_body_generic(interp, this, spec)
 }
