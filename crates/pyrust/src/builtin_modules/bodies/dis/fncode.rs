@@ -185,7 +185,8 @@ pub(super) fn jump_target_pc(pc: usize, insn: &Insn) -> Option<usize> {
         | Insn::ForIterBackInt(_, _, k)
         | Insn::SetupExcept(k)
         | Insn::MatchExcept(_, k)
-        | Insn::MatchExceptStar(_, k) => i64::from(*k),
+        | Insn::MatchExceptStar(_, k)
+        | Insn::TypeIsGlobalJump { offset: k, .. } => i64::from(*k),
         Insn::GetItemSeqIntOrExit(_, _, _, k) => i64::from(*k),
         _ => return None,
     };
@@ -1377,6 +1378,43 @@ pub(super) fn decode_insn(
                 arg: Some(i64::from(*idx)),
                 argval: Value::string(&name),
                 argrepr: name,
+            }
+        }
+        Insn::TypeIsGlobal {
+            dst,
+            arg,
+            type_name_idx,
+            target_name_idx,
+            is_not,
+        } => {
+            let type_name = lookup_name(fncode, *type_name_idx);
+            let target_name = lookup_name(fncode, *target_name_idx);
+            let op = if *is_not { "is not" } else { "is" };
+            DecodedInsn {
+                opname: "TYPE_IS_GLOBAL",
+                opcode: 119,
+                arg: Some(i64::from(*target_name_idx)),
+                argval: Value::string(&target_name),
+                argrepr: format!("{type_name}(r{arg}) {op} {target_name} -> r{dst}"),
+            }
+        }
+        Insn::TypeIsGlobalJump {
+            arg,
+            type_name_idx,
+            target_name_idx,
+            jump_if_match,
+            offset,
+        } => {
+            let type_name = lookup_name(fncode, *type_name_idx);
+            let target_name = lookup_name(fncode, *target_name_idx);
+            let (t, _) = target(i64::from(*offset));
+            let op = if *jump_if_match { "is" } else { "is not" };
+            DecodedInsn {
+                opname: "TYPE_IS_GLOBAL_JUMP",
+                opcode: 120,
+                arg: Some(i64::from(*offset)),
+                argval: Value::int(t),
+                argrepr: format!("{type_name}(r{arg}) {op} {target_name} to {t}"),
             }
         }
     }

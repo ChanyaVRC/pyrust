@@ -26,6 +26,7 @@ fn insn_is_back_edge(insn: &Insn) -> bool {
         | Insn::CountCmpJumpTrue(_, _, _, _, k)
         | Insn::CountCmpJumpFalse(_, _, _, _, k)
         | Insn::CallInlineBinOp(_, k)
+        | Insn::TypeIsGlobalJump { offset: k, .. }
         if *k < 0
     ) || matches!(insn, Insn::GetItemSeqIntOrExit(_, _, _, k) if *k < 0)
 }
