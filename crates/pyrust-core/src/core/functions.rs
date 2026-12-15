@@ -1,11 +1,18 @@
 #[derive(Debug, Clone)]
 pub struct UserFunctionParam {
     pub name: crate::Symbol,
-    pub default: Option<Value>,
     pub is_args: bool,
     pub is_kwargs: bool,
     pub is_keyword_only: bool,
     pub is_positional_only: bool,
+    /// Index into [`UserFunctionParams::defaults`] when this parameter carries
+    /// a compile-time default expression, or [`Self::NO_DEFAULT`] (`u16::MAX`).
+    pub default_slot: u16,
+}
+
+impl UserFunctionParam {
+    /// Sentinel [`Self::default_slot`] indicating no compile-time default.
+    pub const NO_DEFAULT: u16 = u16::MAX;
 }
 
 /// Precomputed bind target for a parameter, resolved once at compile time
@@ -99,30 +106,339 @@ impl Default for DefaultsOverride {
     }
 }
 
-/// Immutable parameter slice shared via `Rc<[UserFunctionParam]>` (#4134).
+const POOL_PENDING_ANNOTS_CAP: usize = 16;
+const POOL_FN_DEFAULTS_CAP: usize = 16;
+
+thread_local! {
+    // Pool preserves the `Box` heap allocation itself so reuse avoids malloc/free.
+    #[allow(clippy::vec_box)]
+    static POOL_PENDING_ANNOTS: RefCell<Vec<Box<PendingAnnotations>>> =
+        const { RefCell::new(Vec::new()) };
+    #[allow(clippy::vec_box)]
+    static POOL_FN_DEFAULTS: RefCell<Vec<Box<smallvec::SmallVec<[Value; 4]>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Pending (unmaterialized) function annotations captured at `MakeFunction`
+/// time (#4149).
 ///
-/// For default-free functions (`FnProto::static_params = Some(...)`),
-/// `MakeFunction` clones a single `Rc` instead of allocating a fresh `Vec` and
-/// rebuilding every `UserFunctionParam` on each closure creation.  Per-function
-/// `f.__defaults__` / `f.__kwdefaults__` mutations live in `defaults_override`
-/// and never mutate `params` in place.
+/// `keys` shares the prototype's pre-allocated `Rc<[Value]>` key slice (0
+/// string allocations per closure, including `"return"`); `vals` stores the
+/// evaluated annotation values in declaration order (`SmallVec<[Value; 4]>`
+/// stays inline for up to 4 annotations).
+#[derive(Debug)]
+pub struct PendingAnnotations {
+    pub keys: Option<Rc<[Value]>>,
+    pub vals: smallvec::SmallVec<[Value; 4]>,
+}
+
+#[inline(never)]
+fn alloc_pending_annotations(keys: Rc<[Value]>) -> Box<PendingAnnotations> {
+    let mut boxed = POOL_PENDING_ANNOTS
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            Box::new(PendingAnnotations {
+                keys: None,
+                vals: smallvec::SmallVec::new(),
+            })
+        });
+    debug_assert!(boxed.vals.is_empty());
+    debug_assert!(boxed.keys.is_none());
+    boxed.keys = Some(keys);
+    boxed
+}
+
+#[inline(never)]
+fn recycle_pending_annotations(mut boxed: Box<PendingAnnotations>) {
+    // Drop owned Values and key slice BEFORE touching TLS so any re-entrant
+    // finalizer triggered during element drops never observes a borrowed pool.
+    boxed.vals.clear();
+    if boxed.vals.spilled() {
+        boxed.vals = smallvec::SmallVec::new();
+    }
+    boxed.keys = None;
+    let _ = POOL_PENDING_ANNOTS.try_with(|pool| {
+        if let Ok(mut p) = pool.try_borrow_mut()
+            && p.len() < POOL_PENDING_ANNOTS_CAP
+        {
+            p.push(boxed);
+        }
+    });
+}
+
+/// Owned handle to a pooled `Box<PendingAnnotations>` that returns its box to
+/// `POOL_PENDING_ANNOTS` on drop (after clearing all held `Value`s and keys).
+#[derive(Debug)]
+pub struct PooledPendingAnnotations(Option<Box<PendingAnnotations>>);
+
+impl PooledPendingAnnotations {
+    #[inline(always)]
+    pub fn as_ref_inner(&self) -> Option<&PendingAnnotations> {
+        self.0.as_deref()
+    }
+}
+
+impl std::ops::Deref for PooledPendingAnnotations {
+    type Target = PendingAnnotations;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_deref()
+            .expect("PooledPendingAnnotations only empty during Drop")
+    }
+}
+
+impl std::ops::DerefMut for PooledPendingAnnotations {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_deref_mut()
+            .expect("PooledPendingAnnotations only empty during Drop")
+    }
+}
+
+impl Drop for PooledPendingAnnotations {
+    fn drop(&mut self) {
+        if let Some(boxed) = self.0.take() {
+            recycle_pending_annotations(boxed);
+        }
+    }
+}
+
+/// Lazily materialized `f.__annotations__` state (#4149).
 ///
-/// Transparently wraps `Rc<[UserFunctionParam]>` so read sites keep slice
-/// methods/indexing via `Deref<Target = [UserFunctionParam]>` and `for p in
-/// &f.params` via `IntoIterator`.
+/// - `Empty`: unannotated function (or reset via `f.__annotations__ = None` /
+///   `del f.__annotations__`).
+/// - `Pending`: evaluated annotation values captured by `MakeFunction` without
+///   allocating or hashing a `PyDict`. Materialized into a pooled `PyDict` on
+///   first `f.__annotations__` read or `gc.get_referents(f)`, and traversed
+///   directly during cyclic GC collection.
+/// - `Materialized`: live `Value::dict(...)` object returned by repeated
+///   `f.__annotations__` reads (preserving `f.__annotations__ is f.__annotations__`).
+#[derive(Debug, Default)]
+pub enum UserFunctionAnnotations {
+    #[default]
+    Empty,
+    Pending(PooledPendingAnnotations),
+    Materialized(Value),
+}
+
+impl UserFunctionAnnotations {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self::Empty
+    }
+
+    /// Capture pending annotation values directly from a validated register
+    /// slice into a pooled `Box<PendingAnnotations>` (#4149).
+    #[inline(never)]
+    pub fn pending_from_slice(keys: Rc<[Value]>, vals: &[Value]) -> Self {
+        debug_assert_eq!(keys.len(), vals.len());
+        let mut boxed = alloc_pending_annotations(keys);
+        boxed.vals.extend(vals.iter().cloned());
+        Self::Pending(PooledPendingAnnotations(Some(boxed)))
+    }
+}
+
+impl Clone for UserFunctionAnnotations {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Pending(pooled) => match pooled.keys.as_ref() {
+                Some(keys) => Self::pending_from_slice(Rc::clone(keys), &pooled.vals),
+                None => Self::Empty,
+            },
+            Self::Materialized(val) => Self::Materialized(val.clone()),
+        }
+    }
+}
+
+#[inline(never)]
+fn alloc_boxed_defaults(vals: &[Value]) -> Box<smallvec::SmallVec<[Value; 4]>> {
+    let mut boxed = POOL_FN_DEFAULTS
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Box::new(smallvec::SmallVec::new()));
+    debug_assert!(boxed.is_empty());
+    boxed.extend(vals.iter().cloned());
+    boxed
+}
+
+#[inline(never)]
+fn recycle_boxed_defaults(mut boxed: Box<smallvec::SmallVec<[Value; 4]>>) {
+    // Drop owned Values BEFORE touching TLS to keep finalizer re-entrancy safe.
+    boxed.clear();
+    if boxed.spilled() {
+        *boxed = smallvec::SmallVec::new();
+    }
+    let _ = POOL_FN_DEFAULTS.try_with(|pool| {
+        if let Ok(mut p) = pool.try_borrow_mut()
+            && p.len() < POOL_FN_DEFAULTS_CAP
+        {
+            p.push(boxed);
+        }
+    });
+}
+
+/// Owned handle to a pooled `Box<SmallVec<[Value; 4]>>` recycled on drop.
+#[derive(Debug)]
+pub struct PooledDefaultsBox(Option<Box<smallvec::SmallVec<[Value; 4]>>>);
+
+impl PooledDefaultsBox {
+    #[inline(always)]
+    fn as_slice(&self) -> &[Value] {
+        self.0.as_deref().map_or(&[], smallvec::SmallVec::as_slice)
+    }
+}
+
+impl Drop for PooledDefaultsBox {
+    fn drop(&mut self) {
+        if let Some(boxed) = self.0.take() {
+            recycle_boxed_defaults(boxed);
+        }
+    }
+}
+
+/// Compact per-function storage for evaluated compile-time default values
+/// (#4149).
+///
+/// - 0..=2 defaults stay completely inline (zero TLS, zero heap allocation,
+///   zero pointer chase).
+/// - 3..=4 defaults use a TLS-pooled `Box<SmallVec<[Value; 4]>>` (zero heap
+///   allocation in loops while keeping `UserFunction <= 288 B`).
+/// - 5+ defaults spill cleanly inside the `SmallVec`.
+#[derive(Debug, Default)]
+pub enum UserFunctionDefaults {
+    #[default]
+    Empty,
+    Inline1(Value),
+    Inline2([Value; 2]),
+    Boxed(PooledDefaultsBox),
+}
+
+impl UserFunctionDefaults {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    pub fn from_slice(vals: &[Value]) -> Self {
+        match vals {
+            [] => Self::Empty,
+            [a] => Self::Inline1(a.clone()),
+            [a, b] => Self::Inline2([a.clone(), b.clone()]),
+            _ => Self::Boxed(PooledDefaultsBox(Some(alloc_boxed_defaults(vals)))),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline1(a) => std::slice::from_ref(a),
+            Self::Inline2(pair) => pair.as_slice(),
+            Self::Boxed(pooled) => pooled.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+impl Clone for UserFunctionDefaults {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Inline1(a) => Self::Inline1(a.clone()),
+            Self::Inline2([a, b]) => Self::Inline2([a.clone(), b.clone()]),
+            Self::Boxed(pooled) => Self::Boxed(PooledDefaultsBox(Some(alloc_boxed_defaults(
+                pooled.as_slice(),
+            )))),
+        }
+    }
+}
+
+/// Immutable parameter descriptors shared via `Rc<[UserFunctionParam]>` paired
+/// with compact per-function default values (#4134, #4149).
+///
+/// Every prototype (with or without defaults) shares its immutable `meta` slice
+/// across all closures; per-function default values live in `defaults` with
+/// zero heap allocation for `<= 4` defaults. Per-function `f.__defaults__` /
+/// `f.__kwdefaults__` mutations live in `defaults_override` and never mutate
+/// `params` in place.
+///
+/// Implements `Deref<Target = [UserFunctionParam]>` and `IntoIterator` over
+/// `meta` so existing read sites keep slice indexing and iteration unchanged.
 #[derive(Debug, Clone)]
-#[repr(transparent)]
-pub struct UserFunctionParams(pub Rc<[UserFunctionParam]>);
+pub struct UserFunctionParams {
+    pub meta: Rc<[UserFunctionParam]>,
+    pub defaults: UserFunctionDefaults,
+}
 
 impl UserFunctionParams {
     #[inline]
     pub fn empty() -> Self {
-        Self(Rc::from([]))
+        Self {
+            meta: Rc::from([]),
+            defaults: UserFunctionDefaults::Empty,
+        }
+    }
+
+    #[inline]
+    pub fn from_meta(meta: Rc<[UserFunctionParam]>) -> Self {
+        Self {
+            meta,
+            defaults: UserFunctionDefaults::Empty,
+        }
+    }
+
+    #[inline]
+    pub fn with_meta_and_defaults(
+        meta: Rc<[UserFunctionParam]>,
+        defaults: UserFunctionDefaults,
+    ) -> Self {
+        Self { meta, defaults }
     }
 
     #[inline]
     pub fn from_vec(params: Vec<UserFunctionParam>) -> Self {
-        Self(Rc::from(params))
+        Self {
+            meta: Rc::from(params),
+            defaults: UserFunctionDefaults::Empty,
+        }
+    }
+
+    /// Share the immutable parameter metadata while clearing compile-time
+    /// default values (used by `types.FunctionType` / `f.__code__` rebinding).
+    #[inline]
+    pub fn without_defaults(&self) -> Self {
+        Self {
+            meta: Rc::clone(&self.meta),
+            defaults: UserFunctionDefaults::Empty,
+        }
+    }
+
+    /// Return the compile-time default value for parameter `param_idx`, if any.
+    #[inline(always)]
+    pub fn default_at(&self, param_idx: usize) -> Option<&Value> {
+        let slot = self.meta.get(param_idx)?.default_slot;
+        if slot == UserFunctionParam::NO_DEFAULT {
+            return None;
+        }
+        self.defaults.as_slice().get(slot as usize)
+    }
+
+    /// Return `true` if parameter `param_idx` carries a compile-time default.
+    #[inline(always)]
+    pub fn has_default_at(&self, param_idx: usize) -> bool {
+        self.default_at(param_idx).is_some()
     }
 }
 
@@ -142,15 +458,15 @@ impl From<Vec<UserFunctionParam>> for UserFunctionParams {
 
 impl From<Rc<[UserFunctionParam]>> for UserFunctionParams {
     #[inline]
-    fn from(params: Rc<[UserFunctionParam]>) -> Self {
-        Self(params)
+    fn from(meta: Rc<[UserFunctionParam]>) -> Self {
+        Self::from_meta(meta)
     }
 }
 
 impl FromIterator<UserFunctionParam> for UserFunctionParams {
     #[inline]
     fn from_iter<T: IntoIterator<Item = UserFunctionParam>>(iter: T) -> Self {
-        Self(Rc::from_iter(iter))
+        Self::from_meta(Rc::from_iter(iter))
     }
 }
 
@@ -159,7 +475,7 @@ impl std::ops::Deref for UserFunctionParams {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.meta
     }
 }
 
@@ -169,7 +485,7 @@ impl<'a> IntoIterator for &'a UserFunctionParams {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.meta.iter()
     }
 }
 
@@ -263,16 +579,15 @@ pub struct UserFunction {
     /// `get_attr("__dict__")` can initialize the dict through a shared
     /// `Rc<UserFunction>` without requiring `&mut self`.
     pub attrs: RefCell<Option<Rc<RefCell<Value>>>>,
-    /// `f.__annotations__` — dict mapping annotated parameter names (and
-    /// `'return'` for the return annotation) to their evaluated annotation
-    /// values.  Populated at function-definition time (matching CPython's
-    /// runtime evaluation semantics).  User code may replace the entire dict
-    /// via `f.__annotations__ = {...}`.
+    /// `f.__annotations__` — lazily materialized annotation state (#4149).
     ///
-    /// Stored as a `Value` (always `Value::dict(...)`) so that repeated
-    /// attribute reads return the *same* dict object (Rc identity), matching
-    /// CPython: `f.__annotations__ is f.__annotations__` is `True`.
-    pub annotations: RefCell<Value>,
+    /// Populated at function-definition time (matching CPython's runtime
+    /// evaluation semantics) as [`UserFunctionAnnotations::Pending`] without
+    /// allocating or hashing a `PyDict`, and materialized into a pooled
+    /// `Value::dict(...)` on first `f.__annotations__` access or
+    /// `gc.get_referents(f)` so repeated reads return the *same* dict object
+    /// (`f.__annotations__ is f.__annotations__`).
+    pub annotations: RefCell<UserFunctionAnnotations>,
     /// Lazily-boxed per-object overrides for `f.__defaults__` /
     /// `f.__kwdefaults__` (#2395).  `None` (the common case — virtually every
     /// function/closure) costs a single null pointer and leaves the binder
@@ -377,18 +692,31 @@ impl UserFunction {
     /// function cannot enter the VM call trampoline (#3159).
     pub const TRAMPOLINE_INELIGIBLE: u16 = u16::MAX;
 
-    /// High bit of [`Self::trampoline_arity`] marking a positional `*args`-only
-    /// trampoline-eligible callee (#4144): `nfixed` fixed positional parameters
-    /// (`0..TRAMPOLINE_ARITY_MASK`) followed by `*args` as the last parameter
-    /// (no `**kwargs`, no keyword-only parameters, no own cells, no exception
-    /// handlers, non-generator, non-coroutine). Plain exact-arity calls still
-    /// match `nsupplied == trampoline_arity` in a single integer compare because
-    /// call-site `argc <= 256 < TRAMPOLINE_VARARGS_FLAG`.
+    /// High bit (bit 15) of [`Self::trampoline_arity`] marking a positional
+    /// `*args`-bearing trampoline-eligible callee (#4144, #4149): `nfixed`
+    /// fixed positional parameters (`0..TRAMPOLINE_PLAIN_LIMIT`) followed by
+    /// `*args` (and optionally `**kwargs` when [`Self::TRAMPOLINE_VARKW_FLAG`]
+    /// is also set; no keyword-only parameters, no own cells, no exception
+    /// handlers, non-generator, non-coroutine).
     pub const TRAMPOLINE_VARARGS_FLAG: u16 = 0x8000;
 
-    /// Mask extracting `nfixed` from a [`Self::TRAMPOLINE_VARARGS_FLAG`]-tagged
-    /// [`Self::trampoline_arity`] value (#4144).
-    pub const TRAMPOLINE_ARITY_MASK: u16 = 0x7FFF;
+    /// Bit 13 of [`Self::trampoline_arity`] marking a `**kwargs`-bearing
+    /// trampoline-eligible callee (#4149): `nfixed` fixed positional parameters
+    /// optionally followed by `*args` (when [`Self::TRAMPOLINE_VARARGS_FLAG`]
+    /// is also set) and `**kwargs` as the final parameter (no keyword-only
+    /// parameters, no own cells, no exception handlers, non-generator,
+    /// non-coroutine).
+    pub const TRAMPOLINE_VARKW_FLAG: u16 = 0x2000;
+
+    /// Upper bound (exclusive) on plain positional [`Self::trampoline_arity`]
+    /// values: any value `< TRAMPOLINE_PLAIN_LIMIT` is a plain positional
+    /// callee with `nfixed = raw`, while values `>= TRAMPOLINE_PLAIN_LIMIT`
+    /// carry variadic flag bits or [`Self::TRAMPOLINE_INELIGIBLE`].
+    pub const TRAMPOLINE_PLAIN_LIMIT: u16 = Self::TRAMPOLINE_VARKW_FLAG;
+
+    /// Mask extracting `nfixed` from a variadic-flagged
+    /// [`Self::trampoline_arity`] value (#4144, #4149).
+    pub const TRAMPOLINE_ARITY_MASK: u16 = 0x1FFF;
 
     /// `f.__name__`: the user override (`f.__name__ = …`) when set, else the
     /// declared `name` (#2256).
@@ -601,23 +929,86 @@ impl UserFunction {
 
     /// `f.__annotations__` — the function's annotation dict.
     ///
-    /// Lazily materialised (#2256): a function with no annotations stores the
-    /// `Value::unset()` sentinel rather than an eagerly-allocated empty dict, so
-    /// the (very common) unannotated function/closure does not each carry a heap
-    /// dict.  On first access the empty dict is created and stored, so repeated
-    /// reads return the same object — matching CPython's
-    /// `f.__annotations__ is f.__annotations__` identity.  `unset()` is never a
-    /// user-visible value, so it is unambiguous as the "not yet created" marker.
+    /// Lazily materialised (#2256, #4149): both unannotated (`Empty`) and
+    /// annotated (`Pending`) functions defer `PyDict` creation until first
+    /// `f.__annotations__` access (or `gc.get_referents(f)` for `Pending`),
+    /// storing the materialized `Value::dict(...)` back so repeated reads
+    /// return the exact same object (`f.__annotations__ is f.__annotations__`).
     pub fn annotations_value(&self) -> Value {
         {
             let cur = self.annotations.borrow();
-            if !cur.is_unset() {
-                return cur.clone();
+            if let UserFunctionAnnotations::Materialized(ref dict) = *cur {
+                return dict.clone();
             }
         }
-        let dict = Value::dict(PyDict::default());
-        *self.annotations.borrow_mut() = dict.clone();
+        self.materialize_annotations_cold()
+    }
+
+    #[inline(never)]
+    fn materialize_annotations_cold(&self) -> Value {
+        let prev = self.annotations.replace(UserFunctionAnnotations::Empty);
+        let dict = match prev {
+            UserFunctionAnnotations::Empty => {
+                match Value::dict_presized_with(0, true, |_| Ok::<(), std::convert::Infallible>(()))
+                {
+                    Ok(dict) => dict,
+                    Err(never) => match never {},
+                }
+            }
+            UserFunctionAnnotations::Materialized(v) => v,
+            UserFunctionAnnotations::Pending(mut pooled) => {
+                let len = pooled.vals.len();
+                let dict = match Value::dict_presized_with(len, true, |d| {
+                    let PendingAnnotations { keys, vals } = &mut *pooled;
+                    if let Some(keys) = keys.as_ref() {
+                        debug_assert_eq!(keys.len(), vals.len());
+                        for (k, v) in keys.iter().zip(vals.drain(..)) {
+                            d.insert(PyKey::Str(k.clone()), v);
+                        }
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                }) {
+                    Ok(dict) => dict,
+                    Err(never) => match never {},
+                };
+                drop(pooled);
+                dict
+            }
+        };
+        *self.annotations.borrow_mut() = UserFunctionAnnotations::Materialized(dict.clone());
         dict
+    }
+
+    /// Materialize pending annotations into a live dict if currently
+    /// [`UserFunctionAnnotations::Pending`] (used by `gc.get_referents(f)`).
+    /// Leaves [`UserFunctionAnnotations::Empty`] untouched so unannotated
+    /// functions do not spuriously materialize `{}`.
+    pub fn materialize_annotations_if_pending(&self) {
+        let is_pending = self
+            .annotations
+            .try_borrow()
+            .is_ok_and(|a| matches!(*a, UserFunctionAnnotations::Pending(_)));
+        if is_pending {
+            let _ = self.materialize_annotations_cold();
+        }
+    }
+
+    /// Assign `f.__annotations__ = dict_value` (#4149), dropping any prior
+    /// pending annotations outside the `RefCell` borrow.
+    pub fn set_annotations(&self, dict_value: Value) {
+        let prev = self
+            .annotations
+            .replace(UserFunctionAnnotations::Materialized(dict_value));
+        drop(prev);
+    }
+
+    /// Reset `f.__annotations__` (`f.__annotations__ = None` or
+    /// `del f.__annotations__`) to [`UserFunctionAnnotations::Empty`] (#4149).
+    /// The next `f.__annotations__` read lazily allocates a fresh empty dict,
+    /// matching CPython 3.12.3 identity and `gc.get_referents` semantics.
+    pub fn reset_annotations(&self) {
+        let prev = self.annotations.replace(UserFunctionAnnotations::Empty);
+        drop(prev);
     }
 
     /// Indices into `params` of the positional-or-keyword parameters (i.e. the
@@ -692,7 +1083,7 @@ impl UserFunction {
         }
         let defs: Vec<Value> = self
             .positional_param_indices()
-            .filter_map(|i| self.params[i].default.clone())
+            .filter_map(|i| self.params.default_at(i).cloned())
             .collect();
         if defs.is_empty() {
             Value::none()
@@ -709,9 +1100,9 @@ impl UserFunction {
             return ov;
         }
         let mut d: PyDict = PyDict::default();
-        for p in &self.params {
+        for (i, p) in self.params.iter().enumerate() {
             if p.is_keyword_only
-                && let Some(def) = &p.default
+                && let Some(def) = self.params.default_at(i)
             {
                 d.insert(PyKey::str_from(p.name), def.clone());
             }
@@ -726,7 +1117,7 @@ impl UserFunction {
     /// Resolve the default value bound to positional-or-keyword parameter
     /// `params[pi]` at call time, honouring an `f.__defaults__` override (#2395).
     ///
-    /// With no override this is just `params[pi].default` (one borrow + null
+    /// With no override this is just `params.default_at(pi)` (one borrow + null
     /// check — the common case stays off the allocation path).  With an override
     /// tuple of length `n`, CPython aligns it to the *last n* positional params,
     /// so `params[pi]` receives a default only when its position among the
@@ -735,7 +1126,7 @@ impl UserFunction {
     pub fn positional_default(&self, pi: usize) -> Option<Value> {
         let ov = self.defaults_override_slot();
         if ov.is_unset() {
-            return self.params.get(pi).and_then(|p| p.default.clone());
+            return self.params.default_at(pi).cloned();
         }
         let slice = ov.as_tuple()?; // override is `None` → no positional defaults
         // Position of `pi` among the positional params.
@@ -761,7 +1152,7 @@ impl UserFunction {
         let param = self.params.get(pi)?;
         let ov = self.kwdefaults_override_slot();
         if ov.is_unset() {
-            return param.default.clone();
+            return self.params.default_at(pi).cloned();
         }
         ov.as_dict()
             .and_then(|d| d.get(&StrKey(&param.name)).cloned())

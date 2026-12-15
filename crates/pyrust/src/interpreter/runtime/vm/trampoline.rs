@@ -43,11 +43,10 @@ const TRAMP_ARENA_CAPACITY: usize = 16 * 1024;
 #[cold]
 #[inline(never)]
 fn vm_tramp_omitted_defaults_ok(f: &pyrust_core::UserFunction, nsupplied: usize) -> bool {
-    f.trampoline_arity.get() < pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
+    f.trampoline_arity.get() < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT
         && f.defaults_override.borrow().is_none()
-        && f.params
-            .get(nsupplied..)
-            .is_some_and(|omitted| omitted.iter().all(|p| p.default.is_some()))
+        && nsupplied <= f.params.len()
+        && (nsupplied..f.params.len()).all(|i| f.params.has_default_at(i))
 }
 
 /// Cheap bound-method pre-check: can a call supplying `nsupplied` positional
@@ -65,7 +64,7 @@ fn vm_tramp_arity_may_fit(trampoline_arity: u16, nsupplied: usize) -> bool {
     let arity = trampoline_arity as usize;
     arity == nsupplied
         || (arity > nsupplied
-            && trampoline_arity < pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG)
+            && trampoline_arity < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT)
 }
 
 /// Bind the omitted trailing parameters of a call that supplied `nsupplied`
@@ -83,7 +82,7 @@ fn vm_tramp_fill_omitted_defaults(
 ) {
     for i in nsupplied..f.trampoline_arity.get() as usize {
         if let pyrust_core::ParamBind::Reg(r) = f.param_binds[i]
-            && let Some(default) = &f.params[i].default
+            && let Some(default) = f.params.default_at(i)
         {
             arena[base + r as usize] = default.clone();
         }
@@ -108,9 +107,9 @@ unsafe fn vm_tramp_write_omitted_defaults_uninit(
     arity: usize,
 ) {
     for i in nsupplied..arity {
-        let default = f.params[i]
-            .default
-            .as_ref()
+        let default = f
+            .params
+            .default_at(i)
             .expect("omitted default validated before trampoline bind");
         // SAFETY: caller guarantees `dst.add(i)` is valid uninit spare capacity.
         unsafe {
@@ -198,7 +197,7 @@ fn vm_tramp_check_gate<'a>(
     let raw = f.trampoline_arity.get();
     let arity = raw as usize;
     if nsupplied != arity
-        && (raw >= pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
+        && (raw >= pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT
             || nsupplied > arity
             || !vm_tramp_omitted_defaults_ok(f, nsupplied))
     {
@@ -765,11 +764,13 @@ impl Interpreter {
         Ok(TrampEnter::Entered)
     }
 
-    /// Fast positional `*args`-only lane inside [`Self::vm_tramp_try_variadic`]
-    /// (#4144): uses the precomputed `TRAMPOLINE_VARARGS_FLAG | nfixed` tag to
-    /// skip `variadic_trampoline_shape`, `params`/`param_binds` scans, double
-    /// `precompiled_code` downcasts, `SmallVec` double-cloning, and
-    /// `defaults_override` borrowing when `nsupplied >= nfixed`.
+    /// Fast positional variadic lane inside [`Self::vm_tramp_try_variadic`]
+    /// (#4144, #4149): uses the precomputed `TRAMPOLINE_VARARGS_FLAG` /
+    /// `TRAMPOLINE_VARKW_FLAG` tags to handle `def f(x, *a)`, `def f(x, **k)`,
+    /// and `def f(x, *a, **k)` directly — skipping `variadic_trampoline_shape`,
+    /// `params`/`param_binds` scans, double `precompiled_code` downcasts,
+    /// `SmallVec` double-cloning, and `defaults_override` borrowing when
+    /// `nsupplied >= nfixed`.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn vm_tramp_enter_varargs_fast(
@@ -779,16 +780,20 @@ impl Interpreter {
         recv: Option<Value>,
         args_base: u32,
         argc: u8,
-        nfixed: usize,
+        raw_arity: u16,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
+        let has_varargs = raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG != 0;
+        let has_varkw = raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARKW_FLAG != 0;
+        let nfixed = (raw_arity & pyrust_core::UserFunction::TRAMPOLINE_ARITY_MASK) as usize;
         let has_recv = recv.is_some();
         let nsupplied = (argc as usize) + usize::from(has_recv);
+        if !has_varargs && nsupplied > nfixed {
+            return Ok(TrampEnter::Fallback(()));
+        }
         if nsupplied < nfixed
             && (f.defaults_override.borrow().is_some()
-                || f.params[nsupplied..nfixed]
-                    .iter()
-                    .any(|p| p.default.is_none()))
+                || (nsupplied..nfixed).any(|i| !f.params.has_default_at(i)))
         {
             return Ok(TrampEnter::Fallback(()));
         }
@@ -802,16 +807,18 @@ impl Interpreter {
         else {
             return Ok(TrampEnter::Fallback(()));
         };
+        let next_slot = nfixed + usize::from(has_varargs) + usize::from(has_varkw);
         debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
-        debug_assert_eq!(f.params.len(), nfixed + 1);
-        debug_assert!(f.params[nfixed].is_args);
+        debug_assert_eq!(f.params.len(), next_slot);
+        debug_assert!(!has_varargs || f.params[nfixed].is_args);
+        debug_assert!(!has_varkw || f.params[nfixed + usize::from(has_varargs)].is_kwargs);
         debug_assert!(
             f.param_binds
                 .iter()
                 .enumerate()
                 .all(|(i, b)| *b == pyrust_core::ParamBind::Reg(i as u32))
         );
-        debug_assert!(nfixed < callee_code.num_regs as usize);
+        debug_assert!(next_slot <= callee_code.num_regs as usize);
         let num_regs = callee_code.num_regs as usize;
         let Some(base) = vm_tramp_arena_reserve(num_regs, &mut self.tramp_arena) else {
             return Ok(TrampEnter::Fallback(()));
@@ -838,16 +845,19 @@ impl Interpreter {
             )));
         }
         debug_assert_eq!(self.tramp_arena.len(), base);
+        let kwargs_dict = has_varkw.then(vm_tramp_empty_kwargs);
         if let Some(recv) = recv {
             if nfixed > 0 {
                 let fixed_from_args = (nfixed - 1).min(args_slice.len());
-                let star_tuple = if args_slice.len() > nfixed - 1 {
-                    Value::tuple_from_slice(&args_slice[nfixed - 1..])
-                } else {
-                    Value::tuple_from_slice(&[])
-                };
-                // SAFETY: `base + num_regs <= capacity`, `nfixed < num_regs`,
-                // and `param_binds[0..=nfixed] == Reg(0..=nfixed)`.
+                let star_tuple = has_varargs.then(|| {
+                    if args_slice.len() > nfixed - 1 {
+                        Value::tuple_from_slice(&args_slice[nfixed - 1..])
+                    } else {
+                        Value::tuple_from_slice(&[])
+                    }
+                });
+                // SAFETY: `base + num_regs <= capacity`, `next_slot <= num_regs`,
+                // and `param_binds[0..next_slot] == Reg(0..next_slot)`.
                 unsafe {
                     let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
                     dst_ptr.write(recv);
@@ -857,13 +867,25 @@ impl Interpreter {
                     if nsupplied < nfixed {
                         vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, nsupplied, nfixed);
                     }
-                    dst_ptr.add(nfixed).write(star_tuple);
-                    for i in (nfixed + 1)..num_regs {
+                    let mut tail = nfixed;
+                    if let Some(star) = star_tuple {
+                        dst_ptr.add(tail).write(star);
+                        tail += 1;
+                    }
+                    if let Some(kw) = kwargs_dict {
+                        dst_ptr.add(tail).write(kw);
+                        tail += 1;
+                    }
+                    debug_assert_eq!(tail, next_slot);
+                    for i in tail..num_regs {
                         dst_ptr.add(i).write(Value::unset());
                     }
                     self.tramp_arena.set_len(base + num_regs);
                 }
             } else {
+                // `recv.is_some()` and `nfixed == 0` implies `has_varargs`
+                // because `!has_varargs && nsupplied > nfixed` returned above.
+                debug_assert!(has_varargs);
                 let star_tuple = match args_slice {
                     [] => Value::tuple_from_slice(std::slice::from_ref(&recv)),
                     [a] => Value::tuple_pair(recv, a.clone()),
@@ -875,11 +897,17 @@ impl Interpreter {
                         Value::tuple(items)
                     }
                 };
-                // SAFETY: `1 <= num_regs` and `param_binds[0] == Reg(0)`.
+                // SAFETY: `next_slot <= num_regs` and `param_binds[0..next_slot] == Reg(0..next_slot)`.
                 unsafe {
                     let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
                     dst_ptr.write(star_tuple);
-                    for i in 1..num_regs {
+                    let mut tail = 1usize;
+                    if let Some(kw) = kwargs_dict {
+                        dst_ptr.add(tail).write(kw);
+                        tail += 1;
+                    }
+                    debug_assert_eq!(tail, next_slot);
+                    for i in tail..num_regs {
                         dst_ptr.add(i).write(Value::unset());
                     }
                     self.tramp_arena.set_len(base + num_regs);
@@ -887,13 +915,15 @@ impl Interpreter {
             }
         } else {
             let nbound = args_slice.len().min(nfixed);
-            let star_tuple = if args_slice.len() > nfixed {
-                Value::tuple_from_slice(&args_slice[nfixed..])
-            } else {
-                Value::tuple_from_slice(&[])
-            };
-            // SAFETY: `base + num_regs <= capacity`, `nfixed < num_regs`,
-            // and `param_binds[0..=nfixed] == Reg(0..=nfixed)`.
+            let star_tuple = has_varargs.then(|| {
+                if args_slice.len() > nfixed {
+                    Value::tuple_from_slice(&args_slice[nfixed..])
+                } else {
+                    Value::tuple_from_slice(&[])
+                }
+            });
+            // SAFETY: `base + num_regs <= capacity`, `next_slot <= num_regs`,
+            // and `param_binds[0..next_slot] == Reg(0..next_slot)`.
             unsafe {
                 let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
                 for (i, arg) in args_slice[..nbound].iter().enumerate() {
@@ -902,8 +932,17 @@ impl Interpreter {
                 if args_slice.len() < nfixed {
                     vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, args_slice.len(), nfixed);
                 }
-                dst_ptr.add(nfixed).write(star_tuple);
-                for i in (nfixed + 1)..num_regs {
+                let mut tail = nfixed;
+                if let Some(star) = star_tuple {
+                    dst_ptr.add(tail).write(star);
+                    tail += 1;
+                }
+                if let Some(kw) = kwargs_dict {
+                    dst_ptr.add(tail).write(kw);
+                    tail += 1;
+                }
+                debug_assert_eq!(tail, next_slot);
+                for i in tail..num_regs {
                     dst_ptr.add(i).write(Value::unset());
                 }
                 self.tramp_arena.set_len(base + num_regs);
@@ -1246,7 +1285,7 @@ impl Interpreter {
             // Present for every closure of the prototype the plan was built
             // for, since no `__defaults__` override is installed; decline
             // defensively rather than leave the parameter unbound.
-            let Some(default) = &f.params[pi as usize].default else {
+            let Some(default) = f.params.default_at(pi as usize) else {
                 Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };
@@ -1304,17 +1343,12 @@ impl Interpreter {
         }
         let raw_arity = f.trampoline_arity.get();
         if raw_arity != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
-            && raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG != 0
+            && raw_arity
+                & (pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
+                    | pyrust_core::UserFunction::TRAMPOLINE_VARKW_FLAG)
+                != 0
         {
-            return self.vm_tramp_enter_varargs_fast(
-                dst,
-                f,
-                recv,
-                args_base,
-                argc,
-                (raw_arity & pyrust_core::UserFunction::TRAMPOLINE_ARITY_MASK) as usize,
-                st,
-            );
+            return self.vm_tramp_enter_varargs_fast(dst, f, recv, args_base, argc, raw_arity, st);
         }
         if f.defaults_override.borrow().is_some() {
             return Ok(TrampEnter::Fallback(()));
@@ -1330,10 +1364,9 @@ impl Interpreter {
         let nbound = nsupplied.min(shape.nfixed);
         let kwonly =
             shape.star.map_or(shape.nfixed, |s| s + 1)..shape.varkw.unwrap_or(params.len());
-        if params[nbound..shape.nfixed]
-            .iter()
-            .chain(&params[kwonly.clone()])
-            .any(|p| p.default.is_none())
+        if (nbound..shape.nfixed)
+            .chain(kwonly.clone())
+            .any(|i| !params.has_default_at(i))
         {
             return Ok(TrampEnter::Fallback(()));
         }
@@ -1378,7 +1411,7 @@ impl Interpreter {
             pi += 1;
         }
         for omitted in (nbound..shape.nfixed).chain(kwonly) {
-            if let Some(default) = &params[omitted].default {
+            if let Some(default) = params.default_at(omitted) {
                 vm_tramp_bind_param(&mut self.tramp_arena, base, f, omitted, default.clone());
             }
         }
@@ -1532,7 +1565,7 @@ impl Interpreter {
         for &omitted in &plan.omitted {
             // Present while no `__defaults__` override is installed (see
             // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
-            let Some(default) = &f.params[omitted as usize].default else {
+            let Some(default) = f.params.default_at(omitted as usize) else {
                 Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };
@@ -1658,7 +1691,7 @@ impl Interpreter {
         for &pi in &kw_plan.omitted {
             // Present while no `__defaults__` override is installed (see
             // `vm_tramp_try_kw_plan`); decline rather than leave it unbound.
-            let Some(default) = &f.params[pi as usize].default else {
+            let Some(default) = f.params.default_at(pi as usize) else {
                 Value::truncate_values(&mut self.tramp_arena, base);
                 return Ok(TrampEnter::Fallback(()));
             };

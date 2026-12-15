@@ -324,6 +324,14 @@ fn collect_direct_referents(value: &Value, out: &mut Vec<Value>) {
         return;
     }
 
+    if let ValueKind::UserFunction(func) = value.kind() {
+        // Materialize pending lazy annotations into a live dict so
+        // `gc.get_referents(f)` observes the dict referent instead of raw
+        // internal pending values (#4149). Unannotated functions (`Empty`)
+        // remain unmaterialized, matching CPython 3.12.3.
+        func.materialize_annotations_if_pending();
+    }
+
     let unwrap_cell_direct = pyrust_builtins::cell::is_cell(value);
     let mut sink = ReferentSink {
         out,

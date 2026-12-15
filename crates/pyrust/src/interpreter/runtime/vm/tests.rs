@@ -227,7 +227,7 @@ mod vm_tests {
             module: RefCell::new(Value::unset()),
             doc: RefCell::new(Value::none()),
             attrs: RefCell::new(None),
-            annotations: RefCell::new(Value::unset()),
+            annotations: RefCell::new(pyrust_core::UserFunctionAnnotations::Empty),
             defaults_override: RefCell::new(None),
             params: UserFunctionParams::empty(),
             param_binds: Rc::new(Vec::new()),
@@ -2002,10 +2002,16 @@ def has_fixed_and_args(a, b=10, *args):
     return (a, b, args)
 def has_args_and_kwargs(*args, **kwargs):
     return (args, kwargs)
+def has_fixed_args_kwargs(a, b=10, *args, **kwargs):
+    return (a, b, args, kwargs)
 def has_args_and_kwonly(*args, k=1):
     return (args, k)
+def has_args_kwonly_kwargs(*args, k=1, **kwargs):
+    return (args, k, kwargs)
 def has_kwargs(**kwargs):
     return kwargs
+def has_fixed_and_kwargs(a, b=10, **kwargs):
+    return (a, b, kwargs)
 def has_kwonly(a, *, b):
     return a + b
 def uses_global(x):
@@ -2081,13 +2087,25 @@ cm_fn = C.__dict__['cm']
         );
         assert_eq!(
             arity_of("has_args_and_kwargs"),
-            UserFunction::TRAMPOLINE_INELIGIBLE
+            UserFunction::TRAMPOLINE_VARARGS_FLAG | UserFunction::TRAMPOLINE_VARKW_FLAG
+        );
+        assert_eq!(
+            arity_of("has_fixed_args_kwargs"),
+            UserFunction::TRAMPOLINE_VARARGS_FLAG | UserFunction::TRAMPOLINE_VARKW_FLAG | 2
         );
         assert_eq!(
             arity_of("has_args_and_kwonly"),
             UserFunction::TRAMPOLINE_INELIGIBLE
         );
-        assert_eq!(arity_of("has_kwargs"), UserFunction::TRAMPOLINE_INELIGIBLE);
+        assert_eq!(
+            arity_of("has_args_kwonly_kwargs"),
+            UserFunction::TRAMPOLINE_INELIGIBLE
+        );
+        assert_eq!(arity_of("has_kwargs"), UserFunction::TRAMPOLINE_VARKW_FLAG);
+        assert_eq!(
+            arity_of("has_fixed_and_kwargs"),
+            UserFunction::TRAMPOLINE_VARKW_FLAG | 2
+        );
         assert_eq!(arity_of("has_kwonly"), UserFunction::TRAMPOLINE_INELIGIBLE);
         // A `global` declaration no longer disqualifies a callee (#3423).
         assert_eq!(arity_of("uses_global"), 1);

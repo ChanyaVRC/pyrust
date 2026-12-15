@@ -47,8 +47,8 @@ impl Interpreter {
                     "__dict__" => Err(pyrust_core::type_err!("cannot delete __dict__")),
                     "__annotations__" => {
                         // CPython allows `del f.__annotations__`; it resets the
-                        // dict to a fresh empty dict (new object).
-                        *func.annotations.borrow_mut() = Value::dict(PyDict::default());
+                        // slot so the next read lazily yields a fresh empty dict.
+                        func.reset_annotations();
                         Ok(())
                     }
                     "__code__" if func.kind == UserFunctionKind::Regular => Err(
