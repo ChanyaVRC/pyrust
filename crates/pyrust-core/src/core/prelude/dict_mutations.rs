@@ -315,6 +315,172 @@ impl PyDict {
         replaced
     }
 
+    /// Populate an empty, freshly-initialized or recycled `PyDict` from
+    /// compile-time distinct constant string keys with precomputed
+    /// [`PyKeyHasher`] hashes and parallel already-validated values.
+    ///
+    /// Returns whether any inserted value is GC-trackable (`str` keys are
+    /// never GC-trackable). Skips runtime key hashing, key equality checks,
+    /// `prepare_python_insert`, and per-key `structural_version` bumps.
+    #[inline]
+    pub(crate) fn fill_distinct_prehashed_str_keys(
+        &mut self,
+        keys: &[(Value, u64)],
+        values: &[Value],
+    ) -> bool {
+        use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
+
+        debug_assert!(self.entries.is_empty());
+        debug_assert_eq!(keys.len(), values.len());
+        debug_assert!(!keys.is_empty());
+        debug_assert_eq!(self.live_object_key_count, 0);
+        debug_assert_eq!(self.live_dynamic_key_count, 0);
+        debug_assert!(self.python_hash_index.is_none());
+        debug_assert!(self.python_hash_mutation_journal.is_none());
+
+        let n = keys.len();
+        if self.entries.capacity() < n {
+            self.entries.reserve(n);
+        }
+        self.python_hash_initial_table_size = if n <= 5 {
+            8
+        } else {
+            DictPythonHashIndex::table_size_for_capacity(n)
+        };
+        self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
+        self.python_key_table_kind = DictKeyTableKind::Unicode;
+
+        let mut needs_gc_track = false;
+        for ((key, hash), value) in keys.iter().zip(values.iter()) {
+            debug_assert!(key.is_str());
+            debug_assert_eq!(
+                *hash,
+                PyKeyHasher::hash_str(key.as_str().unwrap_or("")),
+                "precomputed const-key hash mismatch"
+            );
+            if !needs_gc_track && value_gc_may_be_tracked(value) {
+                needs_gc_track = true;
+            }
+            match self.entries.raw_entry_mut_v1().from_hash(*hash, |_| false) {
+                RawEntryMut::Vacant(vac) => {
+                    vac.insert_hashed_nocheck(*hash, PyKey::Str(key.clone()), value.clone());
+                }
+                RawEntryMut::Occupied(_) => {
+                    unreachable!("from_hash with |_| false cannot match an occupied entry");
+                }
+            }
+        }
+        self.structural_version = n as u64;
+        needs_gc_track
+    }
+
+    /// Populate an empty, freshly-initialized or recycled `PyDict` from
+    /// compile-time constant string keys that may contain duplicates (e.g.
+    /// `{"a": f(), "a": g()}`), preserving CPython's first-key-position and
+    /// last-value semantics and GC-tracking semantics without runtime key
+    /// hashing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill_prehashed_str_keys(
+        &mut self,
+        keys: &[(Value, u64)],
+        values: &[Value],
+    ) -> bool {
+        use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
+
+        debug_assert!(self.entries.is_empty());
+        debug_assert_eq!(keys.len(), values.len());
+        debug_assert!(!keys.is_empty());
+        debug_assert_eq!(self.live_object_key_count, 0);
+        debug_assert_eq!(self.live_dynamic_key_count, 0);
+        debug_assert!(self.python_hash_index.is_none());
+        debug_assert!(self.python_hash_mutation_journal.is_none());
+
+        let n = keys.len();
+        if self.entries.capacity() < n {
+            self.entries.reserve(n);
+        }
+        self.python_hash_initial_table_size = if n <= 5 {
+            8
+        } else {
+            DictPythonHashIndex::table_size_for_capacity(n)
+        };
+        self.python_hash_initial_table_kind = DictKeyTableKind::Unicode;
+        self.python_key_table_kind = DictKeyTableKind::Unicode;
+
+        let mut needs_gc_track = false;
+        let mut inserted = 0u64;
+        for ((key, hash), value) in keys.iter().zip(values.iter()) {
+            debug_assert!(key.is_str());
+            debug_assert_eq!(
+                *hash,
+                PyKeyHasher::hash_str(key.as_str().unwrap_or("")),
+                "precomputed const-key hash mismatch"
+            );
+            if !needs_gc_track && value_gc_may_be_tracked(value) {
+                needs_gc_track = true;
+            }
+            let key_str = key.as_str().unwrap_or("");
+            match self.entries.raw_entry_mut_v1().from_hash(
+                *hash,
+                |existing| matches!(existing, PyKey::Str(s) if s.as_str() == Some(key_str)),
+            ) {
+                RawEntryMut::Occupied(mut occ) => {
+                    occ.insert(value.clone());
+                }
+                RawEntryMut::Vacant(vac) => {
+                    vac.insert_hashed_nocheck(*hash, PyKey::Str(key.clone()), value.clone());
+                    inserted += 1;
+                }
+            }
+        }
+        self.structural_version = inserted;
+        needs_gc_track
+    }
+
+    /// Populate an empty, freshly-initialized or recycled `PyDict` from a
+    /// flat `[k0, v0, k1, v1, ...]` slice where the caller has verified that
+    /// every key is an inline exact `int` (`as_inline_int().is_some()`) and no
+    /// value is unset.
+    #[inline]
+    pub(crate) fn fill_inline_int_pairs(&mut self, pairs: &[Value]) -> bool {
+        debug_assert!(self.entries.is_empty());
+        debug_assert!(pairs.len().is_multiple_of(2) && !pairs.is_empty());
+        debug_assert_eq!(self.live_object_key_count, 0);
+        debug_assert_eq!(self.live_dynamic_key_count, 0);
+        debug_assert!(self.python_hash_index.is_none());
+        debug_assert!(self.python_hash_mutation_journal.is_none());
+
+        let n = pairs.len() / 2;
+        if self.entries.capacity() < n {
+            self.entries.reserve(n);
+        }
+        self.python_hash_initial_table_size = if n <= 5 {
+            8
+        } else {
+            DictPythonHashIndex::table_size_for_capacity(n)
+        };
+        self.python_hash_initial_table_kind = DictKeyTableKind::General;
+        self.python_key_table_kind = DictKeyTableKind::General;
+
+        let mut needs_gc_track = false;
+        let mut inserted = 0u64;
+        for [key_val, val] in pairs.as_chunks::<2>().0 {
+            let key = key_val
+                .as_inline_int()
+                .expect("caller verified inline int keys");
+            if !needs_gc_track && value_gc_may_be_tracked(val) {
+                needs_gc_track = true;
+            }
+            let (_, replaced) = self.entries.insert_full(PyKey::Int(key), val.clone());
+            if replaced.is_none() {
+                inserted += 1;
+            }
+        }
+        self.structural_version = inserted;
+        needs_gc_track
+    }
+
     /// Reserve entry storage for `additional` more keys without touching the
     /// CPython hash-table size/kind model (unlike
     /// [`Self::with_capacity_and_hasher`], which seeds the modelled initial

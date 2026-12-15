@@ -1412,9 +1412,8 @@ impl Interpreter {
                         None => pc = exit_pc,
                     }
                 }
-                Insn::BuildDict(dst, base, n, key_kind_hint) => {
-                    regs[*dst as usize] =
-                        vm_try!(self.exec_build_dict(&regs, *base, *n, *key_kind_hint, num_locals));
+                Insn::BuildDict(..) | Insn::BuildConstKeyDict { .. } => {
+                    vm_try!(self.exec_build_dict_insn(&mut regs, code, insn));
                 }
                 // Warm builders / formatting / `with` protocol lookup (#4025):
                 // promoted out of `exec_cold_insn` so they skip its two cold

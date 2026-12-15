@@ -26,6 +26,7 @@ impl Compiler {
             | Insn::BuildList(d, ..)
             | Insn::BuildTuple(d, ..)
             | Insn::BuildDict(d, ..)
+            | Insn::BuildConstKeyDict { dst: d, .. }
             | Insn::ForIter(d, ..)
             | Insn::ForIterBack(d, ..)
             | Insn::ForIterBackInt(d, ..)

@@ -435,6 +435,63 @@ impl Interpreter {
         self.dict_from_value_pairs(n as usize, unicode_only, pairs)
     }
 
+    #[inline(never)]
+    fn exec_build_dict_insn(
+        &mut self,
+        regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+    ) -> Result<()> {
+        let num_locals = code.num_locals;
+        match insn {
+            crate::bytecode::Insn::BuildConstKeyDict {
+                dst,
+                val_base,
+                template_idx,
+            } => {
+                let template = code.descs[*template_idx as usize].as_const_key_dict();
+                let all: &[Value] = regs;
+                let start = *val_base as usize;
+                let end = start + template.keys.len();
+                let values = &all[start..end];
+                for (offset, val) in values.iter().enumerate() {
+                    if val.is_unset() {
+                        let _ = vm_read(regs, *val_base + offset as u32, num_locals)?;
+                        unreachable!("vm_read returned an unset register");
+                    }
+                }
+                let dict =
+                    Value::dict_const_str_keys(&template.keys, values, template.all_distinct);
+                regs[*dst as usize] = dict;
+                Ok(())
+            }
+            crate::bytecode::Insn::BuildDict(dst, base, n, key_kind_hint) => {
+                if *n == 0 {
+                    regs[*dst as usize] = Value::dict_empty_pooled();
+                    return Ok(());
+                }
+                if *key_kind_hint == crate::bytecode::DictKeyKindHint::General {
+                    let all: &[Value] = regs;
+                    let start = *base as usize;
+                    let end = start + (*n as usize) * 2;
+                    let window = &all[start..end];
+                    let all_inline_int = window.as_chunks::<2>().0.iter().all(|[k, v]| {
+                        !k.is_unset() && k.as_inline_int().is_some() && !v.is_unset()
+                    });
+                    if all_inline_int {
+                        let dict = Value::dict_from_inline_int_pairs(window);
+                        regs[*dst as usize] = dict;
+                        return Ok(());
+                    }
+                }
+                let dict = self.exec_build_dict(regs, *base, *n, *key_kind_hint, num_locals)?;
+                regs[*dst as usize] = dict;
+                Ok(())
+            }
+            _ => unreachable!("exec_build_dict_insn called for non-dict-build insn"),
+        }
+    }
+
     fn exec_set_add(
         &mut self,
         regs: &RegSlice,

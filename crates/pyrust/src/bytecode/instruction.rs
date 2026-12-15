@@ -218,6 +218,67 @@ pub struct SetItemKwCallDesc {
     pub name: KwCallName,
 }
 
+/// Compile-time template for a constant-string-key dict literal
+/// ([`Insn::BuildConstKeyDict`]).
+///
+/// Each entry pairs an exact `str` [`pyrust_core::Value`] with its precomputed
+/// [`pyrust_core::PyKeyHasher`] bucket hash. `all_distinct` is `true` when no
+/// two keys compare equal, enabling the VM's zero-hash, zero-equality
+/// `fill_distinct_prehashed_str_keys` fast path.
+#[derive(Debug, Clone)]
+pub struct ConstKeyDictTemplate {
+    pub keys: Box<[(pyrust_core::Value, u64)]>,
+    pub all_distinct: bool,
+}
+
+impl ConstKeyDictTemplate {
+    pub fn from_str_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let iter = keys.into_iter();
+        let mut entries: Vec<(pyrust_core::Value, u64)> = Vec::with_capacity(iter.size_hint().0);
+        let mut all_distinct = true;
+        for s in iter {
+            let hash = pyrust_core::PyKeyHasher::hash_str(s);
+            if all_distinct
+                && entries
+                    .iter()
+                    .any(|(prev, prev_h)| *prev_h == hash && prev.as_str() == Some(s))
+            {
+                all_distinct = false;
+            }
+            entries.push((pyrust_core::Value::string(s), hash));
+        }
+        Self {
+            keys: entries.into_boxed_slice(),
+            all_distinct,
+        }
+    }
+}
+
+impl PartialEq for ConstKeyDictTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.all_distinct == other.all_distinct
+            && self.keys.len() == other.keys.len()
+            && self
+                .keys
+                .iter()
+                .zip(other.keys.iter())
+                .all(|((ak, ah), (bk, bh))| ah == bh && ak.as_str() == bk.as_str())
+    }
+}
+
+impl Eq for ConstKeyDictTemplate {}
+
+impl std::hash::Hash for ConstKeyDictTemplate {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.all_distinct.hash(state);
+        self.keys.len().hash(state);
+        for (k, h) in &self.keys {
+            h.hash(state);
+            k.as_str().unwrap_or("").hash(state);
+        }
+    }
+}
+
 /// Side-table entry stored in [`crate::bytecode::FnCode::descs`] for cold
 /// wide-operand instructions so [`Insn`] stays compact (`16 B`, `align = 4`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -235,6 +296,7 @@ pub enum InsnDesc {
     ListExtendCall(ListExtendCallDesc),
     DictMergeKwCall(DictMergeKwCallDesc),
     SetItemKwCall(SetItemKwCallDesc),
+    ConstKeyDict(std::rc::Rc<ConstKeyDictTemplate>),
 }
 
 impl InsnDesc {
@@ -339,6 +401,19 @@ impl InsnDesc {
         match self {
             Self::SetItemKwCall(d) => d,
             _ => unreachable!("descriptor mismatch: expected SetItemKwCall"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn const_key_dict<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::ConstKeyDict(std::rc::Rc::new(ConstKeyDictTemplate::from_str_keys(keys)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_const_key_dict(&self) -> &ConstKeyDictTemplate {
+        match self {
+            Self::ConstKeyDict(t) => t,
+            _ => unreachable!("descriptor mismatch: expected ConstKeyDict"),
         }
     }
 }
@@ -1051,6 +1126,19 @@ pub enum Insn {
         target_name_idx: u16,
         jump_if_match: bool,
         offset: i32,
+    },
+    /// R[dst] = {template.keys[0]: R[val_base], ..., template.keys[n-1]: R[val_base+n-1]}
+    ///
+    /// Constant-string-key dict literal whose pre-hashed string keys live in
+    /// `FnCode::descs[template_idx]` (`InsnDesc::ConstKeyDict`). Emitted for
+    /// splat-free dict literals with `1 <= n <= 255` where every key is an
+    /// `Expr::Str` literal, avoiding key `LoadConst`s, key `Move`s, and runtime
+    /// key hashing. Placed at the end of `Insn` so existing opcode
+    /// discriminants stay unchanged.
+    BuildConstKeyDict {
+        dst: Reg,
+        val_base: Reg,
+        template_idx: DescIdx,
     },
 }
 

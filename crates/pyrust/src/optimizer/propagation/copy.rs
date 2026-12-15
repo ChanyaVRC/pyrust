@@ -246,6 +246,25 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
                 sent_reg: s(&copies, sent_reg),
                 result_reg,
             },
+            Insn::BuildConstKeyDict {
+                dst,
+                val_base,
+                template_idx,
+            } => {
+                // Only a single-key literal reads one standalone register; multi-key
+                // literals read a contiguous window that must stay aligned.
+                let new_val_base =
+                    if descs[template_idx as usize].as_const_key_dict().keys.len() == 1 {
+                        s(&copies, val_base)
+                    } else {
+                        val_base
+                    };
+                Insn::BuildConstKeyDict {
+                    dst,
+                    val_base: new_val_base,
+                    template_idx,
+                }
+            }
             // Call/BuildList/BuildTuple/etc. use a base register for a range of args;
             // do not substitute the base register as that would misalign the arg block.
             other => other,

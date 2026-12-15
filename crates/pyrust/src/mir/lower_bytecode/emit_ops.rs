@@ -420,6 +420,34 @@ impl BytecodeEmitter<'_> {
                 }
                 true
             }
+            Insn::BuildConstKeyDict { template_idx, .. } => {
+                let new_desc = self.func.descs[*template_idx as usize].clone();
+                let n = new_desc.as_const_key_dict().keys.len();
+                debug_assert_eq!(uses.len(), n);
+                let can_reuse_in_place = !use_regs.is_empty()
+                    && use_regs
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &r)| r == use_regs[0] + k as Reg);
+                let val_base = if can_reuse_in_place {
+                    use_regs[0]
+                } else {
+                    let base = self.scratch_base;
+                    self.emit_window_operands(block_start_pc, base, uses, ln, sp);
+                    base
+                };
+                let new_idx = push_desc(&mut self.descs, new_desc);
+                self.emit(
+                    Insn::BuildConstKeyDict {
+                        dst: effective_defs[0],
+                        val_base,
+                        template_idx: new_idx,
+                    },
+                    ln,
+                    sp,
+                );
+                true
+            }
             _ => false,
         }
     }

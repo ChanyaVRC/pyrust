@@ -940,6 +940,22 @@ pub(super) fn decode_insn(
             argval: Value::int(i64::from(*n)),
             argrepr: format!("{n} pairs from r{base} -> r{dst}"),
         },
+        Insn::BuildConstKeyDict {
+            dst,
+            val_base,
+            template_idx,
+        } => {
+            let template = fncode.descs[*template_idx as usize].as_const_key_dict();
+            let n = template.keys.len();
+            let key_list: Vec<String> = template.keys.iter().map(|(k, _)| repr(k)).collect();
+            DecodedInsn {
+                opname: "BUILD_CONST_KEY_MAP",
+                opcode: 121,
+                arg: Some(n as i64),
+                argval: Value::int(n as i64),
+                argrepr: format!("({}) from r{val_base}..+{n} -> r{dst}", key_list.join(", ")),
+            }
+        }
         Insn::Unpack(src, base, n) => DecodedInsn {
             opname: "UNPACK_SEQUENCE",
             opcode: 64,
