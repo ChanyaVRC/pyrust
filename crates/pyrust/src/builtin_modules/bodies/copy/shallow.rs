@@ -214,6 +214,16 @@ fn detach_internal_storage_shallow(
             pyrust_core::NativeStatePayload::Inline(rc) => {
                 pyrust_core::NativeStatePayload::Inline(rc)
             }
+            pyrust_core::NativeStatePayload::InlineOps(rc) => {
+                if rc.ops.is_internal_storage {
+                    match rc.ops.copy_storage.and_then(|copy_fn| copy_fn(&rc)) {
+                        Some(cloned) => pyrust_core::NativeStatePayload::InlineOps(cloned),
+                        None => pyrust_core::NativeStatePayload::None,
+                    }
+                } else {
+                    pyrust_core::NativeStatePayload::InlineOps(rc)
+                }
+            }
             pyrust_core::NativeStatePayload::Builtin(value) => {
                 pyrust_core::NativeStatePayload::Builtin(shallow_copy_native_payload(
                     value, interp,

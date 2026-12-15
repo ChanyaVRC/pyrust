@@ -112,18 +112,17 @@ fn deque_from_items(
         let drop = items.len() - ml;
         items.drain(..drop);
     }
-    let maxlen_val = match maxlen {
-        Some(n) => Value::int(n as i64),
-        None => Value::none(),
-    };
     let class = Rc::clone(&proto.borrow().class);
-    let mut attrs = InstanceAttrs::new();
-    attrs.insert_slot(
-        "_items",
-        pyrust_builtins::deque_storage::deque_storage(items),
-    );
-    attrs.insert_slot("maxlen", maxlen_val);
-    Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })))
+    let (instance, _pending) = Value::py_instance_aux_tracked(class);
+    if let ValueKind::PyInstance(new_inst) = instance.kind() {
+        let storage = pyrust_builtins::deque_storage::deque_inline_storage(items, maxlen);
+        let replaced = new_inst
+            .borrow_mut()
+            .attrs
+            .set_native_state_inline_ops(storage);
+        drop(replaced);
+    }
+    instance
 }
 
 fn deque_resolve_repeat_count(interp: &mut Interpreter, multiplier: &Value) -> Result<i64> {

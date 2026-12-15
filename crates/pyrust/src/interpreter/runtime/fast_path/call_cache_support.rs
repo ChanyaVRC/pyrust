@@ -703,27 +703,40 @@ impl Interpreter {
         probe: PositionalCallCacheProbe,
     ) -> Result<Value> {
         // `C()` on a plain class whose `__init__` is `object.__init__` only
-        // allocates, and a planned base-layout or `StopIteration`-layout
-        // exception only packs its positional arguments into native slots:
-        // no Python code runs, so the argument buffer and the caller-line
-        // bookkeeping below are skipped entirely (issues #3383, #3918).
+        // allocates, a planned base-layout or `StopIteration`-layout exception
+        // only packs its positional arguments into native slots, and a planned
+        // native constructor with a register-window fast path (`date`,
+        // `datetime`, `timedelta`, `BytesIO`, `StringIO`, `deque`) constructs
+        // directly from the caller's register slice without `ExpandedCallArg`
+        // staging (issues #3383, #3918, #4153).
         if let PositionalCallCacheProbe::Probed(BuiltinCallProbe::PlainClass(plan)) = &probe
-            && plan.is_allocation_only()
+            && plan.has_reg_window_fast_path()
             && let ValueKind::PyClass(class) = function.kind()
             && plan.is_current(class)
         {
-            if plan.is_exception_layout() {
-                return self.construct_planned_exception_from_regs(
-                    registers,
-                    number_of_locals,
-                    function_register,
-                    argument_count,
-                    class,
-                    plan,
-                );
-            }
-            if argument_count == 0 {
-                return Ok(self.allocate_plain_instance(class, plan));
+            if plan.is_allocation_only() {
+                if plan.is_exception_layout() {
+                    return self.construct_planned_exception_from_regs(
+                        registers,
+                        number_of_locals,
+                        function_register,
+                        argument_count,
+                        class,
+                        plan,
+                    );
+                }
+                if argument_count == 0 {
+                    return Ok(self.allocate_plain_instance(class, plan));
+                }
+            } else if let Some(value) = self.construct_planned_native_from_regs(
+                registers,
+                number_of_locals,
+                function_register,
+                argument_count,
+                class,
+                plan,
+            )? {
+                return Ok(value);
             }
         }
 

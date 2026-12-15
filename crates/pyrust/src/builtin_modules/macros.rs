@@ -327,6 +327,7 @@ pub(crate) mod native_state {
 
     enum ExtractedStateHandle {
         Inline(Rc<RefCell<dyn Any>>),
+        InlineOps(pyrust_core::InlineOpsStateRc),
         Builtin(BuiltinState),
     }
 
@@ -411,6 +412,7 @@ pub(crate) mod native_state {
         };
         match payload {
             NativeStatePayload::Inline(rc) => Ok(ExtractedStateHandle::Inline(Rc::clone(rc))),
+            NativeStatePayload::InlineOps(rc) => Ok(ExtractedStateHandle::InlineOps(Rc::clone(rc))),
             NativeStatePayload::Builtin(slot_val) => {
                 let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                     return Err(PyError::named(
@@ -512,6 +514,9 @@ pub(crate) mod native_state {
         let inst = inst_rc.borrow();
         match inst.attrs.native_state_payload() {
             Some(NativeStatePayload::Inline(rc)) => rc.try_borrow().is_ok_and(|b| b.is::<T>()),
+            Some(NativeStatePayload::InlineOps(rc)) => {
+                rc.cell.try_borrow().is_ok_and(|b| b.is::<T>())
+            }
             Some(NativeStatePayload::Builtin(slot_val)) => {
                 let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                     return false;
@@ -540,6 +545,7 @@ pub(crate) mod native_state {
             let inst = inst_rc.borrow();
             match inst.attrs.native_state_payload()? {
                 NativeStatePayload::Inline(rc) => ExtractedStateHandle::Inline(Rc::clone(rc)),
+                NativeStatePayload::InlineOps(rc) => ExtractedStateHandle::InlineOps(Rc::clone(rc)),
                 NativeStatePayload::Builtin(slot_val) => {
                     let ValueKind::BuiltinObject { ops, state } = slot_val.kind() else {
                         return None;
@@ -554,6 +560,9 @@ pub(crate) mod native_state {
         };
         let borrow = match &handle {
             ExtractedStateHandle::Inline(rc) => BorrowedNativeRef::Inline(rc.try_borrow().ok()?),
+            ExtractedStateHandle::InlineOps(rc) => {
+                BorrowedNativeRef::Inline(rc.cell.try_borrow().ok()?)
+            }
             ExtractedStateHandle::Builtin(rc) => BorrowedNativeRef::Builtin(rc.try_borrow().ok()?),
         };
         borrow.downcast_ref::<T>().map(f)
@@ -569,6 +578,11 @@ pub(crate) mod native_state {
         let borrow = match &handle {
             ExtractedStateHandle::Inline(rc) => BorrowedNativeRef::Inline(
                 rc.try_borrow()
+                    .map_err(|_| reentrant_borrow_error(type_name, false))?,
+            ),
+            ExtractedStateHandle::InlineOps(rc) => BorrowedNativeRef::Inline(
+                rc.cell
+                    .try_borrow()
                     .map_err(|_| reentrant_borrow_error(type_name, false))?,
             ),
             ExtractedStateHandle::Builtin(rc) => BorrowedNativeRef::Builtin(
@@ -592,6 +606,11 @@ pub(crate) mod native_state {
         let mut borrow = match &handle {
             ExtractedStateHandle::Inline(rc) => BorrowedNativeMut::Inline(
                 rc.try_borrow_mut()
+                    .map_err(|_| reentrant_borrow_error(type_name, true))?,
+            ),
+            ExtractedStateHandle::InlineOps(rc) => BorrowedNativeMut::Inline(
+                rc.cell
+                    .try_borrow_mut()
                     .map_err(|_| reentrant_borrow_error(type_name, true))?,
             ),
             ExtractedStateHandle::Builtin(rc) => BorrowedNativeMut::Builtin(
@@ -628,6 +647,23 @@ pub(crate) mod native_state {
             }
             NativeStatePayload::Inline(rc) => {
                 let wrong_type = rc.try_borrow().is_ok_and(|b| !b.is::<T>());
+                if wrong_type {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "descriptor requires a '{}' object but received a '{}'",
+                            type_name,
+                            value_type_name_str(self_val),
+                        ),
+                    ));
+                }
+                return Err(PyError::named(
+                    "RuntimeError",
+                    format!("'{type_name}' inline internal state cannot be moved out"),
+                ));
+            }
+            NativeStatePayload::InlineOps(rc) => {
+                let wrong_type = rc.cell.try_borrow().is_ok_and(|b| !b.is::<T>());
                 if wrong_type {
                     return Err(PyError::named(
                         "TypeError",

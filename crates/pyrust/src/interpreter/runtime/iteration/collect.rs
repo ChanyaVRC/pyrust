@@ -376,10 +376,23 @@ impl Interpreter {
                 let saved = pyrust_core::take_captured_error_frames();
                 let mut items = Vec::new();
                 // A native-state iterator publishing a loop step (`iter(array)`,
-                // #4114) is drained in place while its class still resolves
-                // `__next__` to the hook's method; a refused step consumed
-                // nothing, so the generic loop below resumes right there.
-                if let Some(mut cursor) = classify_native_step(iter_instance) {
+                // `io.BytesIO`, `io.StringIO`, #4114, #4153) is drained in place
+                // while its class still resolves `__next__` to the hook's
+                // method; a refused step consumed nothing, so the generic loop
+                // below resumes right there.
+                if let Some(mut cursor) = classify_inline_native_step(iter_instance) {
+                    loop {
+                        match advance_inline_native_step(&mut cursor) {
+                            pyrust_core::NativeLoopStep::Item(value) => items.push(value),
+                            pyrust_core::NativeLoopStep::Exhausted => {
+                                pyrust_core::restore_captured_error_frames(saved);
+                                return Ok(items);
+                            }
+                            pyrust_core::NativeLoopStep::Error(error) => return Err(error),
+                            pyrust_core::NativeLoopStep::Fallback => break,
+                        }
+                    }
+                } else if let Some(mut cursor) = classify_native_step(iter_instance) {
                     loop {
                         match advance_native_step(&mut cursor) {
                             pyrust_core::NativeLoopStep::Item(value) => items.push(value),

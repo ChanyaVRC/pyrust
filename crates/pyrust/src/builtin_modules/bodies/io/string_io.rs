@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyBigInt, PyInstance, PyToPrimitive, Value, ValueKind};
+use crate::interpreter::{ExpandedCallArg, Interpreter, PlainClassPlan};
+use crate::value::{PyBigInt, PyClass, PyInstance, PyToPrimitive, Value, ValueKind};
 
 use super::open_helpers::{
     closed_error, expect_self, is_closed, open_self, open_self_dot, parse_optional_size,
@@ -105,6 +105,32 @@ fn parse_init_args(user: &[ExpandedCallArg]) -> Result<(String, Newline)> {
         None => String::new(),
     };
     Ok((initial, newline))
+}
+
+pub(super) fn register_fast_init() {
+    crate::interpreter::install_native_init_fast("io.StringIO.__init__", init_fast);
+}
+
+fn init_fast(
+    interp: &mut Interpreter,
+    class: &Rc<RefCell<PyClass>>,
+    plan: &PlainClassPlan,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let initial: &str = match args {
+        [] => "",
+        [arg] => match arg.kind() {
+            ValueKind::Str(s) => s,
+            ValueKind::None => "",
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let instance = interp.allocate_plain_aux_instance(class, plan);
+    if let ValueKind::PyInstance(inst) = instance.kind() {
+        string_buffer::initialize(inst, initial, Newline::Lf)?;
+    }
+    Ok(Some(instance))
 }
 
 pub(super) fn init(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {

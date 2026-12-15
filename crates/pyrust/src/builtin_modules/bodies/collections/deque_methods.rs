@@ -87,21 +87,16 @@ fn deque_init(interp: &mut Interpreter, args: &[ExpandedCallArg], fn_name: &str)
     } else {
         None
     };
-    let maxlen_val = match maxlen {
-        Some(n) => Value::int(n),
-        None => Value::none(),
-    };
-    {
+    let maxlen_opt = maxlen.map(|n| n as usize);
+    let new_storage = pyrust_builtins::deque_storage::deque_inline_storage(Vec::new(), maxlen_opt);
+    let replaced = {
         let mut attrs = inst.borrow_mut();
-        if let Some(previous) = attrs.attrs.get_slot("_items") {
-            pyrust_builtins::deque_storage::bump_mutation_state(previous);
+        if let Some(previous) = attrs.attrs.native_state_inline_ops() {
+            pyrust_builtins::deque_storage::bump_inline_mutation_state(previous);
         }
-        attrs.attrs.insert_slot(
-            "_items",
-            pyrust_builtins::deque_storage::deque_storage(Vec::new()),
-        );
-        attrs.attrs.insert_slot("maxlen", maxlen_val);
-    }
+        attrs.attrs.set_native_state_inline_ops(new_storage)
+    };
+    drop(replaced);
     if let Some(iterable) = pos_iterable {
         deque_extend_iterable(interp, &inst, &iterable, false)?;
     }
@@ -217,16 +212,9 @@ fn deque_reduce(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Va
         "collections.deque",
     )?;
     let class = Rc::clone(&inst.borrow().class);
-    let maxlen_val = inst
-        .borrow()
-        .attrs
-        .get_slot("maxlen")
-        .cloned()
-        .unwrap_or_else(Value::none);
-    let ctor_args = if maxlen_val.is_none() {
-        Value::tuple(Vec::new())
-    } else {
-        Value::tuple(vec![Value::tuple(Vec::new()), maxlen_val])
+    let ctor_args = match deque_maxlen(&inst) {
+        None => Value::tuple(Vec::new()),
+        Some(ml) => Value::tuple(vec![Value::tuple(Vec::new()), Value::int(ml as i64)]),
     };
     let self_val = Value::py_instance(Rc::clone(&inst));
     let state = if let Some(getstate) = lookup_class_attr(&class, "__getstate__") {
@@ -438,7 +426,42 @@ fn deque_contains(
 }
 
 fn deque_repr(interp: &mut Interpreter, args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    // Thread-local justification:
+    // (a) Why `gil_local!`: mirrors CPython's `Py_ReprEnter` active-object set
+    //     for `deque.__repr__` so self-referential deques format as `"[...]"`
+    //     instead of overflowing the stack.
+    // (b) Multi-interpreter / multi-threaded impact: scoped per GIL thread;
+    //     entries are popped by an RAII guard before returning or unwinding.
+    pyrust_core::gil_local! {
+        static DEQUE_REPR_ACTIVE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+    struct ReprGuard(usize);
+    impl Drop for ReprGuard {
+        fn drop(&mut self) {
+            DEQUE_REPR_ACTIVE.with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(pos) = active.iter().rposition(|&id| id == self.0) {
+                    active.remove(pos);
+                }
+            });
+        }
+    }
+
     let inst = expect_self(args, fn_name)?;
+    let self_id = Rc::as_ptr(&inst) as usize;
+    let reentered = DEQUE_REPR_ACTIVE.with(|active| {
+        let mut active = active.borrow_mut();
+        if active.contains(&self_id) {
+            true
+        } else {
+            active.push(self_id);
+            false
+        }
+    });
+    if reentered {
+        return Ok(Value::string("[...]"));
+    }
+    let _guard = ReprGuard(self_id);
     let items = deque_items_snapshot(&inst)?;
     let mut inner: Vec<String> = Vec::with_capacity(items.len());
     for v in &items {

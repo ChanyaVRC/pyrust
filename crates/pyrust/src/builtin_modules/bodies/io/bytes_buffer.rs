@@ -22,13 +22,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pyrust_builtins::bytearray::ByteArrayBuffer;
-use pyrust_core::{BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, NativeLoopStep};
+use pyrust_core::{InlineNativeStateOps, InlineOpsCell, InlineOpsStateRc, NativeLoopStep};
 
-use crate::builtin_modules::macros::native_state::{
-    NATIVE_STATE_TYPE_NAME, set_native_state_with_ops,
-};
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value, ValueKind};
+use crate::value::{PyInstance, Value};
 
 use super::open_helpers::closed_error_dot;
 
@@ -131,57 +128,40 @@ impl BytesIoState {
     }
 }
 
-struct BytesIoOps;
-
-static BYTESIO_STATE_OPS: BytesIoOps = BytesIoOps;
+static BYTESIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
+    is_internal_storage: true,
+    copy_storage: Some(bytesio_copy_storage),
+    loop_step: Some(bytesio_loop_step),
+    loop_step_next_name: Some(super::__pyfn_BytesIO____next___NAME),
+    gc_traverse: None,
+    gc_clear: None,
+};
 
 #[inline]
-pub(super) fn is_ops(ops: &dyn BuiltinTypeOps) -> bool {
-    pyrust_core::builtin_ops_is::<BytesIoOps>(ops)
+pub(super) fn is_ops(ops: &'static InlineNativeStateOps) -> bool {
+    std::ptr::eq(ops, &BYTESIO_STATE_OPS)
 }
 
-impl BuiltinTypeOps for BytesIoOps {
-    fn type_name(&self) -> &'static str {
-        NATIVE_STATE_TYPE_NAME
+fn bytesio_copy_storage(state: &InlineOpsStateRc) -> Option<InlineOpsStateRc> {
+    if !is_ops(state.ops) {
+        return None;
     }
-
-    fn is_internal_storage(&self) -> bool {
-        true
-    }
-
-    fn is_internal_gc_helper(&self) -> bool {
-        true
-    }
-
-    fn gc_traverse(&self, _state: &BuiltinState, _visitor: &mut GcVisitor<'_>) -> GcTraverse {
-        GcTraverse::Complete
-    }
-
-    fn copy_storage(&self, state: &BuiltinState) -> Option<Value> {
-        let borrow = state.borrow();
-        let st = borrow.downcast_ref::<BytesIoState>()?;
-        let cloned = BytesIoState {
-            backing: BytesBacking::Inline(st.backing.clone_bytes()),
-            pos: st.pos,
-            closed: st.closed,
-        };
-        Some(Value::builtin_object(&BYTESIO_STATE_OPS, Box::new(cloned)))
-    }
-
-    fn loop_step(&self) -> Option<pyrust_core::NativeLoopStepFn> {
-        Some(bytesio_loop_step)
-    }
-
-    fn loop_step_next_name(&self) -> Option<&'static str> {
-        Some(super::__pyfn_BytesIO____next___NAME)
-    }
-}
-
-fn bytesio_loop_step(state: &BuiltinState) -> NativeLoopStep {
-    let Ok(mut borrow) = state.try_borrow_mut() else {
-        return NativeLoopStep::Fallback;
+    // SAFETY: `BYTESIO_STATE_OPS` is private to this module and only ever
+    // paired with `BytesIoState` in `InlineOpsCell::new`.
+    let st = unsafe { state.cell_unchecked::<BytesIoState>() }.borrow();
+    let cloned = BytesIoState {
+        backing: BytesBacking::Inline(st.backing.clone_bytes()),
+        pos: st.pos,
+        closed: st.closed,
     };
-    let Some(st) = borrow.downcast_mut::<BytesIoState>() else {
+    Some(Rc::new(InlineOpsCell::new(&BYTESIO_STATE_OPS, cloned)))
+}
+
+fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
+    debug_assert!(is_ops(state.ops));
+    // SAFETY: `bytesio_loop_step` is only registered on private
+    // `BYTESIO_STATE_OPS`, which is only ever constructed with `BytesIoState`.
+    let Ok(mut st) = unsafe { state.cell_unchecked::<BytesIoState>() }.try_borrow_mut() else {
         return NativeLoopStep::Fallback;
     };
     if st.closed {
@@ -251,19 +231,18 @@ fn with_state<R>(
     f: impl FnOnce(&mut BytesIoState) -> R,
 ) -> Result<R> {
     let inst_borrow = inst.borrow();
-    let Some(ValueKind::BuiltinObject { ops, state }) =
-        inst_borrow.attrs.native_state().map(Value::kind)
-    else {
+    let Some(state) = inst_borrow.attrs.native_state_inline_ops() else {
         return Err(not_initialized(fn_name));
     };
-    if !is_ops(ops) {
+    if !is_ops(state.ops) {
         return Err(not_initialized(fn_name));
     }
-    let mut guard = state.try_borrow_mut().map_err(|_| reentrant_error())?;
-    let st = guard
-        .downcast_mut::<BytesIoState>()
-        .ok_or_else(|| not_initialized(fn_name))?;
-    Ok(f(st))
+    // SAFETY: `is_ops(state.ops)` verifies private `BYTESIO_STATE_OPS`, which
+    // is only ever constructed with `BytesIoState`.
+    let mut guard = unsafe { state.cell_unchecked::<BytesIoState>() }
+        .try_borrow_mut()
+        .map_err(|_| reentrant_error())?;
+    Ok(f(&mut guard))
 }
 
 /// Run `f` on `BytesIoState` if present on `inst`, returning `Ok(None)` when
@@ -274,24 +253,33 @@ fn try_with_state<R>(
     f: impl FnOnce(&mut BytesIoState) -> R,
 ) -> Result<Option<R>> {
     let inst_borrow = inst.borrow();
-    let Some(ValueKind::BuiltinObject { ops, state }) =
-        inst_borrow.attrs.native_state().map(Value::kind)
-    else {
+    let Some(state) = inst_borrow.attrs.native_state_inline_ops() else {
         return Ok(None);
     };
-    if !is_ops(ops) {
+    if !is_ops(state.ops) {
         return Ok(None);
     }
-    let mut guard = state.try_borrow_mut().map_err(|_| reentrant_error())?;
-    let Some(st) = guard.downcast_mut::<BytesIoState>() else {
-        return Ok(None);
-    };
-    Ok(Some(f(st)))
+    // SAFETY: `is_ops(state.ops)` verifies private `BYTESIO_STATE_OPS`, which
+    // is only ever constructed with `BytesIoState`.
+    let mut guard = unsafe { state.cell_unchecked::<BytesIoState>() }
+        .try_borrow_mut()
+        .map_err(|_| reentrant_error())?;
+    Ok(Some(f(&mut guard)))
 }
 
+#[inline]
 pub(super) fn initialize(inst: &Rc<RefCell<PyInstance>>, initial: Vec<u8>) {
-    let this = Value::py_instance(Rc::clone(inst));
-    let _ = set_native_state_with_ops(&this, &BYTESIO_STATE_OPS, BytesIoState::new(initial));
+    let cell: InlineOpsStateRc = Rc::new(InlineOpsCell::new(
+        &BYTESIO_STATE_OPS,
+        BytesIoState::new(initial),
+    ));
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    drop(replaced);
+}
+
+pub(super) fn check_resizable(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
+    let _ = try_with_state(inst, |st| st.backing.check_resizable())?.transpose()?;
+    Ok(())
 }
 
 pub(super) fn buffer_handle(
@@ -310,9 +298,12 @@ pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
     match existed {
         Some(res) => res,
         None => {
-            let this = Value::py_instance(Rc::clone(inst));
-            let _ =
-                set_native_state_with_ops(&this, &BYTESIO_STATE_OPS, BytesIoState::new_closed());
+            let cell: InlineOpsStateRc = Rc::new(InlineOpsCell::new(
+                &BYTESIO_STATE_OPS,
+                BytesIoState::new_closed(),
+            ));
+            let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+            drop(replaced);
             Ok(())
         }
     }
@@ -613,8 +604,6 @@ pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result
 
 #[cfg(test)]
 mod loop_step_tests {
-    use pyrust_core::BuiltinTypeOps;
-
     use super::BYTESIO_STATE_OPS;
     use crate::interpreter::Interpreter;
     use crate::value::ValueKind;
@@ -632,7 +621,7 @@ mod loop_step_tests {
         let ValueKind::BuiltinFunction(name) = next.kind() else {
             panic!("BytesIO.__next__ must be a native method");
         };
-        assert_eq!(Some(name), BYTESIO_STATE_OPS.loop_step_next_name());
-        assert!(BYTESIO_STATE_OPS.loop_step().is_some());
+        assert_eq!(Some(name), BYTESIO_STATE_OPS.loop_step_next_name);
+        assert!(BYTESIO_STATE_OPS.loop_step.is_some());
     }
 }

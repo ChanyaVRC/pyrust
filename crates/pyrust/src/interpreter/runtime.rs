@@ -135,7 +135,10 @@ use calls::{
     KwCallMappingMerge, callable_error_name, duplicate_keyword_error,
     keyword_mapping_operand_error, star_operand_error,
 };
-pub(crate) use calls::{NativeInitPlan, install_native_init_planner};
+pub(crate) use calls::{
+    NativeInitPlan, PlainClassPlan, install_native_init_fast, install_native_init_planner,
+    install_native_new_fast,
+};
 
 mod call_dispatch {
     use super::{

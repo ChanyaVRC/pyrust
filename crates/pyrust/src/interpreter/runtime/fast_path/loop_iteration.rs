@@ -138,6 +138,35 @@ fn advance_native_step_state(
     }
 }
 
+/// One step of an [`IterState::InlineNativeStep`] slot (#4153): zero-branch
+/// counterpart to [`advance_native_step_state`] for `InlineOps`-backed
+/// iterators (`io.BytesIO`, `io.StringIO`).
+#[inline(never)]
+fn advance_inline_native_step_state(
+    state: &mut IterState,
+    regs: &mut RegSlice,
+    dst: crate::bytecode::Reg,
+) -> LoopFastOutcome {
+    let IterState::InlineNativeStep(cursor) = state else {
+        unreachable!(
+            "advance_inline_native_step_state is only reached for IterState::InlineNativeStep"
+        );
+    };
+    match crate::interpreter::iteration::advance_inline_native_step(cursor) {
+        pyrust_core::NativeLoopStep::Item(value) => {
+            regs[dst as usize] = value;
+            LoopFastOutcome::Advanced
+        }
+        pyrust_core::NativeLoopStep::Exhausted => LoopFastOutcome::Exhausted,
+        pyrust_core::NativeLoopStep::Error(error) => LoopFastOutcome::Error(error),
+        pyrust_core::NativeLoopStep::Fallback => {
+            let iterator = Value::py_instance(Rc::clone(&cursor.iterator));
+            *state = IterState::UserDefined(iterator);
+            LoopFastOutcome::UserDefined
+        }
+    }
+}
+
 /// Out-of-line iterator advancement for non-range/non-list/slow `IterState`
 /// variants (strings, bytes, bytearray, guarded collections, dict/set views &
 /// live snapshots, materialized iterables, enumerate, big ranges). Marked
@@ -218,6 +247,7 @@ fn advance_loop_fast_state_slow(
             }
         }
         IterState::NativeStep(_) => advance_native_step_state(state, regs, dst),
+        IterState::InlineNativeStep(_) => advance_inline_native_step_state(state, regs, dst),
         IterState::StrCodepointIndexed { value, byte_pos } => {
             let Some(text) = value.as_str() else {
                 return LoopFastOutcome::Exhausted;

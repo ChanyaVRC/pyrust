@@ -131,6 +131,7 @@ impl Interpreter {
             PlainClassShape::AllocationOnly
             | PlainClassShape::PythonInit { .. }
             | PlainClassShape::NativeInit { .. }
+            | PlainClassShape::NativeInitFast { .. }
             | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_from_regs requires an exception plan")
             }
@@ -139,6 +140,55 @@ impl Interpreter {
             self.arm_gc_hook();
         }
         Ok(exception)
+    }
+
+    /// Construct a planned `NativeNew` (with a registered [`NativeNewFastFn`])
+    /// or `NativeInitFast` (`BytesIO`, `StringIO`, `deque`) instance directly
+    /// from the caller's positional register window (#4153), skipping
+    /// `call_arg_buf` / `invoke_arg_buf` `ExpandedCallArg` staging and any
+    /// temporary `Value::py_class` `OpaqueSlot`.
+    ///
+    /// Returns `Ok(None)` without observable side effects when hooks are armed
+    /// or the argument shape requires the generic path.
+    #[inline(never)]
+    pub(crate) fn construct_planned_native_from_regs(
+        &mut self,
+        registers: &RegSlice,
+        number_of_locals: crate::bytecode::Reg,
+        function_register: crate::bytecode::Reg,
+        argument_count: u8,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+    ) -> Result<Option<Value>> {
+        if self.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR) != 0 {
+            return Ok(None);
+        }
+        let argument_base = (function_register + 1) as usize;
+        let argument_end = argument_base + argument_count as usize;
+        let args = &(**registers)[argument_base..argument_end];
+        if args.iter().any(Value::is_unset) {
+            for offset in 0..crate::bytecode::Reg::from(argument_count) {
+                let register = function_register + 1 + offset;
+                if registers[register as usize].is_unset() {
+                    vm_read(registers, register, number_of_locals)?;
+                }
+            }
+        }
+        match &plan.shape {
+            PlainClassShape::NativeNew {
+                fast: Some(fast), ..
+            } => fast(self, class, args),
+            PlainClassShape::NativeInitFast { function, fast, .. } => {
+                let Some(func) = function.upgrade() else {
+                    return Ok(None);
+                };
+                if func.code_rebound.get() {
+                    return Ok(None);
+                }
+                fast(self, class, plan, args)
+            }
+            _ => Ok(None),
+        }
     }
 
     fn construct_planned_exception_expanded(
@@ -157,6 +207,7 @@ impl Interpreter {
             PlainClassShape::AllocationOnly
             | PlainClassShape::PythonInit { .. }
             | PlainClassShape::NativeInit { .. }
+            | PlainClassShape::NativeInitFast { .. }
             | PlainClassShape::NativeNew { .. } => {
                 unreachable!("construct_planned_exception_expanded requires an exception plan")
             }
@@ -189,7 +240,53 @@ impl Interpreter {
                 native.run(self, &function, &instance, args)?;
                 Ok(instance)
             }
-            PlainClassShape::NativeNew { dispatch } => {
+            PlainClassShape::NativeInitFast {
+                function,
+                dispatch,
+                fast,
+            } => {
+                let Some(function) = function.upgrade() else {
+                    return self.call_class_expanded(Rc::clone(class), args);
+                };
+                if function.code_rebound.get()
+                    || self.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR)
+                        != 0
+                {
+                    return self.call_class_expanded(Rc::clone(class), args);
+                }
+                if args.len() <= 2 && args.iter().all(|a| a.name.is_none()) {
+                    let mut vals: smallvec::SmallVec<[Value; 2]> =
+                        smallvec::SmallVec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(a.value.clone());
+                    }
+                    if let Some(instance) = fast(self, class, plan, &vals)? {
+                        return Ok(instance);
+                    }
+                }
+                let instance = self.allocate_plain_aux_instance(class, plan);
+                RegistryNativeInit {
+                    dispatch: *dispatch,
+                }
+                .run(self, &function, &instance, args)?;
+                Ok(instance)
+            }
+            PlainClassShape::NativeNew { dispatch, fast } => {
+                if let Some(fast) = fast
+                    && self.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR)
+                        == 0
+                    && args.len() <= 7
+                    && args.iter().all(|a| a.name.is_none())
+                {
+                    let mut vals: smallvec::SmallVec<[Value; 7]> =
+                        smallvec::SmallVec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(a.value.clone());
+                    }
+                    if let Some(instance) = fast(self, class, &vals)? {
+                        return Ok(instance);
+                    }
+                }
                 self.construct_native_new_class(class, plan, *dispatch, args)
             }
             PlainClassShape::PythonInit {
@@ -370,6 +467,26 @@ impl Interpreter {
         } else {
             Value::py_instance_plain_tracked(Rc::clone(class))
         };
+        if pending {
+            self.arm_gc_hook();
+        }
+        instance
+    }
+
+    /// Allocate a GC-tracked `PyInstance` from `POOL_INSTANCE_AUX` (with a
+    /// pre-attached zero-slot `aux` block) for native `__init__` constructors
+    /// that immediately populate `attrs.native_state` (`BytesIO`, `StringIO`,
+    /// `deque`, #4153).
+    #[inline]
+    pub(crate) fn allocate_plain_aux_instance(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+    ) -> Value {
+        if plan.has_finalizer {
+            self.note_possible_finalizable_instance(class);
+        }
+        let (instance, pending) = Value::py_instance_aux_tracked(Rc::clone(class));
         if pending {
             self.arm_gc_hook();
         }

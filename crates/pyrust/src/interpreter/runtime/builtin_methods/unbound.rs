@@ -3,6 +3,73 @@
 // Exact Python type/method names and receiver policies intentionally live
 // here. The generic callable router delegates after the registry misses.
 
+/// Register-window positional fast path for `collections.deque.__init__`
+/// (`deque()`, `deque(list|tuple)`, `deque(list|tuple, int>=0|None)`, #4153).
+///
+/// Lives in `builtin_methods` so `calls/` keeps zero `pyrust_builtins::`
+/// coupling. Allocates from `POOL_INSTANCE_AUX` and installs the consolidated
+/// `DequeStorageState` directly in `attrs.native_state`. Any other iterable,
+/// negative/non-inline maxlen, or >2 args returns `Ok(None)` without side
+/// effects so `deque_init` remains the single owner of every diagnostic.
+fn deque_init_fast(
+    interp: &mut Interpreter,
+    class: &Rc<RefCell<PyClass>>,
+    plan: &super::calls::PlainClassPlan,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let (items, maxlen): (Vec<Value>, Option<usize>) = match args {
+        [] => (Vec::new(), None),
+        [iterable] => match iterable.kind() {
+            ValueKind::List(items) => (items.to_vec(), None),
+            ValueKind::Tuple(items) => (items.to_vec(), None),
+            _ => return Ok(None),
+        },
+        [iterable, maxlen_arg] => {
+            let maxlen = if maxlen_arg.is_none() {
+                None
+            } else if let Some(n) = maxlen_arg.as_inline_int()
+                && n >= 0
+            {
+                Some(n as usize)
+            } else {
+                return Ok(None);
+            };
+            let take_slice = |slice: &[Value]| -> Vec<Value> {
+                match maxlen {
+                    Some(0) => Vec::new(),
+                    Some(limit) if slice.len() > limit => slice[slice.len() - limit..].to_vec(),
+                    _ => slice.to_vec(),
+                }
+            };
+            let items = match iterable.kind() {
+                ValueKind::List(items) => take_slice(&items),
+                ValueKind::Tuple(items) => take_slice(items),
+                _ => return Ok(None),
+            };
+            (items, maxlen)
+        }
+        _ => return Ok(None),
+    };
+    let instance = interp.allocate_plain_aux_instance(class, plan);
+    if let ValueKind::PyInstance(inst) = instance.kind() {
+        let storage = pyrust_builtins::deque_storage::deque_inline_storage(items, maxlen);
+        let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(storage);
+        drop(replaced);
+    }
+    Ok(Some(instance))
+}
+
+/// Builtin-backed register-window `__init__` fast paths delegated from `calls`
+/// (#4153).
+pub(super) fn builtin_native_init_fast(
+    registry_name: &str,
+) -> Option<super::calls::NativeInitFastFn> {
+    if registry_name == pyrust_builtins::deque_storage::DEQUE_INIT_BUILTIN_NAME {
+        return Some(deque_init_fast);
+    }
+    None
+}
+
 impl Interpreter {
     /// Resolve a `collections` container class by its bare name from an
     /// already-imported module. This supports type-qualified builtin
@@ -1217,12 +1284,12 @@ impl Interpreter {
                         "descriptor 'maxlen' for 'collections.deque' objects doesn't apply"
                     ));
                 };
-                Ok(inst
-                    .borrow()
-                    .attrs
-                    .get_slot("maxlen")
-                    .cloned()
-                    .unwrap_or_else(Value::none))
+                Ok(
+                    match pyrust_builtins::deque_storage::try_instance_maxlen(&inst.borrow()) {
+                        Some(n) => Value::int(n as i64),
+                        None => Value::none(),
+                    },
+                )
             }
             ValueKind::BuiltinFunction("collections.defaultdict._get_default_factory") => {
                 let Some(ValueKind::PyInstance(inst)) = args.first().map(|a| a.value.kind()) else {

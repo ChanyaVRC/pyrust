@@ -152,6 +152,29 @@ pub(crate) struct NativeStepCursor {
     pub(crate) epoch: u64,
 }
 
+const _: () = assert!(std::mem::size_of::<NativeStepCursor>() <= 64);
+
+/// Boxed single-cache-line (`<= 64 B`) zero-branch payload for
+/// [`IterState::InlineNativeStep`] (#4153): direct step hook for
+/// [`pyrust_core::NativeStatePayload::InlineOps`] iterators (`io.BytesIO`,
+/// `io.StringIO`) without adding an enum branch to `advance_native_step`.
+#[derive(Clone)]
+pub(crate) struct InlineNativeStepCursor {
+    /// The iterator object the loop retains: its GC edge, and the receiver
+    /// the generic protocol resumes with if the native step bows out.
+    pub(crate) iterator: Rc<RefCell<PyInstance>>,
+    /// The iterator's inline native-state cell the step advances in place.
+    pub(crate) state: pyrust_core::InlineOpsStateRc,
+    pub(crate) step: pyrust_core::InlineNativeLoopStepFn,
+    /// The class verified to resolve `__next__` to the step's native method.
+    /// Weak, so its address cannot be reused by another class while held.
+    pub(crate) class: std::rc::Weak<RefCell<PyClass>>,
+    pub(crate) class_version: u64,
+    pub(crate) epoch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<InlineNativeStepCursor>() <= 64);
+
 /// Direct source cursor for a classified single-source `map(builtin, iter)` (#4147).
 #[derive(Clone)]
 pub(crate) enum MapFastInner {
@@ -245,6 +268,11 @@ pub(crate) enum IterState {
     /// (#4114). Demoted to `UserDefined` the moment the hook cannot stand in
     /// for `__next__`.
     NativeStep(Box<NativeStepCursor>),
+    /// A native-class iterator (`io.BytesIO`, `io.StringIO`) whose inline
+    /// native state publishes an [`pyrust_core::InlineNativeStateOps::loop_step`]
+    /// hook, stepped directly with zero enum branch while its class still
+    /// resolves `__next__` to that native method (#4153).
+    InlineNativeStep(Box<InlineNativeStepCursor>),
     /// Plain Python generator (`def` body with `yield`) driven directly on the
     /// generator trampoline without `UserDefined` / `iter_next_cache`
     /// classification overhead (#4133).
@@ -318,6 +346,10 @@ impl IterState {
                 if visitor.include_internal_caches() {
                     visitor.builtin_state(cursor.ops, &cursor.state);
                 }
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::InlineNativeStep(cursor) => {
+                visitor.instance(&cursor.iterator);
                 pyrust_core::GcTraverse::Complete
             }
             IterState::PlainGenerator(cell)
@@ -876,10 +908,13 @@ fn classify_generator_loop_cursor(source: Value) -> IterState {
                 }
             }
         }
-    } else if let ValueKind::PyInstance(instance) = source.kind()
-        && let Some(cursor) = classify_native_step(instance)
-    {
-        return IterState::NativeStep(cursor);
+    } else if let ValueKind::PyInstance(instance) = source.kind() {
+        if let Some(cursor) = classify_inline_native_step(instance) {
+            return IterState::InlineNativeStep(cursor);
+        }
+        if let Some(cursor) = classify_native_step(instance) {
+            return IterState::NativeStep(cursor);
+        }
     }
     IterState::UserDefined(source)
 }
@@ -899,7 +934,7 @@ fn classify_native_step(instance: &Rc<RefCell<PyInstance>>) -> Option<Box<Native
         let step = ops.loop_step()?;
         (Rc::clone(&inst.class), ops, Rc::clone(state), step)
     };
-    let (class_version, epoch) = native_step_class_stamp(&class, ops)?;
+    let (class_version, epoch) = native_step_class_stamp(&class, ops.loop_step_next_name()?)?;
     Some(Box::new(NativeStepCursor {
         iterator: Rc::clone(instance),
         state,
@@ -911,18 +946,40 @@ fn classify_native_step(instance: &Rc<RefCell<PyInstance>>) -> Option<Box<Native
     }))
 }
 
+/// Classify a native-class iterator instance whose inline native state
+/// publishes an [`pyrust_core::InlineNativeStateOps::loop_step`] hook (#4153).
+fn classify_inline_native_step(
+    instance: &Rc<RefCell<PyInstance>>,
+) -> Option<Box<InlineNativeStepCursor>> {
+    let (class, state, step, expected) = {
+        let inst = instance.try_borrow().ok()?;
+        let cell = inst.attrs.native_state_inline_ops()?;
+        let step = cell.ops.loop_step?;
+        let expected = cell.ops.loop_step_next_name?;
+        (Rc::clone(&inst.class), Rc::clone(cell), step, expected)
+    };
+    let (class_version, epoch) = native_step_class_stamp(&class, expected)?;
+    Some(Box::new(InlineNativeStepCursor {
+        iterator: Rc::clone(instance),
+        state,
+        step,
+        class: Rc::downgrade(&class),
+        class_version,
+        epoch,
+    }))
+}
+
 /// The `(class version, epoch)` stamp under which `class` resolves
-/// `__next__` to the native method `ops`' loop step reproduces, or `None`
-/// when it resolves anything else (a replaced or deleted `__next__`).
+/// `__next__` to the native method `expected` that the loop step reproduces,
+/// or `None` when it resolves anything else (a replaced or deleted `__next__`).
 ///
 /// The method must also pass the direct-dispatch guards of
 /// [`resolve_direct_native_next`], i.e. the generic protocol would call it
 /// with just the receiver and nothing else in between.
 fn native_step_class_stamp(
     class: &Rc<RefCell<PyClass>>,
-    ops: &dyn pyrust_core::BuiltinTypeOps,
+    expected: &'static str,
 ) -> Option<(u64, u64)> {
-    let expected = ops.loop_step_next_name()?;
     let class_version = class.try_borrow().ok()?.mutation_version.get();
     let next = lookup_class_attr(class, "__next__")?;
     let ValueKind::BuiltinFunction(name) = next.kind() else {
@@ -974,7 +1031,59 @@ fn revalidate_native_step(cursor: &mut NativeStepCursor) -> bool {
         Ok(inst) => Rc::clone(&inst.class),
         Err(_) => return false,
     };
-    let Some((class_version, epoch)) = native_step_class_stamp(&class, cursor.ops) else {
+    let Some(expected) = cursor.ops.loop_step_next_name() else {
+        return false;
+    };
+    let Some((class_version, epoch)) = native_step_class_stamp(&class, expected) else {
+        return false;
+    };
+    cursor.class = Rc::downgrade(&class);
+    cursor.class_version = class_version;
+    cursor.epoch = epoch;
+    true
+}
+
+/// One `for`-loop step of an [`IterState::InlineNativeStep`] iterator (#4153).
+///
+/// Identical class-stamp guard to [`advance_native_step`], with zero enum
+/// branch on the hot path.
+#[inline]
+pub(crate) fn advance_inline_native_step(
+    cursor: &mut InlineNativeStepCursor,
+) -> pyrust_core::NativeLoopStep {
+    if !inline_native_step_stamp_holds(cursor) && !revalidate_inline_native_step(cursor) {
+        return pyrust_core::NativeLoopStep::Fallback;
+    }
+    (cursor.step)(&cursor.state)
+}
+
+#[inline(always)]
+fn inline_native_step_stamp_holds(cursor: &InlineNativeStepCursor) -> bool {
+    let Ok(inst) = cursor.iterator.try_borrow() else {
+        return false;
+    };
+    let class = &inst.class;
+    std::ptr::eq(Rc::as_ptr(class), cursor.class.as_ptr())
+        && class.try_borrow().is_ok_and(|class| {
+            pyrust_core::class_cache_stamp_matches(
+                class.mutation_version.get(),
+                cursor.class_version,
+                cursor.epoch,
+            )
+        })
+}
+
+#[cold]
+#[inline(never)]
+fn revalidate_inline_native_step(cursor: &mut InlineNativeStepCursor) -> bool {
+    let class = match cursor.iterator.try_borrow() {
+        Ok(inst) => Rc::clone(&inst.class),
+        Err(_) => return false,
+    };
+    let Some(expected) = cursor.state.ops.loop_step_next_name else {
+        return false;
+    };
+    let Some((class_version, epoch)) = native_step_class_stamp(&class, expected) else {
         return false;
     };
     cursor.class = Rc::downgrade(&class);

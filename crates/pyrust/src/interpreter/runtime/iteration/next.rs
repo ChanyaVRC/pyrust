@@ -92,6 +92,21 @@ impl Interpreter {
     ) -> Result<bool> {
         use std::any::TypeId;
         if let ValueKind::PyInstance(instance) = iter.kind() {
+            if let Some(mut cursor) = classify_inline_native_step(instance) {
+                loop {
+                    match advance_inline_native_step(&mut cursor) {
+                        pyrust_core::NativeLoopStep::Item(item) => each(self, item)?,
+                        pyrust_core::NativeLoopStep::Exhausted => return Ok(true),
+                        pyrust_core::NativeLoopStep::Error(error) => return Err(error),
+                        pyrust_core::NativeLoopStep::Fallback => {
+                            while let Some(item) = self.try_call_next(iter)? {
+                                each(self, item)?;
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
             let Some(mut cursor) = classify_native_step(instance) else {
                 return Ok(false);
             };

@@ -23,10 +23,11 @@ use super::methods::{
     strftime_format_arg, strftime_object, type_error, value_error,
 };
 use super::state::{
-    Delta, Hms, Kind, Payload, Ymd, alloc, cached_hash, call, call_method, check_tzinfo_subclass,
-    class_of, classes, datetime_of, delta_of, is_datetime, is_tzinfo, new_date, new_datetime_in,
-    new_datetime_subclass, new_delta, new_time_in, normalize_delta, set_tzinfo_in_place,
-    store_hash, time_of, tp_name, tzinfo_from_offset, utc, ymd_of,
+    ClassRc, Delta, Hms, Kind, Payload, Ymd, alloc, cached_hash, call, call_method,
+    check_tzinfo_subclass, class_of, classes, datetime_of, delta_of, is_datetime, is_subclass,
+    is_tzinfo, new_date, new_datetime_in, new_datetime_subclass, new_delta, new_time_in,
+    normalize_delta, set_tzinfo_in_place, store_hash, time_of, tp_name, tzinfo_from_offset, utc,
+    ymd_of,
 };
 use super::strftime::TimeTuple;
 use super::tz::{Offset, OffsetKind, call_offset, call_tzname, format_utcoffset};
@@ -594,6 +595,47 @@ fn parse_datetime_fields(
     })
 }
 
+/// Register-window fast path for 3..=7 positional exact-int `datetime(...)`
+/// (#4153). Any non-inline-int (`bool`, `__index__`, `BigInt`, `float`),
+/// C `int` overflow, `tzinfo`/`fold`/pickle args, or non-`datetime` receiver
+/// returns `Ok(None)` so `datetime_new` remains the single owner of every
+/// diagnostic.
+pub(super) fn datetime_new_fast(
+    _interp: &mut Interpreter,
+    class: &ClassRc,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let len = args.len();
+    if !(3..=7).contains(&len) || !is_subclass(class, Kind::DateTime) {
+        return Ok(None);
+    }
+    let mut f = [0i64; 7];
+    for (slot, arg) in f[..len].iter_mut().zip(args.iter()) {
+        let Some(n) = arg.as_inline_int() else {
+            return Ok(None);
+        };
+        if i32::try_from(n).is_err() {
+            return Ok(None);
+        }
+        *slot = n;
+    }
+    new_datetime_in(
+        class,
+        Ymd {
+            year: f[0],
+            month: f[1],
+            day: f[2],
+        },
+        f[3],
+        f[4],
+        f[5],
+        f[6],
+        &Value::none(),
+        0,
+    )
+    .map(Some)
+}
+
 pub(super) fn datetime_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     const SPEC: Spec = Spec {
         fname: None,
@@ -602,6 +644,45 @@ pub(super) fn datetime_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
         max: 8,
     };
     let (_, class, rest) = new_receiver("datetime.datetime", Kind::DateTime, args)?;
+    // Fast positional inline-int parse for 3..=7 arg `datetime(y, m, d, ...)`.
+    // Matches only exact `TAG_INT` within C `int` range; any keyword, `bool`,
+    // `__index__`, `BigInt`, `tzinfo`, `fold`, or pickle state falls through.
+    let len = rest.len();
+    if (3..=7).contains(&len) {
+        let mut f = [0i64; 7];
+        let mut all_inline_c_int = true;
+        for (slot, arg) in f[..len].iter_mut().zip(rest.iter()) {
+            if arg.name.is_some() {
+                all_inline_c_int = false;
+                break;
+            }
+            let Some(n) = arg.value.as_inline_int() else {
+                all_inline_c_int = false;
+                break;
+            };
+            if i32::try_from(n).is_err() {
+                all_inline_c_int = false;
+                break;
+            }
+            *slot = n;
+        }
+        if all_inline_c_int {
+            return new_datetime_in(
+                &class,
+                Ymd {
+                    year: f[0],
+                    month: f[1],
+                    day: f[2],
+                },
+                f[3],
+                f[4],
+                f[5],
+                f[6],
+                &Value::none(),
+                0,
+            );
+        }
+    }
     let positional = rest.iter().filter(|a| a.name.is_none()).count();
     if (1..=2).contains(&positional) {
         let tzinfo = if positional == 2 {
