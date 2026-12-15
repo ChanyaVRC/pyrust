@@ -1457,6 +1457,19 @@ impl Interpreter {
                     let name = pool_get!(code.names, *name_idx, "name");
                     vm_try!(self.check_local_binding(&regs[*reg as usize], name));
                 }
+                Insn::TypeIsGlobal { .. } | Insn::TypeIsGlobalJump { .. } => {
+                    let mut jump_off: i32 = 0;
+                    vm_try!(self.exec_type_is_global_insn(
+                        code,
+                        insn,
+                        &mut regs,
+                        &mut type_call_cache,
+                        &mut jump_off,
+                    ));
+                    if jump_off != 0 {
+                        pc = jump_pc!(jump_off);
+                    }
+                }
 
                 // ── Cold/slow opcodes (out-of-line) ──────────────────────
                 other => match vm_try!(self.exec_cold_insn(
@@ -1478,5 +1491,146 @@ impl Interpreter {
                 },
             }
         }
+    }
+
+    /// Out-of-line dispatcher for fused `TypeIsGlobal` / `TypeIsGlobalJump`
+    /// (#4154): keeps `run_bytecode_inner_impl`'s stack frame and switch layout
+    /// compact by unpacking the instruction operands out of line, validating
+    /// both `type` and target class globals from `code.global_cache` in a
+    /// single `self.env.borrow()` with zero `PyClass` clones/drops, and
+    /// delegating misses/hooks/unset operands to [`Self::exec_type_is_global_slow`].
+    #[inline(never)]
+    fn exec_type_is_global_insn(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+        regs: &mut RegSlice,
+        type_call_cache: &mut *const (),
+        jump_off: &mut i32,
+    ) -> Result<()> {
+        let (arg_reg, type_name_idx, target_name_idx) = match *insn {
+            crate::bytecode::Insn::TypeIsGlobal {
+                arg,
+                type_name_idx,
+                target_name_idx,
+                ..
+            }
+            | crate::bytecode::Insn::TypeIsGlobalJump {
+                arg,
+                type_name_idx,
+                target_name_idx,
+                ..
+            } => (arg, type_name_idx, target_name_idx),
+            _ => unreachable!("exec_type_is_global_insn called for non-TypeIsGlobal insn"),
+        };
+        let matched = match self.try_exec_type_is_global_fast(
+            code,
+            &regs[arg_reg as usize],
+            type_name_idx,
+            target_name_idx,
+            type_call_cache,
+        ) {
+            Some(m) => m,
+            None => self.exec_type_is_global_slow(
+                code,
+                regs,
+                arg_reg,
+                type_name_idx,
+                target_name_idx,
+                code.num_locals,
+            )?,
+        };
+        match *insn {
+            crate::bytecode::Insn::TypeIsGlobal { dst, is_not, .. } => {
+                regs[dst as usize] = Value::bool_(matched ^ is_not);
+            }
+            crate::bytecode::Insn::TypeIsGlobalJump {
+                jump_if_match,
+                offset,
+                ..
+            } => {
+                if matched == jump_if_match {
+                    *jump_off = offset;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn try_exec_type_is_global_fast(
+        &self,
+        code: &crate::bytecode::FnCode,
+        arg: &Value,
+        type_name_idx: u16,
+        target_name_idx: u16,
+        type_call_cache: &mut *const (),
+    ) -> Option<bool> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || arg.is_unset() {
+            return None;
+        }
+        let cache = Self::direct_type_call_cache(type_call_cache);
+        let target_ptr = {
+            let env = self.env.borrow();
+            let snapshot = env.namespace_cache_snapshot();
+            if snapshot.4 {
+                return None;
+            }
+            let global_cache = code.global_cache.borrow();
+            let type_ptr = global_cache
+                .get(type_name_idx as usize)?
+                .lookup_py_class_ptr(
+                    snapshot.0,
+                    snapshot.1,
+                    snapshot.2,
+                    snapshot.3,
+                    |mirror_epoch, local_index, register| {
+                        env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                    },
+                    |index, key| env.namespace_root_slot_value(index, key),
+                )?;
+            if type_ptr != cache.type_class_ptr {
+                return None;
+            }
+            global_cache
+                .get(target_name_idx as usize)?
+                .lookup_py_class_ptr(
+                    snapshot.0,
+                    snapshot.1,
+                    snapshot.2,
+                    snapshot.3,
+                    |mirror_epoch, local_index, register| {
+                        env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                    },
+                    |index, key| env.namespace_root_slot_value(index, key),
+                )?
+        };
+        Some(cache.is_exact_type(arg, target_ptr))
+    }
+
+    /// Cold fallback for `TypeIsGlobal` / `TypeIsGlobalJump` (#4154), preserving
+    /// exact CPython evaluation order: evaluate `type`, evaluate `arg`, call
+    /// `type(arg)`, evaluate target `T`, then compare identity (`is`).
+    #[cold]
+    #[inline(never)]
+    fn exec_type_is_global_slow(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        regs: &RegSlice,
+        arg_reg: crate::bytecode::Reg,
+        type_name_idx: u16,
+        target_name_idx: u16,
+        num_locals: u32,
+    ) -> Result<bool> {
+        let type_fn = self.load_global_cached(code, type_name_idx)?;
+        let arg_val = vm_read(regs, arg_reg, num_locals)?;
+        let call_args = [ExpandedCallArg {
+            name: None,
+            value: arg_val,
+        }];
+        let actual_type = self.call_function_expanded(type_fn, &call_args)?;
+        let target_val = self.load_global_cached(code, target_name_idx)?;
+        Ok(actual_type.is_identical_to(&target_val))
     }
 }

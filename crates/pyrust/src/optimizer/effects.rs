@@ -71,6 +71,8 @@ fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
             | CallInlineBinOp(..)
             | ForIterBack(..)
             | ForIterBackInt(..)
+            | TypeIsGlobal { .. }
+            | TypeIsGlobalJump { .. }
     )
 }
 
@@ -103,6 +105,7 @@ fn insn_ends_basic_block(insn: &Insn) -> bool {
             | Insn::ForIter(..)
             | Insn::ForIterBack(..)
             | Insn::ForIterBackInt(..)
+            | Insn::TypeIsGlobalJump { .. }
             | Insn::SetupExcept(_)
             | Insn::MatchExcept(..)
             | Insn::MatchExceptStar(..)
@@ -188,6 +191,7 @@ fn is_control_flow(insn: &Insn) -> bool {
             | ForIter(..)
             | ForIterBack(..)
             | ForIterBackInt(..)
+            | TypeIsGlobalJump { .. }
             | Return(..)
             | ReturnNone
             | RaiseAssert(..)

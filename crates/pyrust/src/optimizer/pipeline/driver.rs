@@ -126,7 +126,7 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // computed against.  On the (never-observed) bail path the stream is handed
     // back unchanged with an empty table, and the VM falls back to the dynamic
     // SetupExcept/PopExcept handler stack — always correct, never wrong.
-    let (insns, exc_table, source_prefix_len) =
+    let (insns, mut exc_table, source_prefix_len) =
         build_exc_table_with_source_prefix(insns, source_prefix_len);
     let has_exc_handlers = has_exception_handlers(&insns, &exc_table);
 
@@ -141,10 +141,21 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &insns,
         source_prefix_len,
     );
+    // Fuse `type(arg) is T` / `type(arg) is not T` global checks (#4154) right
+    // after source/exception tables are finalized and before `for` loop
+    // rotation so enclosing loops still rotate cleanly to `ForIterBack`.
+    let mut insns = pass_type_is_fusion(
+        insns,
+        &descs,
+        &names,
+        num_locals,
+        &mut exc_table,
+        &mut lineno_table,
+        &mut col_table,
+    );
     // Rotate `for` loops last (#3680): the 1:1 back-edge rewrite needs the
     // final exception table and source tables, and no shape pass after this
     // point models `ForIterBack`.
-    let mut insns = insns;
     pass_rotate_for_loops(&mut insns, &exc_table, &mut lineno_table, &mut col_table);
     let (insns, mut descs) = pass_compact_descs(insns, descs);
     let (insns, mut consts) = pass_compact_consts(insns, &mut descs, consts);

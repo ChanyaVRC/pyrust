@@ -60,6 +60,7 @@ fn writable_dst(insn: &Insn, descs: &[InsnDesc]) -> Option<u32> {
         CallSuperMethod(desc_idx) => Some(descs[*desc_idx as usize].as_call_super_method().dst),
         CallMethod { dst, .. }
         | Concat { dst, .. }
+        | TypeIsGlobal { dst, .. }
         // Yield writes the caller's sent value into `dst` on resume; aliases
         // through `dst` are stale after this instruction.
         | Yield { dst, .. } => Some(*dst),
@@ -164,7 +165,7 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
                 f(dst_base + i);
             }
         }
-        Concat { dst, .. } => f(*dst),
+        Concat { dst, .. } | TypeIsGlobal { dst, .. } => f(*dst),
         // Instructions that don't write to any register.
         StoreGlobal(..)
         | StoreCell(..)
@@ -220,7 +221,8 @@ fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | RecordClassStore(..)
         | RecordClassDel(..)
         | SyncModuleGlobal(..)
-        | DeleteModuleGlobal(..) => {}
+        | DeleteModuleGlobal(..)
+        | TypeIsGlobalJump { .. } => {}
         // MatchClassPositional writes dst_base..dst_base+n.
         MatchClassPositional(desc_idx) => {
             let desc = descs[*desc_idx as usize].as_match_class_positional();

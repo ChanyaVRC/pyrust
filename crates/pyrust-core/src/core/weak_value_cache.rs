@@ -246,6 +246,21 @@ impl WeakValueCache {
             _ => None,
         }
     }
+
+    /// Return the live `Rc<RefCell<PyClass>>` pointer identity of a cached
+    /// `PyClass` without touching any reference count (#4154).
+    ///
+    /// Returns `None` if the slot has expired or holds a non-class value.
+    #[inline]
+    pub fn py_class_ptr(&self) -> Option<usize> {
+        match &self.0 {
+            WeakValueCacheKind::Opaque(slot) => slot.with_live_opaque(|opaque| match opaque {
+                Opaque::PyClass(class) => Some(Rc::as_ptr(class) as usize),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -78,6 +78,8 @@ enum CallShape {
     /// `obj.name(first, ...)`, resolved like CPython's method-form
     /// `LOAD_ATTR` + `CALL`.
     Method(Value, String, Option<Value>),
+    /// Fused global `type(arg0)` call inside `TypeIsGlobal` / `TypeIsGlobalJump`.
+    Global(u16, Value),
 }
 
 /// The step state a single step reads, copied out of the activation.
@@ -818,6 +820,7 @@ impl Interpreter {
             | Insn::CountCmpJumpFalse(_, _, _, _, off)
             | Insn::MatchExcept(_, off)
             | Insn::MatchExceptStar(_, off)
+            | Insn::TypeIsGlobalJump { offset: off, .. }
                 if pc == next || jump_dest(prev, *off) == i64::from(pc) =>
             {
                 if pc <= prev {
@@ -945,6 +948,10 @@ impl Interpreter {
         let target = match shape {
             CallShape::Direct(callable, arg0) => Some((callable, arg0)),
             CallShape::Method(obj, name, first) => self.monitor_method_target(&obj, &name, first),
+            CallShape::Global(name_idx, arg0) => self
+                .load_global_cached(code, name_idx)
+                .ok()
+                .map(|callable| (callable, Some(arg0))),
         };
         self.monitor_leave_callback(previous);
         let Some((callable, arg0)) = target else {
@@ -1045,6 +1052,18 @@ impl Interpreter {
                 } else {
                     CallShape::Method(func, name(desc.name_idx)?, first)
                 }
+            }
+            Insn::TypeIsGlobal {
+                arg, type_name_idx, ..
+            }
+            | Insn::TypeIsGlobalJump {
+                arg, type_name_idx, ..
+            } => {
+                let arg_val = reg(*arg)?;
+                if arg_val.is_unset() {
+                    return None;
+                }
+                CallShape::Global(*type_name_idx, arg_val)
             }
             _ => return None,
         })

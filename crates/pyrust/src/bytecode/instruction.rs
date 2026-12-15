@@ -1027,7 +1027,40 @@ pub enum Insn {
     /// register (in addition to DeleteLocal which clears the register).
     /// Does NOT raise NameError — the caller must detect unset register state.
     DeleteModuleGlobal(u16),
+    /// Fused `R[dst] = (type(R[arg]) is T)` / `(type(R[arg]) is not T)` where
+    /// both `type` (`names[type_name_idx]`) and `T` (`names[target_name_idx]`)
+    /// are global loads (#4154).
+    ///
+    /// Probes both `global_cache` entries in a single `env.borrow()` with zero
+    /// `PyClass` clones/drops and falls back to exact CPython evaluation order
+    /// (`LoadGlobal(type)`, `vm_read(arg)`, `Call`, `LoadGlobal(T)`, `is`) on
+    /// cache miss, shadowed global, unset `arg`, non-class `T`, or active
+    /// frame-event hooks (`trace` / `profile` / `monitoring`).
+    TypeIsGlobal {
+        dst: Reg,
+        arg: Reg,
+        type_name_idx: u16,
+        target_name_idx: u16,
+        is_not: bool,
+    },
+    /// Fused conditional branch on `type(R[arg]) is T` / `type(R[arg]) is not T`
+    /// (#4154): jumps by `offset` when `(type(R[arg]) is T) == jump_if_match`.
+    TypeIsGlobalJump {
+        arg: Reg,
+        type_name_idx: u16,
+        target_name_idx: u16,
+        jump_if_match: bool,
+        offset: i32,
+    },
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Insn>() == 16, "Insn must stay 16 bytes");
+    assert!(
+        std::mem::align_of::<Insn>() == 4,
+        "Insn must stay 4-byte aligned"
+    );
+};
 
 #[cfg(test)]
 mod layout_tests {

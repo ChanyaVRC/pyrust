@@ -32,7 +32,8 @@ fn insn_jump_off(insn: &Insn) -> Option<i32> {
         Insn::CallInlineBinOp(_, skip) => Some(*skip),
         Insn::SetupExcept(offset)
         | Insn::MatchExcept(_, offset)
-        | Insn::MatchExceptStar(_, offset) => Some(*offset),
+        | Insn::MatchExceptStar(_, offset)
+        | Insn::TypeIsGlobalJump { offset, .. } => Some(*offset),
         _ => None,
     }
 }
@@ -42,4 +43,5 @@ include!("control_flow/exception_table.rs");
 include!("control_flow/compaction.rs");
 include!("control_flow/string_concat.rs");
 include!("control_flow/cross_jumping.rs");
+include!("control_flow/type_is_fusion.rs");
 include!("control_flow/for_loop_rotation.rs");

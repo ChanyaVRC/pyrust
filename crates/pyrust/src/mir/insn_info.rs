@@ -197,7 +197,9 @@ macro_rules! dispatch_insn_operands {
             | LenSeqOrExit(..)
             | CountCmpJumpTrue(..)
             | CountCmpJumpFalse(..)
-            | CallInlineBinOp(..) => {}
+            | CallInlineBinOp(..)
+            | TypeIsGlobal { .. }
+            | TypeIsGlobalJump { .. } => {}
 
             RaiseAssert(s) => {
                 if *s != NO_ASSERT_MSG {

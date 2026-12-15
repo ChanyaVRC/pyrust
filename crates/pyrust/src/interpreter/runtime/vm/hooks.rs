@@ -180,7 +180,8 @@ fn insn_reg_access(
         | Insn::PushExcContext(src)
         | Insn::PrintExpr(src)
         | Insn::RecordClassStore(src)
-        | Insn::SyncModuleGlobal(src, _) => {
+        | Insn::SyncModuleGlobal(src, _)
+        | Insn::TypeIsGlobalJump { arg: src, .. } => {
             if *src == target {
                 RegAccess::Reads
             } else {
@@ -209,7 +210,8 @@ fn insn_reg_access(
         | Insn::ImportFromAttr(dst, src, _)
         | Insn::LoadExcTraceback(dst, src)
         | Insn::GetAwaitable(dst, src)
-        | Insn::Yield { src, dst } => {
+        | Insn::Yield { src, dst }
+        | Insn::TypeIsGlobal { dst, arg: src, .. } => {
             if *src == target {
                 RegAccess::Reads
             } else if *dst == target {
@@ -649,7 +651,8 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
         | Insn::ForIterBack(_, _, off)
         | Insn::SetupExcept(off)
         | Insn::MatchExcept(_, off)
-        | Insn::MatchExceptStar(_, off) => {
+        | Insn::MatchExceptStar(_, off)
+        | Insn::TypeIsGlobalJump { offset: off, .. } => {
             push(next);
             if let Some(t) = jump_target(*off) {
                 push(t);
@@ -1999,7 +2002,8 @@ fn trace_jump_normal_successors(
         | Insn::ForIterBackInt(_, _, off)
         | Insn::CallInlineBinOp(_, off)
         | Insn::MatchExcept(_, off)
-        | Insn::MatchExceptStar(_, off) => {
+        | Insn::MatchExceptStar(_, off)
+        | Insn::TypeIsGlobalJump { offset: off, .. } => {
             if let Some(nx) = next {
                 out.push(nx);
             }

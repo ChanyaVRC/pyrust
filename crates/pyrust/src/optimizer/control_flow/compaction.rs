@@ -86,6 +86,19 @@ pub(crate) fn rewrite_offsets_with(
         CountCmpJumpTrue(v, op, s, imm, k) => CountCmpJumpTrue(v, op, s, imm, fix(k)),
         CountCmpJumpFalse(v, op, s, imm, k) => CountCmpJumpFalse(v, op, s, imm, fix(k)),
         CallInlineBinOp(desc, skip) => CallInlineBinOp(desc, fix(skip)),
+        TypeIsGlobalJump {
+            arg,
+            type_name_idx,
+            target_name_idx,
+            jump_if_match,
+            offset,
+        } => TypeIsGlobalJump {
+            arg,
+            type_name_idx,
+            target_name_idx,
+            jump_if_match,
+            offset: fix(offset),
+        },
         other => other,
     }
 }

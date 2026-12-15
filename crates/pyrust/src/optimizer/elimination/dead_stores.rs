@@ -32,23 +32,94 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
     // when a later, unrelated loop leaves a back-edge visible after them.
     let mut read_anywhere: HashSet<u32> = HashSet::new();
     let mut max_reg: u32 = num_locals;
-    {
-        let mut reads_buf: HashSet<u32> = HashSet::new();
-        for insn in &insns {
-            reads_buf.clear();
-            collect_reads(insn, descs, &mut reads_buf);
-            for &r in &reads_buf {
-                max_reg = max_reg.max(r);
-                if r >= num_locals {
-                    read_anywhere.insert(r);
+    let mut is_jump_target = vec![false; n + 1];
+    is_jump_target[0] = true;
+    for (idx, insn) in insns.iter().enumerate() {
+        for_each_read(insn, descs, |r| {
+            max_reg = max_reg.max(r);
+            if r >= num_locals {
+                read_anywhere.insert(r);
+            }
+        });
+        for_each_write(insn, descs, |w| {
+            max_reg = max_reg.max(w);
+        });
+        if let Some(off) = insn_jump_off(insn) {
+            let target = (idx as i64 + 1 + i64::from(off)) as usize;
+            if target <= n {
+                is_jump_target[target] = true;
+            }
+        }
+    }
+
+    // Forward block-local pass (#4154):
+    // 1. Identify which temp registers (>= num_locals) are strictly block-local
+    //    (every read is dominated by an unconditional write in the same
+    //    straight-line run with no intervening jump/handler target).  A
+    //    block-local temp is never live across a control-flow edge — including
+    //    loop back-edges and exception edges — so a dead write to it inside a
+    //    loop (such as a leftover `Move` from `pass_copy_prop`) can be removed
+    //    even when the same temp slot was reused in another block.
+    // 2. For `Move(dst, src)` with `dst >= num_locals`, record whether `src` is
+    //    proven initialized in the same basic block so removing the `Move`
+    //    cannot suppress an `UnboundLocalError`.
+    let reg_slots = (max_reg as usize) + 1;
+    let mut defined_temps = TempBitset::new();
+    let mut escaping_temps = TempBitset::new();
+    let mut init_regs = vec![false; reg_slots];
+    let mut init_list: Vec<u32> = Vec::new();
+    let mut move_src_initialized = vec![false; n];
+    for (idx, insn) in insns.iter().enumerate() {
+        if is_jump_target[idx] {
+            defined_temps.clear();
+            for r in init_list.drain(..) {
+                init_regs[r as usize] = false;
+            }
+        }
+        if let Insn::Move(dst, src) = insn
+            && *dst >= num_locals
+        {
+            move_src_initialized[idx] = init_regs[*src as usize];
+        }
+        for_each_read(insn, descs, |r| {
+            if r >= num_locals && !defined_temps.contains((r - num_locals) as usize) {
+                escaping_temps.insert((r - num_locals) as usize);
+            }
+        });
+        if may_invalidate_named_locals(insn) {
+            init_list.retain(|&r| {
+                if r < num_locals {
+                    init_regs[r as usize] = false;
+                    false
+                } else {
+                    true
                 }
+            });
+        }
+        match insn {
+            Insn::DeleteLocal(r, _, _) => {
+                init_regs[*r as usize] = false;
             }
-            if let Some(w) = writable_dst(insn, descs) {
-                max_reg = max_reg.max(w);
+            // `MatchClassPositional` writes its extracted slots conditionally
+            // on match failure; treat only unconditional writes as killing or
+            // initializing.
+            Insn::MatchClassPositional(_) => {}
+            _ => {
+                for_each_write(insn, descs, |w| {
+                    if w >= num_locals {
+                        defined_temps.insert((w - num_locals) as usize);
+                    }
+                    if !init_regs[w as usize] {
+                        init_regs[w as usize] = true;
+                        init_list.push(w);
+                    }
+                });
             }
-            match insn {
-                Insn::LoadConst(d, _) | Insn::Move(d, _) => max_reg = max_reg.max(*d),
-                _ => {}
+        }
+        if is_terminator(insn) || matches!(insn, Insn::Jump(_) | Insn::RaiseExceptStarResidual(_)) {
+            defined_temps.clear();
+            for r in init_list.drain(..) {
+                init_regs[r as usize] = false;
             }
         }
     }
@@ -76,18 +147,18 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
     // long single blocks (a large literal whose elements are all read once by a
     // single trailing `BuildList`/`BuildDict` — issue #2004).
     // `n` sentinel = "no such position".
-    let reg_slots = (max_reg as usize) + 1;
     let mut next_read = vec![n; reg_slots];
     let mut next_kill = vec![n; reg_slots];
     // Nearest control-flow/terminator strictly after the current scan position,
     // updated as we walk backwards; `cf_pos == n` means none.
     let mut cf_pos = n;
     let mut cf_is_cf = false;
+    // Nearest jump/handler target strictly after the current scan position.
+    let mut next_target = n;
 
-    let mut reads_buf: HashSet<u32> = HashSet::new();
     for i in (0..n).rev() {
-        // At index `i`, `next_read`/`next_kill`/`cf_*` describe positions `> i`,
-        // i.e. exactly the slice `&insns[i + 1..]` that the original scan walked.
+        // At index `i`, `next_read`/`next_kill`/`cf_*`/`next_target` describe
+        // positions `> i`.
         let dst = match &insns[i] {
             Insn::LoadConst(r, _) | Insn::LoadNone(r) | Insn::Move(r, _) if *r >= num_locals => {
                 Some(*r)
@@ -95,8 +166,17 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
             _ => None,
         };
         if let Some(r) = dst {
+            let is_move = matches!(insns[i], Insn::Move(..));
             // Fast path: register read nowhere in the function ⇒ provably dead.
             if !read_anywhere.contains(&r) {
+                keep[i] = false;
+            } else if !escaping_temps.contains((r - num_locals) as usize)
+                && (!is_move || move_src_initialized[i])
+                && !(next_read[r as usize] < next_target
+                    && next_read[r as usize] <= next_kill[r as usize])
+            {
+                // Block-local temp never read before the next jump target or
+                // unconditional overwrite ⇒ provably dead even inside a loop.
                 keep[i] = false;
             } else if back_edge_after[i + 1] {
                 // A back-edge could carry the value into the next iteration.
@@ -125,17 +205,13 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
         // Fold instruction `i` into the running state for the next (lower) index.
         // Reads first so a same-instruction read+kill records the read position
         // (matching the original scan's read-before-write priority).
-        reads_buf.clear();
-        collect_reads(&insns[i], descs, &mut reads_buf);
-        for &r in &reads_buf {
+        for_each_read(&insns[i], descs, |r| {
             next_read[r as usize] = i;
-        }
-        if let Some(w) = writable_dst(&insns[i], descs) {
-            next_kill[w as usize] = i;
-        }
-        match &insns[i] {
-            Insn::LoadConst(d, _) | Insn::Move(d, _) => next_kill[*d as usize] = i,
-            _ => {}
+        });
+        if !matches!(insns[i], Insn::MatchClassPositional(_)) {
+            for_each_write(&insns[i], descs, |w| {
+                next_kill[w as usize] = i;
+            });
         }
         if is_terminator(&insns[i]) {
             cf_pos = i;
@@ -143,6 +219,9 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
         } else if is_control_flow(&insns[i]) {
             cf_pos = i;
             cf_is_cf = true;
+        }
+        if is_jump_target[i] {
+            next_target = i;
         }
     }
 
