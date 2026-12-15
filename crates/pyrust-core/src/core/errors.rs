@@ -325,9 +325,53 @@ impl SyntaxErrorInfo {
 ///
 /// The payload lives on the heap in [`PyErrorKind`] so the error branch stays
 /// cold and `Result<Value, PyError>` fits in `16 B` (two machine registers).
-#[derive(Debug, Clone)]
+/// Wrapped in [`std::mem::ManuallyDrop`] so [`Drop`] can recycle the emptied
+/// allocation into `SPARE_ERROR_BOX` while preserving `Box`'s non-null niche
+/// (`size_of::<Option<PyError>>() == 8`, `size_of::<Result<()>>() == 8`).
 #[repr(transparent)]
-pub struct PyError(Box<PyErrorKind>);
+pub struct PyError(std::mem::ManuallyDrop<Box<PyErrorKind>>);
+
+impl fmt::Debug for PyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PyError").field(self.kind()).finish()
+    }
+}
+
+impl Clone for PyError {
+    fn clone(&self) -> Self {
+        Self::new(self.kind().clone())
+    }
+}
+
+impl Drop for PyError {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs at most once, and `into_kind` suppresses `Drop`
+        // via `ManuallyDrop::new(self)` before taking `self.0`.
+        let boxed = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        recycle_error_box(boxed);
+    }
+}
+
+/// Drop `boxed`'s payload and return the emptied allocation to
+/// `SPARE_ERROR_BOX` (out-of-line so `Result<_, PyError>` drop glue does not
+/// bloat hot callers like `run_bytecode_inner_impl`).
+#[cold]
+#[inline(never)]
+fn recycle_error_box(mut boxed: Box<PyErrorKind>) {
+    // Drop the inner `PyErrorKind` fields *before* touching `SPARE_ERROR_BOX`
+    // so re-entrant drops (e.g. a `Value` inside `Raised`/`KeyError`) cannot
+    // observe or clobber a half-emptied spare box.
+    let payload = std::mem::replace(&mut *boxed, PyErrorKind::Runtime(String::new()));
+    drop(payload);
+    // Park the emptied box for reuse. `try_with` handles thread-local teardown
+    // cleanly; any previously parked empty box is dropped after `replace`.
+    let displaced = SPARE_ERROR_BOX
+        .try_with(|spare| spare.replace(Some(boxed)))
+        .ok()
+        .flatten();
+    drop(displaced);
+}
 
 impl From<PyErrorKind> for PyError {
     #[inline]
@@ -365,9 +409,9 @@ impl PyError {
         match SPARE_ERROR_BOX.try_with(std::cell::Cell::take) {
             Ok(Some(mut spare)) => {
                 *spare = kind;
-                Self(spare)
+                Self(std::mem::ManuallyDrop::new(spare))
             }
-            _ => Self(Box::new(kind)),
+            _ => Self(std::mem::ManuallyDrop::new(Box::new(kind))),
         }
     }
 
@@ -386,11 +430,18 @@ impl PyError {
     /// Unbox and return the underlying [`PyErrorKind`].
     #[inline]
     pub fn into_kind(self) -> PyErrorKind {
-        let mut boxed = self.0;
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `PyError::drop` will
+        // not run and we take unique ownership of the inner `Box<PyErrorKind>`.
+        let mut boxed = unsafe { std::mem::ManuallyDrop::take(&mut this.0) };
         let kind = std::mem::replace(&mut *boxed, PyErrorKind::Runtime(String::new()));
         // Park the emptied box for the next error.  A thread that is tearing
         // down its thread-locals simply frees it.
-        let _ = SPARE_ERROR_BOX.try_with(|spare| spare.set(Some(boxed)));
+        let displaced = SPARE_ERROR_BOX
+            .try_with(|spare| spare.replace(Some(boxed)))
+            .ok()
+            .flatten();
+        drop(displaced);
         kind
     }
 
@@ -1037,6 +1088,33 @@ mod tests {
         })
         .join()
         .expect("error box reuse must not panic");
+    }
+
+    #[test]
+    fn dropped_error_box_is_reused_and_retains_no_value() {
+        std::thread::spawn(|| {
+            let payload = Value::list(vec![Value::int(42)]);
+            let error = PyError::raised(payload.clone());
+            let first_box = std::ptr::from_ref(error.kind());
+
+            drop(error);
+            assert_eq!(
+                payload.refcount(),
+                1,
+                "dropping PyError must release its payload before parking the box"
+            );
+
+            let reused = PyError::named("StopIteration", String::new());
+            assert_eq!(
+                std::ptr::from_ref(reused.kind()),
+                first_box,
+                "dropping PyError must recycle its box into SPARE_ERROR_BOX"
+            );
+            assert!(reused.class_name_is("StopIteration"));
+            drop(reused);
+        })
+        .join()
+        .expect("dropped error box reuse must not panic");
     }
 
     #[test]

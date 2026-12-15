@@ -1,5 +1,14 @@
 // Exception coercion, chaining, matching, and PEP 654 group flow.
 
+/// Result of [`Interpreter::prepare_and_record_inframe_raise`]: either the
+/// raised exception is fully coerced, context-chained, and traceback-recorded
+/// for immediate handler entry, or a dynamic hook armed during user
+/// construction requires falling back through the standard `PyError` path.
+pub(crate) enum InframeRaiseOutcome {
+    Caught(Value),
+    Fallback(PyError),
+}
+
 impl Interpreter {
     /// Materialise a raw runtime error variant into its Python exception value.
     ///
@@ -29,7 +38,19 @@ impl Interpreter {
                 }
             }
             pyrust_core::PyErrorKind::KeyError(key) => {
-                self.instantiate_named_exception_with_value("KeyError", key)?
+                let class = crate::interpreter::lookup_key_error_class();
+                if crate::interpreter::is_builtin_exc_chain_unmodified(&class) {
+                    let (exception, pending) = instantiate_base_layout_exception_returning_pending(
+                        class,
+                        std::slice::from_ref(&key),
+                    );
+                    if pending {
+                        self.arm_gc_hook();
+                    }
+                    exception
+                } else {
+                    instantiate_exception_with_arg(class, key)
+                }
             }
             pyrust_core::PyErrorKind::NameError {
                 class_name,
@@ -154,27 +175,68 @@ impl Interpreter {
         catch_lineno: u32,
         is_bare_reraise: bool,
     ) {
+        self.record_caught_exception_traceback_loc(
+            exception,
+            crate::interpreter::introspection::CatchLocation::Resolved {
+                lineno: catch_lineno,
+            },
+            is_bare_reraise,
+        );
+    }
+
+    /// Location-aware counterpart of [`Self::record_caught_exception_traceback`]
+    /// (#4150): checks the `__traceback__` slot in a single `borrow_mut` and
+    /// re-arms the catching frame's parked lazy-PC placeholder in place on the
+    /// common fresh-catch path before falling back to the general chain update.
+    pub(crate) fn record_caught_exception_traceback_loc(
+        &mut self,
+        exception: &Value,
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+        is_bare_reraise: bool,
+    ) {
         let reraised = self.cold.reraised_with_traceback.take();
         let Some(instance) = exception.as_py_instance_rc() else {
             return;
         };
+        if !is_bare_reraise {
+            let mut borrow = instance.borrow_mut();
+            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
+                && slot.is_none()
+            {
+                if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                    *slot = tb;
+                    return;
+                }
+                drop(borrow);
+                let tb = self.build_deferred_traceback_loc(catch_loc);
+                let mut borrow = instance.borrow_mut();
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                    *slot = tb;
+                } else {
+                    borrow.attrs.insert_slot("__traceback__", tb);
+                }
+                return;
+            }
+        }
         let reraise_carries_traceback =
             reraised.is_some_and(|reraised| std::ptr::eq(reraised.as_ptr(), Rc::as_ptr(instance)));
         let existing = instance.borrow().attrs.get_slot("__traceback__").cloned();
         if let Some(existing) = existing {
-            if let Some(traceback) = self.caught_traceback_value(
+            if let Some(traceback) = self.caught_traceback_value_loc(
                 &existing,
-                catch_lineno as i64,
+                catch_loc,
                 is_bare_reraise,
                 reraise_carries_traceback,
             ) {
-                instance
-                    .borrow_mut()
-                    .attrs
-                    .insert_slot("__traceback__", traceback);
+                let mut borrow = instance.borrow_mut();
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                    *slot = traceback;
+                } else {
+                    borrow.attrs.insert_slot("__traceback__", traceback);
+                }
             }
         } else {
-            let traceback = self.build_deferred_traceback(catch_lineno as i64);
+            let traceback = self.build_deferred_traceback_loc(catch_loc);
             instance
                 .borrow_mut()
                 .attrs
@@ -226,6 +288,219 @@ impl Interpreter {
         self.reraise_is_bare = false;
         self.reset_captured_frames_if_reraise(&exception);
         Ok(exception)
+    }
+
+    /// `true` when `value` is the unmodified canonical built-in `StopIteration`
+    /// class (used by the zero-alloc `ForIter` `__next__` exhaustion fast exit
+    /// so `runtime/vm` never queries the exception registry directly, #4150).
+    #[inline]
+    pub(crate) fn is_unmodified_canonical_stop_iteration(value: &Value) -> bool {
+        matches!(
+            value.kind(),
+            ValueKind::PyClass(class) if crate::interpreter::is_canonical_stop_iteration_class(class)
+        )
+    }
+
+    /// Fast bare construction of an unmodified plain base-layout built-in
+    /// exception class (`raise ValueError`, `raise KeyError`, ...), skipping
+    /// `classify_exception_class` and its TLS class-epoch check (#4150).
+    #[inline]
+    pub(crate) fn try_construct_fast_builtin_base_exception(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+    ) -> Option<Value> {
+        let needs_finalizer_check = {
+            let borrowed = class.borrow();
+            if !borrowed
+                .builtin_exception_name
+                .is_some_and(crate::interpreter::is_builtin_base_layout_exception_name)
+                || borrowed.mutation_version.get() != 0
+                || borrowed.metatype.is_some()
+                || !borrowed.extra_bases.is_empty()
+                || borrowed.base.as_ref().is_some_and(|parent| {
+                    !crate::interpreter::is_builtin_exc_chain_unmodified(parent)
+                })
+            {
+                return None;
+            }
+            self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0
+                && !crate::interpreter::class_cached_no_finalizer(&borrowed)
+        };
+        if needs_finalizer_check {
+            self.note_possible_finalizable_instance(class);
+        }
+        let (exception, pending) =
+            instantiate_base_layout_exception_returning_pending(Rc::clone(class), &[]);
+        if pending {
+            self.arm_gc_hook();
+        }
+        Some(exception)
+    }
+
+    /// Attach implicit context (if inside an active handler) and record the
+    /// caught traceback for a freshly constructed or coerced in-frame `raise`
+    /// exception in a single `PyInstance::borrow_mut` on the common fresh path
+    /// (#4150).
+    pub(crate) fn record_inframe_raised_exception(
+        &mut self,
+        exception: &Value,
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+    ) {
+        if self.cold.raise_context_attached.is_some() {
+            self.cold.raise_context_attached = None;
+        }
+        self.reraise_is_bare = false;
+        let Some(instance) = exception.as_py_instance_rc() else {
+            return;
+        };
+        {
+            let mut borrow = instance.borrow_mut();
+            let in_handler = !self.handled_exc_stack.is_empty();
+            if in_handler && let Some(ctx) = self.handled_exc_stack.last() {
+                let is_self = matches!(
+                    ctx.kind(),
+                    ValueKind::PyInstance(ctx_inst) if Rc::ptr_eq(instance, ctx_inst)
+                );
+                if !is_self && borrow.attrs.get_slot("__context__").is_none() {
+                    borrow.attrs.insert_slot("__context__", ctx.clone());
+                }
+            }
+            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
+                && slot.is_none()
+            {
+                if in_handler {
+                    pyrust_core::reset_captured_error_frames();
+                }
+                self.cold.reraised_with_traceback = None;
+                self.cold.catch_takes_captured_frames = true;
+                self.cold.catch_parked_frames = false;
+                if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                    *slot = tb;
+                    return;
+                }
+                drop(borrow);
+                let tb = self.build_deferred_traceback_loc(catch_loc);
+                let mut borrow = instance.borrow_mut();
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                    *slot = tb;
+                } else {
+                    borrow.attrs.insert_slot("__traceback__", tb);
+                }
+                if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                    pyrust_core::reset_captured_error_frames();
+                }
+                return;
+            }
+        }
+        // Re-raise of an exception already carrying a `__traceback__` (or
+        // missing a `__traceback__` slot): run full re-raise bookkeeping and
+        // prepend the new catch site onto the carried chain.
+        self.reset_captured_frames_if_reraise(exception);
+        self.cold.catch_takes_captured_frames = true;
+        self.cold.catch_parked_frames = false;
+        self.record_caught_exception_traceback_loc(exception, catch_loc, false);
+        if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+            pyrust_core::reset_captured_error_frames();
+        }
+    }
+
+    /// Direct in-frame `raise value` preparation (#4150): coerces `value`,
+    /// verifies hooks/env stayed eligible after any user class constructor,
+    /// attaches `__context__`, and records the lazy-PC deferred traceback
+    /// without `PyError` boxing/unboxing.
+    pub(crate) fn prepare_and_record_inframe_raise(
+        &mut self,
+        value: Value,
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+    ) -> Result<InframeRaiseOutcome> {
+        if value.as_py_instance_rc().is_some() {
+            // Fast single-borrow validation + fresh-catch traceback update for
+            // `raise ValueError(...)` / `raise e`.
+            let needs_slow_reraise = {
+                let instance = value.as_py_instance_rc().unwrap();
+                let mut borrow = instance.borrow_mut();
+                let is_exc = borrow.class.borrow().builtin_exception_name.is_some()
+                    || is_exception_class(&borrow.class);
+                if !is_exc {
+                    drop(borrow);
+                    return Err(pyrust_core::type_err!(
+                        "exceptions must derive from BaseException"
+                    ));
+                }
+                if self.cold.raise_context_attached.is_some() {
+                    self.cold.raise_context_attached = None;
+                }
+                self.reraise_is_bare = false;
+                let in_handler = !self.handled_exc_stack.is_empty();
+                if in_handler && let Some(ctx) = self.handled_exc_stack.last() {
+                    let is_self = matches!(
+                        ctx.kind(),
+                        ValueKind::PyInstance(ctx_inst) if Rc::ptr_eq(instance, ctx_inst)
+                    );
+                    if !is_self && borrow.attrs.get_slot("__context__").is_none() {
+                        borrow.attrs.insert_slot("__context__", ctx.clone());
+                    }
+                }
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
+                    && slot.is_none()
+                {
+                    if in_handler {
+                        pyrust_core::reset_captured_error_frames();
+                    }
+                    self.cold.reraised_with_traceback = None;
+                    self.cold.catch_takes_captured_frames = true;
+                    self.cold.catch_parked_frames = false;
+                    if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                        *slot = tb;
+                        false
+                    } else {
+                        drop(borrow);
+                        let tb = self.build_deferred_traceback_loc(catch_loc);
+                        let mut borrow = instance.borrow_mut();
+                        if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                            *slot = tb;
+                        } else {
+                            borrow.attrs.insert_slot("__traceback__", tb);
+                        }
+                        if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                            pyrust_core::reset_captured_error_frames();
+                        }
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if !needs_slow_reraise {
+                return Ok(InframeRaiseOutcome::Caught(value));
+            }
+            self.reset_captured_frames_if_reraise(&value);
+            self.cold.catch_takes_captured_frames = true;
+            self.cold.catch_parked_frames = false;
+            self.record_caught_exception_traceback_loc(&value, catch_loc, false);
+            if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                pyrust_core::reset_captured_error_frames();
+            }
+            return Ok(InframeRaiseOutcome::Caught(value));
+        }
+        let exc = self.coerce_to_exception(value)?;
+        // User `__new__` / `__init__` on a custom exception class could arm
+        // trace/monitoring hooks, mutate `self.env`, or leave an escaped
+        // comprehension span: fall back to the full `PyError` path if so.
+        if self.vm_hooks_flags
+            & (crate::interpreter::execution::VM_HOOK_TRACE
+                | crate::interpreter::execution::VM_HOOK_MONITOR)
+            != 0
+            || self.cold.inlined_comp_escaped_span.is_some()
+            || self.env.borrow().parent.is_some()
+        {
+            self.attach_raise_site_context(&exc);
+            self.reraise_is_bare = false;
+            self.reset_captured_frames_if_reraise(&exc);
+            return Ok(InframeRaiseOutcome::Fallback(PyError::raised(exc)));
+        }
+        self.record_inframe_raised_exception(&exc, catch_loc);
+        Ok(InframeRaiseOutcome::Caught(exc))
     }
 
     /// [`Self::attach_implicit_context`] for a VM `raise` / `assert`, noting
@@ -368,7 +643,13 @@ impl Interpreter {
         // An exception instance is raised as the very value it is: no new
         // handle is minted for it on the way out.
         let is_exception_instance = match value.kind() {
-            ValueKind::PyInstance(instance) => Some(is_exception_class(&instance.borrow().class)),
+            ValueKind::PyInstance(instance) => {
+                let borrowed = instance.borrow();
+                Some(
+                    borrowed.class.borrow().builtin_exception_name.is_some()
+                        || is_exception_class(&borrowed.class),
+                )
+            }
             _ => None,
         };
         if let Some(is_exception) = is_exception_instance {
@@ -383,6 +664,9 @@ impl Interpreter {
         match value.kind() {
             ValueKind::PyClass(class) => {
                 let class = Rc::clone(class);
+                if let Some(exception) = self.try_construct_fast_builtin_base_exception(&class) {
+                    return Ok(exception);
+                }
                 let kinds = classify_exception_class(&class);
                 if !kinds.exception {
                     return Err(pyrust_core::type_err!(
@@ -522,20 +806,6 @@ impl Interpreter {
         } else {
             instantiate_exception_with_arg(class, Value::string(message))
         })
-    }
-
-    /// Like [`instantiate_named_exception`] but stores a raw `Value` as
-    /// `args[0]` instead of a `Value::string(message)`.  Used for `KeyError`
-    /// so that `e.args[0]` returns the original key object, matching CPython.
-    pub(super) fn instantiate_named_exception_with_value(
-        &self,
-        name: &str,
-        arg: Value,
-    ) -> Result<Value> {
-        let class = lookup_exc_class(name).ok_or_else(|| {
-            PyError::runtime(format!("built-in exception '{}' is not defined", name))
-        })?;
-        Ok(instantiate_exception_with_arg(class, arg))
     }
 
     /// Instantiate a `NameError` or `UnboundLocalError` with the CPython 3.12
