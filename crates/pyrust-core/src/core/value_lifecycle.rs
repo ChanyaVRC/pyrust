@@ -111,13 +111,13 @@ impl Drop for Value {
             TAG_TUPLE => unsafe {
                 Rc::decrement_strong_count(self.tuple_inner_ptr());
             },
-            // List — decrement the Rc strong count; the Rc layer drops the
-            // underlying `ListInner` (and its `Vec<Value>`) when the count
-            // reaches zero.  Pool allocations from the pre-#305 layout are
-            // gone — the Rc-allocated block is freed by the standard
-            // allocator, not the pool.
+            // List — decrement the Rc strong count, recycling uniquely owned
+            // `Rc<ListInner>` shells into `POOL_LIST` (#4146).
             TAG_LIST => unsafe {
-                Rc::decrement_strong_count(self.list_inner_ptr());
+                let rc = Rc::from_raw(self.list_inner_ptr());
+                if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+                    crate::pool::pool_list_recycle(rc);
+                }
             },
             TAG_OPAQUE => unsafe {
                 let ptr = self.opaque_slot_ptr();
@@ -140,19 +140,10 @@ impl Drop for Value {
                 if drop_hooks_active() {
                     notify_opaque_slot_dropping(ptr);
                 }
-                // A uniquely owned dict body is parked for reuse rather than
-                // freed (#3589). `Weak` handles (mutation tracking) forbid it,
-                // so a stale upgrade can never reach a recycled body.
-                let recyclable = match &*std::ptr::addr_of!((*ptr).value).cast::<Opaque>() {
-                    Opaque::Dict(rc) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
-                        Some(Rc::clone(rc))
-                    }
-                    _ => None,
-                };
-                std::ptr::drop_in_place(std::ptr::addr_of_mut!((*ptr).value).cast::<Opaque>());
-                if let Some(body) = recyclable {
-                    pool_dict_recycle(body);
-                }
+                // Route both `Opaque::Dict` and `Opaque::PyInstance` recycling
+                // through a single `#[inline(never)]` helper so `Drop for Value`
+                // stack frame size stays strictly unchanged (X15 drop depth, #4146).
+                recycle_opaque_body(ptr);
                 let weak = (*ptr).weak.get();
                 debug_assert!(weak > 0, "opaque slot missing implicit weak reference");
                 if weak == 1 {
@@ -165,6 +156,65 @@ impl Drop for Value {
             _ => unreachable!(),
         }
     }
+}
+
+/// Destroy the `Opaque` payload of a dying `OpaqueSlot`, routing uniquely
+/// owned `Dict` (#3589) and non-finalizable `PyInstance` (#4146) bodies into
+/// their bounded per-thread pools.
+///
+/// Runs *after* [`notify_opaque_slot_dropping`], so any finalizable instance
+/// queued for `__del__` already has `Rc::strong_count >= 2` and bypasses
+/// recycling, and any live weakref or `obj.__dict__` proxy vetoes recycling
+/// via `Rc::weak_count > 0` or `Rc::strong_count > 1`.
+#[inline(never)]
+unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
+    let opaque_ptr = unsafe { std::ptr::addr_of_mut!((*slot_ptr).value).cast::<Opaque>() };
+    match unsafe { &*opaque_ptr } {
+        Opaque::Dict(rc) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
+            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
+            // observe `(*slot_ptr).value` again; moving the `Rc` straight out
+            // avoids bouncing strong_count 1 -> 2 -> 1.
+            let body = unsafe {
+                match std::ptr::read(opaque_ptr) {
+                    Opaque::Dict(rc) => rc,
+                    _ => unreachable!(),
+                }
+            };
+            pool_dict_recycle(body);
+            return;
+        }
+        Opaque::PyInstance(rc)
+            if Rc::strong_count(rc) == 1
+                && Rc::weak_count(rc) == 0
+                && unsafe { (*slot_ptr).weak.get() == 1 } =>
+        {
+            let hooks = drop_hooks_active();
+            let finalizable = hooks
+                && finalizers_armed()
+                && rc
+                    .try_borrow()
+                    .ok()
+                    .is_none_or(|inst| class_has_finalizer(&inst.class));
+            if !finalizable {
+                if hooks {
+                    let _ = LAST_SKIPPED_INSTANCE.try_with(|c| c.set(0));
+                }
+                // SAFETY: `(*slot_ptr).strong` is already 0 and `rc` is
+                // uniquely owned (`strong == 1, weak == 0`); moving `rc` out
+                // transfers sole ownership to `pool_instance_recycle`.
+                let body = unsafe {
+                    match std::ptr::read(opaque_ptr) {
+                        Opaque::PyInstance(rc) => rc,
+                        _ => unreachable!(),
+                    }
+                };
+                crate::pool::pool_instance_recycle(body);
+                return;
+            }
+        }
+        _ => {}
+    }
+    unsafe { std::ptr::drop_in_place(opaque_ptr) };
 }
 
 // ── Bulk register-window init & tag-filtered teardown (#3819) ────────────────

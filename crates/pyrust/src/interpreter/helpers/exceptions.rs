@@ -255,8 +255,16 @@ fn tracked_exception(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -> Value
 /// `OSError.__init__` (see [`oserror_uses_init`]): empty `args`, every
 /// structured field unset (reads as `None`).
 pub(crate) fn instantiate_unparsed_os_error(class: Rc<RefCell<PyClass>>) -> Value {
-    let attrs = base_exception_attrs(Value::tuple(Vec::new()), 6);
-    tracked_exception(class, attrs)
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
+        Value::py_instance_exc_base_tracked(
+            class,
+            args_key,
+            traceback_key,
+            Value::tuple(Vec::new()),
+            6,
+        )
+        .0
+    })
 }
 
 /// The keyword-only constructor fields of the built-in exception families that
@@ -407,8 +415,10 @@ pub(crate) fn instantiate_base_layout_exception_returning_pending(
     class: Rc<RefCell<PyClass>>,
     args: &[Value],
 ) -> (Value, bool) {
-    let attrs = base_exception_attrs(Value::tuple_from_slice(args), 2);
-    tracked_exception_returning_pending(class, attrs)
+    let args_tuple = Value::tuple_from_slice(args);
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
+        Value::py_instance_exc_base_tracked(class, args_key, traceback_key, args_tuple, 2)
+    })
 }
 
 /// [`instantiate_base_layout_exception_returning_pending`] for an already
@@ -417,8 +427,10 @@ pub(crate) fn instantiate_base_layout_exception_expanded(
     class: Rc<RefCell<PyClass>>,
     args: &[ExpandedCallArg],
 ) -> (Value, bool) {
-    let attrs = base_exception_attrs(tuple_from_expanded_positional(args), 2);
-    tracked_exception_returning_pending(class, attrs)
+    let args_tuple = tuple_from_expanded_positional(args);
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
+        Value::py_instance_exc_base_tracked(class, args_key, traceback_key, args_tuple, 2)
+    })
 }
 
 /// Allocate an instance of an exception class that carries nothing beyond
@@ -440,8 +452,17 @@ pub(crate) fn instantiate_stop_iteration_exception_returning_pending(
     args: &[Value],
 ) -> (Value, bool) {
     let value = args.first().cloned().unwrap_or_else(Value::none);
-    let attrs = stop_iteration_attrs(Value::tuple_from_slice(args), value);
-    tracked_exception_returning_pending(class, attrs)
+    let args_tuple = Value::tuple_from_slice(args);
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
+        Value::py_instance_exc_stop_iter_tracked(
+            class,
+            args_key,
+            traceback_key,
+            value_key,
+            args_tuple,
+            value,
+        )
+    })
 }
 
 /// [`instantiate_stop_iteration_exception_returning_pending`] for an already
@@ -453,8 +474,17 @@ pub(crate) fn instantiate_stop_iteration_exception_expanded(
     let value = args
         .first()
         .map_or_else(Value::none, |arg| arg.value.clone());
-    let attrs = stop_iteration_attrs(tuple_from_expanded_positional(args), value);
-    tracked_exception_returning_pending(class, attrs)
+    let args_tuple = tuple_from_expanded_positional(args);
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
+        Value::py_instance_exc_stop_iter_tracked(
+            class,
+            args_key,
+            traceback_key,
+            value_key,
+            args_tuple,
+            value,
+        )
+    })
 }
 
 /// [`instantiate_exception`] for exactly one argument.  The interpreter's own

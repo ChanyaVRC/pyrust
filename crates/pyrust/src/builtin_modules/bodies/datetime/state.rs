@@ -18,7 +18,7 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, class_is_subclass_of, error_type_name_str, render_value_repr,
 };
-use crate::value::{InstanceAttrs, PyClass, PyInstance, Value, ValueKind};
+use crate::value::{PyClass, Value, ValueKind};
 
 use super::calendar::{MAX_DELTA_DAYS, normalize_pair, validate_hms, validate_ymd};
 
@@ -371,10 +371,10 @@ pub(super) fn alloc(class: &ClassRc, payload: Payload) -> Result<Value> {
         payload,
         hash: Cell::new(None),
     }));
-    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class: Rc::clone(class),
-        attrs: InstanceAttrs::from_native_state_inline(state),
-    }))))
+    Ok(Value::py_instance_native_state_inline(
+        Rc::clone(class),
+        state,
+    ))
 }
 
 pub(super) fn call(interp: &mut Interpreter, callee: Value, args: Vec<Value>) -> Result<Value> {

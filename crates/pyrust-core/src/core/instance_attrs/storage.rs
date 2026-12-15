@@ -377,7 +377,151 @@ impl Drop for InstanceAttrs {
 /// versus the old IndexMap hash lookup is ~16 attributes.
 const INDEX_THRESHOLD: usize = 16;
 
+/// Target lane for recycling a uniquely owned `Rc<RefCell<PyInstance>>` (#4146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstancePoolLane {
+    /// `aux == None`, inline `entries` cleared (retaining `cap <= 8`).
+    Plain,
+    /// `aux` with pre-keyed `[("args", unset), ("__traceback__", None)]` and
+    /// `native_slots.cap <= 8`.
+    Exc,
+    /// `aux` with `native_slots.cap == 0`, unspilled empty `member_slots`, and
+    /// `native_state == None`.
+    Aux,
+    /// Wide or special shape (wide index, spilled slots, `builtin_data`, etc.):
+    /// drop instead of parking.
+    Discard,
+}
+
 impl InstanceAttrs {
+    /// Untrack from GC, reset all flags, drop all owned attribute/slot values,
+    /// and classify this instance's storage shape into one of the bounded
+    /// per-thread instance pools (#4146).
+    ///
+    /// Runs *before* any TLS pool `RefCell` is borrowed so re-entrant drops
+    /// triggered by releasing attribute values cannot contend on the pools.
+    pub(crate) fn reset_for_pool_recycle(&mut self) -> InstancePoolLane {
+        gc_untrack(&self.gc);
+        self.dict_gc_flags.set(0);
+        if !self.dict_ref.is_unset() {
+            let old_dict = std::mem::replace(&mut self.dict_ref, Value::unset());
+            drop(old_dict);
+        }
+        if self.entries.capacity() <= SPARE_INLINE_ENTRIES_MAX_CAP {
+            self.entries.clear();
+        } else {
+            let old_entries = std::mem::take(&mut self.entries);
+            drop(old_entries);
+        }
+        let Some(aux) = self.aux.as_mut() else {
+            return InstancePoolLane::Plain;
+        };
+        if aux.index.is_some()
+            || !aux.builtin_data.is_unset()
+            || aux.member_slots.spilled()
+            || aux.native_slots.capacity() > SPARE_SLOT_STORAGE_MAX_SLOTS
+        {
+            return InstancePoolLane::Discard;
+        }
+        drop(aux.native_state.take());
+        aux.member_slots.clear();
+        let native_cap = aux.native_slots.capacity();
+        if native_cap == 0 {
+            return InstancePoolLane::Aux;
+        }
+        if aux.native_slots.len() >= 2
+            && aux.native_slots[0].0.as_ref() == "args"
+            && aux.native_slots[1].0.as_ref() == "__traceback__"
+        {
+            aux.native_slots.truncate(2);
+            let old_args = std::mem::replace(&mut aux.native_slots[0].1, Value::unset());
+            drop(old_args);
+            if !aux.native_slots[1].1.is_none() {
+                let old_tb = std::mem::replace(&mut aux.native_slots[1].1, Value::none());
+                drop(old_tb);
+            }
+            return InstancePoolLane::Exc;
+        }
+        InstancePoolLane::Discard
+    }
+
+    /// Construct storage with an empty pre-attached zero-slot `aux` block
+    /// (miss path for `POOL_INSTANCE_AUX`, #4146).
+    #[inline]
+    pub(crate) fn with_empty_aux() -> Self {
+        InstanceAttrs {
+            entries: Vec::new(),
+            aux: Some(take_spare_native_state_aux_or_default()),
+            dict_ref: Value::unset(),
+            gc: GcLink::new(),
+            dict_gc_flags: Cell::new(0),
+        }
+    }
+
+    /// Reinitialize a parked `POOL_INSTANCE_EXC` instance's pre-keyed
+    /// `[("args", unset), ("__traceback__", None)]` slots in place (#4146).
+    #[inline]
+    pub(crate) fn init_recycled_exc_base(
+        &mut self,
+        args_key: &Rc<str>,
+        tb_key: &Rc<str>,
+        args_val: Value,
+        min_slot_cap: usize,
+    ) {
+        let slots = &mut self
+            .aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_EXC entry owns aux")
+            .native_slots;
+        debug_assert_eq!(slots.len(), 2);
+        debug_assert!(slots[0].1.is_unset());
+        debug_assert!(slots[1].1.is_none());
+        if !Rc::ptr_eq(&slots[0].0, args_key) {
+            slots[0].0 = Rc::clone(args_key);
+        }
+        if !Rc::ptr_eq(&slots[1].0, tb_key) {
+            slots[1].0 = Rc::clone(tb_key);
+        }
+        slots[0].1 = args_val;
+        if min_slot_cap > slots.capacity() {
+            slots.reserve(min_slot_cap - 2);
+        }
+    }
+
+    /// Reinitialize a parked `POOL_INSTANCE_EXC` instance for `StopIteration`
+    /// (`args`, `__traceback__`, `value`) in place (#4146).
+    #[inline]
+    pub(crate) fn init_recycled_exc_stop_iter(
+        &mut self,
+        args_key: &Rc<str>,
+        tb_key: &Rc<str>,
+        value_key: &Rc<str>,
+        args_val: Value,
+        value_val: Value,
+    ) {
+        self.init_recycled_exc_base(args_key, tb_key, args_val, 3);
+        self.aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_EXC entry owns aux")
+            .native_slots
+            .push((Rc::clone(value_key), value_val));
+    }
+
+    /// Reinitialize a parked `POOL_INSTANCE_AUX` instance with an inline
+    /// untraced native-state payload (#4146).
+    #[inline]
+    pub(crate) fn init_recycled_aux_native_state_inline(
+        &mut self,
+        rc: Rc<RefCell<dyn std::any::Any>>,
+    ) {
+        let aux = self
+            .aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_AUX entry owns aux");
+        debug_assert!(aux.native_state.is_none());
+        aux.native_state = NativeStatePayload::Inline(rc);
+    }
+
     pub fn new() -> Self {
         InstanceAttrs {
             entries: Vec::new(),
