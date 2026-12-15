@@ -267,6 +267,136 @@ fn accum(tag: &str, sofar: BigInt, num: &Value, factor: i64, leftover: &mut f64)
     ))
 }
 
+/// The unit factors (in microseconds) of the constructor parameters, in
+/// positional order (`days, seconds, microseconds, milliseconds, minutes,
+/// hours, weeks`).
+pub(super) const POS_FACTORS: [i64; 7] = [
+    86_400_000_000,  // days
+    1_000_000,       // seconds
+    1,               // microseconds
+    1_000,           // milliseconds
+    60_000_000,      // minutes
+    3_600_000_000,   // hours
+    604_800_000_000, // weeks
+];
+
+/// Map a `timedelta` constructor keyword name to `(positional_index, us_factor)`.
+#[inline]
+fn kw_slot_and_factor(name: &str) -> Option<(u8, i64)> {
+    match name {
+        "days" => Some((0, 86_400_000_000)),
+        "seconds" => Some((1, 1_000_000)),
+        "microseconds" => Some((2, 1)),
+        "milliseconds" => Some((3, 1_000)),
+        "minutes" => Some((4, 60_000_000)),
+        "hours" => Some((5, 3_600_000_000)),
+        "weeks" => Some((6, 604_800_000_000)),
+        _ => None,
+    }
+}
+
+/// Extract an exact machine-sized integer (`int` or `bool`) for fast
+/// `timedelta` construction without invoking Python arithmetic.
+#[inline]
+fn exact_int_arg(value: &Value) -> Option<i128> {
+    match value.kind() {
+        ValueKind::Int(n) => Some(i128::from(n)),
+        ValueKind::Bool(b) => Some(i128::from(b)),
+        _ => None,
+    }
+}
+
+/// Register-window keyword fast path for exact-integer `timedelta(...)` (#4159).
+///
+/// `args` holds `[pos_0..pos_{npos-1}, kw_0..kw_{nkw-1}]` where `nkw ==
+/// kwnames.len()` and `kwnames` holds the constant `str` keyword names in order.
+/// Returns `Ok(None)` on unknown/duplicate keywords, `>7` arguments, or any
+/// non-`int`/non-`bool` argument (`float`, `BigInt`, subclass, invalid type) so
+/// canonical `construct` owns every diagnostic and floating-point rounding path.
+pub(super) fn construct_kw_fast(
+    cls: &ClassRc,
+    args: &[Value],
+    kwnames: &[Value],
+) -> Result<Option<Value>> {
+    let total_args = args.len();
+    let nkw = kwnames.len();
+    if total_args < nkw || total_args > POS_FACTORS.len() {
+        return Ok(None);
+    }
+    let npos = total_args - nkw;
+    let mut seen: u8 = (1u8 << npos) - 1;
+    let mut total: i128 = 0;
+    for (arg, &factor) in args[..npos].iter().zip(POS_FACTORS.iter()) {
+        let Some(n) = exact_int_arg(arg) else {
+            return Ok(None);
+        };
+        total += n * i128::from(factor);
+    }
+    for (name_val, val) in kwnames.iter().zip(&args[npos..]) {
+        let Some(name) = name_val.as_str() else {
+            return Ok(None);
+        };
+        let Some((slot, factor)) = kw_slot_and_factor(name) else {
+            return Ok(None);
+        };
+        let bit = 1u8 << slot;
+        if seen & bit != 0 {
+            return Ok(None);
+        }
+        seen |= bit;
+        let Some(n) = exact_int_arg(val) else {
+            return Ok(None);
+        };
+        total += n * i128::from(factor);
+    }
+    let delta = us_to_delta(total)?;
+    alloc(cls, Payload::Delta(delta)).map(Some)
+}
+
+/// Fast path over `&[ExpandedCallArg]` for exact `int`/`bool` arguments,
+/// bypassing `args::parse` temporary buffers while preserving every CPython
+/// error on fallback.
+#[inline]
+fn try_construct_expanded_fast(cls: &ClassRc, args: &[ExpandedCallArg]) -> Result<Option<Value>> {
+    if args.len() > POS_FACTORS.len() {
+        return Ok(None);
+    }
+    let mut seen: u8 = 0;
+    let mut pos_idx = 0usize;
+    let mut kw_seen = false;
+    let mut total: i128 = 0;
+    for arg in args {
+        let (slot, factor) = match arg.name.as_deref() {
+            None => {
+                if kw_seen {
+                    return Ok(None);
+                }
+                let idx = pos_idx;
+                pos_idx += 1;
+                (idx as u8, POS_FACTORS[idx])
+            }
+            Some(name) => {
+                kw_seen = true;
+                let Some(pair) = kw_slot_and_factor(name) else {
+                    return Ok(None);
+                };
+                pair
+            }
+        };
+        let bit = 1u8 << slot;
+        if seen & bit != 0 {
+            return Ok(None);
+        }
+        seen |= bit;
+        let Some(n) = exact_int_arg(&arg.value) else {
+            return Ok(None);
+        };
+        total += n * i128::from(factor);
+    }
+    let delta = us_to_delta(total)?;
+    alloc(cls, Payload::Delta(delta)).map(Some)
+}
+
 /// The unit factors (in microseconds) of the constructor keywords, in the
 /// order `delta_new` folds them in.
 const ACCUM_ORDER: [(usize, &str, i64); 7] = [
@@ -281,6 +411,9 @@ const ACCUM_ORDER: [(usize, &str, i64); 7] = [
 
 /// `delta_new(type, args, kw)`.
 pub(super) fn construct(cls: &ClassRc, args: &[ExpandedCallArg]) -> Result<Value> {
+    if let Some(delta) = try_construct_expanded_fast(cls, args)? {
+        return Ok(delta);
+    }
     let mut slots: [Option<Value>; 7] = Default::default();
     parse(&NEW_SPEC, args, |i, v| {
         slots[i] = Some(v.clone());
@@ -543,5 +676,122 @@ mod tests {
         assert_eq!(floor_divmod_i128(-7, 2), (-4, 1));
         assert_eq!(floor_divmod_i128(7, -2), (-4, -1));
         assert_eq!(floor_divmod_i128(-7, -2), (3, -1));
+    }
+
+    #[test]
+    fn delta_new_kw_fast_handles_all_keywords_and_fallbacks() {
+        let mut interp = Interpreter::default();
+        let dt_mod = interp.load_module("datetime").expect("datetime module");
+        let td_cls_val = interp
+            .get_attr(&dt_mod, "timedelta")
+            .expect("timedelta class");
+        let ValueKind::PyClass(td_cls) = td_cls_val.kind() else {
+            panic!("datetime.timedelta must be a class");
+        };
+        let td_cls = td_cls.clone();
+
+        // All 7 keywords in non-positional order.
+        let args = [
+            Value::int(1),
+            Value::int(2),
+            Value::int(3),
+            Value::int(4),
+            Value::int(5),
+            Value::int(6),
+            Value::bool_(true),
+        ];
+        let kwnames = [
+            Value::string("weeks"),
+            Value::string("hours"),
+            Value::string("minutes"),
+            Value::string("milliseconds"),
+            Value::string("microseconds"),
+            Value::string("seconds"),
+            Value::string("days"),
+        ];
+        let val = super::super::methods::delta_new_kw_fast(&mut interp, &td_cls, &args, &kwnames)
+            .expect("valid kwargs")
+            .expect("fast hit");
+        let d = delta_of(&val).expect("delta payload");
+        assert_eq!((d.days, d.seconds, d.us), (8, 7386, 4005));
+
+        // Mixed positional + keyword.
+        let mixed_args = [Value::int(3), Value::int(45)];
+        let mixed_kw = [Value::string("seconds")];
+        let val =
+            super::super::methods::delta_new_kw_fast(&mut interp, &td_cls, &mixed_args, &mixed_kw)
+                .expect("mixed")
+                .expect("fast hit");
+        let d = delta_of(&val).expect("delta payload");
+        assert_eq!((d.days, d.seconds, d.us), (3, 45, 0));
+
+        // Duplicate positional + keyword falls back (`Ok(None)`).
+        let dup_pos_kw = [Value::int(1), Value::int(2)];
+        let dup_names = [Value::string("days")];
+        assert!(
+            super::super::methods::delta_new_kw_fast(&mut interp, &td_cls, &dup_pos_kw, &dup_names)
+                .expect("dup pos+kw ok")
+                .is_none()
+        );
+
+        // Duplicate keyword falls back (`Ok(None)`).
+        let dup_kw_names = [Value::string("seconds"), Value::string("seconds")];
+        assert!(
+            super::super::methods::delta_new_kw_fast(
+                &mut interp,
+                &td_cls,
+                &dup_pos_kw,
+                &dup_kw_names
+            )
+            .expect("dup kw ok")
+            .is_none()
+        );
+
+        // Unknown keyword falls back (`Ok(None)`).
+        let bad_names = [Value::string("months")];
+        assert!(
+            super::super::methods::delta_new_kw_fast(
+                &mut interp,
+                &td_cls,
+                &[Value::int(1)],
+                &bad_names
+            )
+            .expect("unknown kw ok")
+            .is_none()
+        );
+
+        // Non-integer value (float / str) falls back (`Ok(None)`).
+        let sec_names = [Value::string("seconds")];
+        assert!(
+            super::super::methods::delta_new_kw_fast(
+                &mut interp,
+                &td_cls,
+                &[Value::float(1.5)],
+                &sec_names
+            )
+            .expect("float ok")
+            .is_none()
+        );
+        assert!(
+            super::super::methods::delta_new_kw_fast(
+                &mut interp,
+                &td_cls,
+                &[Value::string("x")],
+                &sec_names
+            )
+            .expect("str ok")
+            .is_none()
+        );
+
+        // Overflow returns Err(OverflowError) matching construct.
+        let days_names = [Value::string("days")];
+        let err = super::super::methods::delta_new_kw_fast(
+            &mut interp,
+            &td_cls,
+            &[Value::int(1_000_000_000)],
+            &days_names,
+        )
+        .expect_err("overflow");
+        assert!(err.class_name_is("OverflowError"));
     }
 }

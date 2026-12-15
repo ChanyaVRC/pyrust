@@ -399,6 +399,28 @@ pub(super) fn read_lines(
             let total = buffer.len();
             let start = clamp_start(position, total);
             let remaining = &buffer[start..];
+            if remaining.is_empty() {
+                return (Vec::new(), total, start);
+            }
+            if hint <= 0 {
+                let cap = if remaining.len() >= 64 {
+                    memchr::memchr_iter(b'\n', remaining).count()
+                        + usize::from(remaining.last() != Some(&b'\n'))
+                } else {
+                    4
+                };
+                let mut lines = Vec::with_capacity(cap);
+                let mut line_start = 0usize;
+                for nl in memchr::memchr_iter(b'\n', remaining) {
+                    let line_end = nl + 1;
+                    lines.push(remaining[line_start..line_end].to_vec());
+                    line_start = line_end;
+                }
+                if line_start < remaining.len() {
+                    lines.push(remaining[line_start..].to_vec());
+                }
+                return (lines, total, total);
+            }
 
             let mut lines = Vec::new();
             let mut consumed = 0usize;
@@ -407,7 +429,7 @@ pub(super) fn read_lines(
                 let line_len = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
                 lines.push(rest[..line_len].to_vec());
                 consumed += line_len;
-                if hint > 0 && i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
+                if i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
                     break;
                 }
             }

@@ -2,7 +2,8 @@
 //! sentinel classes of CPython 3.12.3's `Lib/dataclasses.py`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+
+use smallvec::SmallVec;
 
 use crate::error::Result;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
@@ -82,11 +83,13 @@ type ReprKey = (usize, i64, i64);
 // (a) Why: CPython's `_recursive_repr` keeps a `repr_running` set of
 //     `(id(self), _thread.get_ident())` per wrapped `__repr__`, so a
 //     recursive call for the same object on the same thread returns '...'.
-// (b) Each interpreter (GIL context) has its own set; keys carry the wrapper
+// (b) Each interpreter (GIL context) has its own stack; keys carry the wrapper
 //     identity (one set per wrapper, as in CPython) and the OS thread ident.
-//     An entry lives only while its `__repr__` call runs.
+//     An entry lives only while its `__repr__` call runs. Nesting depth is
+//     0..=2 in almost all calls, so an inline `SmallVec` linear scan avoids
+//     SipHash and heap allocation (#4159).
 pyrust_core::gil_local! {
-    static REPR_RUNNING: RefCell<HashSet<ReprKey>> = RefCell::new(HashSet::new());
+    static REPR_RUNNING: RefCell<SmallVec<[ReprKey; 8]>> = RefCell::new(SmallVec::new());
 }
 
 /// Run `body` under CPython's `_recursive_repr` guard for `wrapper` (any
@@ -102,11 +105,27 @@ pub(super) fn recursive_repr(
         super::support::id_of(this),
         crate::interpreter::current_os_thread_ident(),
     );
-    if !REPR_RUNNING.with(|running| running.borrow_mut().insert(key)) {
+    let inserted = REPR_RUNNING.with(|running| {
+        let mut stack = running.borrow_mut();
+        if stack.contains(&key) {
+            false
+        } else {
+            stack.push(key);
+            true
+        }
+    });
+    if !inserted {
         return Ok(Value::string("..."));
     }
     let result = body(interp);
-    REPR_RUNNING.with(|running| running.borrow_mut().remove(&key));
+    REPR_RUNNING.with(|running| {
+        let mut stack = running.borrow_mut();
+        if stack.last() == Some(&key) {
+            stack.pop();
+        } else if let Some(pos) = stack.iter().rposition(|k| *k == key) {
+            stack.swap_remove(pos);
+        }
+    });
     result
 }
 

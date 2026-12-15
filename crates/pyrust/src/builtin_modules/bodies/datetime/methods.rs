@@ -378,20 +378,11 @@ pub(super) fn delta_new_fast(
     class: &ClassRc,
     args: &[Value],
 ) -> Result<Option<Value>> {
-    const POS_FACTORS: [i64; 7] = [
-        86_400_000_000,  // days
-        1_000_000,       // seconds
-        1,               // microseconds
-        1_000,           // milliseconds
-        60_000_000,      // minutes
-        3_600_000_000,   // hours
-        604_800_000_000, // weeks
-    ];
-    if args.len() > POS_FACTORS.len() || !is_subclass(class, Kind::TimeDelta) {
+    if args.len() > delta::POS_FACTORS.len() || !is_subclass(class, Kind::TimeDelta) {
         return Ok(None);
     }
     let mut total: i128 = 0;
-    for (arg, &factor) in args.iter().zip(POS_FACTORS.iter()) {
+    for (arg, &factor) in args.iter().zip(delta::POS_FACTORS.iter()) {
         let Some(n) = arg.as_inline_int() else {
             return Ok(None);
         };
@@ -399,6 +390,26 @@ pub(super) fn delta_new_fast(
     }
     let d = delta::us_to_delta(total)?;
     alloc(class, Payload::Delta(d)).map(Some)
+}
+
+/// Register-window keyword fast path for exact numeric `timedelta(...)`
+/// (#4159), staged for Wave 3 (`NativeNewKwFastFn`).
+///
+/// Accepts the register-window slice `args` (`[pos..., kw_vals...]`) and the
+/// constant keyword-name tuple slice `kwnames`. Returns `Ok(None)` on any
+/// unknown/duplicate keyword, non-`timedelta` receiver, or non-`int`/non-`bool`
+/// argument so canonical `delta_new` owns every diagnostic.
+#[allow(dead_code)]
+pub(crate) fn delta_new_kw_fast(
+    _interp: &mut Interpreter,
+    class: &ClassRc,
+    args: &[Value],
+    kwnames: &[Value],
+) -> Result<Option<Value>> {
+    if !is_subclass(class, Kind::TimeDelta) {
+        return Ok(None);
+    }
+    delta::construct_kw_fast(class, args, kwnames)
 }
 
 pub(super) fn delta_new(args: &[ExpandedCallArg]) -> Result<Value> {

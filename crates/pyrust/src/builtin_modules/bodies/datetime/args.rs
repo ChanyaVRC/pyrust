@@ -6,6 +6,8 @@
 //! `'x' is an invalid keyword argument for replace()`, ...), and integer
 //! arguments go through the `"i"` converter (`__index__`, C `int` range).
 
+use smallvec::SmallVec;
+
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, error_type_name_str};
 use crate::value::{Value, ValueKind};
@@ -74,7 +76,7 @@ pub(crate) fn parse(
 ) -> Result<()> {
     let len = spec.kwlist.len();
     let nargs = args.iter().filter(|a| a.name.is_none()).count();
-    let kwargs: Vec<(&str, &Value)> = args
+    let kwargs: SmallVec<[(&str, &Value); 8]> = args
         .iter()
         .filter_map(|a| a.name.as_deref().map(|n| (n, &a.value)))
         .collect();
@@ -88,7 +90,7 @@ pub(crate) fn parse(
             nargs + nkwargs
         )));
     }
-    let positional: Vec<&Value> = args
+    let positional: SmallVec<[&Value; 8]> = args
         .iter()
         .filter(|a| a.name.is_none())
         .map(|a| &a.value)
