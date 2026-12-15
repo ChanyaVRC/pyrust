@@ -5,14 +5,39 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::{ExpandedCallArg, Interpreter};
-use crate::value::{PyInstance, Value, ValueKind};
+use crate::interpreter::{ExpandedCallArg, Interpreter, PlainClassPlan};
+use crate::value::{PyBigInt, PyClass, PyInstance, PyToPrimitive, Value, ValueKind};
 
 use super::bytes_buffer;
 use super::open_helpers::{
     closed_error_dot, expect_self, is_closed, open_self_dot, parse_optional_size, parse_seek_args,
     parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
 };
+
+pub(super) fn register_fast_init() {
+    crate::interpreter::install_native_init_fast("io.BytesIO.__init__", init_fast);
+}
+
+fn init_fast(
+    interp: &mut Interpreter,
+    class: &Rc<RefCell<PyClass>>,
+    plan: &PlainClassPlan,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let initial: Vec<u8> = match args {
+        [] => Vec::new(),
+        [arg] => match arg.kind() {
+            ValueKind::Bytes(bytes) => bytes.to_vec(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let instance = interp.allocate_plain_aux_instance(class, plan);
+    if let ValueKind::PyInstance(inst) = instance.kind() {
+        bytes_buffer::initialize(inst, initial);
+    }
+    Ok(Some(instance))
+}
 
 pub(super) fn init(
     interp: &mut Interpreter,
@@ -310,4 +335,152 @@ pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
         Some(line) => Ok(Value::bytes(line)),
         None => Err(PyError::named("StopIteration", String::new())),
     }
+}
+
+/// `BytesIO.__getstate__`: `(bytes_value, position, instance_dict_or_None)`.
+pub(super) fn getstate(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = open_self_dot(args, fn_name)?;
+    require_no_args(args, fn_name)?;
+    let value = Value::bytes(bytes_buffer::contents(&inst, fn_name)?);
+    let position = super::get_pos(&inst);
+    let this = Value::py_instance(Rc::clone(&inst));
+    let dict = interp.get_attr(&this, "__dict__")?;
+    let len = crate::builtin_modules::asyncio_rt::call_method(interp, &dict, "__len__", &[])?;
+    let dict = if matches!(len.kind(), ValueKind::Int(0)) {
+        Value::none()
+    } else {
+        crate::builtin_modules::asyncio_rt::call_method(interp, &dict, "copy", &[])?
+    };
+    Ok(Value::tuple(vec![value, Value::int(position), dict]))
+}
+
+/// `BytesIO.__setstate__(state)`: the inverse of [`getstate`].
+pub(super) fn setstate(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = open_self_dot(args, fn_name)?;
+    require_one_arg(args, fn_name)?;
+    bytes_buffer::check_resizable(&inst)?;
+    let state = &args[1].value;
+    let items = match state.kind() {
+        ValueKind::Tuple(items) if items.len() == 3 => items.to_vec(),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "_io.BytesIO.__setstate__ argument should be 3-tuple, got {}",
+                    pyrust_core::builtin_type_name(state)
+                ),
+            ));
+        }
+    };
+    let initial = match items[0].kind() {
+        ValueKind::Bytes(bytes) => bytes.to_vec(),
+        _ => match crate::interpreter::try_extract_buffer_bytes(interp, &items[0])? {
+            Some(bytes) => bytes,
+            None => {
+                return Err(PyError::named(
+                    "TypeError",
+                    format!(
+                        "first item of state must be a bytes-like object, not {}",
+                        pyrust_core::builtin_type_name(&items[0])
+                    ),
+                ));
+            }
+        },
+    };
+    let position = match items[1].kind() {
+        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        ValueKind::BigInt(n) => {
+            if n < &PyBigInt::from(0) {
+                return Err(PyError::named(
+                    "ValueError",
+                    "position value cannot be negative".to_string(),
+                ));
+            }
+            n.to_i64().ok_or_else(|| {
+                PyError::named(
+                    "OverflowError",
+                    "Python int too large to convert to C ssize_t".to_string(),
+                )
+            })?
+        }
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                format!(
+                    "second item of state must be an integer, got {}",
+                    pyrust_core::builtin_type_name(&items[1])
+                ),
+            ));
+        }
+    };
+    if position < 0 {
+        return Err(PyError::named(
+            "ValueError",
+            "position value cannot be negative".to_string(),
+        ));
+    }
+    let extra = &items[2];
+    if !extra.is_none() && !extra.is_dict() {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "third item of state should be a dict, got a {}",
+                pyrust_core::builtin_type_name(extra)
+            ),
+        ));
+    }
+    bytes_buffer::initialize(&inst, initial);
+    super::set_pos(&inst, position);
+    if !extra.is_none() {
+        let this = Value::py_instance(Rc::clone(&inst));
+        let dict = interp.get_attr(&this, "__dict__")?;
+        crate::builtin_modules::asyncio_rt::call_method(
+            interp,
+            &dict,
+            "update",
+            std::slice::from_ref(extra),
+        )?;
+    }
+    Ok(Value::none())
+}
+
+/// `BytesIO.__reduce_ex__(protocol)`: mirrors `StringIO.__reduce_ex__` (rejects
+/// protocols < 2; delegates protocols >= 2 to `object.__reduce_ex__`).
+pub(super) fn reduce_ex(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
+    require_one_arg(args, fn_name)?;
+    let protocol = match args[1].value.kind() {
+        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        _ => {
+            return Err(PyError::named(
+                "TypeError",
+                "'protocol' must be an integer".to_string(),
+            ));
+        }
+    };
+    let this = Value::py_instance(inst);
+    if protocol < 2 {
+        let class = interp.get_attr(&this, "__class__")?;
+        let name = interp.get_attr(&class, "__name__")?;
+        let name = name.as_str().unwrap_or("BytesIO");
+        return Err(PyError::named(
+            "TypeError",
+            format!("cannot pickle '{name}' object"),
+        ));
+    }
+    interp.eval_object_reduce(&this, i32::try_from(protocol).ok())
 }

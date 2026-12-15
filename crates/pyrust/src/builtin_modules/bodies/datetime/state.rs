@@ -280,6 +280,18 @@ pyrust_core::gil_local! {
 }
 
 pub(super) fn register(classes: Classes) {
+    crate::interpreter::install_native_new_fast(
+        "datetime.date.__new__",
+        super::methods::date_new_fast,
+    );
+    crate::interpreter::install_native_new_fast(
+        "datetime.datetime.__new__",
+        super::dt_methods::datetime_new_fast,
+    );
+    crate::interpreter::install_native_new_fast(
+        "datetime.timedelta.__new__",
+        super::methods::delta_new_fast,
+    );
     GENERATIONS.with(|g| g.borrow_mut().push(Rc::new(classes)));
 }
 

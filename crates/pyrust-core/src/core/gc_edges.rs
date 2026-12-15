@@ -246,12 +246,21 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
             if let Some(d) = inst.attrs.dict_ref() {
                 visitor.value(d);
             }
+            let mut outcome = GcTraverse::Complete;
             if let Some(aux) = inst.attrs.aux.as_deref() {
                 for (_, v) in &aux.native_slots {
                     visitor.value(v);
                 }
-                if let NativeStatePayload::Builtin(v) = &aux.native_state {
-                    visitor.value(v);
+                match &aux.native_state {
+                    NativeStatePayload::Builtin(v) => visitor.value(v),
+                    NativeStatePayload::InlineOps(cell) => {
+                        if let Some(traverse) = cell.ops.gc_traverse
+                            && traverse(cell, visitor) == GcTraverse::Opaque
+                        {
+                            outcome = GcTraverse::Opaque;
+                        }
+                    }
+                    NativeStatePayload::None | NativeStatePayload::Inline(_) => {}
                 }
                 for (_, v) in &aux.member_slots {
                     visitor.value(v);
@@ -260,7 +269,7 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                     visitor.value(&aux.builtin_data);
                 }
             }
-            GcTraverse::Complete
+            outcome
         }
         GcNodeRef::Class(ptr) => {
             let cell = unsafe { &*ptr };

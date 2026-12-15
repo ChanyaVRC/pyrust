@@ -26,6 +26,10 @@ enum PostMemoBacking {
         target: Value,
         items: Vec<Value>,
     },
+    DequeInline {
+        target: pyrust_core::InlineOpsStateRc,
+        items: Vec<Value>,
+    },
 }
 
 /// Default deep-copy path for an instance (#2968).
@@ -141,6 +145,36 @@ pub(super) fn deep_copy_via_protocol(
                     .set_native_state_payload(pyrust_core::NativeStatePayload::Inline(rc));
                 drop(replaced);
             }
+            pyrust_core::NativeStatePayload::InlineOps(rc) => {
+                if let Some((items, maxlen)) =
+                    pyrust_builtins::deque_storage::inline_snapshot_and_maxlen(&rc)
+                {
+                    let empty =
+                        pyrust_builtins::deque_storage::deque_inline_storage(Vec::new(), maxlen);
+                    let replaced = new_rc
+                        .borrow_mut()
+                        .attrs
+                        .set_native_state_inline_ops(Rc::clone(&empty));
+                    drop(replaced);
+                    post_memo = PostMemoBacking::DequeInline {
+                        target: empty,
+                        items,
+                    };
+                } else {
+                    let copied = if rc.ops.is_internal_storage {
+                        rc.ops
+                            .copy_storage
+                            .and_then(|copy_fn| copy_fn(&rc))
+                            .map(pyrust_core::NativeStatePayload::InlineOps)
+                    } else {
+                        Some(pyrust_core::NativeStatePayload::InlineOps(rc))
+                    };
+                    if let Some(copied) = copied {
+                        let replaced = new_rc.borrow_mut().attrs.set_native_state_payload(copied);
+                        drop(replaced);
+                    }
+                }
+            }
             pyrust_core::NativeStatePayload::Builtin(state_value) => {
                 if let Some(copied) =
                     deep_copy_native_payload(state_value, memo, interp, &mut post_memo)?
@@ -182,7 +216,13 @@ pub(super) fn deep_copy_via_protocol(
             }
         }
         PostMemoBacking::Deque { target, items } => {
-            if let Some(data) = pyrust_builtins::deque_storage::data(&target) {
+            for item in items {
+                let copied = deep_copy(item, memo, interp)?;
+                pyrust_builtins::deque_storage::push_back_builtin(&target, copied);
+            }
+        }
+        PostMemoBacking::DequeInline { target, items } => {
+            if let Some(data) = pyrust_builtins::deque_storage::inline_data(&target) {
                 for item in items {
                     let copied = deep_copy(item, memo, interp)?;
                     data.borrow_mut().push_back(copied);
@@ -205,7 +245,8 @@ fn deep_copy_native_payload(
 ) -> Result<Option<Value>> {
     if pyrust_builtins::deque_storage::is_storage(&value) {
         let items = pyrust_builtins::deque_storage::snapshot(&value).unwrap_or_default();
-        let empty = pyrust_builtins::deque_storage::deque_storage(Vec::new());
+        let maxlen = pyrust_builtins::deque_storage::maxlen(&value);
+        let empty = pyrust_builtins::deque_storage::deque_storage_with_maxlen(Vec::new(), maxlen);
         *post_memo = PostMemoBacking::Deque {
             target: empty.clone(),
             items,

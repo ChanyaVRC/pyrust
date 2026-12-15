@@ -41,15 +41,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pyrust_core::{
-    BuiltinState, BuiltinTypeOps, GcTraverse, GcVisitor, NativeLoopStep, str_codepoint_count,
+    InlineNativeStateOps, InlineOpsCell, InlineOpsStateRc, NativeLoopStep, str_codepoint_count,
     str_codepoint_offset,
 };
 
-use crate::builtin_modules::macros::native_state::{
-    NATIVE_STATE_TYPE_NAME, set_native_state_with_ops,
-};
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value, ValueKind};
+use crate::value::{PyInstance, Value};
 
 use super::open_helpers::{closed_error, closed_error_dot};
 
@@ -355,63 +352,46 @@ fn reserve(buf: &mut String, capacity: usize) -> Result<()> {
         .map_err(|_| PyError::named("MemoryError", String::new()))
 }
 
-struct StringIoOps;
-
-static STRINGIO_STATE_OPS: StringIoOps = StringIoOps;
+static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
+    is_internal_storage: true,
+    copy_storage: Some(stringio_copy_storage),
+    loop_step: Some(stringio_loop_step),
+    loop_step_next_name: Some(super::__pyfn_StringIO____next___NAME),
+    gc_traverse: None,
+    gc_clear: None,
+};
 
 #[inline]
-pub(super) fn is_ops(ops: &dyn BuiltinTypeOps) -> bool {
-    pyrust_core::builtin_ops_is::<StringIoOps>(ops)
+pub(super) fn is_ops(ops: &'static InlineNativeStateOps) -> bool {
+    std::ptr::eq(ops, &STRINGIO_STATE_OPS)
 }
 
-impl BuiltinTypeOps for StringIoOps {
-    fn type_name(&self) -> &'static str {
-        NATIVE_STATE_TYPE_NAME
+fn stringio_copy_storage(state: &InlineOpsStateRc) -> Option<InlineOpsStateRc> {
+    if !is_ops(state.ops) {
+        return None;
     }
-
-    fn is_internal_storage(&self) -> bool {
-        true
-    }
-
-    fn is_internal_gc_helper(&self) -> bool {
-        true
-    }
-
-    fn gc_traverse(&self, _state: &BuiltinState, _visitor: &mut GcVisitor<'_>) -> GcTraverse {
-        GcTraverse::Complete
-    }
-
-    fn copy_storage(&self, state: &BuiltinState) -> Option<Value> {
-        let borrow = state.borrow();
-        let st = borrow.downcast_ref::<StringIoState>()?;
-        let cloned = StringIoState {
-            buf: st.buf.clone(),
-            char_len: st.char_len,
-            ascii: st.ascii,
-            memo_char: st.memo_char,
-            memo_byte: st.memo_byte,
-            newline: st.newline,
-            seen: st.seen,
-            pos: st.pos,
-            closed: st.closed,
-        };
-        Some(Value::builtin_object(&STRINGIO_STATE_OPS, Box::new(cloned)))
-    }
-
-    fn loop_step(&self) -> Option<pyrust_core::NativeLoopStepFn> {
-        Some(stringio_loop_step)
-    }
-
-    fn loop_step_next_name(&self) -> Option<&'static str> {
-        Some(super::__pyfn_StringIO____next___NAME)
-    }
-}
-
-fn stringio_loop_step(state: &BuiltinState) -> NativeLoopStep {
-    let Ok(mut borrow) = state.try_borrow_mut() else {
-        return NativeLoopStep::Fallback;
+    // SAFETY: `STRINGIO_STATE_OPS` is private to this module and only ever
+    // paired with `StringIoState` in `InlineOpsCell::new`.
+    let st = unsafe { state.cell_unchecked::<StringIoState>() }.borrow();
+    let cloned = StringIoState {
+        buf: st.buf.clone(),
+        char_len: st.char_len,
+        ascii: st.ascii,
+        memo_char: st.memo_char,
+        memo_byte: st.memo_byte,
+        newline: st.newline,
+        seen: st.seen,
+        pos: st.pos,
+        closed: st.closed,
     };
-    let Some(st) = borrow.downcast_mut::<StringIoState>() else {
+    Some(Rc::new(InlineOpsCell::new(&STRINGIO_STATE_OPS, cloned)))
+}
+
+fn stringio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
+    debug_assert!(is_ops(state.ops));
+    // SAFETY: `stringio_loop_step` is only registered on private
+    // `STRINGIO_STATE_OPS`, which is only ever constructed with `StringIoState`.
+    let Ok(mut st) = unsafe { state.cell_unchecked::<StringIoState>() }.try_borrow_mut() else {
         return NativeLoopStep::Fallback;
     };
     if st.closed {
@@ -456,19 +436,18 @@ fn with_state<R>(
     f: impl FnOnce(&mut StringIoState) -> R,
 ) -> Result<R> {
     let inst_borrow = inst.borrow();
-    let Some(ValueKind::BuiltinObject { ops, state }) =
-        inst_borrow.attrs.native_state().map(Value::kind)
-    else {
+    let Some(state) = inst_borrow.attrs.native_state_inline_ops() else {
         return Err(uninitialized());
     };
-    if !is_ops(ops) {
+    if !is_ops(state.ops) {
         return Err(uninitialized());
     }
-    let mut guard = state.try_borrow_mut().map_err(|_| reentrant_error())?;
-    let st = guard
-        .downcast_mut::<StringIoState>()
-        .ok_or_else(uninitialized)?;
-    Ok(f(st))
+    // SAFETY: `is_ops(state.ops)` verifies private `STRINGIO_STATE_OPS`, which
+    // is only ever constructed with `StringIoState`.
+    let mut guard = unsafe { state.cell_unchecked::<StringIoState>() }
+        .try_borrow_mut()
+        .map_err(|_| reentrant_error())?;
+    Ok(f(&mut guard))
 }
 
 /// The cursor clamped into the buffer, as CPython's overseek checks see it.
@@ -481,6 +460,7 @@ fn clamp_start(position: i64, char_len: usize) -> usize {
 
 /// `StringIO.__init__` state set-up: the initial value goes through the same
 /// translation as `write()`, then the cursor returns to 0.
+#[inline]
 pub(super) fn initialize(
     inst: &Rc<RefCell<PyInstance>>,
     initial: &str,
@@ -491,8 +471,10 @@ pub(super) fn initialize(
         state.write_text(initial)?;
         state.pos = 0;
     }
-    let this = Value::py_instance(Rc::clone(inst));
-    set_native_state_with_ops(&this, &STRINGIO_STATE_OPS, state)
+    let cell: InlineOpsStateRc = Rc::new(InlineOpsCell::new(&STRINGIO_STATE_OPS, state));
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    drop(replaced);
+    Ok(())
 }
 
 /// `StringIO.__setstate__`: re-run `__init__(initial, newline)`, then keep the
@@ -508,8 +490,10 @@ pub(super) fn restore(
         state.pos = 0;
         state.replace_buffer(initial);
     }
-    let this = Value::py_instance(Rc::clone(inst));
-    set_native_state_with_ops(&this, &STRINGIO_STATE_OPS, state)
+    let cell: InlineOpsStateRc = Rc::new(InlineOpsCell::new(&STRINGIO_STATE_OPS, state));
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    drop(replaced);
+    Ok(())
 }
 
 /// The `readnl` item of `__getstate__`.
@@ -1232,6 +1216,7 @@ mod tests {
 
     #[test]
     fn loop_step_names_the_wired_stringio_next() {
+        use crate::value::ValueKind;
         let mut interp = crate::interpreter::Interpreter::default();
         let io_mod = interp.load_module("io").expect("io module");
         let cls_val = interp
@@ -1245,7 +1230,7 @@ mod tests {
         let ValueKind::BuiltinFunction(name) = next.kind() else {
             panic!("StringIO.__next__ must be a native method");
         };
-        assert_eq!(Some(name), STRINGIO_STATE_OPS.loop_step_next_name());
-        assert!(STRINGIO_STATE_OPS.loop_step().is_some());
+        assert_eq!(Some(name), STRINGIO_STATE_OPS.loop_step_next_name);
+        assert!(STRINGIO_STATE_OPS.loop_step.is_some());
     }
 }

@@ -56,6 +56,8 @@ mod text_io;
 
 /// Post-build wiring for the `io` module (see `finalization.rs`).
 pub(crate) fn prepare_module(interp: &mut crate::interpreter::Interpreter, module: &Value) {
+    bytes_io::register_fast_init();
+    string_io::register_fast_init();
     base_classes::prepare_module(interp, module);
 }
 
@@ -650,6 +652,18 @@ pyrust_module! {
         fn __repr__(args) -> Result<Value> {
             let _ = _interp;
             stream_repr(args, FN_NAME, "_io.BytesIO")
+        }
+
+        fn __getstate__(args) -> Result<Value> {
+            bytes_io::getstate(_interp, args, FN_NAME)
+        }
+
+        fn __setstate__(args) -> Result<Value> {
+            bytes_io::setstate(_interp, args, FN_NAME)
+        }
+
+        fn __reduce_ex__(args) -> Result<Value> {
+            bytes_io::reduce_ex(_interp, args, FN_NAME)
         }
     }
 

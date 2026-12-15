@@ -44,13 +44,12 @@ pub(super) fn expect_self(
 #[inline]
 fn stream_state_flags(inst: &Rc<RefCell<PyInstance>>) -> (bool, i64) {
     let borrow = inst.borrow();
-    let Some(ValueKind::BuiltinObject { ops, state }) =
-        borrow.attrs.native_state().map(Value::kind)
-    else {
+    let Some(state) = borrow.attrs.native_state_inline_ops() else {
         return (false, 0);
     };
-    if super::string_buffer::is_ops(ops) {
+    if super::string_buffer::is_ops(state.ops) {
         state
+            .cell
             .try_borrow()
             .ok()
             .and_then(|g| {
@@ -58,8 +57,9 @@ fn stream_state_flags(inst: &Rc<RefCell<PyInstance>>) -> (bool, i64) {
                     .map(|s| (s.closed, s.pos))
             })
             .unwrap_or((false, 0))
-    } else if super::bytes_buffer::is_ops(ops) {
+    } else if super::bytes_buffer::is_ops(state.ops) {
         state
+            .cell
             .try_borrow()
             .ok()
             .and_then(|g| {
@@ -82,19 +82,17 @@ pub(super) fn get_pos(inst: &Rc<RefCell<PyInstance>>) -> i64 {
 
 pub(super) fn set_pos(inst: &Rc<RefCell<PyInstance>>, pos: i64) {
     let borrow = inst.borrow();
-    let Some(ValueKind::BuiltinObject { ops, state }) =
-        borrow.attrs.native_state().map(Value::kind)
-    else {
+    let Some(state) = borrow.attrs.native_state_inline_ops() else {
         return;
     };
-    if super::string_buffer::is_ops(ops) {
-        if let Ok(mut g) = state.try_borrow_mut()
+    if super::string_buffer::is_ops(state.ops) {
+        if let Ok(mut g) = state.cell.try_borrow_mut()
             && let Some(st) = g.downcast_mut::<super::string_buffer::StringIoState>()
         {
             st.pos = pos;
         }
-    } else if super::bytes_buffer::is_ops(ops)
-        && let Ok(mut g) = state.try_borrow_mut()
+    } else if super::bytes_buffer::is_ops(state.ops)
+        && let Ok(mut g) = state.cell.try_borrow_mut()
         && let Some(st) = g.downcast_mut::<super::bytes_buffer::BytesIoState>()
     {
         st.pos = pos;

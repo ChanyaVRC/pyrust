@@ -367,6 +367,40 @@ pub(super) fn format_ctime(ymd: Ymd, hour: i64, minute: i64, second: i64) -> Str
 
 // ── timedelta ───────────────────────────────────────────────────────────────
 
+/// Register-window fast path for positional exact-int `timedelta(...)` (#4153).
+///
+/// Positional order matches `timedelta(days, seconds, microseconds,
+/// milliseconds, minutes, hours, weeks)`. Any non-inline-int (`bool`, `float`,
+/// `BigInt`, `__index__`), >7 args, or non-`timedelta` receiver returns
+/// `Ok(None)` to let `delta_new` own every diagnostic.
+pub(super) fn delta_new_fast(
+    _interp: &mut Interpreter,
+    class: &ClassRc,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    const POS_FACTORS: [i64; 7] = [
+        86_400_000_000,  // days
+        1_000_000,       // seconds
+        1,               // microseconds
+        1_000,           // milliseconds
+        60_000_000,      // minutes
+        3_600_000_000,   // hours
+        604_800_000_000, // weeks
+    ];
+    if args.len() > POS_FACTORS.len() || !is_subclass(class, Kind::TimeDelta) {
+        return Ok(None);
+    }
+    let mut total: i128 = 0;
+    for (arg, &factor) in args.iter().zip(POS_FACTORS.iter()) {
+        let Some(n) = arg.as_inline_int() else {
+            return Ok(None);
+        };
+        total += i128::from(n) * i128::from(factor);
+    }
+    let d = delta::us_to_delta(total)?;
+    alloc(class, Payload::Delta(d)).map(Some)
+}
+
 pub(super) fn delta_new(args: &[ExpandedCallArg]) -> Result<Value> {
     let (_, class, rest) = validate_new_receiver("datetime.timedelta", Kind::TimeDelta, args)?;
     delta::construct(class, rest)
@@ -508,6 +542,32 @@ fn parse_ymd(
         ymd[i] = i64::from(c_int(interp, v)?);
         Ok(())
     })
+}
+
+/// Register-window fast path for positional exact-int `date(year, month, day)`
+/// (#4153). Any non-inline-int, C `int` overflow, non-3 arity (including
+/// 4-byte pickle state), or non-`date` receiver returns `Ok(None)` so
+/// `date_new` stays the single owner of every diagnostic.
+pub(super) fn date_new_fast(
+    _interp: &mut Interpreter,
+    class: &ClassRc,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let [a0, a1, a2] = args else {
+        return Ok(None);
+    };
+    let (Some(y), Some(m), Some(d)) = (a0.as_inline_int(), a1.as_inline_int(), a2.as_inline_int())
+    else {
+        return Ok(None);
+    };
+    if i32::try_from(y).is_err()
+        || i32::try_from(m).is_err()
+        || i32::try_from(d).is_err()
+        || !is_subclass(class, Kind::Date)
+    {
+        return Ok(None);
+    }
+    new_date_in(class, y, m, d).map(Some)
 }
 
 pub(super) fn date_new(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {

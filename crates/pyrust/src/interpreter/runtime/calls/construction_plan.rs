@@ -238,10 +238,21 @@ enum PlainClassShape {
         function: std::rc::Weak<UserFunction>,
         native: Rc<dyn NativeInitPlan>,
     },
+    /// A registered native `__init__` (`io.BytesIO`, `io.StringIO`,
+    /// `collections.deque`) with a direct register-window positional fast path
+    /// ([`NativeInitFastFn`], #4153) that allocates from `POOL_INSTANCE_AUX`
+    /// and skips `ExpandedCallArg` staging on common positional shapes, falling
+    /// back to `dispatch` for complex/keyword arguments or active hooks.
+    NativeInitFast {
+        function: std::rc::Weak<UserFunction>,
+        dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        fast: NativeInitFastFn,
+    },
     /// A class whose `__new__` resolves to a registered native built-in
     /// (`datetime.date.__new__`, ...) and whose `__init__` resolves to
     /// `object.__init__` (or to nothing): construction is that `__new__`'s
-    /// registry `dispatch` called with the class prepended, exactly as
+    /// registry `dispatch` called with the class prepended, or its optional
+    /// register-window [`NativeNewFastFn`] (#4153), exactly as
     /// `instantiate_normal_instance` calls it (issue #4059).  For a result
     /// that is an instance of exactly the planned class the generic
     /// `object.__init__` call is lenient and has no effect, so it is
@@ -249,6 +260,7 @@ enum PlainClassShape {
     /// Such a plan never has an `__init__` or a finalizer.
     NativeNew {
         dispatch: crate::builtin_registry::BuiltinDispatchFn,
+        fast: Option<NativeNewFastFn>,
     },
 }
 
@@ -275,12 +287,116 @@ impl PlainClassShape {
                 },
                 Self::NativeInit { function: new, .. },
             ) => current.ptr_eq(new),
-            (Self::NativeNew { dispatch: current }, Self::NativeNew { dispatch: new }) => {
+            (
+                Self::NativeInitFast {
+                    function: current,
+                    dispatch: cur_dispatch,
+                    fast: cur_fast,
+                },
+                Self::NativeInitFast {
+                    function: new,
+                    dispatch: new_dispatch,
+                    fast: new_fast,
+                },
+            ) => {
+                current.ptr_eq(new)
+                    && std::ptr::fn_addr_eq(*cur_dispatch, *new_dispatch)
+                    && std::ptr::fn_addr_eq(*cur_fast, *new_fast)
+            }
+            (
+                Self::NativeNew {
+                    dispatch: current,
+                    fast: cur_fast,
+                },
+                Self::NativeNew {
+                    dispatch: new,
+                    fast: new_fast,
+                },
+            ) => {
                 std::ptr::fn_addr_eq(*current, *new)
+                    && match (cur_fast, new_fast) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => std::ptr::fn_addr_eq(*a, *b),
+                        _ => false,
+                    }
             }
             _ => false,
         }
     }
+}
+
+/// Register-window fast path for a native `__new__` constructor
+/// (`datetime.date`, `datetime.datetime`, `datetime.timedelta`, #4153).
+///
+/// Invoked straight from `call_positional_cached`'s register window when
+/// `VM_HOOK_PROFILE | VM_HOOK_MONITOR == 0`. Returns `Ok(Some(val))` on
+/// direct construction (zero Python callbacks), `Ok(None)` to fall back to the
+/// generic path with zero observable side effects, or `Err(err)` for canonical
+/// construction errors.
+pub(crate) type NativeNewFastFn =
+    fn(&mut Interpreter, &Rc<RefCell<PyClass>>, &[Value]) -> Result<Option<Value>>;
+
+/// Register-window fast path for a native `__init__` constructor
+/// (`io.BytesIO`, `io.StringIO`, `collections.deque`, #4153).
+///
+/// Invoked straight from `call_positional_cached`'s register window when
+/// `VM_HOOK_PROFILE | VM_HOOK_MONITOR == 0`. Must validate arguments before
+/// allocating (`allocate_plain_aux_instance`) so returning `Ok(None)` leaves
+/// zero observable side effects.
+pub(crate) type NativeInitFastFn =
+    fn(&mut Interpreter, &Rc<RefCell<PyClass>>, &PlainClassPlan, &[Value]) -> Result<Option<Value>>;
+
+/// Process-wide table of register-window fast paths for native `__new__`
+/// constructors. Read only while a construction plan is (re)resolved.
+static NATIVE_NEW_FAST_FNS: std::sync::RwLock<Vec<(&'static str, NativeNewFastFn)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Process-wide table of register-window fast paths for native `__init__`
+/// constructors. Read only while a construction plan is (re)resolved.
+static NATIVE_INIT_FAST_FNS: std::sync::RwLock<Vec<(&'static str, NativeInitFastFn)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Install a register-window fast path for the native `__new__` registered as
+/// `registry_name` (idempotent: the first install wins, #4153).
+pub(crate) fn install_native_new_fast(registry_name: &'static str, fast: NativeNewFastFn) {
+    let Ok(mut table) = NATIVE_NEW_FAST_FNS.write() else {
+        return;
+    };
+    if !table.iter().any(|(name, _)| *name == registry_name) {
+        table.push((registry_name, fast));
+    }
+}
+
+/// Install a register-window fast path for the native `__init__` registered as
+/// `registry_name` (idempotent: the first install wins, #4153).
+pub(crate) fn install_native_init_fast(registry_name: &'static str, fast: NativeInitFastFn) {
+    let Ok(mut table) = NATIVE_INIT_FAST_FNS.write() else {
+        return;
+    };
+    if !table.iter().any(|(name, _)| *name == registry_name) {
+        table.push((registry_name, fast));
+    }
+}
+
+fn lookup_native_new_fast(registry_name: &str) -> Option<NativeNewFastFn> {
+    NATIVE_NEW_FAST_FNS
+        .read()
+        .ok()?
+        .iter()
+        .find(|(name, _)| *name == registry_name)
+        .map(|(_, fast)| *fast)
+}
+
+fn lookup_native_init_fast(registry_name: &str) -> Option<NativeInitFastFn> {
+    if let Some(fast) = super::builtin_methods::builtin_native_init_fast(registry_name) {
+        return Some(fast);
+    }
+    NATIVE_INIT_FAST_FNS
+        .read()
+        .ok()?
+        .iter()
+        .find(|(name, _)| *name == registry_name)
+        .map(|(_, fast)| *fast)
 }
 
 /// A native `__init__` that a [`PlainClassPlan`] runs directly on the
@@ -363,26 +479,6 @@ pub(crate) fn install_native_init_planner(registry_name: &'static str, planner: 
     };
     if !planners.iter().any(|(name, _)| *name == registry_name) {
         planners.push((registry_name, planner));
-    }
-}
-
-/// The [`NativeInitPlan`] of the native `__init__` `value`: its owner's
-/// planner when one is installed for its registry name (whose `None` keeps
-/// the generic path), else the generic [`RegistryNativeInit`] (issue #4082).
-fn native_init_plan(value: &Value) -> Option<Rc<dyn NativeInitPlan>> {
-    let ValueKind::BuiltinFunction(name) = value.kind() else {
-        return None;
-    };
-    let function = value.as_function_rc()?;
-    let planner = NATIVE_INIT_PLANNERS
-        .read()
-        .ok()?
-        .iter()
-        .find(|(registered, _)| *registered == name)
-        .map(|(_, planner)| *planner);
-    match planner {
-        Some(planner) => planner(function),
-        None => RegistryNativeInit::resolve(value).map(|plan| Rc::new(plan) as Rc<_>),
     }
 }
 
@@ -523,20 +619,26 @@ fn init_result_not_none_error(result: &Value) -> PyError {
     ))
 }
 
-/// The registry dispatch of the native `__new__` `value` (issue #4059):
-/// the function `instantiate_normal_instance` calls for a `BuiltinFunction`
-/// `__new__` (`call_builtin_new_value`).  `None` for anything else, for an
-/// unregistered name (the generic path owns that error), and for
-/// `object.__new__` under any identity (its argument checks belong to the
-/// generic allocation path).
-fn native_new_dispatch(value: &Value) -> Option<crate::builtin_registry::BuiltinDispatchFn> {
+/// The registry dispatch (and optional register-window fast path, #4153) of the
+/// native `__new__` `value` (issue #4059): the function
+/// `instantiate_normal_instance` calls for a `BuiltinFunction` `__new__`
+/// (`call_builtin_new_value`).  `None` for anything else, for an unregistered
+/// name (the generic path owns that error), and for `object.__new__` under any
+/// identity (its argument checks belong to the generic allocation path).
+fn native_new_dispatch(
+    value: &Value,
+) -> Option<(
+    crate::builtin_registry::BuiltinDispatchFn,
+    Option<NativeNewFastFn>,
+)> {
     let ValueKind::BuiltinFunction(name) = value.kind() else {
         return None;
     };
     if name == "object.__new__" {
         return None;
     }
-    crate::builtin_registry::lookup_registration(name).map(|registration| registration.dispatch)
+    let dispatch = crate::builtin_registry::lookup_registration(name)?.dispatch;
+    Some((dispatch, lookup_native_new_fast(name)))
 }
 
 impl PlainClassPlan {
@@ -566,6 +668,20 @@ impl PlainClassPlan {
             PlainClassShape::AllocationOnly
                 | PlainClassShape::BaseLayoutException
                 | PlainClassShape::StopIterationLayout
+        )
+    }
+
+    /// Whether this plan has a register-window positional fast path that skips
+    /// `call_arg_buf` / `ExpandedCallArg` staging (#3383, #3918, #4153).
+    #[inline]
+    pub(crate) fn has_reg_window_fast_path(&self) -> bool {
+        matches!(
+            self.shape,
+            PlainClassShape::AllocationOnly
+                | PlainClassShape::BaseLayoutException
+                | PlainClassShape::StopIterationLayout
+                | PlainClassShape::NativeNew { fast: Some(_), .. }
+                | PlainClassShape::NativeInitFast { .. }
         )
     }
 
@@ -640,14 +756,30 @@ impl PlainClassPlan {
     /// (issue #3592), or `None` when it is not native.
     #[inline]
     pub(crate) fn native_init(&self) -> Option<(Rc<dyn NativeInitPlan>, Rc<UserFunction>)> {
-        let PlainClassShape::NativeInit { function, native } = &self.shape else {
-            return None;
-        };
-        let func = function.upgrade()?;
-        if func.code_rebound.get() {
-            return None;
+        match &self.shape {
+            PlainClassShape::NativeInit { function, native } => {
+                let func = function.upgrade()?;
+                if func.code_rebound.get() {
+                    return None;
+                }
+                Some((Rc::clone(native), func))
+            }
+            PlainClassShape::NativeInitFast {
+                function, dispatch, ..
+            } => {
+                let func = function.upgrade()?;
+                if func.code_rebound.get() {
+                    return None;
+                }
+                Some((
+                    Rc::new(RegistryNativeInit {
+                        dispatch: *dispatch,
+                    }) as Rc<dyn NativeInitPlan>,
+                    func,
+                ))
+            }
+            _ => None,
         }
-        Some((Rc::clone(native), func))
     }
 
     /// Whether constructions are offered to the finalizer bookkeeping.
@@ -815,7 +947,7 @@ impl Interpreter {
         if class_chain_new_slot_wrapped(class) {
             return None;
         }
-        if let Some(dispatch) = native_new {
+        if let Some((dispatch, fast)) = native_new {
             // Only `object.__init__` (or no `__init__` at all) is provably a
             // no-op after a native `__new__`; any other `__init__`, and a
             // finalizer's construction bookkeeping, stay on the generic path.
@@ -832,7 +964,7 @@ impl Interpreter {
                 class: Rc::downgrade(class),
                 stamp: std::cell::Cell::new(stamp),
                 has_finalizer: false,
-                shape: PlainClassShape::NativeNew { dispatch },
+                shape: PlainClassShape::NativeNew { dispatch, fast },
             });
         }
         let shape = match init_val {
@@ -864,15 +996,38 @@ impl Interpreter {
                     }
                 }
                 // A native `__init__` its owner plans (a generated
-                // `@dataclass` `__init__`, issue #3566), or a registered
-                // method descriptor the generic registry plan calls
-                // directly (`io.BytesIO.__init__`, issue #4082).
-                ValueKind::BuiltinFunction(_) => {
-                    let native = native_init_plan(&value)?;
+                // `@dataclass` `__init__`, issue #3566), a register-window
+                // fast native `__init__` (`BytesIO`/`StringIO`/`deque`, #4153),
+                // or a registered method descriptor the generic registry plan
+                // calls directly (issue #4082).
+                ValueKind::BuiltinFunction(name) => {
                     let function = value.as_function_rc()?;
-                    PlainClassShape::NativeInit {
-                        function: Rc::downgrade(function),
-                        native,
+                    let owner_planner = NATIVE_INIT_PLANNERS
+                        .read()
+                        .ok()?
+                        .iter()
+                        .find(|(registered, _)| *registered == name)
+                        .map(|(_, planner)| *planner);
+                    if let Some(planner) = owner_planner {
+                        let native = planner(function)?;
+                        PlainClassShape::NativeInit {
+                            function: Rc::downgrade(function),
+                            native,
+                        }
+                    } else {
+                        let reg = RegistryNativeInit::resolve(&value)?;
+                        if let Some(fast) = lookup_native_init_fast(name) {
+                            PlainClassShape::NativeInitFast {
+                                function: Rc::downgrade(function),
+                                dispatch: reg.dispatch,
+                                fast,
+                            }
+                        } else {
+                            PlainClassShape::NativeInit {
+                                function: Rc::downgrade(function),
+                                native: Rc::new(reg) as Rc<dyn NativeInitPlan>,
+                            }
+                        }
                     }
                 }
                 // Descriptors, classmethod / staticmethod slots, other

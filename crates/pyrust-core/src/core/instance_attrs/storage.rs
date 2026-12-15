@@ -96,19 +96,110 @@ impl Default for InstanceAttrs {
     }
 }
 
-/// Typed Rust payload attached to a `PyInstance` via `#[native_state(T)]`
-/// (#4105, #4130).
+/// Loop-step hook operating directly on an [`InlineOpsCell`] payload (#4153).
+pub type InlineNativeLoopStepFn = fn(&Rc<InlineOpsCell<dyn std::any::Any>>) -> NativeLoopStep;
+
+/// Shared handle to an inline native-state cell paired with thin static hooks.
+pub type InlineOpsStateRc = Rc<InlineOpsCell<dyn std::any::Any>>;
+
+/// Thin static operations table for untraced inline native-state payloads
+/// (`io.BytesIO`, `io.StringIO`) that still need copy or `for`-loop hooks
+/// without wrapping state in a `BuiltinObject` `Value` / `OpaqueSlot` (#4153).
+#[derive(Debug)]
+pub struct InlineNativeStateOps {
+    /// Whether `copy.copy` / `copy.deepcopy` should detach this payload via
+    /// [`Self::copy_storage`] rather than sharing the `Rc`.
+    pub is_internal_storage: bool,
+    /// Produce an independent clone of the underlying state for `copy.copy` /
+    /// `copy.deepcopy`.
+    pub copy_storage: Option<fn(&InlineOpsStateRc) -> Option<InlineOpsStateRc>>,
+    /// Direct `for`-loop step hook (mirroring [`BuiltinTypeOps::loop_step`]).
+    pub loop_step: Option<InlineNativeLoopStepFn>,
+    /// Registry name of the native `__next__` method reproduced by [`Self::loop_step`].
+    pub loop_step_next_name: Option<&'static str>,
+    /// Optional cyclic-GC traversal hook for traced inline payloads (e.g.
+    /// `collections.deque`, #4153). `None` for untraced payloads (`BytesIO`,
+    /// `StringIO`).
+    pub gc_traverse: Option<fn(&InlineOpsStateRc, &mut GcVisitor<'_>) -> GcTraverse>,
+    /// Optional cyclic-GC clear hook invoked after the owning `PyInstance`
+    /// borrow is released so shared `InlineOpsStateRc` references (e.g. live
+    /// iterators) cannot keep a cycle alive (#4153).
+    pub gc_clear: Option<fn(&InlineOpsStateRc)>,
+}
+
+/// Single-allocation inline native-state cell with thin static ops (#4153).
 ///
-/// Untraced payloads use [`Self::Inline`] directly (`Rc<RefCell<dyn Any>>` with
-/// no `OpaqueSlot` or inner `Box<dyn Any>` indirection); GC-traced and
-/// provider-ops payloads (`set_native_state_traced`, `set_native_state_with_ops`)
-/// keep [`Self::Builtin`] carrying a `BuiltinObject` `Value`.
+/// Unsizes from `Rc<InlineOpsCell<T>>` to `Rc<InlineOpsCell<dyn Any>>` (16 B
+/// fat pointer), keeping `size_of::<NativeStatePayload>() == 24` and
+/// `size_of::<InstanceAttrsAux>() == 104` while avoiding both `Box<T>` and
+/// `OpaqueSlot`.
+pub struct InlineOpsCell<T: ?Sized> {
+    pub ops: &'static InlineNativeStateOps,
+    pub cell: RefCell<T>,
+}
+
+impl<T: ?Sized> InlineOpsCell<T> {
+    #[inline]
+    pub fn new(ops: &'static InlineNativeStateOps, value: T) -> Self
+    where
+        T: Sized,
+    {
+        Self {
+            ops,
+            cell: RefCell::new(value),
+        }
+    }
+}
+
+impl InlineOpsCell<dyn std::any::Any> {
+    /// Borrow the underlying `RefCell<T>` directly without a dynamic
+    /// `Any::type_id` virtual call (#4153).
+    ///
+    /// # Safety
+    /// The caller must guarantee (for example via `std::ptr::eq` on `self.ops`
+    /// against a module-private static [`InlineNativeStateOps`] only ever paired
+    /// with `T`) that `self` was originally constructed as `InlineOpsCell<T>`
+    /// before unsizing to `InlineOpsCell<dyn Any>`.
+    #[inline(always)]
+    pub unsafe fn cell_unchecked<T: 'static>(&self) -> &RefCell<T> {
+        debug_assert!(
+            self.cell.try_borrow().map_or(true, |b| b.is::<T>()),
+            "InlineOpsCell::cell_unchecked called with mismatched type {}",
+            std::any::type_name::<T>(),
+        );
+        // SAFETY: Caller guarantees `self` was constructed as `InlineOpsCell<T>`
+        // and unsized to `InlineOpsCell<dyn Any>`. Casting the thin data pointer
+        // to `*const InlineOpsCell<T>` recovers the exact concrete struct layout
+        // with the same shared borrow lifetime as `&self`.
+        unsafe { &(*(self as *const Self as *const InlineOpsCell<T>)).cell }
+    }
+}
+
+impl std::fmt::Debug for InlineOpsCell<dyn std::any::Any> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineOpsCell")
+            .field("ops", &self.ops)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Typed Rust payload attached to a `PyInstance` via `#[native_state(T)]`
+/// (#4105, #4130, #4153).
+///
+/// Untraced payloads use [`Self::Inline`] (`Rc<RefCell<dyn Any>>`) or
+/// [`Self::InlineOps`] (`Rc<InlineOpsCell<dyn Any>>` carrying thin static
+/// copy/loop-step hooks without an `OpaqueSlot` or inner `Box<dyn Any>`);
+/// GC-traced and full `BuiltinTypeOps` payloads keep [`Self::Builtin`]
+/// carrying a `BuiltinObject` `Value`.
 #[derive(Debug, Clone, Default)]
 pub enum NativeStatePayload {
     #[default]
     None,
     /// Untraced typed Rust payload stored directly without an `OpaqueSlot`.
     Inline(Rc<RefCell<dyn std::any::Any>>),
+    /// Untraced typed Rust payload with thin static copy/loop-step hooks,
+    /// stored in a single `Rc` without an `OpaqueSlot` or `Box<dyn Any>`.
+    InlineOps(InlineOpsStateRc),
     /// GC-traced or provider-ops-backed payload carried in a `BuiltinObject` `Value`.
     Builtin(Value),
 }
@@ -128,6 +219,14 @@ impl NativeStatePayload {
     pub fn as_inline(&self) -> Option<&Rc<RefCell<dyn std::any::Any>>> {
         match self {
             Self::Inline(rc) => Some(rc),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_inline_ops(&self) -> Option<&InlineOpsStateRc> {
+        match self {
+            Self::InlineOps(rc) => Some(rc),
             _ => None,
         }
     }
@@ -206,9 +305,11 @@ impl Default for InstanceAttrsAux {
 }
 
 // `native_state` (#4105) lives behind the `aux` box, so plain instances keep
-// their 48-byte footprint, and `InstanceAttrsAux` stays <= 112 B (well inside
-// the 112/128-byte allocator class / 2 cache lines, #4130).
+// their 48-byte footprint, `NativeStatePayload` stays 24 B (#4153), and
+// `InstanceAttrsAux` stays <= 112 B (well inside the 128-byte allocator class /
+// 2 cache lines, #4130).
 const _: () = assert!(std::mem::size_of::<InstanceAttrs>() == 48);
+const _: () = assert!(std::mem::size_of::<NativeStatePayload>() == 24);
 const _: () = assert!(std::mem::size_of::<InstanceAttrsAux>() <= 112);
 
 /// Number of emptied slot-storage blocks kept per thread for reuse.
@@ -819,6 +920,12 @@ impl InstanceAttrs {
         self.aux.as_deref()?.native_state.as_inline()
     }
 
+    /// Read the thin-ops inline native-state [`InlineOpsStateRc`], if present (#4153).
+    #[inline]
+    pub fn native_state_inline_ops(&self) -> Option<&InlineOpsStateRc> {
+        self.aux.as_deref()?.native_state.as_inline_ops()
+    }
+
     /// Read the `BuiltinObject`-backed typed native-state `Value`, if present
     /// (`set_native_state_traced` / `set_native_state_with_ops`).
     #[inline]
@@ -855,6 +962,13 @@ impl InstanceAttrs {
         rc: Rc<RefCell<dyn std::any::Any>>,
     ) -> NativeStatePayload {
         self.set_native_state_payload(NativeStatePayload::Inline(rc))
+    }
+
+    /// Store or replace a thin-ops inline native-state payload, returning the
+    /// previous payload (#4153).
+    #[inline]
+    pub fn set_native_state_inline_ops(&mut self, rc: InlineOpsStateRc) -> NativeStatePayload {
+        self.set_native_state_payload(NativeStatePayload::InlineOps(rc))
     }
 
     /// Store or replace a `BuiltinObject`-backed native-state payload,
@@ -1501,11 +1615,21 @@ impl InstanceAttrs {
                 )
             };
         self.drop_empty_aux();
+        struct DetachedNativeState(NativeStatePayload);
+        impl Drop for DetachedNativeState {
+            fn drop(&mut self) {
+                if let NativeStatePayload::InlineOps(cell) = &self.0
+                    && let Some(clear) = cell.ops.gc_clear
+                {
+                    clear(cell);
+                }
+            }
+        }
         (
             entries,
             dict_ref,
             native_slots,
-            native_state,
+            DetachedNativeState(native_state),
             member_slots,
             builtin_data,
         )

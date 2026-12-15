@@ -27,9 +27,9 @@ fn expect_self_one_arg<'a>(
 }
 
 fn deque_bump_state(inst: &Rc<RefCell<PyInstance>>) {
-    let storage = inst.borrow().attrs.get_slot("_items").cloned();
+    let storage = inst.borrow().attrs.native_state_inline_ops().cloned();
     if let Some(storage) = storage {
-        pyrust_builtins::deque_storage::bump_mutation_state(&storage);
+        pyrust_builtins::deque_storage::bump_inline_mutation_state(&storage);
     }
 }
 
@@ -142,13 +142,21 @@ fn deque_push_one(
     }
 }
 
-fn deque_storage_value(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
+fn deque_storage_cell(inst: &Rc<RefCell<PyInstance>>) -> Result<pyrust_core::InlineOpsStateRc> {
     {
         let borrow = inst.borrow();
-        if let Some(value) = borrow.attrs.get_slot("_items") {
-            if pyrust_builtins::deque_storage::is_storage(value) {
-                return Ok(value.clone());
+        if let Some(cell) = borrow.attrs.native_state_inline_ops() {
+            if pyrust_builtins::deque_storage::is_inline_storage(cell) {
+                return Ok(Rc::clone(cell));
             }
+            return Err(PyError::named(
+                "TypeError",
+                "deque._items has been overwritten with invalid storage; \
+                 don't assign to internal attributes"
+                    .to_string(),
+            ));
+        }
+        if borrow.attrs.native_state_payload().is_some() {
             return Err(PyError::named(
                 "TypeError",
                 "deque._items has been overwritten with invalid storage; \
@@ -158,18 +166,20 @@ fn deque_storage_value(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
         }
     }
 
-    let storage = pyrust_builtins::deque_storage::deque_storage(Vec::new());
-    inst.borrow_mut()
+    let storage = pyrust_builtins::deque_storage::deque_inline_storage(Vec::new(), None);
+    let replaced = inst
+        .borrow_mut()
         .attrs
-        .insert_slot("_items", storage.clone());
+        .set_native_state_inline_ops(Rc::clone(&storage));
+    drop(replaced);
     Ok(storage)
 }
 
 fn deque_items_data(
     inst: &Rc<RefCell<PyInstance>>,
 ) -> Result<pyrust_builtins::deque_storage::DequeData> {
-    let storage = deque_storage_value(inst)?;
-    pyrust_builtins::deque_storage::data(&storage)
+    let storage = deque_storage_cell(inst)?;
+    pyrust_builtins::deque_storage::inline_data(&storage)
         .ok_or_else(|| PyError::runtime("internal: deque storage lost its buffer".to_string()))
 }
 
@@ -178,12 +188,13 @@ fn deque_iterator_frame(
     reverse: bool,
     consumed: usize,
 ) -> Result<NativeIterFrame> {
-    let storage = deque_storage_value(inst)?;
-    let items = pyrust_builtins::deque_storage::data(&storage)
+    let storage = deque_storage_cell(inst)?;
+    let items = pyrust_builtins::deque_storage::inline_data(&storage)
         .ok_or_else(|| PyError::runtime("internal: deque storage lost its buffer".to_string()))?;
-    let counter = pyrust_builtins::deque_storage::mutation_state(&storage).ok_or_else(|| {
-        PyError::runtime("internal: deque storage lost its mutation state".to_string())
-    })?;
+    let counter =
+        pyrust_builtins::deque_storage::inline_mutation_state(&storage).ok_or_else(|| {
+            PyError::runtime("internal: deque storage lost its mutation state".to_string())
+        })?;
     Ok(NativeIterFrame::guarded_deque(
         items,
         counter,
@@ -269,9 +280,9 @@ pub(crate) fn deque_iterator_replacement(
     ) {
         return None;
     }
-    let storage = inst.borrow().attrs.get_slot("_items").cloned()?;
-    let data = pyrust_builtins::deque_storage::data(&storage)?;
-    let counter = pyrust_builtins::deque_storage::mutation_state(&storage)?;
+    let storage = inst.borrow().attrs.native_state_inline_ops().cloned()?;
+    let data = pyrust_builtins::deque_storage::inline_data(&storage)?;
+    let counter = pyrust_builtins::deque_storage::inline_mutation_state(&storage)?;
     Some((data, counter))
 }
 
@@ -286,13 +297,13 @@ fn deque_items_snapshot_guarded(
     pyrust_builtins::deque_storage::DequeMutationState,
     i64,
 )> {
-    let storage = deque_storage_value(inst)?;
-    let mutation_state =
-        pyrust_builtins::deque_storage::mutation_state(&storage).ok_or_else(|| {
+    let storage = deque_storage_cell(inst)?;
+    let mutation_state = pyrust_builtins::deque_storage::inline_mutation_state(&storage)
+        .ok_or_else(|| {
             PyError::runtime("internal: deque storage lost its mutation state".to_string())
         })?;
     let version = mutation_state.get();
-    let items = pyrust_builtins::deque_storage::snapshot(&storage)
+    let items = pyrust_builtins::deque_storage::inline_snapshot(&storage)
         .ok_or_else(|| PyError::runtime("internal: deque storage lost its buffer".to_string()))?;
     Ok((items, mutation_state, version))
 }
@@ -304,13 +315,13 @@ fn deque_items_guarded_live(
     pyrust_builtins::deque_storage::DequeMutationState,
     i64,
 )> {
-    let storage = deque_storage_value(inst)?;
-    let mutation_state =
-        pyrust_builtins::deque_storage::mutation_state(&storage).ok_or_else(|| {
+    let storage = deque_storage_cell(inst)?;
+    let mutation_state = pyrust_builtins::deque_storage::inline_mutation_state(&storage)
+        .ok_or_else(|| {
             PyError::runtime("internal: deque storage lost its mutation state".to_string())
         })?;
     let version = mutation_state.get();
-    let items = pyrust_builtins::deque_storage::data(&storage)
+    let items = pyrust_builtins::deque_storage::inline_data(&storage)
         .ok_or_else(|| PyError::runtime("internal: deque storage lost its buffer".to_string()))?;
     Ok((items, mutation_state, version))
 }
@@ -330,12 +341,7 @@ fn deque_require_unmutated(
 }
 
 fn deque_maxlen(inst: &Rc<RefCell<PyInstance>>) -> Option<usize> {
-    let borrow = inst.borrow();
-    match borrow.attrs.get_slot("maxlen").map(|v| v.kind()) {
-        Some(ValueKind::Int(n)) if n >= 0 => Some(n as usize),
-        Some(ValueKind::Bool(b)) => Some(b as usize),
-        _ => None,
-    }
+    pyrust_builtins::deque_storage::try_instance_maxlen(&inst.borrow())
 }
 
 fn deque_items_of(value: &Value) -> Option<Vec<Value>> {
@@ -346,8 +352,8 @@ fn deque_items_of(value: &Value) -> Option<Vec<Value>> {
     if !is_canonical_collection_class_or_subclass(&borrow.class, CanonicalCollectionKind::Deque) {
         return None;
     }
-    match borrow.attrs.get_slot("_items") {
-        Some(value) => pyrust_builtins::deque_storage::snapshot(value),
+    match borrow.attrs.native_state_inline_ops() {
+        Some(cell) => pyrust_builtins::deque_storage::inline_snapshot(cell),
         None => Some(Vec::new()),
     }
 }
@@ -450,21 +456,16 @@ fn validate_collection_no_arg_method(
 
 fn deque_shallow_copy_instance(inst: &Rc<RefCell<PyInstance>>) -> Result<Value> {
     let items = deque_items_snapshot(inst)?;
-    let maxlen_val = inst
-        .borrow()
-        .attrs
-        .get_slot("maxlen")
-        .cloned()
-        .unwrap_or_else(Value::none);
+    let maxlen = deque_maxlen(inst);
     let class = Rc::clone(&inst.borrow().class);
-    let mut attrs = InstanceAttrs::new();
-    attrs.insert_slot(
-        "_items",
-        pyrust_builtins::deque_storage::deque_storage(items),
-    );
-    attrs.insert_slot("maxlen", maxlen_val);
-    Ok(Value::py_instance(Rc::new(RefCell::new(PyInstance {
-        class,
-        attrs,
-    }))))
+    let (instance, _pending) = Value::py_instance_aux_tracked(class);
+    if let ValueKind::PyInstance(new_inst) = instance.kind() {
+        let storage = pyrust_builtins::deque_storage::deque_inline_storage(items, maxlen);
+        let replaced = new_inst
+            .borrow_mut()
+            .attrs
+            .set_native_state_inline_ops(storage);
+        drop(replaced);
+    }
+    Ok(instance)
 }
