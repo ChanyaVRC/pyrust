@@ -360,20 +360,51 @@ fn base_exception_attrs(args: Value, capacity: usize) -> InstanceAttrs {
     })
 }
 
-/// Slot storage for a freshly allocated `StopIteration`-layout instance:
-/// `args`, `__traceback__` (`None`), and `value` (`args[0]` or `None`), built
-/// with pre-interned slot keys and recycled aux storage (issue #3918).
-fn stop_iteration_attrs(args: Value, value: Value) -> InstanceAttrs {
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
-        InstanceAttrs::from_native_slots(
-            [
-                (Rc::clone(args_key), args),
-                (Rc::clone(traceback_key), Value::none()),
-                (Rc::clone(value_key), value),
-            ],
-            3,
-        )
-    })
+/// `true` when `name` is a built-in exception class whose layout carries
+/// nothing beyond `BaseException`'s own `args` + `__traceback__` slots and
+/// defines no custom `__new__` / `__init__` (plain `ValueError`, `KeyError`,
+/// `TypeError`, `RuntimeError`, ...).
+#[inline]
+pub(crate) fn is_builtin_base_layout_exception_name(name: &'static str) -> bool {
+    matches!(
+        name,
+        "BaseException"
+            | "Exception"
+            | "ArithmeticError"
+            | "OverflowError"
+            | "ZeroDivisionError"
+            | "FloatingPointError"
+            | "LookupError"
+            | "IndexError"
+            | "KeyError"
+            | "RuntimeError"
+            | "RecursionError"
+            | "NotImplementedError"
+            | "TypeError"
+            | "ValueError"
+            | "AssertionError"
+            | "EOFError"
+            | "MemoryError"
+            | "UnicodeError"
+            | "BufferError"
+            | "ReferenceError"
+            | "SystemError"
+            | "StopAsyncIteration"
+            | "GeneratorExit"
+            | "KeyboardInterrupt"
+            | "Warning"
+            | "UserWarning"
+            | "DeprecationWarning"
+            | "PendingDeprecationWarning"
+            | "RuntimeWarning"
+            | "SyntaxWarning"
+            | "ResourceWarning"
+            | "FutureWarning"
+            | "ImportWarning"
+            | "UnicodeWarning"
+            | "BytesWarning"
+            | "EncodingWarning"
+    )
 }
 
 /// `true` when `kinds` belongs exclusively to the `StopIteration` built-in
@@ -536,13 +567,34 @@ pub(crate) fn try_instantiate_exception_with_kinds(
     // the argument vector becomes the `args` tuple directly and no family
     // check below applies (issue #3426).
     if kinds.has_base_layout_only() {
-        let attrs = base_exception_attrs(Value::tuple(args), 2);
-        return Ok(tracked_exception(class, attrs));
+        return Ok(
+            BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
+                Value::py_instance_exc_base_tracked(
+                    class,
+                    args_key,
+                    traceback_key,
+                    Value::tuple(args),
+                    2,
+                )
+                .0
+            }),
+        );
     }
     if is_stop_iteration_layout_only(kinds) {
         let value = args.first().cloned().unwrap_or_else(Value::none);
-        let attrs = stop_iteration_attrs(Value::tuple(args), value);
-        return Ok(tracked_exception(class, attrs));
+        return Ok(
+            BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
+                Value::py_instance_exc_stop_iter_tracked(
+                    class,
+                    args_key,
+                    traceback_key,
+                    value_key,
+                    Value::tuple(args),
+                    value,
+                )
+                .0
+            }),
+        );
     }
     // Every family below adds at least one attribute to the two base slots.
     let mut attrs = base_exception_attrs(Value::tuple(args.clone()), 4);
@@ -1557,6 +1609,56 @@ pub(crate) const BUILTINS_EXCEPTION_NAMES: &[&str] = &[
     "BaseExceptionGroup",
     "ExceptionGroup",
 ];
+
+/// Fixed slot indices in [`build_exc_classes`] (both precede platform-gated
+/// entries such as `WindowsError`).
+const EXC_KEY_ERROR_IDX: usize = 8;
+const EXC_STOP_ITERATION_IDX: usize = 18;
+
+/// Look up the canonical built-in `KeyError` class in O(1) from
+/// `EXC_CLASS_CACHE` (staying lazy behind the same `OnceCell` so startup
+/// pays zero cost when no exception is raised).
+#[inline]
+pub(crate) fn lookup_key_error_class() -> Rc<RefCell<PyClass>> {
+    with_exc_class_cache(|cache| {
+        let (name, cls) = &cache[EXC_KEY_ERROR_IDX];
+        debug_assert_eq!(*name, "KeyError");
+        Rc::clone(cls)
+    })
+}
+
+/// `true` when `class` and every ancestor along its single-base chain are
+/// unmodified (`mutation_version == 0`, no custom metatype, no extra bases).
+#[inline]
+pub(crate) fn is_builtin_exc_chain_unmodified(class: &Rc<RefCell<PyClass>>) -> bool {
+    let borrowed = class.borrow();
+    if borrowed.mutation_version.get() != 0
+        || borrowed.metatype.is_some()
+        || !borrowed.extra_bases.is_empty()
+    {
+        return false;
+    }
+    match &borrowed.base {
+        None => true,
+        Some(parent) => is_builtin_exc_chain_unmodified(parent),
+    }
+}
+
+/// `true` when `class` is the exact canonical built-in `StopIteration` class
+/// and neither it nor its ancestors (`Exception`, `BaseException`) have been
+/// mutated or given a custom metatype.  Uses `OnceCell::get` so it never
+/// initializes `EXC_CLASS_CACHE` on its own.
+#[inline]
+pub(crate) fn is_canonical_stop_iteration_class(class: &Rc<RefCell<PyClass>>) -> bool {
+    let is_canonical = EXC_CLASS_CACHE.with(|cache| {
+        cache.get().is_some_and(|entries| {
+            let (name, cls) = &entries[EXC_STOP_ITERATION_IDX];
+            debug_assert_eq!(*name, "StopIteration");
+            Rc::ptr_eq(cls, class)
+        })
+    });
+    is_canonical && is_builtin_exc_chain_unmodified(class)
+}
 
 /// Look up a built-in exception class by name, using the thread-local cache.
 /// Triggers `EXC_CLASS_CACHE` initialisation on the very first call.

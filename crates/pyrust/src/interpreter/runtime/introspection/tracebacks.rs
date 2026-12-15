@@ -14,6 +14,46 @@ pyrust_core::gil_local! {
     );
 }
 
+/// Where the catching frame's raising instruction sits for deferred traceback
+/// recording (#4150).
+///
+/// On hook-free VM catches, passing `LazyPc` lets the deferred placeholder
+/// store `raise_pc` directly and defer `code.line_at(pc)` / `code.col_at(pc)`
+/// until `e.__traceback__` is actually materialized (skipping line-table
+/// searches, column-table searches, and `CURRENT_VM_COL_SPAN` TLS traffic on
+/// the common caught-and-discarded path).
+#[derive(Clone, Copy)]
+pub(crate) enum CatchLocation<'a> {
+    /// Eagerly resolved 1-based line number; `CURRENT_VM_COL_SPAN` holds the
+    /// matching PEP 657 caret span.
+    Resolved { lineno: u32 },
+    /// Unresolved raise PC inside `code`; resolved lazily on materialization
+    /// when the catching frame retains `code` by `Rc` (`UserFunction`), or
+    /// resolved directly from `code` otherwise without touching
+    /// `CURRENT_VM_COL_SPAN`.
+    LazyPc {
+        code: &'a crate::bytecode::FnCode,
+        pc: u32,
+    },
+}
+
+impl CatchLocation<'_> {
+    /// Resolve `(lineno, col_span)` eagerly when the state cannot defer via
+    /// `catch_raise_pc`.
+    #[inline]
+    fn resolve_eager(self) -> (i64, Option<(u32, u32, u32, u32)>) {
+        match self {
+            Self::Resolved { lineno } => {
+                (i64::from(lineno), pyrust_core::get_current_vm_col_span())
+            }
+            Self::LazyPc { code, pc } => (
+                i64::from(code.line_at(pc as usize)),
+                code.col_at(pc as usize),
+            ),
+        }
+    }
+}
+
 impl Interpreter {
     /// Build traceback nodes from captured frames only (no synthetic catch
     /// frame), prepended onto `tail`.  Used both by `build_traceback_from_snapshot`
@@ -147,24 +187,34 @@ impl Interpreter {
     /// the Python-visible behaviour is identical to the eager build (issue
     /// #2351).
     pub(crate) fn build_deferred_traceback(&mut self, catch_lineno: i64) -> Value {
-        self.build_deferred_traceback_with_tail(catch_lineno, Value::none())
+        self.build_deferred_traceback_with_tail_impl(
+            CatchLocation::Resolved {
+                lineno: catch_lineno.max(0) as u32,
+            },
+            Value::none(),
+            false,
+        )
     }
 
-    /// Like [`Self::build_deferred_traceback`] but the materialised chain will be
-    /// *prepended* onto `tail` (issue #2367).  `tail` is the existing traceback
-    /// carried by a re-raised exception — either a real `traceback` chain or a
-    /// still-deferred placeholder; it is materialised at read time so the new
-    /// innermost node's `tb_next` is a real node with stable identity, matching
-    /// CPython's prepend-and-reuse-tail behaviour.
-    pub(crate) fn build_deferred_traceback_with_tail(
+    pub(crate) fn build_deferred_traceback_loc(&mut self, catch_loc: CatchLocation<'_>) -> Value {
+        self.build_deferred_traceback_with_tail_impl(catch_loc, Value::none(), false)
+    }
+
+    /// Like [`Self::build_deferred_traceback_loc`] but the materialised chain
+    /// will be *prepended* onto `tail` (issue #2367).  `tail` is the existing
+    /// traceback carried by a re-raised exception — either a real `traceback`
+    /// chain or a still-deferred placeholder; it is materialised at read time
+    /// so the new innermost node's `tb_next` is a real node with stable
+    /// identity, matching CPython's prepend-and-reuse-tail behaviour.
+    pub(crate) fn build_deferred_traceback_with_tail_loc(
         &mut self,
-        catch_lineno: i64,
+        catch_loc: CatchLocation<'_>,
         tail: Value,
     ) -> Value {
-        self.build_deferred_traceback_with_tail_impl(catch_lineno, tail, false)
+        self.build_deferred_traceback_with_tail_impl(catch_loc, tail, false)
     }
 
-    /// Like [`Self::build_deferred_traceback_with_tail`] but for a **bare**
+    /// Like [`Self::build_deferred_traceback_with_tail_loc`] but for a **bare**
     /// `raise` (issue #2405).  A bare re-raise re-raises the active exception
     /// *without* adding a traceback node for the re-raising frame itself —
     /// CPython keeps the carried chain and only prepends the genuinely-outer
@@ -172,17 +222,17 @@ impl Interpreter {
     /// re-raising frame is the innermost of the freshly-captured unwind frames
     /// (`captured.last()`, recorded first as the error propagated out), so it
     /// is dropped here; the remaining outer frames prepend onto `tail`.
-    pub(crate) fn build_deferred_traceback_with_tail_drop_innermost(
+    pub(crate) fn build_deferred_traceback_with_tail_drop_innermost_loc(
         &mut self,
-        catch_lineno: i64,
+        catch_loc: CatchLocation<'_>,
         tail: Value,
     ) -> Value {
-        self.build_deferred_traceback_with_tail_impl(catch_lineno, tail, true)
+        self.build_deferred_traceback_with_tail_impl(catch_loc, tail, true)
     }
 
     fn build_deferred_traceback_with_tail_impl(
         &mut self,
-        catch_lineno: i64,
+        catch_loc: CatchLocation<'_>,
         tail: Value,
         drop_innermost: bool,
     ) -> Value {
@@ -203,7 +253,16 @@ impl Interpreter {
         // `<setcomp>` / `<dictcomp>`) so an internal `SetupExcept` inside an
         // async comprehension (`async for`) attributes the catch node to the
         // enclosing real frame instead of `<listcomp>` (issues #2993, #3029).
-        let catch_view_index = self.visible_view_index_for_depth(0);
+        let catch_view_index = match catch_loc {
+            CatchLocation::LazyPc { code, .. } if !code.is_inlined_comp => {
+                let top = self.vm_frame_views.len().checked_sub(1);
+                debug_assert!(
+                    top.is_none_or(|idx| !is_inlined_comprehension_view(&self.vm_frame_views[idx]))
+                );
+                top
+            }
+            _ => self.visible_view_index_for_depth(0),
+        };
         // A parked placeholder may list unwound frames only where the
         // handler's `END_EXCEPT` will release them (issue #3828): a VM catch
         // in the innermost frame, which is where that handler runs.
@@ -215,7 +274,7 @@ impl Interpreter {
         {
             let has_frames = !captured.is_empty();
             if let Some(placeholder) =
-                self.rearm_parked_catch_placeholder(view_index, catch_lineno, &mut captured)
+                self.rearm_parked_catch_placeholder(view_index, catch_loc, &mut captured)
             {
                 if has_frames {
                     self.cold.catch_parked_frames = true;
@@ -298,6 +357,24 @@ impl Interpreter {
             }
             None => (CatchFrameLocals::Module, None),
         };
+        let (catch_lineno, catch_col_span, catch_raise_pc) = match catch_loc {
+            CatchLocation::LazyPc { code, pc }
+                if matches!(
+                    &catch_code,
+                    TracebackCatchCodeSnapshot::Function(func)
+                        if func
+                            .precompiled_code
+                            .as_deref()
+                            .is_some_and(|any| std::ptr::addr_eq(any, code))
+                ) =>
+            {
+                (0, None, Some(pc))
+            }
+            loc => {
+                let (lineno, col_span) = loc.resolve_eager();
+                (lineno, col_span, None)
+            }
+        };
         let state = DeferredTracebackState {
             frames: captured,
             catch_code,
@@ -305,9 +382,8 @@ impl Interpreter {
             catch_globals,
             catch_locals,
             catch_live_view,
-            // The raising instruction's caret anchor was published just before
-            // handler dispatch (vm.rs), so it is current here (#2411).
-            catch_col_span: pyrust_core::get_current_vm_col_span(),
+            catch_col_span,
+            catch_raise_pc,
             tail,
         };
         match catch_view_index {
@@ -438,10 +514,154 @@ impl Interpreter {
         }
     }
 
+    /// Fast in-place re-arm of the catching activation's idle parked
+    /// placeholder for a fresh in-frame catch with no captured unwind frames
+    /// (#4150).
+    ///
+    /// Called while the caller holds `instance.borrow_mut()` on the caught
+    /// exception, so this helper guarantees **zero** drops of user objects or
+    /// `FrameInfo` entries: it succeeds only when `CAPTURED_ERROR_FRAMES` is
+    /// empty and the parked placeholder's `state.frames` is already empty.
+    /// Otherwise it leaves `CAPTURED_ERROR_FRAMES` and
+    /// `self.cold.catch_takes_captured_frames` intact and returns `None` so
+    /// the caller falls through to the general builder outside the borrow.
+    pub(crate) fn try_rearm_fresh_catch_traceback(
+        &mut self,
+        catch_loc: CatchLocation<'_>,
+    ) -> Option<Value> {
+        if !self.cold.catch_takes_captured_frames {
+            return None;
+        }
+        if let Some(frames) = pyrust_core::take_captured_error_frames() {
+            if !frames.is_empty() {
+                pyrust_core::restore_captured_error_frames(Some(frames));
+                return None;
+            }
+            if frames.capacity() != 0 {
+                pyrust_core::recycle_captured_error_frames(frames);
+            }
+        }
+        let view_index = match catch_loc {
+            CatchLocation::LazyPc { code, .. } if !code.is_inlined_comp => {
+                let top = self.vm_frame_views.len().checked_sub(1)?;
+                debug_assert!(!is_inlined_comprehension_view(&self.vm_frame_views[top]));
+                top
+            }
+            _ => self.visible_view_index_for_depth(0)?,
+        };
+        let placeholder = self.rearm_parked_catch_placeholder_empty(view_index, catch_loc)?;
+        self.cold.catch_takes_captured_frames = false;
+        Some(placeholder)
+    }
+
+    /// Shared core for [`Self::try_rearm_fresh_catch_traceback`]: re-arms the
+    /// parked placeholder at `view_index` only when both the incoming unwind
+    /// frame list and `state.frames` are empty (zero swaps, zero drops).
+    fn rearm_parked_catch_placeholder_empty(
+        &self,
+        view_index: usize,
+        catch_loc: CatchLocation<'_>,
+    ) -> Option<Value> {
+        let view = self.vm_frame_views.get(view_index)?;
+        if view.gen_frame().is_some() {
+            return None;
+        }
+        let catch_function = match view.kind() {
+            FrameKind::Function => Some(view.function()?),
+            FrameKind::Script => None,
+            FrameKind::Class => return None,
+        };
+        let script_env = view.env().unwrap_or(&self.env);
+        with_frame_cache(self, view_index, |cache| {
+            let cache = cache?;
+            let spare = cache.spare_deferred_traceback.as_ref()?;
+            if spare.refcount() != 1 {
+                return None;
+            }
+            let mut slot = borrow_deferred_traceback_state_mut(
+                spare,
+                cache.spare_deferred_traceback_state.as_ref(),
+            )?;
+            let state = &mut *slot;
+            if !state.frames.is_empty() {
+                return None;
+            }
+            let same_activation = state
+                .catch_live_view
+                .as_ref()
+                .is_some_and(|(index, token)| {
+                    *index == view_index
+                        && std::ptr::eq(token.as_ptr(), Rc::as_ptr(&cache.live_token))
+                });
+            if !same_activation || !state.tail.is_none() {
+                return None;
+            }
+            let can_defer_pc = match (catch_function, &state.catch_code, &state.catch_locals) {
+                (
+                    Some(function),
+                    TracebackCatchCodeSnapshot::Function(parked),
+                    CatchFrameLocals::Pending(pending),
+                ) => {
+                    let has_locals_mapping = cache.persistent_function_locals.is_some()
+                        || cache
+                            .function_locals
+                            .as_ref()
+                            .is_some_and(|locals| locals.strong_count() > 0);
+                    if !(Rc::ptr_eq(function, parked)
+                        && !has_locals_mapping
+                        && pending.get().is_none()
+                        && cache
+                            .pending_catch_locals
+                            .as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, pending)))
+                    {
+                        return None;
+                    }
+                    matches!(
+                        catch_loc,
+                        CatchLocation::LazyPc { code, .. }
+                            if parked
+                                .precompiled_code
+                                .as_deref()
+                                .is_some_and(|any| std::ptr::addr_eq(any, code))
+                    )
+                }
+                (
+                    None,
+                    TracebackCatchCodeSnapshot::Module { filename },
+                    CatchFrameLocals::Module,
+                ) => {
+                    let script_filename = view
+                        .script_filename()
+                        .or(self.cold.script_filename.as_ref());
+                    if !(Rc::ptr_eq(state.catch_globals.environment(), script_env)
+                        && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
+                            std::sync::Arc::ptr_eq(current, filename) || current == filename
+                        }))
+                    {
+                        return None;
+                    }
+                    false
+                }
+                _ => return None,
+            };
+            if can_defer_pc && let CatchLocation::LazyPc { pc, .. } = catch_loc {
+                state.catch_raise_pc = Some(pc);
+            } else {
+                let (lineno, col_span) = catch_loc.resolve_eager();
+                state.catch_lineno = lineno;
+                state.catch_col_span = col_span;
+                state.catch_raise_pc = None;
+            }
+            drop(slot);
+            Some(spare.clone())
+        })
+    }
+
     /// Hand the catching activation at `view_index` its idle parked
-    /// placeholder again, re-pointed at `catch_lineno`, the current caret
-    /// anchor and the unwound `frames`, when that placeholder already
-    /// describes this catch in every other field (issues #3827, #3828).
+    /// placeholder again, re-pointed at `catch_loc` and the unwound `frames`,
+    /// when that placeholder already describes this catch in every other field
+    /// (issues #3827, #3828, #4150).
     ///
     /// The caller has established that the catch carries no tail, and that
     /// its unwound frames, if any, may be parked.  A parked placeholder was
@@ -458,7 +678,7 @@ impl Interpreter {
     fn rearm_parked_catch_placeholder(
         &self,
         view_index: usize,
-        catch_lineno: i64,
+        catch_loc: CatchLocation<'_>,
         frames: &mut Vec<pyrust_core::FrameInfo>,
     ) -> Option<Value> {
         let view = self.vm_frame_views.get(view_index)?;
@@ -471,7 +691,6 @@ impl Interpreter {
             FrameKind::Class => return None,
         };
         let script_env = view.env().unwrap_or(&self.env);
-        let col_span = pyrust_core::get_current_vm_col_span();
         with_frame_cache(self, view_index, |cache| {
             let cache = cache?;
             let spare = cache.spare_deferred_traceback.as_ref()?;
@@ -496,7 +715,7 @@ impl Interpreter {
             if !same_activation || !state.tail.is_none() {
                 return None;
             }
-            let same_frame = match (catch_function, &state.catch_code, &state.catch_locals) {
+            let can_defer_pc = match (catch_function, &state.catch_code, &state.catch_locals) {
                 (
                     Some(function),
                     TracebackCatchCodeSnapshot::Function(parked),
@@ -509,13 +728,24 @@ impl Interpreter {
                             .function_locals
                             .as_ref()
                             .is_some_and(|locals| locals.strong_count() > 0);
-                    Rc::ptr_eq(function, parked)
+                    if !(Rc::ptr_eq(function, parked)
                         && !has_locals_mapping
                         && pending.get().is_none()
                         && cache
                             .pending_catch_locals
                             .as_ref()
-                            .is_some_and(|current| Rc::ptr_eq(current, pending))
+                            .is_some_and(|current| Rc::ptr_eq(current, pending)))
+                    {
+                        return None;
+                    }
+                    matches!(
+                        catch_loc,
+                        CatchLocation::LazyPc { code, .. }
+                            if parked
+                                .precompiled_code
+                                .as_deref()
+                                .is_some_and(|any| std::ptr::addr_eq(any, code))
+                    )
                 }
                 (
                     None,
@@ -525,18 +755,25 @@ impl Interpreter {
                     let script_filename = view
                         .script_filename()
                         .or(self.cold.script_filename.as_ref());
-                    Rc::ptr_eq(state.catch_globals.environment(), script_env)
+                    if !(Rc::ptr_eq(state.catch_globals.environment(), script_env)
                         && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
                             std::sync::Arc::ptr_eq(current, filename) || current == filename
-                        })
+                        }))
+                    {
+                        return None;
+                    }
+                    false
                 }
-                _ => false,
+                _ => return None,
             };
-            if !same_frame {
-                return None;
+            if can_defer_pc && let CatchLocation::LazyPc { pc, .. } = catch_loc {
+                state.catch_raise_pc = Some(pc);
+            } else {
+                let (lineno, col_span) = catch_loc.resolve_eager();
+                state.catch_lineno = lineno;
+                state.catch_col_span = col_span;
+                state.catch_raise_pc = None;
             }
-            state.catch_lineno = catch_lineno;
-            state.catch_col_span = col_span;
             if !frames.is_empty() || !state.frames.is_empty() {
                 std::mem::swap(&mut state.frames, frames);
                 cache.spare_lists_frames.set(!state.frames.is_empty());
@@ -571,11 +808,23 @@ impl Interpreter {
         ) = {
             let borrow = state.borrow();
             let s = borrow.downcast_ref::<DeferredTracebackState>()?;
+            let (catch_lineno, catch_col_span) = if let Some(raise_pc) = s.catch_raise_pc
+                && let TracebackCatchCodeSnapshot::Function(func) = &s.catch_code
+                && let Some(code_any) = func.precompiled_code.as_deref()
+                && let Some(fn_code) = code_any.downcast_ref::<crate::bytecode::FnCode>()
+            {
+                (
+                    i64::from(fn_code.line_at(raise_pc as usize)),
+                    fn_code.col_at(raise_pc as usize),
+                )
+            } else {
+                (s.catch_lineno, s.catch_col_span)
+            };
             (
                 s.frames.clone(),
                 s.catch_code.clone(),
-                s.catch_lineno,
-                s.catch_col_span,
+                catch_lineno,
+                catch_col_span,
                 s.catch_globals.clone(),
                 s.catch_locals.clone(),
                 s.catch_live_view.clone(),
@@ -676,10 +925,10 @@ impl Interpreter {
     /// itself (CPython's `raise` semantics).
     ///
     /// Returns `Some(new_value)` to store, or `None` to leave the slot untouched.
-    pub(crate) fn caught_traceback_value(
+    pub(crate) fn caught_traceback_value_loc(
         &mut self,
         existing: &Value,
-        catch_lineno: i64,
+        catch_loc: CatchLocation<'_>,
         is_bare_reraise: bool,
         reraise_carries_traceback: bool,
     ) -> Option<Value> {
@@ -694,12 +943,12 @@ impl Interpreter {
                 if pyrust_core::captured_error_frames_len() == 0 {
                     return None;
                 }
-                return Some(self.build_deferred_traceback_with_tail_drop_innermost(
-                    catch_lineno,
+                return Some(self.build_deferred_traceback_with_tail_drop_innermost_loc(
+                    catch_loc,
                     Value::none(),
                 ));
             }
-            return Some(self.build_deferred_traceback(catch_lineno));
+            return Some(self.build_deferred_traceback_loc(catch_loc));
         }
         // Slot already carries a chain (real traceback or deferred placeholder).
         let is_real = pyrust_builtins::traceback::is_traceback(existing);
@@ -707,7 +956,7 @@ impl Interpreter {
         if !is_real && !is_deferred {
             // Some non-traceback value (shouldn't normally happen, but be safe):
             // overwrite with a fresh build, matching the historical behaviour.
-            return Some(self.build_deferred_traceback(catch_lineno));
+            return Some(self.build_deferred_traceback_loc(catch_loc));
         }
         // Bare `raise` carrying a chain (issue #2405).  The bare re-raise reset
         // the captured-frame snapshot at the raise site (`reset_captured_frames`
@@ -725,8 +974,8 @@ impl Interpreter {
             if pyrust_core::captured_error_frames_len() == 0 {
                 return None;
             }
-            return Some(self.build_deferred_traceback_with_tail_drop_innermost(
-                catch_lineno,
+            return Some(self.build_deferred_traceback_with_tail_drop_innermost_loc(
+                catch_loc,
                 existing.clone(),
             ));
         }
@@ -751,7 +1000,7 @@ impl Interpreter {
         // Explicit `raise e` / `raise e.with_traceback(...)` carried / re-raised
         // across a frame boundary: prepend the new frames onto the existing
         // chain, keeping the old chain as the tail (issue #2367).
-        Some(self.build_deferred_traceback_with_tail(catch_lineno, existing.clone()))
+        Some(self.build_deferred_traceback_with_tail_loc(catch_loc, existing.clone()))
     }
 
     /// Derive the uncaught-exception traceback's *inner* frame list (everything
@@ -981,6 +1230,12 @@ pub(crate) struct DeferredTracebackState {
     /// Carried so a same-frame raise (e.g. `1/0` caught then chained) keeps its
     /// fine-grained caret when the deferred chain is materialised.
     catch_col_span: Option<(u32, u32, u32, u32)>,
+    /// Lazy raise PC inside a `Function` catching frame's `FnCode` (#4150).
+    /// When `Some(pc)`, `materialize_deferred_traceback` derives both
+    /// `catch_lineno` and `catch_col_span` from `fn_code.line_at(pc)` and
+    /// `fn_code.col_at(pc)` on first read instead of computing them eagerly at
+    /// catch time.
+    catch_raise_pc: Option<u32>,
     /// Existing traceback chain this snapshot's frames are prepended onto when
     /// materialised (issue #2367).  `None` for a fresh catch; a real or deferred
     /// traceback for a re-raised / carried exception.
@@ -1294,6 +1549,7 @@ mod parked_traceback_handle_tests {
             catch_locals: CatchFrameLocals::Module,
             catch_live_view: None,
             catch_col_span: None,
+            catch_raise_pc: None,
             tail: Value::none(),
         }
     }

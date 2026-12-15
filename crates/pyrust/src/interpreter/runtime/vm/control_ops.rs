@@ -474,6 +474,18 @@ impl Interpreter {
                 Ok(Some(ColdInsnOutcome::Continue))
             }
             Insn::RaiseValue(src) => {
+                if let Some(outcome) = self.try_exec_raise_value_fast(
+                    regs,
+                    *src,
+                    num_locals,
+                    code,
+                    pc,
+                    exc_handlers,
+                    exc_ctx_frame_base,
+                    exc_saved_active_frame_base,
+                )? {
+                    return Ok(Some(outcome));
+                }
                 self.exec_raise_value(regs, *src, num_locals)?;
                 Ok(Some(ColdInsnOutcome::Continue))
             }
@@ -546,22 +558,30 @@ impl Interpreter {
         type_reg: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
     ) -> Result<bool> {
-        let type_val = vm_read(regs, type_reg, num_locals)?;
         let exc = self.active_exception.as_ref().ok_or_else(|| {
             PyError::runtime("internal error: MatchExcept with no active exception".to_string())
         })?;
         // `except C:` naming the raised class or one of its single-base
-        // ancestors matches without the generic check's handle clones (#3827).
-        // Every such ancestor of an exception class below `object` is itself
-        // an exception class, so the generic check's validation could only
-        // fail for `object`.  Misses, tuples and multiple inheritance keep it.
-        if let ValueKind::PyClass(expected) = type_val.kind()
+        // ancestors matches without cloning `type_reg` or consulting the
+        // generic check (#3827, #4150).  Check exact class pointer equality
+        // first: an active exception instance's class always derives from
+        // `BaseException` (never `object`), so exact hits skip both the base
+        // walk and the TLS `object_class_singleton()` lookup.  Misses, unset
+        // registers, tuples, and multiple inheritance keep the generic path.
+        if let ValueKind::PyClass(expected) = regs[type_reg as usize].kind()
             && let ValueKind::PyInstance(instance) = exc.kind()
-            && single_base_chain_contains(&instance.borrow().class, expected)
-            && !Rc::ptr_eq(expected, &crate::interpreter::object_class_singleton())
         {
-            return Ok(true);
+            let exc_class = &instance.borrow().class;
+            if Rc::ptr_eq(exc_class, expected) {
+                return Ok(true);
+            }
+            if single_base_chain_contains(exc_class, expected)
+                && !Rc::ptr_eq(expected, &crate::interpreter::object_class_singleton())
+            {
+                return Ok(true);
+            }
         }
+        let type_val = vm_read(regs, type_reg, num_locals)?;
         self.exception_matches(exc, &type_val)
     }
 
@@ -679,6 +699,108 @@ impl Interpreter {
         };
         let exc = self.prepare_assertion_error(msg)?;
         Err(PyError::raised(exc))
+    }
+
+    /// Fast paths for `Insn::RaiseValue` when neither trace nor monitoring
+    /// hooks are active (#4150):
+    /// 1. **Direct in-frame catch**: when `code.exc_table[raise_pc]` names a
+    ///    local handler (and no PEP 695 type-param env or escaped inlined
+    ///    comprehension span needs restoration), prepare the exception, record
+    ///    its lazy-PC deferred traceback, install handler state, and jump
+    ///    straight to `handler_pc` without `PyError` boxing/unboxing or
+    ///    `vm_handle_or_unwind_error`.
+    /// 2. **Zero-alloc `ForIter` `StopIteration` fast exit**: when there is no
+    ///    local handler, the top trampolined frame is a `ForIter` `__next__`
+    ///    call (`TRAMP_DST_FOR_ITER_NEXT`), and `regs[src]` is the unmodified
+    ///    canonical `StopIteration` class, signal exhaustion via a lightweight
+    ///    `PyErrorKind::Named("StopIteration", "")` without allocating a
+    ///    throwaway `StopIteration` `PyInstance`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_exec_raise_value_fast(
+        &mut self,
+        regs: &RegSlice,
+        src: crate::bytecode::Reg,
+        num_locals: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+        pc: usize,
+        exc_handlers: &ExcHandlersBuf,
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+    ) -> Result<Option<ColdInsnOutcome>> {
+        if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_MONITOR) != 0 {
+            return Ok(None);
+        }
+        let raise_pc = pc.wrapping_sub(1);
+        let local_handler = if code.exc_table.is_empty() {
+            if exc_handlers.is_empty() {
+                None
+            } else {
+                // Dynamic handler stack requires `&mut exc_handlers`: keep
+                // the standard `vm_handle_or_unwind_error` path.
+                return Ok(None);
+            }
+        } else {
+            code.exc_table
+                .get(raise_pc)
+                .copied()
+                .filter(|&h| h != crate::bytecode::EXC_NO_HANDLER)
+                .map(|h| h as usize)
+        };
+        if let Some(h) = local_handler {
+            if self.cold.inlined_comp_escaped_span.is_some() || self.env.borrow().parent.is_some() {
+                return Ok(None);
+            }
+            let Ok(offset) = i32::try_from(h as isize - pc as isize) else {
+                return Ok(None);
+            };
+            let catch_loc = crate::interpreter::introspection::CatchLocation::LazyPc {
+                code,
+                pc: raise_pc as u32,
+            };
+            if let ValueKind::PyClass(class) = regs[src as usize].kind()
+                && let Some(exc) = self.try_construct_fast_builtin_base_exception(class)
+            {
+                self.record_inframe_raised_exception(&exc, catch_loc);
+                self.handle_vm_raised_inframe(
+                    exc,
+                    h,
+                    &code.exc_table,
+                    exc_ctx_frame_base,
+                    exc_saved_active_frame_base,
+                );
+                return Ok(Some(ColdInsnOutcome::Jump(offset)));
+            }
+            let val = vm_read(regs, src, num_locals)?;
+            match self.prepare_and_record_inframe_raise(val, catch_loc)? {
+                crate::interpreter::exceptions::InframeRaiseOutcome::Caught(exc) => {
+                    self.handle_vm_raised_inframe(
+                        exc,
+                        h,
+                        &code.exc_table,
+                        exc_ctx_frame_base,
+                        exc_saved_active_frame_base,
+                    );
+                    return Ok(Some(ColdInsnOutcome::Jump(offset)));
+                }
+                crate::interpreter::exceptions::InframeRaiseOutcome::Fallback(err) => {
+                    return Err(err);
+                }
+            }
+        }
+        // No local handler: if unwinding directly out of a trampolined
+        // `ForIter` `__next__` frame on bare `raise StopIteration`, skip
+        // allocating a throwaway `StopIteration` instance.
+        if self
+            .tramp_stack
+            .last()
+            .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
+            && Self::is_unmodified_canonical_stop_iteration(&regs[src as usize])
+        {
+            self.reraise_is_bare = false;
+            self.cold.reraised_with_traceback = None;
+            return Err(PyError::named("StopIteration", String::new()));
+        }
+        Ok(None)
     }
 
     fn exec_raise_value(
@@ -823,6 +945,39 @@ impl Interpreter {
                     escape => escape,
                 };
             }
+            if self.cold.inlined_comp_escaped_span.is_none() {
+                // Hook-free local catch: defer `line_at`, `col_at`, and TLS
+                // `CURRENT_VM_COL_SPAN` into the parked placeholder until
+                // `e.__traceback__` is actually materialized (#4150).
+                return match self.handle_vm_error(
+                    err,
+                    st.exc_handlers,
+                    st.exc_ctx_frame_base,
+                    st.exc_saved_active_frame_base,
+                    &code.exc_table,
+                    raise_pc,
+                    crate::interpreter::introspection::CatchLocation::LazyPc {
+                        code,
+                        pc: raise_pc as u32,
+                    },
+                ) {
+                    Ok(h) => {
+                        self.vm_resume_frame_base_env(frame_base_env);
+                        UnwindOutcome::Resume(h)
+                    }
+                    Err(escaped) => {
+                        let col_span = code.col_at(raise_pc);
+                        let raise_line = code.line_at(raise_pc);
+                        match self.vm_unwind_error_at(escaped, st, raise_line, col_span) {
+                            UnwindOutcome::Resume(h) => {
+                                self.vm_resume_frame_base_env(frame_base_env);
+                                UnwindOutcome::Resume(h)
+                            }
+                            escape => escape,
+                        }
+                    }
+                };
+            }
         }
         let insn_col_span = code.col_at(raise_pc);
         let col_span = match self.cold.inlined_comp_escaped_span.take() {
@@ -857,7 +1012,7 @@ impl Interpreter {
             st.exc_saved_active_frame_base,
             &code.exc_table,
             raise_pc,
-            raise_line,
+            crate::interpreter::introspection::CatchLocation::Resolved { lineno: raise_line },
         ) {
             Ok(h) => {
                 self.vm_resume_frame_base_env(frame_base_env);
@@ -950,7 +1105,9 @@ impl Interpreter {
             exc_saved_active_frame_base,
             &code.exc_table,
             inject_pc,
-            inject_line,
+            crate::interpreter::introspection::CatchLocation::Resolved {
+                lineno: inject_line,
+            },
         ) {
             Ok(h) => UnwindOutcome::Resume(h),
             Err(escaped) => {

@@ -971,20 +971,6 @@ impl Interpreter {
                 if let Some(key) = saved.memo_key.as_deref() {
                     self.cancel_memoized_call(key);
                 }
-                // PEP 657 stage 2 (#2443): the *caller* of the frame recorded
-                // below raised at its call instruction, whose anchor is
-                // `col_at(saved_pc - 1)` in the caller's code object
-                // (`saved_code_ptr`).  Resolve both its caret span and source
-                // line lazily here (#3157).  SAFETY: `saved_code_ptr` points at
-                // the caller's `FnCode`, kept alive by the caller's
-                // `VmFrameView` / `GenDriveFrame` (or the still-live bottom
-                // frame) until this frame is restored.
-                let (caller_call_line, caller_call_col) = {
-                    let caller_code: &crate::bytecode::FnCode = unsafe { &*saved.saved_code_ptr };
-                    let call_pc = saved.saved_pc.wrapping_sub(1);
-                    (caller_code.line_at(call_pc), caller_code.col_at(call_pc))
-                };
-                let tb_lineno = if line == 0 { None } else { Some(line) };
                 // `*st.code_ptr` is already the popped callee's live `FnCode`,
                 // owned by its `UserFunction` inside the top `VmFrameView`
                 // until `view` is dropped below (#3828).
@@ -1010,9 +996,11 @@ impl Interpreter {
                     // `func.env` without borrowing it a second time (#3828).
                     (None, None, true)
                 } else {
+                    let tb_lineno = if line == 0 { None } else { Some(line) };
                     let (locals, frame) = self.capture_unwinding_traceback_frame(tb_lineno);
                     (locals, frame, false)
                 };
+                let tb_lineno = if line == 0 { None } else { Some(line) };
                 let view = self.detach_vm_frame_view();
                 // A loop-bearing callee ran on its own iterator slots (#3377):
                 // drop them and hand the caller's back, so the live slots
@@ -1073,24 +1061,16 @@ impl Interpreter {
                     });
                 }
                 drop(view);
-                if callee_is_inlined_comp {
-                    innermost_col = innermost_col.or(caller_call_col);
-                    if line == 0 {
-                        line = caller_call_line;
-                    }
-                } else {
-                    innermost_col = caller_call_col;
-                    line = caller_call_line;
-                }
                 // A call made from inside a `try:` (#3571): the restored
-                // caller's handler catches the error at its call instruction,
-                // with that instruction's caret published first (a catching
-                // handler snapshots it, as on the gen-drive path below).
+                // caller's handler catches the error at its call instruction.
+                // When `!callee_is_inlined_comp`, pass `LazyPc` so a catching
+                // caller skips eager `line_at`, `col_at`, and TLS col-span
+                // writes (#4150); resolve them only if the error keeps
+                // unwinding.
                 // SAFETY: `code_ptr` was just restored to the caller's live
                 // `FnCode`.
                 let caller_code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
-                if vm_exc_table_covers(caller_code, call_pc) {
-                    pyrust_core::set_current_vm_col_span(innermost_col);
+                if !callee_is_inlined_comp && vm_exc_table_covers(caller_code, call_pc) {
                     match self.handle_vm_error(
                         err,
                         st.exc_handlers,
@@ -1098,10 +1078,46 @@ impl Interpreter {
                         st.exc_saved_active_frame_base,
                         &caller_code.exc_table,
                         call_pc,
-                        line,
+                        crate::interpreter::introspection::CatchLocation::LazyPc {
+                            code: caller_code,
+                            pc: call_pc as u32,
+                        },
                     ) {
                         Ok(h) => return UnwindOutcome::Resume(h),
-                        Err(e2) => err = e2,
+                        Err(e2) => {
+                            err = e2;
+                            line = caller_code.line_at(call_pc);
+                            innermost_col = caller_code.col_at(call_pc);
+                        }
+                    }
+                } else {
+                    let caller_call_line = caller_code.line_at(call_pc);
+                    let caller_call_col = caller_code.col_at(call_pc);
+                    if callee_is_inlined_comp {
+                        innermost_col = innermost_col.or(caller_call_col);
+                        if line == 0 {
+                            line = caller_call_line;
+                        }
+                    } else {
+                        innermost_col = caller_call_col;
+                        line = caller_call_line;
+                    }
+                    if vm_exc_table_covers(caller_code, call_pc) {
+                        pyrust_core::set_current_vm_col_span(innermost_col);
+                        match self.handle_vm_error(
+                            err,
+                            st.exc_handlers,
+                            st.exc_ctx_frame_base,
+                            st.exc_saved_active_frame_base,
+                            &caller_code.exc_table,
+                            call_pc,
+                            crate::interpreter::introspection::CatchLocation::Resolved {
+                                lineno: line,
+                            },
+                        ) {
+                            Ok(h) => return UnwindOutcome::Resume(h),
+                            Err(e2) => err = e2,
+                        }
                     }
                 }
             }
@@ -1186,7 +1202,7 @@ impl Interpreter {
                 st.exc_saved_active_frame_base,
                 &ccode.exc_table,
                 foriter_pc,
-                line,
+                crate::interpreter::introspection::CatchLocation::Resolved { lineno: line },
             ) {
                 Ok(h) => {
                     return UnwindOutcome::Resume(h);
@@ -1222,10 +1238,10 @@ impl Interpreter {
         // dynamic stack.
         exc_table: &[u32],
         raise_pc: usize,
-        // The register-resident current source line of the catching frame.
-        // Used to populate the outermost traceback node's `tb_lineno` /
-        // `tb_frame.f_lineno` when an exception is caught here (#2170).
-        catch_lineno: u32,
+        // Catch-site source location (eagerly resolved or lazy raise PC) used
+        // to populate the outermost traceback node's `tb_lineno` / caret span
+        // when materialized (#2170, #4150).
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
     ) -> std::result::Result<usize, PyError> {
         // The note a `raise` in this frame left for this very catch (#3827).
         // Consumed whether or not a handler here catches the error.
@@ -1253,7 +1269,7 @@ impl Interpreter {
         // traceback built here takes them rather than cloning them (#3590).
         self.cold.catch_takes_captured_frames = true;
         self.cold.catch_parked_frames = false;
-        self.record_caught_exception_traceback(&exc_val, catch_lineno, is_bare_reraise);
+        self.record_caught_exception_traceback_loc(&exc_val, catch_loc, is_bare_reraise);
         let parked_catch_frames = std::mem::take(&mut self.cold.catch_parked_frames);
         // Issue #2583: now that this exception is caught and its `__traceback__`
         // snapshot has been cloned out of the captured-frame thread-local, clear
@@ -1272,6 +1288,69 @@ impl Interpreter {
         if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
             pyrust_core::reset_captured_error_frames();
         }
+        // The handler region is covered by the handlers enclosing this `try`:
+        // the table entry at the handler's own pc, or what remains on the
+        // dynamic stack once `h` was popped.
+        let covering_handler = if exc_table.is_empty() {
+            exc_handlers
+                .last()
+                .map_or(crate::bytecode::EXC_NO_HANDLER, |&outer| outer as u32)
+        } else {
+            exc_table
+                .get(h)
+                .copied()
+                .unwrap_or(crate::bytecode::EXC_NO_HANDLER)
+        };
+        self.install_caught_exception_state(
+            exc_val,
+            h,
+            covering_handler,
+            exc_ctx_frame_base,
+            exc_saved_active_frame_base,
+            parked_catch_frames,
+        );
+        Ok(h)
+    }
+
+    /// Install an already-prepared in-frame caught exception on the handler
+    /// stacks for an exception-table catch at `h` (#4150), sharing the exact
+    /// region-pop and active-exception bookkeeping with [`Self::handle_vm_error`].
+    #[inline]
+    fn handle_vm_raised_inframe(
+        &mut self,
+        exc_val: Value,
+        h: usize,
+        exc_table: &[u32],
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+    ) {
+        let parked_catch_frames = std::mem::take(&mut self.cold.catch_parked_frames);
+        let covering_handler = exc_table
+            .get(h)
+            .copied()
+            .unwrap_or(crate::bytecode::EXC_NO_HANDLER);
+        self.install_caught_exception_state(
+            exc_val,
+            h,
+            covering_handler,
+            exc_ctx_frame_base,
+            exc_saved_active_frame_base,
+            parked_catch_frames,
+        );
+    }
+
+    /// Pop any escaped `except`/`finally` regions covered by `h` (#3713) and
+    /// push `exc_val` as the active handled exception for handler `h`.
+    #[inline]
+    fn install_caught_exception_state(
+        &mut self,
+        exc_val: Value,
+        h: usize,
+        covering_handler: u32,
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+        parked_catch_frames: bool,
+    ) {
         // Leave every `except` / `finally` region of this frame the exception
         // escaped from (#3713).  Such a region's state names `h` as its
         // covering handler: states are nested like the regions, and the
@@ -1290,19 +1369,6 @@ impl Interpreter {
         {
             self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base);
         }
-        // The handler region is covered by the handlers enclosing this `try`:
-        // the table entry at the handler's own pc, or what remains on the
-        // dynamic stack once `h` was popped.
-        let covering_handler = if exc_table.is_empty() {
-            exc_handlers
-                .last()
-                .map_or(crate::bytecode::EXC_NO_HANDLER, |&outer| outer as u32)
-        } else {
-            exc_table
-                .get(h)
-                .copied()
-                .unwrap_or(crate::bytecode::EXC_NO_HANDLER)
-        };
         // EndExcept / RaiseReRaise restore what was active before this
         // handler caught the exception: the enclosing handler's exception, or
         // the frame's entry state.
@@ -1313,7 +1379,6 @@ impl Interpreter {
             covering_handler,
             parked_catch_frames,
         });
-        Ok(h)
     }
 }
 
