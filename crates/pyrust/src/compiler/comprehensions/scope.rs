@@ -370,7 +370,7 @@ impl Compiler {
             inner_code.own_cell_slots(),
         );
         let proto_qualname = cfg.qualname.unwrap_or(cfg.display_name);
-        let static_params = FnProto::compute_static_params(&param_spec);
+        let (static_params, default_count) = FnProto::compute_static_params(&param_spec);
         let memo_positional_parameter_count =
             FnProto::compute_memo_positional_parameter_count(&param_spec);
         let code = Rc::new(inner_code);
@@ -387,6 +387,7 @@ impl Compiler {
             cold_meta,
             param_spec,
             static_params,
+            default_count,
             code,
             param_binds,
             memo_positional_parameter_count,
@@ -395,6 +396,7 @@ impl Compiler {
             // Lambdas / comprehensions are never pure (fresh-closure identity).
             is_memo_pure: false,
             annotation_keys: SmallVec::new(),
+            annotation_key_values: std::cell::OnceCell::new(),
             docstring: None,
             docstring_value: std::cell::OnceCell::new(),
             class_kwarg_names: SmallVec::new(),

@@ -69,11 +69,15 @@ pub struct FnProto {
     /// Shared param metadata — used by `MakeFunction` when defaults are present
     /// and by `dis` / optimizer passes.
     pub param_spec: Rc<FnParamSpec>,
-    /// Compile-time precomputed parameter slice when the function has NO
-    /// default values (`!param_spec.has_default.iter().any(|&d| d)`), #4134.
-    /// `MakeFunction` clones this single `Rc` instead of allocating and
-    /// building `UserFunctionParam` entries on every closure instantiation.
-    pub static_params: Option<UserFunctionParams>,
+    /// Compile-time precomputed parameter metadata shared by every closure
+    /// created from this prototype (#4134, #4149). When `default_count == 0`,
+    /// `MakeFunction` clones this directly; when `default_count > 0`,
+    /// `MakeFunction` shares `static_params.meta` and attaches only the compact
+    /// per-closure default values (`UserFunctionDefaults`).
+    pub static_params: UserFunctionParams,
+    /// Number of parameters with compile-time default expressions (`0` when
+    /// default-free), matching the register window `defs_base..+default_count`.
+    pub default_count: u16,
     pub code: Rc<FnCode>,
     /// Precomputed bind target for each parameter (parallel to
     /// `param_spec.names`), resolved once at compile time so the call path binds
@@ -105,6 +109,10 @@ pub struct FnProto {
     /// `SmallVec<[_; 4]>` avoids heap allocation for the common case of
     /// functions with four or fewer annotated parameters.
     pub annotation_keys: SmallVec<[Symbol; 4]>,
+    /// Pre-allocated annotation key `Value`s parallel to `annotation_keys`
+    /// (including `"return"` when annotated), materialized once per `FnProto`
+    /// on first `MakeFunction` (#4149).
+    pub annotation_key_values: std::cell::OnceCell<Rc<[pyrust_core::Value]>>,
     /// Docstring extracted from the first statement of the body if it is a
     /// bare string literal (`Stmt::Expr(Expr::Str(...))`), matching CPython's
     /// `co_consts[0]` / `__doc__` extraction.  `None` when no docstring
@@ -137,23 +145,44 @@ impl std::ops::Deref for FnProto {
 }
 
 impl FnProto {
-    /// Precompute an immutable `UserFunctionParams` slice when none of the
-    /// prototype's parameters carry default expressions (#4134).
-    pub fn compute_static_params(param_spec: &FnParamSpec) -> Option<UserFunctionParams> {
-        if param_spec.has_default.iter().any(|&has_def| has_def) {
-            return None;
-        }
-        let params: UserFunctionParams = (0..param_spec.names.len())
-            .map(|i| UserFunctionParam {
-                name: param_spec.names[i],
-                default: None,
-                is_args: param_spec.is_args[i],
-                is_kwargs: param_spec.is_kwargs[i],
-                is_keyword_only: param_spec.is_keyword_only[i],
-                is_positional_only: param_spec.is_positional_only[i],
+    /// Precompute the immutable [`UserFunctionParams`] metadata slice (and
+    /// default count) for every prototype (#4134, #4149).
+    pub fn compute_static_params(param_spec: &FnParamSpec) -> (UserFunctionParams, u16) {
+        let mut next_default: u16 = 0;
+        let meta: Rc<[UserFunctionParam]> = (0..param_spec.names.len())
+            .map(|i| {
+                let default_slot = if param_spec.has_default[i] {
+                    let slot = next_default;
+                    next_default = next_default
+                        .checked_add(1)
+                        .expect("function parameter default count exceeds u16::MAX");
+                    slot
+                } else {
+                    UserFunctionParam::NO_DEFAULT
+                };
+                UserFunctionParam {
+                    name: param_spec.names[i],
+                    is_args: param_spec.is_args[i],
+                    is_kwargs: param_spec.is_kwargs[i],
+                    is_keyword_only: param_spec.is_keyword_only[i],
+                    is_positional_only: param_spec.is_positional_only[i],
+                    default_slot,
+                }
             })
             .collect();
-        Some(params)
+        (UserFunctionParams::from_meta(meta), next_default)
+    }
+
+    /// Return the shared pre-allocated annotation key `Value` slice for
+    /// `MakeFunction` (#4149), building it once per prototype.
+    #[inline]
+    pub fn annotation_key_values(&self) -> Rc<[pyrust_core::Value]> {
+        Rc::clone(self.annotation_key_values.get_or_init(|| {
+            self.annotation_keys
+                .iter()
+                .map(|sym| pyrust_core::Value::string(sym.as_str()))
+                .collect()
+        }))
     }
 
     /// Precompute `UserFunction::memo_positional_parameter_count` from static
@@ -170,13 +199,13 @@ impl FnProto {
     }
 
     /// Precompute `UserFunction::trampoline_arity` from static parameter flags
-    /// and compiled `FnCode` metadata (#3159, #4134, #4144).
+    /// and compiled `FnCode` metadata (#3159, #4134, #4144, #4149).
     ///
     /// - Plain positional-only / positional-or-keyword callees (no `*args`,
-    ///   `**kwargs`, or keyword-only parameters) encode `n` (`< 0x8000`).
-    /// - Positional `*args`-only callees (plain positional prefix `0..nfixed`
-    ///   followed by `*args` as the last parameter) encode
-    ///   `UserFunction::TRAMPOLINE_VARARGS_FLAG | nfixed`.
+    ///   `**kwargs`, or keyword-only parameters) encode `n` (`< TRAMPOLINE_PLAIN_LIMIT`).
+    /// - Variadic callees with plain positional prefix `0..nfixed` followed by
+    ///   `*args`, `**kwargs`, or `*args, **kwargs` (no keyword-only parameters)
+    ///   encode `(TRAMPOLINE_VARARGS_FLAG if *args) | (TRAMPOLINE_VARKW_FLAG if **kwargs) | nfixed`.
     /// - All other callees encode `UserFunction::TRAMPOLINE_INELIGIBLE`.
     pub fn compute_trampoline_arity(param_spec: &FnParamSpec, code: &FnCode) -> u16 {
         let n = param_spec.names.len();
@@ -192,30 +221,26 @@ impl FnProto {
         {
             return UserFunction::TRAMPOLINE_INELIGIBLE;
         }
-        let has_non_plain_param = (0..n).any(|i| {
+        let mut rem = n;
+        let mut flags = 0u16;
+        if rem >= 1 && param_spec.is_kwargs[rem - 1] {
+            flags |= UserFunction::TRAMPOLINE_VARKW_FLAG;
+            rem -= 1;
+        }
+        if rem >= 1 && param_spec.is_args[rem - 1] {
+            flags |= UserFunction::TRAMPOLINE_VARARGS_FLAG;
+            rem -= 1;
+        }
+        let all_plain_prefix = !(0..rem).any(|i| {
             param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
         });
-        if !has_non_plain_param {
-            u16::try_from(n)
-                .ok()
-                .filter(|&arity| arity < UserFunction::TRAMPOLINE_VARARGS_FLAG)
-                .unwrap_or(UserFunction::TRAMPOLINE_INELIGIBLE)
-        } else if n >= 1
-            && param_spec.is_args[n - 1]
-            && !(0..n - 1).any(|i| {
-                param_spec.is_args[i] || param_spec.is_kwargs[i] || param_spec.is_keyword_only[i]
-            })
-        {
-            let nfixed = n - 1;
-            u16::try_from(nfixed)
-                .ok()
-                .filter(|&arity| arity < UserFunction::TRAMPOLINE_ARITY_MASK)
-                .map_or(UserFunction::TRAMPOLINE_INELIGIBLE, |arity| {
-                    UserFunction::TRAMPOLINE_VARARGS_FLAG | arity
-                })
-        } else {
-            UserFunction::TRAMPOLINE_INELIGIBLE
+        if !all_plain_prefix {
+            return UserFunction::TRAMPOLINE_INELIGIBLE;
         }
+        u16::try_from(rem)
+            .ok()
+            .filter(|&arity| arity < UserFunction::TRAMPOLINE_PLAIN_LIMIT)
+            .map_or(UserFunction::TRAMPOLINE_INELIGIBLE, |arity| flags | arity)
     }
 
     /// Recompute `trampoline_arity` after `self.code` is replaced by the

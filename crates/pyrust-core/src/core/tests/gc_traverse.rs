@@ -150,15 +150,17 @@ fn make_test_function(
     default_val: Option<Value>,
 ) -> Rc<UserFunction> {
     let mut params = Vec::new();
+    let mut defaults = crate::UserFunctionDefaults::Empty;
     if let Some(def) = default_val {
         params.push(UserFunctionParam {
             name: crate::Symbol::intern("a"),
-            default: Some(def),
             is_args: false,
             is_kwargs: false,
             is_keyword_only: false,
             is_positional_only: false,
+            default_slot: 0,
         });
+        defaults = crate::UserFunctionDefaults::Inline1(def);
     }
     Rc::new(UserFunction {
         id: next_fn_id(),
@@ -168,9 +170,9 @@ fn make_test_function(
         module: RefCell::new(Value::unset()),
         doc: RefCell::new(Value::none()),
         attrs: RefCell::new(None),
-        annotations: RefCell::new(Value::unset()),
+        annotations: RefCell::new(crate::UserFunctionAnnotations::Empty),
         defaults_override: RefCell::new(None),
-        params: UserFunctionParams::from_vec(params),
+        params: UserFunctionParams::with_meta_and_defaults(Rc::from(params), defaults),
         param_binds: Rc::new(Vec::new()),
         memo_positional_parameter_count: 0,
         trampoline_arity: Cell::new(UserFunction::TRAMPOLINE_INELIGIBLE),
@@ -326,7 +328,7 @@ fn gc_traverse_exactness_over_random_graphs() {
         {
             let attrs_dict = Value::dict(PyDict::default());
             *func_rc.attrs.borrow_mut() = Some(Rc::new(RefCell::new(attrs_dict)));
-            *func_rc.annotations.borrow_mut() = Value::dict(PyDict::default());
+            func_rc.set_annotations(Value::dict(PyDict::default()));
             func_rc.set_defaults_override(t1.clone());
             func_rc.set_kwdefaults_override(dict_val.clone());
             func_rc.set_type_params(t2.clone());
@@ -505,7 +507,7 @@ fn gc_traverse_exactness_over_random_graphs() {
             *cls.construction_cache.borrow_mut() = None;
         }
         *func_rc.attrs.borrow_mut() = None;
-        *func_rc.annotations.borrow_mut() = Value::unset();
+        func_rc.reset_annotations();
         *func_rc.defaults_override.borrow_mut() = None;
         *func_rc.name_overrides.borrow_mut() = None;
         root_env.borrow_mut().namespace_values_mut().clear();

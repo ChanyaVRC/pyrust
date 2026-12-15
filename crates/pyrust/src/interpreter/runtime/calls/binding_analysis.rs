@@ -215,7 +215,7 @@ impl Interpreter {
         for (pi, b) in bound.iter().enumerate() {
             if !*b {
                 // Missing required argument → general binder's TypeError.
-                params[pi].default.as_ref()?;
+                function.params.default_at(pi)?;
                 omitted.push(pi as u32);
             }
         }

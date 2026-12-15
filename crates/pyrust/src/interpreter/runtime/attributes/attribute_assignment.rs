@@ -741,10 +741,10 @@ impl Interpreter {
                 // access.  We store the empty dict directly so that identity
                 // semantics (`f.__annotations__ is f.__annotations__`) still hold.
                 if matches!(value.kind(), ValueKind::Dict(_)) {
-                    *func.annotations.borrow_mut() = value;
+                    func.set_annotations(value);
                     Ok(())
                 } else if value.is_none() {
-                    *func.annotations.borrow_mut() = Value::dict(PyDict::default());
+                    func.reset_annotations();
                     Ok(())
                 } else {
                     Err(pyrust_core::type_err!(

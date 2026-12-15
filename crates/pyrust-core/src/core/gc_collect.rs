@@ -927,7 +927,7 @@ mod tests {
             module: RefCell::new(Value::unset()),
             doc: RefCell::new(Value::unset()),
             attrs: RefCell::new(None),
-            annotations: RefCell::new(Value::unset()),
+            annotations: RefCell::new(crate::UserFunctionAnnotations::Empty),
             defaults_override: RefCell::new(None),
             params: crate::UserFunctionParams::empty(),
             param_binds: Rc::new(Vec::new()),

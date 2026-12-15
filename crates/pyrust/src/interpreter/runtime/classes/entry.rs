@@ -1,63 +1,50 @@
-/// Cold helper: materialize `UserFunctionParams` for prototypes that have at
-/// least one default-value expression. Pre-validating default registers lets
-/// `(0..n).map(...).collect::<Rc<[UserFunctionParam]>>()` hit stdlib's
-/// `TrustedLen` specialization for a single `RcBox` allocation with zero
-/// intermediate `Vec` malloc/free (#4134).
+/// Cold helper: attach evaluated per-closure default values onto the
+/// prototype's shared immutable `meta` slice without heap-allocating a fresh
+/// `Rc<[UserFunctionParam]>` (#4149).
 #[inline(never)]
 fn build_params_with_defaults(
-    param_spec: &crate::bytecode::FnParamSpec,
+    meta: &Rc<[UserFunctionParam]>,
+    default_count: usize,
     regs: &RegSlice,
     defs_base: crate::bytecode::Reg,
     num_locals: crate::bytecode::Reg,
 ) -> Result<pyrust_core::UserFunctionParams> {
-    let mut defs_count = 0u32;
-    for &has_def in &param_spec.has_default {
-        if has_def {
-            let reg = defs_base + defs_count;
-            if regs[reg as usize].is_unset() {
-                vm_read(regs, reg, num_locals)?;
-            }
-            defs_count += 1;
+    let base = defs_base as usize;
+    let slice = &(**regs)[base..base + default_count];
+    if slice.iter().any(Value::is_unset) {
+        for i in 0..default_count {
+            vm_read(regs, defs_base + i as u32, num_locals)?;
         }
     }
-    let mut def_slot = 0u32;
-    let params: Rc<[UserFunctionParam]> = (0..param_spec.names.len())
-        .map(|i| {
-            let default = if param_spec.has_default[i] {
-                let v = regs[(defs_base + def_slot) as usize].clone();
-                def_slot += 1;
-                Some(v)
-            } else {
-                None
-            };
-            UserFunctionParam {
-                name: param_spec.names[i],
-                default,
-                is_args: param_spec.is_args[i],
-                is_kwargs: param_spec.is_kwargs[i],
-                is_keyword_only: param_spec.is_keyword_only[i],
-                is_positional_only: param_spec.is_positional_only[i],
-            }
-        })
-        .collect();
-    Ok(pyrust_core::UserFunctionParams(params))
+    let defaults = pyrust_core::UserFunctionDefaults::from_slice(slice);
+    Ok(pyrust_core::UserFunctionParams::with_meta_and_defaults(
+        Rc::clone(meta),
+        defaults,
+    ))
 }
 
-/// Cold helper: materialize the `f.__annotations__` dict only when the
-/// function prototype actually carries annotations (#4134).
+/// Cold helper: capture evaluated annotation register values lazily into
+/// [`pyrust_core::UserFunctionAnnotations::Pending`] without building or
+/// hashing a `PyDict` at `MakeFunction` time (#4149).
 #[inline(never)]
-fn build_annotations_dict(
-    annotation_keys: &[pyrust_core::Symbol],
+fn build_pending_annotations(
+    proto: &crate::bytecode::FnProto,
     regs: &RegSlice,
     annots_base: crate::bytecode::Reg,
     num_locals: crate::bytecode::Reg,
-) -> Result<Value> {
-    let mut annotations_map: PyDict = PyDict::default();
-    for (i, key) in annotation_keys.iter().enumerate() {
-        let val = vm_read(regs, annots_base + i as u32, num_locals)?;
-        annotations_map.insert(PyKey::str_from(key.as_str()), val);
+) -> Result<pyrust_core::UserFunctionAnnotations> {
+    let count = proto.annotation_keys.len();
+    let base = annots_base as usize;
+    let slice = &(**regs)[base..base + count];
+    if slice.iter().any(Value::is_unset) {
+        for i in 0..count {
+            vm_read(regs, annots_base + i as u32, num_locals)?;
+        }
     }
-    Ok(Value::dict(annotations_map))
+    Ok(pyrust_core::UserFunctionAnnotations::pending_from_slice(
+        proto.annotation_key_values(),
+        slice,
+    ))
 }
 
 // Function/class statement materialization and metaclass orchestration.
@@ -109,18 +96,24 @@ impl Interpreter {
             }
         }
 
-        let params = if let Some(static_params) = &proto.static_params {
-            static_params.clone()
+        let params = if proto.default_count == 0 {
+            proto.static_params.clone()
         } else {
-            build_params_with_defaults(&proto.param_spec, regs, defs_base, num_locals)?
+            build_params_with_defaults(
+                &proto.static_params.meta,
+                proto.default_count as usize,
+                regs,
+                defs_base,
+                num_locals,
+            )?
         };
-        // #2256 / #4134: don't eagerly allocate an empty dict for the (common)
-        // unannotated function — store the `unset()` sentinel and let
-        // `__annotations__` materialise lazily on first access.
+        // #2256 / #4134 / #4149: keep unannotated functions `Empty` and capture
+        // annotated functions into lazy `Pending` storage — deferring `PyDict`
+        // allocation and key hashing until first `f.__annotations__` access.
         let annotations = if proto.annotation_keys.is_empty() {
-            Value::unset()
+            pyrust_core::UserFunctionAnnotations::Empty
         } else {
-            build_annotations_dict(&proto.annotation_keys, regs, annots_base, num_locals)?
+            build_pending_annotations(proto, regs, annots_base, num_locals)?
         };
         // #4039: CPython's `PyFunction_New` stores `globals["__name__"]`
         // verbatim, or NULL (read back as `None`) when the key is absent, as

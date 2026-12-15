@@ -795,7 +795,7 @@ fn make_user_function() -> Rc<UserFunction> {
         module: RefCell::new(Value::unset()),
         doc: RefCell::new(Value::none()),
         attrs: RefCell::new(None),
-        annotations: RefCell::new(Value::unset()),
+        annotations: RefCell::new(crate::UserFunctionAnnotations::Empty),
         defaults_override: RefCell::new(None),
         params: UserFunctionParams::empty(),
         param_binds: Rc::new(Vec::new()),
@@ -1496,4 +1496,87 @@ fn user_function_cold_meta_shares_and_cows_without_sibling_leak() {
         "UserFunction unexpectedly grew to {} bytes",
         std::mem::size_of::<UserFunction>()
     );
+}
+
+#[test]
+fn user_function_lazy_annotations_and_compact_defaults_lifecycle() {
+    use crate::{UserFunctionAnnotations, UserFunctionDefaults};
+
+    let keys: Rc<[Value]> = Rc::from([
+        Value::string("a"),
+        Value::string("b"),
+        Value::string("return"),
+    ]);
+    let sentinel = Value::list(Vec::new());
+    let f = make_user_function();
+    *f.annotations.borrow_mut() = UserFunctionAnnotations::pending_from_slice(
+        Rc::clone(&keys),
+        &[Value::int(1), sentinel.clone(), Value::int(3)],
+    );
+    assert!(matches!(
+        *f.annotations.borrow(),
+        UserFunctionAnnotations::Pending(_)
+    ));
+    // GC edge traversal visits pending values directly without materializing a dict.
+    let mut visited_vals = 0usize;
+    struct CountingSink<'a>(&'a mut usize);
+    impl crate::GcEdgeSink for CountingSink<'_> {
+        fn visit_value(&mut self, _v: &Value) {
+            *self.0 += 1;
+        }
+        fn visit_key(&mut self, _k: &PyKey) {}
+        fn visit_dict(&mut self, _rc: &Rc<RefCell<PyDict>>) {}
+        fn visit_set(&mut self, _rc: &Rc<crate::SetInner>) {}
+        fn visit_instance(&mut self, _rc: &Rc<RefCell<PyInstance>>) {}
+        fn visit_class(&mut self, _rc: &Rc<RefCell<PyClass>>) {}
+        fn visit_function(&mut self, _rc: &Rc<UserFunction>) {}
+        fn visit_generator(&mut self, _rc: &Rc<crate::GeneratorCell>) {}
+        fn visit_module(&mut self, _rc: &Rc<RefCell<crate::PyModule>>) {}
+        fn visit_env(&mut self, _rc: &crate::EnvRef) {}
+        fn visit_cell(&mut self, _cell: &crate::CellSlot) {}
+        fn visit_value_box(&mut self, _rc: &Rc<RefCell<Value>>) {}
+        fn visit_once_value_box(&mut self, _rc: &Rc<std::cell::OnceCell<Value>>) {}
+        fn visit_frozenset_key(&mut self, _rc: &Rc<crate::FrozenSetKey>) {}
+        fn visit_builtin_state(
+            &mut self,
+            _ops: &'static dyn crate::BuiltinTypeOps,
+            _rc: &crate::BuiltinState,
+        ) {
+        }
+    }
+    let fn_val = Value::user_function(Rc::clone(&f));
+    let mut sink = CountingSink(&mut visited_vals);
+    let mut visitor = crate::GcVisitor::new(&mut sink);
+    let _ = crate::gc_traverse_value_referents(&fn_val, &mut visitor);
+    assert!(visited_vals >= 3);
+    assert!(matches!(
+        *f.annotations.borrow(),
+        UserFunctionAnnotations::Pending(_)
+    ));
+
+    // Materialize lazily on demand (e.g. gc.get_referents or f.__annotations__).
+    f.materialize_annotations_if_pending();
+    assert!(matches!(
+        *f.annotations.borrow(),
+        UserFunctionAnnotations::Materialized(_)
+    ));
+    let dict = f.annotations_value();
+    assert!(dict.is_identical_to(&f.annotations_value()));
+
+    // Unannotated function stays Empty across materialize_annotations_if_pending.
+    let empty_f = make_user_function();
+    empty_f.materialize_annotations_if_pending();
+    assert!(matches!(
+        *empty_f.annotations.borrow(),
+        UserFunctionAnnotations::Empty
+    ));
+
+    // Compact defaults: 0, 1, 2 inline; 3, 4 pooled; 5+ spilled.
+    for n in 0..=6 {
+        let vals: Vec<Value> = (0..n).map(|i| Value::int(i as i64)).collect();
+        let defs = UserFunctionDefaults::from_slice(&vals);
+        assert_eq!(defs.as_slice().len(), n);
+        let cloned = defs.clone();
+        assert_eq!(cloned.as_slice().len(), n);
+    }
 }

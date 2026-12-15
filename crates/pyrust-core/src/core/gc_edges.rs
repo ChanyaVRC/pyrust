@@ -352,11 +352,19 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                 Err(_) => outcome = GcTraverse::Opaque,
             }
             match f.annotations.try_borrow() {
-                Ok(val) => {
-                    if !val.is_unset() {
-                        visitor.value(&val);
+                Ok(ann) => match &*ann {
+                    UserFunctionAnnotations::Empty => {}
+                    UserFunctionAnnotations::Pending(boxed) => {
+                        for val in &boxed.vals {
+                            visitor.value(val);
+                        }
                     }
-                }
+                    UserFunctionAnnotations::Materialized(val) => {
+                        if !val.is_unset() {
+                            visitor.value(val);
+                        }
+                    }
+                },
                 Err(_) => outcome = GcTraverse::Opaque,
             }
             match f.defaults_override.try_borrow() {
@@ -372,10 +380,8 @@ pub(crate) unsafe fn for_each_edge(node: GcNodeRef, visitor: &mut GcVisitor<'_>)
                 }
                 Err(_) => outcome = GcTraverse::Opaque,
             }
-            for param in &f.params {
-                if let Some(def) = &param.default {
-                    visitor.value(def);
-                }
+            for def in f.params.defaults.as_slice() {
+                visitor.value(def);
             }
             visitor.env(&f.env);
             for cell in &f.closure_cells {
@@ -974,7 +980,7 @@ pub(crate) unsafe fn clear_node(node: GcNodeRef) {
                 .annotations
                 .try_borrow_mut()
                 .ok()
-                .map(|mut val| std::mem::replace(&mut *val, Value::unset()));
+                .map(|mut ann| std::mem::replace(&mut *ann, UserFunctionAnnotations::Empty));
             let dropped_defaults = f
                 .defaults_override
                 .try_borrow_mut()

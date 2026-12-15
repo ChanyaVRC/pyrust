@@ -264,18 +264,7 @@ fn function_from_layout(
     precompiled_code: Option<Rc<dyn std::any::Any>>,
 ) -> UserFunction {
     let function = layout;
-    let params = if function.params.iter().all(|param| param.default.is_none()) {
-        function.params.clone()
-    } else {
-        function
-            .params
-            .iter()
-            .map(|param| pyrust_core::UserFunctionParam {
-                default: None,
-                ..param.clone()
-            })
-            .collect()
-    };
+    let params = function.params.without_defaults();
     UserFunction {
         id: crate::value::next_fn_id(),
         kind: UserFunctionKind::Regular,
@@ -284,7 +273,7 @@ fn function_from_layout(
         module: RefCell::new(Value::unset()),
         doc: RefCell::new(function.doc.borrow().clone()),
         attrs: RefCell::new(None),
-        annotations: RefCell::new(Value::unset()),
+        annotations: RefCell::new(pyrust_core::UserFunctionAnnotations::Empty),
         defaults_override: RefCell::new(None),
         params,
         param_binds: Rc::clone(&function.param_binds),
@@ -952,7 +941,7 @@ impl Interpreter {
                 module: RefCell::new(Value::unset()),
                 doc: RefCell::new(Value::none()),
                 attrs: RefCell::new(None),
-                annotations: RefCell::new(Value::unset()),
+                annotations: RefCell::new(pyrust_core::UserFunctionAnnotations::Empty),
                 defaults_override: RefCell::new(None),
                 params: pyrust_core::UserFunctionParams::empty(),
                 param_binds: Rc::new(Vec::new()),
@@ -1121,7 +1110,7 @@ impl Interpreter {
                 module: RefCell::new(Value::unset()),
                 doc: RefCell::new(Value::none()),
                 attrs: RefCell::new(None),
-                annotations: RefCell::new(Value::unset()),
+                annotations: RefCell::new(pyrust_core::UserFunctionAnnotations::Empty),
                 defaults_override: RefCell::new(None),
                 params: pyrust_core::UserFunctionParams::empty(),
                 param_binds: Rc::new(Vec::new()),

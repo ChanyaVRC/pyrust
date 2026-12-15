@@ -248,7 +248,7 @@ impl Compiler {
         } else {
             crate::bytecode::compute_self_bind(name, &inner_index_rc, inner_code.own_cell_slots())
         };
-        let static_params = FnProto::compute_static_params(&param_spec);
+        let (static_params, default_count) = FnProto::compute_static_params(&param_spec);
         let memo_positional_parameter_count =
             FnProto::compute_memo_positional_parameter_count(&param_spec);
         let code = Rc::new(inner_code);
@@ -265,6 +265,7 @@ impl Compiler {
             cold_meta,
             param_spec,
             static_params,
+            default_count,
             code,
             param_binds,
             memo_positional_parameter_count,
@@ -272,6 +273,7 @@ impl Compiler {
             self_bind,
             is_memo_pure,
             annotation_keys,
+            annotation_key_values: std::cell::OnceCell::new(),
             docstring: fn_docstring,
             docstring_value: std::cell::OnceCell::new(),
             class_kwarg_names: SmallVec::new(),
