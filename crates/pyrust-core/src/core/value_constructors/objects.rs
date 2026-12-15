@@ -12,15 +12,82 @@ impl Value {
 
     /// Construct a new `list` Value.  Storage is an `Rc<ListInner>` so that
     /// `Value::clone` shares the backing — matching Python's reference
-    /// semantics for mutable containers (#305).
+    /// semantics for mutable containers (#305). Reuses a parked `ListInner`
+    /// shell (and, when `v` has zero capacity, its small retained `Vec`
+    /// buffer) from `POOL_LIST` (#4146).
     pub fn list(v: Vec<Value>) -> Self {
-        let inner = Rc::new(ListInner {
-            items: RefCell::new(v),
-            obj_id: next_obj_id(),
-            gc: GcLink::new(),
-        });
+        let inner = match crate::pool::pool_list_take() {
+            Some(mut inner) => {
+                let slot = Rc::get_mut(&mut inner).expect("recycled list is uniquely owned");
+                slot.obj_id = next_obj_id();
+                if v.capacity() != 0 {
+                    *slot.items.get_mut() = v;
+                }
+                inner
+            }
+            None => Rc::new(ListInner {
+                items: RefCell::new(v),
+                obj_id: next_obj_id(),
+                gc: GcLink::new(),
+            }),
+        };
         gc_track(&inner);
         unsafe { Self::list_from_rc(inner) }
+    }
+
+    /// Construct a new empty `list` Value, reusing a parked `Rc<ListInner>`
+    /// shell and its small retained `Vec` buffer from `POOL_LIST` (#4146).
+    #[inline]
+    pub fn list_empty() -> Self {
+        Self::list(Vec::new())
+    }
+
+    /// Construct a new `list` Value with at least `capacity` element slots and
+    /// populate it through `fill`, reusing a parked `Rc<ListInner>` shell and
+    /// its retained `Vec` buffer from `POOL_LIST` when available (#4146).
+    ///
+    /// Registers with the cyclic GC only after `fill` succeeds, so an `Err`
+    /// from `fill` drops the partial list cleanly without tracking it.
+    #[inline]
+    pub fn list_with_capacity<E>(
+        capacity: usize,
+        fill: impl FnOnce(&mut Vec<Value>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        let mut inner = match crate::pool::pool_list_take() {
+            Some(mut inner) => {
+                let slot = Rc::get_mut(&mut inner).expect("recycled list is uniquely owned");
+                slot.obj_id = next_obj_id();
+                let items = slot.items.get_mut();
+                if items.capacity() < capacity {
+                    items.reserve(capacity);
+                }
+                inner
+            }
+            None => Rc::new(ListInner {
+                items: RefCell::new(Vec::with_capacity(capacity)),
+                obj_id: next_obj_id(),
+                gc: GcLink::new(),
+            }),
+        };
+        let items = Rc::get_mut(&mut inner)
+            .expect("fresh list is uniquely owned")
+            .items
+            .get_mut();
+        fill(items)?;
+        gc_track(&inner);
+        Ok(unsafe { Self::list_from_rc(inner) })
+    }
+
+    /// Infallible variant of [`Self::list_with_capacity`] (#4146).
+    #[inline]
+    pub fn list_build_with(capacity: usize, fill: impl FnOnce(&mut Vec<Value>)) -> Self {
+        match Self::list_with_capacity::<std::convert::Infallible>(capacity, |items| {
+            fill(items);
+            Ok(())
+        }) {
+            Ok(list) => list,
+            Err(never) => match never {},
+        }
     }
 
     /// Construct a list Value from an existing `Rc<ListInner>` — used when
@@ -381,6 +448,150 @@ impl Value {
 
     pub fn py_instance(i: Rc<RefCell<PyInstance>>) -> Self {
         Value::opaque(Opaque::PyInstance(i))
+    }
+
+    /// Allocate a GC-tracked plain `PyInstance` (`aux == None`), reusing a
+    /// parked shell (and its small `entries` buffer) from
+    /// `POOL_INSTANCE_PLAIN` when available (#4146). Returns the `Value` and
+    /// whether the allocation made an automatic GC collection due.
+    #[inline]
+    pub fn py_instance_plain_tracked(class: Rc<RefCell<PyClass>>) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_plain() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled plain instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                rc
+            }
+            None => Rc::new(RefCell::new(PyInstance {
+                class,
+                attrs: InstanceAttrs::new(),
+            })),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
+    }
+
+    /// Allocate a GC-tracked `PyInstance` with a pre-attached zero-slot `aux`
+    /// block (for `__slots__` classes), reusing a parked shell from
+    /// `POOL_INSTANCE_AUX` when available (#4146).
+    #[inline]
+    pub fn py_instance_aux_tracked(class: Rc<RefCell<PyClass>>) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_aux() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled aux instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                rc
+            }
+            None => Rc::new(RefCell::new(PyInstance {
+                class,
+                attrs: InstanceAttrs::with_empty_aux(),
+            })),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
+    }
+
+    /// Allocate an untracked `PyInstance` carrying an inline native-state
+    /// payload (e.g. `datetime.date`, `datetime.datetime`, `re.Pattern`),
+    /// reusing a parked shell from `POOL_INSTANCE_AUX` when available (#4146).
+    #[inline]
+    pub fn py_instance_native_state_inline(
+        class: Rc<RefCell<PyClass>>,
+        state: Rc<RefCell<dyn Any>>,
+    ) -> Self {
+        let instance = match crate::pool::pool_instance_take_aux() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled aux instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                inst.attrs.init_recycled_aux_native_state_inline(state);
+                rc
+            }
+            None => Rc::new(RefCell::new(PyInstance {
+                class,
+                attrs: InstanceAttrs::from_native_state_inline(state),
+            })),
+        };
+        Value::py_instance(instance)
+    }
+
+    /// Allocate a GC-tracked `BaseException`-layout `PyInstance` (`args`,
+    /// `__traceback__ = None`), reusing a pre-keyed shell from
+    /// `POOL_INSTANCE_EXC` when available (#4146).
+    #[inline]
+    pub fn py_instance_exc_base_tracked(
+        class: Rc<RefCell<PyClass>>,
+        args_key: &Rc<str>,
+        tb_key: &Rc<str>,
+        args: Value,
+        min_slot_cap: usize,
+    ) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_exc() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled exc instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                inst.attrs
+                    .init_recycled_exc_base(args_key, tb_key, args, min_slot_cap);
+                rc
+            }
+            None => Rc::new(RefCell::new(PyInstance {
+                class,
+                attrs: InstanceAttrs::from_native_slots(
+                    [
+                        (Rc::clone(args_key), args),
+                        (Rc::clone(tb_key), Value::none()),
+                    ],
+                    min_slot_cap,
+                ),
+            })),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
+    }
+
+    /// Allocate a GC-tracked `StopIteration`-layout `PyInstance` (`args`,
+    /// `__traceback__ = None`, `value`), reusing a pre-keyed shell from
+    /// `POOL_INSTANCE_EXC` when available (#4146).
+    #[inline]
+    pub fn py_instance_exc_stop_iter_tracked(
+        class: Rc<RefCell<PyClass>>,
+        args_key: &Rc<str>,
+        tb_key: &Rc<str>,
+        value_key: &Rc<str>,
+        args: Value,
+        value: Value,
+    ) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_exc() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled exc instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                inst.attrs
+                    .init_recycled_exc_stop_iter(args_key, tb_key, value_key, args, value);
+                rc
+            }
+            None => Rc::new(RefCell::new(PyInstance {
+                class,
+                attrs: InstanceAttrs::from_native_slots(
+                    [
+                        (Rc::clone(args_key), args),
+                        (Rc::clone(tb_key), Value::none()),
+                        (Rc::clone(value_key), value),
+                    ],
+                    3,
+                ),
+            })),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
     }
 
     pub fn py_module(m: Rc<RefCell<PyModule>>) -> Self {

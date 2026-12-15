@@ -290,11 +290,15 @@ impl Interpreter {
         n: u32,
         num_locals: crate::bytecode::Reg,
     ) -> Result<Value> {
-        let mut items: Vec<Value> = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            items.push(vm_read(regs, base + i, num_locals)?);
+        if n == 0 {
+            return Ok(Value::list_empty());
         }
-        Ok(Value::list(items))
+        Value::list_with_capacity(n as usize, |items| {
+            for i in 0..n {
+                items.push(vm_read(regs, base + i, num_locals)?);
+            }
+            Ok(())
+        })
     }
 
     fn exec_build_list_reserve(
@@ -304,7 +308,7 @@ impl Interpreter {
     ) -> Result<Value> {
         let src_val = vm_read(regs, src, num_locals)?;
         let cap = list_reserve_hint(&src_val);
-        Ok(Value::list(Vec::with_capacity(cap)))
+        Ok(Value::list_build_with(cap, |_| {}))
     }
 
     fn exec_build_dict_reserve(

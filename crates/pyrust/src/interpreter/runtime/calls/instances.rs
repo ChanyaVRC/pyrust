@@ -365,14 +365,15 @@ impl Interpreter {
         if plan.has_finalizer {
             self.note_possible_finalizable_instance(class);
         }
-        let instance = Rc::new(RefCell::new(PyInstance {
-            class: Rc::clone(class),
-            attrs: InstanceAttrs::new(),
-        }));
-        if pyrust_core::gc_track_returns_pending(&instance) {
+        let (instance, pending) = if class.borrow().slots.is_some() {
+            Value::py_instance_aux_tracked(Rc::clone(class))
+        } else {
+            Value::py_instance_plain_tracked(Rc::clone(class))
+        };
+        if pending {
             self.arm_gc_hook();
         }
-        Value::py_instance(instance)
+        instance
     }
 
     /// The default `type.__call__` behaviour: allocate via `__new__` and run

@@ -44,7 +44,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::gc_registry::gc_untrack;
-use crate::object_model::{PyDict, STR_SLICE_LAYOUT_SIZE, opaque_layout};
+use crate::object_model::{
+    InstancePoolLane, ListInner, PyClass, PyDict, PyInstance, STR_SLICE_LAYOUT_SIZE, opaque_layout,
+};
 
 pub(crate) type FreeListState = (*mut u8, usize);
 
@@ -53,6 +55,17 @@ pub(crate) const POOL_B_CAP: usize = 64;
 
 /// Bounded number of empty dict bodies parked per thread (#3589).
 pub(crate) const POOL_DICT_CAP: usize = 32;
+
+/// Bounded number of empty `Rc<ListInner>` shells parked per thread (#4146).
+pub(crate) const POOL_LIST_CAP: usize = 16;
+
+/// Maximum `Vec<Value>` buffer capacity retained inside a parked `ListInner`
+/// so huge lists never pin memory in `POOL_LIST` (#4146).
+pub(crate) const POOL_LIST_MAX_CAP: usize = 8;
+
+/// Bounded capacity per lane for the 3-lane `Rc<RefCell<PyInstance>>` pools
+/// (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`, `POOL_INSTANCE_AUX`, #4146).
+pub(crate) const POOL_INSTANCE_CAP: usize = 16;
 
 /// Bounded capacity (in `OpaqueSlot` slabs) of the per-thread opaque-value pool (#281).
 pub(crate) const POOL_OPAQUE_CAP: usize = 128;
@@ -190,6 +203,29 @@ thread_local! {
     /// entry storage) recycled from dropped dicts (#3589).
     static POOL_DICT: RefCell<Vec<Rc<RefCell<PyDict>>>> = const { RefCell::new(Vec::new()) };
 
+    /// Empty, uniquely owned `Rc<ListInner>` shells (retaining cleared `Vec`
+    /// buffers with `cap <= 8`) recycled from dropped lists (#4146).
+    static POOL_LIST: RefCell<Vec<Rc<ListInner>>> = const { RefCell::new(Vec::new()) };
+
+    /// Immortal untracked dummy `PyClass` swapped into `PyInstance::class`
+    /// while an instance is parked in `POOL_INSTANCE_*`, so dynamically created
+    /// user classes are never pinned by the pool (#4146).
+    static DUMMY_POOL_CLASS: Rc<RefCell<PyClass>> = Rc::new(RefCell::new(PyClass::default()));
+
+    /// Bounded plain `PyInstance` pool (`aux == None`, `entries.cap <= 8`, #4146).
+    static POOL_INSTANCE_PLAIN: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// Bounded exception `PyInstance` pool (`aux` pre-keyed with
+    /// `[("args", unset), ("__traceback__", None)]`, `native_slots.cap <= 8`, #4146).
+    static POOL_INSTANCE_EXC: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// Bounded aux `PyInstance` pool (`aux` with `native_slots.cap == 0`,
+    /// unspilled `member_slots`, `native_state == None`, #4146).
+    static POOL_INSTANCE_AUX: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
+        const { RefCell::new(Vec::new()) };
+
     /// Test-only counter of `pool_opaque_alloc` calls on the current thread so
     /// tests can assert zero slab allocations across repeated cache hits.
     #[cfg(test)]
@@ -316,6 +352,142 @@ pub(crate) fn pool_dict_take() -> Option<Rc<RefCell<PyDict>>> {
         .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
         .ok()
         .flatten()
+}
+
+/// Park an already-emptied, GC-untracked `Rc<ListInner>` in `POOL_LIST`.
+///
+/// Kept `#[inline(never)]` so the TLS `try_with` closure and borrow guard stay
+/// off [`pool_list_recycle`]'s recursive drop stack frame (preserving X15
+/// nested-list drop depth, #4146).
+#[inline(never)]
+fn pool_list_park(rc: Rc<ListInner>) {
+    let _ = POOL_LIST.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_LIST_CAP
+        {
+            pool.push(rc);
+        }
+    });
+}
+
+/// Recycle a uniquely owned dropped list's `Rc<ListInner>` (#4146).
+///
+/// Untracks from GC and drops all elements *before* touching `POOL_LIST` so
+/// re-entrant drops (e.g. an element's `__del__` allocating or dropping lists)
+/// cannot contend on the TLS `RefCell`. Buffers with `capacity() <= 8` are
+/// retained; larger buffers are replaced with `Vec::new()` so huge lists never
+/// pin memory in the pool.
+#[inline(never)]
+pub(crate) fn pool_list_recycle(mut rc: Rc<ListInner>) {
+    let inner = Rc::get_mut(&mut rc).expect("recycled list is uniquely owned");
+    gc_untrack(&inner.gc);
+    let items = inner.items.get_mut();
+    if items.capacity() <= POOL_LIST_MAX_CAP {
+        items.clear();
+    } else {
+        let old = std::mem::take(items);
+        drop(old);
+    }
+    pool_list_park(rc);
+}
+
+/// Pop a recycled empty `Rc<ListInner>` shell, if any (#4146).
+#[inline]
+pub(crate) fn pool_list_take() -> Option<Rc<ListInner>> {
+    POOL_LIST
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+/// Recycle a uniquely owned, non-finalizable dropped `Rc<RefCell<PyInstance>>`
+/// into its matching bounded lane (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`,
+/// or `POOL_INSTANCE_AUX`, #4146).
+///
+/// Swaps `inst.class` with the thread-local immortal dummy class and drops the
+/// old class and all attribute/slot values *before* touching any TLS pool
+/// `RefCell`, guaranteeing zero user-class retention and full re-entrancy
+/// safety.
+#[inline(never)]
+pub(crate) fn pool_instance_recycle(mut body: Rc<RefCell<PyInstance>>) {
+    let Ok(dummy_class) = DUMMY_POOL_CLASS.try_with(Rc::clone) else {
+        return;
+    };
+    let (old_class, lane) = {
+        let Some(cell) = Rc::get_mut(&mut body) else {
+            return;
+        };
+        let inst = cell.get_mut();
+        let old_class = std::mem::replace(&mut inst.class, dummy_class);
+        let lane = inst.attrs.reset_for_pool_recycle();
+        (old_class, lane)
+    };
+    // Drop the user class *before* borrowing any TLS pool so class teardown
+    // (or a dynamically created class's weakref callbacks / attr drops) can
+    // never contend with the pool or keep user classes pinned.
+    drop(old_class);
+    let target = match lane {
+        InstancePoolLane::Plain => &POOL_INSTANCE_PLAIN,
+        InstancePoolLane::Exc => &POOL_INSTANCE_EXC,
+        InstancePoolLane::Aux => &POOL_INSTANCE_AUX,
+        InstancePoolLane::Discard => return,
+    };
+    let _ = target.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_INSTANCE_CAP
+        {
+            pool.push(body);
+        }
+    });
+}
+
+/// Pop a recycled plain `PyInstance` shell (`aux == None`), if any (#4146).
+#[inline]
+pub(crate) fn pool_instance_take_plain() -> Option<Rc<RefCell<PyInstance>>> {
+    POOL_INSTANCE_PLAIN
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+/// Pop a recycled exception `PyInstance` shell (pre-keyed `args`/`__traceback__`),
+/// if any (#4146).
+#[inline]
+pub(crate) fn pool_instance_take_exc() -> Option<Rc<RefCell<PyInstance>>> {
+    POOL_INSTANCE_EXC
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+/// Pop a recycled aux `PyInstance` shell (`native_slots.cap == 0`, unspilled
+/// `member_slots`, `native_state == None`), if any (#4146).
+#[inline]
+pub(crate) fn pool_instance_take_aux() -> Option<Rc<RefCell<PyInstance>>> {
+    POOL_INSTANCE_AUX
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn pool_list_len() -> usize {
+    POOL_LIST.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_instance_plain_len() -> usize {
+    POOL_INSTANCE_PLAIN.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_instance_exc_len() -> usize {
+    POOL_INSTANCE_EXC.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_instance_aux_len() -> usize {
+    POOL_INSTANCE_AUX.with(|pool| pool.borrow().len())
 }
 
 #[cfg(test)]
@@ -495,5 +667,163 @@ mod tests {
         })
         .join()
         .expect("dict pool bound test thread");
+    }
+
+    #[test]
+    fn list_pool_recycles_small_buffers_and_bounds_capacity_and_gc() {
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_list_len(), 0);
+            let elem = crate::Value::list(Vec::new());
+            assert_eq!(super::pool_list_len(), 0);
+            let outer = crate::Value::list_build_with(4, |v| v.push(elem.clone()));
+            let alias = outer.clone();
+            drop(outer);
+            // Live alias prevents parking.
+            assert_eq!(super::pool_list_len(), 0);
+            drop(alias);
+            // Outer is parked, elem is still alive so strong_count == 1.
+            assert_eq!(super::pool_list_len(), 1);
+            assert_eq!(elem.refcount(), 1);
+
+            // Parked list must not appear in GC tracked set.
+            let tracked_before = crate::gc_tracked_count();
+            let reused = crate::Value::list_empty();
+            assert_eq!(super::pool_list_len(), 0);
+            assert_eq!(crate::gc_tracked_count(), tracked_before + 1);
+            // Retained buffer capacity (4) survives `list_empty()`.
+            let retained_cap = reused.list_with(|v| v.capacity()).unwrap();
+            assert!((4..=super::POOL_LIST_MAX_CAP).contains(&retained_cap));
+            drop(reused);
+            assert_eq!(crate::gc_tracked_count(), tracked_before);
+            assert_eq!(super::pool_list_len(), 1);
+
+            // Large list drops its oversized Vec buffer while still parking the shell.
+            let _ = super::pool_list_take();
+            let big = crate::Value::list_build_with(64, |v| v.push(crate::Value::int(1)));
+            drop(big);
+            assert_eq!(super::pool_list_len(), 1);
+            let after_big = crate::Value::list_empty();
+            assert_eq!(after_big.list_with(|v| v.capacity()).unwrap(), 0);
+            drop(after_big);
+
+            // Pool capacity cap is strictly enforced.
+            while super::pool_list_take().is_some() {}
+            let lists: Vec<crate::Value> = (0..super::POOL_LIST_CAP + 4)
+                .map(|_| crate::Value::list_empty())
+                .collect();
+            drop(lists);
+            assert_eq!(super::pool_list_len(), super::POOL_LIST_CAP);
+            drop(elem);
+        })
+        .join()
+        .expect("list pool test thread");
+    }
+
+    #[test]
+    fn instance_pools_recycle_all_three_lanes_without_retaining_classes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_instance_plain_len(), 0);
+            assert_eq!(super::pool_instance_exc_len(), 0);
+            assert_eq!(super::pool_instance_aux_len(), 0);
+
+            // 1. Plain lane: swaps out user class (zero class retention),
+            // resets dict_gc_flags / finalized bit / dict_ref, retains small entries.
+            let local_cls = Rc::new(RefCell::new(crate::PyClass::new(
+                "Local",
+                "Local",
+                None,
+                indexmap::IndexMap::new(),
+            )));
+            let payload = crate::Value::list_empty();
+            let (inst, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&local_cls));
+            assert_eq!(Rc::strong_count(&local_cls), 2);
+            {
+                let rc = inst.as_py_instance_rc().unwrap();
+                let mut b = rc.borrow_mut();
+                b.attrs.insert("x", payload.clone());
+                b.attrs.mark_dict_exposed();
+                b.attrs.mark_finalized();
+            }
+            let tracked_while_alive = crate::gc_tracked_count();
+            drop(inst);
+            assert_eq!(super::pool_instance_plain_len(), 1);
+            assert_eq!(
+                Rc::strong_count(&local_cls),
+                1,
+                "parked instance must never retain user class"
+            );
+            assert_eq!(payload.refcount(), 1);
+            assert_eq!(crate::gc_tracked_count(), tracked_while_alive - 1);
+
+            let (reused, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&local_cls));
+            assert_eq!(super::pool_instance_plain_len(), 0);
+            {
+                let rc = reused.as_py_instance_rc().unwrap();
+                let b = rc.borrow();
+                assert!(b.attrs.is_empty());
+                assert!(!b.attrs.is_finalized());
+                assert!(!b.attrs.is_dict_exposed());
+                assert!(!b.attrs.is_dict_tracked());
+                assert!(!b.attrs.is_dict_backed());
+            }
+            // Weakref (`Rc::weak_count > 0`) vetoes recycling cleanly.
+            let weak = Rc::downgrade(reused.as_py_instance_rc().unwrap());
+            drop(reused);
+            assert_eq!(super::pool_instance_plain_len(), 0);
+            assert!(weak.upgrade().is_none());
+
+            // 2. Exception lane: pre-keyed args / __traceback__ reused in place.
+            let args_key = crate::intern_attr_key("args");
+            let tb_key = crate::intern_attr_key("__traceback__");
+            let (exc, _) = crate::Value::py_instance_exc_base_tracked(
+                Rc::clone(&local_cls),
+                &args_key,
+                &tb_key,
+                crate::Value::tuple_from_slice(&[crate::Value::int(7)]),
+                2,
+            );
+            drop(exc);
+            assert_eq!(super::pool_instance_exc_len(), 1);
+            assert_eq!(Rc::strong_count(&local_cls), 1);
+
+            let (exc2, _) = crate::Value::py_instance_exc_base_tracked(
+                Rc::clone(&local_cls),
+                &args_key,
+                &tb_key,
+                crate::Value::tuple_from_slice(&[crate::Value::int(9)]),
+                2,
+            );
+            assert_eq!(super::pool_instance_exc_len(), 0);
+            {
+                let rc = exc2.as_py_instance_rc().unwrap();
+                let b = rc.borrow();
+                assert_eq!(b.attrs.slot_len(), 2);
+                assert!(b.attrs.get_slot("__traceback__").unwrap().is_none());
+            }
+            drop(exc2);
+
+            // 3. Aux lane: inline native state and __slots__ instances.
+            let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(123_u64));
+            let dt = crate::Value::py_instance_native_state_inline(
+                Rc::clone(&local_cls),
+                Rc::clone(&state),
+            );
+            assert_eq!(Rc::strong_count(&state), 2);
+            drop(dt);
+            assert_eq!(super::pool_instance_aux_len(), 1);
+            assert_eq!(Rc::strong_count(&state), 1);
+            assert_eq!(Rc::strong_count(&local_cls), 1);
+
+            let (slotted, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&local_cls));
+            assert_eq!(super::pool_instance_aux_len(), 0);
+            drop(slotted);
+            assert_eq!(super::pool_instance_aux_len(), 1);
+            drop(payload);
+        })
+        .join()
+        .expect("instance 3-lane pool test thread");
     }
 }
