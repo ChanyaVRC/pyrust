@@ -152,6 +152,40 @@ pub(crate) struct NativeStepCursor {
     pub(crate) epoch: u64,
 }
 
+/// Direct source cursor for a classified single-source `map(builtin, iter)` (#4147).
+#[derive(Clone)]
+pub(crate) enum MapFastInner {
+    List {
+        src_rc: Rc<GeneratorCell>,
+        list: Value,
+    },
+    Tuple {
+        src_rc: Rc<GeneratorCell>,
+        tuple: Value,
+    },
+    Range {
+        src_rc: Rc<GeneratorCell>,
+    },
+    NativeFrame {
+        src_rc: Rc<GeneratorCell>,
+    },
+}
+
+/// Boxed payload for [`IterState::MapFast`] (#4147): single-source
+/// `map(builtin, iter)` whose callable has a 1-arg typed fast dispatch entry
+/// and whose inner cursor is an unguarded `List`/`Tuple`/`Range`/`NativeFrame`.
+///
+/// The `map` object (`map_rc`) and its inner cursor (`src_rc`) keep their
+/// canonical state in place, so re-entrant `next(m)`, live list mutation,
+/// `break` followed by `list(m)`, and `sys.setprofile`/`sys.settrace` fallback
+/// observe exact CPython 3.12.3 state.
+#[derive(Clone)]
+pub(crate) struct MapFastCursor {
+    pub(crate) map_rc: Rc<GeneratorCell>,
+    pub(crate) fast: crate::builtin_registry::BuiltinFastDispatchFn,
+    pub(crate) inner: MapFastInner,
+}
+
 /// Canonical state consumed by the VM's `ForIter` instruction.
 #[derive(Clone)]
 pub(crate) enum IterState {
@@ -167,6 +201,16 @@ pub(crate) enum IterState {
     ValueIndexed {
         value: Value,
         pos: usize,
+    },
+    /// Specialization of `ValueIndexed` for `for a, b in seq:` where `GetIter`
+    /// is immediately followed by `ForIter(dst, slot, _)` + `Unpack(base, dst, 2)`
+    /// on a dead temp `dst` (#4147). Keeps single-target `ValueIndexed` free of
+    /// unpack branches.
+    ValueIndexedPair {
+        value: Value,
+        pos: usize,
+        unpack_pc: u32,
+        base: crate::bytecode::Reg,
     },
     /// Walks an immutable ASCII string by byte offset.
     StrAsciiIndexed {
@@ -205,6 +249,9 @@ pub(crate) enum IterState {
     /// generator trampoline without `UserDefined` / `iter_next_cache`
     /// classification overhead (#4133).
     PlainGenerator(Rc<GeneratorCell>),
+    /// Single-source `map(builtin, iter)` over an unguarded element or range
+    /// cursor whose builtin has a 1-arg typed fast dispatch entry (#4147).
+    MapFast(Box<MapFastCursor>),
     /// Shared unguarded [`NativeIterFrame`] cell (`iter(list)`, `iter(tuple)`,
     /// `reversed(list)`, `reversed(tuple)`, `iter(str)`, `iter(bytes)`,
     /// `iter(bytearray)`, etc.). The cursor position stays inside the Python
@@ -254,6 +301,7 @@ impl IterState {
             | IterState::BigRange(_)
             | IterState::BytearrayIndexed { .. } => pyrust_core::GcTraverse::Complete,
             IterState::ValueIndexed { value, .. }
+            | IterState::ValueIndexedPair { value, .. }
             | IterState::StrAsciiIndexed { value, .. }
             | IterState::BytesIndexed { value, .. }
             | IterState::StrCodepointIndexed { value, .. }
@@ -276,6 +324,28 @@ impl IterState {
             | IterState::NativeElementFrame(cell)
             | IterState::RangeCell(cell) => {
                 visitor.generator(cell);
+                pyrust_core::GcTraverse::Complete
+            }
+            IterState::MapFast(cursor) => {
+                visitor.generator(&cursor.map_rc);
+                // Cached inner cursor handles duplicate strong edges the `map`
+                // object already owns: exact GC cycle walks need them, while
+                // Python introspection (`gc.get_referents`) sees only `map_rc`.
+                if visitor.include_internal_caches() {
+                    match &cursor.inner {
+                        MapFastInner::List { src_rc, list } => {
+                            visitor.generator(src_rc);
+                            visitor.value(list);
+                        }
+                        MapFastInner::Tuple { src_rc, tuple } => {
+                            visitor.generator(src_rc);
+                            visitor.value(tuple);
+                        }
+                        MapFastInner::Range { src_rc } | MapFastInner::NativeFrame { src_rc } => {
+                            visitor.generator(src_rc);
+                        }
+                    }
+                }
                 pyrust_core::GcTraverse::Complete
             }
             IterState::EnumerateElements(cursor) => {
@@ -339,9 +409,73 @@ impl IterState {
             }
         }
     }
+
+    /// Specialize an `IterState::ValueIndexed` created by `Insn::GetIter` into
+    /// `IterState::ValueIndexedPair` when the immediately following loop header
+    /// is `ForIter(dst, slot, _)` + `Unpack(base, dst, 2)` on a dead temp `dst`
+    /// (#4147). Keeping single-target `ValueIndexed` untouched ensures zero
+    /// overhead on `for x in xs:` loops, and keeping this helper out of line
+    /// prevents `run_bytecode_inner_impl` frame growth.
+    #[inline(never)]
+    pub(crate) fn try_promote_indexed_pair(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        next_pc: usize,
+        slot: u8,
+        regs_len: usize,
+    ) {
+        let IterState::ValueIndexed { .. } = self else {
+            return;
+        };
+        if let Some(crate::bytecode::Insn::ForIter(for_dst, for_slot, _)) = code.insns.get(next_pc)
+            && *for_slot == slot
+            && *for_dst >= code.num_locals
+            && let Some(crate::bytecode::Insn::Unpack(base, unpack_src, 2)) =
+                code.insns.get(next_pc + 1)
+            && *unpack_src == *for_dst
+            && (*base as usize).saturating_add(2) <= regs_len
+            && let Ok(unpack_pc) = u32::try_from(next_pc + 1)
+        {
+            let IterState::ValueIndexed { value, pos } = std::mem::replace(
+                self,
+                IterState::Range {
+                    cur: 0,
+                    stop: 0,
+                    step: 1,
+                },
+            ) else {
+                unreachable!();
+            };
+            *self = IterState::ValueIndexedPair {
+                value,
+                pos,
+                unpack_pc,
+                base: *base,
+            };
+        }
+    }
 }
 
 impl Interpreter {
+    /// Build the loop iterator state for an `Insn::GetIter` site, promoting
+    /// `ValueIndexed` into `ValueIndexedPair` when immediately followed by
+    /// `ForIter(dst, slot, _)` + `Unpack(base, dst, 2)` on a dead temp `dst`
+    /// (#4147). Kept out of line so `run_bytecode_inner_impl` pays zero stack
+    /// frame growth.
+    #[inline(never)]
+    pub(crate) fn make_loop_iter_state_for_site(
+        &mut self,
+        source: Value,
+        code: &crate::bytecode::FnCode,
+        next_pc: usize,
+        slot: u8,
+        regs_len: usize,
+    ) -> Result<IterState> {
+        let mut state = self.make_loop_iter_state(source)?;
+        state.try_promote_indexed_pair(code, next_pc, slot, regs_len);
+        Ok(state)
+    }
+
     /// Build the state consumed by the VM's `ForIter` instruction.
     ///
     /// The VM owns the state slot; this domain owns Python iteration
@@ -685,12 +819,15 @@ impl Interpreter {
 ///   `IterState::EnumerateElements`
 /// - Non-strict 2-source `zip(...)` over unguarded element walks ->
 ///   `IterState::ZipPair`
+/// - Single-source `!done` `map(builtin, iter)` with a 1-arg typed fast
+///   dispatch entry over an unguarded element walk or `RangeIter` ->
+///   `IterState::MapFast`
 ///
 /// Every specialization retains the shared `Rc<GeneratorCell>` rather than
 /// copying its cursor out, so aliased `next()`, `list()` after `break`, and
 /// `__length_hint__` stay 100% consistent. Guarded dict/set/deque iterators,
-/// `map`, `filter`, `BigRangeIter`, provider iterators, and user iterators stay
-/// on `IterState::UserDefined`.
+/// multi-source or non-fast `map`, `filter`, `BigRangeIter`, provider
+/// iterators, and user iterators stay on `IterState::UserDefined`.
 fn classify_generator_loop_cursor(source: Value) -> IterState {
     if let ValueKind::Generator(cell) = source.kind() {
         if cell.kind() == pyrust_core::GeneratorKind::Generator {
@@ -726,6 +863,16 @@ fn classify_generator_loop_cursor(source: Value) -> IterState {
                 drop(borrow);
                 if let Some(cursor) = classify_zip_pair_sources(zip_cell, &first, &second) {
                     return IterState::ZipPair(cursor);
+                }
+            } else if let Some(map_iter) = borrow.downcast_ref::<MapIter>()
+                && !map_iter.done
+                && let (Some(fast), [inner_source]) = (map_iter.fast, map_iter.sources.as_slice())
+            {
+                let map_rc = Rc::clone(cell);
+                let inner_source = inner_source.clone();
+                drop(borrow);
+                if let Some(cursor) = classify_map_fast_inner(map_rc, fast, &inner_source) {
+                    return IterState::MapFast(cursor);
                 }
             }
         }
@@ -881,6 +1028,180 @@ fn classify_zip_pair_sources(
     })
 }
 
+/// Classify the single inner iterator of a `!done` `map(builtin, iter)` with a
+/// 1-arg typed fast dispatch entry for [`IterState::MapFast`] (#4147).
+fn classify_map_fast_inner(
+    map_rc: Rc<GeneratorCell>,
+    fast: crate::builtin_registry::BuiltinFastDispatchFn,
+    inner_source: &Value,
+) -> Option<Box<MapFastCursor>> {
+    let ValueKind::Generator(src_rc) = inner_source.kind() else {
+        return None;
+    };
+    if src_rc.kind() != pyrust_core::GeneratorKind::Iterator {
+        return None;
+    }
+    let src_borrow = src_rc.try_borrow().ok()?;
+    let inner = if let Some(frame) = src_borrow.downcast_ref::<NativeIterFrame>() {
+        if !frame.is_unguarded_element_source() {
+            return None;
+        }
+        match &frame.source {
+            NativeIterSource::Indexed(seq) if seq.is_list() => MapFastInner::List {
+                src_rc: Rc::clone(src_rc),
+                list: seq.clone(),
+            },
+            NativeIterSource::Indexed(seq) if seq.as_tuple().is_some() => MapFastInner::Tuple {
+                src_rc: Rc::clone(src_rc),
+                tuple: seq.clone(),
+            },
+            _ => MapFastInner::NativeFrame {
+                src_rc: Rc::clone(src_rc),
+            },
+        }
+    } else if src_borrow.is::<RangeIter>() {
+        MapFastInner::Range {
+            src_rc: Rc::clone(src_rc),
+        }
+    } else {
+        return None;
+    };
+    Some(Box::new(MapFastCursor {
+        map_rc,
+        fast,
+        inner,
+    }))
+}
+
+impl Interpreter {
+    /// Step a `for` loop over an [`IterState::MapFast`] slot (#4147).
+    ///
+    /// Advances the single unguarded inner source cursor directly and invokes
+    /// the hoisted 1-arg builtin fast dispatch entry when no frame-level hook
+    /// (`sys.settrace` / `sys.setprofile` / `sys.monitoring`) is armed.
+    ///
+    /// Every `RefCell` borrow (`map_rc`, inner cursor, backing list) is
+    /// released before invoking `fast`, so re-entrant `next(m)` and live list
+    /// mutations observe exact CPython 3.12.3 state. A `StopIteration` raised
+    /// by `fast` terminates the loop cleanly without latching `MapIter.done`.
+    #[inline(never)]
+    pub(crate) fn exec_for_iter_map_fast(&mut self, state: &IterState) -> Result<Option<Value>> {
+        let IterState::MapFast(cursor) = state else {
+            unreachable!("exec_for_iter_map_fast only called for IterState::MapFast");
+        };
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS != 0 {
+            let map_rc = Rc::clone(&cursor.map_rc);
+            return self.exec_for_iter_map_fast_hooked(&map_rc);
+        }
+        enum NextMapArg<'a> {
+            Owned(Value),
+            Borrowed(&'a Value),
+            Exhausted,
+        }
+        let arg = match &cursor.inner {
+            MapFastInner::List { src_rc, list } => {
+                let mut src_borrow = src_rc.borrow_mut();
+                let frame = src_borrow
+                    .downcast_mut::<NativeIterFrame>()
+                    .expect("classified native element cursor keeps its frame type");
+                if frame.exhausted {
+                    NextMapArg::Exhausted
+                } else {
+                    let pos = frame.pos;
+                    match list.as_list().and_then(|items| items.get(pos).cloned()) {
+                        Some(v) => {
+                            frame.pos = pos + 1;
+                            NextMapArg::Owned(v)
+                        }
+                        None => {
+                            frame.latch_exhausted();
+                            NextMapArg::Exhausted
+                        }
+                    }
+                }
+            }
+            MapFastInner::Tuple { src_rc, tuple } => {
+                let slice = tuple
+                    .as_tuple()
+                    .expect("classified tuple source keeps its tuple backing");
+                let mut src_borrow = src_rc.borrow_mut();
+                let frame = src_borrow
+                    .downcast_mut::<NativeIterFrame>()
+                    .expect("classified native element cursor keeps its frame type");
+                if frame.exhausted {
+                    NextMapArg::Exhausted
+                } else {
+                    let pos = frame.pos;
+                    if pos < slice.len() {
+                        frame.pos = pos + 1;
+                        NextMapArg::Borrowed(&slice[pos])
+                    } else {
+                        frame.latch_exhausted();
+                        NextMapArg::Exhausted
+                    }
+                }
+            }
+            MapFastInner::Range { src_rc } => match advance_range_cell(src_rc) {
+                Some(v) => NextMapArg::Owned(v),
+                None => NextMapArg::Exhausted,
+            },
+            MapFastInner::NativeFrame { src_rc } => match advance_native_element_frame(src_rc) {
+                Some(v) => NextMapArg::Owned(v),
+                None => NextMapArg::Exhausted,
+            },
+        };
+        let arg_ref = match &arg {
+            NextMapArg::Owned(v) => v,
+            NextMapArg::Borrowed(v) => v,
+            NextMapArg::Exhausted => {
+                cursor
+                    .map_rc
+                    .borrow_mut()
+                    .downcast_mut::<MapIter>()
+                    .expect("classified map cursor keeps its MapIter state")
+                    .done = true;
+                return Ok(None);
+            }
+        };
+        let saved = pyrust_core::take_captured_error_frames();
+        match (cursor.fast)(self, std::slice::from_ref(arg_ref)) {
+            Ok(v) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(Some(v))
+            }
+            Err(error) if is_stop_iteration_error(&error) => {
+                pyrust_core::restore_captured_error_frames(saved);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_for_iter_map_fast_hooked(
+        &mut self,
+        map_rc: &Rc<GeneratorCell>,
+    ) -> Result<Option<Value>> {
+        let saved = pyrust_core::take_captured_error_frames();
+        match self.step_map_iter(map_rc) {
+            Ok(item) => {
+                if saved.is_some() {
+                    pyrust_core::restore_captured_error_frames(saved);
+                }
+                Ok(item)
+            }
+            Err(error) if is_stop_iteration_error(&error) => {
+                pyrust_core::restore_captured_error_frames(saved);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 pub(crate) enum LiveDictViewItem {
     Item(Value),
     Pair(Value, Value),
@@ -920,7 +1241,7 @@ mod loop_cursor_classification_tests {
     use pyrust_core::{PyDict, Value};
 
     use super::{
-        IterState, NativeIterFrame, RangeIter, classify_generator_loop_cursor,
+        IterSrcBuf, IterState, MapIter, NativeIterFrame, RangeIter, classify_generator_loop_cursor,
         make_reversed_range_iterator, make_reversed_sequence_iterator,
     };
 
@@ -980,6 +1301,54 @@ mod loop_cursor_classification_tests {
         )));
         assert!(matches!(
             classify_generator_loop_cursor(rev_dict_iter),
+            IterState::UserDefined(_)
+        ));
+    }
+
+    #[test]
+    fn single_source_fast_map_classifies_to_map_fast() {
+        let list = Value::list(vec![Value::int(-1), Value::int(2)]);
+        let list_iter = Value::generator(Box::new(NativeIterFrame::indexed(
+            list.clone(),
+            "list_iterator",
+        )));
+        let mut sources = IterSrcBuf::new();
+        sources.push(list_iter);
+        let map_list = Value::generator(Box::new(MapIter::new(
+            Value::builtin_function("abs"),
+            sources,
+        )));
+        assert!(matches!(
+            classify_generator_loop_cursor(map_list),
+            IterState::MapFast(_)
+        ));
+
+        let range_iter = Value::generator(Box::new(RangeIter {
+            cur: -3,
+            stop: 3,
+            step: 1,
+        }));
+        let mut range_sources = IterSrcBuf::new();
+        range_sources.push(range_iter);
+        let map_range = Value::generator(Box::new(MapIter::new(
+            Value::builtin_function("abs"),
+            range_sources,
+        )));
+        assert!(matches!(
+            classify_generator_loop_cursor(map_range),
+            IterState::MapFast(_)
+        ));
+
+        // Exhausted map stays UserDefined.
+        let mut done_sources = IterSrcBuf::new();
+        done_sources.push(Value::generator(Box::new(NativeIterFrame::indexed(
+            list,
+            "list_iterator",
+        ))));
+        let mut done_map = MapIter::new(Value::builtin_function("abs"), done_sources);
+        done_map.done = true;
+        assert!(matches!(
+            classify_generator_loop_cursor(Value::generator(Box::new(done_map))),
             IterState::UserDefined(_)
         ));
     }

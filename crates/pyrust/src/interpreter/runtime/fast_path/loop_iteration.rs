@@ -13,6 +13,7 @@ pub(super) enum LoopFastOutcome {
     Advanced,
     Exhausted,
     PlainGenerator,
+    MapFast,
     UserDefined,
     Error(PyError),
 }
@@ -99,6 +100,7 @@ pub(super) fn advance_loop_fast_state(
             }
         }
         IterState::PlainGenerator(_) => LoopFastOutcome::PlainGenerator,
+        IterState::MapFast(_) => LoopFastOutcome::MapFast,
         IterState::UserDefined(_) => LoopFastOutcome::UserDefined,
         other => advance_loop_fast_state_slow(other, code, regs, pc, dst),
     }
@@ -172,6 +174,12 @@ fn advance_loop_fast_state_slow(
     }
 
     match state {
+        IterState::ValueIndexedPair {
+            value,
+            pos,
+            unpack_pc,
+            base,
+        } => advance_value_indexed_pair(value, pos, regs, pc, dst, *unpack_pc, *base),
         IterState::StrAsciiIndexed { value, pos } => {
             let current = *pos;
             let string = value.as_str().unwrap_or("");
@@ -352,6 +360,7 @@ fn advance_loop_fast_state_slow(
         IterState::Range { .. }
         | IterState::ValueIndexed { .. }
         | IterState::PlainGenerator(_)
+        | IterState::MapFast(_)
         | IterState::UserDefined(_) => {
             unreachable!("hot IterState variants are handled inline in advance_loop_fast_state")
         }
@@ -379,6 +388,82 @@ fn ensure_loop_collection_unchanged(
     Err(PyError::runtime(message.to_string()))
 }
 
+/// Direct pair unpack for `for a, b in seq:` over an exact `list`/`tuple`
+/// (`IterState::ValueIndexedPair`) when `*pc == unpack_pc` (proven at `GetIter`
+/// to be `Insn::Unpack(base, dst, 2)` consuming the anonymous temp `dst`) (#4147).
+///
+/// For 2-tuple elements this clones only the two elements straight into
+/// `regs[base..base + 2]` and skips `Insn::Unpack`, avoiding the temporary
+/// `SmallTuple2` clone/drop and second VM dispatch. Any non-2-tuple element
+/// (list, wrong-length tuple, generator, non-iterable) falls back to storing
+/// `regs[dst]` and letting `Insn::Unpack` run with exact CPython diagnostics.
+#[inline(always)]
+fn advance_value_indexed_pair(
+    value: &Value,
+    pos: &mut usize,
+    regs: &mut RegSlice,
+    pc: &mut usize,
+    dst: crate::bytecode::Reg,
+    unpack_pc: u32,
+    base: crate::bytecode::Reg,
+) -> LoopFastOutcome {
+    let current = *pos;
+    let base_idx = base as usize;
+    if *pc != unpack_pc as usize || base_idx.saturating_add(2) > regs.len() {
+        return match indexed_sequence_item(value, current) {
+            Some(item) => {
+                *pos = current + 1;
+                regs[dst as usize] = item;
+                LoopFastOutcome::Advanced
+            }
+            None => LoopFastOutcome::Exhausted,
+        };
+    }
+    enum PairStep {
+        Pair(Value, Value),
+        Fallback(Value),
+        Exhausted,
+    }
+    let step = if let Some(items) = value.as_list() {
+        match items.get(current) {
+            Some(elem) => match elem.as_tuple() {
+                Some(pair) if pair.len() == 2 => PairStep::Pair(pair[0].clone(), pair[1].clone()),
+                _ => PairStep::Fallback(elem.clone()),
+            },
+            None => PairStep::Exhausted,
+        }
+    } else if let Some(items) = value.as_tuple() {
+        match items.get(current) {
+            Some(elem) => match elem.as_tuple() {
+                Some(pair) if pair.len() == 2 => PairStep::Pair(pair[0].clone(), pair[1].clone()),
+                _ => PairStep::Fallback(elem.clone()),
+            },
+            None => PairStep::Exhausted,
+        }
+    } else {
+        PairStep::Exhausted
+    };
+    match step {
+        PairStep::Pair(first, second) => {
+            *pos = current + 1;
+            let dst_reg = &mut regs[dst as usize];
+            if !dst_reg.is_unset() && dst_reg.as_int().is_none() {
+                *dst_reg = Value::unset();
+            }
+            regs[base_idx] = first;
+            regs[base_idx + 1] = second;
+            *pc += 1;
+            LoopFastOutcome::Advanced
+        }
+        PairStep::Fallback(elem) => {
+            *pos = current + 1;
+            regs[dst as usize] = elem;
+            LoopFastOutcome::Advanced
+        }
+        PairStep::Exhausted => LoopFastOutcome::Exhausted,
+    }
+}
+
 #[inline(always)]
 pub(super) fn store_loop_pair(
     code: &crate::bytecode::FnCode,
@@ -388,8 +473,10 @@ pub(super) fn store_loop_pair(
     first: Value,
     second: Value,
 ) {
-    if let Some(crate::bytecode::Insn::Unpack(base, source, 2)) = code.insns.get(*pc)
+    if dst >= code.num_locals
+        && let Some(crate::bytecode::Insn::Unpack(base, source, 2)) = code.insns.get(*pc)
         && *source == dst
+        && (*base as usize).saturating_add(2) <= regs.len()
     {
         let base = *base as usize;
         regs[base] = first;
