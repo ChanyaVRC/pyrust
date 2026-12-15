@@ -30,8 +30,11 @@ pub(super) fn vm_read(
 ///
 /// Aliasing: `src` may lie inside `base..base + n` (`t, b = t`), and each
 /// store drops the old destination value, which could be the last strong
-/// reference to the source.  The source is therefore cloned into a local
-/// first, and no borrow of `regs` is held while the destinations are written.
+/// reference to the source.  For `n == 2` and `n == 3` tuples (#4147), the
+/// elements are cloned into stack locals before any destination is written —
+/// 100% alias-safe with zero `source.clone()` and a single `as_tuple()` decode.
+/// All other exact-tuple/list shapes run out of line in
+/// [`try_unpack_exact_general`] so `run_bytecode_inner_impl` stays compact.
 #[inline(always)]
 fn try_unpack_exact_inline(
     regs: &mut RegSlice,
@@ -39,15 +42,43 @@ fn try_unpack_exact_inline(
     src: crate::bytecode::Reg,
     n: u32,
 ) -> bool {
-    let base = base as usize;
-    let n = n as usize;
-    if base.saturating_add(n) > regs.len() {
+    let base_idx = base as usize;
+    let count = n as usize;
+    if base_idx.saturating_add(count) > regs.len() {
         return false;
     }
     let source = &regs[src as usize];
     if source.is_unset() {
         return false;
     }
+    if let Some(items) = source.as_tuple() {
+        if items.len() != count {
+            return false;
+        }
+        if count == 2 {
+            let a = items[0].clone();
+            let b = items[1].clone();
+            regs[base_idx] = a;
+            regs[base_idx + 1] = b;
+            return true;
+        }
+        if count == 3 {
+            let a = items[0].clone();
+            let b = items[1].clone();
+            let c = items[2].clone();
+            regs[base_idx] = a;
+            regs[base_idx + 1] = b;
+            regs[base_idx + 2] = c;
+            return true;
+        }
+    }
+    try_unpack_exact_general(regs, base_idx, src as usize, count)
+}
+
+#[cold]
+#[inline(never)]
+fn try_unpack_exact_general(regs: &mut RegSlice, base: usize, src: usize, n: usize) -> bool {
+    let source = &regs[src];
     if let Some(items) = source.as_tuple() {
         if items.len() != n {
             return false;
@@ -60,18 +91,52 @@ fn try_unpack_exact_inline(
         }
         return true;
     }
-    if source.list_len() != Some(n) {
-        return false;
+    enum ListUnpack {
+        Pair(Value, Value),
+        Triple(Value, Value, Value),
+        General(Value),
+        Mismatch,
     }
-    let owner = source.clone();
-    // The read guard is held across the stores: dropping an old destination
-    // value only queues weakref/finalizer work and never re-enters Python, so
-    // nothing can take a conflicting `borrow_mut` on this list meanwhile.
-    let items = owner.as_list().expect("list was just observed");
-    for (offset, item) in items.iter().enumerate() {
-        regs[base + offset] = item.clone();
+    let list_unpack = {
+        let source = &regs[src];
+        if let Some(items) = source.as_list() {
+            if items.len() != n {
+                ListUnpack::Mismatch
+            } else if n == 2 {
+                ListUnpack::Pair(items[0].clone(), items[1].clone())
+            } else if n == 3 {
+                ListUnpack::Triple(items[0].clone(), items[1].clone(), items[2].clone())
+            } else {
+                ListUnpack::General(source.clone())
+            }
+        } else {
+            ListUnpack::Mismatch
+        }
+    };
+    match list_unpack {
+        ListUnpack::Pair(a, b) => {
+            regs[base] = a;
+            regs[base + 1] = b;
+            true
+        }
+        ListUnpack::Triple(a, b, c) => {
+            regs[base] = a;
+            regs[base + 1] = b;
+            regs[base + 2] = c;
+            true
+        }
+        ListUnpack::General(owner) => {
+            // The read guard is held across the stores: dropping an old destination
+            // value only queues weakref/finalizer work and never re-enters Python, so
+            // nothing can take a conflicting `borrow_mut` on this list meanwhile.
+            let items = owner.as_list().expect("list was just observed");
+            for (offset, item) in items.iter().enumerate() {
+                regs[base + offset] = item.clone();
+            }
+            true
+        }
+        ListUnpack::Mismatch => false,
     }
-    true
 }
 
 fn store_register_values(

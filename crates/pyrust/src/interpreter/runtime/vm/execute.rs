@@ -1293,7 +1293,13 @@ impl Interpreter {
                 Insn::GetIter(slot, src) => {
                     let src_val = vm_try!(vm_read(&regs, *src, num_locals));
                     let slot_idx = *slot as usize;
-                    iters[slot_idx] = Some(vm_try!(self.make_loop_iter_state(src_val)));
+                    iters[slot_idx] = Some(vm_try!(self.make_loop_iter_state_for_site(
+                        src_val,
+                        code,
+                        pc,
+                        *slot,
+                        regs.len(),
+                    )));
                     if slot_idx < iter_next_cache.len() {
                         iter_next_cache[slot_idx] = None;
                     }
@@ -1313,6 +1319,12 @@ impl Interpreter {
                                         self.exec_for_iter_plain_gen(*dst, *slot, exit_pc, &mut st)
                                     );
                                     continue 'vm;
+                                }
+                                LoopFastOutcome::MapFast => {
+                                    match vm_try!(self.exec_for_iter_map_fast(state)) {
+                                        Some(v) => regs[*dst as usize] = v,
+                                        None => pc = jump_pc!(*offset),
+                                    }
                                 }
                                 LoopFastOutcome::UserDefined => {
                                     let slot_idx = *slot as usize;
@@ -1359,9 +1371,9 @@ impl Interpreter {
                                 LoopFastOutcome::Advanced => {}
                                 LoopFastOutcome::Exhausted => pc = exit_pc,
                                 LoopFastOutcome::Error(error) => vm_try!(Err(error)),
-                                LoopFastOutcome::PlainGenerator | LoopFastOutcome::UserDefined => {
-                                    pc -= 1
-                                }
+                                LoopFastOutcome::PlainGenerator
+                                | LoopFastOutcome::MapFast
+                                | LoopFastOutcome::UserDefined => pc -= 1,
                             }
                         }
                         None => pc = exit_pc,
@@ -1392,9 +1404,9 @@ impl Interpreter {
                                 }
                                 LoopFastOutcome::Exhausted => pc = exit_pc,
                                 LoopFastOutcome::Error(error) => vm_try!(Err(error)),
-                                LoopFastOutcome::PlainGenerator | LoopFastOutcome::UserDefined => {
-                                    pc -= 1
-                                }
+                                LoopFastOutcome::PlainGenerator
+                                | LoopFastOutcome::MapFast
+                                | LoopFastOutcome::UserDefined => pc -= 1,
                             }
                         }
                         None => pc = exit_pc,
