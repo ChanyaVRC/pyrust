@@ -40,9 +40,10 @@ const TRAMP_ARENA_CAPACITY: usize = 16 * 1024;
 /// `f.__defaults__` / `del f.__defaults__` override realigns or removes the
 /// defaults, so those functions decline and take the canonical binder, which
 /// raises the exact CPython `TypeError` on a shortfall.
+#[cold]
 #[inline(never)]
 fn vm_tramp_omitted_defaults_ok(f: &pyrust_core::UserFunction, nsupplied: usize) -> bool {
-    f.trampoline_arity.get() != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
+    f.trampoline_arity.get() < pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
         && f.defaults_override.borrow().is_none()
         && f.params
             .get(nsupplied..)
@@ -50,21 +51,21 @@ fn vm_tramp_omitted_defaults_ok(f: &pyrust_core::UserFunction, nsupplied: usize)
 }
 
 /// Cheap bound-method pre-check: can a call supplying `nsupplied` positional
-/// arguments (receiver included) possibly enter the trampoline of a callee with
-/// the precomputed `trampoline_arity`? True for an exact-arity call, and for an
-/// under-supplied call to a trampoline-eligible callee, which
-/// [`vm_tramp_check_gate`] then validates against the callee's defaults and
-/// declines (falling back to the canonical binder) when they cannot fill the gap
-/// (#3421).
+/// arguments (receiver included) possibly enter the plain positional trampoline
+/// of a callee with the precomputed `trampoline_arity`? True for an exact-arity
+/// plain call or an under-supplied plain call (whose omitted defaults are
+/// validated by [`vm_tramp_omitted_defaults_ok`]); false for `*args`-only
+/// (`TRAMPOLINE_VARARGS_FLAG`, handled directly by `vm_tramp_try_variadic`'s
+/// fast lane) and `TRAMPOLINE_INELIGIBLE` callees (#3421, #4144).
 ///
-/// Exact arity short-circuits on one integer compare, so it costs the same as
-/// the strict equality it replaces.
+/// Exact plain arity short-circuits on one integer compare, so it costs the
+/// same as the strict equality it replaces.
 #[inline(always)]
 fn vm_tramp_arity_may_fit(trampoline_arity: u16, nsupplied: usize) -> bool {
     let arity = trampoline_arity as usize;
     arity == nsupplied
         || (arity > nsupplied
-            && trampoline_arity != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE)
+            && trampoline_arity < pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG)
 }
 
 /// Bind the omitted trailing parameters of a call that supplied `nsupplied`
@@ -87,6 +88,80 @@ fn vm_tramp_fill_omitted_defaults(
             arena[base + r as usize] = default.clone();
         }
     }
+}
+
+/// Write omitted trailing default parameters directly into uninitialized
+/// `tramp_arena` spare capacity (`dst[nsupplied..arity]`), avoiding both an
+/// upfront `Value::unset()` fill and per-slot `Drop` of `Value::unset()`
+/// (#4144).
+///
+/// # Safety
+/// `dst.add(nsupplied..arity)` must point to valid writable uninitialized
+/// memory, and `f.params[nsupplied..arity]` must all have `default.is_some()`
+/// (already validated before calling).
+#[cold]
+#[inline(never)]
+unsafe fn vm_tramp_write_omitted_defaults_uninit(
+    dst: *mut Value,
+    f: &pyrust_core::UserFunction,
+    nsupplied: usize,
+    arity: usize,
+) {
+    for i in nsupplied..arity {
+        let default = f.params[i]
+            .default
+            .as_ref()
+            .expect("omitted default validated before trampoline bind");
+        // SAFETY: caller guarantees `dst.add(i)` is valid uninit spare capacity.
+        unsafe {
+            dst.add(i).write(default.clone());
+        }
+    }
+}
+
+/// Cold diagnostic helper: drop the `written` values already placed into
+/// uninitialized `tramp_arena` spare capacity at `dst[0..written]` and return
+/// the exact `vm_read` error for the unset register `bad_reg` (#4144).
+///
+/// # Safety
+/// `dst[0..written]` must be valid initialized `Value`s.
+#[cold]
+#[inline(never)]
+unsafe fn vm_tramp_cleanup_unset_arg(
+    dst: *mut Value,
+    written: usize,
+    regs: &[Value],
+    bad_reg: u32,
+    num_locals: u32,
+) -> PyError {
+    for j in 0..written {
+        // SAFETY: caller guarantees `dst.add(j)` was initialized before bailing out.
+        unsafe {
+            std::ptr::drop_in_place(dst.add(j));
+        }
+    }
+    vm_read(regs, bad_reg, num_locals).expect_err("unset argument register must fail vm_read")
+}
+
+/// Cold diagnostic helper: locate the first unset argument register in
+/// `base..base + count` and produce the exact `vm_read` error (#4144).
+#[cold]
+#[inline(never)]
+fn vm_tramp_unset_arg_err(regs: &[Value], base: u32, count: usize, num_locals: u32) -> PyError {
+    for i in 0..count {
+        if let Err(err) = vm_read(regs, base + i as u32, num_locals) {
+            return err;
+        }
+    }
+    unreachable!("vm_tramp_unset_arg_err called without an unset argument register")
+}
+
+/// One-time cold allocation of the fixed-capacity `tramp_arena` buffer (#4144).
+#[cold]
+#[inline(never)]
+fn vm_tramp_arena_init(tramp_arena: &mut Vec<Value>) {
+    debug_assert!(tramp_arena.is_empty());
+    tramp_arena.reserve_exact(TRAMP_ARENA_CAPACITY);
 }
 
 /// Gate check shared by plain-function and bound-method trampolining (#2234 / #2345 / #3159).
@@ -120,8 +195,13 @@ fn vm_tramp_check_gate<'a>(
     extra_slots: usize,
     tramp_arena: &mut Vec<Value>,
 ) -> Option<(&'a crate::bytecode::FnCode, usize)> {
-    let arity = f.trampoline_arity.get() as usize;
-    if nsupplied != arity && (nsupplied > arity || !vm_tramp_omitted_defaults_ok(f, nsupplied)) {
+    let raw = f.trampoline_arity.get();
+    let arity = raw as usize;
+    if nsupplied != arity
+        && (raw >= pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
+            || nsupplied > arity
+            || !vm_tramp_omitted_defaults_ok(f, nsupplied))
+    {
         return None;
     }
     if !exc_handlers.is_empty() {
@@ -137,6 +217,13 @@ fn vm_tramp_check_gate<'a>(
         .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())?;
     debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
     debug_assert_eq!(f.params.len(), arity);
+    debug_assert!(
+        f.param_binds
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == pyrust_core::ParamBind::Reg(i as u32))
+    );
+    debug_assert!(arity <= callee_code.num_regs as usize);
     debug_assert!(
         !f.params
             .iter()
@@ -213,15 +300,26 @@ fn vm_tramp_bind_param(
     }
 }
 
-/// The `*args` tuple of a trampolined variadic call (#3637): the shared empty
-/// singleton or inline storage up to three elements, as
-/// [`Value::tuple_from_slice`] builds them.
+/// The `*args` tuple of a trampolined variadic call (#3637, #4144): the shared
+/// empty singleton or inline storage up to three elements, moving owned items
+/// directly into `SmallTuple2`/`SmallTuple3` without a second clone.
 #[inline]
-fn vm_tramp_star_tuple(items: smallvec::SmallVec<[Value; 4]>) -> Value {
-    if items.len() <= 3 {
-        Value::tuple_from_slice(&items)
-    } else {
-        Value::tuple(items.into_vec())
+fn vm_tramp_star_tuple(mut items: smallvec::SmallVec<[Value; 4]>) -> Value {
+    match items.len() {
+        0 => Value::tuple_from_slice(&[]),
+        1 => Value::tuple_from_slice(&items),
+        2 => {
+            let b = items.pop().unwrap();
+            let a = items.pop().unwrap();
+            Value::tuple_pair(a, b)
+        }
+        3 => {
+            let c = items.pop().unwrap();
+            let b = items.pop().unwrap();
+            let a = items.pop().unwrap();
+            Value::tuple_triple(a, b, c)
+        }
+        _ => Value::tuple(items.into_vec()),
     }
 }
 
@@ -243,11 +341,7 @@ fn vm_tramp_empty_kwargs() -> Value {
 #[inline(always)]
 fn vm_tramp_arena_reserve(slots: usize, tramp_arena: &mut Vec<Value>) -> Option<usize> {
     if tramp_arena.capacity() == 0 {
-        // Reserve once while no slices are live so later `resize`s never
-        // reallocate (which would dangle saved/active `RegSlice`s across both
-        // this entry and any enclosing nested VM entries).
-        debug_assert!(tramp_arena.is_empty());
-        tramp_arena.reserve_exact(TRAMP_ARENA_CAPACITY);
+        vm_tramp_arena_init(tramp_arena);
     }
     let base = tramp_arena.len();
     if base
@@ -314,28 +408,46 @@ impl Interpreter {
         // alive until return restores `saved_cells` (#452 / #2348 / #3159).
         let callee_cells = CellSlice::from_slice(&view_fn.closure_cells);
         let new_regs = unsafe { RegSlice::from_raw(new_ptr, num_regs) };
-        self.tramp_stack.push(TrampFrame {
-            _depth_guard: depth_guard,
-            saved_regs: std::mem::replace(st.regs, new_regs),
-            saved_cells: *st.cells,
-            saved_pc: *st.pc,
-            dst,
-            saved_base: *st.tramp_active_base,
-            saved_code_ptr: *st.code_ptr,
-            saved_num_locals: *st.num_locals,
-            saved_env,
-            memo_key,
-            parked_iter_slots: NO_PARKED_ITER_SLOTS,
-        });
-        // Publish a frame view so `locals()` / `sys._getframe()` / tracebacks
-        // observe this trampolined frame like a natively-called one.
-        self.vm_frame_views.push(VmFrameView::function_frame(
-            unsafe { std::ptr::NonNull::new_unchecked(new_ptr) },
-            num_regs,
-            callee_cells,
-            view_fn,
-            callee_is_class_method,
-        ));
+        // Reserve both slots up front and write every field directly into spare
+        // capacity so neither the 88 B `TrampFrame` nor the 48 B `VmFrameView`
+        // passes through a stack temporary / out-of-line `memcpy` (#4028, #4144).
+        // `tramp_frame_fields` enforces exhaustiveness at compile time.
+        self.tramp_stack.reserve(1);
+        self.vm_frame_views.reserve(1);
+        // SAFETY: `reserve(1)` guarantees spare capacity at `len()`. Every field
+        // of both structs is initialized before `set_len(len + 1)` publishes it.
+        unsafe {
+            use std::ptr::addr_of_mut;
+            let len = self.tramp_stack.len();
+            let frame = self.tramp_stack.as_mut_ptr().add(len);
+            addr_of_mut!((*frame)._depth_guard).write(depth_guard);
+            addr_of_mut!((*frame).saved_regs).write(std::mem::replace(st.regs, new_regs));
+            addr_of_mut!((*frame).saved_cells).write(*st.cells);
+            addr_of_mut!((*frame).saved_pc).write(*st.pc);
+            addr_of_mut!((*frame).dst).write(dst);
+            addr_of_mut!((*frame).saved_base).write(*st.tramp_active_base);
+            addr_of_mut!((*frame).saved_code_ptr).write(*st.code_ptr);
+            addr_of_mut!((*frame).saved_num_locals).write(*st.num_locals);
+            addr_of_mut!((*frame).saved_env).write(saved_env);
+            addr_of_mut!((*frame).memo_key).write(memo_key);
+            addr_of_mut!((*frame).parked_iter_slots).write(NO_PARKED_ITER_SLOTS);
+            self.tramp_stack.set_len(len + 1);
+
+            // Publish a frame view so `locals()` / `sys._getframe()` / tracebacks
+            // observe this trampolined frame like a natively-called one.
+            let vlen = self.vm_frame_views.len();
+            let view = self.vm_frame_views.as_mut_ptr().add(vlen);
+            let owner = if callee_is_class_method {
+                crate::interpreter::FrameOwner::ClassMethod(view_fn)
+            } else {
+                crate::interpreter::FrameOwner::Function(view_fn)
+            };
+            addr_of_mut!((*view).regs_ptr).write(std::ptr::NonNull::new_unchecked(new_ptr));
+            addr_of_mut!((*view).regs_len).write(num_regs);
+            addr_of_mut!((*view).cells).write(callee_cells);
+            addr_of_mut!((*view).owner).write(owner);
+            self.vm_frame_views.set_len(vlen + 1);
+        }
         *st.tramp_active_base = base;
         *st.code_ptr = callee_code_ptr;
         *st.num_locals = callee_num_locals;
@@ -409,8 +521,11 @@ impl Interpreter {
     }
 
     /// Direct owned-`Rc<UserFunction>` trampoline entry used by `Insn::Call`
-    /// (#2924): moves `func` into `VmFrameView` without cloning a second `Rc`,
-    /// or hands it back on gate rejection.
+    /// (#2924, #4144): moves `func` into `VmFrameView` without cloning a second
+    /// `Rc`, validates and writes positional args in a single pass directly into
+    /// uninitialized `tramp_arena` spare capacity (zero `extend_unset` overwrite,
+    /// zero `Drop` of `Value::unset()`, zero `param_binds` lookup), or hands
+    /// `func` back on gate rejection.
     #[inline(always)]
     fn vm_tramp_try_user_fn(
         &mut self,
@@ -440,22 +555,35 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
+        let arity = func.trampoline_arity.get() as usize;
         debug_assert_eq!(self.tramp_arena.len(), base);
-        Value::extend_unset(&mut self.tramp_arena, num_regs);
-        for i in 0..nparams {
-            let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
-                Ok(v) => v,
-                Err(e) => {
-                    Value::truncate_values(&mut self.tramp_arena, base);
-                    return Ok(TrampEnter::VmErr(e));
+        // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+        // `arity <= num_regs`, and `param_binds[0..arity] == Reg(0..arity)`.
+        unsafe {
+            let dst = self.tramp_arena.as_mut_ptr().add(base);
+            if nparams != 0 {
+                let start = func_reg as usize + 1;
+                let args_slice = &(**st.regs)[start..start + nparams];
+                for (i, arg) in args_slice.iter().enumerate() {
+                    if arg.is_unset() {
+                        return Ok(TrampEnter::VmErr(vm_tramp_cleanup_unset_arg(
+                            dst,
+                            i,
+                            st.regs,
+                            func_reg + 1 + i as u32,
+                            *st.num_locals,
+                        )));
+                    }
+                    dst.add(i).write(arg.clone());
                 }
-            };
-            if let pyrust_core::ParamBind::Reg(r) = func.param_binds[i] {
-                self.tramp_arena[base + r as usize] = v;
             }
-        }
-        if nparams < func.trampoline_arity.get() as usize {
-            vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, &func, nparams);
+            if nparams < arity {
+                vm_tramp_write_omitted_defaults_uninit(dst, &func, nparams, arity);
+            }
+            for i in arity..num_regs {
+                dst.add(i).write(Value::unset());
+            }
+            self.tramp_arena.set_len(base + num_regs);
         }
         if let Some(slot) = func.self_bind {
             self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&func));
@@ -506,22 +634,35 @@ impl Interpreter {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
+        let arity = f.trampoline_arity.get() as usize;
         debug_assert_eq!(self.tramp_arena.len(), base);
-        Value::extend_unset(&mut self.tramp_arena, num_regs);
-        for i in 0..nparams {
-            let v = match vm_read(st.regs, func_reg + 1 + i as u32, *st.num_locals) {
-                Ok(v) => v,
-                Err(e) => {
-                    Value::truncate_values(&mut self.tramp_arena, base);
-                    return Ok(TrampEnter::VmErr(e));
+        // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+        // `arity <= num_regs`, and `param_binds[0..arity] == Reg(0..arity)`.
+        unsafe {
+            let dst = self.tramp_arena.as_mut_ptr().add(base);
+            if nparams != 0 {
+                let start = func_reg as usize + 1;
+                let args_slice = &(**st.regs)[start..start + nparams];
+                for (i, arg) in args_slice.iter().enumerate() {
+                    if arg.is_unset() {
+                        return Ok(TrampEnter::VmErr(vm_tramp_cleanup_unset_arg(
+                            dst,
+                            i,
+                            st.regs,
+                            func_reg + 1 + i as u32,
+                            *st.num_locals,
+                        )));
+                    }
+                    dst.add(i).write(arg.clone());
                 }
-            };
-            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[i] {
-                self.tramp_arena[base + r as usize] = v;
             }
-        }
-        if nparams < f.trampoline_arity.get() as usize {
-            vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, f, nparams);
+            if nparams < arity {
+                vm_tramp_write_omitted_defaults_uninit(dst, f, nparams, arity);
+            }
+            for i in arity..num_regs {
+                dst.add(i).write(Value::unset());
+            }
+            self.tramp_arena.set_len(base + num_regs);
         }
         if let Some(slot) = f.self_bind {
             self.tramp_arena[base + slot as usize] = func_val.clone();
@@ -542,8 +683,9 @@ impl Interpreter {
         Ok(TrampEnter::Entered)
     }
 
-    /// Bound-method trampoline entry (#2345): binds `recv` to param 0 (`self`)
-    /// and `args_base .. args_base + argc` to params `1..=argc`.
+    /// Bound-method trampoline entry (#2345, #4144): binds `recv` to param 0
+    /// (`self`) and `args_base .. args_base + argc` to params `1..=argc` in a
+    /// single pass directly into uninitialized `tramp_arena` spare capacity.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn vm_tramp_try_method(
@@ -575,25 +717,200 @@ impl Interpreter {
         let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
+        let nsupplied = (argc as usize) + 1;
+        let arity = f.trampoline_arity.get() as usize;
         debug_assert_eq!(self.tramp_arena.len(), base);
-        Value::extend_unset(&mut self.tramp_arena, num_regs);
-        if let pyrust_core::ParamBind::Reg(r) = f.param_binds[0] {
-            self.tramp_arena[base + r as usize] = recv;
-        }
-        for i in 0..argc as u32 {
-            let v = match vm_read(st.regs, args_base + i, *st.num_locals) {
-                Ok(v) => v,
-                Err(e) => {
-                    Value::truncate_values(&mut self.tramp_arena, base);
-                    return Ok(TrampEnter::VmErr(e));
+        // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+        // `arity <= num_regs`, and `param_binds[0..arity] == Reg(0..arity)`.
+        unsafe {
+            let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+            dst_ptr.write(recv);
+            if argc != 0 {
+                let start = args_base as usize;
+                let args_slice = &(**st.regs)[start..start + argc as usize];
+                for (i, arg) in args_slice.iter().enumerate() {
+                    if arg.is_unset() {
+                        return Ok(TrampEnter::VmErr(vm_tramp_cleanup_unset_arg(
+                            dst_ptr,
+                            1 + i,
+                            st.regs,
+                            args_base + i as u32,
+                            *st.num_locals,
+                        )));
+                    }
+                    dst_ptr.add(1 + i).write(arg.clone());
                 }
+            }
+            if nsupplied < arity {
+                vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, nsupplied, arity);
+            }
+            for i in arity..num_regs {
+                dst_ptr.add(i).write(Value::unset());
+            }
+            self.tramp_arena.set_len(base + num_regs);
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            Rc::clone(f),
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Fast positional `*args`-only lane inside [`Self::vm_tramp_try_variadic`]
+    /// (#4144): uses the precomputed `TRAMPOLINE_VARARGS_FLAG | nfixed` tag to
+    /// skip `variadic_trampoline_shape`, `params`/`param_binds` scans, double
+    /// `precompiled_code` downcasts, `SmallVec` double-cloning, and
+    /// `defaults_override` borrowing when `nsupplied >= nfixed`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn vm_tramp_enter_varargs_fast(
+        &mut self,
+        dst: u32,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Option<Value>,
+        args_base: u32,
+        argc: u8,
+        nfixed: usize,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let has_recv = recv.is_some();
+        let nsupplied = (argc as usize) + usize::from(has_recv);
+        if nsupplied < nfixed
+            && (f.defaults_override.borrow().is_some()
+                || f.params[nsupplied..nfixed]
+                    .iter()
+                    .any(|p| p.default.is_none()))
+        {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        if !st.exc_handlers.is_empty() {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let Some(callee_code) = f
+            .precompiled_code
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
+        else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
+        debug_assert_eq!(f.params.len(), nfixed + 1);
+        debug_assert!(f.params[nfixed].is_args);
+        debug_assert!(
+            f.param_binds
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == pyrust_core::ParamBind::Reg(i as u32))
+        );
+        debug_assert!(nfixed < callee_code.num_regs as usize);
+        let num_regs = callee_code.num_regs as usize;
+        let Some(base) = vm_tramp_arena_reserve(num_regs, &mut self.tramp_arena) else {
+            return Ok(TrampEnter::Fallback(()));
+        };
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        let args_slice: &[Value] = if argc == 0 {
+            &[]
+        } else {
+            let start = args_base as usize;
+            &(**st.regs)[start..start + argc as usize]
+        };
+        if args_slice.iter().any(Value::is_unset) {
+            return Ok(TrampEnter::VmErr(vm_tramp_unset_arg_err(
+                st.regs,
+                args_base,
+                argc as usize,
+                *st.num_locals,
+            )));
+        }
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        if let Some(recv) = recv {
+            if nfixed > 0 {
+                let fixed_from_args = (nfixed - 1).min(args_slice.len());
+                let star_tuple = if args_slice.len() > nfixed - 1 {
+                    Value::tuple_from_slice(&args_slice[nfixed - 1..])
+                } else {
+                    Value::tuple_from_slice(&[])
+                };
+                // SAFETY: `base + num_regs <= capacity`, `nfixed < num_regs`,
+                // and `param_binds[0..=nfixed] == Reg(0..=nfixed)`.
+                unsafe {
+                    let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                    dst_ptr.write(recv);
+                    for (i, arg) in args_slice[..fixed_from_args].iter().enumerate() {
+                        dst_ptr.add(1 + i).write(arg.clone());
+                    }
+                    if nsupplied < nfixed {
+                        vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, nsupplied, nfixed);
+                    }
+                    dst_ptr.add(nfixed).write(star_tuple);
+                    for i in (nfixed + 1)..num_regs {
+                        dst_ptr.add(i).write(Value::unset());
+                    }
+                    self.tramp_arena.set_len(base + num_regs);
+                }
+            } else {
+                let star_tuple = match args_slice {
+                    [] => Value::tuple_from_slice(std::slice::from_ref(&recv)),
+                    [a] => Value::tuple_pair(recv, a.clone()),
+                    [a, b] => Value::tuple_triple(recv, a.clone(), b.clone()),
+                    _ => {
+                        let mut items = Vec::with_capacity(1 + args_slice.len());
+                        items.push(recv);
+                        items.extend(args_slice.iter().cloned());
+                        Value::tuple(items)
+                    }
+                };
+                // SAFETY: `1 <= num_regs` and `param_binds[0] == Reg(0)`.
+                unsafe {
+                    let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                    dst_ptr.write(star_tuple);
+                    for i in 1..num_regs {
+                        dst_ptr.add(i).write(Value::unset());
+                    }
+                    self.tramp_arena.set_len(base + num_regs);
+                }
+            }
+        } else {
+            let nbound = args_slice.len().min(nfixed);
+            let star_tuple = if args_slice.len() > nfixed {
+                Value::tuple_from_slice(&args_slice[nfixed..])
+            } else {
+                Value::tuple_from_slice(&[])
             };
-            if let pyrust_core::ParamBind::Reg(r) = f.param_binds[1 + i as usize] {
-                self.tramp_arena[base + r as usize] = v;
+            // SAFETY: `base + num_regs <= capacity`, `nfixed < num_regs`,
+            // and `param_binds[0..=nfixed] == Reg(0..=nfixed)`.
+            unsafe {
+                let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                for (i, arg) in args_slice[..nbound].iter().enumerate() {
+                    dst_ptr.add(i).write(arg.clone());
+                }
+                if args_slice.len() < nfixed {
+                    vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, args_slice.len(), nfixed);
+                }
+                dst_ptr.add(nfixed).write(star_tuple);
+                for i in (nfixed + 1)..num_regs {
+                    dst_ptr.add(i).write(Value::unset());
+                }
+                self.tramp_arena.set_len(base + num_regs);
             }
         }
-        if (argc as usize) + 1 < f.trampoline_arity.get() as usize {
-            vm_tramp_fill_omitted_defaults(&mut self.tramp_arena, base, f, argc as usize + 1);
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(f));
         }
         self.vm_tramp_commit_frame(
             dst,
@@ -982,8 +1299,24 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || f.defaults_override.borrow().is_some()
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(TrampEnter::Fallback(()));
+        }
+        let raw_arity = f.trampoline_arity.get();
+        if raw_arity != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
+            && raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG != 0
         {
+            return self.vm_tramp_enter_varargs_fast(
+                dst,
+                f,
+                recv,
+                args_base,
+                argc,
+                (raw_arity & pyrust_core::UserFunction::TRAMPOLINE_ARITY_MASK) as usize,
+                st,
+            );
+        }
+        if f.defaults_override.borrow().is_some() {
             return Ok(TrampEnter::Fallback(()));
         }
         let Some(shape) = Self::variadic_trampoline_shape(f) else {

@@ -377,6 +377,19 @@ impl UserFunction {
     /// function cannot enter the VM call trampoline (#3159).
     pub const TRAMPOLINE_INELIGIBLE: u16 = u16::MAX;
 
+    /// High bit of [`Self::trampoline_arity`] marking a positional `*args`-only
+    /// trampoline-eligible callee (#4144): `nfixed` fixed positional parameters
+    /// (`0..TRAMPOLINE_ARITY_MASK`) followed by `*args` as the last parameter
+    /// (no `**kwargs`, no keyword-only parameters, no own cells, no exception
+    /// handlers, non-generator, non-coroutine). Plain exact-arity calls still
+    /// match `nsupplied == trampoline_arity` in a single integer compare because
+    /// call-site `argc <= 256 < TRAMPOLINE_VARARGS_FLAG`.
+    pub const TRAMPOLINE_VARARGS_FLAG: u16 = 0x8000;
+
+    /// Mask extracting `nfixed` from a [`Self::TRAMPOLINE_VARARGS_FLAG`]-tagged
+    /// [`Self::trampoline_arity`] value (#4144).
+    pub const TRAMPOLINE_ARITY_MASK: u16 = 0x7FFF;
+
     /// `f.__name__`: the user override (`f.__name__ = …`) when set, else the
     /// declared `name` (#2256).
     pub fn effective_name(&self) -> String {
