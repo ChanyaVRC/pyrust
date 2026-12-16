@@ -3,6 +3,7 @@
 use smallvec::SmallVec;
 
 use crate::ast::CaretSpan;
+use crate::bytecode::insn_meta::{for_each_read, for_each_write};
 use crate::bytecode::{Insn, InsnDesc, NO_ARGS_SPLAT, NO_KWARGS, NO_METACLASS, Reg, push_desc};
 use crate::value::ValueKind;
 
@@ -143,11 +144,11 @@ impl BytecodeEmitter<'_> {
             }
             MirOp::BuildTuple(elems) => {
                 let block_start_pc = self.block_pc[block.id.0 as usize];
-                self.emit_seq_build(block_start_pc, elems, dst_reg, true, ln, sp);
+                self.emit_seq_build(block_start_pc, inst_pos, elems, dst_reg, true, ln, sp);
             }
             MirOp::BuildList(elems) => {
                 let block_start_pc = self.block_pc[block.id.0 as usize];
-                self.emit_seq_build(block_start_pc, elems, dst_reg, false, ln, sp);
+                self.emit_seq_build(block_start_pc, inst_pos, elems, dst_reg, false, ln, sp);
             }
             MirOp::SideEffectInsn { insn, uses, defs } => {
                 let block_start_pc = self.block_pc[block.id.0 as usize];
@@ -175,6 +176,7 @@ impl BytecodeEmitter<'_> {
                 }
                 if self.try_emit_windowed_insn(
                     block_start_pc,
+                    inst_pos,
                     insn,
                     uses,
                     &use_regs,
@@ -203,12 +205,15 @@ impl BytecodeEmitter<'_> {
     }
 
     /// Populate the contiguous scratch window `win_base .. win_base + slot_vals.len()`
-    /// with `slot_vals`, retargeting trailing single-use, register-operand-free loads
-    /// (`LoadConst`, `LoadNone`, `LoadGlobal`, `LoadCell`) in the current basic block
-    /// directly into their target window slots instead of emitting redundant `Move`s.
+    /// with `slot_vals`, retargeting trailing single-use producers
+    /// (`LoadConst`, `LoadNone`, `LoadGlobal`, `LoadCell`, `BinOp`, `BinOpConst`,
+    /// `BinOpImm`, `UnaryOp`, `GetAttr`, `GetItem`, `FormatValue`) in the current
+    /// basic block directly into their target window slots instead of emitting
+    /// redundant `Move`s.
     fn emit_window_operands(
         &mut self,
         block_start_pc: usize,
+        inst_pos: usize,
         win_base: Reg,
         slot_vals: &[Val],
         ln: u32,
@@ -225,7 +230,10 @@ impl BytecodeEmitter<'_> {
             let r = self.reg_of(v);
             slot_regs.push(r);
             eligible.push(
-                self.use_count[v.0 as usize] == 1 && r >= self.func.num_locals && r < win_base,
+                self.use_count[v.0 as usize] == 1
+                    && self.end_pos[v.0 as usize] <= inst_pos
+                    && r >= self.func.num_locals
+                    && r < win_base,
             );
         }
 
@@ -233,31 +241,60 @@ impl BytecodeEmitter<'_> {
         let mut retarget_pc: SmallVec<[usize; 8]> =
             smallvec::smallvec![usize::MAX; slot_vals.len()];
 
-        // Walk backward over the trailing run of single-def, register-operand-free
-        // loads in the current basic block. Stop at the first non-load instruction
-        // (calls, moves, yields, ops with source registers, exception boundaries)
-        // or at `block_start_pc`.
+        // Walk backward over the trailing run of single-def retargetable
+        // producers in the current basic block. Stop at the first
+        // non-retargetable instruction (calls, moves, yields, stores, checks,
+        // exception boundaries) or at `block_start_pc`.
+        //
+        // Track every register read or written by instructions strictly after
+        // `pc` (`pc + 1 .. self.insns.len()`) using `bytecode::insn_meta` so
+        // we never retarget:
+        // - a producer whose `old_dst` is read or overwritten later (e.g., an
+        //   earlier reused temp sharing the same physical register), or
+        // - into a `target_slot` (`win_base + k`) that is read or written by a
+        //   later instruction in the suffix.
+        let mut suffix_reads: SmallVec<[Reg; 16]> = SmallVec::new();
+        let mut suffix_writes: SmallVec<[Reg; 16]> = SmallVec::new();
+
         let mut pc = self.insns.len();
         while pc > block_start_pc {
             pc -= 1;
-            let dst_mut = match &mut self.insns[pc] {
-                Insn::LoadConst(d, _)
-                | Insn::LoadNone(d)
-                | Insn::LoadGlobal(d, _)
-                | Insn::LoadCell(d, _) => d,
-                _ => break,
+            let Some(old_dst) = retargetable_producer_dst(&mut self.insns[pc]).map(|d| *d) else {
+                break;
             };
-            let old_dst = *dst_mut;
             if old_dst >= win_base {
                 break;
             }
-            if let Some(k) = (0..slot_regs.len())
-                .find(|&k| eligible[k] && !retargeted[k] && slot_regs[k] == old_dst)
+            if !suffix_reads.contains(&old_dst)
+                && !suffix_writes.contains(&old_dst)
+                && let Some(k) = (0..slot_regs.len()).find(|&k| {
+                    eligible[k]
+                        && !retargeted[k]
+                        && slot_regs[k] == old_dst
+                        && !suffix_reads.contains(&(win_base + k as Reg))
+                        && !suffix_writes.contains(&(win_base + k as Reg))
+                })
             {
-                *dst_mut = win_base + k as Reg;
+                let target_slot = win_base + k as Reg;
+                *retargetable_producer_dst(&mut self.insns[pc]).unwrap() = target_slot;
                 retargeted[k] = true;
                 retarget_pc[k] = pc;
+                // Record `old_dst` as written too so any earlier reused temp
+                // writing `old_dst` cannot falsely match.
+                if !suffix_writes.contains(&old_dst) {
+                    suffix_writes.push(old_dst);
+                }
             }
+            for_each_read(&self.insns[pc], &self.descs, |r| {
+                if !suffix_reads.contains(&r) {
+                    suffix_reads.push(r);
+                }
+            });
+            for_each_write(&self.insns[pc], &self.descs, |w| {
+                if !suffix_writes.contains(&w) {
+                    suffix_writes.push(w);
+                }
+            });
         }
 
         // Compute the pure non-raising suffix (`LoadConst`/`LoadNone`) at the end
@@ -315,9 +352,11 @@ impl BytecodeEmitter<'_> {
     /// When the operands already occupy consecutive registers (`r, r + 1, ...`),
     /// reuse `r` directly in place with zero `Move`s and zero scratch growth.
     /// Otherwise populate `self.scratch_base ..` via [`Self::emit_window_operands`].
+    #[allow(clippy::too_many_arguments)]
     fn emit_read_window_or_reuse(
         &mut self,
         block_start_pc: usize,
+        inst_pos: usize,
         slot_vals: &[Val],
         slot_regs: &[Reg],
         ln: u32,
@@ -328,7 +367,7 @@ impl BytecodeEmitter<'_> {
             return slot_regs[0];
         }
         let base = self.scratch_base;
-        self.emit_window_operands(block_start_pc, base, slot_vals, ln, sp);
+        self.emit_window_operands(block_start_pc, inst_pos, base, slot_vals, ln, sp);
         base
     }
 
@@ -348,6 +387,7 @@ impl BytecodeEmitter<'_> {
     fn emit_dual_read_windows(
         &mut self,
         block_start_pc: usize,
+        inst_pos: usize,
         combined_vals: &[Val],
         regs_a: &[Reg],
         regs_b: &[Reg],
@@ -380,12 +420,26 @@ impl BytecodeEmitter<'_> {
                     regs_a[0]
                 };
                 let base_b = self.scratch_base;
-                self.emit_window_operands(block_start_pc, base_b, &combined_vals[len_a..], ln, sp);
+                self.emit_window_operands(
+                    block_start_pc,
+                    inst_pos,
+                    base_b,
+                    &combined_vals[len_a..],
+                    ln,
+                    sp,
+                );
                 (base_a, base_b)
             }
             (false, true) => {
                 let base_a = self.scratch_base;
-                self.emit_window_operands(block_start_pc, base_a, &combined_vals[..len_a], ln, sp);
+                self.emit_window_operands(
+                    block_start_pc,
+                    inst_pos,
+                    base_a,
+                    &combined_vals[..len_a],
+                    ln,
+                    sp,
+                );
                 let base_b = if len_b == 0 {
                     self.scratch_base
                 } else {
@@ -395,7 +449,7 @@ impl BytecodeEmitter<'_> {
             }
             (false, false) => {
                 let base = self.scratch_base;
-                self.emit_window_operands(block_start_pc, base, combined_vals, ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, base, combined_vals, ln, sp);
                 (base, base + len_a as Reg)
             }
         }
@@ -405,12 +459,13 @@ impl BytecodeEmitter<'_> {
     /// `CallSuperMethod`, `CallExArgs`, `BuildConstKeyDict`, `BuildDict`,
     /// `BuildString`, `BuildSlice`, `GetSlice`, `MakeFunction`, `MakeClass`)
     /// using in-place contiguous window reuse and [`Self::emit_window_operands`]
-    /// so trailing single-use loads write directly into the window without
+    /// so trailing single-use producers write directly into the window without
     /// redundant `Move`s.
     #[allow(clippy::too_many_arguments)]
     fn try_emit_windowed_insn(
         &mut self,
         block_start_pc: usize,
+        inst_pos: usize,
         insn: &Insn,
         uses: &[Val],
         use_regs: &[Reg],
@@ -425,7 +480,7 @@ impl BytecodeEmitter<'_> {
                 debug_assert_eq!(uses.len(), 1 + *nargs as usize);
                 let obj = use_regs[0];
                 let args_base = self.scratch_base;
-                self.emit_window_operands(block_start_pc, args_base, &uses[1..], ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, args_base, &uses[1..], ln, sp);
                 self.emit(
                     Insn::CallMethod {
                         dst: effective_defs[0],
@@ -447,7 +502,7 @@ impl BytecodeEmitter<'_> {
             } => {
                 debug_assert_eq!(uses.len(), 1 + *total as usize);
                 let b = self.scratch_base;
-                self.emit_window_operands(block_start_pc, b, uses, ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, b, uses, ln, sp);
                 self.emit(
                     Insn::CallKw {
                         func: b,
@@ -468,7 +523,7 @@ impl BytecodeEmitter<'_> {
                 let mut desc = *self.func.descs[*desc_idx as usize].as_call_method_kw();
                 debug_assert_eq!(uses.len(), 1 + desc.total as usize);
                 let args_base = self.scratch_base;
-                self.emit_window_operands(block_start_pc, args_base, &uses[1..], ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, args_base, &uses[1..], ln, sp);
                 desc.dst = effective_defs[0];
                 desc.obj = use_regs[0];
                 desc.args_base = args_base;
@@ -480,7 +535,7 @@ impl BytecodeEmitter<'_> {
                 let mut desc = *self.func.descs[*desc_idx as usize].as_call_super_method();
                 debug_assert_eq!(uses.len(), 2 + desc.nargs as usize);
                 let args_base = self.scratch_base;
-                self.emit_window_operands(block_start_pc, args_base, &uses[2..], ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, args_base, &uses[2..], ln, sp);
                 desc.dst = effective_defs[0];
                 desc.func = use_regs[0];
                 desc.recv = use_regs[1];
@@ -493,7 +548,7 @@ impl BytecodeEmitter<'_> {
                 let mut desc = *self.func.descs[*desc_idx as usize].as_call_ex_args();
                 let win_len = 1 + desc.npos as usize + desc.nkw as usize;
                 let b = self.scratch_base;
-                self.emit_window_operands(block_start_pc, b, &uses[..win_len], ln, sp);
+                self.emit_window_operands(block_start_pc, inst_pos, b, &uses[..win_len], ln, sp);
                 let mut cursor = win_len;
                 if desc.args_splat != NO_ARGS_SPLAT {
                     desc.args_splat = use_regs[cursor];
@@ -517,8 +572,14 @@ impl BytecodeEmitter<'_> {
                 let new_desc = self.func.descs[*template_idx as usize].clone();
                 let n = new_desc.as_const_key_dict().keys.len();
                 debug_assert_eq!(uses.len(), n);
-                let val_base =
-                    self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                let val_base = self.emit_read_window_or_reuse(
+                    block_start_pc,
+                    inst_pos,
+                    uses,
+                    use_regs,
+                    ln,
+                    sp,
+                );
                 let new_idx = push_desc(&mut self.descs, new_desc);
                 self.emit(
                     Insn::BuildConstKeyDict {
@@ -533,7 +594,14 @@ impl BytecodeEmitter<'_> {
             }
             Insn::BuildDict(_, _, n, key_kind_hint) => {
                 debug_assert_eq!(uses.len(), (*n as usize) * 2);
-                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                let base = self.emit_read_window_or_reuse(
+                    block_start_pc,
+                    inst_pos,
+                    uses,
+                    use_regs,
+                    ln,
+                    sp,
+                );
                 self.emit(
                     Insn::BuildDict(effective_defs[0], base, *n, *key_kind_hint),
                     ln,
@@ -543,13 +611,27 @@ impl BytecodeEmitter<'_> {
             }
             Insn::BuildString(_, _, n) => {
                 debug_assert_eq!(uses.len(), *n as usize);
-                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                let base = self.emit_read_window_or_reuse(
+                    block_start_pc,
+                    inst_pos,
+                    uses,
+                    use_regs,
+                    ln,
+                    sp,
+                );
                 self.emit(Insn::BuildString(effective_defs[0], base, *n), ln, sp);
                 true
             }
             Insn::BuildSlice(_, _) => {
                 debug_assert_eq!(uses.len(), 3);
-                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                let base = self.emit_read_window_or_reuse(
+                    block_start_pc,
+                    inst_pos,
+                    uses,
+                    use_regs,
+                    ln,
+                    sp,
+                );
                 self.emit(Insn::BuildSlice(effective_defs[0], base), ln, sp);
                 true
             }
@@ -557,6 +639,7 @@ impl BytecodeEmitter<'_> {
                 debug_assert_eq!(uses.len(), 4);
                 let base = self.emit_read_window_or_reuse(
                     block_start_pc,
+                    inst_pos,
                     &uses[1..],
                     &use_regs[1..],
                     ln,
@@ -572,6 +655,7 @@ impl BytecodeEmitter<'_> {
                 debug_assert_eq!(uses.len(), defs_len + annots_len);
                 let (defs_base, annots_base) = self.emit_dual_read_windows(
                     block_start_pc,
+                    inst_pos,
                     uses,
                     &use_regs[..defs_len],
                     &use_regs[defs_len..],
@@ -606,6 +690,7 @@ impl BytecodeEmitter<'_> {
                     .is_some_and(|&r| r >= self.func.num_locals);
                 let (bases_base, kwarg_base) = self.emit_dual_read_windows(
                     block_start_pc,
+                    inst_pos,
                     &uses[cursor..],
                     bases_regs,
                     kwarg_regs,
@@ -658,7 +743,7 @@ impl BytecodeEmitter<'_> {
             let mut slot_vals: SmallVec<[Val; 8]> = SmallVec::with_capacity(1 + args.len());
             slot_vals.push(callee);
             slot_vals.extend_from_slice(args);
-            self.emit_window_operands(block_start_pc, b, &slot_vals, ln, sp);
+            self.emit_window_operands(block_start_pc, inst_pos, b, &slot_vals, ln, sp);
             b
         };
 
@@ -719,9 +804,11 @@ impl BytecodeEmitter<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_seq_build(
         &mut self,
         block_start_pc: usize,
+        inst_pos: usize,
         elems: &[Val],
         dst_reg: Reg,
         is_tuple: bool,
@@ -730,13 +817,34 @@ impl BytecodeEmitter<'_> {
     ) {
         let n = elems.len() as u32;
         let base = self.scratch_base;
-        self.emit_window_operands(block_start_pc, base, elems, ln, sp);
+        self.emit_window_operands(block_start_pc, inst_pos, base, elems, ln, sp);
         let insn = if is_tuple {
             Insn::BuildTuple(dst_reg, base, n)
         } else {
             Insn::BuildList(dst_reg, base, n)
         };
         self.emit(insn, ln, sp);
+    }
+}
+
+/// Return a mutable reference to the single destination register of a trailing
+/// instruction eligible for backward window retargeting, or `None` if the
+/// instruction is not in the retargetable producer set.
+#[inline]
+fn retargetable_producer_dst(insn: &mut Insn) -> Option<&mut Reg> {
+    match insn {
+        Insn::LoadConst(d, _)
+        | Insn::LoadNone(d)
+        | Insn::LoadGlobal(d, _)
+        | Insn::LoadCell(d, _)
+        | Insn::BinOp(d, _, _, _)
+        | Insn::BinOpConst(d, _, _, _, _)
+        | Insn::BinOpImm(d, _, _, _, _)
+        | Insn::UnaryOp(d, _, _)
+        | Insn::GetAttr(d, _, _)
+        | Insn::GetItem(d, _, _)
+        | Insn::FormatValue(d, _) => Some(d),
+        _ => None,
     }
 }
 

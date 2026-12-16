@@ -2176,3 +2176,295 @@ fn windowed_slice_ops_eliminate_moves_4177() {
         "del arr[i:j:2] should emit 0 Moves before BuildSlice: {bs:?}"
     );
 }
+
+// ── Op-to-window direct retargeting (#4181, Phase 4B) ───────────────────────
+
+#[test]
+fn op_to_window_retargets_call_expr_args_4181() {
+    use crate::bytecode::Insn;
+
+    // `fn_(a + b, c.x)`: BinOp and GetAttr retarget directly into `base+1` and
+    // `base+2`; only local callee `fn_` Moves.
+    let insns1 = lowered_insns("def f(fn_, a, b, c):\n    return fn_(a + b, c.x)\n");
+    let call1 = insns1
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(base1, 2) = insns1[call1] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&insns1[..call1]),
+        1,
+        "only local callee `fn_` should Move for fn_(a + b, c.x): {insns1:?}"
+    );
+    assert!(
+        insns1[..call1]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOp(d, _, _, _) if *d == base1 + 1)),
+        "BinOp(a + b) must retarget directly into base+1: {insns1:?}"
+    );
+    assert!(
+        insns1[..call1]
+            .iter()
+            .any(|i| matches!(i, Insn::GetAttr(d, _, _) if *d == base1 + 2)),
+        "GetAttr(c.x) must retarget directly into base+2: {insns1:?}"
+    );
+
+    // `fn_(arr[i], -x)`: GetItem and UnaryOp retarget directly into `base+1`
+    // and `base+2`; only local callee `fn_` Moves.
+    let insns2 = lowered_insns("def f(fn_, arr, i, x):\n    return fn_(arr[i], -x)\n");
+    let call2 = insns2
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(base2, 2) = insns2[call2] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&insns2[..call2]),
+        1,
+        "only local callee `fn_` should Move for fn_(arr[i], -x): {insns2:?}"
+    );
+    assert!(
+        insns2[..call2]
+            .iter()
+            .any(|i| matches!(i, Insn::GetItem(d, _, _) if *d == base2 + 1)),
+        "GetItem(arr[i]) must retarget directly into base+1: {insns2:?}"
+    );
+    assert!(
+        insns2[..call2]
+            .iter()
+            .any(|i| matches!(i, Insn::UnaryOp(d, _, _) if *d == base2 + 2)),
+        "UnaryOp(-x) must retarget directly into base+2: {insns2:?}"
+    );
+
+    // `fn_(a + 1, b + 2)`: BinOpConst retargets directly into `base+1` and `base+2`.
+    let insns3 = lowered_insns("def f(fn_, a, b):\n    return fn_(a + 1, b + 2)\n");
+    let call3 = insns3
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(base3, 2) = insns3[call3] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&insns3[..call3]),
+        1,
+        "only local callee `fn_` should Move for fn_(a + 1, b + 2): {insns3:?}"
+    );
+    assert!(
+        insns3[..call3]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == base3 + 1))
+            && insns3[..call3]
+                .iter()
+                .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == base3 + 2)),
+        "both BinOpConst args must retarget directly into base+1 and base+2: {insns3:?}"
+    );
+
+    // `obj.m(a + b, c.x)`: CallMethod needs ZERO Moves!
+    let insns4 = lowered_insns("def f(obj, a, b, c):\n    return obj.m(a + b, c.x)\n");
+    let cm = insns4
+        .iter()
+        .position(|i| matches!(i, Insn::CallMethod { nargs: 2, .. }))
+        .expect("expected CallMethod nargs=2");
+    assert_eq!(
+        total_moves(&insns4[..cm]),
+        0,
+        "obj.m(a + b, c.x) should emit 0 Moves before CallMethod: {insns4:?}"
+    );
+}
+
+#[test]
+fn op_to_window_retargets_fstring_list_and_dict_4181() {
+    use crate::bytecode::Insn;
+
+    // `f"{a + 1}:{c.x}"`: walks backward across intermediate `GetAttr` and
+    // `BinOpConst` to retarget both `FormatValue`s and `LoadConst` with 0 Moves.
+    let fs = lowered_insns("def f(a, c):\n    return f\"{a + 1}:{c.x}\"\n");
+    let bs = fs
+        .iter()
+        .position(|i| matches!(i, Insn::BuildString(_, _, 3)))
+        .expect("expected BuildString(_, _, 3)");
+    assert_eq!(
+        total_moves(&fs[..bs]),
+        0,
+        "f\"{{a + 1}}:{{c.x}}\" should emit 0 Moves before BuildString: {fs:?}"
+    );
+
+    // `[a + 1, b + 2]`: both `BinOpConst`s retarget directly into BuildList window.
+    let lst = lowered_insns("def f(a, b):\n    return [a + 1, b + 2]\n");
+    let bl = lst
+        .iter()
+        .position(|i| matches!(i, Insn::BuildList(_, _, 2)))
+        .expect("expected BuildList(_, _, 2)");
+    let Insn::BuildList(_, lst_base, 2) = lst[bl] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&lst[..bl]),
+        0,
+        "[a + 1, b + 2] should emit 0 Moves before BuildList: {lst:?}"
+    );
+    assert!(
+        lst[..bl]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == lst_base))
+            && lst[..bl]
+                .iter()
+                .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == lst_base + 1)),
+        "BuildList expr elements must retarget into lst_base and lst_base+1: {lst:?}"
+    );
+
+    // `{k1: a + 1, k2: c.x}`: only locals `k1`, `k2` Move; `a + 1` and `c.x`
+    // retarget directly into `base + 1` and `base + 3`.
+    let dct = lowered_insns("def f(k1, k2, a, c):\n    return {k1: a + 1, k2: c.x}\n");
+    let bd = dct
+        .iter()
+        .position(|i| matches!(i, Insn::BuildDict(_, _, 2, _)))
+        .expect("expected BuildDict(_, _, 2, _)");
+    let Insn::BuildDict(_, dct_base, 2, _) = dct[bd] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&dct[..bd]),
+        2,
+        "only locals k1 and k2 should Move before BuildDict: {dct:?}"
+    );
+    assert!(
+        dct[..bd]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == dct_base + 1))
+            && dct[..bd]
+                .iter()
+                .any(|i| matches!(i, Insn::GetAttr(d, _, _) if *d == dct_base + 3)),
+        "BuildDict expr values must retarget into dct_base+1 and dct_base+3: {dct:?}"
+    );
+}
+
+#[test]
+fn op_to_window_preserves_multi_use_nested_calls_and_reg_reuse_4181() {
+    use crate::bytecode::Insn;
+
+    // Multi-use `x = a + b; return fn_(x, x)`: MUST NOT retarget `BinOp`.
+    let dup = lowered_insns("def f(fn_, a, b):\n    x = a + b\n    return fn_(x, x)\n");
+    let dup_call = dup
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(dup_base, 2) = dup[dup_call] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&dup[..dup_call]),
+        3,
+        "multi-use x must not retarget (expected 3 Moves): {dup:?}"
+    );
+    assert!(
+        dup[..dup_call]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOp(d, _, _, _) if *d < dup_base)),
+        "multi-use BinOp must stay below call scratch base: {dup:?}"
+    );
+
+    // Live-after-call `x = a + b; fn_(x); return x`: MUST NOT retarget `BinOp`.
+    let live = lowered_insns("def f(fn_, a, b):\n    x = a + b\n    fn_(x)\n    return x\n");
+    let live_call = live
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(live_base, 1) = live[live_call] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&live[..live_call]),
+        2,
+        "live-after-call x must not retarget (expected 2 Moves): {live:?}"
+    );
+    assert!(
+        live[..live_call]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOp(d, _, _, _) if *d < live_base)),
+        "live-after-call BinOp must stay below call scratch base: {live:?}"
+    );
+
+    // Nested call barrier: `fn_(a + 1, g(b) + 2)` retargets `g(b) + 2` after
+    // inner `g(b)`, and MUST NOT retarget `a + 1` across inner `Call`.
+    let nested = lowered_insns("def f(fn_, g, a, b):\n    return fn_(a + 1, g(b) + 2)\n");
+    let calls: Vec<usize> = nested
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, i)| matches!(i, Insn::Call(..)).then_some(pc))
+        .collect();
+    assert_eq!(calls.len(), 2, "expected inner + outer calls: {nested:?}");
+    let Insn::Call(outer_base, 2) = nested[calls[1]] else {
+        panic!("expected outer Call(_, 2): {nested:?}");
+    };
+    assert!(
+        !nested[..calls[0]]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d >= outer_base)),
+        "a + 1 before inner Call must not retarget into outer window: {nested:?}"
+    );
+    assert!(
+        nested[calls[0] + 1..calls[1]]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == outer_base + 2)),
+        "trailing g(b) + 2 after inner Call should retarget into outer_base+2: {nested:?}"
+    );
+
+    // Chained subexpressions with temp register reuse: `fn_(a + 1 + 2, b + 3)`.
+    // Only local `fn_` moves; intermediate `a + 1` must stay below `base` while
+    // both final argument producers write directly into `base+1` and `base+2`.
+    let reuse = lowered_insns("def f(fn_, a, b):\n    return fn_((a + 1) + 2, b + 3)\n");
+    let reuse_call = reuse
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 2)))
+        .expect("expected Call(_, 2)");
+    let Insn::Call(reuse_base, 2) = reuse[reuse_call] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&reuse[..reuse_call]),
+        1,
+        "only local callee `fn_` should Move for fn_((a + 1) + 2, b + 3): {reuse:?}"
+    );
+    assert!(
+        reuse[..reuse_call]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d < reuse_base))
+            && reuse[..reuse_call]
+                .iter()
+                .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == reuse_base + 1))
+            && reuse[..reuse_call]
+                .iter()
+                .any(|i| matches!(i, Insn::BinOpConst(d, _, _, _, _) if *d == reuse_base + 2)),
+        "intermediate a+1 stays below base while final args retarget into base+1/base+2: {reuse:?}"
+    );
+
+    // Forwarded call result in slot 0: `(g(a) + c)(b)` triggers
+    // `can_forward_base` while local `b` forces a scratch window at `fwd_base`,
+    // retargeting `BinOp` in place (`dst == lhs == fwd_base`) so only `b` Moves.
+    let fwd = lowered_insns("def f(g, a, b, c):\n    return (g(a) + c)(b)\n");
+    let fwd_calls: Vec<usize> = fwd
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, i)| matches!(i, Insn::Call(..)).then_some(pc))
+        .collect();
+    assert_eq!(fwd_calls.len(), 2, "expected 2 calls: {fwd:?}");
+    let Insn::Call(fwd_base, 1) = fwd[fwd_calls[1]] else {
+        panic!("expected outer Call(_, 1): {fwd:?}");
+    };
+    assert_eq!(
+        total_moves(&fwd[fwd_calls[0] + 1..fwd_calls[1]]),
+        1,
+        "only local `b` should Move between inner and outer calls for (g(a) + c)(b): {fwd:?}"
+    );
+    assert!(
+        fwd[fwd_calls[0] + 1..fwd_calls[1]]
+            .iter()
+            .any(|i| matches!(i, Insn::BinOp(d, l, _, _) if *d == fwd_base && *l == fwd_base)),
+        "forwarded callee BinOp should retarget in place (dst == lhs == fwd_base): {fwd:?}"
+    );
+}
