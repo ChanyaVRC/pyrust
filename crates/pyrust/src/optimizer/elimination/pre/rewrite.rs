@@ -357,19 +357,9 @@ fn pre_materialize(
     // off the end of the original function into the trampolines.
     let mut tramp_pc_map: HashMap<(usize, usize), usize> = HashMap::new();
     if !trampolines.is_empty() {
-        let last_terminates = matches!(
-            out.last(),
-            Some(
-                Insn::Jump(_)
-                    | Insn::Return(_)
-                    | Insn::ReturnNone
-                    | Insn::RaiseValue(_)
-                    | Insn::RaiseExceptStarResidual(_)
-                    | Insn::RaiseFrom(..)
-                    | Insn::RaiseReRaise
-                    | Insn::RaiseAssert(_)
-            )
-        );
+        let last_terminates = out
+            .last()
+            .is_some_and(|insn| matches!(insn, Insn::Jump(_)) || is_terminator(insn));
         let guard_jump_idx = if !last_terminates {
             let idx = out.len();
             out.push(Insn::Jump(0));
@@ -394,7 +384,7 @@ fn pre_materialize(
 
         let past_end = out.len();
         if let Some(guard_idx) = guard_jump_idx {
-            set_insn_jump_off(
+            crate::bytecode::insn_meta::set_jump_offset(
                 &mut out[guard_idx],
                 (past_end as i64 - guard_idx as i64 - 1) as i32,
             );
@@ -406,12 +396,12 @@ fn pre_materialize(
     for (new_pc, old_target) in normal_jumps {
         let new_target = old_to_new[old_target.min(n)];
         let new_off = (new_target as i64 - new_pc as i64 - 1) as i32;
-        set_insn_jump_off(&mut out[new_pc], new_off);
+        crate::bytecode::insn_meta::set_jump_offset(&mut out[new_pc], new_off);
     }
     for (new_pc, key) in tramp_jumps {
         let new_target = tramp_pc_map[&key];
         let new_off = (new_target as i64 - new_pc as i64 - 1) as i32;
-        set_insn_jump_off(&mut out[new_pc], new_off);
+        crate::bytecode::insn_meta::set_jump_offset(&mut out[new_pc], new_off);
     }
 
     out
@@ -493,24 +483,4 @@ fn pass_pre(
 
     *num_regs = (*num_regs).max(next_temp);
     pre_materialize(&insns, &cfg, &discovered.exprs, &discovered.pc_expr, &plans)
-}
-
-/// Update the relative jump offset stored in a branching instruction.
-fn set_insn_jump_off(insn: &mut Insn, new_off: i32) {
-    use Insn::*;
-    match insn {
-        Jump(k)
-        | JumpIfFalse(_, k)
-        | JumpIfTrue(_, k)
-        | CmpJumpIfFalse(_, _, _, k)
-        | CmpJumpIfTrue(_, _, _, k)
-        | CmpJumpIfFalseConst(_, _, _, k)
-        | CmpJumpIfTrueConst(_, _, _, k)
-        | ForIter(_, _, k)
-        | ForIterBack(_, _, k)
-        | SetupExcept(k)
-        | MatchExcept(_, k)
-        | MatchExceptStar(_, k) => *k = new_off,
-        _ => {}
-    }
 }

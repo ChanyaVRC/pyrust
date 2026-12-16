@@ -31,27 +31,14 @@ fn pass_thread_jumps(insns: Vec<Insn>) -> Vec<Insn> {
         .iter()
         .enumerate()
         .map(|(i, insn)| {
-            let thread = |k: i32| -> i32 {
+            let mut next = insn.clone();
+            if let Some(k) = insn_jump_off(&next) {
                 let raw = (i as i64 + 1 + k as i64) as usize;
                 let final_t = follow(&insns, raw);
-                (final_t as i64 - i as i64 - 1) as i32
-            };
-            use Insn::*;
-            match insn.clone() {
-                Jump(k) => Jump(thread(k)),
-                JumpIfFalse(r, k) => JumpIfFalse(r, thread(k)),
-                JumpIfTrue(r, k) => JumpIfTrue(r, thread(k)),
-                CmpJumpIfFalse(a, op, b, k) => CmpJumpIfFalse(a, op, b, thread(k)),
-                CmpJumpIfTrue(a, op, b, k) => CmpJumpIfTrue(a, op, b, thread(k)),
-                CmpJumpIfFalseConst(r, op, c, k) => CmpJumpIfFalseConst(r, op, c, thread(k)),
-                CmpJumpIfTrueConst(r, op, c, k) => CmpJumpIfTrueConst(r, op, c, thread(k)),
-                ForIter(dst, slot, k) => ForIter(dst, slot, thread(k)),
-                ForIterBack(dst, slot, k) => ForIterBack(dst, slot, thread(k)),
-                SetupExcept(k) => SetupExcept(thread(k)),
-                MatchExcept(r, k) => MatchExcept(r, thread(k)),
-                MatchExceptStar(desc, k) => MatchExceptStar(desc, thread(k)),
-                other => other,
+                let new_off = (final_t as i64 - i as i64 - 1) as i32;
+                crate::bytecode::insn_meta::set_jump_offset(&mut next, new_off);
             }
+            next
         })
         .collect()
 }

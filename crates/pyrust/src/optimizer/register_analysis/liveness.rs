@@ -2,33 +2,10 @@
 
 /// Returns `true` if `insn` is a backward branch (offset `< 0`), i.e. a loop
 /// back-edge.
+#[inline]
 fn insn_is_back_edge(insn: &Insn) -> bool {
-    matches!(insn,
-        Insn::Jump(k)
-        | Insn::JumpIfFalse(_, k)
-        | Insn::JumpIfTrue(_, k)
-        | Insn::ForIter(_, _, k)
-        | Insn::ForIterBack(_, _, k)
-        | Insn::ForIterBackInt(_, _, k)
-        | Insn::CmpJumpIfFalse(_, _, _, k)
-        | Insn::CmpJumpIfTrue(_, _, _, k)
-        | Insn::CmpJumpIfFalseConst(_, _, _, k)
-        | Insn::CmpJumpIfTrueConst(_, _, _, k)
-        | Insn::JumpIfNotInt(_, k)
-        | Insn::JumpIfNotSeq(_, k)
-        | Insn::JumpIfIterNotIntRange(_, k)
-        | Insn::JumpIfIterNotIndexedSeq(_, k)
-        | Insn::JumpIfIterNotPairCursor(_, k)
-        | Insn::JumpIfIterNotEnumerate(_, k)
-        | Insn::JumpIfIterNotIntRangeExact(_, k)
-        | Insn::JumpIfNotBuiltinLen(_, k)
-        | Insn::LenSeqOrExit(_, _, k)
-        | Insn::CountCmpJumpTrue(_, _, _, _, k)
-        | Insn::CountCmpJumpFalse(_, _, _, _, k)
-        | Insn::CallInlineBinOp(_, k)
-        | Insn::TypeIsGlobalJump { offset: k, .. }
-        if *k < 0
-    ) || matches!(insn, Insn::GetItemSeqIntOrExit(_, _, _, k) if *k < 0)
+    crate::bytecode::insn_meta::insn_effects(insn)
+        .contains(crate::bytecode::insn_meta::InsnEffects::BACK_EDGE)
 }
 
 #[cfg(test)]
@@ -441,20 +418,14 @@ fn reg_is_read_before_next_write(insns: &[Insn], descs: &[InsnDesc], r: u32) -> 
         if is_control_flow(insn) {
             return true;
         }
-        if writable_dst(insn, descs) == Some(r) {
-            return false;
-        }
-        if matches!(
+        if !matches!(
             insn,
-            Insn::LoadConst(dst, _)
-                | Insn::LoadNone(dst)
-                | Insn::LoadGlobal(dst, _)
-                | Insn::LoadClassName(dst, _, _)
-                | Insn::LoadCell(dst, _)
-                | Insn::LoadClassDeref(dst, _)
-                | Insn::Move(dst, _)
-                if *dst == r
-        ) {
+            Insn::MatchClassPositional(_)
+                | Insn::CallInlineBinOp(..)
+                | Insn::GetItemSeqIntOrExit(..)
+                | Insn::LenSeqOrExit(..)
+        ) && insn_writes_reg(insn, descs, r)
+        {
             return false;
         }
     }

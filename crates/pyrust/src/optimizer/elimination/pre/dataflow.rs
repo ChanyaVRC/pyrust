@@ -79,30 +79,17 @@ fn pre_build_cfg(insns: &[Insn]) -> Option<PreCfg> {
         };
         match &insns[last_pc] {
             Insn::Jump(k) => add_succ(pre_jump_target(last_pc, *k)),
-            Insn::JumpIfFalse(_, k)
-            | Insn::JumpIfTrue(_, k)
-            | Insn::CmpJumpIfFalse(_, _, _, k)
-            | Insn::CmpJumpIfTrue(_, _, _, k)
-            | Insn::CmpJumpIfFalseConst(_, _, _, k)
-            | Insn::CmpJumpIfTrueConst(_, _, _, k)
-            | Insn::ForIter(_, _, k)
-            | Insn::ForIterBack(_, _, k)
-            | Insn::SetupExcept(k)
-            | Insn::MatchExcept(_, k)
-            | Insn::MatchExceptStar(_, k) => {
-                add_succ(last_pc + 1);
-                add_succ(pre_jump_target(last_pc, *k));
-            }
-            Insn::Return(_)
-            | Insn::ReturnNone
-            | Insn::RaiseValue(_)
-            | Insn::RaiseExceptStarResidual(_)
-            | Insn::RaiseFrom(..)
-            | Insn::RaiseReRaise
-            | Insn::RaiseAssert(_) => {
+            insn if is_terminator(insn) => {
                 is_exit[b] = true;
             }
-            _ => add_succ(b_end),
+            insn => {
+                if let Some(k) = insn_jump_off(insn) {
+                    add_succ(last_pc + 1);
+                    add_succ(pre_jump_target(last_pc, k));
+                } else {
+                    add_succ(b_end);
+                }
+            }
         }
     }
 

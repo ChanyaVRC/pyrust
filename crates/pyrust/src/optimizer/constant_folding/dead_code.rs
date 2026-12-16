@@ -19,35 +19,16 @@ fn pass_dead_code(insns: Vec<Insn>) -> Vec<Insn> {
 
         match &insns[pc] {
             Insn::Jump(k) => queue.push(jt(*k)),
-
-            Insn::Return(_)
-            | Insn::ReturnNone
-            | Insn::RaiseValue(_)
-            | Insn::RaiseExceptStarResidual(_)
-            | Insn::RaiseReRaise
-            | Insn::RaiseFrom(_, _)
-            | Insn::RaiseAssert(_) => {}
-
-            Insn::JumpIfFalse(_, k) | Insn::JumpIfTrue(_, k) => {
+            insn if is_terminator(insn) => {}
+            insn => {
                 queue.push(pc + 1);
-                queue.push(jt(*k));
+                if let Some(k) = insn_jump_off(insn) {
+                    queue.push(jt(k));
+                    if matches!(insn, Insn::ForIterBackInt(..)) {
+                        queue.push(jt(k) + 1);
+                    }
+                }
             }
-            Insn::CmpJumpIfFalse(_, _, _, k)
-            | Insn::CmpJumpIfTrue(_, _, _, k)
-            | Insn::CmpJumpIfFalseConst(_, _, _, k)
-            | Insn::CmpJumpIfTrueConst(_, _, _, k)
-            | Insn::ForIter(_, _, k)
-            | Insn::ForIterBack(_, _, k)
-            | Insn::MatchExcept(_, k)
-            | Insn::MatchExceptStar(_, k) => {
-                queue.push(pc + 1);
-                queue.push(jt(*k));
-            }
-            Insn::SetupExcept(k) => {
-                queue.push(pc + 1);
-                queue.push(jt(*k));
-            }
-            _ => queue.push(pc + 1),
         }
     }
 

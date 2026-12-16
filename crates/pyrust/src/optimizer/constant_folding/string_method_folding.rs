@@ -188,23 +188,7 @@ fn pass_str_method_const_fold(
     // Build the set of basic-block entry points (branch targets).
     let mut bb_starts: HashSet<usize> = HashSet::new();
     for (i, insn) in insns.iter().enumerate() {
-        let k: Option<i32> = match insn {
-            Insn::Jump(k) => Some(*k),
-            Insn::JumpIfFalse(_, k)
-            | Insn::JumpIfTrue(_, k)
-            | Insn::CmpJumpIfFalse(_, _, _, k)
-            | Insn::CmpJumpIfTrue(_, _, _, k)
-            | Insn::CmpJumpIfFalseConst(_, _, _, k)
-            | Insn::CmpJumpIfTrueConst(_, _, _, k)
-            | Insn::ForIter(_, _, k)
-            | Insn::ForIterBack(_, _, k)
-            | Insn::ForIterBackInt(_, _, k)
-            | Insn::SetupExcept(k)
-            | Insn::MatchExcept(_, k)
-            | Insn::MatchExceptStar(_, k) => Some(*k),
-            _ => None,
-        };
-        if let Some(k) = k {
+        if let Some(k) = insn_jump_off(insn) {
             let target = (i as i64 + 1 + k as i64) as usize;
             if target < insns.len() {
                 bb_starts.insert(target);
