@@ -150,13 +150,15 @@ fn apply_str_regs_transfer(
 /// iterating ensures all chains in a function are folded.
 fn pass_concat_merge(
     mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
     num_regs: &mut u32,
     consts: &[Value],
 ) -> Vec<Insn> {
     loop {
-        let (next, changed) = pass_concat_merge_once(insns, descs, num_locals, num_regs, consts);
+        let (next, changed) =
+            pass_concat_merge_once(insns, locs, descs, num_locals, num_regs, consts);
         insns = next;
         if !changed {
             return insns;
@@ -169,6 +171,7 @@ fn pass_concat_merge(
 /// `(new_insns, true)`.  Returns `(insns, false)` when no chain exists.
 fn pass_concat_merge_once(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
     num_regs: &mut u32,
@@ -326,11 +329,13 @@ fn pass_concat_merge_once(
                     }
 
                     let mut new_vec: Vec<Insn> = Vec::with_capacity(n + 2);
+                    let mut new_locs = SourceLocsBuilder::like(locs, n + 2);
                     for (k, insn) in insns.into_iter().enumerate() {
                         if k == first_pos {
                             // Emit count Moves into the fresh register window.
                             for (m, &operand_reg) in leaf_operands.iter().enumerate() {
                                 new_vec.push(Insn::Move(base + m as u32, operand_reg));
+                                new_locs.push_line_only(locs, first_pos);
                             }
                             // Emit the Concat.
                             new_vec.push(Insn::Concat {
@@ -338,14 +343,17 @@ fn pass_concat_merge_once(
                                 base,
                                 count: encoded_count,
                             });
+                            new_locs.push_from(locs, last_pos);
                         } else if k > first_pos && k <= last_pos {
                             // Skip the remaining chain BinOps (already replaced above).
                         } else {
                             // Rewrite jump offsets for non-chain instructions.
                             new_vec.push(rewrite_offsets(insn, k, &old_to_new));
+                            new_locs.push_from(locs, k);
                         }
                     }
 
+                    *locs = new_locs.finish();
                     return (new_vec, true);
                 }
             }

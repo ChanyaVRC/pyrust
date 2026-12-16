@@ -118,7 +118,7 @@ fn cmpjump_fusion_handles_many_assertions_and_over_64_multi_read_temps() {
     }
     insns.push(Insn::ReturnNone);
 
-    let out = pass_cmpjump_fusion(insns, &[], num_locals);
+    let out = pass_cmpjump_fusion(insns, &mut SourceLocs::empty(), &[], num_locals);
     let fused_count = out
         .iter()
         .filter(|i| matches!(i, Insn::CmpJumpIfFalse(..)))
@@ -150,7 +150,7 @@ fn licm_still_hoists_second_round_when_header_load_const_is_hoisted() {
         Insn::Jump(-5),
         Insn::Return(0),
     ];
-    let out = pass_licm(insns, &[], 2);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 2);
     assert!(
         matches!(out[0], Insn::LoadConst(5, 0)),
         "first LoadConst must be hoisted to pre-header: {out:?}"

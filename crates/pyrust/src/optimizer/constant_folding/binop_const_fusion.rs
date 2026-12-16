@@ -12,7 +12,12 @@
 /// The liveness guard is necessary for patterns like chained comparisons where the
 /// same intermediate value is used as both an operand of the first comparison and
 /// the left-hand side of the next comparison.
-fn pass_binop_const_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn> {
+fn pass_binop_const_fusion(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    descs: &[InsnDesc],
+    num_locals: u32,
+) -> Vec<Insn> {
     let n = insns.len();
     let mut transformed = insns;
     let mut keep_buf = InlineBoolBuf::new(n, true);
@@ -142,5 +147,5 @@ fn pass_binop_const_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32
         }
     }
 
-    compact(transformed, keep)
+    compact_with_locs(transformed, locs, keep)
 }

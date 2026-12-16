@@ -233,7 +233,8 @@ fn leaf_binop_inlining_invalidates_non_move_register_writes() {
         let mut insns = code.insns.clone();
         let mut descs = code.descs.clone();
         insns.insert(call_at, clobber);
-        let out = pass_inline_leaf_binop(insns, &mut descs, &code.fn_protos);
+        let out =
+            pass_inline_leaf_binop(insns, &mut SourceLocs::empty(), &mut descs, &code.fn_protos);
         assert!(
             out.iter()
                 .all(|insn| !matches!(insn, Insn::CallInlineBinOp(..))),

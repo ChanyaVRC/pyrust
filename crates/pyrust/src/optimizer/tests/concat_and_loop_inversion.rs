@@ -25,7 +25,14 @@ fn concat_merge_fuses_three_binop_chain() {
         Insn::Return(4),
     ];
     let mut num_regs = 5u32;
-    let out = pass_concat_merge(insns, &[], 0, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        0,
+        &mut num_regs,
+        &str_consts(),
+    );
 
     // 3 LoadConst + 3 Moves + 1 Concat + 1 Return = 8 instructions.
     assert_eq!(out.len(), 8, "3 LoadConst + 3 Moves + Concat + Return");
@@ -62,7 +69,14 @@ fn concat_merge_does_not_bypass_frame_register_limit() {
     ];
     let mut num_regs = MAX_FRAME_REGS - 2;
 
-    let out = pass_concat_merge(insns.clone(), &[], 0, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns.clone(),
+        &mut SourceLocs::empty(),
+        &[],
+        0,
+        &mut num_regs,
+        &str_consts(),
+    );
 
     assert_eq!(out, insns);
     assert_eq!(num_regs, MAX_FRAME_REGS - 2);
@@ -80,7 +94,7 @@ fn concat_merge_skips_non_string_chain() {
     ];
     let mut num_regs = 5u32;
     // Empty const pool → no register is provably a string.
-    let out = pass_concat_merge(insns, &[], 0, &mut num_regs, &[]);
+    let out = pass_concat_merge(insns, &mut SourceLocs::empty(), &[], 0, &mut num_regs, &[]);
     assert_eq!(out.len(), 3, "int chain left as plain BinOps");
     assert!(matches!(out[0], Insn::BinOp(..)));
     assert!(matches!(out[1], Insn::BinOp(..)));
@@ -102,7 +116,14 @@ fn concat_merge_requires_two_binops_minimum() {
         Insn::Return(2),
     ];
     let mut num_regs = 3u32;
-    let out = pass_concat_merge(insns, &[], 0, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        0,
+        &mut num_regs,
+        &str_consts(),
+    );
     assert_eq!(out.len(), 4, "no merge for 2-operand chain");
     assert!(
         !out.iter().any(|i| matches!(i, Insn::Concat { .. })),
@@ -124,7 +145,14 @@ fn concat_merge_skips_when_intermediate_multi_use() {
         Insn::Return(2),                     // also reads t1=2 → use_count=2
     ];
     let mut num_regs = 5u32;
-    let out = pass_concat_merge(insns, &[], 0, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        0,
+        &mut num_regs,
+        &str_consts(),
+    );
     // Must NOT merge because t1 has use_count=2.
     assert_eq!(out.len(), 6, "no merge when intermediate is multi-use");
     assert!(
@@ -156,7 +184,14 @@ fn concat_merge_does_not_cross_bb_boundary() {
         Insn::Jump(-3),                      // i=6: target = 6+1+(-3) = 4
     ];
     let mut num_regs = 5u32;
-    let out = pass_concat_merge(insns, &[], 0, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        0,
+        &mut num_regs,
+        &str_consts(),
+    );
     assert_eq!(out.len(), 7, "no merge across BB boundary");
     assert!(
         !out.iter().any(|i| matches!(i, Insn::Concat { .. })),
@@ -196,7 +231,14 @@ fn concat_merge_skips_named_string_operand() {
         Insn::Return(5),
     ];
     let mut num_regs = 6;
-    let out = pass_concat_merge(insns.clone(), &[], 2, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns.clone(),
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut num_regs,
+        &str_consts(),
+    );
 
     assert_eq!(out, insns);
     assert_eq!(num_regs, 6);
@@ -216,7 +258,14 @@ fn concat_merge_requires_every_leaf_to_be_exact_string() {
         Insn::Return(5),
     ];
     let mut num_regs = 6;
-    let out = pass_concat_merge(insns.clone(), &[], 2, &mut num_regs, &str_consts());
+    let out = pass_concat_merge(
+        insns.clone(),
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut num_regs,
+        &str_consts(),
+    );
 
     assert_eq!(out, insns);
     assert_eq!(num_regs, 6);
@@ -240,7 +289,7 @@ fn loop_inversion_const_variant_basic() {
         Insn::Jump(-3),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns);
+    let out = pass_loop_inversion(insns, &mut SourceLocs::empty());
     // Length unchanged: we replace Jump in-place, no removal.
     assert_eq!(out.len(), 4);
     // [0] must remain the initial guard.
@@ -271,7 +320,7 @@ fn loop_inversion_reg_variant_basic() {
         Insn::Jump(-3),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns);
+    let out = pass_loop_inversion(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 4);
     assert!(
         matches!(out[0], Insn::CmpJumpIfFalse(0, BinaryOp::Lt, 1, 2)),
@@ -297,7 +346,7 @@ fn loop_inversion_guard_k_too_small() {
         Insn::Jump(-2),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns.clone());
+    let out = pass_loop_inversion(insns.clone(), &mut SourceLocs::empty());
     // Nothing should change.
     assert_eq!(out, insns, "k=1 must not be transformed");
 }
@@ -316,7 +365,7 @@ fn loop_inversion_guard_not_a_back_edge() {
         Insn::Jump(0), // forward jump, not -(k+1) = -3
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns.clone());
+    let out = pass_loop_inversion(insns.clone(), &mut SourceLocs::empty());
     assert_eq!(out, insns, "forward jump must not be transformed");
 }
 
@@ -334,7 +383,7 @@ fn loop_inversion_does_not_touch_non_jump_at_back() {
         Insn::Return(0),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns.clone());
+    let out = pass_loop_inversion(insns.clone(), &mut SourceLocs::empty());
     assert_eq!(
         out, insns,
         "non-Jump at back-edge position must not be transformed"
@@ -393,7 +442,7 @@ fn loop_inversion_true_const_variant_basic() {
         Insn::Jump(-3),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns);
+    let out = pass_loop_inversion(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 4);
     // [0] must remain the initial guard.
     assert!(
@@ -423,7 +472,7 @@ fn loop_inversion_true_reg_variant_basic() {
         Insn::Jump(-3),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns);
+    let out = pass_loop_inversion(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 4);
     assert!(
         matches!(out[0], Insn::CmpJumpIfTrue(0, BinaryOp::Eq, 1, 2)),
@@ -448,7 +497,7 @@ fn loop_inversion_true_const_guard_k_too_small() {
         Insn::Jump(-2),
         Insn::Return(0),
     ];
-    let out = pass_loop_inversion(insns.clone());
+    let out = pass_loop_inversion(insns.clone(), &mut SourceLocs::empty());
     assert_eq!(
         out, insns,
         "k=1 must not be transformed for CmpJumpIfTrueConst header"

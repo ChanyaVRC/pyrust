@@ -108,12 +108,11 @@ fn builtin_fusion_interior_ok(
 /// - Subsequent `pass_rotate_for_loops` still rotates enclosing `for` loops.
 fn pass_builtin_call_fusion(
     mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     names: &[pyrust_core::Symbol],
     num_locals: u32,
     exc_table: &mut Vec<u32>,
-    lineno_table: &mut Vec<u32>,
-    col_table: &mut Vec<crate::ast::CaretSpan>,
 ) -> Vec<Insn> {
     let n = insns.len();
     if n < 2 {
@@ -246,7 +245,7 @@ fn pass_builtin_call_fusion(
                 && arg != t_base2
                 && arg != tup_reg
                 && arg != call_reg
-                && builtin_fusion_interior_ok(i, i + 7, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 7, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 7, call_reg, fn_reg)
                 && temp_dead(i + 7, call_reg, t_base)
                 && temp_dead(i + 7, call_reg, t_base2)
@@ -280,7 +279,7 @@ fn pass_builtin_call_fusion(
                 && tup_dst == fn_reg + 2
                 && b_base == t_base
                 && matches!(insns[i + 5], Insn::Call(c, 2) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 5, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 5, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 5, fn_reg, t_base)
                 && temp_dead(i + 5, fn_reg, t_base2)
                 && temp_dead(i + 5, fn_reg, fn_reg + 1)
@@ -314,7 +313,7 @@ fn pass_builtin_call_fusion(
                 && arg != t_base2
                 && arg != fn_reg + 2
                 && matches!(insns[i + 5], Insn::Call(c, 2) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 5, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 5, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 5, fn_reg, t_base)
                 && temp_dead(i + 5, fn_reg, t_base2)
                 && temp_dead(i + 5, fn_reg, fn_reg + 1)
@@ -339,7 +338,7 @@ fn pass_builtin_call_fusion(
                 && arg != fn_reg
                 && arg != fn_reg + 2
                 && matches!(insns[i + 3], Insn::Call(c, 2) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 3, fn_reg, fn_reg + 1)
                 && temp_dead(i + 3, fn_reg, fn_reg + 2)
             {
@@ -361,7 +360,7 @@ fn pass_builtin_call_fusion(
                 && let Insn::LoadGlobal(t0_reg, t0_idx) = insns[i + 2]
                 && t0_reg == fn_reg + 2
                 && matches!(insns[i + 3], Insn::Call(c, 2) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 3, fn_reg, fn_reg + 1)
                 && temp_dead(i + 3, fn_reg, fn_reg + 2)
             {
@@ -380,7 +379,7 @@ fn pass_builtin_call_fusion(
                 && let Insn::LoadGlobal(t0_reg, t0_idx) = insns[i + 1]
                 && t0_reg == fn_reg + 2
                 && matches!(insns[i + 2], Insn::Call(c, 2) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 2, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 2, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 2, fn_reg, fn_reg + 2)
             {
                 // Shape I3 (3 insns): arg already materialized in `fn_reg + 1`.
@@ -405,7 +404,7 @@ fn pass_builtin_call_fusion(
                 && arg_dst == fn_reg + 1
                 && arg != fn_reg
                 && matches!(insns[i + 2], Insn::Call(c, 1) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 2, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 2, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 2, fn_reg, fn_reg + 1)
             {
                 // Shape U1 (3 insns): LoadGlobal f; Move arg; Call 1.
@@ -419,7 +418,7 @@ fn pass_builtin_call_fusion(
                     },
                 ))
             } else if matches!(insns[i + 1], Insn::Call(c, 1) if c == fn_reg)
-                && builtin_fusion_interior_ok(i, i + 1, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 1, &is_jump_target, exc_table, &locs.linenos)
             {
                 // Shape U2 (2 insns): arg already in `fn_reg + 1`.
                 Some((
@@ -439,7 +438,7 @@ fn pass_builtin_call_fusion(
                 && arg != fn_reg
                 && arg != call_reg
                 && matches!(insns[i + 3], Insn::Call(c, 1) if c == call_reg)
-                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, lineno_table)
+                && builtin_fusion_interior_ok(i, i + 3, &is_jump_target, exc_table, &locs.linenos)
                 && temp_dead(i + 3, call_reg, fn_reg)
                 && temp_dead(i + 3, call_reg, call_reg + 1)
             {
@@ -476,8 +475,8 @@ fn pass_builtin_call_fusion(
         return insns;
     }
 
-    // Build old→new index map matching `compact()` so `exc_table`,
-    // `lineno_table`, and `col_table` stay 1:1 with the compacted stream.
+    // Build old→new index map matching `compact_with_locs()` so `exc_table`
+    // and `locs` stay 1:1 with the compacted stream.
     let mut to_new = vec![0usize; n + 1];
     let mut cnt = 0usize;
     for idx in 0..n {
@@ -502,24 +501,6 @@ fn pass_builtin_call_fusion(
         }
         *exc_table = new_exc;
     }
-    if !lineno_table.is_empty() {
-        let mut new_lines = Vec::with_capacity(cnt);
-        for (idx, &line) in lineno_table.iter().enumerate() {
-            if keep[idx] {
-                new_lines.push(line);
-            }
-        }
-        *lineno_table = new_lines;
-    }
-    if !col_table.is_empty() {
-        let mut new_cols = Vec::with_capacity(cnt);
-        for (idx, &col) in col_table.iter().enumerate() {
-            if keep[idx] {
-                new_cols.push(col);
-            }
-        }
-        *col_table = new_cols;
-    }
 
-    compact(insns, &keep)
+    compact_with_locs(insns, locs, &keep)
 }

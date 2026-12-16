@@ -69,30 +69,14 @@ fn cross_jump_has_candidates(insns: &[Insn]) -> bool {
 /// - Any tail where a duplicate-side instruction is itself a jump target.
 /// - Tails reached under different exception-handler stacks.
 /// - Tails with different line or column metadata.
-fn pass_cross_jump(
-    mut insns: Vec<Insn>,
-    linenos: &[u32],
-    cols: &[crate::ast::CaretSpan],
-) -> Vec<Insn> {
+fn pass_cross_jump(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     if !cross_jump_has_candidates(&insns) {
         return insns;
     }
-    // `linenos[i]` is the source line of `insns[i]` (0 = inherit previous).  The
-    // pass refuses to merge tails with different effective lines or direct caret
-    // spans, so each raising site keeps its exact traceback attribution.  Both
-    // slices are compacted alongside `insns` on every fixed-point iteration.
-    //
-    // Pad/truncate to match `insns` so tests may pass empty slices.  A 0 line
-    // inherits the preceding line; a zero caret span means "no anchor".
-    let mut linenos = linenos.to_vec();
-    linenos.resize(insns.len(), 0);
-    let mut cols = cols.to_vec();
-    cols.resize(insns.len(), (0, 0, 0, 0));
+    locs.debug_assert_aligned(insns.len());
     loop {
-        let (next, next_linenos, next_cols, changed) = pass_cross_jump_once(insns, linenos, cols);
+        let (next, changed) = pass_cross_jump_once(insns, locs);
         insns = next;
-        linenos = next_linenos;
-        cols = next_cols;
         if !changed {
             return insns;
         }
@@ -102,16 +86,12 @@ fn pass_cross_jump(
 /// Single-pass helper for [`pass_cross_jump`].  Finds the first mergeable tail
 /// pair, applies the merge, and returns `(new_insns, true)`.  Returns
 /// `(insns, false)` when no merge candidate exists (fixed-point reached).
-fn pass_cross_jump_once(
-    insns: Vec<Insn>,
-    linenos: Vec<u32>,
-    cols: Vec<crate::ast::CaretSpan>,
-) -> (Vec<Insn>, Vec<u32>, Vec<crate::ast::CaretSpan>, bool) {
+fn pass_cross_jump_once(insns: Vec<Insn>, locs: &mut SourceLocs) -> (Vec<Insn>, bool) {
     const MIN_TAIL: usize = 2;
 
     let n = insns.len();
     if n < MIN_TAIL * 2 {
-        return (insns, linenos, cols, false);
+        return (insns, false);
     }
 
     // A shared instruction PC can carry only one zero-cost exception-table
@@ -120,15 +100,17 @@ fn pass_cross_jump_once(
     // input already has conflicting stacks, leave it untouched and let
     // `build_exc_table` use its conservative dynamic-stack fallback.
     let Some(handler_stacks) = analyze_active_handler_stacks(&insns) else {
-        return (insns, linenos, cols, false);
+        return (insns, false);
     };
 
     // Effective source line of each instruction: a 0 entry inherits the last
     // non-zero line above it (matching the VM's `cur_line` tracking).  Used to
     // compare the two terminators' lines before merging.
-    let eff_line: Vec<u32> = {
+    let eff_line: Vec<u32> = if locs.linenos.is_empty() {
+        Vec::new()
+    } else {
         let mut running = 0u32;
-        linenos
+        locs.linenos
             .iter()
             .map(|&ln| {
                 if ln != 0 {
@@ -155,7 +137,7 @@ fn pass_cross_jump_once(
     // carries a jump offset so it is always rejected at `step == 0`).
     let terminators: Vec<usize> = (0..n).filter(|&i| is_terminator(&insns[i])).collect();
     if terminators.len() < 2 {
-        return (insns, linenos, cols, false);
+        return (insns, false);
     }
 
     // Step 3: find a merge candidate.
@@ -247,8 +229,10 @@ fn pass_cross_jump_once(
             // source location.  Refuse a merge when any corresponding
             // instruction has a different effective line or direct caret span.
             if (0..tail_len).any(|step| {
-                eff_line[t_keep - step] != eff_line[t_dup - step]
-                    || cols[t_keep - step] != cols[t_dup - step]
+                let keep_i = t_keep - step;
+                let dup_i = t_dup - step;
+                (!eff_line.is_empty() && eff_line[keep_i] != eff_line[dup_i])
+                    || locs.col_at(keep_i) != locs.col_at(dup_i)
             }) {
                 continue;
             }
@@ -257,7 +241,8 @@ fn pass_cross_jump_once(
             //
             // Mark [dup_start .. t_dup) as removed; replace the terminator at
             // t_dup with Jump(keep_start - t_dup - 1) so execution falls into
-            // the survivor tail.  `compact` rewrites all offsets.
+            // the survivor tail.  `compact_with_locs` rewrites all offsets and
+            // compacts parallel source locations in lockstep.
             let raw_offset = keep_start as i64 - t_dup as i64 - 1;
             if raw_offset < i32::MIN as i64 || raw_offset > i32::MAX as i64 {
                 continue; // offset overflow — skip (degenerate huge function)
@@ -269,22 +254,10 @@ fn pass_cross_jump_once(
             }
             let mut transformed = insns;
             transformed[t_dup] = Insn::Jump(raw_offset as i32);
-            // Compact the parallel lineno slice with the same `keep` mask so the
-            // lines stay 1:1 with the instructions across the fixed-point loop.
-            // `compact` only removes entries here (no jump offsets to rewrite).
-            let new_linenos: Vec<u32> = linenos
-                .iter()
-                .zip(keep.iter())
-                .filter_map(|(&ln, &k)| k.then_some(ln))
-                .collect();
-            let new_cols: Vec<crate::ast::CaretSpan> = cols
-                .iter()
-                .zip(keep.iter())
-                .filter_map(|(&span, &k)| k.then_some(span))
-                .collect();
-            return (compact(transformed, &keep), new_linenos, new_cols, true);
+            locs.clear_col(t_dup);
+            return (compact_with_locs(transformed, locs, &keep), true);
         }
     }
 
-    (insns, linenos, cols, false)
+    (insns, false)
 }

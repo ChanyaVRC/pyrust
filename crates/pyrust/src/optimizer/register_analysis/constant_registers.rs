@@ -42,6 +42,7 @@
 /// through that mirror, so write-once is a valid immutability proof for them.
 fn pass_const_reg_prop(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
     consts: &[Value],
@@ -177,7 +178,7 @@ fn pass_const_reg_prop(
                 .iter()
                 .map(|insn| !matches!(insn, Insn::LoadConst(r, _) if dead_regs.contains(r)))
                 .collect();
-            out = compact(out, &keep);
+            out = compact_with_locs(out, locs, &keep);
         }
     }
 

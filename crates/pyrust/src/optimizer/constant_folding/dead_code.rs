@@ -3,7 +3,7 @@
 /// Remove instructions that are unreachable from `pc = 0`.
 /// Uses a BFS reachability pass that follows all possible instruction successors
 /// (both fallthrough and jump targets, including exception handler targets).
-fn pass_dead_code(insns: Vec<Insn>) -> Vec<Insn> {
+fn pass_dead_code(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_dead_code");
     let n = insns.len();
     let mut reachable = vec![false; n];
@@ -32,5 +32,5 @@ fn pass_dead_code(insns: Vec<Insn>) -> Vec<Insn> {
         }
     }
 
-    compact(insns, &reachable)
+    compact_with_locs(insns, locs, &reachable)
 }

@@ -1,3 +1,76 @@
+/// Best-effort 1-based source line of an expression's leading sub-expression.
+///
+/// Used by `compile_if` to advance `current_lineno` onto an `elif` header
+/// before compiling its condition (`bi > 0`), since `Stmt::If` only carries
+/// per-statement body line tables (`branch_linenos`) and leaves
+/// `current_lineno` on the previous branch body's final statement.
+fn expr_lineno(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Var(_, Some((_, _, ln))) if *ln != 0 => Some(*ln),
+        Expr::Call { lineno, .. } if *lineno != 0 => Some(*lineno),
+        Expr::Call { func, args, .. } => {
+            expr_lineno(func).or_else(|| args.iter().find_map(|arg| expr_lineno(&arg.value)))
+        }
+        Expr::Yield { lineno, .. }
+        | Expr::YieldFrom { lineno, .. }
+        | Expr::Await { lineno, .. }
+            if *lineno != 0 =>
+        {
+            Some(*lineno)
+        }
+        Expr::GenExp { first_lineno, .. } if *first_lineno != 0 => Some(*first_lineno),
+        Expr::GenExp { elt_lineno, .. } if *elt_lineno != 0 => Some(*elt_lineno),
+        Expr::Unary { expr, .. }
+        | Expr::Starred(expr)
+        | Expr::Await { expr, .. }
+        | Expr::YieldFrom { expr, .. } => expr_lineno(expr),
+        Expr::Yield { value: Some(v), .. } => expr_lineno(v),
+        Expr::Binary { left, right, .. } => expr_lineno(left).or_else(|| expr_lineno(right)),
+        Expr::Compare { left, ops } => {
+            expr_lineno(left).or_else(|| ops.iter().find_map(|(_, rhs)| expr_lineno(rhs)))
+        }
+        Expr::Ternary { cond, then, else_ } => expr_lineno(then)
+            .or_else(|| expr_lineno(cond))
+            .or_else(|| expr_lineno(else_)),
+        Expr::Attr { target, .. } => expr_lineno(target),
+        Expr::Index { target, index, .. } => expr_lineno(target).or_else(|| expr_lineno(index)),
+        Expr::Slice {
+            target,
+            lower,
+            upper,
+            step,
+        } => expr_lineno(target)
+            .or_else(|| lower.as_deref().and_then(expr_lineno))
+            .or_else(|| upper.as_deref().and_then(expr_lineno))
+            .or_else(|| step.as_deref().and_then(expr_lineno)),
+        Expr::SliceLit { lower, upper, step } => lower
+            .as_deref()
+            .and_then(expr_lineno)
+            .or_else(|| upper.as_deref().and_then(expr_lineno))
+            .or_else(|| step.as_deref().and_then(expr_lineno)),
+        Expr::Named { value, .. } => expr_lineno(value),
+        Expr::List(elts) | Expr::Tuple(elts) | Expr::Set(elts) => elts.iter().find_map(expr_lineno),
+        Expr::Dict(items) => items.iter().find_map(|item| match item {
+            DictItem::Pair(k, v) => expr_lineno(k).or_else(|| expr_lineno(v)),
+            DictItem::DoubleSplat(v) => expr_lineno(v),
+        }),
+        Expr::FString(parts) => parts.iter().find_map(|part| match part {
+            FStringPart::Expr { line, .. } if *line != 0 => Some(*line),
+            FStringPart::Expr { expr, .. } => expr_lineno(expr),
+            FStringPart::Literal(_) => None,
+        }),
+        Expr::ListComp { elt, clauses, .. } | Expr::SetComp { elt, clauses, .. } => {
+            expr_lineno(elt).or_else(|| clauses.iter().find_map(|c| expr_lineno(&c.iter)))
+        }
+        Expr::DictComp {
+            key, val, clauses, ..
+        } => expr_lineno(key)
+            .or_else(|| expr_lineno(val))
+            .or_else(|| clauses.iter().find_map(|c| expr_lineno(&c.iter))),
+        _ => None,
+    }
+}
+
 impl Compiler {
     fn compile_if(
         &mut self,
@@ -137,6 +210,15 @@ impl Compiler {
                     }
                     continue;
                 }
+            }
+            // Advance `current_lineno` onto `elif` conditions (`bi > 0`) so
+            // instructions without their own expression-level line override
+            // (such as `BuildTuple` and `JumpIfFalse`) are stamped with the
+            // `elif` line rather than the previous branch body's final line.
+            if bi > 0
+                && let Some(cond_ln) = expr_lineno(cond)
+            {
+                self.set_lineno(cond_ln);
             }
             // `and`/`or`/`not` lower straight into the skip jumps (#3730).
             let mut jmps_false = Vec::new();

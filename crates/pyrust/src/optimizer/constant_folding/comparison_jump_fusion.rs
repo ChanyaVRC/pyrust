@@ -99,7 +99,12 @@ fn cmpjump_match_candidate(
     }
 }
 
-fn pass_cmpjump_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn> {
+fn pass_cmpjump_fusion(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    descs: &[InsnDesc],
+    num_locals: u32,
+) -> Vec<Insn> {
     let n = insns.len();
     if n < 2 {
         return insns;
@@ -438,7 +443,10 @@ fn pass_cmpjump_fusion(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) ->
         if cand_is_dead[ci] {
             keep[cand.pc] = false;
             transformed[cand.pc + 1] = cand.new_insn;
+            // Preserve the originating BinOp's exact source line and PEP 657
+            // caret span on the fused CmpJump instruction.
+            locs.copy_slot(cand.pc + 1, cand.pc);
         }
     }
-    compact(transformed, &keep)
+    compact_with_locs(transformed, locs, &keep)
 }

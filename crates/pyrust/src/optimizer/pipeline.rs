@@ -18,7 +18,6 @@ pub fn optimize(code: FnCode) -> FnCode {
     optimize_fn_code(code)
 }
 
-// Pipeline implementation grouped by metadata mapping and pass orchestration.
+// Pipeline pass orchestration.
 
-include!("pipeline/source_mapping.rs");
 include!("pipeline/driver.rs");

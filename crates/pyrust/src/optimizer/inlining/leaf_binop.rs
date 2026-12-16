@@ -35,6 +35,7 @@
 /// the middle of the sequence simply run the original tail unoptimized.
 fn pass_inline_leaf_binop(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &mut Vec<InsnDesc>,
     fn_protos: &[FnProto],
 ) -> Vec<Insn> {
@@ -238,6 +239,7 @@ fn pass_inline_leaf_binop(
     }
 
     let mut out: Vec<Insn> = Vec::with_capacity(n + sites.len());
+    let mut new_locs = SourceLocsBuilder::like(locs, n + sites.len());
     let mut si = 0usize;
     for (i, insn) in insns.iter().enumerate() {
         if si < sites.len() && sites[si].at == i {
@@ -256,6 +258,7 @@ fn pass_inline_leaf_binop(
                 }),
             );
             out.push(Insn::CallInlineBinOp(desc_idx, skip));
+            new_locs.push_line_only(locs, i);
             si += 1;
         }
         out.push(rewrite_offsets_with(
@@ -264,6 +267,8 @@ fn pass_inline_leaf_binop(
             &placement,
             &jump_target,
         ));
+        new_locs.push_from(locs, i);
     }
+    *locs = new_locs.finish();
     out
 }

@@ -39,40 +39,81 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     let mut consts = code.consts;
     let names = code.names;
     let mut descs = code.descs;
-    let original_insns = code.insns.clone();
-    let original_linenos = code.lineno_table.to_dense(original_insns.len());
-    let original_cols = code.col_table.to_dense(original_insns.len());
+    let mut stream = BytecodeStream::from_fn_code(code.insns, &code.lineno_table, &code.col_table);
+    stream.debug_assert_aligned();
     // Python function bindings and frames are observable through live namespace
     // aliases and re-entrant protocols. Keep calls explicit unless a future
     // guarded optimizer carries binding identity and frame-observability facts.
-    let insns = code.insns;
-    let insns = pass_thread_jumps(insns);
-    let insns = pass_binop_const_fusion(insns, &descs, num_locals);
-    let insns = pass_fold_const_tuple(insns, &descs, num_locals, &mut consts);
-    let insns = pass_str_method_const_fold(insns, &descs, &mut consts, &names, num_locals);
-    let insns = pass_cmpjump_fusion(insns, &descs, num_locals);
-    let insns = pass_not_invert(insns, &descs, num_locals);
+    stream.insns = pass_thread_jumps(stream.insns);
+    stream.debug_assert_aligned();
+    stream.insns = pass_binop_const_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
+    stream.insns = pass_fold_const_tuple(
+        stream.insns,
+        &mut stream.locs,
+        &descs,
+        num_locals,
+        &mut consts,
+    );
+    stream.debug_assert_aligned();
+    stream.insns = pass_str_method_const_fold(
+        stream.insns,
+        &mut stream.locs,
+        &descs,
+        &mut consts,
+        &names,
+        num_locals,
+    );
+    stream.debug_assert_aligned();
+    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
+    stream.insns = pass_not_invert(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
     // Run cmpjump fusion again: `pass_not_invert` can expose new
     // `BinOp + Cond-Jump` pairs (e.g. when an outer `not` was stripped from
     // `not (a == b)`, leaving `BinOp(Eq) + JumpIfTrue` ready to fuse into
     // `CmpJumpIfTrue`).
-    let insns = pass_cmpjump_fusion(insns, &descs, num_locals);
+    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
     // Run lightweight constant-branch elimination AFTER cmpjump fusion and
     // not-inversion so `LoadConst + CmpJumpIf*Const` produced by
     // `pass_str_method_const_fold` + `pass_cmpjump_fusion` (e.g.
     // `assert "Hi".casefold() == "hi"`) and `LoadConst + JumpIf*` exposed by
     // `pass_not_invert` both fold away cleanly.
-    let insns = pass_const_branch_elim(insns, &consts);
-    let insns = pass_const_reg_prop(insns, &descs, num_locals, &consts);
-    let insns = pass_concat_merge(insns, &descs, num_locals, &mut num_regs, &consts);
-    let insns = pass_exit_inline(insns);
-    let insns = pass_licm(insns, &descs, num_locals);
-    let insns = pass_pre(insns, &descs, &consts, num_locals, &mut num_regs);
-    let insns = pass_dead_code(insns);
-    let insns = pass_dead_store_elim(insns, &descs, num_locals);
+    stream.insns = pass_const_branch_elim(stream.insns, &mut stream.locs, &consts);
+    stream.debug_assert_aligned();
+    stream.insns = pass_const_reg_prop(stream.insns, &mut stream.locs, &descs, num_locals, &consts);
+    stream.debug_assert_aligned();
+    stream.insns = pass_concat_merge(
+        stream.insns,
+        &mut stream.locs,
+        &descs,
+        num_locals,
+        &mut num_regs,
+        &consts,
+    );
+    stream.debug_assert_aligned();
+    stream.insns = pass_exit_inline(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
+    stream.insns = pass_licm(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
+    stream.insns = pass_pre(
+        stream.insns,
+        &mut stream.locs,
+        &descs,
+        &consts,
+        num_locals,
+        &mut num_regs,
+    );
+    stream.debug_assert_aligned();
+    stream.insns = pass_dead_code(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
+    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
     // Second run catches argument-prep moves that became dead after the first
     // pass removed their consuming dead store (store-chain cascade).
-    let insns = pass_dead_store_elim(insns, &descs, num_locals);
+    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
     // Keep every module-global synchronization at its original program point.
     // An opcode does not need to be an explicit Call to re-enter Python:
     // BinOp/Cmp/GetAttr/SetItem and protocol dispatch can invoke user dunders
@@ -80,109 +121,85 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // SyncModuleGlobal across any such opcode makes the live namespace stale.
     // A future replacement must be driven by shared, proven-non-reentrant
     // opcode/type facts rather than a call-opcode blacklist.
-    // Tail-merging must preserve each raising site's exception region, source
-    // line, and PEP 657 caret span.  Skip both the pre-cross-jump Patience-LCS
-    // source remap and `pass_cross_jump` whenever fewer than two terminators
-    // exist (single-return functions and straight-line modules).
-    let insns = if cross_jump_has_candidates(&insns) {
-        let (pre_cj_linenos, pre_cj_cols) =
-            remap_lineno_and_col_tables(&original_insns, &original_linenos, &original_cols, &insns);
-        pass_cross_jump(insns, &pre_cj_linenos, &pre_cj_cols)
-    } else {
-        insns
-    };
-    let insns = pass_copy_prop(insns, &mut descs, num_locals);
-    let insns = pass_dead_store_elim(insns, &descs, num_locals);
+    // Tail-merging preserves each raising site's exception region, source
+    // line, and PEP 657 caret span directly via `stream.locs`.
+    stream.insns = pass_cross_jump(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
+    stream.insns = pass_copy_prop(stream.insns, &mut descs, num_locals);
+    stream.debug_assert_aligned();
+    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.debug_assert_aligned();
     // Close `while True:` loops with a top or bottom `break` test with a single
     // conditional back-edge so they match the inverted-loop shape (#3676).
-    let insns = pass_thread_loop_exit_backedges(insns);
-    let insns = pass_loop_inversion(insns);
-    let insns = pass_trivial_nop(insns);
-    // Runs last among the shape passes: the guarded out-of-line loop copies it
-    // appends introduce `JumpIfNotInt` / `CountCmpJump*`, which downstream
-    // shape passes do not model.  Only `build_exc_table`, the source-table
-    // remap (the appended copies cannot raise), and `pass_compact_consts`
-    // (which they carry no const slots through) run after it.
+    stream.insns = pass_thread_loop_exit_backedges(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
+    stream.insns = pass_loop_inversion(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
+    stream.insns = pass_trivial_nop(stream.insns, &mut stream.locs);
+    stream.debug_assert_aligned();
     // Guarded leaf-call inlining precedes loop versioning: its guard opcode
     // is not in the versioning whitelist, so a loop containing a call site
     // simply keeps its original form.
-    let insns = pass_inline_leaf_binop(insns, &mut descs, &fn_protos);
+    stream.insns = pass_inline_leaf_binop(stream.insns, &mut stream.locs, &mut descs, &fn_protos);
+    stream.debug_assert_aligned();
     let versioned = pass_int_loop_version(
-        insns,
+        stream.insns,
+        &mut stream.locs,
         &mut descs,
         &mut consts,
         &names,
         num_locals,
         &mut num_regs,
     );
-    let insns = versioned.insns;
-    let source_prefix_len = versioned.source_prefix_len;
+    stream.insns = versioned.insns;
+    stream.debug_assert_aligned();
 
-    // Remap line numbers BEFORE compacting constants.  `pass_compact_consts`
-    // reindexes constant-pool slots, which mutates the `idx` field of every
-    // `LoadConst`/`BinOpConst`/etc.  `remap_linenos` matches new instructions to
-    // the (un-reindexed) original stream by structural equality, so running it on
-    // the post-compaction stream lets a reindexed constant spuriously match an
-    // unrelated original instruction that happened to use the same raw index.
-    // That false match advances the greedy scan cursor past the correct
-    // occurrence, so a later raising instruction (e.g. a division that overflows)
-    // inherits the wrong line number — attributing an exception to a later
-    // statement than the one that actually raised (issue #1962).
-    //
-    // `pass_compact_consts` is a 1:1 instruction-count- and order-preserving
-    // transformation, so the line numbers computed against the pre-compaction
-    // stream apply unchanged to the post-compaction stream.
     // Zero-cost exception handling (CPython 3.11): build the per-pc handler
     // table from the balanced SetupExcept/PopExcept structure and strip those
-    // two block-setup instructions from the stream.  Runs before the lineno
-    // remap so the (post-strip) instruction stream is the one line numbers are
-    // computed against.  On the (never-observed) bail path the stream is handed
-    // back unchanged with an empty table, and the VM falls back to the dynamic
+    // two block-setup instructions from the stream in lockstep with `locs`.
+    // On the (never-observed) bail path the stream is handed back unchanged
+    // with an empty table, and the VM falls back to the dynamic
     // SetupExcept/PopExcept handler stack — always correct, never wrong.
-    let (insns, mut exc_table, source_prefix_len) =
-        build_exc_table_with_source_prefix(insns, source_prefix_len);
-    let has_exc_handlers = has_exception_handlers(&insns, &exc_table);
+    let (insns, mut exc_table) = build_exc_table_with_locs(stream.insns, &mut stream.locs);
+    stream.insns = insns;
+    stream.debug_assert_aligned();
+    let has_exc_handlers = has_exception_handlers(&stream.insns, &exc_table);
 
-    // Remap line numbers and PEP 657 caret anchors (#2426) in one shared scan.
-    // `pass_compact_descs` and `pass_compact_consts` below are 1:1
-    // order-preserving, so both tables computed against the pre-compaction
-    // stream apply unchanged after them.
-    let (mut lineno_table, mut col_table) = remap_lineno_and_col_tables_with_source_prefix(
-        &original_insns,
-        &original_linenos,
-        &original_cols,
-        &insns,
-        source_prefix_len,
-    );
     // Fuse `type(arg) is T` / `type(arg) is not T` global checks (#4154) right
-    // after source/exception tables are finalized and before `for` loop
-    // rotation so enclosing loops still rotate cleanly to `ForIterBack`.
-    let insns = pass_type_is_fusion(
-        insns,
+    // after exception-table construction and before `for` loop rotation so
+    // enclosing loops still rotate cleanly to `ForIterBack`.
+    stream.insns = pass_type_is_fusion(
+        stream.insns,
+        &mut stream.locs,
         &descs,
         &names,
         num_locals,
         &mut exc_table,
-        &mut lineno_table,
-        &mut col_table,
     );
+    stream.debug_assert_aligned();
     // Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`,
     // `chr`, `str`) and `isinstance(x, T0)` / `isinstance(x, (T0, T1))` (#4163)
     // right after `pass_type_is_fusion` and before `for` loop rotation.
-    let mut insns = pass_builtin_call_fusion(
-        insns,
+    stream.insns = pass_builtin_call_fusion(
+        stream.insns,
+        &mut stream.locs,
         &descs,
         &names,
         num_locals,
         &mut exc_table,
-        &mut lineno_table,
-        &mut col_table,
     );
+    stream.debug_assert_aligned();
     // Rotate `for` loops last (#3680): the 1:1 back-edge rewrite needs the
     // final exception table and source tables, and no shape pass after this
     // point models `ForIterBack`.
-    pass_rotate_for_loops(&mut insns, &exc_table, &mut lineno_table, &mut col_table);
-    let (insns, mut descs) = pass_compact_descs(insns, descs);
+    pass_rotate_for_loops(
+        &mut stream.insns,
+        &exc_table,
+        &mut stream.locs.linenos,
+        &mut stream.locs.cols,
+    );
+    stream.debug_assert_aligned();
+    let (insns, mut descs) = pass_compact_descs(stream.insns, descs);
     let (insns, mut consts) = pass_compact_consts(insns, &mut descs, consts);
     crate::bytecode::intern_const_pool(&mut consts);
 
@@ -192,8 +209,8 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         descs,
         filename: code.filename,
         qualname: code.qualname,
-        lineno_table: crate::bytecode::LinenoTable::from_dense(&lineno_table),
-        col_table: crate::bytecode::ColTable::from_dense(&col_table),
+        lineno_table: crate::bytecode::LinenoTable::from_dense(&stream.locs.linenos),
+        col_table: crate::bytecode::ColTable::from_dense(&stream.locs.cols),
         first_lineno: code.first_lineno,
         consts,
         names,

@@ -40,7 +40,7 @@
 ///   (`k == 1` would mean the body is just the Jump itself, which pass_dead_code
 ///   would already have removed or which is a degenerate loop with no real body.)
 /// - `j + k < n`: the back-edge index must be in bounds.
-fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
+fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     let mut out = insns;
     let n = out.len();
     for j in 0..n {
@@ -65,6 +65,9 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
                 // Replace unconditional back-edge with CmpJumpIfTrueConst targeting [j+1].
                 // new_offset = -k  because  (j+k) + 1 + (-k) = j+1. ✓
                 out[back] = Insn::CmpJumpIfTrueConst(r, op, c, -k);
+                // The inverted back-edge re-runs the header test at `j` and must
+                // inherit its source line and PEP 657 caret span.
+                locs.copy_slot(back, j);
             }
             Insn::CmpJumpIfFalse(r, op, b, k) => {
                 if k < 2 {
@@ -79,6 +82,7 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
                     _ => continue,
                 }
                 out[back] = Insn::CmpJumpIfTrue(r, op, b, -k);
+                locs.copy_slot(back, j);
             }
             // Case: `while True: if cond: break; body` shape.
             //
@@ -106,6 +110,7 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
                 // Replace with CmpJumpIfFalseConst targeting [j+1].
                 // new_offset = -k  because  (j+k) + 1 + (-k) = j+1. ✓
                 out[back] = Insn::CmpJumpIfFalseConst(r, op, c, -k);
+                locs.copy_slot(back, j);
             }
             Insn::CmpJumpIfTrue(r, op, b, k) => {
                 if k < 2 {
@@ -120,6 +125,7 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
                     _ => continue,
                 }
                 out[back] = Insn::CmpJumpIfFalse(r, op, b, -k);
+                locs.copy_slot(back, j);
             }
             _ => {}
         }
@@ -136,10 +142,10 @@ fn is_trivial_nop(insn: &Insn) -> bool {
     }
 }
 
-fn pass_trivial_nop(insns: Vec<Insn>) -> Vec<Insn> {
+fn pass_trivial_nop(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     if !insns.iter().any(is_trivial_nop) {
         return insns;
     }
     let keep: Vec<bool> = insns.iter().map(|insn| !is_trivial_nop(insn)).collect();
-    compact(insns, &keep)
+    compact_with_locs(insns, locs, &keep)
 }

@@ -4,7 +4,7 @@ use super::*;
 fn exit_inline_jump_to_return() {
     // Jump(0) at index 0 targets index 1 (Return(r)) → replaced with Return(r).
     let insns = vec![Insn::Jump(0), Insn::Return(5)];
-    let out = pass_exit_inline(insns);
+    let out = pass_exit_inline(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 2, "no instructions removed — only inlined");
     assert!(
         matches!(out[0], Insn::Return(5)),
@@ -15,7 +15,7 @@ fn exit_inline_jump_to_return() {
 #[test]
 fn exit_inline_jump_to_return_none() {
     let insns = vec![Insn::Jump(1), Insn::LoadConst(0, 0), Insn::ReturnNone];
-    let out = pass_exit_inline(insns);
+    let out = pass_exit_inline(insns, &mut SourceLocs::empty());
     // Jump(1) at index 0 targets index 2 (ReturnNone)
     assert!(
         matches!(out[0], Insn::ReturnNone),
@@ -28,7 +28,7 @@ fn exit_inline_skips_non_terminal_target() {
     use crate::ast::BinaryOp;
     // Jump(0) targets LoadConst — not a terminal, must not be replaced.
     let insns = vec![Insn::Jump(0), Insn::LoadConst(3, 0), Insn::Return(3)];
-    let out = pass_exit_inline(insns);
+    let out = pass_exit_inline(insns, &mut SourceLocs::empty());
     assert!(
         matches!(out[0], Insn::Jump(0)),
         "Jump to non-terminal should be kept as-is"
@@ -41,7 +41,7 @@ fn exit_inline_skips_non_terminal_target() {
 fn exit_inline_skips_conditional_jumps() {
     // JumpIfFalse is NOT an unconditional Jump — must not be modified.
     let insns = vec![Insn::JumpIfFalse(0, 0), Insn::Return(0)];
-    let out = pass_exit_inline(insns);
+    let out = pass_exit_inline(insns, &mut SourceLocs::empty());
     assert!(
         matches!(out[0], Insn::JumpIfFalse(0, 0)),
         "conditional jumps must not be inlined"
@@ -94,7 +94,7 @@ fn licm_hoists_loadconst_before_loop() {
         Insn::Return(1),                     // [4]
     ];
     // r0..r4 are named locals; r5 is a temp (>= num_locals=5) → hoistable.
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     // After hoisting LoadConst(r5, 0) before header [0], the new layout is:
     //  [0] LoadConst(r5, 0)               — hoisted
@@ -141,7 +141,7 @@ fn licm_does_not_hoist_binopconst_with_invariant_src() {
     ];
     // r0..r4 are named locals and r5 is a temp, but that alone cannot prove the
     // operands are exact built-in values with non-observable arithmetic.
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     assert_eq!(out.len(), 5);
     assert!(
@@ -176,7 +176,7 @@ fn licm_does_not_hoist_loadconst_to_named_local() {
     ];
     let before = insns.clone();
     // r1 < num_locals=5 → named local → must not be hoisted.
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     // Instruction count must be unchanged (nothing hoisted).
     assert_eq!(out.len(), before.len(), "instruction count must not change");
@@ -217,7 +217,7 @@ fn licm_continue_backedge_uses_complete_loop_write_set() {
         Insn::ReturnNone,
     ];
 
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     assert!(
         matches!(out[0], Insn::ForIter(0, 0, _)),
@@ -265,7 +265,7 @@ fn licm_does_not_hoist_binopconst_to_named_local() {
         Insn::Return(1),                                 // [3]
     ];
     let before = insns.clone();
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     assert_eq!(out.len(), before.len(), "instruction count must not change");
     assert!(
@@ -299,7 +299,7 @@ fn licm_does_not_hoist_binopconst_with_variant_src() {
     ];
     let before = insns.clone();
     // r5 is a temp but r0 (src) IS written by ForIter → still not hoisted.
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     // Nothing should move: BinOpConst reads r0 which is written by ForIter.
     assert_eq!(
@@ -348,7 +348,7 @@ fn licm_hoists_inner_invariant_out_of_inner_loop() {
         Insn::Return(1),                     // [8]
     ];
     // r0..r4 are named locals; r9 is a temp (>= num_locals=5) → LoadConst(r9) hoistable.
-    let out = pass_licm(insns, &[], 5);
+    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
 
     assert_eq!(out.len(), 9, "total instruction count unchanged");
 

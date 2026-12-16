@@ -21,41 +21,27 @@ pub(crate) const EXC_NO_HANDLER: u32 = u32::MAX;
 /// the check is a safety net that guarantees we never produce an incorrect table.
 #[cfg(test)]
 fn build_exc_table(insns: Vec<Insn>) -> (Vec<Insn>, Vec<u32>) {
-    let source_prefix_len = insns.len();
-    let (insns, exc_table, _) = build_exc_table_with_source_prefix(insns, source_prefix_len);
-    (insns, exc_table)
+    build_exc_table_with_locs(insns, &mut SourceLocs::empty())
 }
 
-/// [`build_exc_table`] with an explicit boundary between source-derived
-/// instructions and optimizer-appended copies.
-///
-/// Stripping `SetupExcept`/`PopExcept` compacts the instruction stream, so the
-/// boundary must be remapped through the same old-to-new index map as branch
-/// targets. Returning it alongside the compacted stream prevents downstream
-/// source mapping from guessing optimizer-specific bytecode shapes.
-fn build_exc_table_with_source_prefix(
-    insns: Vec<Insn>,
-    source_prefix_len: usize,
-) -> (Vec<Insn>, Vec<u32>, usize) {
+/// [`build_exc_table`] updating parallel [`SourceLocs`] in lockstep when
+/// `SetupExcept`/`PopExcept` instructions are stripped.
+fn build_exc_table_with_locs(insns: Vec<Insn>, locs: &mut SourceLocs) -> (Vec<Insn>, Vec<u32>) {
     let n = insns.len();
-    debug_assert!(
-        source_prefix_len <= n,
-        "source prefix {source_prefix_len} exceeds instruction count {n}"
-    );
-    let source_prefix_len = source_prefix_len.min(n);
+    locs.debug_assert_aligned(n);
 
     // Fast out: no exception handlers at all → zero-allocation empty table,
     // nothing to strip.  The VM treats an empty `exc_table` with no
     // `SetupExcept` instructions identically to all-`EXC_NO_HANDLER`.
     if !insns.iter().any(|i| matches!(i, Insn::SetupExcept(_))) {
-        return (insns, Vec::new(), source_prefix_len);
+        return (insns, Vec::new());
     }
 
     // Safety net: a statically inconsistent handler stack means the per-pc table
     // would be ambiguous.  Hand the (unstripped) stream back with an empty table
     // and let the VM keep the dynamic SetupExcept/PopExcept handler stack.
     let Some(stack_in) = analyze_active_handler_stacks(&insns) else {
-        return (insns, Vec::new(), source_prefix_len);
+        return (insns, Vec::new());
     };
 
     // `handler_at[pc]` (original PC space) = innermost active handler at `pc`,
@@ -87,7 +73,7 @@ fn build_exc_table_with_source_prefix(
     }
     to_new[n] = cnt;
 
-    let new_insns = compact(insns, &keep);
+    let new_insns = compact_with_locs(insns, locs, &keep);
     let new_len = new_insns.len();
     debug_assert_eq!(new_len, cnt);
 
@@ -114,8 +100,7 @@ fn build_exc_table_with_source_prefix(
         exc_table = Vec::new();
     }
 
-    let new_source_prefix_len = to_new[source_prefix_len];
-    (new_insns, exc_table, new_source_prefix_len)
+    (new_insns, exc_table)
 }
 
 /// True for either a populated zero-cost table or a conservative dynamic-stack

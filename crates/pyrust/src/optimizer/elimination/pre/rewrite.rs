@@ -262,9 +262,11 @@ fn pre_plan_exprs(
 }
 
 /// Step 8: Materialize the transformed instruction stream with accurate jump
-/// offset rewriting and critical-edge trampolines (if any).
+/// offset rewriting, lockstep [`SourceLocs`] updates, and critical-edge
+/// trampolines (if any).
 fn pre_materialize(
     insns: &[Insn],
+    locs: &mut SourceLocs,
     cfg: &PreCfg,
     exprs: &[PreExpr],
     pc_expr: &[Option<(u32, PreExpr)>],
@@ -313,6 +315,7 @@ fn pre_materialize(
     }
 
     let mut out: Vec<Insn> = Vec::with_capacity(n + plans.len() * 4);
+    let mut new_locs = SourceLocsBuilder::like(locs, n + plans.len() * 4);
     let mut old_to_new = vec![0usize; n + 1];
     let mut normal_jumps: Vec<(usize, usize)> = Vec::new();
     let mut tramp_jumps: Vec<(usize, (usize, usize))> = Vec::new();
@@ -322,7 +325,9 @@ fn pre_materialize(
             old_to_new[pc] = out.len();
             for extra in &before_pc[pc] {
                 out.push(extra.clone());
+                new_locs.push_line_only(locs, pc);
             }
+            let replaced = replace_map.contains_key(&pc);
             let emitted = replace_map
                 .get(&pc)
                 .cloned()
@@ -340,15 +345,23 @@ fn pre_materialize(
                 }
             }
             out.push(emitted);
+            if replaced {
+                new_locs.push_line_only(locs, pc);
+            } else {
+                new_locs.push_from(locs, pc);
+            }
             for extra in &after_pc[pc] {
                 out.push(extra.clone());
+                new_locs.push_line_only(locs, pc);
             }
         }
         // Fallthrough-edge compensation copies sit AFTER `b`'s conditional
         // terminator and BEFORE the next block's `old_to_new[b_end]`, so only
         // fallthrough from `b` executes them.
+        let ft_pc = if b_end < n { b_end } else { b_end - 1 };
         for extra in &after_block_fallthrough[b] {
             out.push(extra.clone());
+            new_locs.push_line_only(locs, ft_pc);
         }
     }
     old_to_new[n] = out.len();
@@ -363,6 +376,8 @@ fn pre_materialize(
         let guard_jump_idx = if !last_terminates {
             let idx = out.len();
             out.push(Insn::Jump(0));
+            let guard_line = if n > 0 { locs.line_at(n - 1) } else { 0 };
+            new_locs.push(guard_line, EMPTY_CARET_SPAN);
             Some(idx)
         } else {
             None
@@ -373,13 +388,16 @@ fn pre_materialize(
         keys.sort_unstable();
         for key @ (_p, target_b) in keys {
             let tramp_start = out.len();
+            let target_pc = cfg.blocks[target_b].0;
             tramp_pc_map.insert(key, tramp_start);
             for extra in &trampolines[&key] {
                 out.push(extra.clone());
+                new_locs.push_line_only(locs, target_pc);
             }
             let jmp_idx = out.len();
             out.push(Insn::Jump(0));
-            normal_jumps.push((jmp_idx, cfg.blocks[target_b].0));
+            new_locs.push_line_only(locs, target_pc);
+            normal_jumps.push((jmp_idx, target_pc));
         }
 
         let past_end = out.len();
@@ -404,6 +422,7 @@ fn pre_materialize(
         crate::bytecode::insn_meta::set_jump_offset(&mut out[new_pc], new_off);
     }
 
+    *locs = new_locs.finish();
     out
 }
 
@@ -435,6 +454,7 @@ fn pre_materialize(
 ///    computation is strictly eliminated.
 fn pass_pre(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     consts: &[Value],
     num_locals: u32,
@@ -516,5 +536,12 @@ fn pass_pre(
     }
 
     *num_regs = (*num_regs).max(next_temp);
-    pre_materialize(&insns, &cfg, &discovered.exprs, &discovered.pc_expr, &plans)
+    pre_materialize(
+        &insns,
+        locs,
+        &cfg,
+        &discovered.exprs,
+        &discovered.pc_expr,
+        &plans,
+    )
 }

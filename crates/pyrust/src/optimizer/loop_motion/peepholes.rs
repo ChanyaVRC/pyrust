@@ -24,15 +24,21 @@
 ///
 /// Only single-instruction terminals are inlined to avoid shifting instruction
 /// offsets (which would require a separate offset-fixup pass).
-fn pass_exit_inline(mut insns: Vec<Insn>) -> Vec<Insn> {
+fn pass_exit_inline(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     let n = insns.len();
     for i in 0..n {
         if let Insn::Jump(k) = insns[i] {
             let target = (i as i64 + 1 + k as i64) as usize;
             if target < n && target != i {
                 match &insns[target] {
-                    Insn::Return(r) => insns[i] = Insn::Return(*r),
-                    Insn::ReturnNone => insns[i] = Insn::ReturnNone,
+                    Insn::Return(r) => {
+                        insns[i] = Insn::Return(*r);
+                        locs.copy_slot(i, target);
+                    }
+                    Insn::ReturnNone => {
+                        insns[i] = Insn::ReturnNone;
+                        locs.copy_slot(i, target);
+                    }
                     _ => {}
                 }
             }
@@ -68,7 +74,12 @@ fn pass_exit_inline(mut insns: Vec<Insn>) -> Vec<Insn> {
 /// and removing the `UnaryOp` is semantically equivalent.
 ///
 /// Reference: Lua `lcode.c` `jumponcond()`.
-fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn> {
+fn pass_not_invert(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    descs: &[InsnDesc],
+    num_locals: u32,
+) -> Vec<Insn> {
     use crate::ast::UnaryOp;
 
     let n = insns.len();
@@ -121,20 +132,21 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
             i += 1;
             continue;
         }
-        let candidate: Option<(u32, i32, Insn)> = match (&transformed[i], &transformed[i + 1]) {
+        let candidate: Option<(u32, u32, i32, Insn)> = match (&transformed[i], &transformed[i + 1])
+        {
             (Insn::UnaryOp(r, UnaryOp::Not, src), Insn::JumpIfFalse(cond, k))
                 if *r == *cond && *r >= num_locals =>
             {
-                Some((*r, *k, Insn::JumpIfTrue(*src, *k)))
+                Some((*r, *src, *k, Insn::JumpIfTrue(*src, *k)))
             }
             (Insn::UnaryOp(r, UnaryOp::Not, src), Insn::JumpIfTrue(cond, k))
                 if *r == *cond && *r >= num_locals =>
             {
-                Some((*r, *k, Insn::JumpIfFalse(*src, *k)))
+                Some((*r, *src, *k, Insn::JumpIfFalse(*src, *k)))
             }
             _ => None,
         };
-        if let Some((reg, k, new_insn)) = candidate {
+        if let Some((reg, src, k, new_insn)) = candidate {
             // Soundness check: fusing drops the write to `reg`.  Verify `reg`
             // is dead along both outgoing CFG edges (fallthrough `i + 2` and
             // branch target, including backward edges / loops).
@@ -160,11 +172,31 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
             if !live_fallthrough && !live_target {
                 keep[i] = false;
                 transformed[i + 1] = new_insn;
+                if locs.line_at(i + 1) == 0 {
+                    locs.set_line(i + 1, locs.line_at(i));
+                }
+                // Issue #2588: CPython anchors a fused `not expr` boolean jump
+                // at the operand's span when the preceding instruction produced
+                // `src` on the same source line (e.g. `if not B():`).
+                if i > 0 && locs.line_at(i - 1) == locs.line_at(i + 1) {
+                    let mut prev_writes_src = false;
+                    for_each_write(&transformed[i - 1], descs, |w| {
+                        if w == src {
+                            prev_writes_src = true;
+                        }
+                    });
+                    if prev_writes_src {
+                        let operand_col = locs.col_at(i - 1);
+                        if operand_col != EMPTY_CARET_SPAN {
+                            locs.set_col(i + 1, operand_col);
+                        }
+                    }
+                }
                 i += 2;
                 continue;
             }
         }
         i += 1;
     }
-    compact(transformed, &keep)
+    compact_with_locs(transformed, locs, &keep)
 }

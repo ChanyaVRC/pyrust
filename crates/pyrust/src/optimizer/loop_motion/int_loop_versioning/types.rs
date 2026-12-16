@@ -39,6 +39,9 @@ struct IntLoopVersioningResult {
     /// this boundary are out-of-line fast copies and must never participate in
     /// source-origin matching, even when they are structurally identical to an
     /// instruction emitted by the compiler.
+    /// Length of the original/main-stream prefix before out-of-line fast copies.
+    /// Retained for unit tests inspecting the main stream vs fast-copy suffix.
+    #[allow(dead_code)]
     source_prefix_len: usize,
 }
 
