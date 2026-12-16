@@ -40,7 +40,7 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     let insns = code.insns;
     let insns = pass_thread_jumps(insns);
     let insns = pass_binop_const_fusion(insns, &descs, num_locals);
-    let insns = pass_fold_const_tuple(insns, num_locals, &mut consts);
+    let insns = pass_fold_const_tuple(insns, &descs, num_locals, &mut consts);
     let insns = pass_str_method_const_fold(insns, &descs, &mut consts, &names, num_locals);
     // Keep lightweight pre-fusion branch elimination for constants newly
     // exposed by `pass_str_method_const_fold` (core SCCP, constant folding,

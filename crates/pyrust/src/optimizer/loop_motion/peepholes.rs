@@ -59,8 +59,9 @@ fn pass_exit_inline(insns: Vec<Insn>) -> Vec<Insn> {
 /// ## Guards
 /// - `r >= num_locals`: only fuse temp registers (named locals could be inspected
 ///   after the branch, e.g. in closures).
-/// - `!reg_is_read_in(&insns[i+2..], r)`: `r` must be dead after the jump;
-///   the liveness check reuses the existing `reg_is_read_in` helper.
+/// - `r` is dead along every CFG path (including backward branches / loops and
+///   active exception handlers) leaving the conditional jump (`i + 2` and the
+///   branch target).
 /// - the conditional is not an incoming jump target: fallthrough from the
 ///   UnaryOp must be its only predecessor.
 ///
@@ -91,36 +92,65 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
         }
     }
 
+    let handler_stacks = if transformed
+        .iter()
+        .any(|i| matches!(i, Insn::SetupExcept(_)))
+    {
+        analyze_active_handler_stacks(&transformed)
+    } else {
+        Some(Vec::new())
+    };
+
     let mut i = 0;
     while i + 1 < n {
         if jump_targets.contains(&(i + 1)) {
             i += 1;
             continue;
         }
-        let fused: Option<Insn> = match (&transformed[i], &transformed[i + 1]) {
+        let candidate: Option<(u32, i32, Insn)> = match (&transformed[i], &transformed[i + 1]) {
             (Insn::UnaryOp(r, UnaryOp::Not, src), Insn::JumpIfFalse(cond, k))
-                if *r == *cond
-                    && *r >= num_locals
-                    && !reg_is_read_in(&transformed[i + 2..], descs, *r) =>
+                if *r == *cond && *r >= num_locals =>
             {
-                Some(Insn::JumpIfTrue(*src, *k))
+                Some((*r, *k, Insn::JumpIfTrue(*src, *k)))
             }
             (Insn::UnaryOp(r, UnaryOp::Not, src), Insn::JumpIfTrue(cond, k))
-                if *r == *cond
-                    && *r >= num_locals
-                    && !reg_is_read_in(&transformed[i + 2..], descs, *r) =>
+                if *r == *cond && *r >= num_locals =>
             {
-                Some(Insn::JumpIfFalse(*src, *k))
+                Some((*r, *k, Insn::JumpIfFalse(*src, *k)))
             }
             _ => None,
         };
-        if let Some(new_insn) = fused {
-            keep[i] = false;
-            transformed[i + 1] = new_insn;
-            i += 2;
-        } else {
-            i += 1;
+        if let Some((reg, k, new_insn)) = candidate {
+            // Soundness check: fusing drops the write to `reg`.  Verify `reg`
+            // is dead along both outgoing CFG edges (fallthrough `i + 2` and
+            // branch target, including backward edges / loops).
+            let target = i as i64 + 2 + i64::from(k);
+            let live_fallthrough = temp_reg_live_from_cfg(
+                &transformed,
+                descs,
+                Some(&keep),
+                handler_stacks.as_deref(),
+                i + 2,
+                reg,
+            );
+            let live_target = target >= 0
+                && (target as usize) < n
+                && temp_reg_live_from_cfg(
+                    &transformed,
+                    descs,
+                    Some(&keep),
+                    handler_stacks.as_deref(),
+                    target as usize,
+                    reg,
+                );
+            if !live_fallthrough && !live_target {
+                keep[i] = false;
+                transformed[i + 1] = new_insn;
+                i += 2;
+                continue;
+            }
         }
+        i += 1;
     }
     compact(transformed, &keep)
 }

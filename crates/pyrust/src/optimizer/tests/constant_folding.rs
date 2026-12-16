@@ -609,7 +609,7 @@ fn const_tuple_fold_keeps_ternary_merge_build() {
         Insn::Return(2),
     ];
 
-    let out = pass_fold_const_tuple(insns, 1, &mut consts);
+    let out = pass_fold_const_tuple(insns, &[], 1, &mut consts);
     assert!(
         matches!(out[3], Insn::LoadConst(1, 1)),
         "the else-arm constant must remain path-local"

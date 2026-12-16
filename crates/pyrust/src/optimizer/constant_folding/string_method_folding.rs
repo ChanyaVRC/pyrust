@@ -18,6 +18,131 @@ fn pass_str_method_const_fold(
     names: &[pyrust_core::Symbol],
     num_locals: u32,
 ) -> Vec<Insn> {
+    /// Maximum output byte length folded at compile time for expanding string
+    /// methods (`zfill`, `center`, `ljust`, `rjust`, `expandtabs`, `replace`).
+    /// Prevents untaken branches like `if False: "a".zfill(10**9)` from
+    /// allocating huge constants at compile time.
+    const MAX_STR_FOLD_OUTPUT_BYTES: usize = 4096;
+
+    fn extract_small_int(val: &Value) -> Option<i64> {
+        match val.kind() {
+            ValueKind::Int(n) => Some(n),
+            ValueKind::Bool(b) => Some(i64::from(b)),
+            _ => None,
+        }
+    }
+
+    fn exceeds_expanding_str_fold_cap(method: &str, obj_s: &str, args: &[Value]) -> bool {
+        match method {
+            "zfill" => {
+                if args.len() != 1 {
+                    return false;
+                }
+                let Some(width) = extract_small_int(&args[0]) else {
+                    return true;
+                };
+                if width <= 0 {
+                    return obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                let width = width as usize;
+                if width > MAX_STR_FOLD_OUTPUT_BYTES || obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES {
+                    return true;
+                }
+                let pad = width.saturating_sub(obj_s.chars().count());
+                obj_s.len().saturating_add(pad) > MAX_STR_FOLD_OUTPUT_BYTES
+            }
+            "center" | "ljust" | "rjust" => {
+                if !(1..=2).contains(&args.len()) {
+                    return false;
+                }
+                let Some(width) = extract_small_int(&args[0]) else {
+                    return true;
+                };
+                if width <= 0 {
+                    return obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                let width = width as usize;
+                if width > MAX_STR_FOLD_OUTPUT_BYTES || obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES {
+                    return true;
+                }
+                let fill_bytes = args
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .map_or(1, |s| s.len().max(1));
+                let pad = width.saturating_sub(obj_s.chars().count());
+                obj_s.len().saturating_add(pad.saturating_mul(fill_bytes))
+                    > MAX_STR_FOLD_OUTPUT_BYTES
+            }
+            "expandtabs" => {
+                if args.len() > 1 {
+                    return false;
+                }
+                let tabsize = if let Some(arg) = args.first() {
+                    let Some(t) = extract_small_int(arg) else {
+                        return true;
+                    };
+                    t
+                } else {
+                    8
+                };
+                if tabsize <= 0 {
+                    return obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                if obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES {
+                    return true;
+                }
+                let tab_count = obj_s.bytes().filter(|&b| b == b'\t').count();
+                let extra_per_tab = (tabsize as usize).saturating_sub(1);
+                obj_s
+                    .len()
+                    .saturating_add(tab_count.saturating_mul(extra_per_tab))
+                    > MAX_STR_FOLD_OUTPUT_BYTES
+            }
+            "replace" => {
+                if !(2..=3).contains(&args.len()) {
+                    return false;
+                }
+                let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) else {
+                    return true;
+                };
+                let max_count = if let Some(arg) = args.get(2) {
+                    let Some(c) = extract_small_int(arg) else {
+                        return true;
+                    };
+                    if c < 0 { usize::MAX } else { c as usize }
+                } else {
+                    usize::MAX
+                };
+                if max_count == 0 {
+                    return obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                if old.is_empty() {
+                    if obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES {
+                        return true;
+                    }
+                    let insertions = obj_s.chars().count().saturating_add(1).min(max_count);
+                    return obj_s
+                        .len()
+                        .saturating_add(insertions.saturating_mul(new.len()))
+                        > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                if new.len() <= old.len() {
+                    return obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES;
+                }
+                if obj_s.len() > MAX_STR_FOLD_OUTPUT_BYTES {
+                    return true;
+                }
+                let growth_per_match = new.len() - old.len();
+                let matches = obj_s.matches(old).take(max_count).count();
+                obj_s
+                    .len()
+                    .saturating_add(matches.saturating_mul(growth_per_match))
+                    > MAX_STR_FOLD_OUTPUT_BYTES
+            }
+            _ => false,
+        }
+    }
+
     fn is_foldable_str_method(method: &str) -> bool {
         matches!(
             method,
@@ -114,7 +239,7 @@ fn pass_str_method_const_fold(
                 let folded = (|| -> Option<Value> {
                     let obj_idx = *const_regs.get(&obj)?;
                     let obj_val = &consts[obj_idx as usize];
-                    obj_val.as_str()?; // Only fold string receivers.
+                    let obj_s = obj_val.as_str()?; // Only fold string receivers.
                     let method = names.get(name_idx as usize)?.as_str();
                     if !is_foldable_str_method(method) {
                         return None;
@@ -124,7 +249,19 @@ fn pass_str_method_const_fold(
                         let arg_idx = *const_regs.get(&(args_base + j))?;
                         arg_vals.push(consts[arg_idx as usize].clone());
                     }
+                    if exceeds_expanding_str_fold_cap(method, obj_s, &arg_vals) {
+                        return None;
+                    }
                     let result = pyrust_builtins::string::call(method, obj_val, &arg_vals).ok()?;
+                    if matches!(
+                        method,
+                        "zfill" | "center" | "ljust" | "rjust" | "expandtabs" | "replace"
+                    ) && result
+                        .as_str()
+                        .is_some_and(|s| s.len() > MAX_STR_FOLD_OUTPUT_BYTES)
+                    {
+                        return None;
+                    }
                     // Exclude mutable containers to avoid aliasing the pool.
                     let immutable = matches!(
                         result.kind(),

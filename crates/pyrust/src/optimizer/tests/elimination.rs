@@ -10,7 +10,7 @@ fn fold_const_tuple_two_consts() {
         Insn::BuildTuple(4, 2, 2),
         Insn::Return(4),
     ];
-    let out = pass_fold_const_tuple(insns, 2, &mut consts);
+    let out = pass_fold_const_tuple(insns, &[], 2, &mut consts);
     assert_eq!(out.len(), 2);
     assert!(matches!(out[0], Insn::LoadConst(4, _)));
     let new_idx = match out[0] {
@@ -35,7 +35,7 @@ fn fold_const_tuple_skips_local_regs() {
         Insn::BuildTuple(5, 1, 2),
         Insn::Return(5),
     ];
-    let out = pass_fold_const_tuple(insns, 3, &mut consts);
+    let out = pass_fold_const_tuple(insns, &[], 3, &mut consts);
     assert_eq!(
         out.len(),
         4,
@@ -351,9 +351,49 @@ fn dead_store_elim_reference(insns: Vec<Insn>, num_locals: u32) -> Vec<Insn> {
             }
         }
     }
+    let mut is_jump_target = vec![false; n + 1];
+    is_jump_target[0] = true;
+    for (idx, insn) in insns.iter().enumerate() {
+        if let Some(off) = insn_jump_off(insn) {
+            let target = (idx as i64 + 1 + i64::from(off)) as usize;
+            if target <= n {
+                is_jump_target[target] = true;
+            }
+        }
+    }
+    let mut init_regs: HashSet<u32> = HashSet::new();
+    let mut move_src_initialized = vec![false; n];
+    for (idx, insn) in insns.iter().enumerate() {
+        if is_jump_target[idx] {
+            init_regs.clear();
+        }
+        if let Insn::Move(dst, src) = insn
+            && *dst >= num_locals
+        {
+            move_src_initialized[idx] = init_regs.contains(src);
+        }
+        if may_invalidate_named_locals(insn) {
+            init_regs.retain(|&r| r >= num_locals);
+        }
+        match insn {
+            Insn::DeleteLocal(r, _, _) => {
+                init_regs.remove(r);
+            }
+            Insn::MatchClassPositional(_) => {}
+            _ => {
+                for_each_write(insn, &[], |w| {
+                    init_regs.insert(w);
+                });
+            }
+        }
+        if is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
+            init_regs.clear();
+        }
+    }
     for i in 0..n {
         let dst = match &insns[i] {
-            Insn::LoadConst(r, _) | Insn::LoadNone(r) | Insn::Move(r, _) if *r >= num_locals => *r,
+            Insn::LoadConst(r, _) | Insn::LoadNone(r) if *r >= num_locals => *r,
+            Insn::Move(r, _) if *r >= num_locals && move_src_initialized[i] => *r,
             // `CallMemo` remains observable even when its result is dead, so
             // dead-store elimination never drops it.
             _ => continue,

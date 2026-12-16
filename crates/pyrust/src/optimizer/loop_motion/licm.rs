@@ -86,6 +86,8 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
     // Work on a mutable copy; `hoist` marks which positions to move out.
     let mut insns = insns;
 
+    let has_any_setup_except = insns.iter().any(|i| matches!(i, Insn::SetupExcept(_)));
+
     for (header, latch) in &back_edges {
         let (header, latch) = (*header, *latch);
 
@@ -95,6 +97,21 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             .iter()
             .any(|i| matches!(i, Insn::SetupExcept(_) | Insn::PopExcept));
         if has_except {
+            continue;
+        }
+
+        // Skip irreducible loops where an external jump enters strictly inside
+        // the loop body (bypassing the pre-header).
+        let has_external_interior_entry = insns.iter().enumerate().any(|(idx, insn)| {
+            if idx >= header && idx <= latch {
+                return false;
+            }
+            insn_jump_off(insn).is_some_and(|off| {
+                let target = idx as i64 + 1 + i64::from(off);
+                target > header as i64 && target <= latch as i64
+            })
+        });
+        if has_external_interior_entry {
             continue;
         }
 
@@ -120,43 +137,37 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
                     *write_count.entry(r).or_insert(0) += 1;
                 }
             }
+            let handler_stacks = if has_any_setup_except {
+                analyze_active_handler_stacks(&insns)
+            } else {
+                Some(Vec::new())
+            };
+
             // Find the "safe hoist boundary": the exclusive upper bound of the
             // straight-line prefix of the loop body that is guaranteed to execute
             // on every iteration.
             //
             // Starting from `body_start` (the loop header, e.g. ForIter), we
             // advance past the header itself and then scan for the first
-            // *additional* conditional branch.  Instructions strictly before that
-            // branch are always executed — they dominate the back edge — so they
-            // are safe to hoist regardless of runtime values.  Instructions at or
-            // after a conditional branch are only executed on some iterations.
-            //
-            // The ForIter loop header is an implicit conditional (it exits when
-            // the iterator is exhausted), but it is not included in the hoist
-            // set; we advance past it first.
-            let hoist_bound = {
+            // basic-block terminator or suspension (`Jump`, conditional branch,
+            // `Return*`, `Raise*`, `Yield*`, etc.).  Instructions strictly before
+            // that point are always executed — they dominate the back edge — so
+            // they are safe to hoist regardless of runtime values.
+            let hoist_bound = if matches!(insns[body_start], Insn::Jump(_))
+                || is_terminator(&insns[body_start])
+            {
+                body_start
+            } else {
                 // Start just after the loop header.
                 let mut bound = body_start + 1;
                 for pc in (body_start + 1)..=latch {
-                    match &insns[pc] {
-                        // Unconditional jump is safe to pass through (it's the
-                        // back edge or a structural jump, not a branch).
-                        Insn::Jump(_) => {}
-                        // Any conditional jump ends the safe prefix.
-                        Insn::JumpIfFalse(..)
-                        | Insn::JumpIfTrue(..)
-                        | Insn::CmpJumpIfFalse(..)
-                        | Insn::CmpJumpIfTrue(..)
-                        | Insn::CmpJumpIfFalseConst(..)
-                        | Insn::CmpJumpIfTrueConst(..)
-                        | Insn::ForIter(..) => {
-                            bound = pc;
-                            break;
-                        }
-                        _ => {
-                            bound = pc + 1; // extend bound to include this instruction
-                        }
+                    if insn_ends_basic_block(&insns[pc])
+                        || matches!(insns[pc], Insn::Yield { .. } | Insn::YieldFrom { .. })
+                    {
+                        bound = pc;
+                        break;
                     }
+                    bound = pc + 1; // extend bound to include this instruction
                 }
                 bound
             };
@@ -167,7 +178,15 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             // execute every iteration) and are pure (LoadConst for temps).
             let mut to_hoist: Vec<usize> = Vec::new();
             for pc in body_start..hoist_bound {
-                if is_loop_invariant(&insns[pc], &write_count, num_locals) {
+                if is_loop_invariant(
+                    &insns,
+                    descs,
+                    handler_stacks.as_deref(),
+                    body_start,
+                    pc,
+                    &write_count,
+                    num_locals,
+                ) {
                     to_hoist.push(pc);
                 }
             }
@@ -248,12 +267,24 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             placement_map[n] = n;
             jump_target_map[n] = n;
 
+            // External jumps entering the loop at `body_start` must land on
+            // the hoisted pre-header (`body_start`), while back-edges /
+            // continues from inside `[body_start..=latch]` jump past the
+            // pre-header via `jump_target_map`.
+            let mut entry_jump_target_map = jump_target_map.clone();
+            entry_jump_target_map[body_start] = body_start;
+
             // Scatter instructions into their new positions and fix jump offsets.
             let mut new_insns: Vec<Insn> = vec![Insn::ReturnNone; n];
             for (old_i, insn) in insns.iter().enumerate() {
                 let new_i = placement_map[old_i];
+                let target_map = if old_i >= body_start && old_i <= latch {
+                    &jump_target_map
+                } else {
+                    &entry_jump_target_map
+                };
                 new_insns[new_i] =
-                    rewrite_offsets_with(insn.clone(), old_i, &placement_map, &jump_target_map);
+                    rewrite_offsets_with(insn.clone(), old_i, &placement_map, target_map);
             }
             insns = new_insns;
 
@@ -283,22 +314,43 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
 ///    also writes `dst`, hoisting would change the value seen by instructions
 ///    that execute between the hoist point and the in-body write — incorrect.
 ///
+/// 4. Its *destination* register is not read in `[body_start..pc]` before its
+///    definition and is not live at loop entry (`body_start`), so hoisting
+///    cannot clobber a loop-carried value or a value read after a zero-trip
+///    exit or exception.
+///
 /// Arithmetic is deliberately excluded even when one operand is constant.
 /// Without an exact built-in-type proof, `BinOpConst` / `BinOpImm` can dispatch
 /// a user dunder, raise, inspect the live frame, or mutate a shared namespace.
 /// Hoisting it would change both the number and timing of those observations,
 /// including executing the operation once for a zero-trip loop.
-fn is_loop_invariant(insn: &Insn, write_count: &HashMap<u32, usize>, num_locals: u32) -> bool {
+fn is_loop_invariant(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    handler_stacks: Option<&[Option<Vec<usize>>]>,
+    body_start: usize,
+    pc: usize,
+    write_count: &HashMap<u32, usize>,
+    num_locals: u32,
+) -> bool {
     // True when `dst` is a temporary register (not a named local).
     let is_temp = |dst: u32| dst >= num_locals;
     // True when `dst` is the sole writer of that register inside the body.
     let sole_writer = |dst: u32| write_count.get(&dst).copied().unwrap_or(0) == 1;
 
-    match insn {
+    match &insns[pc] {
         // LoadConst has no register source; safe to hoist only when dst is a
-        // temporary.  Named locals must not be hoisted: a zero-trip loop must
+        // temporary, written once in the body, unread before `pc`, and dead at
+        // loop entry.  Named locals must not be hoisted: a zero-trip loop must
         // not assign them.
-        Insn::LoadConst(dst, _) => is_temp(*dst) && sole_writer(*dst),
+        Insn::LoadConst(dst, _) => {
+            is_temp(*dst)
+                && sole_writer(*dst)
+                && !insns[body_start..pc]
+                    .iter()
+                    .any(|i| insn_reads_reg(i, descs, *dst))
+                && !temp_reg_live_from_cfg(insns, descs, None, handler_stacks, body_start, *dst)
+        }
         // Everything else: not hoisted.
         _ => false,
     }

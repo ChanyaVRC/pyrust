@@ -161,7 +161,13 @@ fn is_terminator(insn: &Insn) -> bool {
     use Insn::*;
     matches!(
         insn,
-        Return(..) | ReturnNone | RaiseAssert(..) | RaiseValue(..) | RaiseFrom(..) | RaiseReRaise
+        Return(..)
+            | ReturnNone
+            | RaiseAssert(..)
+            | RaiseValue(..)
+            | RaiseExceptStarResidual(..)
+            | RaiseFrom(..)
+            | RaiseReRaise
     )
 }
 
@@ -200,12 +206,15 @@ fn is_control_flow(insn: &Insn) -> bool {
             | ReturnNone
             | RaiseAssert(..)
             | RaiseValue(..)
+            | RaiseExceptStarResidual(..)
             | RaiseFrom(..)
             | RaiseReRaise
             | SetupExcept(..)
             | PopExcept
             | EndExcept
             | MatchExcept(..)
+            | MatchExceptStar(..)
             | Yield { .. }
+            | YieldFrom { .. }
     )
 }
