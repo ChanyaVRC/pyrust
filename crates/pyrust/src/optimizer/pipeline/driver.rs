@@ -50,11 +50,6 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     let insns = pass_binop_const_fusion(insns, &descs, num_locals);
     let insns = pass_fold_const_tuple(insns, &descs, num_locals, &mut consts);
     let insns = pass_str_method_const_fold(insns, &descs, &mut consts, &names, num_locals);
-    // Keep lightweight pre-fusion branch elimination for constants newly
-    // exposed by `pass_str_method_const_fold` (core SCCP, constant folding,
-    // unary folding, algebraic simplification, CSE, DCE, and #357 reassociation
-    // already ran on SSA MIR above).
-    let insns = pass_const_branch_elim(insns, &consts);
     let insns = pass_cmpjump_fusion(insns, &descs, num_locals);
     let insns = pass_not_invert(insns, &descs, num_locals);
     // Run cmpjump fusion again: `pass_not_invert` can expose new
@@ -62,6 +57,12 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // `not (a == b)`, leaving `BinOp(Eq) + JumpIfTrue` ready to fuse into
     // `CmpJumpIfTrue`).
     let insns = pass_cmpjump_fusion(insns, &descs, num_locals);
+    // Run lightweight constant-branch elimination AFTER cmpjump fusion and
+    // not-inversion so `LoadConst + CmpJumpIf*Const` produced by
+    // `pass_str_method_const_fold` + `pass_cmpjump_fusion` (e.g.
+    // `assert "Hi".casefold() == "hi"`) and `LoadConst + JumpIf*` exposed by
+    // `pass_not_invert` both fold away cleanly.
+    let insns = pass_const_branch_elim(insns, &consts);
     let insns = pass_const_reg_prop(insns, &descs, num_locals, &consts);
     let insns = pass_concat_merge(insns, &descs, num_locals, &mut num_regs, &consts);
     let insns = pass_exit_inline(insns);
@@ -80,12 +81,16 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // A future replacement must be driven by shared, proven-non-reentrant
     // opcode/type facts rather than a call-opcode blacklist.
     // Tail-merging must preserve each raising site's exception region, source
-    // line, and PEP 657 caret span.  Compute the current source tables before
-    // cross-jump; the pass separately derives active handler stacks from this
-    // same instruction stream and rejects any mismatch across candidate tails.
-    let (pre_cj_linenos, pre_cj_cols) =
-        remap_lineno_and_col_tables(&original_insns, &original_linenos, &original_cols, &insns);
-    let insns = pass_cross_jump(insns, &pre_cj_linenos, &pre_cj_cols);
+    // line, and PEP 657 caret span.  Skip both the pre-cross-jump Patience-LCS
+    // source remap and `pass_cross_jump` whenever fewer than two terminators
+    // exist (single-return functions and straight-line modules).
+    let insns = if cross_jump_has_candidates(&insns) {
+        let (pre_cj_linenos, pre_cj_cols) =
+            remap_lineno_and_col_tables(&original_insns, &original_linenos, &original_cols, &insns);
+        pass_cross_jump(insns, &pre_cj_linenos, &pre_cj_cols)
+    } else {
+        insns
+    };
     let insns = pass_copy_prop(insns, &mut descs, num_locals);
     let insns = pass_dead_store_elim(insns, &descs, num_locals);
     // Close `while True:` loops with a top or bottom `break` test with a single

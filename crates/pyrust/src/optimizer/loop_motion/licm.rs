@@ -87,6 +87,9 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
     let mut insns = insns;
 
     let has_any_setup_except = insns.iter().any(|i| matches!(i, Insn::SetupExcept(_)));
+    let mut write_count: HashMap<u32, usize> = HashMap::new();
+    let mut written_scratch: Vec<u32> = Vec::new();
+    let mut to_hoist: Vec<usize> = Vec::new();
 
     for (header, latch) in &back_edges {
         let (header, latch) = (*header, *latch);
@@ -97,6 +100,37 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             .iter()
             .any(|i| matches!(i, Insn::SetupExcept(_) | Insn::PopExcept));
         if has_except {
+            continue;
+        }
+
+        // Compute the safe hoist boundary of `[body_start..=latch]` first so we
+        // can bail before scanning the whole function for external interior
+        // entries or allocating `write_count` when no temp `LoadConst` sits in
+        // the straight-line prefix.
+        let compute_hoist_bound = |insns: &[Insn], body_start: usize| -> usize {
+            if matches!(insns[body_start], Insn::Jump(_)) || is_terminator(&insns[body_start]) {
+                body_start
+            } else {
+                let mut bound = body_start + 1;
+                for (offset, insn) in insns[(body_start + 1)..=latch].iter().enumerate() {
+                    let pc = body_start + 1 + offset;
+                    if insn_ends_basic_block(insn)
+                        || matches!(insn, Insn::Yield { .. } | Insn::YieldFrom { .. })
+                    {
+                        bound = pc;
+                        break;
+                    }
+                    bound = pc + 1;
+                }
+                bound
+            }
+        };
+
+        let first_hoist_bound = compute_hoist_bound(&insns, header);
+        let has_candidate_load_const = insns[header..first_hoist_bound]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadConst(dst, _) if *dst >= num_locals));
+        if !has_candidate_load_const {
             continue;
         }
 
@@ -115,27 +149,28 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             continue;
         }
 
-        // Fixed-point: keep hoisting until nothing new moves.
-        //
-        // `body_start` tracks the current start of the loop body after successive
-        // rounds of hoisting.  Each round moves some instructions to the pre-header
-        // block, so the actual loop body shrinks from the front.  `body_end` (=latch)
-        // never changes because instructions after the latch are not touched.
+        // `body_start` tracks the current start of the loop body.  Because
+        // `is_loop_invariant` only hoists input-free `LoadConst`s, a second
+        // round can discover new candidates ONLY when `body_start` itself was
+        // hoisted (promoting the next instruction — e.g. `CmpJumpIfFalse` — to
+        // become the new loop header and extending `hoist_bound` across the
+        // post-header block).  Otherwise we break immediately without a dead
+        // rescan round.
         let mut body_start = header;
+        let mut hoist_bound = first_hoist_bound;
 
         loop {
-            // Rebuild the write count map for the current loop body [body_start..=latch].
-            // `write_count[r]` = number of instructions in the body that write `r`.
-            // We need counts (not just a set) so we can check whether a candidate
-            // instruction is the *sole* writer of its destination — a necessary
-            // condition for safe hoisting.
-            let mut write_count: HashMap<u32, usize> = HashMap::new();
+            // Rebuild the write count map for the current loop body [body_start..=latch]
+            // reusing scratch buffers instead of allocating a HashSet per instruction.
+            write_count.clear();
             for insn in &insns[body_start..=latch] {
-                let mut tmp: HashSet<u32> = HashSet::new();
-                collect_writes(insn, descs, &mut tmp);
-                for r in tmp {
-                    *write_count.entry(r).or_insert(0) += 1;
-                }
+                written_scratch.clear();
+                for_each_write(insn, descs, |r| {
+                    if !written_scratch.contains(&r) {
+                        written_scratch.push(r);
+                        *write_count.entry(r).or_insert(0) += 1;
+                    }
+                });
             }
             let handler_stacks = if has_any_setup_except {
                 analyze_active_handler_stacks(&insns)
@@ -143,40 +178,9 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
                 Some(Vec::new())
             };
 
-            // Find the "safe hoist boundary": the exclusive upper bound of the
-            // straight-line prefix of the loop body that is guaranteed to execute
-            // on every iteration.
-            //
-            // Starting from `body_start` (the loop header, e.g. ForIter), we
-            // advance past the header itself and then scan for the first
-            // basic-block terminator or suspension (`Jump`, conditional branch,
-            // `Return*`, `Raise*`, `Yield*`, etc.).  Instructions strictly before
-            // that point are always executed — they dominate the back edge — so
-            // they are safe to hoist regardless of runtime values.
-            let hoist_bound = if matches!(insns[body_start], Insn::Jump(_))
-                || is_terminator(&insns[body_start])
-            {
-                body_start
-            } else {
-                // Start just after the loop header.
-                let mut bound = body_start + 1;
-                for pc in (body_start + 1)..=latch {
-                    if insn_ends_basic_block(&insns[pc])
-                        || matches!(insns[pc], Insn::Yield { .. } | Insn::YieldFrom { .. })
-                    {
-                        bound = pc;
-                        break;
-                    }
-                    bound = pc + 1; // extend bound to include this instruction
-                }
-                bound
-            };
-
             // Collect indices (in order) of instructions to hoist.
             // Only consider instructions strictly within [body_start .. hoist_bound).
-            // These are the instructions that dominate the back edge (guaranteed to
-            // execute every iteration) and are pure (LoadConst for temps).
-            let mut to_hoist: Vec<usize> = Vec::new();
+            to_hoist.clear();
             for pc in body_start..hoist_bound {
                 if is_loop_invariant(
                     &insns,
@@ -192,8 +196,10 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             }
 
             if to_hoist.is_empty() {
-                break; // fixed-point reached — nothing new to hoist
+                break;
             }
+
+            let hoisted_header = to_hoist[0] == body_start;
 
             // Strategy: reorder instructions so that the hoisted ones appear at
             // [body_start .. body_start+num_hoisted) — i.e. they slide to the
@@ -276,15 +282,14 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
 
             // Scatter instructions into their new positions and fix jump offsets.
             let mut new_insns: Vec<Insn> = vec![Insn::ReturnNone; n];
-            for (old_i, insn) in insns.iter().enumerate() {
+            for (old_i, insn) in insns.into_iter().enumerate() {
                 let new_i = placement_map[old_i];
                 let target_map = if old_i >= body_start && old_i <= latch {
                     &jump_target_map
                 } else {
                     &entry_jump_target_map
                 };
-                new_insns[new_i] =
-                    rewrite_offsets_with(insn.clone(), old_i, &placement_map, target_map);
+                new_insns[new_i] = rewrite_offsets_with(insn, old_i, &placement_map, target_map);
             }
             insns = new_insns;
 
@@ -293,8 +298,18 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             // part of the loop body.
             body_start += num_hoisted;
 
-            // Loop again: re-examine the updated body for newly invariant insns
-            // whose source registers were themselves just hoisted.
+            // Only re-scan when the old header itself was hoisted, opening a
+            // new post-header straight-line prefix.
+            if !hoisted_header || body_start > latch {
+                break;
+            }
+            hoist_bound = compute_hoist_bound(&insns, body_start);
+            let has_more = insns[body_start..hoist_bound]
+                .iter()
+                .any(|i| matches!(i, Insn::LoadConst(dst, _) if *dst >= num_locals));
+            if !has_more {
+                break;
+            }
         }
     }
 

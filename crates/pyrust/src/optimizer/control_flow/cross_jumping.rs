@@ -1,5 +1,25 @@
 // ─── Cross-jumping (tail merging) ─────────────────────────────────────────────
 
+/// Cheap O(N) gate for [`pass_cross_jump`] and its pre-pass source-table remap:
+/// merging requires at least 4 instructions (`MIN_TAIL * 2`) and at least 2
+/// non-jump block terminators (`Return`, `ReturnNone`, `Raise*`).  (`Insn::Jump`
+/// carries a jump offset and is always rejected at `step == 0`.)
+fn cross_jump_has_candidates(insns: &[Insn]) -> bool {
+    if insns.len() < 4 {
+        return false;
+    }
+    let mut terminators = 0usize;
+    for insn in insns {
+        if is_terminator(insn) {
+            terminators += 1;
+            if terminators >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Tail-merge identical block suffixes: when two or more basic blocks end in
 /// an identical sequence of ≥ 2 instructions, replace the duplicate copy with
 /// an unconditional `Jump` to the surviving copy.  Runs to a fixed point so
@@ -54,6 +74,9 @@ fn pass_cross_jump(
     linenos: &[u32],
     cols: &[crate::ast::CaretSpan],
 ) -> Vec<Insn> {
+    if !cross_jump_has_candidates(&insns) {
+        return insns;
+    }
     // `linenos[i]` is the source line of `insns[i]` (0 = inherit previous).  The
     // pass refuses to merge tails with different effective lines or direct caret
     // spans, so each raising site keeps its exact traceback attribution.  Both
@@ -128,10 +151,12 @@ fn pass_cross_jump_once(
         }
     }
 
-    // Step 2: collect block-terminator positions (returns, raises, unconditional Jump).
-    let terminators: Vec<usize> = (0..n)
-        .filter(|&i| is_terminator(&insns[i]) || matches!(insns[i], Insn::Jump(_)))
-        .collect();
+    // Step 2: collect block-terminator positions (returns and raises; `Jump`
+    // carries a jump offset so it is always rejected at `step == 0`).
+    let terminators: Vec<usize> = (0..n).filter(|&i| is_terminator(&insns[i])).collect();
+    if terminators.len() < 2 {
+        return (insns, linenos, cols, false);
+    }
 
     // Step 3: find a merge candidate.
     // Outer: surviving tail terminator t_keep (earlier in code).

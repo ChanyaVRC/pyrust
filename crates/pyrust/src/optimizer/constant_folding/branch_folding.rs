@@ -50,6 +50,25 @@ fn eval_const_cmp(lv: &Value, op: crate::ast::BinaryOp, rv: &Value) -> Option<bo
 /// unreachable instructions) and `pass_trivial_nop` (removes `Jump(0)`).
 fn pass_const_branch_elim(insns: Vec<Insn>, consts: &[Value]) -> Vec<Insn> {
     let n = insns.len();
+    if n < 2 {
+        return insns;
+    }
+    let has_candidate = insns.windows(2).any(|w| {
+        matches!(
+            (&w[0], &w[1]),
+            (
+                Insn::LoadConst(lc_reg, _),
+                Insn::JumpIfFalse(r, _)
+                    | Insn::JumpIfTrue(r, _)
+                    | Insn::CmpJumpIfFalseConst(r, _, _, _)
+                    | Insn::CmpJumpIfTrueConst(r, _, _, _),
+            ) if *lc_reg == *r
+        )
+    });
+    if !has_candidate {
+        return insns;
+    }
+
     let mut out = insns;
     // A conditional can be reached without executing the immediately
     // preceding LoadConst (for example, both arms of a ternary jump to one
@@ -57,19 +76,20 @@ fn pass_const_branch_elim(insns: Vec<Insn>, consts: &[Value]) -> Vec<Insn> {
     // definition, so folding from it would force the else-arm's value onto the
     // incoming then-arm path.  Keep every externally targeted conditional
     // intact, matching the same guard used by unary/cmp-jump fusion.
-    let mut jump_targets: HashSet<usize> = HashSet::new();
+    let mut is_jump_target_buf = InlineBoolBuf::new(n, false);
+    let is_jump_target = &mut is_jump_target_buf.as_mut_slice()[..n];
     for (idx, insn) in out.iter().enumerate() {
         if let Some(offset) = insn_jump_off(insn) {
             let target = idx as i64 + 1 + offset as i64;
             if target >= 0 && (target as usize) < n {
-                jump_targets.insert(target as usize);
+                is_jump_target[target as usize] = true;
             }
         }
     }
 
     let mut i = 0;
     while i + 1 < n {
-        if jump_targets.contains(&(i + 1)) {
+        if is_jump_target[i + 1] {
             i += 1;
             continue;
         }

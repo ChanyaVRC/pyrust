@@ -441,7 +441,41 @@ fn pass_pre(
     num_regs: &mut u32,
 ) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_pre");
-    if insns.len() < 3 {
+    let n = insns.len();
+    if n < 3 {
+        return insns;
+    }
+
+    // Cheap single-pass gate before CFG / type-analysis / dataflow allocations:
+    // - `pre_compute_dataflow` fixes `pav_in[0] = 0`, so single-block functions
+    //   (`num_blocks < 2`) can never seed a PRE plan.
+    // - `pre_extract_expr` only admits `BinOp`, `BinOpConst`, `BinOpImm`, and
+    //   `UnaryOp`; `pre_discover_exprs` requires >= 2 occurrences unless a
+    //   back-edge exists (loop-invariant PRE).
+    let mut has_multi_block = false;
+    let mut has_back_edge = false;
+    let mut expr_count = 0usize;
+    for (pc, insn) in insns.iter().enumerate() {
+        if pc + 1 < n && insn_ends_basic_block(insn) {
+            has_multi_block = true;
+        }
+        if let Some(off) = insn_jump_off(insn) {
+            if off < 0 {
+                has_back_edge = true;
+            }
+            let target = pc as i64 + 1 + i64::from(off);
+            if target > 0 && (target as usize) < n {
+                has_multi_block = true;
+            }
+        }
+        if matches!(
+            insn,
+            Insn::BinOp(..) | Insn::BinOpConst(..) | Insn::BinOpImm(..) | Insn::UnaryOp(..)
+        ) {
+            expr_count += 1;
+        }
+    }
+    if !has_multi_block || expr_count == 0 || (expr_count < 2 && !has_back_edge) {
         return insns;
     }
 

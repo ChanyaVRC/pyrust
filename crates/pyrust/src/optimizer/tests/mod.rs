@@ -54,6 +54,7 @@ mod inlining;
 mod int_loop_versioning;
 mod loop_motion;
 mod metadata;
+mod perf_p2b;
 mod pre;
 mod recursive_calls;
 mod soundness_p1a;
