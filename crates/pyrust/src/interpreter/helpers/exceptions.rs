@@ -255,16 +255,7 @@ fn tracked_exception(class: Rc<RefCell<PyClass>>, attrs: InstanceAttrs) -> Value
 /// `OSError.__init__` (see [`oserror_uses_init`]): empty `args`, every
 /// structured field unset (reads as `None`).
 pub(crate) fn instantiate_unparsed_os_error(class: Rc<RefCell<PyClass>>) -> Value {
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
-        Value::py_instance_exc_base_tracked(
-            class,
-            args_key,
-            traceback_key,
-            Value::tuple(Vec::new()),
-            6,
-        )
-        .0
-    })
+    Value::py_instance_exc_base_pooled(class, Value::empty_tuple(), 6).0
 }
 
 /// The keyword-only constructor fields of the built-in exception families that
@@ -332,13 +323,11 @@ pub(crate) fn parse_exception_keywords(
 //     independent interpreters on other OS threads own their own pair.
 pyrust_core::gil_local! {
     /// Shared key handles for the C-style slots built-in exceptions start with
-    /// (`args`, `__traceback__`, and `StopIteration`'s `value`), so
-    /// constructing an exception does not look the names up in the
-    /// attribute-key interner each time (issues #3426, #3918).
-    static BASE_EXCEPTION_SLOT_KEYS: (Rc<str>, Rc<str>, Rc<str>) = (
+    /// (`args` and `__traceback__`), used by multi-slot exception families that
+    /// build fresh [`InstanceAttrs`] (issues #3426, #3918).
+    static BASE_EXCEPTION_SLOT_KEYS: (Rc<str>, Rc<str>) = (
         pyrust_core::intern_attr_key("args"),
         pyrust_core::intern_attr_key("__traceback__"),
-        pyrust_core::intern_attr_key("value"),
     );
 }
 
@@ -349,7 +338,7 @@ pyrust_core::gil_local! {
 /// `capacity` is the number of slots the caller expects the instance to end
 /// up with, so a family that adds its own attributes does not reallocate.
 fn base_exception_attrs(args: Value, capacity: usize) -> InstanceAttrs {
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
+    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key)| {
         InstanceAttrs::from_native_slots(
             [
                 (Rc::clone(args_key), args),
@@ -447,9 +436,7 @@ pub(crate) fn instantiate_base_layout_exception_returning_pending(
     args: &[Value],
 ) -> (Value, bool) {
     let args_tuple = Value::tuple_from_slice(args);
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
-        Value::py_instance_exc_base_tracked(class, args_key, traceback_key, args_tuple, 2)
-    })
+    Value::py_instance_exc_base_pooled(class, args_tuple, 2)
 }
 
 /// [`instantiate_base_layout_exception_returning_pending`] for an already
@@ -459,9 +446,7 @@ pub(crate) fn instantiate_base_layout_exception_expanded(
     args: &[ExpandedCallArg],
 ) -> (Value, bool) {
     let args_tuple = tuple_from_expanded_positional(args);
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
-        Value::py_instance_exc_base_tracked(class, args_key, traceback_key, args_tuple, 2)
-    })
+    Value::py_instance_exc_base_pooled(class, args_tuple, 2)
 }
 
 /// Allocate an instance of an exception class that carries nothing beyond
@@ -484,16 +469,7 @@ pub(crate) fn instantiate_stop_iteration_exception_returning_pending(
 ) -> (Value, bool) {
     let value = args.first().cloned().unwrap_or_else(Value::none);
     let args_tuple = Value::tuple_from_slice(args);
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
-        Value::py_instance_exc_stop_iter_tracked(
-            class,
-            args_key,
-            traceback_key,
-            value_key,
-            args_tuple,
-            value,
-        )
-    })
+    Value::py_instance_exc_stop_iter_pooled(class, args_tuple, value)
 }
 
 /// [`instantiate_stop_iteration_exception_returning_pending`] for an already
@@ -506,16 +482,7 @@ pub(crate) fn instantiate_stop_iteration_exception_expanded(
         .first()
         .map_or_else(Value::none, |arg| arg.value.clone());
     let args_tuple = tuple_from_expanded_positional(args);
-    BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
-        Value::py_instance_exc_stop_iter_tracked(
-            class,
-            args_key,
-            traceback_key,
-            value_key,
-            args_tuple,
-            value,
-        )
-    })
+    Value::py_instance_exc_stop_iter_pooled(class, args_tuple, value)
 }
 
 /// [`instantiate_exception`] for exactly one argument.  The interpreter's own
@@ -567,34 +534,11 @@ pub(crate) fn try_instantiate_exception_with_kinds(
     // the argument vector becomes the `args` tuple directly and no family
     // check below applies (issue #3426).
     if kinds.has_base_layout_only() {
-        return Ok(
-            BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, _)| {
-                Value::py_instance_exc_base_tracked(
-                    class,
-                    args_key,
-                    traceback_key,
-                    Value::tuple(args),
-                    2,
-                )
-                .0
-            }),
-        );
+        return Ok(Value::py_instance_exc_base_pooled(class, Value::tuple(args), 2).0);
     }
     if is_stop_iteration_layout_only(kinds) {
         let value = args.first().cloned().unwrap_or_else(Value::none);
-        return Ok(
-            BASE_EXCEPTION_SLOT_KEYS.with(|(args_key, traceback_key, value_key)| {
-                Value::py_instance_exc_stop_iter_tracked(
-                    class,
-                    args_key,
-                    traceback_key,
-                    value_key,
-                    Value::tuple(args),
-                    value,
-                )
-                .0
-            }),
-        );
+        return Ok(Value::py_instance_exc_stop_iter_pooled(class, Value::tuple(args), value).0);
     }
     // Every family below adds at least one attribute to the two base slots.
     let mut attrs = base_exception_attrs(Value::tuple(args.clone()), 4);

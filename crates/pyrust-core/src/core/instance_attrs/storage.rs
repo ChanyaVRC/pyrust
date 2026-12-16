@@ -125,6 +125,10 @@ pub struct InlineNativeStateOps {
     /// borrow is released so shared `InlineOpsStateRc` references (e.g. live
     /// iterators) cannot keep a cycle alive (#4153).
     pub gc_clear: Option<fn(&InlineOpsStateRc)>,
+    /// Optional bounded-pool recycle hook invoked when a uniquely owned
+    /// `InlineOpsStateRc` (`strong == 1, weak == 0`) is detached on instance
+    /// drop or re-initialization (#4166).
+    pub recycle: Option<fn(InlineOpsStateRc)>,
 }
 
 /// Single-allocation inline native-state cell with thin static ops (#4153).
@@ -258,6 +262,20 @@ impl NativeStatePayload {
     #[inline]
     pub fn take(&mut self) -> Self {
         std::mem::take(self)
+    }
+
+    /// Release this payload, routing a uniquely owned [`Self::InlineOps`] cell
+    /// with a registered [`InlineNativeStateOps::recycle`] hook back to its
+    /// owner's bounded pool instead of freeing it (#4166).
+    #[inline]
+    pub fn recycle_or_drop(self) {
+        if let Self::InlineOps(rc) = self
+            && Rc::strong_count(&rc) == 1
+            && Rc::weak_count(&rc) == 0
+            && let Some(recycle) = rc.ops.recycle
+        {
+            recycle(rc);
+        }
     }
 }
 
@@ -417,11 +435,12 @@ fn recycle_slot_storage(mut aux: Box<InstanceAttrsAux>) {
         || aux.member_slots.spilled()
         || aux.native_slots.capacity() > SPARE_SLOT_STORAGE_MAX_SLOTS
     {
+        aux.native_state.take().recycle_or_drop();
         return;
     }
     let native_cap = aux.native_slots.capacity();
     aux.native_slots.clear();
-    drop(aux.native_state.take());
+    aux.native_state.take().recycle_or_drop();
     aux.member_slots.clear();
     if native_cap == 0 {
         let _ = SPARE_NATIVE_STATE_AUX.try_with(|pool| {
@@ -486,6 +505,9 @@ pub(crate) enum InstancePoolLane {
     /// `aux` with pre-keyed `[("args", unset), ("__traceback__", None)]` and
     /// `native_slots.cap <= 8`.
     Exc,
+    /// `aux` with pre-keyed `[("args", unset), ("__traceback__", None),
+    /// ("value", None)]` and `native_slots.cap <= 8` (`StopIteration`, #4166).
+    StopIter,
     /// `aux` with `native_slots.cap == 0`, unspilled empty `member_slots`, and
     /// `native_state == None`.
     Aux,
@@ -524,7 +546,7 @@ impl InstanceAttrs {
         {
             return InstancePoolLane::Discard;
         }
-        drop(aux.native_state.take());
+        aux.native_state.take().recycle_or_drop();
         aux.member_slots.clear();
         let native_cap = aux.native_slots.capacity();
         if native_cap == 0 {
@@ -534,6 +556,20 @@ impl InstanceAttrs {
             && aux.native_slots[0].0.as_ref() == "args"
             && aux.native_slots[1].0.as_ref() == "__traceback__"
         {
+            if aux.native_slots.len() >= 3 && aux.native_slots[2].0.as_ref() == "value" {
+                aux.native_slots.truncate(3);
+                let old_args = std::mem::replace(&mut aux.native_slots[0].1, Value::unset());
+                drop(old_args);
+                if !aux.native_slots[1].1.is_none() {
+                    let old_tb = std::mem::replace(&mut aux.native_slots[1].1, Value::none());
+                    drop(old_tb);
+                }
+                if !aux.native_slots[2].1.is_none() {
+                    let old_val = std::mem::replace(&mut aux.native_slots[2].1, Value::none());
+                    drop(old_val);
+                }
+                return InstancePoolLane::StopIter;
+            }
             aux.native_slots.truncate(2);
             let old_args = std::mem::replace(&mut aux.native_slots[0].1, Value::unset());
             drop(old_args);
@@ -556,6 +592,61 @@ impl InstanceAttrs {
             dict_ref: Value::unset(),
             gc: GcLink::new(),
             dict_gc_flags: Cell::new(0),
+        }
+    }
+
+    /// Reinitialize a parked `POOL_INSTANCE_EXC` instance's pre-keyed
+    /// `[("args", unset), ("__traceback__", None)]` slots in place without
+    /// re-borrowing TLS slot keys (#4166).
+    #[inline]
+    pub(crate) fn init_recycled_exc_base_fast(&mut self, args_val: Value, min_slot_cap: usize) {
+        let slots = &mut self
+            .aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_EXC entry owns aux")
+            .native_slots;
+        debug_assert_eq!(slots.len(), 2);
+        debug_assert_eq!(slots[0].0.as_ref(), "args");
+        debug_assert_eq!(slots[1].0.as_ref(), "__traceback__");
+        debug_assert!(slots[0].1.is_unset());
+        debug_assert!(slots[1].1.is_none());
+        slots[0].1 = args_val;
+        if min_slot_cap > 2 && min_slot_cap > slots.capacity() {
+            slots.reserve(min_slot_cap - 2);
+        }
+    }
+
+    /// Append a third native slot (e.g. `"value"`) to a recycled
+    /// `POOL_INSTANCE_EXC` instance when `POOL_INSTANCE_STOP_ITER` missed (#4166).
+    #[inline]
+    pub(crate) fn push_recycled_exc_slot(&mut self, key: Rc<str>, val: Value) {
+        self.aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_EXC entry owns aux")
+            .native_slots
+            .push((key, val));
+    }
+
+    /// Reinitialize a parked `POOL_INSTANCE_STOP_ITER` instance's pre-keyed
+    /// `[("args", unset), ("__traceback__", None), ("value", None)]` slots in
+    /// place without touching TLS slot keys or pushing `"value"` (#4166).
+    #[inline]
+    pub(crate) fn init_recycled_exc_stop_iter_fast(&mut self, args_val: Value, value_val: Value) {
+        let slots = &mut self
+            .aux
+            .as_mut()
+            .expect("recycled POOL_INSTANCE_STOP_ITER entry owns aux")
+            .native_slots;
+        debug_assert_eq!(slots.len(), 3);
+        debug_assert_eq!(slots[0].0.as_ref(), "args");
+        debug_assert_eq!(slots[1].0.as_ref(), "__traceback__");
+        debug_assert_eq!(slots[2].0.as_ref(), "value");
+        debug_assert!(slots[0].1.is_unset());
+        debug_assert!(slots[1].1.is_none());
+        debug_assert!(slots[2].1.is_none());
+        slots[0].1 = args_val;
+        if !value_val.is_none() {
+            slots[2].1 = value_val;
         }
     }
 

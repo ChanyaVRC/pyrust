@@ -34,6 +34,7 @@ static DEQUE_INLINE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     loop_step_next_name: None,
     gc_traverse: Some(deque_inline_gc_traverse),
     gc_clear: Some(deque_inline_gc_clear),
+    recycle: None,
 };
 
 /// Shared backing buffer view backed directly by the consolidated

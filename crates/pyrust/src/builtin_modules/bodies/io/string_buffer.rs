@@ -359,6 +359,7 @@ static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     loop_step_next_name: Some(super::__pyfn_StringIO____next___NAME),
     gc_traverse: None,
     gc_clear: None,
+    recycle: None,
 };
 
 #[inline]

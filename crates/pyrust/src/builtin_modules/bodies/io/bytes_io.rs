@@ -24,17 +24,17 @@ fn init_fast(
     plan: &PlainClassPlan,
     args: &[Value],
 ) -> Result<Option<Value>> {
-    let initial: Vec<u8> = match args {
-        [] => Vec::new(),
+    let initial: &[u8] = match args {
+        [] => &[],
         [arg] => match arg.kind() {
-            ValueKind::Bytes(bytes) => bytes.to_vec(),
+            ValueKind::Bytes(bytes) => bytes.as_slice(),
             _ => return Ok(None),
         },
         _ => return Ok(None),
     };
     let instance = interp.allocate_plain_aux_instance(class, plan);
     if let ValueKind::PyInstance(inst) = instance.kind() {
-        bytes_buffer::initialize(inst, initial);
+        bytes_buffer::initialize_from_slice(inst, initial);
     }
     Ok(Some(instance))
 }
@@ -55,11 +55,11 @@ pub(super) fn init(
             ),
         ));
     }
-    let initial: Vec<u8> = match user.first() {
+    match user.first() {
         Some(a) => match a.value.kind() {
-            ValueKind::Bytes(bytes) => bytes.to_vec(),
+            ValueKind::Bytes(bytes) => bytes_buffer::initialize_from_slice(&inst, bytes.as_slice()),
             _ => match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
-                Some(bytes) => bytes,
+                Some(bytes) => bytes_buffer::initialize(&inst, bytes),
                 None => {
                     return Err(PyError::named(
                         "TypeError",
@@ -71,34 +71,31 @@ pub(super) fn init(
                 }
             },
         },
-        None => Vec::new(),
-    };
-    bytes_buffer::initialize(&inst, initial);
+        None => bytes_buffer::initialize_from_slice(&inst, &[]),
+    }
     Ok(Value::none())
 }
 
 pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     if args.len() == 1 {
         let inst = expect_self(args, fn_name)?;
-        return Ok(Value::bytes(bytes_buffer::read(&inst, None, fn_name)?));
+        return bytes_buffer::read(&inst, None, fn_name);
     }
     let inst = open_self_dot(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size = parse_optional_size(user, fn_name)?;
-    Ok(Value::bytes(bytes_buffer::read(&inst, size, fn_name)?))
+    bytes_buffer::read(&inst, size, fn_name)
 }
 
 pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     if args.len() == 1 {
         let inst = expect_self(args, fn_name)?;
-        return Ok(Value::bytes(bytes_buffer::read_line(&inst, None, fn_name)?));
+        return bytes_buffer::read_line(&inst, None, fn_name);
     }
     let inst = open_self_dot(args, fn_name)?;
     let user = user_at_most_one(args, fn_name)?;
     let size_limit = parse_optional_size(user, fn_name)?;
-    Ok(Value::bytes(bytes_buffer::read_line(
-        &inst, size_limit, fn_name,
-    )?))
+    bytes_buffer::read_line(&inst, size_limit, fn_name)
 }
 
 /// `BytesIO.readlines(hint=-1)`: `None` or `hint <= 0` reads everything.
@@ -141,10 +138,7 @@ fn parse_hint(args: &[ExpandedCallArg]) -> Result<i64> {
 pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self_dot(args, fn_name)?;
     let hint = parse_hint(args)?;
-    let lines = bytes_buffer::read_lines(&inst, hint, fn_name)?
-        .into_iter()
-        .map(Value::bytes)
-        .collect();
+    let lines = bytes_buffer::read_lines(&inst, hint, fn_name)?;
     Ok(Value::list(lines))
 }
 
@@ -179,11 +173,11 @@ pub(super) fn write(
 pub(super) fn getvalue(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     if args.len() == 1 {
         let inst = expect_self(args, fn_name)?;
-        return Ok(Value::bytes(bytes_buffer::contents(&inst, fn_name)?));
+        return bytes_buffer::contents(&inst, fn_name);
     }
     let inst = open_self_dot(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    Ok(Value::bytes(bytes_buffer::contents(&inst, fn_name)?))
+    bytes_buffer::contents(&inst, fn_name)
 }
 
 pub(super) fn getbuffer(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -332,7 +326,7 @@ pub(super) fn flush(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
     match bytes_buffer::next_line(&inst, fn_name)? {
-        Some(line) => Ok(Value::bytes(line)),
+        Some(line) => Ok(line),
         None => Err(PyError::named("StopIteration", String::new())),
     }
 }
@@ -345,7 +339,7 @@ pub(super) fn getstate(
 ) -> Result<Value> {
     let inst = open_self_dot(args, fn_name)?;
     require_no_args(args, fn_name)?;
-    let value = Value::bytes(bytes_buffer::contents(&inst, fn_name)?);
+    let value = bytes_buffer::contents(&inst, fn_name)?;
     let position = super::get_pos(&inst);
     let this = Value::py_instance(Rc::clone(&inst));
     let dict = interp.get_attr(&this, "__dict__")?;

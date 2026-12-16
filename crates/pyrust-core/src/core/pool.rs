@@ -63,8 +63,16 @@ pub(crate) const POOL_LIST_CAP: usize = 16;
 /// so huge lists never pin memory in `POOL_LIST` (#4146).
 pub(crate) const POOL_LIST_MAX_CAP: usize = 8;
 
-/// Bounded capacity per lane for the 3-lane `Rc<RefCell<PyInstance>>` pools
-/// (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`, `POOL_INSTANCE_AUX`, #4146).
+/// Bounded number of empty `Rc<Vec<u8>>` shells parked per thread (#4166).
+pub(crate) const POOL_BYTES_CAP: usize = 32;
+
+/// Maximum `Vec<u8>` buffer capacity retained inside a parked `POOL_BYTES`
+/// entry so large byte buffers never pin memory in the pool (#4166).
+pub(crate) const POOL_BYTES_MAX_CAP: usize = 128;
+
+/// Bounded capacity per lane for the `Rc<RefCell<PyInstance>>` pools
+/// (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`, `POOL_INSTANCE_STOP_ITER`,
+/// `POOL_INSTANCE_AUX`, #4146, #4166).
 pub(crate) const POOL_INSTANCE_CAP: usize = 16;
 
 /// Bounded capacity (in `OpaqueSlot` slabs) of the per-thread opaque-value pool (#281).
@@ -207,6 +215,10 @@ thread_local! {
     /// buffers with `cap <= 8`) recycled from dropped lists (#4146).
     static POOL_LIST: RefCell<Vec<Rc<ListInner>>> = const { RefCell::new(Vec::new()) };
 
+    /// Empty, uniquely owned `Rc<Vec<u8>>` shells (retaining cleared `Vec<u8>`
+    /// buffers with `2 <= cap <= 128`) recycled from dropped `bytes` (#4166).
+    static POOL_BYTES: RefCell<Vec<Rc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+
     /// Immortal untracked dummy `PyClass` swapped into `PyInstance::class`
     /// while an instance is parked in `POOL_INSTANCE_*`, so dynamically created
     /// user classes are never pinned by the pool (#4146).
@@ -219,6 +231,12 @@ thread_local! {
     /// Bounded exception `PyInstance` pool (`aux` pre-keyed with
     /// `[("args", unset), ("__traceback__", None)]`, `native_slots.cap <= 8`, #4146).
     static POOL_INSTANCE_EXC: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// Bounded `StopIteration`-layout `PyInstance` pool (`aux` pre-keyed with
+    /// `[("args", unset), ("__traceback__", None), ("value", None)]`,
+    /// `native_slots.cap <= 8`, #4166).
+    static POOL_INSTANCE_STOP_ITER: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
         const { RefCell::new(Vec::new()) };
 
     /// Bounded aux `PyInstance` pool (`aux` with `native_slots.cap == 0`,
@@ -400,6 +418,40 @@ pub(crate) fn pool_list_take() -> Option<Rc<ListInner>> {
         .flatten()
 }
 
+/// Recycle a uniquely owned dropped `bytes` payload's `Rc<Vec<u8>>` (#4166).
+///
+/// Only retains buffers with `2 <= capacity() <= POOL_BYTES_MAX_CAP` (0- and
+/// 1-byte values use immortal singletons and large buffers must never pin
+/// memory). Kept `#[inline(never)]` so `recycle_opaque_body` and `Drop for
+/// Value` stay off any recursive drop frame (preserving X15 drop depth).
+#[inline(never)]
+pub(crate) fn pool_bytes_recycle(mut rc: Rc<Vec<u8>>) {
+    let Some(vec) = Rc::get_mut(&mut rc) else {
+        return;
+    };
+    let cap = vec.capacity();
+    if !(2..=POOL_BYTES_MAX_CAP).contains(&cap) {
+        return;
+    }
+    vec.clear();
+    let _ = POOL_BYTES.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_BYTES_CAP
+        {
+            pool.push(rc);
+        }
+    });
+}
+
+/// Pop a recycled empty `Rc<Vec<u8>>` shell (`2 <= cap <= 128`), if any (#4166).
+#[inline]
+pub(crate) fn pool_bytes_take() -> Option<Rc<Vec<u8>>> {
+    POOL_BYTES
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
 /// Recycle a uniquely owned, non-finalizable dropped `Rc<RefCell<PyInstance>>`
 /// into its matching bounded lane (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`,
 /// or `POOL_INSTANCE_AUX`, #4146).
@@ -429,6 +481,7 @@ pub(crate) fn pool_instance_recycle(mut body: Rc<RefCell<PyInstance>>) {
     let target = match lane {
         InstancePoolLane::Plain => &POOL_INSTANCE_PLAIN,
         InstancePoolLane::Exc => &POOL_INSTANCE_EXC,
+        InstancePoolLane::StopIter => &POOL_INSTANCE_STOP_ITER,
         InstancePoolLane::Aux => &POOL_INSTANCE_AUX,
         InstancePoolLane::Discard => return,
     };
@@ -460,6 +513,16 @@ pub(crate) fn pool_instance_take_exc() -> Option<Rc<RefCell<PyInstance>>> {
         .flatten()
 }
 
+/// Pop a recycled `StopIteration`-layout `PyInstance` shell (pre-keyed
+/// `args`/`__traceback__`/`value`), if any (#4166).
+#[inline]
+pub(crate) fn pool_instance_take_stop_iter() -> Option<Rc<RefCell<PyInstance>>> {
+    POOL_INSTANCE_STOP_ITER
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
 /// Pop a recycled aux `PyInstance` shell (`native_slots.cap == 0`, unspilled
 /// `member_slots`, `native_state == None`), if any (#4146).
 #[inline]
@@ -476,6 +539,11 @@ pub(crate) fn pool_list_len() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn pool_bytes_len() -> usize {
+    POOL_BYTES.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
 pub(crate) fn pool_instance_plain_len() -> usize {
     POOL_INSTANCE_PLAIN.with(|pool| pool.borrow().len())
 }
@@ -483,6 +551,11 @@ pub(crate) fn pool_instance_plain_len() -> usize {
 #[cfg(test)]
 pub(crate) fn pool_instance_exc_len() -> usize {
     POOL_INSTANCE_EXC.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_instance_stop_iter_len() -> usize {
+    POOL_INSTANCE_STOP_ITER.with(|pool| pool.borrow().len())
 }
 
 #[cfg(test)]
@@ -821,9 +894,97 @@ mod tests {
             assert_eq!(super::pool_instance_aux_len(), 0);
             drop(slotted);
             assert_eq!(super::pool_instance_aux_len(), 1);
+
+            // 4. StopIteration lane: pre-keyed args / __traceback__ / value reused in place.
+            assert_eq!(super::pool_instance_stop_iter_len(), 0);
+            let (si, _) = crate::Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(&local_cls),
+                crate::Value::empty_tuple(),
+                crate::Value::int(42),
+            );
+            drop(si);
+            assert_eq!(super::pool_instance_stop_iter_len(), 1);
+            assert_eq!(Rc::strong_count(&local_cls), 1);
+
+            let (si2, _) = crate::Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(&local_cls),
+                crate::Value::empty_tuple(),
+                crate::Value::none(),
+            );
+            assert_eq!(super::pool_instance_stop_iter_len(), 0);
+            {
+                let rc = si2.as_py_instance_rc().unwrap();
+                let b = rc.borrow();
+                assert_eq!(b.attrs.slot_len(), 3);
+                assert!(b.attrs.get_slot("__traceback__").unwrap().is_none());
+                assert!(b.attrs.get_slot("value").unwrap().is_none());
+            }
+            drop(si2);
+            assert_eq!(super::pool_instance_stop_iter_len(), 1);
             drop(payload);
         })
         .join()
-        .expect("instance 3-lane pool test thread");
+        .expect("instance 4-lane pool test thread");
+    }
+
+    #[test]
+    fn bytes_pool_recycles_short_buffers_and_preserves_singletons_and_vetoes() {
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_bytes_len(), 0);
+
+            // 0-byte and 1-byte singletons share identity and never enter POOL_BYTES.
+            let e1 = crate::Value::bytes_from_slice(b"");
+            let e2 = crate::Value::bytes(Vec::new());
+            assert!(e1.is_identical_to(&e2));
+            drop(e1);
+            drop(e2);
+            assert_eq!(super::pool_bytes_len(), 0);
+
+            let a1 = crate::Value::bytes_from_slice(b"a");
+            let a2 = crate::Value::bytes(vec![b'a']);
+            let ff1 = crate::Value::bytes_from_slice(&[0xff]);
+            let ff2 = crate::Value::bytes(vec![0xff]);
+            assert!(a1.is_identical_to(&a2));
+            assert!(ff1.is_identical_to(&ff2));
+            assert!(!a1.is_identical_to(&ff1));
+            drop((a1, a2, ff1, ff2));
+            assert_eq!(super::pool_bytes_len(), 0);
+
+            // Short bytes (2..=128) recycle when uniquely owned, vetoed by alias or weak slot.
+            let b = crate::Value::bytes_from_slice(b"hello world\n");
+            let alias = b.clone();
+            let orig_id = b.object_id();
+            drop(b);
+            assert_eq!(super::pool_bytes_len(), 0);
+            assert_eq!(alias.object_id(), orig_id);
+            drop(alias);
+            assert_eq!(super::pool_bytes_len(), 1);
+
+            let reused = crate::Value::bytes_from_slice(b"short line\n");
+            assert_eq!(super::pool_bytes_len(), 0);
+            let crate::ValueKind::Bytes(rc) = reused.kind() else {
+                panic!("expected bytes");
+            };
+            assert_eq!(rc.as_slice(), b"short line\n");
+            let weak = crate::WeakValueCache::new(&reused).expect("bytes is opaque-cacheable");
+            drop(reused);
+            // Live WeakOpaqueSlot (`slot.weak > 1`) vetoes recycling cleanly.
+            assert_eq!(super::pool_bytes_len(), 0);
+            assert!(weak.upgrade().is_none());
+
+            // Oversized bytes (> 128 B) are never parked in POOL_BYTES.
+            let big = crate::Value::bytes_from_slice(&[b'x'; 256]);
+            drop(big);
+            assert_eq!(super::pool_bytes_len(), 0);
+
+            // Pool capacity bound is strictly enforced.
+            let batch: Vec<crate::Value> = (0..super::POOL_BYTES_CAP + 6)
+                .map(|i| crate::Value::bytes_from_slice(&[b'a', (i as u8), b'\n']))
+                .collect();
+            drop(batch);
+            assert_eq!(super::pool_bytes_len(), super::POOL_BYTES_CAP);
+        })
+        .join()
+        .expect("bytes pool test thread");
     }
 }
