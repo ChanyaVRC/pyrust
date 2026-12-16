@@ -497,14 +497,24 @@ fn pass_int_loop_version(
     num_regs: &mut u32,
 ) -> IntLoopVersioningResult {
     let n = insns.len();
-    if n == 0 {
+    if n == 0 || !insns.iter().any(insn_is_back_edge) {
         return IntLoopVersioningResult {
             insns,
-            source_prefix_len: 0,
+            source_prefix_len: n,
         };
     }
 
-    let reaching_const_reads = compute_reaching_const_reads(&insns, descs, num_locals);
+    // `reaching_const_reads` is consulted only by `traced_const_range_bounds`
+    // (closed-form `for … in range(…)` detection), which requires both a
+    // `ForIter` instruction and the `"range"` global name.  Skip the 3-pass
+    // reaching-constant scan for `while` loops and non-`range` `for` loops.
+    let needs_reaching_consts = insns.iter().any(|i| matches!(i, Insn::ForIter(..)))
+        && names.iter().any(|s| s.as_str() == "range");
+    let reaching_const_reads = if needs_reaching_consts {
+        compute_reaching_const_reads(&insns, descs, num_locals)
+    } else {
+        HashMap::new()
+    };
     let mut candidates = find_int_loop_candidates(
         &insns,
         descs,

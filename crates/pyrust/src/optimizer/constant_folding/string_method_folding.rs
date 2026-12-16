@@ -12,7 +12,7 @@
 /// instruction index that is a jump target) to avoid propagating stale values
 /// across control-flow merge points.
 fn pass_str_method_const_fold(
-    insns: Vec<Insn>,
+    mut insns: Vec<Insn>,
     descs: &[InsnDesc],
     consts: &mut Vec<Value>,
     names: &[pyrust_core::Symbol],
@@ -185,33 +185,45 @@ fn pass_str_method_const_fold(
         )
     }
 
+    let has_foldable_call = insns.iter().any(|insn| {
+        matches!(
+            insn,
+            Insn::CallMethod { name_idx, .. }
+                if names
+                    .get(*name_idx as usize)
+                    .is_some_and(|n| is_foldable_str_method(n.as_str()))
+        )
+    });
+    if !has_foldable_call {
+        return insns;
+    }
+
     // Build the set of basic-block entry points (branch targets).
-    let mut bb_starts: HashSet<usize> = HashSet::new();
+    let n = insns.len();
+    let mut is_bb_start_buf = InlineBoolBuf::new(n, false);
+    let is_bb_start = &mut is_bb_start_buf.as_mut_slice()[..n];
     for (i, insn) in insns.iter().enumerate() {
         if let Some(k) = insn_jump_off(insn) {
             let target = (i as i64 + 1 + k as i64) as usize;
-            if target < insns.len() {
-                bb_starts.insert(target);
+            if target < n {
+                is_bb_start[target] = true;
             }
         }
     }
 
     // reg → const-pool index for registers known to hold a constant.
     let mut const_regs: HashMap<u32, u16> = HashMap::new();
-    let mut written_buf: HashSet<u32> = HashSet::new();
-    let mut out = Vec::with_capacity(insns.len());
 
-    for (i, insn) in insns.into_iter().enumerate() {
-        if bb_starts.contains(&i) {
+    for (i, slot) in insns.iter_mut().enumerate() {
+        if is_bb_start[i] {
             const_regs.clear();
         }
 
-        match insn {
+        match &*slot {
             Insn::LoadConst(dst, idx) => {
-                if dst >= num_locals {
-                    const_regs.insert(dst, idx);
+                if *dst >= num_locals {
+                    const_regs.insert(*dst, *idx);
                 }
-                out.push(Insn::LoadConst(dst, idx));
             }
             Insn::CallMethod {
                 dst,
@@ -220,6 +232,8 @@ fn pass_str_method_const_fold(
                 args_base,
                 nargs,
             } => {
+                let (dst, obj, name_idx, args_base, nargs) =
+                    (*dst, *obj, *name_idx, *args_base, *nargs);
                 let folded = (|| -> Option<Value> {
                     let obj_idx = *const_regs.get(&obj)?;
                     let obj_val = &consts[obj_idx as usize];
@@ -267,28 +281,20 @@ fn pass_str_method_const_fold(
                     } else {
                         const_regs.remove(&dst);
                     }
-                    out.push(Insn::LoadConst(dst, new_idx));
+                    *slot = Insn::LoadConst(dst, new_idx);
                 } else {
                     const_regs.remove(&dst);
-                    out.push(Insn::CallMethod {
-                        dst,
-                        obj,
-                        name_idx,
-                        args_base,
-                        nargs,
-                    });
                 }
             }
-            insn => {
-                written_buf.clear();
-                collect_writes(&insn, descs, &mut written_buf);
-                for r in &written_buf {
-                    const_regs.remove(r);
+            _ => {
+                if !const_regs.is_empty() {
+                    for_each_write(slot, descs, |r| {
+                        const_regs.remove(&r);
+                    });
                 }
-                out.push(insn);
             }
         }
     }
 
-    out
+    insns
 }

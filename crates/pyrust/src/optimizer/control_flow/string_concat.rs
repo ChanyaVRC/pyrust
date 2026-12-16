@@ -181,13 +181,30 @@ fn pass_concat_merge_once(
         return (insns, false);
     }
 
+    // Cheap gate before allocating CFG/use-count/str-reg state: a mergeable
+    // chain requires at least two consecutive `BinOp(Add)` instructions feeding
+    // a temp destination into the next `BinOp`'s LHS.
+    let has_add_pair = insns.windows(2).any(|w| {
+        matches!(
+            (&w[0], &w[1]),
+            (
+                Insn::BinOp(t0, _, BinaryOp::Add, _),
+                Insn::BinOp(t1, lhs1, BinaryOp::Add, _),
+            ) if *t0 >= num_locals && *t1 >= num_locals && *lhs1 == *t0
+        )
+    });
+    if !has_add_pair {
+        return (insns, false);
+    }
+
     // Mark BB starts (jump targets): we must not merge across them.
-    let mut bb_starts: HashSet<usize> = HashSet::new();
+    let mut is_bb_start_buf = InlineBoolBuf::new(n, false);
+    let is_bb_start = &mut is_bb_start_buf.as_mut_slice()[..n];
     for (i, insn) in insns.iter().enumerate() {
         if let Some(k) = insn_jump_off(insn) {
             let target = (i as i64 + 1 + k as i64) as usize;
             if target < n {
-                bb_starts.insert(target);
+                is_bb_start[target] = true;
             }
         }
     }
@@ -200,187 +217,141 @@ fn pass_concat_merge_once(
         });
     }
 
-    // Forward dataflow: `str_regs_before[pc]` is the set of registers statically
-    // known to hold a `str` value just before `insns[pc]` executes.  The set is
-    // cleared at every basic-block boundary (a register's type can't be trusted
-    // across a join).  Seeded from `str`-typed constants and string-producing
-    // instructions; mirrors the `int_regs` analysis used by other passes.  Only
-    // chains whose every leaf operand is in this set get fused.
-    let mut str_regs_before: Vec<HashSet<u32>> = Vec::with_capacity(n);
-    {
-        let mut str_regs: HashSet<u32> = HashSet::new();
-        for (idx, insn) in insns.iter().enumerate() {
-            if bb_starts.contains(&idx) {
-                str_regs.clear();
-            }
-            str_regs_before.push(str_regs.clone());
-            apply_str_regs_transfer(insn, descs, consts, num_locals, &mut str_regs);
-        }
-    }
+    // Forward dataflow maintained incrementally as `i` advances 0..n (avoiding
+    // O(N * |str_regs|) per-PC HashSet clones): just before testing `insns[i]`
+    // as a chain head, `str_regs` holds the exact set of temp registers known
+    // to be `str` before `insns[i]` executes, cleared at every BB boundary.
+    let mut str_regs: HashSet<u32> = HashSet::new();
 
     // Scan for the first mergeable chain.
-    let mut i = 0;
-    while i < n {
+    for i in 0..n {
+        if is_bb_start[i] {
+            str_regs.clear();
+        }
+
         // First BinOp(Add) with a temp destination.
-        let (t0, lhs0, rhs0) = match &insns[i] {
-            Insn::BinOp(dst, lhs, BinaryOp::Add, rhs) if *dst >= num_locals => (*dst, *lhs, *rhs),
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-
-        // Extend the chain: BinOp(t_{k+1}, t_k, Add, rhs_{k+1}).
-        let mut chain_positions: Vec<usize> = vec![i];
-        let mut leaf_operands: Vec<u32> = vec![lhs0, rhs0];
-        let mut intermediate_dsts: Vec<u32> = vec![t0];
-
-        let mut j = i + 1;
-        loop {
-            if j >= n || bb_starts.contains(&j) {
-                break;
-            }
-            let prev_dst = *intermediate_dsts.last().unwrap();
-            match &insns[j] {
-                Insn::BinOp(dst, lhs, BinaryOp::Add, rhs)
-                    if *lhs == prev_dst && *dst >= num_locals =>
-                {
-                    // Guard: the intermediate `prev_dst` must not be read outside
-                    // the chain.  Two sub-cases:
-                    //
-                    // (A) Fresh-dst (prev_dst != dst): `prev_dst` is a distinct
-                    //     temp used exactly once — as this BinOp's LHS.  Check
-                    //     use_count == 1 to rule out external reads.
-                    //
-                    // (B) In-place accumulation (prev_dst == dst): the compiler
-                    //     reuses the same temp register (`t = t + x`).  Here
-                    //     use_count > 1 because the same register is the LHS of
-                    //     multiple chain BinOps, but all those reads happen within
-                    //     the chain itself and are being removed by the merge.
-                    //     Skip the use_count check; correctness is guaranteed by
-                    //     the consecutive-chain structure.
-                    let safe = if *dst != prev_dst {
-                        // Pattern A: distinct fresh temp — must be single-use.
-                        use_count.get(&prev_dst).copied().unwrap_or(0) == 1
-                    } else {
-                        // Pattern B: in-place accumulation — always safe structurally.
-                        true
-                    };
-                    if !safe {
-                        break;
-                    }
-                    chain_positions.push(j);
-                    leaf_operands.push(*rhs);
-                    intermediate_dsts.push(*dst);
-                    j += 1;
-                }
-                _ => break,
-            }
-        }
-
-        // Need at least 2 BinOps (3 operands) to be worth merging.
-        if chain_positions.len() < 2 {
-            i += 1;
-            continue;
-        }
-
-        // Preloading operands changes the time at which their registers are
-        // read. This is only safe when every leaf is an exact built-in string:
-        // each original `+` is then non-reentrant, and temp-only facts also
-        // guarantee that namespace aliases cannot replace a leaf between
-        // operations.
-        if leaf_operands
-            .iter()
-            .any(|reg| !str_regs_before[i].contains(reg))
+        if let Insn::BinOp(dst0, lhs0, BinaryOp::Add, rhs0) = &insns[i]
+            && *dst0 >= num_locals
         {
-            i += 1;
-            continue;
-        }
+            let (t0, lhs0, rhs0) = (*dst0, *lhs0, *rhs0);
 
-        let count = leaf_operands.len();
-        let Ok(encoded_count) = u8::try_from(count) else {
-            i += 1;
-            continue;
-        };
+            // Extend the chain: BinOp(t_{k+1}, t_k, Add, rhs_{k+1}).
+            let mut chain_positions: Vec<usize> = vec![i];
+            let mut leaf_operands: Vec<u32> = vec![lhs0, rhs0];
+            let mut intermediate_dsts: Vec<u32> = vec![t0];
 
-        let final_dst = *intermediate_dsts.last().unwrap();
-
-        // Sanity: no leaf operand may be an intermediate result register
-        // (would create a use-after-free in the chain removal).
-        let intermediates_set: HashSet<u32> = intermediate_dsts[..intermediate_dsts.len() - 1]
-            .iter()
-            .copied()
-            .collect();
-        if leaf_operands.iter().any(|r| intermediates_set.contains(r)) {
-            i += 1;
-            continue;
-        }
-
-        // Allocate fresh consecutive registers for the operand window.
-        let base = *num_regs;
-        let Some(next_num_regs) = num_regs.checked_add(u32::from(encoded_count)) else {
-            i += 1;
-            continue;
-        };
-        if next_num_regs > MAX_FRAME_REGS {
-            i += 1;
-            continue;
-        }
-        *num_regs = next_num_regs;
-
-        // Rebuild the instruction list, inserting count Moves + 1 Concat in
-        // place of the chain, growing the vector by 2.
-        //
-        // Slots consumed: chain_positions.len() = count-1.
-        // Slots emitted:  count Moves + 1 Concat = count+1.
-        // Delta: +2 instructions.
-        //
-        // Instructions before first_pos: unchanged position.
-        // Instructions in [first_pos, last_pos]: replaced by new_insn_count slots.
-        // Instructions after last_pos: shifted by +2.
-
-        let first_pos = chain_positions[0];
-        let last_pos = *chain_positions.last().unwrap();
-        let chain_len = chain_positions.len(); // count - 1
-        let new_insn_count = count + 1; // count Moves + 1 Concat
-        // delta = new_insn_count - chain_len = (count+1) - (count-1) = +2
-        let delta: i64 = new_insn_count as i64 - chain_len as i64;
-
-        let mut old_to_new = vec![0usize; n + 1];
-        for k in 0..=first_pos {
-            old_to_new[k] = k;
-        }
-        // Chain positions [first_pos, last_pos] all redirect to first_pos
-        // (jump targets that aimed at any chain instruction land at the first Move).
-        for k in first_pos..=last_pos {
-            old_to_new[k] = first_pos;
-        }
-        for k in (last_pos + 1)..=n {
-            old_to_new[k] = (k as i64 + delta) as usize;
-        }
-
-        let mut new_vec: Vec<Insn> = Vec::with_capacity(n + 2);
-        for (k, insn) in insns.iter().enumerate() {
-            if k == first_pos {
-                // Emit count Moves into the fresh register window.
-                for (m, &operand_reg) in leaf_operands.iter().enumerate() {
-                    new_vec.push(Insn::Move(base + m as u32, operand_reg));
+            let mut j = i + 1;
+            loop {
+                if j >= n || is_bb_start[j] {
+                    break;
                 }
-                // Emit the Concat.
-                new_vec.push(Insn::Concat {
-                    dst: final_dst,
-                    base,
-                    count: encoded_count,
-                });
-            } else if k > first_pos && k <= last_pos {
-                // Skip the remaining chain BinOps (already replaced above).
-            } else {
-                // Rewrite jump offsets for non-chain instructions.
-                new_vec.push(rewrite_offsets(insn.clone(), k, &old_to_new));
+                let prev_dst = *intermediate_dsts.last().unwrap();
+                match &insns[j] {
+                    Insn::BinOp(dst, lhs, BinaryOp::Add, rhs)
+                        if *lhs == prev_dst && *dst >= num_locals =>
+                    {
+                        // Guard: the intermediate `prev_dst` must not be read outside
+                        // the chain.  Two sub-cases:
+                        //
+                        // (A) Fresh-dst (prev_dst != dst): `prev_dst` is a distinct
+                        //     temp used exactly once — as this BinOp's LHS.  Check
+                        //     use_count == 1 to rule out external reads.
+                        //
+                        // (B) In-place accumulation (prev_dst == dst): the compiler
+                        //     reuses the same temp register (`t = t + x`).  Here
+                        //     use_count > 1 because the same register is the LHS of
+                        //     multiple chain BinOps, but all those reads happen within
+                        //     the chain itself and are being removed by the merge.
+                        //     Skip the use_count check; correctness is guaranteed by
+                        //     the consecutive-chain structure.
+                        let safe = if *dst != prev_dst {
+                            // Pattern A: distinct fresh temp — must be single-use.
+                            use_count.get(&prev_dst).copied().unwrap_or(0) == 1
+                        } else {
+                            // Pattern B: in-place accumulation — always safe structurally.
+                            true
+                        };
+                        if !safe {
+                            break;
+                        }
+                        chain_positions.push(j);
+                        leaf_operands.push(*rhs);
+                        intermediate_dsts.push(*dst);
+                        j += 1;
+                    }
+                    _ => break,
+                }
+            }
+
+            // Need at least 2 BinOps (3 operands), all leaves proven exact `str`,
+            // count fitting in u8, no leaf aliasing an intermediate dst, and
+            // frame register headroom for the operand window.
+            let count = leaf_operands.len();
+            if chain_positions.len() >= 2
+                && leaf_operands.iter().all(|reg| str_regs.contains(reg))
+                && let Ok(encoded_count) = u8::try_from(count)
+            {
+                let final_dst = *intermediate_dsts.last().unwrap();
+                let intermediates = &intermediate_dsts[..intermediate_dsts.len() - 1];
+                let leaf_aliases_intermediate =
+                    leaf_operands.iter().any(|r| intermediates.contains(r));
+                if !leaf_aliases_intermediate
+                    && let Some(next_num_regs) = num_regs.checked_add(u32::from(encoded_count))
+                    && next_num_regs <= MAX_FRAME_REGS
+                {
+                    // Allocate fresh consecutive registers for the operand window.
+                    let base = *num_regs;
+                    *num_regs = next_num_regs;
+
+                    // Rebuild the instruction list, inserting count Moves + 1 Concat in
+                    // place of the chain, growing the vector by 2.
+                    let first_pos = chain_positions[0];
+                    let last_pos = *chain_positions.last().unwrap();
+                    let chain_len = chain_positions.len(); // count - 1
+                    let new_insn_count = count + 1; // count Moves + 1 Concat
+                    // delta = new_insn_count - chain_len = (count+1) - (count-1) = +2
+                    let delta: i64 = new_insn_count as i64 - chain_len as i64;
+
+                    let mut old_to_new = vec![0usize; n + 1];
+                    for k in 0..=first_pos {
+                        old_to_new[k] = k;
+                    }
+                    // Chain positions [first_pos, last_pos] all redirect to first_pos
+                    // (jump targets that aimed at any chain instruction land at the first Move).
+                    for k in first_pos..=last_pos {
+                        old_to_new[k] = first_pos;
+                    }
+                    for k in (last_pos + 1)..=n {
+                        old_to_new[k] = (k as i64 + delta) as usize;
+                    }
+
+                    let mut new_vec: Vec<Insn> = Vec::with_capacity(n + 2);
+                    for (k, insn) in insns.into_iter().enumerate() {
+                        if k == first_pos {
+                            // Emit count Moves into the fresh register window.
+                            for (m, &operand_reg) in leaf_operands.iter().enumerate() {
+                                new_vec.push(Insn::Move(base + m as u32, operand_reg));
+                            }
+                            // Emit the Concat.
+                            new_vec.push(Insn::Concat {
+                                dst: final_dst,
+                                base,
+                                count: encoded_count,
+                            });
+                        } else if k > first_pos && k <= last_pos {
+                            // Skip the remaining chain BinOps (already replaced above).
+                        } else {
+                            // Rewrite jump offsets for non-chain instructions.
+                            new_vec.push(rewrite_offsets(insn, k, &old_to_new));
+                        }
+                    }
+
+                    return (new_vec, true);
+                }
             }
         }
 
-        return (new_vec, true);
+        apply_str_regs_transfer(&insns[i], descs, consts, num_locals, &mut str_regs);
     }
 
     (insns, false)

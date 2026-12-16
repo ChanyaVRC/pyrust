@@ -9,6 +9,9 @@
 pub(crate) fn compact(insns: Vec<Insn>, keep: &[bool]) -> Vec<Insn> {
     let n = insns.len();
     debug_assert_eq!(n, keep.len());
+    if keep.iter().all(|&k| k) {
+        return insns;
+    }
 
     // to_new[i] = new index of the first kept instruction at or after old index i.
     // to_new[n] = total kept count (past-the-end sentinel for jumps to code.insns.len()).

@@ -24,24 +24,21 @@
 ///
 /// Only single-instruction terminals are inlined to avoid shifting instruction
 /// offsets (which would require a separate offset-fixup pass).
-fn pass_exit_inline(insns: Vec<Insn>) -> Vec<Insn> {
+fn pass_exit_inline(mut insns: Vec<Insn>) -> Vec<Insn> {
     let n = insns.len();
-    insns
-        .iter()
-        .enumerate()
-        .map(|(i, insn)| {
-            if let Insn::Jump(k) = insn {
-                let target = (i as i64 + 1 + *k as i64) as usize;
-                if target < n
-                    && target != i
-                    && let t @ (Insn::Return(_) | Insn::ReturnNone) = &insns[target]
-                {
-                    return t.clone();
+    for i in 0..n {
+        if let Insn::Jump(k) = insns[i] {
+            let target = (i as i64 + 1 + k as i64) as usize;
+            if target < n && target != i {
+                match &insns[target] {
+                    Insn::Return(r) => insns[i] = Insn::Return(*r),
+                    Insn::ReturnNone => insns[i] = Insn::ReturnNone,
+                    _ => {}
                 }
             }
-            insn.clone()
-        })
-        .collect()
+        }
+    }
+    insns
 }
 
 // ─── NOT-inversion ─────────────────────────────────────────────────────────────
@@ -75,6 +72,22 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
     use crate::ast::UnaryOp;
 
     let n = insns.len();
+    if n < 2 {
+        return insns;
+    }
+    let has_candidate = insns.windows(2).any(|w| {
+        matches!(
+            (&w[0], &w[1]),
+            (
+                Insn::UnaryOp(r, UnaryOp::Not, _),
+                Insn::JumpIfFalse(cond, _) | Insn::JumpIfTrue(cond, _),
+            ) if *r == *cond && *r >= num_locals
+        )
+    });
+    if !has_candidate {
+        return insns;
+    }
+
     let mut transformed = insns;
     let mut keep = vec![true; n];
     // The trailing conditional may be a merge point reached from another
@@ -82,12 +95,13 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
     // test after a ternary).  Replacing that test with one of the UnaryOp's
     // source register would change the incoming path's condition.  Only fuse
     // when fallthrough from the UnaryOp is the conditional's sole entry.
-    let mut jump_targets: HashSet<usize> = HashSet::new();
+    let mut is_jump_target_buf = InlineBoolBuf::new(n, false);
+    let is_jump_target = &mut is_jump_target_buf.as_mut_slice()[..n];
     for (idx, insn) in transformed.iter().enumerate() {
         if let Some(offset) = insn_jump_off(insn) {
             let target = idx as i64 + 1 + offset as i64;
             if target >= 0 && (target as usize) < n {
-                jump_targets.insert(target as usize);
+                is_jump_target[target as usize] = true;
             }
         }
     }
@@ -103,7 +117,7 @@ fn pass_not_invert(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec
 
     let mut i = 0;
     while i + 1 < n {
-        if jump_targets.contains(&(i + 1)) {
+        if is_jump_target[i + 1] {
             i += 1;
             continue;
         }

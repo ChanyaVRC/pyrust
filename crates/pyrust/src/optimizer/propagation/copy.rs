@@ -15,17 +15,22 @@
 /// subsequent `pass_trivial_nop`.
 ///
 /// Reference: GCC `-ftree-copy-prop`; Shi/Gregg/Beatty/Ertl *VEE'05*.
-fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) -> Vec<Insn> {
+fn pass_copy_prop(mut insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_copy_prop");
     use std::collections::HashMap;
 
     let n = insns.len();
-    if n == 0 {
+    if n == 0
+        || !insns
+            .iter()
+            .any(|i| matches!(i, Insn::Move(d, s) if d != s))
+    {
         return insns;
     }
 
     // Step 1: mark all jump target indices so we can reset copies there.
-    let mut is_target = vec![false; n + 1];
+    let mut is_target_buf = InlineBoolBuf::new(n + 1, false);
+    let is_target = &mut is_target_buf.as_mut_slice()[..=n];
     is_target[0] = true; // entry point is always a target
     for (i, insn) in insns.iter().enumerate() {
         if let Some(k) = insn_jump_off(insn) {
@@ -36,18 +41,27 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
         }
     }
 
-    // Step 2: forward pass.
+    // Step 2: in-place forward pass (zero Vec<Insn> allocation).
     let s = |copies: &HashMap<u32, u32>, r: u32| -> u32 { *copies.get(&r).unwrap_or(&r) };
 
     let mut copies: HashMap<u32, u32> = HashMap::new();
-    let mut result: Vec<Insn> = Vec::with_capacity(n);
 
-    for (i, insn) in insns.into_iter().enumerate() {
+    for (i, slot) in insns.iter_mut().enumerate() {
         if is_target[i] {
             copies.clear();
         }
 
-        // Substitute source registers and collect the (possibly modified) instruction.
+        if copies.is_empty() {
+            if let Insn::Move(dst, src) = &*slot
+                && dst != src
+            {
+                copies.insert(*dst, *src);
+            }
+            continue;
+        }
+
+        // Substitute source registers in place.
+        let insn = std::mem::replace(slot, Insn::ReturnNone);
         let insn = match insn {
             Insn::Move(dst, src) => Insn::Move(dst, s(&copies, src)),
             Insn::Return(src) => Insn::Return(s(&copies, src)),
@@ -306,7 +320,7 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
             }
         }
 
-        result.push(insn);
+        *slot = insn;
     }
-    result
+    insns
 }

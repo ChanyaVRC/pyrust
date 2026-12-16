@@ -46,8 +46,8 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
     for j in 0..n {
         // Match the loop header: CmpJumpIfFalseConst, CmpJumpIfFalse,
         // CmpJumpIfTrueConst, or CmpJumpIfTrue.
-        // Extract (register, op, rhs-operand, forward-offset k).
-        match out[j].clone() {
+        // Extract (register, op, rhs-operand, forward-offset k) without cloning `Insn`.
+        match out[j] {
             Insn::CmpJumpIfFalseConst(r, op, c, k) => {
                 if k < 2 {
                     continue;
@@ -127,14 +127,19 @@ fn pass_loop_inversion(insns: Vec<Insn>) -> Vec<Insn> {
     out
 }
 
+#[inline]
+fn is_trivial_nop(insn: &Insn) -> bool {
+    match insn {
+        Insn::Jump(0) => true,
+        Insn::Move(dst, src) => dst == src,
+        _ => false,
+    }
+}
+
 fn pass_trivial_nop(insns: Vec<Insn>) -> Vec<Insn> {
-    let keep: Vec<bool> = insns
-        .iter()
-        .map(|insn| match insn {
-            Insn::Jump(0) => false,
-            Insn::Move(dst, src) => dst != src,
-            _ => true,
-        })
-        .collect();
+    if !insns.iter().any(is_trivial_nop) {
+        return insns;
+    }
+    let keep: Vec<bool> = insns.iter().map(|insn| !is_trivial_nop(insn)).collect();
     compact(insns, &keep)
 }
