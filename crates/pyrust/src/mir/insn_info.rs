@@ -17,131 +17,38 @@ use crate::bytecode::{
 /// Return the descriptor pool index carried by `insn`, if any.
 #[inline]
 pub(crate) fn insn_desc_idx(insn: &Insn) -> Option<DescIdx> {
-    match insn {
-        Insn::JumpIfIterNotIntRangeExact(idx, _)
-        | Insn::CallInlineBinOp(idx, _)
-        | Insn::CallMethodExpanded(idx)
-        | Insn::CallExArgs(idx)
-        | Insn::CallMethodKw(idx)
-        | Insn::CallSuperMethod(idx)
-        | Insn::MatchClassPositional(idx)
-        | Insn::MakeFunction(idx)
-        | Insn::MatchExceptStar(idx, _)
-        | Insn::MakeClass(idx)
-        | Insn::ListExtendCall(idx)
-        | Insn::DictMergeKwCall(idx)
-        | Insn::SetItemKwCall(idx)
-        | Insn::BuildConstKeyDict {
-            template_idx: idx, ..
-        } => Some(*idx),
-        _ => None,
-    }
+    crate::bytecode::insn_meta::desc_idx(insn)
 }
 
 /// Update the descriptor pool index carried by `insn`, if any.
 #[inline]
 pub(crate) fn set_insn_desc_idx(insn: &mut Insn, new_idx: DescIdx) {
-    match insn {
-        Insn::JumpIfIterNotIntRangeExact(idx, _)
-        | Insn::CallInlineBinOp(idx, _)
-        | Insn::CallMethodExpanded(idx)
-        | Insn::CallExArgs(idx)
-        | Insn::CallMethodKw(idx)
-        | Insn::CallSuperMethod(idx)
-        | Insn::MatchClassPositional(idx)
-        | Insn::MakeFunction(idx)
-        | Insn::MatchExceptStar(idx, _)
-        | Insn::MakeClass(idx)
-        | Insn::ListExtendCall(idx)
-        | Insn::DictMergeKwCall(idx)
-        | Insn::SetItemKwCall(idx)
-        | Insn::BuildConstKeyDict {
-            template_idx: idx, ..
-        } => *idx = new_idx,
-        _ => {}
-    }
+    crate::bytecode::insn_meta::set_desc_idx(insn, new_idx);
 }
 
-/// Conservative false-whitelist matching `optimizer/effects.rs::may_invalidate_named_locals`.
+/// Conservative false-whitelist delegating to `bytecode::insn_meta::insn_effects`.
 #[inline]
 pub(crate) fn insn_may_invalidate_named_locals(insn: &Insn) -> bool {
-    use Insn::*;
-    !matches!(
-        insn,
-        LoadConst(..)
-            | LoadGlobal(..)
-            | LoadClassName(..)
-            | LoadCell(..)
-            | LoadNone(..)
-            | Move(..)
-            | CheckLocal(..)
-            | BuildList(..)
-            | BuildListReserve(..)
-            | BuildDictReserve(..)
-            | BuildConstKeyDict { .. }
-            | BuildTuple(..)
-            | BuildString(..)
-            | BuildSlice(..)
-            | MakeFunction(..)
-    )
+    crate::bytecode::insn_meta::insn_effects(insn)
+        .contains(crate::bytecode::insn_meta::InsnEffects::MAY_INVALIDATE_NAMED_LOCALS)
 }
 
 /// Return the relative jump offset carried by `insn`, if any.
 #[inline]
 pub(crate) fn jump_offset(insn: &Insn) -> Option<i32> {
-    match insn {
-        Insn::Jump(k)
-        | Insn::JumpIfFalse(_, k)
-        | Insn::JumpIfTrue(_, k)
-        | Insn::CmpJumpIfFalse(_, _, _, k)
-        | Insn::CmpJumpIfTrue(_, _, _, k)
-        | Insn::CmpJumpIfFalseConst(_, _, _, k)
-        | Insn::CmpJumpIfTrueConst(_, _, _, k)
-        | Insn::ForIter(_, _, k)
-        | Insn::ForIterBack(_, _, k)
-        | Insn::ForIterBackInt(_, _, k)
-        | Insn::SetupExcept(k)
-        | Insn::MatchExcept(_, k)
-        | Insn::MatchExceptStar(_, k) => Some(*k),
-        _ => None,
-    }
+    crate::bytecode::insn_meta::jump_offset(insn)
 }
 
 /// Mutable reference to the relative jump offset carried by `insn`, if any.
 #[inline]
 pub(crate) fn jump_offset_mut(insn: &mut Insn) -> Option<&mut i32> {
-    match insn {
-        Insn::Jump(k)
-        | Insn::JumpIfFalse(_, k)
-        | Insn::JumpIfTrue(_, k)
-        | Insn::CmpJumpIfFalse(_, _, _, k)
-        | Insn::CmpJumpIfTrue(_, _, _, k)
-        | Insn::CmpJumpIfFalseConst(_, _, _, k)
-        | Insn::CmpJumpIfTrueConst(_, _, _, k)
-        | Insn::ForIter(_, _, k)
-        | Insn::ForIterBack(_, _, k)
-        | Insn::ForIterBackInt(_, _, k)
-        | Insn::SetupExcept(k)
-        | Insn::MatchExcept(_, k)
-        | Insn::MatchExceptStar(_, k) => Some(k),
-        _ => None,
-    }
+    crate::bytecode::insn_meta::jump_offset_mut(insn)
 }
 
 /// True when `insn` terminates a raw bytecode basic block.
 #[inline]
 pub(crate) fn ends_raw_block(insn: &Insn) -> bool {
-    jump_offset(insn).is_some()
-        || matches!(
-            insn,
-            Insn::Return(_)
-                | Insn::ReturnNone
-                | Insn::RaiseValue(_)
-                | Insn::RaiseExceptStarResidual(_)
-                | Insn::RaiseFrom(..)
-                | Insn::RaiseReRaise
-                | Insn::RaiseAssert(_)
-        )
+    crate::bytecode::insn_meta::ends_basic_block(insn)
 }
 
 /// Single exhaustive operand-slot dispatch over [`Insn`].

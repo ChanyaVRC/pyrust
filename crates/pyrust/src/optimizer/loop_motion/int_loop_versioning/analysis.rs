@@ -916,14 +916,19 @@ fn reg_dead_from(insns: &[Insn], descs: &[InsnDesc], start: usize, r: Reg) -> bo
             }
             // Any fallthrough-unconditional write kills `r` along the normal
             // path (raising paths jump to exception handlers, all of which are
-            // already seeded in `stack` above, and `ForIter`/`ForIterBack` are
-            // excluded because they skip the write on exhaustion).
-            let kills = match *insn {
-                Insn::ForIter(..) | Insn::ForIterBack(..) | Insn::ForIterBackInt(..) => false,
-                Insn::LoadConst(dst, _) | Insn::LoadNone(dst) | Insn::Move(dst, _) => dst == r,
-                Insn::Unpack(base, _, count) => r >= base && r < base.saturating_add(count),
-                _ => writable_dst(insn, descs) == Some(r),
-            };
+            // already seeded in `stack` above; conditional/deopting writers are
+            // excluded because they skip the write on their exit edge).
+            let kills = !matches!(
+                insn,
+                Insn::ForIter(..)
+                    | Insn::ForIterBack(..)
+                    | Insn::ForIterBackInt(..)
+                    | Insn::MatchExceptStar(..)
+                    | Insn::MatchClassPositional(_)
+                    | Insn::GetItemSeqIntOrExit(..)
+                    | Insn::LenSeqOrExit(..)
+                    | Insn::CallInlineBinOp(..)
+            ) && insn_writes_reg(insn, descs, r);
             if kills {
                 break;
             }

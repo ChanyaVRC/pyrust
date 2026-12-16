@@ -120,23 +120,7 @@ fn pass_cross_jump_once(
     let mut jump_targets: HashSet<usize> = HashSet::new();
     jump_targets.insert(0); // entry point is always a target
     for (i, insn) in insns.iter().enumerate() {
-        let k: Option<i32> = match insn {
-            Insn::Jump(k)
-            | Insn::JumpIfFalse(_, k)
-            | Insn::JumpIfTrue(_, k)
-            | Insn::CmpJumpIfFalse(_, _, _, k)
-            | Insn::CmpJumpIfTrue(_, _, _, k)
-            | Insn::CmpJumpIfFalseConst(_, _, _, k)
-            | Insn::CmpJumpIfTrueConst(_, _, _, k)
-            | Insn::ForIter(_, _, k)
-            | Insn::ForIterBack(_, _, k)
-            | Insn::ForIterBackInt(_, _, k)
-            | Insn::SetupExcept(k)
-            | Insn::MatchExcept(_, k)
-            | Insn::MatchExceptStar(_, k) => Some(*k),
-            _ => None,
-        };
-        if let Some(k) = k {
+        if let Some(k) = insn_jump_off(insn) {
             let target = (i as i64 + 1 + k as i64) as usize;
             if target < n {
                 jump_targets.insert(target);
@@ -144,45 +128,10 @@ fn pass_cross_jump_once(
         }
     }
 
-    // Returns true if `insn` contains a PC-relative jump offset field.
-    // Such instructions must not appear inside a merged tail because the same
-    // offset value would resolve to different targets in two different blocks.
-    let has_jump_offset = |insn: &Insn| -> bool {
-        matches!(
-            insn,
-            Insn::Jump(_)
-                | Insn::JumpIfFalse(..)
-                | Insn::JumpIfTrue(..)
-                | Insn::CmpJumpIfFalse(..)
-                | Insn::CmpJumpIfTrue(..)
-                | Insn::CmpJumpIfFalseConst(..)
-                | Insn::CmpJumpIfTrueConst(..)
-                | Insn::ForIter(..)
-                | Insn::ForIterBack(..)
-                | Insn::ForIterBackInt(..)
-                | Insn::SetupExcept(_)
-                | Insn::MatchExcept(..)
-                | Insn::MatchExceptStar(..)
-        )
-    };
-
-    // Returns true if `insn` is a block terminator (ends a basic block).
-    let is_terminator = |insn: &Insn| -> bool {
-        matches!(
-            insn,
-            Insn::Return(_)
-                | Insn::ReturnNone
-                | Insn::Jump(_)
-                | Insn::RaiseValue(_)
-                | Insn::RaiseExceptStarResidual(_)
-                | Insn::RaiseFrom(..)
-                | Insn::RaiseReRaise
-                | Insn::RaiseAssert(_)
-        )
-    };
-
-    // Step 2: collect terminator positions.
-    let terminators: Vec<usize> = (0..n).filter(|&i| is_terminator(&insns[i])).collect();
+    // Step 2: collect block-terminator positions (returns, raises, unconditional Jump).
+    let terminators: Vec<usize> = (0..n)
+        .filter(|&i| is_terminator(&insns[i]) || matches!(insns[i], Insn::Jump(_)))
+        .collect();
 
     // Step 3: find a merge candidate.
     // Outer: surviving tail terminator t_keep (earlier in code).
@@ -223,7 +172,7 @@ fn pass_cross_jump_once(
                 }
 
                 // Do not include instructions with jump offsets in the tail.
-                if has_jump_offset(&insns[i_keep]) {
+                if insn_jump_off(&insns[i_keep]).is_some() {
                     break;
                 }
 

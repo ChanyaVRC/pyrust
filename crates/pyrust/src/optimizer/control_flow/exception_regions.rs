@@ -65,49 +65,20 @@ fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>
                 propagate_to(pc + 1, &popped)
             }
             Insn::Jump(offset) => propagate_to(jump_target(*offset), &current),
-            Insn::JumpIfFalse(_, offset)
-            | Insn::JumpIfTrue(_, offset)
-            | Insn::JumpIfNotInt(_, offset)
-            | Insn::JumpIfNotSeq(_, offset)
-            | Insn::JumpIfIterNotIntRange(_, offset)
-            | Insn::JumpIfIterNotIndexedSeq(_, offset)
-            | Insn::JumpIfIterNotPairCursor(_, offset)
-            | Insn::JumpIfIterNotEnumerate(_, offset)
-            | Insn::JumpIfIterNotIntRangeExact(_, offset)
-            | Insn::JumpIfNotBuiltinLen(_, offset)
-            | Insn::LenSeqOrExit(_, _, offset)
-            | Insn::CmpJumpIfFalse(_, _, _, offset)
-            | Insn::CmpJumpIfTrue(_, _, _, offset)
-            | Insn::CmpJumpIfFalseConst(_, _, _, offset)
-            | Insn::CmpJumpIfTrueConst(_, _, _, offset)
-            | Insn::CountCmpJumpTrue(_, _, _, _, offset)
-            | Insn::CountCmpJumpFalse(_, _, _, _, offset)
-            | Insn::CallInlineBinOp(_, offset)
-            | Insn::ForIter(_, _, offset)
-            | Insn::ForIterBack(_, _, offset)
-            | Insn::MatchExcept(_, offset)
-            | Insn::MatchExceptStar(_, offset)
-            | Insn::TypeIsGlobalJump { offset, .. } => {
-                propagate_to(jump_target(*offset), &current) && propagate_to(pc + 1, &current)
-            }
-            Insn::GetItemSeqIntOrExit(_, _, _, offset) => {
-                propagate_to(jump_target(i32::from(*offset)), &current)
-                    && propagate_to(pc + 1, &current)
-            }
             // Lands on its body-start int guard or one past it (#3726).
             Insn::ForIterBackInt(_, _, offset) => {
                 propagate_to(jump_target(*offset), &current)
                     && propagate_to(jump_target(*offset) + 1, &current)
                     && propagate_to(pc + 1, &current)
             }
-            Insn::Return(_)
-            | Insn::ReturnNone
-            | Insn::RaiseAssert(_)
-            | Insn::RaiseValue(_)
-            | Insn::RaiseExceptStarResidual(_)
-            | Insn::RaiseFrom(_, _)
-            | Insn::RaiseReRaise => true,
-            _ => propagate_to(pc + 1, &current),
+            insn if is_terminator(insn) => true,
+            insn => {
+                if let Some(offset) = insn_jump_off(insn) {
+                    propagate_to(jump_target(offset), &current) && propagate_to(pc + 1, &current)
+                } else {
+                    propagate_to(pc + 1, &current)
+                }
+            }
         };
 
         if !consistent {

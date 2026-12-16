@@ -28,22 +28,7 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
     let mut is_target = vec![false; n + 1];
     is_target[0] = true; // entry point is always a target
     for (i, insn) in insns.iter().enumerate() {
-        let offset: Option<i32> = match insn {
-            Insn::Jump(k)
-            | Insn::JumpIfFalse(_, k)
-            | Insn::JumpIfTrue(_, k)
-            | Insn::ForIter(_, _, k)
-            | Insn::ForIterBack(_, _, k)
-            | Insn::CmpJumpIfFalse(_, _, _, k)
-            | Insn::CmpJumpIfTrue(_, _, _, k)
-            | Insn::CmpJumpIfFalseConst(_, _, _, k)
-            | Insn::CmpJumpIfTrueConst(_, _, _, k)
-            | Insn::SetupExcept(k)
-            | Insn::MatchExcept(_, k)
-            | Insn::MatchExceptStar(_, k) => Some(*k),
-            _ => None,
-        };
-        if let Some(k) = offset {
+        if let Some(k) = insn_jump_off(insn) {
             let target = (i as i64 + 1 + k as i64) as usize;
             if target <= n {
                 is_target[target] = true;
@@ -303,72 +288,18 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
             copies.retain(|k, v| *k >= num_locals && *v >= num_locals);
         }
 
-        // Kill map entries: any key or value that == dst is stale after a write.
-        if let Some(dst) = writable_dst(&insn, descs) {
+        // Kill map entries: any key or value naming a register written by
+        // `insn` is stale after execution (covers single-, multi-, and
+        // range-write opcodes including `YieldFrom.sent_reg`,
+        // `MatchExceptStar`, `LoadSuperMethod`, `LoadSpecialForWith`,
+        // `Unpack`, `UnpackEx`, `MatchClassPositional`, `LoadConst`, and
+        // `Move`).
+        for_each_write(&insn, descs, |dst| {
             copies.retain(|k, v| *k != dst && *v != dst);
-        }
-        // YieldFrom writes both result_reg and sent_reg; writable_dst cannot
-        // express two destinations, so evict them manually.
-        if let Insn::YieldFrom {
-            result_reg,
-            sent_reg,
-            ..
-        } = &insn
-        {
-            copies.retain(|k, v| {
-                *k != *result_reg && *v != *result_reg && *k != *sent_reg && *v != *sent_reg
-            });
-        }
-        // MatchExceptStar writes both `src` (narrowed group) and `dst` (matched
-        // subgroup); evict both so stale aliases cannot survive past the split.
-        if let Insn::MatchExceptStar(desc_idx, _) = &insn {
-            let desc = descs[*desc_idx as usize].as_match_except_star();
-            let src = desc.src_group;
-            let dst = desc.matched_dst;
-            copies.retain(|k, v| *k != src && *v != src && *k != dst && *v != dst);
-        }
-        // LoadSuperMethod writes both `func` and `recv`.
-        if let Insn::LoadSuperMethod { func, recv, .. } = &insn {
-            copies.retain(|k, v| *k != *func && *v != *func && *k != *recv && *v != *recv);
-        }
-        // LoadSpecialForWith writes both `dst` and `method`.
-        if let Insn::LoadSpecialForWith { dst, method, .. } = &insn {
-            copies.retain(|k, v| *k != *dst && *v != *dst && *k != *method && *v != *method);
-        }
-        // LoadConst writes dst (not in writable_dst so handled here).
-        if let Insn::LoadConst(dst, _) = &insn {
-            copies.retain(|k, v| *k != *dst && *v != *dst);
-        }
-        // Unpack writes dst..dst+n; kill the entire range.
-        if let Insn::Unpack(dst, _, n) = &insn {
-            let lo = *dst;
-            let hi = dst + n;
-            copies.retain(|k, v| (*k < lo || *k >= hi) && (*v < lo || *v >= hi));
-        }
-        // UnpackEx writes dst_base..dst_base+before+1+after; kill the entire range.
-        if let Insn::UnpackEx {
-            before,
-            after,
-            dst_base,
-            ..
-        } = &insn
-        {
-            let lo = *dst_base;
-            let hi = dst_base + *before as u32 + 1 + *after;
-            copies.retain(|k, v| (*k < lo || *k >= hi) && (*v < lo || *v >= hi));
-        }
-        // MatchClassPositional writes dst_base..dst_base+n; kill the entire range.
-        if let Insn::MatchClassPositional(desc_idx) = &insn {
-            let desc = descs[*desc_idx as usize].as_match_class_positional();
-            let lo = desc.dst_base;
-            let hi = desc.dst_base + desc.window_len();
-            copies.retain(|k, v| (*k < lo || *k >= hi) && (*v < lo || *v >= hi));
-        }
-        // Move(dst, src): kill stale aliases THEN record the new copy.
-        // Killing is necessary because overwriting `dst` invalidates any
-        // existing alias that names `dst` as its source (e.g. `x → dst`).
+        });
+        // Move(dst, src): after killing stale aliases involving `dst` above,
+        // record the new copy.
         if let Insn::Move(dst, src) = &insn {
-            copies.retain(|k, v| *k != *dst && *v != *dst);
             let canonical = *copies.get(src).unwrap_or(src);
             if dst != &canonical {
                 copies.insert(*dst, canonical);

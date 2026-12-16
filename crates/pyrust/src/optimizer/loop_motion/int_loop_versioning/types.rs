@@ -527,40 +527,8 @@ fn int_loop_const_arith_op(consts: &[Value], op: &BinaryOp, idx: u16) -> bool {
 }
 
 /// Replace the single jump offset carried by `insn` with `off`.
-fn replace_jump_offset(insn: Insn, off: i32) -> Insn {
-    use Insn::*;
-    match insn {
-        Jump(_) => Jump(off),
-        JumpIfFalse(r, _) => JumpIfFalse(r, off),
-        JumpIfTrue(r, _) => JumpIfTrue(r, off),
-        JumpIfNotInt(r, _) => JumpIfNotInt(r, off),
-        JumpIfNotSeq(r, _) => JumpIfNotSeq(r, off),
-        JumpIfIterNotIntRange(s2, _) => JumpIfIterNotIntRange(s2, off),
-        JumpIfIterNotIndexedSeq(s2, _) => JumpIfIterNotIndexedSeq(s2, off),
-        JumpIfIterNotPairCursor(s2, _) => JumpIfIterNotPairCursor(s2, off),
-        JumpIfIterNotEnumerate(s2, _) => JumpIfIterNotEnumerate(s2, off),
-        JumpIfIterNotIntRangeExact(guard, _) => JumpIfIterNotIntRangeExact(guard, off),
-        GetItemSeqIntOrExit(dst, obj, idx, _) => GetItemSeqIntOrExit(
-            dst,
-            obj,
-            idx,
-            i16::try_from(off).expect("GetItemSeqIntOrExit side-exit offset fits i16"),
-        ),
-        JumpIfNotBuiltinLen(r, _) => JumpIfNotBuiltinLen(r, off),
-        LenSeqOrExit(dst, seq, _) => LenSeqOrExit(dst, seq, off),
-        CmpJumpIfFalse(a, op, b, _) => CmpJumpIfFalse(a, op, b, off),
-        CmpJumpIfTrue(a, op, b, _) => CmpJumpIfTrue(a, op, b, off),
-        CmpJumpIfFalseConst(a, op, c, _) => CmpJumpIfFalseConst(a, op, c, off),
-        CmpJumpIfTrueConst(a, op, c, _) => CmpJumpIfTrueConst(a, op, c, off),
-        CountCmpJumpTrue(v, op, s, imm, _) => CountCmpJumpTrue(v, op, s, imm, off),
-        CountCmpJumpFalse(v, op, s, imm, _) => CountCmpJumpFalse(v, op, s, imm, off),
-        CallInlineBinOp(desc, _) => CallInlineBinOp(desc, off),
-        ForIter(dst, slot, _) => ForIter(dst, slot, off),
-        ForIterBack(dst, slot, _) => ForIterBack(dst, slot, off),
-        ForIterBackInt(dst, slot, _) => ForIterBackInt(dst, slot, off),
-        SetupExcept(_) => SetupExcept(off),
-        MatchExcept(r, _) => MatchExcept(r, off),
-        MatchExceptStar(desc, _) => MatchExceptStar(desc, off),
-        other => other,
-    }
+#[inline]
+fn replace_jump_offset(mut insn: Insn, off: i32) -> Insn {
+    crate::bytecode::insn_meta::set_jump_offset(&mut insn, off);
+    insn
 }

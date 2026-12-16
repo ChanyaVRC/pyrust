@@ -10,6 +10,7 @@
 mod cache;
 mod code;
 mod function;
+pub(crate) mod insn_meta;
 mod instruction;
 
 pub use cache::{
@@ -57,6 +58,11 @@ mod ownership_tests {
             "instruction",
             include_str!("bytecode/instruction.rs"),
             "pub enum Insn",
+        ),
+        (
+            "insn_meta",
+            include_str!("bytecode/insn_meta.rs"),
+            "pub(crate) struct InsnEffects",
         ),
         (
             "code",
