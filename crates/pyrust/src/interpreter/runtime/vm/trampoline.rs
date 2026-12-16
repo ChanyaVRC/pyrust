@@ -163,6 +163,24 @@ fn vm_tramp_arena_init(tramp_arena: &mut Vec<Value>) {
     tramp_arena.reserve_exact(TRAMP_ARENA_CAPACITY);
 }
 
+/// Borrow `&crate::bytecode::FnCode` directly out of `UserFunction::precompiled_code`
+/// without invoking `<dyn Any>::type_id()` (#4167).
+///
+/// Every `Some` value stored in `UserFunction::precompiled_code` across the
+/// workspace is an `Rc<crate::bytecode::FnCode>` (enforced by `debug_assert!`).
+#[inline(always)]
+fn vm_precompiled_fn_code(f: &pyrust_core::UserFunction) -> Option<&crate::bytecode::FnCode> {
+    let any = f.precompiled_code.as_deref()?;
+    debug_assert!(
+        any.is::<crate::bytecode::FnCode>(),
+        "UserFunction::precompiled_code must store crate::bytecode::FnCode"
+    );
+    // SAFETY: Every `Some` value installed into `UserFunction::precompiled_code`
+    // is an `Rc<crate::bytecode::FnCode>`, and the returned reference borrows
+    // from `f` for its lifetime.
+    Some(unsafe { &*(any as *const dyn std::any::Any as *const crate::bytecode::FnCode) })
+}
+
 /// Gate check shared by plain-function and bound-method trampolining (#2234 / #2345 / #3159).
 ///
 /// Uses the precomputed `UserFunction::trampoline_arity` sentinel so callee
@@ -207,13 +225,11 @@ fn vm_tramp_check_gate<'a>(
         return None;
     }
     // Borrow `FnCode` directly out of `f.precompiled_code` without cloning its
-    // `Rc`: `VmFrameView`'s `FrameOwner` keeps `f` (and its immutable
+    // `Rc` or invoking `<dyn Any>::type_id()` (#2924 / #3159 / #4167).
+    // `VmFrameView`'s `FrameOwner` keeps `f` (and its immutable
     // `precompiled_code`) alive until `vm_tramp_return` restores `code_ptr` and
-    // pops the view (#2924 / #3159).
-    let callee_code = f
-        .precompiled_code
-        .as_deref()
-        .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())?;
+    // pops the view.
+    let callee_code = vm_precompiled_fn_code(f)?;
     debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
     debug_assert_eq!(f.params.len(), arity);
     debug_assert!(
@@ -270,10 +286,7 @@ fn vm_tramp_kw_gate<'a>(
     if !exc_handlers.is_empty() {
         return None;
     }
-    let callee_code = f
-        .precompiled_code
-        .as_deref()
-        .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())?;
+    let callee_code = vm_precompiled_fn_code(f)?;
     debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
     debug_assert!(!callee_code.is_generator);
     debug_assert!(!callee_code.is_coroutine);
@@ -459,15 +472,42 @@ impl Interpreter {
         }
     }
 
+    /// Cold side-stack park for a caller's non-empty `iter_next_cache` (#4167).
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_park_iter_cache(handle: u32, iter_next_cache: &mut IterCacheBuf) {
+        let cache = std::mem::take(iter_next_cache);
+        PARKED_TRAMP_ITER_CACHES.with_borrow_mut(|stack| {
+            stack.push((handle, cache));
+        });
+    }
+
+    /// Cold side-stack restore for a caller's non-empty `iter_next_cache` (#4167).
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_unpark_iter_cache(handle: u32, iter_next_cache: &mut IterCacheBuf) {
+        let parked = PARKED_TRAMP_ITER_CACHES.with_borrow_mut(|stack| {
+            while stack.last().is_some_and(|(h, _)| *h > handle) {
+                stack.pop();
+            }
+            if stack.last().is_some_and(|(h, _)| *h == handle) {
+                stack.pop().map(|(_, cache)| cache)
+            } else {
+                None
+            }
+        });
+        if let Some(cache) = parked {
+            *iter_next_cache = cache;
+        }
+    }
+
     /// Give the callee just entered, which contains `for` loops, its own
-    /// iterator slots, parking the caller's on [`PARKED_ITER_SLOTS`] and
-    /// recording their handle in the `TrampFrame` pushed for this call (#3377).
+    /// iterator slots, parking the caller's `ItersBuf` directly on
+    /// `self.parked_iter_slots` (zero TLS lookup, zero `RefCell` borrow, and
+    /// skipping the 40 B `iter_next_cache` swap when empty, #3377 / #4167).
     ///
     /// Out of line so the inlined trampoline entries keep only a
-    /// `num_iters == 0` test on the loop-free path, and handed the two buffers
-    /// rather than the whole `UnwindState` so that struct of references is
-    /// never materialized in memory for the call. The fresh slot buffers stay
-    /// inline for shallow loop nesting, exactly as on a native frame entry.
+    /// `num_iters == 0` test on the loop-free path.
     #[inline(never)]
     fn vm_tramp_park_iter_slots(
         &mut self,
@@ -475,47 +515,54 @@ impl Interpreter {
         iters: &mut ItersBuf,
         iter_next_cache: &mut IterCacheBuf,
     ) {
-        let parked = ParkedIterSlots {
-            iters: std::mem::replace(iters, smallvec::smallvec![None; num_iters]),
-            next_cache: std::mem::take(iter_next_cache),
+        let fresh = if num_iters == 1 {
+            let mut buf = ItersBuf::new();
+            buf.push(None);
+            buf
+        } else {
+            smallvec::smallvec![None; num_iters]
         };
-        let handle = PARKED_ITER_SLOTS.with_borrow_mut(|stack| {
-            let handle = stack.len();
-            debug_assert!(handle < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS as usize);
-            stack.push(parked);
-            handle as u32
-        });
+        let prev_iters = std::mem::replace(iters, fresh);
+        let idx = self.cold.parked_iter_slots.len();
+        debug_assert!(idx <= PARKED_ITER_HANDLE_MASK as usize);
+        self.cold.parked_iter_slots.push(prev_iters);
+        let mut handle = idx as u32;
+        if !iter_next_cache.is_empty() {
+            Self::vm_tramp_park_iter_cache(handle, iter_next_cache);
+            handle |= PARKED_ITER_HAS_CACHE;
+        }
         if let Some(frame) = self.tramp_stack.last_mut() {
             frame.parked_iter_slots = handle;
         }
     }
 
     /// Hand the live iterator slots back to the caller of a returning or
-    /// unwinding trampolined callee that parked them under `handle` (#3377).
+    /// unwinding trampolined callee that parked them under `handle` (#3377 /
+    /// #4167).
     ///
-    /// Assigning over the live buffers drops whatever the callee still had in
-    /// flight (a `return` or an error from inside a `for` loop), so its
-    /// iterators and the source values they retain are released
-    /// deterministically. Callers do this before truncating the callee's
-    /// registers, matching the order in which a native frame is torn down.
+    /// Assigning over `iters` drops whatever the callee still had in flight
+    /// deterministically before truncating its registers.
     #[inline(never)]
     fn vm_tramp_unpark_iter_slots(
+        &mut self,
         handle: u32,
         iters: &mut ItersBuf,
         iter_next_cache: &mut IterCacheBuf,
     ) {
-        let parked = PARKED_ITER_SLOTS.with_borrow_mut(|stack| {
-            // Frames nest strictly, so this call's entry is the top one.
-            // Anything above it was abandoned by a Rust panic that tore down
-            // live frames without unwinding them; discard it rather than hand
-            // a caller someone else's slots.
-            stack.truncate(handle as usize + 1);
-            debug_assert_eq!(stack.len(), handle as usize + 1);
-            stack.pop()
-        });
-        if let Some(parked) = parked {
-            *iters = parked.iters;
-            *iter_next_cache = parked.next_cache;
+        let idx = (handle & PARKED_ITER_HANDLE_MASK) as usize;
+        // Frames nest strictly, so this call's entry is almost always the top
+        // one; truncate only when a prior Rust panic abandoned deeper entries.
+        if self.cold.parked_iter_slots.len() != idx + 1 {
+            self.cold.parked_iter_slots.truncate(idx + 1);
+        }
+        debug_assert_eq!(self.cold.parked_iter_slots.len(), idx + 1);
+        if let Some(parked_iters) = self.cold.parked_iter_slots.pop() {
+            *iters = parked_iters;
+        }
+        if handle & PARKED_ITER_HAS_CACHE != 0 {
+            Self::vm_tramp_unpark_iter_cache(idx as u32, iter_next_cache);
+        } else if !iter_next_cache.is_empty() {
+            iter_next_cache.clear();
         }
     }
 
@@ -550,7 +597,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
@@ -629,7 +680,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nparams = argc as usize;
@@ -682,15 +737,19 @@ impl Interpreter {
         Ok(TrampEnter::Entered)
     }
 
-    /// Bound-method trampoline entry (#2345, #4144): binds `recv` to param 0
-    /// (`self`) and `args_base .. args_base + argc` to params `1..=argc` in a
-    /// single pass directly into uninitialized `tramp_arena` spare capacity.
+    /// Bound-method trampoline entry taking owned `Rc<UserFunction>` (#2345,
+    /// #4144, #4167): moves `f` directly into `VmFrameView` without a second
+    /// `Rc::clone`/`Rc::drop`, binds `recv` to param 0 (`self`) and
+    /// `args_base .. args_base + argc` to params `1..=argc` directly into
+    /// uninitialized `tramp_arena` spare capacity, and returns a trivial
+    /// `TrampEnter<()>` on gate rejection so inlined callers in
+    /// `run_bytecode_inner_impl` carry zero `Rc` fallback drop glue.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn vm_tramp_try_method(
+    fn vm_tramp_try_method_owned(
         &mut self,
         dst: u32,
-        f: &Rc<pyrust_core::UserFunction>,
+        f: Rc<pyrust_core::UserFunction>,
         recv: Value,
         args_base: u32,
         argc: u8,
@@ -700,7 +759,7 @@ impl Interpreter {
             return Ok(TrampEnter::Fallback(()));
         }
         let Some((callee_code, base)) = vm_tramp_check_gate(
-            f,
+            &f,
             st.exc_handlers,
             (argc as usize) + 1,
             0,
@@ -713,7 +772,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was installed from
+        // `call_depth_cell()` on the current OS thread at `run_bytecode_inner`.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let nsupplied = (argc as usize) + 1;
@@ -741,7 +804,7 @@ impl Interpreter {
                 }
             }
             if nsupplied < arity {
-                vm_tramp_write_omitted_defaults_uninit(dst_ptr, f, nsupplied, arity);
+                vm_tramp_write_omitted_defaults_uninit(dst_ptr, &f, nsupplied, arity);
             }
             for i in arity..num_regs {
                 dst_ptr.add(i).write(Value::unset());
@@ -756,12 +819,113 @@ impl Interpreter {
             callee_num_locals,
             callee_num_iters,
             callee_is_class_method,
-            Rc::clone(f),
+            f,
             depth_guard,
             None,
             st,
         );
         Ok(TrampEnter::Entered)
+    }
+
+    /// Borrowed-`&Rc<UserFunction>` convenience wrapper around
+    /// [`Self::vm_tramp_try_method_owned`] for callers that do not own `f`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn vm_tramp_try_method(
+        &mut self,
+        dst: u32,
+        f: &Rc<pyrust_core::UserFunction>,
+        recv: Value,
+        args_base: u32,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        self.vm_tramp_try_method_owned(dst, Rc::clone(f), recv, args_base, argc, st)
+    }
+
+    /// Out-of-line entry for `CallFastCallee::BoundMethod` in `Insn::Call`
+    /// (#4167): skips `probe_builtin_vectorcall` and `func_val.clone()` on the
+    /// hot path, enters `vm_tramp_try_method_owned` directly, and handles
+    /// variadic (`*args`/`**kwargs`), hooks-armed, and generic fallback calls
+    /// while keeping `run_bytecode_inner_impl` compact and `CallFastCallee`
+    /// free of a second `Drop` payload.
+    #[inline(never)]
+    fn vm_exec_bound_method_call(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func_reg: u32,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let fast_target = match st.regs[func_reg as usize].kind() {
+            ValueKind::BoundMethod { function, receiver }
+                if vm_tramp_arity_may_fit(function.trampoline_arity.get(), (argc as usize) + 1) =>
+            {
+                Some((Rc::clone(function), Value::py_instance(Rc::clone(receiver))))
+            }
+            _ => None,
+        };
+        if let Some((f, recv)) = fast_target {
+            match self.vm_tramp_try_method_owned(func_reg, f, recv, func_reg + 1, argc, st)? {
+                TrampEnter::Fallback(()) => {}
+                other => return Ok(other),
+            }
+        }
+        let site_pc = *st.pc - 1;
+        let func_val = st.regs[func_reg as usize].clone();
+        if let ValueKind::BoundMethod { function, receiver } = func_val.kind() {
+            if Self::has_variadic_param(function) {
+                let f = Rc::clone(function);
+                let recv = Value::py_instance(Rc::clone(receiver));
+                match self.vm_tramp_try_variadic(
+                    func_reg,
+                    &f,
+                    Some(recv),
+                    func_reg + 1,
+                    argc,
+                    st,
+                )? {
+                    TrampEnter::Fallback(()) => {}
+                    other => return Ok(other),
+                }
+            }
+            if Self::is_varargs_positional_callee(function) {
+                let f = Rc::clone(function);
+                let recv = Value::py_instance(Rc::clone(receiver));
+                match self.call_varargs_positional_from_regs(
+                    st.regs,
+                    *st.num_locals,
+                    func_reg,
+                    argc,
+                    &f,
+                    Some(&recv),
+                    code,
+                    site_pc,
+                ) {
+                    Ok(v) => {
+                        st.regs[func_reg as usize] = v;
+                        return Ok(TrampEnter::Fallback(()));
+                    }
+                    Err(e) => return Ok(TrampEnter::VmErr(e)),
+                }
+            }
+        }
+        match self.call_positional_cached(
+            st.regs,
+            *st.num_locals,
+            func_reg,
+            argc,
+            func_val,
+            code,
+            site_pc,
+            PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
+        ) {
+            Ok(v) => {
+                st.regs[func_reg as usize] = v;
+                Ok(TrampEnter::Fallback(()))
+            }
+            Err(e) => Ok(TrampEnter::VmErr(e)),
+        }
     }
 
     /// Fast positional variadic lane inside [`Self::vm_tramp_try_variadic`]
@@ -800,11 +964,7 @@ impl Interpreter {
         if !st.exc_handlers.is_empty() {
             return Ok(TrampEnter::Fallback(()));
         }
-        let Some(callee_code) = f
-            .precompiled_code
-            .as_deref()
-            .and_then(|any| any.downcast_ref::<crate::bytecode::FnCode>())
-        else {
+        let Some(callee_code) = vm_precompiled_fn_code(f) else {
             return Ok(TrampEnter::Fallback(()));
         };
         let next_slot = nfixed + usize::from(has_varargs) + usize::from(has_varkw);
@@ -827,7 +987,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let args_slice: &[Value] = if argc == 0 {
@@ -1016,7 +1180,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let instance_slot = base + num_regs;
@@ -1245,7 +1413,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         debug_assert_eq!(self.tramp_arena.len(), base);
@@ -1380,7 +1552,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         debug_assert_eq!(self.tramp_arena.len(), base);
@@ -1491,7 +1667,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         debug_assert_eq!(self.tramp_arena.len(), base);
@@ -1657,7 +1837,11 @@ impl Interpreter {
         let callee_num_iters = callee_code.num_iters;
         let callee_is_class_method = callee_code.is_class_method;
         let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
         let instance_slot = base + num_regs;
@@ -1758,10 +1942,52 @@ impl Interpreter {
         }
     }
 
-    /// Execute `Insn::CallKw` (#2382 / #3591): enter a plain Python function
-    /// (or a bound method of one) on the trampoline through the site's
-    /// keyword plan, else run the call natively through `exec_call_kw` and
-    /// report `Fallback` with the result already written to `R[func]`.
+    /// Execute a registered `NativeNewKwFastFn` directly on the caller's
+    /// register window + constant `kwnames` tuple slice (#4167), with zero
+    /// `ExpandedCallArg`, zero `String` clones, and zero `PyDict` allocation.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn vm_try_native_new_kw_fast(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &super::calls::PlainClassPlan,
+        code: &crate::bytecode::FnCode,
+        args_base: u32,
+        total: u8,
+        kwnames_idx: u16,
+        st: &mut UnwindState,
+    ) -> Result<Option<Value>> {
+        let Some(kw_fast) = plan.native_new_kw_fast() else {
+            return Ok(None);
+        };
+        if !plan.is_current(class) {
+            return Ok(None);
+        }
+        let Some(kwnames) = code
+            .consts
+            .get(kwnames_idx as usize)
+            .and_then(Value::as_tuple)
+        else {
+            return Ok(None);
+        };
+        let start = args_base as usize;
+        let end = start + usize::from(total);
+        let args = &(**st.regs)[start..end];
+        if args.iter().any(Value::is_unset) {
+            for offset in 0..u32::from(total) {
+                let reg = args_base + offset;
+                if st.regs[reg as usize].is_unset() {
+                    vm_read(st.regs, reg, *st.num_locals)?;
+                }
+            }
+        }
+        kw_fast(self, class, args, kwnames)
+    }
+
+    /// Execute `Insn::CallKw` (#2382 / #3591 / #4167): enter a plain Python
+    /// function (or bound method) on the trampoline through the site's keyword
+    /// plan, or invoke a planned `NativeNewKwFastFn` (`timedelta(days=...)`)
+    /// directly on the register window, else run natively through `exec_call_kw`.
     #[inline(always)]
     fn vm_exec_call_kw(
         &mut self,
@@ -1791,18 +2017,39 @@ impl Interpreter {
                     TrampEnter::Fallback(()) => {}
                     other => return Ok(other),
                 }
-            } else if let ValueKind::PyClass(class) = callee.kind() {
-                match self.vm_tramp_try_plain_class_init_kw(
-                    code,
-                    pc - 1,
-                    func,
-                    &callee,
-                    class,
-                    npos_args,
-                    st,
-                )? {
-                    TrampEnter::Fallback(()) => {}
-                    other => return Ok(other),
+            } else if let ValueKind::PyClass(class) = callee.kind()
+                && let Some(plan) = Self::probe_keyword_class_plan(code, pc - 1, &callee)
+            {
+                if plan.native_new_kw_fast().is_some() {
+                    match self.vm_try_native_new_kw_fast(
+                        class,
+                        &plan,
+                        code,
+                        func + 1,
+                        total,
+                        kwnames_idx,
+                        st,
+                    ) {
+                        Ok(Some(v)) => {
+                            st.regs[func as usize] = v;
+                            return Ok(TrampEnter::Fallback(()));
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Ok(TrampEnter::VmErr(e)),
+                    }
+                } else {
+                    match self.vm_tramp_try_plain_class_init_kw(
+                        code,
+                        pc - 1,
+                        func,
+                        &callee,
+                        class,
+                        npos_args,
+                        st,
+                    )? {
+                        TrampEnter::Fallback(()) => {}
+                        other => return Ok(other),
+                    }
                 }
             }
         }
@@ -1824,11 +2071,11 @@ impl Interpreter {
         }
     }
 
-    /// Execute `Insn::CallMethodKw` (#2392 / #3591): resolve the method through
-    /// the site's inline method cache once, enter it on the trampoline through
-    /// the site's keyword plan, else run the call natively through
-    /// `exec_call_method_kw` (handing it the resolution) and report `Fallback`
-    /// with the result already written to `R[dst]`.
+    /// Execute `Insn::CallMethodKw` (#2392 / #3591 / #4167): resolve the method
+    /// through the site's inline method cache once, enter it on the trampoline
+    /// through the site's keyword plan (or invoke a module-cached
+    /// `NativeNewKwFastFn` such as `datetime.timedelta(days=...)` directly on
+    /// the register window), else run natively through `exec_call_method_kw`.
     #[inline(always)]
     fn vm_exec_call_method_kw(
         &mut self,
@@ -1857,6 +2104,31 @@ impl Interpreter {
             )? {
                 TrampEnter::Fallback(()) => {}
                 other => return Ok(other),
+            }
+        } else if resolved.is_none()
+            && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+            && let Some((class, plan)) = self.probe_module_native_new_kw_plan(
+                code,
+                site_pc,
+                desc.name_idx,
+                &st.regs[desc.obj as usize],
+            )
+        {
+            match self.vm_try_native_new_kw_fast(
+                &class,
+                &plan,
+                code,
+                desc.args_base,
+                desc.total,
+                desc.kwnames_idx,
+                st,
+            ) {
+                Ok(Some(v)) => {
+                    st.regs[desc.dst as usize] = v;
+                    return Ok(TrampEnter::Fallback(()));
+                }
+                Ok(None) => {}
+                Err(e) => return Ok(TrampEnter::VmErr(e)),
             }
         }
         match self.exec_call_method_kw(
@@ -1962,13 +2234,14 @@ impl Interpreter {
         if self.tramp_stack.len() > st.tramp_base {
             // First, while nothing of the frame is live across the out-of-line
             // call: the loop-free path keeps just this test. A constructor
-            // frame (#3567), binary-operator dunder frame (#3572) or `ForIter`
-            // `__next__` frame (#3682) never carries `NO_PARKED_ITER_SLOTS`,
-            // so it also leaves here, for its own return.
+            // frame (#3567) or binary-operator dunder frame (#3572) never
+            // carries `NO_PARKED_ITER_SLOTS`, so it leaves here for its own
+            // return; `TRAMP_DST_FOR_ITER_NEXT` returns inline below (#4167).
             if let Some(top) = self.tramp_stack.last()
                 && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
             {
-                if top.dst & TRAMP_DST_SPECIAL_RETURN != 0 {
+                let parked_handle = top.parked_iter_slots;
+                if top.dst & TRAMP_DST_NONPLAIN_RETURN != 0 {
                     if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
                         self.vm_tramp_constructor_return(value, st);
                     } else {
@@ -1976,11 +2249,7 @@ impl Interpreter {
                     }
                     return None;
                 }
-                Self::vm_tramp_unpark_iter_slots(
-                    top.parked_iter_slots,
-                    st.iters,
-                    st.iter_next_cache,
-                );
+                self.vm_tramp_unpark_iter_slots(parked_handle, st.iters, st.iter_next_cache);
             }
             let saved = self.tramp_stack.pop().unwrap();
             let detached_view = self.detach_vm_frame_view();
@@ -1999,12 +2268,15 @@ impl Interpreter {
             if let Some(saved_env) = saved.saved_env {
                 self.env = saved_env;
             }
+            // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
+            // on the current OS thread at `run_bytecode_inner_impl` entry.
+            unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
             drop(detached_view);
             self.finish_pop_vm_frame_view();
             if let Some(key) = memo_key {
                 self.finish_memoized_call(*key, &value);
             }
-            st.regs[saved.dst as usize] = value;
+            st.regs[(saved.dst & !TRAMP_DST_FOR_ITER_NEXT) as usize] = value;
             return None;
         }
         Some(value)
@@ -2016,8 +2288,8 @@ impl Interpreter {
     #[inline(always)]
     fn vm_tramp_pop_special_frame(&mut self, st: &mut UnwindState) -> u32 {
         let saved = self.tramp_stack.pop().unwrap();
-        if saved.parked_iter_slots != SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
-            Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
+        if saved.parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
+            self.vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
         }
         debug_assert!(saved.memo_key.is_none());
         let detached_view = self.detach_vm_frame_view();
@@ -2031,6 +2303,9 @@ impl Interpreter {
         if let Some(saved_env) = saved.saved_env {
             self.env = saved_env;
         }
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
         drop(detached_view);
         self.finish_pop_vm_frame_view();
         saved.dst
@@ -2117,8 +2392,8 @@ impl Interpreter {
     #[inline(never)]
     fn vm_tramp_constructor_return(&mut self, value: Value, st: &mut UnwindState) {
         let saved = self.tramp_stack.pop().unwrap();
-        if saved.parked_iter_slots != SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
-            Self::vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
+        if saved.parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
+            self.vm_tramp_unpark_iter_slots(saved.parked_iter_slots, st.iters, st.iter_next_cache);
         }
         debug_assert!(saved.memo_key.is_none());
         let instance_slot = *st.tramp_active_base + st.regs.len();
@@ -2135,6 +2410,9 @@ impl Interpreter {
         if let Some(saved_env) = saved.saved_env {
             self.env = saved_env;
         }
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
         drop(detached_view);
         self.finish_pop_vm_frame_view();
         if !value.is_none() {
@@ -2161,6 +2439,7 @@ impl Interpreter {
             return;
         }
         gd.gframe.done = true;
+        gd.gframe.fast_resumable.set(0);
         gd.gframe.last_return_value = Some(value);
         if gd
             .gframe
@@ -2195,6 +2474,7 @@ impl Interpreter {
         }
         let boxed: Box<dyn std::any::Any> = gd.gframe;
         *gd.state_rc.borrow_mut() = boxed;
+        unsafe { gd._depth_guard.leave_with(st.call_depth_cell) };
     }
 
     /// A generator driven by a `next(g)` / `next(g, default)` / `g.send(v)`
@@ -2213,6 +2493,7 @@ impl Interpreter {
         st: &mut UnwindState,
     ) {
         gd.gframe.done = true;
+        gd.gframe.fast_resumable.set(0);
         gd.gframe.last_return_value = Some(value.clone());
         let has_frame_cache = gd
             .gframe
@@ -2250,6 +2531,7 @@ impl Interpreter {
         }
         let boxed: Box<dyn std::any::Any> = gd.gframe;
         *gd.state_rc.borrow_mut() = boxed;
+        unsafe { gd._depth_guard.leave_with(st.call_depth_cell) };
         if !gd.call_default.is_unset() {
             st.regs[gd.dst as usize] = gd.call_default;
             return;
@@ -2393,11 +2675,43 @@ impl Interpreter {
         }
     }
 
+    /// Cold helper for [`Self::vm_gen_drive_yield`] when `fast_resumable == 0`
+    /// (first yield from `pc == 0`, materialized `gi_frame`, or `YieldFrom`):
+    /// updates `fast_resumable` and syncs any materialized `frame_cache` out of
+    /// line so `run_bytecode_inner_impl`'s `Insn::Yield` arm stays compact.
+    #[cold]
+    #[inline(never)]
+    fn vm_gen_drive_yield_sync_cold(&mut self, len: usize, resume_pc: usize) {
+        let has_fc = {
+            // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
+            let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
+            let has_fc = top
+                .gframe
+                .cold
+                .get_mut()
+                .as_ref()
+                .is_some_and(|c| c.frame_cache.is_some());
+            if !has_fc
+                && resume_pc != 0
+                && !matches!(
+                    top.gframe.code.insns.get(resume_pc),
+                    Some(crate::bytecode::Insn::YieldFrom { .. })
+                )
+            {
+                top.gframe.fast_resumable.set(1);
+            }
+            has_fc
+        };
+        if has_fc {
+            self.sync_top_generator_frame_cache_if_present();
+        }
+    }
+
     /// Driven generator suspended (`Yield` / `YieldFrom`, #2253 / #2338 / #4133):
     /// read fields directly from the top `GenDriveFrame` slot (no full-struct
-    /// pop copy), check `gframe.cold.get_mut()` directly (no `RefCell::borrow`),
-    /// swap `iters` in place only when `num_iters != 0`, and deliver `yielded`
-    /// to the consumer's destination register.
+    /// pop copy), skip `cold` entirely when `fast_resumable` is still 1, swap
+    /// `iters` in place only when `num_iters != 0`, and deliver `yielded` to
+    /// the consumer's destination register.
     #[inline(always)]
     fn vm_gen_drive_yield(
         &mut self,
@@ -2412,30 +2726,46 @@ impl Interpreter {
             .len()
             .checked_sub(1)
             .expect("vm_gen_drive_yield on an empty gen_drive_stack");
-        // Persist resume metadata and check for a materialized frame cache
-        // directly through `gframe.cold.get_mut()` before popping the view
-        // (0 `vm_frame_views` index, 0 `RefCell::borrow` on the common path).
-        let has_frame_cache = {
+        // Persist resume metadata and update `fast_resumable` (#4167). When
+        // `fast_resumable` is still 1 (no `gi_frame`/`sys._getframe()`
+        // materialized `frame_cache` during this step), skip touching `cold`.
+        let need_cold_sync = {
             // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
             let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
             top.gframe.pc = resume_pc;
             top.gframe.yield_dst = yield_dst;
             top.gframe.suspended_pc = suspended_pc;
-            top.gframe
-                .cold
-                .get_mut()
-                .as_ref()
-                .is_some_and(|c| c.frame_cache.is_some())
+            if top.gframe.fast_resumable.get() != 0 {
+                debug_assert!(
+                    !top.gframe
+                        .cold
+                        .get_mut()
+                        .as_ref()
+                        .is_some_and(|c| c.frame_cache.is_some()),
+                    "fast_resumable must be cleared whenever frame_cache is materialized"
+                );
+                if resume_pc == 0
+                    || matches!(
+                        top.gframe.code.insns.get(resume_pc),
+                        Some(crate::bytecode::Insn::YieldFrom { .. })
+                    )
+                {
+                    top.gframe.fast_resumable.set(0);
+                }
+                false
+            } else {
+                true
+            }
         };
-        if has_frame_cache {
-            self.sync_top_generator_frame_cache_if_present();
+        if need_cold_sync {
+            self.vm_gen_drive_yield_sync_cold(len, resume_pc);
         }
         self.vm_gen_drive_pop_frame_view();
         // SAFETY: the slot at `len` is the initialized top frame. `set_len`
         // transfers ownership to the field reads below; every non-Copy field
         // (`_depth_guard`, `state_rc`, `gframe`, `call_default`, `saved_env`)
         // is read and consumed/dropped exactly once.
-        let (state_rc, gframe, dst_reg, call_default, saved_env, _depth_guard) = unsafe {
+        let (state_rc, gframe, dst_reg, call_default, saved_env, depth_guard) = unsafe {
             use std::ptr::{addr_of, read};
             self.gen_drive_stack.set_len(len);
             let top = self.gen_drive_stack.as_ptr().add(len);
@@ -2476,6 +2806,7 @@ impl Interpreter {
         }
         let boxed: Box<dyn std::any::Any> = gframe;
         *state_rc.borrow_mut() = boxed;
+        unsafe { depth_guard.leave_with(st.call_depth_cell) };
         drop(call_default);
         st.regs[dst_reg] = yielded;
     }

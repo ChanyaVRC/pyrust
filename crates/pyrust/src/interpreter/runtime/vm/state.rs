@@ -157,9 +157,38 @@ pub(crate) struct GeneratorFrame {
     /// never queued again (a generator that ignores `GeneratorExit` is freed
     /// silently the second time it becomes unreachable, issue #3739).
     pub(crate) finalized: bool,
+    /// Precomputed 1-byte fast-resume flag (#4167). Sits in existing trailing
+    /// padding (0 bytes added to `GeneratorFrame`).
+    ///
+    /// Non-zero (`1`) guarantees ALL of:
+    /// `!is_coroutine && !done && !code.has_exc_handlers && !has_exc_state &&
+    ///  !at_yield_from && !has_frame_cache && pc != 0`.
+    /// Stored in a `Cell<u8>` so `with_frame_cache_mut(&self, ...)` clears it
+    /// immediately upon `gi_frame` / `sys._getframe()` materialization.
+    pub(crate) fast_resumable: std::cell::Cell<u8>,
 }
 
 impl GeneratorFrame {
+    /// Recompute [`Self::fast_resumable`] after a state transition (yield,
+    /// return, throw, or cold exc-state update).
+    #[inline]
+    pub(crate) fn refresh_fast_resumable(&mut self) {
+        let ok = !self.is_coroutine
+            && !self.done
+            && !self.code.has_exc_handlers
+            && self.pc != 0
+            && !self.has_exc_state_mut()
+            && !self
+                .cold
+                .get_mut()
+                .as_ref()
+                .is_some_and(|c| c.frame_cache.is_some())
+            && !matches!(
+                self.code.insns.get(self.pc),
+                Some(crate::bytecode::Insn::YieldFrom { .. })
+            );
+        self.fast_resumable.set(u8::from(ok));
+    }
     /// Whether this activation could run Python code when finalized, so its
     /// creation must keep the VM polling the finalizer queue (issue #3739).
     /// Plain and async generators whose body has a `try` / `with` region
@@ -243,8 +272,10 @@ impl GeneratorFrame {
             is_coroutine: self.is_coroutine,
             finalizer_counted: false,
             finalized: true,
+            fast_resumable: std::cell::Cell::new(0),
         };
         self.done = true;
+        self.fast_resumable.set(0);
         let kind = if self.is_coroutine {
             pyrust_core::GeneratorKind::AsyncGenerator
         } else {
@@ -334,7 +365,11 @@ impl GeneratorFrame {
     ) -> R {
         let mut cold = self.cold.borrow_mut();
         let state = cold.get_or_insert_with(|| Box::new(GenColdState::default()));
-        update(&mut state.frame_cache)
+        let res = update(&mut state.frame_cache);
+        if state.frame_cache.is_some() {
+            self.fast_resumable.set(0);
+        }
+        res
     }
 
     /// Take all persisted exception state needed to resume this generator,
@@ -394,6 +429,7 @@ impl GeneratorFrame {
             cold.handled_exc_slice = handled_exc_slice;
             cold.active_exception = active_exception;
             cold.exc_saved_active_slice = exc_saved_active_slice;
+            self.fast_resumable.set(0);
         }
     }
 
@@ -546,15 +582,12 @@ pub(crate) struct TrampFrame {
     /// Cache key owned by this callee evaluation. Boxed so plain `Insn::Call`
     /// frames pay 8 B (null niche) instead of a 48 B inline `MemoKey` (#2924).
     memo_key: Option<Box<MemoKey>>,
-    /// Index of the caller's loop-iterator slots on [`PARKED_ITER_SLOTS`] while
-    /// a callee that contains `for` loops runs on fresh slots of its own
-    /// (#3377), or [`NO_PARKED_ITER_SLOTS`] for a loop-free callee.  A
-    /// loop-free callee never touches an iterator slot, so it leaves the
-    /// dispatch loop's slots where they are and pays only this constant store
-    /// and one compare.  Kept to a 4-byte handle (it shares the padding after
-    /// `dst` / `saved_num_locals`) because the slots themselves are ~100 B:
-    /// stored inline they more than doubled the bytes every trampolined call
-    /// pushes and pops, which measurably slowed loop-free calls.
+    /// Index of the caller's loop-iterator slots on
+    /// `Interpreter::parked_iter_slots` while a callee that contains `for`
+    /// loops runs on fresh slots of its own (#3377, moved off TLS in #4167),
+    /// or [`NO_PARKED_ITER_SLOTS`] for a loop-free callee. Bit 30
+    /// ([`PARKED_ITER_HAS_CACHE`]) records whether a non-empty
+    /// `iter_next_cache` was also parked on [`PARKED_TRAMP_ITER_CACHES`].
     parked_iter_slots: u32,
 }
 
@@ -591,6 +624,14 @@ const NO_PARKED_ITER_SLOTS: u32 = u32::MAX;
 /// every such frame to the out-of-line path and plain returns pay nothing for
 /// them.  Real handles stay below it.
 const SPECIAL_RETURN_NO_PARKED_ITER_SLOTS: u32 = u32::MAX - 1;
+
+/// Flag bit inside [`TrampFrame::parked_iter_slots`] indicating that the
+/// caller's `iter_next_cache` was non-empty and parked on
+/// [`PARKED_TRAMP_ITER_CACHES`] (#4167). Clear on the common `range`/`list`/
+/// `tuple` loop path so parking/unparking touches only 40 B `ItersBuf` on
+/// `Interpreter::parked_iter_slots`.
+const PARKED_ITER_HAS_CACHE: u32 = 1 << 30;
+const PARKED_ITER_HANDLE_MASK: u32 = (1 << 30) - 1;
 
 /// Out-of-range `pc` a returning constructor frame (#3567) leaves when its
 /// `__init__` returned a value: the dispatch loop's out-of-range branch then
@@ -632,25 +673,16 @@ const TRAMP_DST_FOR_ITER_NEXT: u32 = 1 << 29;
 const TRAMP_DST_SPECIAL_RETURN: u32 =
     TRAMP_DST_CONSTRUCTOR | TRAMP_DST_BINARY_DUNDER | TRAMP_DST_FOR_ITER_NEXT;
 
-/// The dispatch loop's frame-local `iters` / `iter_next_cache` pair, moved out
-/// wholesale (the buffers are never copied element-wise) while a trampolined
-/// callee owns the live slots (#3377).
-struct ParkedIterSlots {
-    iters: ItersBuf,
-    next_cache: IterCacheBuf,
-}
+/// [`TrampFrame::dst`] flags that require an out-of-line return handler
+/// (`TRAMP_DST_FOR_ITER_NEXT` returns inline in `vm_tramp_return`, #4167).
+const TRAMP_DST_NONPLAIN_RETURN: u32 = TRAMP_DST_CONSTRUCTOR | TRAMP_DST_BINARY_DUNDER;
 
 thread_local! {
-    /// Callers' loop-iterator slots parked by trampolined calls into
-    /// loop-bearing callees (#3377), innermost last.
-    ///
-    /// Thread-local like the call depth behind `CallDepthGuard`, and for the
-    /// same reason: trampolined frames nest strictly on one OS thread — across
-    /// nested VM entries and across interpreters alike — and can never be
-    /// suspended (a generator cannot yield while a call frame sits above it),
-    /// so one LIFO stack serves every dispatch loop on the thread.  Its buffer
-    /// is allocated once and reused, so parking never allocates per call.
-    static PARKED_ITER_SLOTS: std::cell::RefCell<Vec<ParkedIterSlots>> =
+    /// Cold side stack of callers' non-empty `iter_next_cache` buffers parked
+    /// by loop-bearing trampolined callees (#4167), keyed by their
+    /// `Interpreter::parked_iter_slots` index. Untouched when
+    /// `iter_next_cache.is_empty()` (the common case).
+    static PARKED_TRAMP_ITER_CACHES: std::cell::RefCell<Vec<(u32, IterCacheBuf)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -834,6 +866,10 @@ struct UnwindState<'a> {
     gen_base: usize,
     exc_ctx_frame_base: usize,
     exc_saved_active_frame_base: usize,
+    /// Cached pointer to this OS thread's `CALL_DEPTH` cell (zero TLS lookup
+    /// and zero cold-heap pointer chase per trampolined call or generator
+    /// yield, #4167).
+    call_depth_cell: *const std::cell::Cell<usize>,
 }
 
 /// Result of [`Interpreter::vm_unwind_error`].

@@ -53,6 +53,7 @@ impl Interpreter {
         let gen_base: usize = self.gen_drive_stack.len();
         let mut tramp_active_base: usize = usize::MAX;
         let mut type_call_cache: *const () = std::ptr::null();
+        let call_depth_cell: *const std::cell::Cell<usize> = call_depth_cell();
 
         'vm: loop {
             // Re-derive the active frame's `code` from `code_ptr` (updated on a
@@ -75,6 +76,7 @@ impl Interpreter {
                         gen_base,
                         exc_ctx_frame_base,
                         exc_saved_active_frame_base,
+                        call_depth_cell,
                     }
                 };
             }
@@ -581,6 +583,7 @@ impl Interpreter {
                             desc.op,
                             desc.b,
                             desc.proto,
+                            call_depth_cell,
                         )
                     {
                         pc = jump_pc!(*skip);
@@ -603,6 +606,7 @@ impl Interpreter {
                         Builtin(&'static str),
                         PyClass(usize),
                         BuiltinObject(*const std::cell::RefCell<Box<dyn std::any::Any>>),
+                        BoundMethod,
                         Other,
                     }
                     let fast_callee = match regs[*func_reg as usize].kind() {
@@ -618,6 +622,7 @@ impl Interpreter {
                         {
                             CallFastCallee::BuiltinObject(Rc::as_ptr(state))
                         }
+                        ValueKind::BoundMethod { .. } => CallFastCallee::BoundMethod,
                         _ => CallFastCallee::Other,
                     };
                     match fast_callee {
@@ -759,6 +764,15 @@ impl Interpreter {
                                 continue 'vm;
                             }
                         }
+                        CallFastCallee::BoundMethod => {
+                            tramp_finish!(self.vm_exec_bound_method_call(
+                                code,
+                                *func_reg,
+                                *argc,
+                                &mut unwind_state!(),
+                            ));
+                            continue 'vm;
+                        }
                         CallFastCallee::Other => {}
                     }
                     let probe = {
@@ -797,23 +811,6 @@ impl Interpreter {
                             cache_probe,
                         } => (function, cache_probe),
                     };
-                    if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
-                        && vm_tramp_arity_may_fit(
-                            function.trampoline_arity.get(),
-                            (*argc as usize) + 1,
-                        )
-                    {
-                        let f = Rc::clone(function);
-                        let recv = Value::py_instance(Rc::clone(receiver));
-                        tramp_finish!(self.vm_tramp_try_method(
-                            *func_reg,
-                            &f,
-                            recv,
-                            *func_reg + 1,
-                            *argc,
-                            &mut unwind_state!(),
-                        ));
-                    }
                     // `Cls(*args)` with a planned Python `__init__` (#3567).
                     // An allocation-only `C()` keeps its native fast path
                     // without an out-of-line call.
@@ -828,42 +825,6 @@ impl Interpreter {
                             plan,
                             &mut unwind_state!(),
                         ));
-                    }
-                    // Bound `*args` / `**kwargs` method (#3637) on the
-                    // trampoline, else a bound `*args`-only one (#3422) —
-                    // notably the `__exit__` a `with` statement fetched,
-                    // called with `(None, None, None)` or the in-flight
-                    // exception triple.
-                    if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
-                        && Self::has_variadic_param(function)
-                    {
-                        let f = Rc::clone(function);
-                        let recv = Value::py_instance(Rc::clone(receiver));
-                        tramp_finish!(self.vm_tramp_try_variadic(
-                            *func_reg,
-                            &f,
-                            Some(recv),
-                            *func_reg + 1,
-                            *argc,
-                            &mut unwind_state!(),
-                        ));
-                    }
-                    if let ValueKind::BoundMethod { function, receiver } = func_val.kind()
-                        && Self::is_varargs_positional_callee(function)
-                    {
-                        let f = Rc::clone(function);
-                        let recv = Value::py_instance(Rc::clone(receiver));
-                        regs[*func_reg as usize] = vm_try!(self.call_varargs_positional_from_regs(
-                            &regs,
-                            num_locals,
-                            *func_reg,
-                            *argc,
-                            &f,
-                            Some(&recv),
-                            code,
-                            pc - 1,
-                        ));
-                        continue 'vm;
                     }
                     regs[*func_reg as usize] = vm_try!(self.call_positional_cached(
                         &mut regs,
@@ -899,11 +860,16 @@ impl Interpreter {
                     {
                         // (A resolved instance method rules out the
                         // class-object `Base.f(o, x)` branch below.)
+                        // Reuse the existing `PyInstance` `Value` in
+                        // `regs[*obj]` (in-place `OpaqueSlot` strong-count bump,
+                        // zero `POOL_OPAQUE` alloc/free) and move `f` into
+                        // `vm_tramp_try_method_owned` (#4167).
+                        drop(recv_rc);
                         if vm_tramp_arity_may_fit(f.trampoline_arity.get(), (*nargs as usize) + 1) {
-                            let recv = Value::py_instance(recv_rc);
-                            tramp_finish!(self.vm_tramp_try_method(
+                            let recv = regs[*obj as usize].clone();
+                            tramp_finish!(self.vm_tramp_try_method_owned(
                                 *dst,
-                                &f,
+                                f,
                                 recv,
                                 *args_base,
                                 *nargs,
@@ -914,7 +880,7 @@ impl Interpreter {
                             tramp_finish!(self.vm_tramp_try_variadic(
                                 *dst,
                                 &f,
-                                Some(Value::py_instance(recv_rc)),
+                                Some(regs[*obj as usize].clone()),
                                 *args_base,
                                 *nargs,
                                 &mut unwind_state!(),
@@ -929,9 +895,9 @@ impl Interpreter {
                         // `Base.f(o, x)` (#3568): a plain function call whose
                         // first argument plays `self`; bind it like a bound
                         // method with the explicit first argument.
-                        tramp_finish!(self.vm_tramp_try_method(
+                        tramp_finish!(self.vm_tramp_try_method_owned(
                             *dst,
-                            &f,
+                            f,
                             first,
                             *args_base + 1,
                             *nargs - 1,
@@ -1007,9 +973,9 @@ impl Interpreter {
                                             Ok(value) => value,
                                             Err(err) => return Ok(TrampEnter::VmErr(err)),
                                         };
-                                        match interp.vm_tramp_try_method(
+                                        match interp.vm_tramp_try_method_owned(
                                             dst,
-                                            &f,
+                                            f,
                                             first,
                                             args_base + 1,
                                             nargs - 1,
@@ -1022,7 +988,7 @@ impl Interpreter {
                                             TrampEnter::VmErr(err) => {
                                                 return Ok(TrampEnter::VmErr(err));
                                             }
-                                            TrampEnter::Fallback(()) => {}
+                                            TrampEnter::Fallback(_) => {}
                                         }
                                     } else if args_base == dst + 1
                                         && vm_tramp_arity_may_fit(
@@ -1158,28 +1124,32 @@ impl Interpreter {
                             (desc.nargs as usize) + 1,
                         ) {
                             let receiver = regs[desc.recv as usize].clone();
-                            tramp_finish!(self.vm_tramp_try_method(
+                            tramp_finish!(self.vm_tramp_try_method_owned(
                                 desc.dst,
-                                &function,
+                                function,
                                 receiver,
                                 desc.args_base,
                                 desc.nargs,
                                 &mut unwind_state!(),
                             ));
                         }
-                        let r = self.call_resolved_super_method(
-                            &regs,
-                            num_locals,
-                            &function,
-                            desc.func,
-                            desc.recv,
-                            desc.args_base,
-                            desc.nargs,
-                            code,
-                            pc - 1,
-                        );
-                        regs[desc.dst as usize] = vm_try!(r);
-                        continue 'vm;
+                        if let Some(function) =
+                            Self::resolved_super_method(&regs, desc.func, desc.recv)
+                        {
+                            let r = self.call_resolved_super_method(
+                                &regs,
+                                num_locals,
+                                &function,
+                                desc.func,
+                                desc.recv,
+                                desc.args_base,
+                                desc.nargs,
+                                code,
+                                pc - 1,
+                            );
+                            regs[desc.dst as usize] = vm_try!(r);
+                            continue 'vm;
+                        }
                     }
                     let r = self.exec_call_method(
                         &mut regs,
@@ -1222,15 +1192,14 @@ impl Interpreter {
                     regs[*method as usize] = Value::none();
                 }
                 Insn::CallSpecialForWith { func, method, argc } => {
-                    let resolved = Self::resolved_special_method(&regs, *method);
-                    if let Some(function) = &resolved
+                    if let Some(function) = Self::resolved_special_method(&regs, *method)
                         && vm_tramp_arity_may_fit(
                             function.trampoline_arity.get(),
                             (*argc as usize) + 1,
                         )
                     {
                         let receiver = regs[*func as usize].clone();
-                        tramp_finish!(self.vm_tramp_try_method(
+                        tramp_finish!(self.vm_tramp_try_method_owned(
                             *func,
                             function,
                             receiver,
@@ -1239,10 +1208,11 @@ impl Interpreter {
                             &mut unwind_state!(),
                         ));
                     }
+                    let fallback_resolved = Self::resolved_special_method(&regs, *method);
                     tramp_finish!(self.vm_exec_call_special_generic(
                         code,
                         *func,
-                        resolved,
+                        fallback_resolved,
                         *argc,
                         &mut unwind_state!(),
                     ));
@@ -1304,55 +1274,38 @@ impl Interpreter {
                         iter_next_cache[slot_idx] = None;
                     }
                 }
-                Insn::ForIter(dst, slot, offset) => {
-                    let mut plain_next: Option<Rc<pyrust_core::UserFunction>> = None;
-                    match iters[*slot as usize].as_mut() {
-                        Some(state) => {
-                            match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
-                                LoopFastOutcome::Advanced => {}
-                                LoopFastOutcome::Exhausted => pc = jump_pc!(*offset),
-                                LoopFastOutcome::Error(error) => vm_try!(Err(error)),
-                                LoopFastOutcome::PlainGenerator => {
-                                    let exit_pc = jump_pc!(*offset);
-                                    let mut st = unwind_state!();
-                                    vm_try!(
-                                        self.exec_for_iter_plain_gen(*dst, *slot, exit_pc, &mut st)
-                                    );
-                                    continue 'vm;
-                                }
-                                LoopFastOutcome::MapFast => {
-                                    match vm_try!(self.exec_for_iter_map_fast(state)) {
-                                        Some(v) => regs[*dst as usize] = v,
-                                        None => pc = jump_pc!(*offset),
-                                    }
-                                }
-                                LoopFastOutcome::UserDefined => {
-                                    let slot_idx = *slot as usize;
-                                    if iter_next_cache.len() <= slot_idx {
-                                        iter_next_cache.resize(slot_idx + 1, None);
-                                    }
-                                    let cached = &mut iter_next_cache[slot_idx];
-                                    match vm_try!(self.exec_for_iter_user(state, cached)) {
-                                        ForIterUserOutcome::Item(v) => regs[*dst as usize] = v,
-                                        ForIterUserOutcome::Exhausted => pc = jump_pc!(*offset),
-                                        ForIterUserOutcome::PlainNext(func) => {
-                                            plain_next = Some(func);
-                                        }
-                                    }
+                Insn::ForIter(dst, slot, offset) => match iters[*slot as usize].as_mut() {
+                    Some(state) => {
+                        match advance_loop_fast_state(state, code, &mut regs, &mut pc, *dst) {
+                            LoopFastOutcome::Advanced => {}
+                            LoopFastOutcome::Exhausted => pc = jump_pc!(*offset),
+                            LoopFastOutcome::Error(error) => vm_try!(Err(error)),
+                            LoopFastOutcome::PlainGenerator => {
+                                let exit_pc = jump_pc!(*offset);
+                                let mut st = unwind_state!();
+                                vm_try!(
+                                    self.exec_for_iter_plain_gen(*dst, *slot, exit_pc, &mut st)
+                                );
+                                continue 'vm;
+                            }
+                            LoopFastOutcome::MapFast => {
+                                match vm_try!(self.exec_for_iter_map_fast(state)) {
+                                    Some(v) => regs[*dst as usize] = v,
+                                    None => pc = jump_pc!(*offset),
                                 }
                             }
+                            LoopFastOutcome::UserDefined => {
+                                let exit_pc = jump_pc!(*offset);
+                                let mut st = unwind_state!();
+                                vm_try!(
+                                    self.exec_for_iter_user_step(*dst, *slot, exit_pc, &mut st,)
+                                );
+                                continue 'vm;
+                            }
                         }
-                        None => pc = jump_pc!(*offset),
                     }
-                    if let Some(function) = plain_next {
-                        let exit_pc = jump_pc!(*offset);
-                        let mut st = unwind_state!();
-                        vm_try!(
-                            self.exec_for_iter_plain_next(*dst, *slot, exit_pc, function, &mut st)
-                        );
-                        continue 'vm;
-                    }
-                }
+                    None => pc = jump_pc!(*offset),
+                },
                 Insn::ForIterBack(dst, slot, offset) => {
                     // Rotated back-edge (#3680): re-enter the loop as if the
                     // header `ForIter` at `body - 1` had run, so errors and

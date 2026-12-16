@@ -1088,6 +1088,10 @@ pub(crate) struct InterpreterColdState {
     /// Active `sys.settrace` callback context for `frame.f_lineno = n` jump
     /// validation and redirection (#3960).  `None` outside a trace callback.
     pub(crate) active_trace_context: Option<ActiveTraceContext>,
+    /// Callers' loop-iterator slots parked by trampolined calls into
+    /// loop-bearing callees (#3377, moved off TLS onto interpreter cold state
+    /// in #4167 so `size_of::<Interpreter>()` stays `<= 256 B`), innermost last.
+    pub(crate) parked_iter_slots: Vec<ItersBuf>,
 }
 
 /// Which `sys.settrace` event invoked the currently running trace callback.
@@ -1294,6 +1298,7 @@ impl InterpreterColdState {
             gil_state,
             is_gil_root,
             active_trace_context: None,
+            parked_iter_slots: Vec::new(),
         }
     }
 }

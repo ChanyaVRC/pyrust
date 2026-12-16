@@ -292,6 +292,10 @@ pub(super) fn register(classes: Classes) {
         "datetime.timedelta.__new__",
         super::methods::delta_new_fast,
     );
+    crate::interpreter::install_native_new_kw_fast(
+        "datetime.timedelta.__new__",
+        super::methods::delta_new_kw_fast,
+    );
     GENERATIONS.with(|g| g.borrow_mut().push(Rc::new(classes)));
 }
 

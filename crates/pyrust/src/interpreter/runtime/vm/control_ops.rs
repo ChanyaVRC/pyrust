@@ -69,9 +69,6 @@ fn vm_cell_unbound_err(code: &crate::bytecode::FnCode, cell_idx: u16) -> PyError
 enum ForIterUserOutcome {
     Item(Value),
     Exhausted,
-    /// Step the loop by switching the dispatch loop into a trampolined
-    /// Python-class `__next__` frame (#3682).
-    PlainNext(Rc<pyrust_core::UserFunction>),
 }
 
 /// A `for` loop's `__next__` raised `StopIteration`: the loop ends and the
@@ -180,34 +177,67 @@ impl Interpreter {
         }
     }
 
-    /// Cold fallback for `Insn::ForIter` when the slot holds a user-defined
-    /// iterator.
+    /// Combined out-of-line step for `Insn::ForIter` on an
+    /// [`IterState::UserDefined`] iterator (#3682, streamlined in #4167).
     ///
-    /// A Python-class iterator whose `__next__` is a plain Python function is
-    /// handed back as [`ForIterUserOutcome::PlainNext`] to run on the call
-    /// trampoline (#3682); everything else (and every step while tracing or
-    /// profiling) takes the generic dispatch here, as before.
+    /// Resolves a plain Python `__next__` and moves `Rc<UserFunction>` straight
+    /// into [`Self::vm_tramp_try_method_owned`] in a single out-of-line call
+    /// (cutting one `#[inline(never)]` hop and one `Rc` clone/drop pair per
+    /// element). Loop-free `__next__` frames leave `parked_iter_slots` as
+    /// `NO_PARKED_ITER_SLOTS` so normal returns take the inline return path in
+    /// `vm_tramp_return` without bouncing through `vm_tramp_dunder_return`.
     #[inline(never)]
-    fn exec_for_iter_user(
+    fn exec_for_iter_user_step(
         &mut self,
-        state: &mut IterState,
-        cached_next: &mut Option<Box<crate::interpreter::iteration::IterNextCacheEntry>>,
-    ) -> Result<ForIterUserOutcome> {
-        let IterState::UserDefined(iterator) = state else {
+        dst: crate::bytecode::Reg,
+        slot: u8,
+        exit_pc: usize,
+        st: &mut UnwindState,
+    ) -> Result<()> {
+        let slot = slot as usize;
+        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
             unreachable!("only user iterators bypass the fast-state step");
         };
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
-            return match self.try_call_next(iterator)? {
-                Some(value) => Ok(ForIterUserOutcome::Item(value)),
-                None => Ok(ForIterUserOutcome::Exhausted),
-            };
+            let iter_val = iterator.clone();
+            match self.try_call_next(&iter_val)? {
+                Some(value) => st.regs[dst as usize] = value,
+                None => *st.pc = exit_pc,
+            }
+            return Ok(());
         }
-        if let Some(function) =
-            crate::interpreter::iteration::loop_iterator_plain_next(iterator, cached_next)
-        {
-            return Ok(ForIterUserOutcome::PlainNext(function));
+        if st.iter_next_cache.len() <= slot {
+            st.iter_next_cache.resize(slot + 1, None);
         }
-        self.exec_for_iter_generic(iterator, cached_next)
+        if let Some(function) = crate::interpreter::iteration::loop_iterator_plain_next(
+            iterator,
+            &mut st.iter_next_cache[slot],
+        ) {
+            debug_assert_eq!(dst & TRAMP_DST_SPECIAL_RETURN, 0);
+            let recv = iterator.clone();
+            match self.vm_tramp_try_method_owned(
+                dst | TRAMP_DST_FOR_ITER_NEXT,
+                function,
+                recv,
+                0,
+                0,
+                st,
+            )? {
+                TrampEnter::Entered => return Ok(()),
+                TrampEnter::Fallback(()) => {}
+                // The recursion limit, raised at the `ForIter` as the native
+                // `__next__` call would have raised it.
+                TrampEnter::UnwindErr(error) | TrampEnter::VmErr(error) => return Err(error),
+            }
+        }
+        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
+            unreachable!("the trampoline declined without touching the slot");
+        };
+        match self.exec_for_iter_generic(iterator, &mut st.iter_next_cache[slot])? {
+            ForIterUserOutcome::Item(value) => st.regs[dst as usize] = value,
+            ForIterUserOutcome::Exhausted => *st.pc = exit_pc,
+        }
+        Ok(())
     }
 
     /// Advance a `for` loop's user-defined iterator through the generic
@@ -242,67 +272,6 @@ impl Interpreter {
         }
     }
 
-    /// Step the `for` loop whose `ForIter` (just before `*st.pc`, loop exit
-    /// at `exit_pc`) iterates over a Python-class instance in loop slot
-    /// `slot` whose `__next__` is the plain Python `function` (#3682).
-    ///
-    /// Runs `function(iterator)` on the call trampoline as a frame flagged
-    /// [`TRAMP_DST_FOR_ITER_NEXT`]: its return stores the item into `dst` and
-    /// continues into the loop body, and a `StopIteration` unwinding out of
-    /// it jumps to the loop exit (see [`Self::vm_unwind_error`]). A nested
-    /// native VM entry per step cost several times the loop body. When the
-    /// trampoline declines (a dynamic handler stack, a full arena, an
-    /// ineligible signature) the step runs through the generic dispatch, and
-    /// its item or exhaustion is applied here, so the caller only ever
-    /// continues the dispatch loop.
-    #[inline(never)]
-    fn exec_for_iter_plain_next(
-        &mut self,
-        dst: crate::bytecode::Reg,
-        slot: u8,
-        exit_pc: usize,
-        function: Rc<pyrust_core::UserFunction>,
-        st: &mut UnwindState,
-    ) -> Result<()> {
-        let slot = slot as usize;
-        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
-            unreachable!("only user iterators bypass the fast-state step");
-        };
-        debug_assert_eq!(dst & TRAMP_DST_SPECIAL_RETURN, 0);
-        let recv = iterator.clone();
-        match self.vm_tramp_try_method(dst | TRAMP_DST_FOR_ITER_NEXT, &function, recv, 0, 0, st)? {
-            TrampEnter::Entered => {
-                // Route a loop-free `__next__`'s return off the plain path
-                // too, so the flag is stripped from `dst`.
-                if let Some(frame) = self.tramp_stack.last_mut()
-                    && frame.parked_iter_slots == NO_PARKED_ITER_SLOTS
-                {
-                    frame.parked_iter_slots = SPECIAL_RETURN_NO_PARKED_ITER_SLOTS;
-                }
-                return Ok(());
-            }
-            TrampEnter::Fallback(()) => {}
-            // The recursion limit, raised at the `ForIter` as the native
-            // `__next__` call would have raised it.
-            TrampEnter::UnwindErr(error) | TrampEnter::VmErr(error) => return Err(error),
-        }
-        drop(function);
-        let Some(IterState::UserDefined(iterator)) = st.iters[slot].as_ref() else {
-            unreachable!("the trampoline declined without touching the slot");
-        };
-        if st.iter_next_cache.len() <= slot {
-            st.iter_next_cache.resize(slot + 1, None);
-        }
-        match self.exec_for_iter_generic(iterator, &mut st.iter_next_cache[slot])? {
-            ForIterUserOutcome::Item(value) => st.regs[dst as usize] = value,
-            ForIterUserOutcome::Exhausted => *st.pc = exit_pc,
-            ForIterUserOutcome::PlainNext(_) => {
-                unreachable!("exec_for_iter_generic never returns PlainNext")
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn exec_call_inline_binop(
@@ -315,8 +284,11 @@ impl Interpreter {
         op: crate::ast::BinaryOp,
         b: crate::bytecode::Reg,
         proto: u16,
+        call_depth_cell: *const std::cell::Cell<usize>,
     ) -> bool {
-        if call_depth() < max_call_depth(self)
+        // SAFETY: `call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        if unsafe { &*call_depth_cell }.get() < max_call_depth(self)
             && let Some(result) = try_inline_leaf_binop(
                 &regs[callee as usize],
                 &regs[a as usize],
