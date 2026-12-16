@@ -393,13 +393,12 @@ pub(super) fn delta_new_fast(
 }
 
 /// Register-window keyword fast path for exact numeric `timedelta(...)`
-/// (#4159), staged for Wave 3 (`NativeNewKwFastFn`).
+/// (#4159, wired in #4167 via `NativeNewKwFastFn`).
 ///
 /// Accepts the register-window slice `args` (`[pos..., kw_vals...]`) and the
 /// constant keyword-name tuple slice `kwnames`. Returns `Ok(None)` on any
 /// unknown/duplicate keyword, non-`timedelta` receiver, or non-`int`/non-`bool`
 /// argument so canonical `delta_new` owns every diagnostic.
-#[allow(dead_code)]
 pub(crate) fn delta_new_kw_fast(
     _interp: &mut Interpreter,
     class: &ClassRc,

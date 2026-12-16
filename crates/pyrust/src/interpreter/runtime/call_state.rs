@@ -94,6 +94,14 @@ pub(super) fn call_depth() -> usize {
     CALL_DEPTH.with(Cell::get)
 }
 
+/// Return a raw pointer to this OS thread's `CALL_DEPTH` cell so the VM
+/// dispatch loop can cache it across trampolined calls and generator yields
+/// without a TLS lookup per frame (#4167).
+#[inline(always)]
+pub(super) fn call_depth_cell() -> *const Cell<usize> {
+    CALL_DEPTH.with(|depth| depth as *const Cell<usize>)
+}
+
 pub(crate) fn get_call_depth() -> usize {
     call_depth()
 }
@@ -109,19 +117,37 @@ impl CallDepthGuard {
         Self
     }
 
-    /// Check the recursion limit and increment the active depth in a single TLS
-    /// lookup (#2924).
-    #[inline]
-    pub(super) fn try_enter(limit: usize) -> Option<Self> {
-        CALL_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= limit {
-                None
-            } else {
-                depth.set(current + 1);
-                Some(Self)
-            }
-        })
+    /// Check the recursion limit and increment the active depth using a cached
+    /// pointer to the current thread's `CALL_DEPTH` cell (zero TLS lookup,
+    /// #4167).
+    ///
+    /// # Safety
+    /// `cell` must have been obtained from [`call_depth_cell`] on the current
+    /// OS thread and that thread must still be alive.
+    #[inline(always)]
+    pub(super) unsafe fn try_enter_with(cell: *const Cell<usize>, limit: usize) -> Option<Self> {
+        let depth = unsafe { &*cell };
+        let current = depth.get();
+        if current >= limit {
+            None
+        } else {
+            depth.set(current + 1);
+            Some(Self)
+        }
+    }
+
+    /// Release this guard using a cached pointer to the current thread's
+    /// `CALL_DEPTH` cell (zero TLS lookup, #4167), while keeping [`Drop`] as
+    /// the panic-safety net if the guard is dropped without calling this.
+    ///
+    /// # Safety
+    /// `cell` must have been obtained from [`call_depth_cell`] on the current
+    /// OS thread and that thread must still be alive.
+    #[inline(always)]
+    pub(super) unsafe fn leave_with(self, cell: *const Cell<usize>) {
+        let depth = unsafe { &*cell };
+        depth.set(depth.get() - 1);
+        std::mem::forget(self);
     }
 }
 

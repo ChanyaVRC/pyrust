@@ -68,6 +68,7 @@ impl Interpreter {
             is_coroutine,
             finalizer_counted,
             finalized: false,
+            fast_resumable: std::cell::Cell::new(0),
         };
         // The frame keeps `fn_name` as its *compile-time* identity behind
         // tracebacks and `co_name`, while `display_names` is shared with the

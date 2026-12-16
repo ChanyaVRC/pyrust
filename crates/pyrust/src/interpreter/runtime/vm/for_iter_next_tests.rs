@@ -7,7 +7,7 @@
 #[cfg(test)]
 mod for_iter_next_tests {
     use super::{
-        PARKED_ITER_SLOTS, TRAMP_DST_BINARY_DUNDER, TRAMP_DST_CONSTRUCTOR, TRAMP_DST_FOR_ITER_NEXT,
+        TRAMP_DST_BINARY_DUNDER, TRAMP_DST_CONSTRUCTOR, TRAMP_DST_FOR_ITER_NEXT,
         TRAMP_DST_SPECIAL_RETURN, Value,
     };
     use crate::interpreter::Interpreter;
@@ -24,7 +24,7 @@ mod for_iter_next_tests {
         assert!(interpreter.tramp_stack.is_empty());
         assert!(interpreter.tramp_arena.is_empty());
         assert!(interpreter.gen_drive_stack.is_empty());
-        assert!(PARKED_ITER_SLOTS.with_borrow(|stack| stack.is_empty()));
+        assert!(interpreter.cold.parked_iter_slots.is_empty());
     }
 
     #[test]

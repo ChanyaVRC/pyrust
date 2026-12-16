@@ -115,6 +115,7 @@ impl Interpreter {
             && let Some(exc) = inject_exc
         {
             frame.done = true;
+            frame.fast_resumable.set(0);
             if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
                 // CPython still enters the frame to raise the exception there:
                 // `PY_THROW`, `RAISE` and `PY_UNWIND` report it (issue #3859).
@@ -178,6 +179,7 @@ impl Interpreter {
                     // Advance past the YieldFrom instruction so the VM resumes
                     // at the instruction after it.
                     frame.pc += 1;
+                    frame.fast_resumable.set(0);
                     // Fall through to the normal resume path with no injection
                     // and None sent value (the result is already in result_reg).
                     // We drop inject_exc by reconstructing as None below.
@@ -191,6 +193,7 @@ impl Interpreter {
                     // Use the normal pending_inject path: advance past YieldFrom
                     // and inject the exception as if it was raised there.
                     frame.pc += 1;
+                    frame.fast_resumable.set(0);
                     return self.resume_generator_with_exc(frame, Some(e), Value::none());
                 }
             }
@@ -524,6 +527,7 @@ impl Interpreter {
                 );
                 frame.yield_dst = saved.yield_dst;
                 frame.suspended_pc = saved.suspended_pc;
+                frame.refresh_fast_resumable();
                 Ok(GenRunExit::Yielded(value))
             }
             Ok(FrameOutcome::Returned(ret_val)) => {
@@ -532,6 +536,7 @@ impl Interpreter {
                 // StopIteration.value (PEP 380 §3 step 4).
                 frame.last_return_value = Some(ret_val.clone());
                 frame.done = true;
+                frame.fast_resumable.set(0);
                 if frame.has_frame_cache() {
                     self.link_finished_generator_frame_back(frame);
                 }
@@ -543,6 +548,7 @@ impl Interpreter {
             Err(e) => {
                 // Propagating exception or other error.
                 frame.done = true;
+                frame.fast_resumable.set(0);
                 if self.vm_hooks_flags & VM_HOOK_FINALIZER_ARMED != 0 {
                     frame.release_locals();
                 }
@@ -714,9 +720,11 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || !st.exc_handlers.is_empty() {
             return Ok(GenDriveEnter::Fallback(state_rc));
         }
-        // Single `try_borrow_mut()` checkout: classify eligibility, claim a
-        // recursion-depth slot, replace with ZST `GenDriving`, and downcast
-        // once without a second borrow.
+        // Single `try_borrow_mut()` checkout: check precomputed 1-byte
+        // `fast_resumable` flag (skipping 6 eligibility checks on hot
+        // suspended resumes), claim a recursion-depth slot via cached
+        // `call_depth_cell`, replace with ZST `GenDriving`, and convert
+        // `Box<dyn Any>` directly without a second `TypeId` downcast (#4167).
         let (depth_guard, mut gframe) = {
             let Ok(mut b) = state_rc.try_borrow_mut() else {
                 return Ok(GenDriveEnter::Fallback(state_rc));
@@ -725,37 +733,51 @@ impl Interpreter {
                 drop(b);
                 return Ok(GenDriveEnter::Fallback(state_rc));
             };
-            if frame.is_coroutine {
-                drop(b);
-                return Ok(GenDriveEnter::Fallback(state_rc));
-            }
-            if frame.done {
-                return Ok(GenDriveEnter::Exhausted);
-            }
-            if frame.code.has_exc_handlers
-                || (frame.pc == 0 && sent.as_ref().is_some_and(|v| !v.is_none()))
-                || frame.has_exc_state_mut()
-                || matches!(
+            if frame.fast_resumable.get() == 0 {
+                if frame.is_coroutine {
+                    drop(b);
+                    return Ok(GenDriveEnter::Fallback(state_rc));
+                }
+                if frame.done {
+                    return Ok(GenDriveEnter::Exhausted);
+                }
+                if frame.code.has_exc_handlers
+                    || (frame.pc == 0 && sent.as_ref().is_some_and(|v| !v.is_none()))
+                    || frame.has_exc_state_mut()
+                    || matches!(
+                        frame.code.insns.get(frame.pc),
+                        Some(crate::bytecode::Insn::YieldFrom { .. })
+                    )
+                {
+                    drop(b);
+                    return Ok(GenDriveEnter::Fallback(state_rc));
+                }
+            } else {
+                debug_assert!(!frame.is_coroutine);
+                debug_assert!(!frame.done);
+                debug_assert!(!frame.code.has_exc_handlers);
+                debug_assert!(frame.pc != 0);
+                debug_assert!(!frame.has_exc_state_mut());
+                debug_assert!(!frame.has_frame_cache());
+                debug_assert!(!matches!(
                     frame.code.insns.get(frame.pc),
                     Some(crate::bytecode::Insn::YieldFrom { .. })
-                )
-            {
-                drop(b);
-                return Ok(GenDriveEnter::Fallback(state_rc));
+                ));
             }
-            let Some(depth_guard) = CallDepthGuard::try_enter(max_call_depth(self)) else {
+            // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
+            // on the current OS thread at `run_bytecode_inner_impl` entry.
+            let Some(depth_guard) = (unsafe {
+                CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self))
+            }) else {
                 drop(b);
                 return Err(self.recursion_limit_error()?);
             };
             let taken = std::mem::replace(&mut *b, Box::new(GenDriving) as Box<dyn std::any::Any>);
             drop(b);
-            let gframe = match taken.downcast::<GeneratorFrame>() {
-                Ok(g) => g,
-                Err(orig) => {
-                    *state_rc.borrow_mut() = orig;
-                    unreachable!("vm_try_enter_gen_drive on a non-GeneratorFrame")
-                }
-            };
+            // SAFETY: `b.downcast_mut::<GeneratorFrame>()` above just proved
+            // that `taken` is a `Box<GeneratorFrame>`, eliminating a second
+            // `<dyn Any>::type_id()` vtable call (#4167).
+            let gframe = unsafe { Box::from_raw(Box::into_raw(taken) as *mut GeneratorFrame) };
             (depth_guard, gframe)
         };
         // Deliver the sent value (`None` for `for`/`next()`, caller's argument
@@ -1008,7 +1030,7 @@ impl Interpreter {
                 // gen-drive boundary below may resume in it). A loop-free
                 // constructor frame (#3567) parked nothing.
                 if saved.parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
-                    Self::vm_tramp_unpark_iter_slots(
+                    self.vm_tramp_unpark_iter_slots(
                         saved.parked_iter_slots,
                         st.iters,
                         st.iter_next_cache,
@@ -1029,7 +1051,7 @@ impl Interpreter {
                 let call_pc = saved.saved_pc.wrapping_sub(1);
                 // Release the callee's recursion-depth slot before that handler
                 // materializes the exception, as a native return would have.
-                drop(saved._depth_guard);
+                unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
                 self.finish_pop_vm_frame_view();
                 // PEP 709 (#2993): list/set/dict comprehensions are inlined
                 // into the enclosing frame — do not emit a
@@ -1127,6 +1149,7 @@ impl Interpreter {
             let mut gd = self.gen_drive_stack.pop().unwrap();
             // The error escaped the generator body: finalize it.
             gd.gframe.done = true;
+            gd.gframe.fast_resumable.set(0);
             let tb_lineno = if line == 0 { None } else { Some(line) };
             let (tb_locals, tb_frame) = self.capture_unwinding_traceback_frame(tb_lineno);
             if self.vm_frame_views.pop().is_some() {
@@ -1175,6 +1198,7 @@ impl Interpreter {
             *st.tramp_active_base = gd.saved_base;
             let boxed: Box<dyn std::any::Any> = gd.gframe;
             *gd.state_rc.borrow_mut() = boxed;
+            unsafe { gd._depth_guard.leave_with(st.call_depth_cell) };
             // PEP 479: a `StopIteration` escaping a generator body becomes
             // `RuntimeError` in the *consumer's* env.
             err = self.pep479_wrap_stop_iteration(err);

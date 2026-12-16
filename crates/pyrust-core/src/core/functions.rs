@@ -869,6 +869,20 @@ impl UserFunction {
         self.precompiled_code.clone()
     }
 
+    /// Thin data pointer for `precompiled_code` without invoking
+    /// `<dyn Any>::type_id()` (#4167).
+    ///
+    /// Returns `None` when `precompiled_code` is absent. Callers that cast the
+    /// returned pointer back to `&crate::bytecode::FnCode` rely on the
+    /// workspace invariant that every `Some` value stored in
+    /// `UserFunction::precompiled_code` is an `Rc<crate::bytecode::FnCode>`.
+    #[inline(always)]
+    pub fn precompiled_code_data_ptr(&self) -> Option<*const ()> {
+        self.precompiled_code
+            .as_deref()
+            .map(|any| any as *const dyn Any as *const ())
+    }
+
     /// Set `iterable_coroutine` and mirror to any rebound target.
     pub fn set_iterable_coroutine(&self, flag: bool) {
         self.iterable_coroutine.set(flag);

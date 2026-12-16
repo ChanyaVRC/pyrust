@@ -187,9 +187,17 @@ pub(crate) struct PlainClassPlan {
     /// Some class in the MRO defines `__del__`, so each construction is
     /// offered to the finalizer bookkeeping (#3341 / #3353).
     has_finalizer: bool,
+    /// 1-based slot index into [`NATIVE_NEW_KW_FAST_SLOTS`] for a registered
+    /// keyword [`NativeNewKwFastFn`] (`0` = none, #4167). Sits inside the
+    /// existing 7-byte padding after `has_finalizer` so `PlainClassPlan` stays
+    /// within a single 64-byte cache line and `PlainClassShape::NativeNew`
+    /// keeps its exact layout.
+    native_new_kw_idx: u8,
     /// What a construction allocates and which constructor body (if any) runs.
     shape: PlainClassShape,
 }
+
+const _: () = assert!(std::mem::size_of::<PlainClassPlan>() <= 64);
 
 /// The allocation and constructor body a [`PlainClassPlan`] performs.
 ///
@@ -336,6 +344,18 @@ impl PlainClassShape {
 pub(crate) type NativeNewFastFn =
     fn(&mut Interpreter, &Rc<RefCell<PyClass>>, &[Value]) -> Result<Option<Value>>;
 
+/// Register-window keyword fast path for a native `__new__` constructor
+/// (`datetime.timedelta(days=..., seconds=...)`, #4167).
+///
+/// Invoked straight from `vm_exec_call_kw` / `vm_exec_call_method_kw` on the
+/// caller's register window (`args = [pos..., kw_vals...]`) and the constant
+/// keyword-name tuple slice `kwnames` when `VM_HOOK_FRAME_EVENTS == 0`.
+/// Returns `Ok(Some(val))` on direct construction, `Ok(None)` to fall back to
+/// the generic path with zero observable side effects, or `Err(err)` for
+/// canonical construction errors.
+pub(crate) type NativeNewKwFastFn =
+    fn(&mut Interpreter, &Rc<RefCell<PyClass>>, &[Value], &[Value]) -> Result<Option<Value>>;
+
 /// Register-window fast path for a native `__init__` constructor
 /// (`io.BytesIO`, `io.StringIO`, `collections.deque`, #4153).
 ///
@@ -349,6 +369,18 @@ pub(crate) type NativeInitFastFn =
 /// Process-wide table of register-window fast paths for native `__new__`
 /// constructors. Read only while a construction plan is (re)resolved.
 static NATIVE_NEW_FAST_FNS: std::sync::RwLock<Vec<(&'static str, NativeNewFastFn)>> =
+    std::sync::RwLock::new(Vec::new());
+
+const MAX_NATIVE_NEW_KW_FAST_SLOTS: usize = 16;
+
+/// Lock-free function-pointer slots for [`NativeNewKwFastFn`] indexed by
+/// `PlainClassPlan::native_new_kw_idx - 1` (#4167).
+static NATIVE_NEW_KW_FAST_SLOTS: [std::sync::atomic::AtomicUsize; MAX_NATIVE_NEW_KW_FAST_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_NATIVE_NEW_KW_FAST_SLOTS];
+
+/// Name-to-1-based-slot table for [`NativeNewKwFastFn`]. Read only while a
+/// construction plan is (re)resolved.
+static NATIVE_NEW_KW_FAST_FNS: std::sync::RwLock<Vec<(&'static str, u8)>> =
     std::sync::RwLock::new(Vec::new());
 
 /// Process-wide table of register-window fast paths for native `__init__`
@@ -365,6 +397,23 @@ pub(crate) fn install_native_new_fast(registry_name: &'static str, fast: NativeN
     if !table.iter().any(|(name, _)| *name == registry_name) {
         table.push((registry_name, fast));
     }
+}
+
+/// Install a register-window keyword fast path for the native `__new__`
+/// registered as `registry_name` (idempotent: the first install wins, #4167).
+pub(crate) fn install_native_new_kw_fast(registry_name: &'static str, fast: NativeNewKwFastFn) {
+    let Ok(mut table) = NATIVE_NEW_KW_FAST_FNS.write() else {
+        return;
+    };
+    if table.iter().any(|(name, _)| *name == registry_name) {
+        return;
+    }
+    let slot = table.len();
+    if slot >= MAX_NATIVE_NEW_KW_FAST_SLOTS {
+        return;
+    }
+    NATIVE_NEW_KW_FAST_SLOTS[slot].store(fast as usize, std::sync::atomic::Ordering::Release);
+    table.push((registry_name, (slot + 1) as u8));
 }
 
 /// Install a register-window fast path for the native `__init__` registered as
@@ -385,6 +434,19 @@ fn lookup_native_new_fast(registry_name: &str) -> Option<NativeNewFastFn> {
         .iter()
         .find(|(name, _)| *name == registry_name)
         .map(|(_, fast)| *fast)
+}
+
+fn lookup_native_new_kw_fast_idx(registry_name: &str) -> u8 {
+    NATIVE_NEW_KW_FAST_FNS
+        .read()
+        .ok()
+        .and_then(|table| {
+            table
+                .iter()
+                .find(|(name, _)| *name == registry_name)
+                .map(|(_, idx)| *idx)
+        })
+        .unwrap_or(0)
 }
 
 fn lookup_native_init_fast(registry_name: &str) -> Option<NativeInitFastFn> {
@@ -630,6 +692,7 @@ fn native_new_dispatch(
 ) -> Option<(
     crate::builtin_registry::BuiltinDispatchFn,
     Option<NativeNewFastFn>,
+    u8,
 )> {
     let ValueKind::BuiltinFunction(name) = value.kind() else {
         return None;
@@ -638,7 +701,11 @@ fn native_new_dispatch(
         return None;
     }
     let dispatch = crate::builtin_registry::lookup_registration(name)?.dispatch;
-    Some((dispatch, lookup_native_new_fast(name)))
+    Some((
+        dispatch,
+        lookup_native_new_fast(name),
+        lookup_native_new_kw_fast_idx(name),
+    ))
 }
 
 impl PlainClassPlan {
@@ -706,6 +773,24 @@ impl PlainClassPlan {
     #[cfg(test)]
     pub(crate) fn is_native_new(&self) -> bool {
         matches!(self.shape, PlainClassShape::NativeNew { .. })
+    }
+
+    /// The registered register-window keyword fast path for this plan's
+    /// `NativeNew`, if any (lock-free slot load, #4167).
+    #[inline(always)]
+    pub(crate) fn native_new_kw_fast(&self) -> Option<NativeNewKwFastFn> {
+        let idx = self.native_new_kw_idx;
+        if idx == 0 {
+            return None;
+        }
+        let addr =
+            NATIVE_NEW_KW_FAST_SLOTS[(idx - 1) as usize].load(std::sync::atomic::Ordering::Acquire);
+        if addr == 0 {
+            return None;
+        }
+        // SAFETY: Every non-zero entry in `NATIVE_NEW_KW_FAST_SLOTS` was stored
+        // by `install_native_new_kw_fast` from a valid `NativeNewKwFastFn`.
+        Some(unsafe { std::mem::transmute::<usize, NativeNewKwFastFn>(addr) })
     }
 
     /// The plan constructs a planned exception layout (`BaseLayoutException`
@@ -793,7 +878,10 @@ impl PlainClassPlan {
     /// of a new plan allocation.  Returns `false` when the facts changed.
     #[inline]
     pub(crate) fn refresh_from(&self, fresh: &PlainClassPlan) -> bool {
-        if self.has_finalizer != fresh.has_finalizer || !self.shape.same_facts(&fresh.shape) {
+        if self.has_finalizer != fresh.has_finalizer
+            || self.native_new_kw_idx != fresh.native_new_kw_idx
+            || !self.shape.same_facts(&fresh.shape)
+        {
             return false;
         }
         self.stamp.set(fresh.stamp.get());
@@ -815,6 +903,91 @@ fn is_immutable_builtin_collection(value: &Value) -> bool {
 }
 
 impl Interpreter {
+    /// Probe (and populate on first empty miss) a `CallMethodKw` site's
+    /// `attr_cache` for a module-owned `PlainClassPlan` carrying a registered
+    /// [`NativeNewKwFastFn`] (#4167).
+    ///
+    /// Kept in `calls` (outside the `vm` opcode loop) so `vm` never references
+    /// `CallBuiltinCacheEntry` directly (`ownership_tests`).
+    #[inline(always)]
+    pub(crate) fn probe_module_native_new_kw_plan(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        name_idx: u16,
+        obj_val: &Value,
+    ) -> Option<(Rc<RefCell<PyClass>>, Rc<PlainClassPlan>)> {
+        use crate::bytecode::{AttrCacheEntry, ModuleCallTarget, is_attr_cache_site};
+        use crate::interpreter::CallBuiltinCacheEntry;
+
+        let pyrust_core::Opaque::PyModule(module) = obj_val.as_some().and_then(Value::as_opaque)?
+        else {
+            return None;
+        };
+        let is_empty = {
+            let cache = code.attr_cache.borrow();
+            match cache.get(site_pc) {
+                Some(AttrCacheEntry::ModuleAttr(entry)) => {
+                    let borrowed = module.borrow();
+                    let mod_state = borrowed.mutation_state_ref();
+                    if entry.provider.same_provider(mod_state)
+                        && entry.provider.matches_cache_version(entry.version)
+                        && let ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(plan)) =
+                            &entry.target
+                        && plan.native_new_kw_fast().is_some()
+                        && let Some(callee) = entry.callee.upgrade()
+                        && let ValueKind::PyClass(class) = callee.kind()
+                    {
+                        return Some((Rc::clone(class), Rc::clone(plan)));
+                    }
+                    return None;
+                }
+                None | Some(AttrCacheEntry::Empty) => true,
+                _ => false,
+            }
+        };
+        if !is_empty {
+            return None;
+        }
+        // Cold first-call fill for `module.Class(k=v)` (e.g. `datetime.timedelta(days=3)`):
+        // mirror `update_module_call_method_cache`'s exact eligibility guards.
+        let method = code.names.get(name_idx as usize)?;
+        if method.starts_with("__") && method.ends_with("__") {
+            return None;
+        }
+        let (provider, version, callee) = {
+            let borrowed = module.borrow();
+            if borrowed.has_deferred_init() || borrowed.live_namespace().is_some() {
+                return None;
+            }
+            let version = borrowed.mutation_state_ref().cache_version()?;
+            let callee = borrowed
+                .get_attr_value(method)
+                .filter(|value| !value.is_unset())?;
+            (borrowed.mutation_state(), version, callee)
+        };
+        let ValueKind::PyClass(class) = callee.kind() else {
+            return None;
+        };
+        let plan = self.resolve_plain_class_plan(class)?;
+        plan.native_new_kw_fast()?;
+        let plan = Rc::new(plan);
+        let entry = AttrCacheEntry::module_attr(
+            provider,
+            version,
+            &callee,
+            ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(Rc::clone(&plan))),
+        )?;
+        code.attr_cache.borrow_mut().set_or_init(
+            &code.insns,
+            site_pc,
+            is_attr_cache_site,
+            || AttrCacheEntry::Empty,
+            entry,
+        );
+        Some((Rc::clone(class), plan))
+    }
+
     /// Resolve the plain-class construction plan for `class`, or `None` when
     /// any step of `Cls(...)` deviates from default `type.__call__` allocation
     /// plus an ordinary-function `__init__` (or a registered native `__new__`
@@ -902,6 +1075,7 @@ impl Interpreter {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
             has_finalizer: false,
+            native_new_kw_idx: 0,
             shape,
         })
     }
@@ -947,7 +1121,7 @@ impl Interpreter {
         if class_chain_new_slot_wrapped(class) {
             return None;
         }
-        if let Some((dispatch, fast)) = native_new {
+        if let Some((dispatch, fast, native_new_kw_idx)) = native_new {
             // Only `object.__init__` (or no `__init__` at all) is provably a
             // no-op after a native `__new__`; any other `__init__`, and a
             // finalizer's construction bookkeeping, stay on the generic path.
@@ -964,6 +1138,7 @@ impl Interpreter {
                 class: Rc::downgrade(class),
                 stamp: std::cell::Cell::new(stamp),
                 has_finalizer: false,
+                native_new_kw_idx,
                 shape: PlainClassShape::NativeNew { dispatch, fast },
             });
         }
@@ -1040,6 +1215,7 @@ impl Interpreter {
             class: Rc::downgrade(class),
             stamp: std::cell::Cell::new(stamp),
             has_finalizer,
+            native_new_kw_idx: 0,
             shape,
         })
     }

@@ -2526,7 +2526,7 @@ dropped_count = len(dropped)
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.tramp_arena.is_empty());
         assert_eq!(
-            super::PARKED_ITER_SLOTS.with_borrow(|stack| stack.len()),
+            interp.cold.parked_iter_slots.len(),
             0,
             "a loop-bearing __init__ must hand its caller's iterator slots back"
         );
@@ -2837,11 +2837,7 @@ assert sorted(dropped) == [0, 1, 2], dropped
     /// back and leaves the shared stacks balanced.
     #[test]
     fn trampolined_for_loop_callees_swap_iterator_slots() {
-        use super::{PARKED_ITER_SLOTS, TRAMP_ARENA_CAPACITY};
-
-        // Every parked caller slot set must have been handed back by the time
-        // the outermost call has returned or unwound.
-        let parked_iter_slots = || PARKED_ITER_SLOTS.with_borrow(|stack| stack.len());
+        use super::TRAMP_ARENA_CAPACITY;
 
         let mut interp = Interpreter::default();
         assert_eq!(interp.tramp_arena.capacity(), 0);
@@ -2877,7 +2873,7 @@ first = total([1, 2, 3])
         assert_eq!(first.as_int(), Some(6));
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.tramp_arena.is_empty());
-        assert_eq!(parked_iter_slots(), 0);
+        assert_eq!(interp.cold.parked_iter_slots.len(), 0);
 
         // 2. Caller and callee both sit in iterator slot 0 (and the callee
         //    spills to a second slot), so a missing hand-off would resume the
@@ -2976,7 +2972,7 @@ assert up_calling_down(3) == [(1, [0]), (2, [-1, 0]), (3, [-2, -1, 0])]
             .expect("caller loops must resume on their own iterator slots");
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.tramp_arena.is_empty());
-        assert_eq!(parked_iter_slots(), 0);
+        assert_eq!(interp.cold.parked_iter_slots.len(), 0);
         assert!(interp.gen_drive_stack.is_empty());
 
         // 3. Generators driven from inside a trampolined loop, and an error
@@ -3050,7 +3046,7 @@ def outer_over_raising(sizes):
             .expect("generator drives inside trampolined loops must keep slots straight");
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.tramp_arena.is_empty());
-        assert_eq!(parked_iter_slots(), 0);
+        assert_eq!(interp.cold.parked_iter_slots.len(), 0);
         assert!(interp.gen_drive_stack.is_empty());
 
         // 4. An error escaping every trampolined loop frame (two of them mid
@@ -3060,7 +3056,7 @@ def outer_over_raising(sizes):
         assert!(escaped.is_err());
         assert!(interp.tramp_stack.is_empty());
         assert!(interp.tramp_arena.is_empty());
-        assert_eq!(parked_iter_slots(), 0);
+        assert_eq!(interp.cold.parked_iter_slots.len(), 0);
         assert!(interp.gen_drive_stack.is_empty());
         interp
             .exec_source(

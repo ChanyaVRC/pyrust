@@ -91,7 +91,9 @@ mod call_state {
     use super::{Cell, Interpreter};
     include!("runtime/call_state.rs");
 }
-use call_state::{CallDepthGuard, IntMaxStrDigitsExecutionGuard, call_depth, max_call_depth};
+use call_state::{
+    CallDepthGuard, IntMaxStrDigitsExecutionGuard, call_depth, call_depth_cell, max_call_depth,
+};
 pub(crate) use call_state::{
     get_call_depth, get_int_max_str_digits, get_recursion_limit, set_int_max_str_digits,
     set_recursion_limit,
@@ -137,7 +139,7 @@ use calls::{
 };
 pub(crate) use calls::{
     NativeInitPlan, PlainClassPlan, install_native_init_fast, install_native_init_planner,
-    install_native_new_fast,
+    install_native_new_fast, install_native_new_kw_fast,
 };
 
 mod call_dispatch {
@@ -474,7 +476,7 @@ mod execution {
         CallDepthGuard, CellSlice, EnvRef, ExpandedCallArg, GeneratorCell, Interpreter,
         IterCacheBuf, IterState, ItersBuf, KwCallMappingMerge, LoopIteratorAdvance, MemoKey,
         PyClass, PyError, Rc, RefCell, RegSlice, Result, Value, ValueKind, VmFrameCache,
-        VmFrameView, bump_global_struct_version, call_depth, callable_error_name,
+        VmFrameView, bump_global_struct_version, call_depth_cell, callable_error_name,
         duplicate_keyword_error, extract_stop_iteration_value, initialize_typevar_attr,
         is_generator_send_method, is_plain_generator_value, is_stop_iteration_error,
         keyword_mapping_operand_error, lookup_class_attr, make_slice_value,
