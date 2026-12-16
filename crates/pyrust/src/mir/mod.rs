@@ -35,8 +35,8 @@ pub use lower_ast::{
 pub use lower_bytecode::lower_mir_to_fncode;
 #[allow(unused_imports)]
 pub use passes::{
-    mir_algebraic_simplify, mir_const_branch_elim, mir_const_fold, mir_copy_prop, mir_cse, mir_dce,
-    mir_reassociate, mir_sccp, run_mir_passes,
+    MirPipelineCtx, mir_algebraic_simplify, mir_const_branch_elim, mir_const_fold, mir_copy_prop,
+    mir_cse, mir_dce, mir_reassociate, mir_sccp, run_mir_passes, run_mir_passes_with_ctx,
 };
 #[allow(unused_imports)]
 pub use print::format_mir_fn;
@@ -59,7 +59,8 @@ pub fn optimize_fncode_via_mir(code: FnCode) -> FnCode {
             format_mir_fn(&mir)
         )
     });
-    run_mir_passes(&mut mir);
+    let mut ctx = MirPipelineCtx::with_valid_types();
+    run_mir_passes_with_ctx(&mut mir, &mut ctx);
     #[cfg(debug_assertions)]
     verify_mir(&mir).unwrap_or_else(|err| {
         panic!(

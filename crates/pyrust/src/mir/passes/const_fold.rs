@@ -9,32 +9,69 @@
 use crate::value::Value;
 
 use super::super::ir::{
-    MirFn, MirOp, eval_mir_binop, eval_mir_unary, infer_mir_types, is_mir_pure_const,
+    BlockId, MirFn, MirOp, eval_mir_binop, eval_mir_unary, infer_mir_types, is_mir_pure_const,
 };
-use super::super::verify::DominatorTree;
+use super::{MirPipelineCtx, compute_rpo};
 
-/// Fold `MirOp::BinOp` and `MirOp::UnaryOp` whose SSA operands are defined by
-/// `MirOp::Const`.
+/// Fold `MirOp::BinOp`, `MirOp::UnaryOp`, and constant `MirOp::BuildTuple`
+/// whose SSA operands are defined by `MirOp::Const`.
+#[allow(dead_code)]
 pub fn mir_const_fold(func: &mut MirFn) {
-    let nvals = func.next_val as usize;
-    if func.blocks.is_empty() || nvals == 0 {
+    if func.blocks.is_empty() || func.next_val == 0 {
         return;
     }
-
-    let dom = DominatorTree::compute(func);
-    let mut use_count: Vec<u32> = vec![0; nvals];
-    for block in &func.blocks {
-        for inst in &block.instrs {
-            inst.for_each_use(|u| use_count[u.0 as usize] += 1);
-        }
-        block.term.for_each_use(|u| use_count[u.0 as usize] += 1);
+    if func.blocks.len() == 1 {
+        let entry = [func.entry];
+        run_const_fold_rpo(func, &entry);
+    } else {
+        let rpo = compute_rpo(func);
+        run_const_fold_rpo(func, &rpo);
     }
+    infer_mir_types(func);
+}
+
+/// Internal constant-folding pass reusing cached RPO order from
+/// [`MirPipelineCtx`]. Returns `true` if any instruction was folded.
+pub(super) fn run_const_fold_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) -> bool {
+    if func.blocks.is_empty() || func.next_val == 0 {
+        return false;
+    }
+    if func.blocks.len() == 1 {
+        let entry = [func.entry];
+        return run_const_fold_rpo(func, &entry);
+    }
+    let rpo = ctx.rpo(func);
+    run_const_fold_rpo(func, rpo)
+}
+
+fn run_const_fold_rpo(func: &mut MirFn, rpo: &[BlockId]) -> bool {
+    let nvals = func.next_val as usize;
+    let has_build_tuple = func.blocks.iter().any(|block| {
+        block
+            .instrs
+            .iter()
+            .any(|inst| matches!(inst.op, MirOp::BuildTuple(_)))
+    });
+    let use_count: Vec<u32> = if has_build_tuple {
+        let mut counts = vec![0u32; nvals];
+        for block in &func.blocks {
+            for inst in &block.instrs {
+                inst.for_each_use(|u| counts[u.0 as usize] += 1);
+            }
+            block.term.for_each_use(|u| counts[u.0 as usize] += 1);
+        }
+        counts
+    } else {
+        Vec::new()
+    };
+
     let mut known_const: Vec<Option<Value>> = vec![None; nvals];
     let mut direct_const: Vec<bool> = vec![false; nvals];
+    let mut changed = false;
 
     // Seed with existing `MirOp::Const` definitions in RPO order so chains like
     // `(1 + 2) * (3 + 4)` fold completely in a single linear pass.
-    for &bb in &dom.rpo {
+    for &bb in rpo {
         let block = &mut func.blocks[bb.0 as usize];
         for inst in &mut block.instrs {
             match &inst.op {
@@ -65,6 +102,7 @@ pub fn mir_const_fold(func: &mut MirFn) {
                         inst.op = MirOp::Const(folded.clone());
                         known_const[def.0 as usize] = Some(folded);
                         direct_const[def.0 as usize] = true;
+                        changed = true;
                     }
                 }
                 MirOp::UnaryOp { op, arg } => {
@@ -75,6 +113,7 @@ pub fn mir_const_fold(func: &mut MirFn) {
                         inst.op = MirOp::Const(folded.clone());
                         known_const[def.0 as usize] = Some(folded);
                         direct_const[def.0 as usize] = true;
+                        changed = true;
                     }
                 }
                 MirOp::BuildTuple(elems) => {
@@ -98,6 +137,7 @@ pub fn mir_const_fold(func: &mut MirFn) {
                         inst.op = MirOp::Const(tuple_val.clone());
                         known_const[def.0 as usize] = Some(tuple_val);
                         direct_const[def.0 as usize] = true;
+                        changed = true;
                     }
                 }
                 _ => {}
@@ -105,5 +145,5 @@ pub fn mir_const_fold(func: &mut MirFn) {
         }
     }
 
-    infer_mir_types(func);
+    changed
 }

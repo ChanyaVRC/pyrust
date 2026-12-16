@@ -21,6 +21,7 @@ use crate::ast::BinaryOp;
 use crate::value::{Value, ValueKind};
 
 use super::super::ir::{MirFn, MirInst, MirOp, MirType, Val, infer_mir_types};
+use super::MirPipelineCtx;
 
 #[derive(Clone, Copy)]
 struct IntBinDef {
@@ -65,11 +66,51 @@ fn split_commutative_int_const(
 }
 
 /// Reassociate constant integer chains `(x op c1) op c2 -> x op (c1 op c2)`.
+#[allow(dead_code)]
 pub fn mir_reassociate(func: &mut MirFn) {
     if func.blocks.is_empty() {
         return;
     }
-    infer_mir_types(func);
+    let mut ctx = MirPipelineCtx::new();
+    ctx.ensure_types(func);
+    if run_reassociate(func, &mut ctx) {
+        infer_mir_types(func);
+    }
+}
+
+/// Internal reassociation pass using cached `val_types` from [`MirPipelineCtx`].
+/// Returns `true` if any instruction was rewritten.
+pub(super) fn run_reassociate(func: &mut MirFn, ctx: &mut MirPipelineCtx) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+
+    // Reassociation requires at least two non-inplace `BinOp` definitions
+    // (`(x op c1) op c2`).
+    let mut binop_count = 0usize;
+    'count: for block in &func.blocks {
+        for inst in &block.instrs {
+            if inst.def.is_some()
+                && matches!(
+                    inst.op,
+                    MirOp::BinOp {
+                        is_inplace: false,
+                        ..
+                    }
+                )
+            {
+                binop_count += 1;
+                if binop_count >= 2 {
+                    break 'count;
+                }
+            }
+        }
+    }
+    if binop_count < 2 {
+        return false;
+    }
+
+    ctx.ensure_types(func);
 
     let nvals = func.next_val as usize;
     let mut bin_defs: Vec<Option<IntBinDef>> = vec![None; nvals];
@@ -94,7 +135,6 @@ pub fn mir_reassociate(func: &mut MirFn) {
         }
     }
 
-    let mut types = func.val_types.clone();
     let mut changed = false;
 
     for bi in 0..func.blocks.len() {
@@ -109,10 +149,11 @@ pub fn mir_reassociate(func: &mut MirFn) {
                 is_inplace: false,
             } = inst.op
             {
-                if let Some((inner_val, c2)) = split_commutative_int_const(op, lhs, rhs, &types)
+                if let Some((inner_val, c2)) =
+                    split_commutative_int_const(op, lhs, rhs, &func.val_types)
                     && let Some(inner) = bin_defs.get(inner_val.0 as usize).copied().flatten()
                     && let Some((x, c1)) =
-                        split_commutative_int_const(inner.op, inner.lhs, inner.rhs, &types)
+                        split_commutative_int_const(inner.op, inner.lhs, inner.rhs, &func.val_types)
                 {
                     match (inner.op, op) {
                         (BinaryOp::Add, BinaryOp::Add) => {
@@ -148,11 +189,7 @@ pub fn mir_reassociate(func: &mut MirFn) {
 
             if let Some((new_op, x, combined_c)) = rewritten {
                 let c_ty = MirType::ExactConst(Value::int(combined_c));
-                let c_val = func.fresh_val_typed(c_ty.clone());
-                if types.len() <= c_val.0 as usize {
-                    types.resize(c_val.0 as usize + 1, MirType::Unknown);
-                }
-                types[c_val.0 as usize] = c_ty;
+                let c_val = func.fresh_val_typed(c_ty);
                 new_instrs.push(MirInst {
                     def: Some(c_val),
                     op: MirOp::Const(Value::int(combined_c)),
@@ -183,7 +220,5 @@ pub fn mir_reassociate(func: &mut MirFn) {
         func.blocks[bi].instrs = new_instrs;
     }
 
-    if changed {
-        infer_mir_types(func);
-    }
+    changed
 }
