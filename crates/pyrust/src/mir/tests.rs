@@ -11,12 +11,12 @@ use super::ir::{
 use super::lower_ast::{compile_source_to_mir, lower_ast_to_mir};
 use super::lower_bytecode::lower_mir_to_fncode;
 use super::passes::{
-    mir_algebraic_simplify, mir_const_branch_elim, mir_const_fold, mir_copy_prop, mir_cse, mir_dce,
-    mir_reassociate, mir_sccp, run_mir_passes,
+    MirPipelineCtx, mir_algebraic_simplify, mir_const_branch_elim, mir_const_fold, mir_copy_prop,
+    mir_cse, mir_dce, mir_reassociate, mir_sccp, run_mir_passes, run_mir_passes_with_ctx,
 };
 use super::print::format_mir_fn;
 use super::ssa::lower_fncode_to_mir;
-use super::verify::verify_mir;
+use super::verify::{DominatorTree, verify_mir};
 
 fn lower_source_fn(src: &str, fn_name: &str) -> MirFn {
     let (stmts, linenos) = Interpreter::parse_source_to_stmts_with_linenos(src).unwrap();
@@ -1702,4 +1702,208 @@ fn call_window_never_hoists_move_before_raising_load_global_4112() {
         mv_pc > lg_pc,
         "Move from local callee must not be hoisted before raising LoadGlobal: {insns:?}"
     );
+}
+
+// ── MirPipelineCtx equivalence & analysis-count tests (#4171) ────────────────
+
+/// Reference uncached MIR pipeline matching the pre-#4171 unconditional
+/// pass + `infer_mir_types` sequence, used to verify bit-for-bit MIR
+/// equivalence of [`MirPipelineCtx`].
+fn run_mir_passes_uncached_reference(func: &mut MirFn) {
+    mir_sccp(func);
+    mir_const_fold(func);
+    mir_copy_prop(func);
+    infer_mir_types(func);
+    mir_reassociate(func);
+    mir_const_fold(func);
+    infer_mir_types(func);
+    mir_algebraic_simplify(func);
+    mir_copy_prop(func);
+    infer_mir_types(func);
+    mir_cse(func);
+    mir_copy_prop(func);
+    mir_const_branch_elim(func);
+    mir_dce(func);
+    mir_copy_prop(func);
+    mir_dce(func);
+    infer_mir_types(func);
+}
+
+#[test]
+fn mir_pipeline_ctx_matches_uncached_mir_bit_for_bit_and_cuts_analysis_runs_4171() {
+    let cases = [
+        ("trivial", "def f(x):\n    return x + 1\n", 1, 0),
+        (
+            "const_fold_and_tuple",
+            "def f():\n    a = (1 + 2) * (3 + 4)\n    return (a, 10, 20)\n",
+            5,
+            0,
+        ),
+        (
+            "reassociate_and_algebraic",
+            "def f(n):\n    x = 0\n    i = 0\n    while i < n:\n        x = ((x + 1) + 2) + 0\n        x = (x * 1) | 0\n        i += 1\n    return x\n",
+            5,
+            1,
+        ),
+        (
+            "cse_diamond",
+            "def f(c, n):\n    x = 0\n    y = 0\n    i = 0\n    while i < n:\n        a = i + 7\n        if c:\n            x = a + (i + 7)\n        else:\n            y = (i + 7) * 2\n        i += 1\n    return x + y\n",
+            5,
+            1,
+        ),
+        (
+            "sccp_constant_branch",
+            "def f(k):\n    flag = 2 + 2 == 4\n    if flag:\n        v = 10\n    else:\n        v = k * 999\n    return v + 5\n",
+            5,
+            0,
+        ),
+        (
+            "const_branch_after_algebraic",
+            "def f(n):\n    x = 0\n    i = 0\n    while i < n:\n        x = x + 1\n        i += 1\n    z = x - x\n    if z:\n        return 1\n    return 2\n",
+            5,
+            1,
+        ),
+        (
+            "for_range_loop",
+            "def f(n):\n    s = 0\n    for k in range(n):\n        s += k * 2\n    return s\n",
+            5,
+            1,
+        ),
+        (
+            "try_except_finally",
+            "def f(x):\n    out = 0\n    try:\n        out = (10 + 5) // x\n    except ZeroDivisionError:\n        out = -1\n    finally:\n        out += 1\n    return out\n",
+            5,
+            1,
+        ),
+        (
+            "closure",
+            "def f(x):\n    y = 1 + 2\n    def g(z):\n        nonlocal x\n        x = x + y + z\n        return x\n    return g(4)\n",
+            5,
+            1,
+        ),
+        (
+            "unreachable_dead_code",
+            "def f(x):\n    return x + 1\n    y = x + 2\n    return y\n",
+            5,
+            0,
+        ),
+        (
+            "float_identities",
+            "def f(n):\n    x = 1.5\n    i = 0\n    while i < n:\n        x = (x * 1.0) - 0.0\n        x = x / 1.0\n        i += 1\n    return x\n",
+            5,
+            1,
+        ),
+    ];
+
+    for (label, src, max_infer_new, max_dom) in cases {
+        let base = lower_source_fn(src, "f");
+
+        let mut reference = base.clone();
+        run_mir_passes_uncached_reference(&mut reference);
+        verify_mir(&reference)
+            .unwrap_or_else(|e| panic!("{label}: reference verifier failed: {e}"));
+        let ref_printed = format_mir_fn(&reference);
+
+        // 1. `MirPipelineCtx::new()` (conservative start: `types_valid = false`).
+        let mut cached_new = base.clone();
+        let mut ctx_new = MirPipelineCtx::new();
+        run_mir_passes_with_ctx(&mut cached_new, &mut ctx_new);
+        verify_mir(&cached_new)
+            .unwrap_or_else(|e| panic!("{label}: cached_new verifier failed: {e}"));
+        assert_eq!(
+            format_mir_fn(&cached_new),
+            ref_printed,
+            "{label}: MIR text diverged under MirPipelineCtx::new()"
+        );
+        assert_eq!(
+            cached_new.val_types, reference.val_types,
+            "{label}: val_types diverged under MirPipelineCtx::new()"
+        );
+        assert!(
+            ctx_new.infer_types_runs <= max_infer_new,
+            "{label}: expected <= {max_infer_new} infer_mir_types runs (new), got {}",
+            ctx_new.infer_types_runs
+        );
+        assert!(
+            ctx_new.dom_compute_runs <= max_dom,
+            "{label}: expected <= {max_dom} DominatorTree::compute runs (new), got {}",
+            ctx_new.dom_compute_runs
+        );
+
+        // 2. `MirPipelineCtx::with_valid_types()` (matching `optimize_fncode_via_mir`
+        //    right after `lower_fncode_to_mir`).
+        let mut cached_valid = base;
+        let mut ctx_valid = MirPipelineCtx::with_valid_types();
+        run_mir_passes_with_ctx(&mut cached_valid, &mut ctx_valid);
+        verify_mir(&cached_valid)
+            .unwrap_or_else(|e| panic!("{label}: cached_valid verifier failed: {e}"));
+        assert_eq!(
+            format_mir_fn(&cached_valid),
+            ref_printed,
+            "{label}: MIR text diverged under MirPipelineCtx::with_valid_types()"
+        );
+        assert_eq!(
+            cached_valid.val_types, reference.val_types,
+            "{label}: val_types diverged under MirPipelineCtx::with_valid_types()"
+        );
+        assert!(
+            ctx_valid.infer_types_runs <= ctx_new.infer_types_runs,
+            "{label}: with_valid_types should run <= new ({} vs {})",
+            ctx_valid.infer_types_runs,
+            ctx_new.infer_types_runs
+        );
+        assert!(
+            ctx_valid.dom_compute_runs <= max_dom,
+            "{label}: expected <= {max_dom} DominatorTree::compute runs (valid), got {}",
+            ctx_valid.dom_compute_runs
+        );
+        if label == "trivial" {
+            assert_eq!(
+                ctx_valid.infer_types_runs, 0,
+                "trivial function after lower_fncode_to_mir should need 0 extra infer_mir_types runs"
+            );
+            assert_eq!(
+                ctx_valid.dom_compute_runs, 0,
+                "trivial single-block function should need 0 DominatorTree::compute runs"
+            );
+        }
+    }
+}
+
+#[test]
+fn mir_pipeline_ctx_invalidation_and_rpo_semantics_4171() {
+    let mut f = lower_source_fn(
+        "def f(c, x):\n    if c:\n        y = x + 1\n    else:\n        y = x + 2\n    return y\n",
+        "f",
+    );
+    let mut ctx = MirPipelineCtx::new();
+
+    // RPO matches DominatorTree::compute(f).rpo without building DominatorTree.
+    let expected_rpo = DominatorTree::compute(&f).rpo;
+    assert_eq!(ctx.rpo(&f), expected_rpo.as_slice());
+    assert_eq!(ctx.dom_compute_runs, 0);
+
+    // Repeated ensure_types is a no-op until invalidated.
+    ctx.ensure_types(&mut f);
+    ctx.ensure_types(&mut f);
+    assert_eq!(ctx.infer_types_runs, 1);
+
+    // Repeated dom() caches DominatorTree.
+    let _ = ctx.dom(&f);
+    let _ = ctx.dom(&f);
+    assert_eq!(ctx.dom_compute_runs, 1);
+
+    // invalidate_values drops types_valid but preserves dom.
+    ctx.invalidate_values();
+    ctx.ensure_types(&mut f);
+    let _ = ctx.dom(&f);
+    assert_eq!(ctx.infer_types_runs, 2);
+    assert_eq!(ctx.dom_compute_runs, 1);
+
+    // invalidate_cfg drops both types_valid and dom.
+    ctx.invalidate_cfg();
+    ctx.ensure_types(&mut f);
+    let _ = ctx.dom(&f);
+    assert_eq!(ctx.infer_types_runs, 3);
+    assert_eq!(ctx.dom_compute_runs, 2);
 }

@@ -14,6 +14,7 @@ use crate::ast::BinaryOp;
 use crate::value::{Value, ValueKind};
 
 use super::super::ir::{MirFn, MirOp, infer_mir_types};
+use super::MirPipelineCtx;
 
 #[inline]
 fn as_exact_i64(val: &Value) -> Option<i64> {
@@ -34,10 +35,31 @@ fn is_one_f64(val: &Value) -> bool {
 }
 
 /// Apply type-proven algebraic simplifications to `MirOp::BinOp` instructions.
+#[allow(dead_code)]
 pub fn mir_algebraic_simplify(func: &mut MirFn) {
-    infer_mir_types(func);
+    let mut ctx = MirPipelineCtx::new();
+    ctx.ensure_types(func);
+    if run_algebraic_simplify(func, &mut ctx) {
+        infer_mir_types(func);
+    }
+}
 
-    let types = func.val_types.clone();
+/// Internal algebraic-simplification pass using cached `val_types` from
+/// [`MirPipelineCtx`]. Returns `true` if any instruction was simplified.
+pub(super) fn run_algebraic_simplify(func: &mut MirFn, ctx: &mut MirPipelineCtx) -> bool {
+    let has_binop = func.blocks.iter().any(|block| {
+        block
+            .instrs
+            .iter()
+            .any(|inst| matches!(inst.op, MirOp::BinOp { .. }))
+    });
+    if !has_binop {
+        return false;
+    }
+
+    ctx.ensure_types(func);
+
+    let types = &func.val_types;
     let mut changed = false;
 
     for block in &mut func.blocks {
@@ -162,7 +184,5 @@ pub fn mir_algebraic_simplify(func: &mut MirFn) {
         }
     }
 
-    if changed {
-        infer_mir_types(func);
-    }
+    changed
 }

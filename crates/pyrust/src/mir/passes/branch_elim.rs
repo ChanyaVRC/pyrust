@@ -5,17 +5,38 @@
 //! pure primitive) with an unconditional `Terminator::Jump`, pruning any blocks
 //! that become unreachable.
 
-use super::super::ir::{MirFn, Terminator, infer_mir_types, mir_const_truthy};
-use super::prune_unreachable_blocks;
+use super::super::ir::{MirFn, Terminator, mir_const_truthy};
+use super::{MirPipelineCtx, prune_unreachable_blocks};
 
 /// Simplify constant and degenerate conditional branches and prune unreachable
 /// blocks.
+#[allow(dead_code)]
 pub fn mir_const_branch_elim(func: &mut MirFn) {
     if func.blocks.is_empty() {
         return;
     }
-    infer_mir_types(func);
-    let types = func.val_types.clone();
+    let mut ctx = MirPipelineCtx::new();
+    ctx.ensure_types(func);
+    run_const_branch_elim(func, &mut ctx);
+}
+
+/// Internal constant-branch-elimination pass using cached `val_types` from
+/// [`MirPipelineCtx`]. Returns `true` if any branch was simplified (and
+/// unreachable blocks were pruned).
+pub(super) fn run_const_branch_elim(func: &mut MirFn, ctx: &mut MirPipelineCtx) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let has_branch = func
+        .blocks
+        .iter()
+        .any(|block| matches!(block.term, Terminator::Branch { .. }));
+    if !has_branch {
+        return false;
+    }
+
+    ctx.ensure_types(func);
+    let types = &func.val_types;
     let mut changed = false;
 
     for block in &mut func.blocks {
@@ -54,4 +75,5 @@ pub fn mir_const_branch_elim(func: &mut MirFn) {
     if changed {
         prune_unreachable_blocks(func);
     }
+    changed
 }

@@ -14,7 +14,7 @@ use super::super::ir::{
     BlockId, MirFn, MirOp, Terminator, Val, eval_mir_binop, eval_mir_unary, infer_mir_types,
     is_mir_pure_const, mir_const_exact_eq, mir_const_truthy,
 };
-use super::prune_unreachable_blocks;
+use super::{PassChange, prune_unreachable_blocks};
 
 #[derive(Debug, Clone)]
 enum Lattice {
@@ -54,11 +54,19 @@ enum UseSite {
 }
 
 /// Run Sparse Conditional Constant Propagation on `func`.
+#[allow(dead_code)]
 pub fn mir_sccp(func: &mut MirFn) {
+    run_sccp(func);
+    infer_mir_types(func);
+}
+
+/// Internal SCCP entry point returning whether values or CFG changed, without
+/// running a trailing `infer_mir_types`.
+pub(super) fn run_sccp(func: &mut MirFn) -> PassChange {
     let nblocks = func.blocks.len();
     let nvals = func.next_val as usize;
     if nblocks == 0 {
-        return;
+        return PassChange::UNCHANGED;
     }
 
     // Build SSA use-def index so updating a Val immediately re-queues only its
@@ -304,6 +312,9 @@ pub fn mir_sccp(func: &mut MirFn) {
     }
 
     // ── Rewrite phase ────────────────────────────────────────────────────────
+    let mut values_changed = false;
+    let mut cfg_changed = false;
+
     // 1. Replace foldable pure instructions whose `def` resolved to `Const(v)`
     //    with `MirOp::Const(v)` (keeping source line & PEP 657 caret span).
     for (bi, block) in func.blocks.iter_mut().enumerate() {
@@ -317,6 +328,7 @@ pub fn mir_sccp(func: &mut MirFn) {
                 && let Lattice::Const(ref val) = lattice[def.0 as usize]
             {
                 inst.op = MirOp::Const(val.clone());
+                values_changed = true;
             }
         }
 
@@ -337,6 +349,8 @@ pub fn mir_sccp(func: &mut MirFn) {
                 (*else_bb, else_args.clone())
             };
             block.term = Terminator::Jump { target, args };
+            cfg_changed = true;
+            values_changed = true;
         }
     }
 
@@ -356,6 +370,7 @@ pub fn mir_sccp(func: &mut MirFn) {
         }
     }
     if !param_const_replacements.is_empty() {
+        values_changed = true;
         let mut remap: Vec<Val> = (0..func.next_val).map(Val).collect();
         for (bb, param_val, const_val) in param_const_replacements {
             let fresh = func.fresh_val();
@@ -381,6 +396,13 @@ pub fn mir_sccp(func: &mut MirFn) {
         }
     }
 
-    prune_unreachable_blocks(func);
-    infer_mir_types(func);
+    if (cfg_changed || block_exec.iter().any(|&exec| !exec)) && prune_unreachable_blocks(func) {
+        cfg_changed = true;
+        values_changed = true;
+    }
+
+    PassChange {
+        values_changed,
+        cfg_changed,
+    }
 }

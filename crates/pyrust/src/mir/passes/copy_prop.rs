@@ -25,13 +25,35 @@ fn resolve(subst: &[Val], mut v: Val) -> Val {
 }
 
 /// Eliminate `MirOp::Copy` instructions and trivial block parameters to fixpoint.
+#[allow(dead_code)]
 pub fn mir_copy_prop(func: &mut MirFn) {
+    let (changed, _) = run_copy_prop(func);
+    if changed {
+        infer_mir_types(func);
+    }
+}
+
+/// Internal copy-propagation pass returning `(changed, converged)`.
+pub(super) fn run_copy_prop(func: &mut MirFn) -> (bool, bool) {
     let nvals = func.next_val as usize;
     if nvals == 0 || func.blocks.is_empty() {
-        return;
+        return (false, true);
+    }
+
+    // Fast path: if there are neither `MirOp::Copy` instructions nor block
+    // parameters anywhere in `func`, nothing can change.
+    let has_params = func.blocks.iter().any(|b| !b.params.is_empty());
+    let has_copy = func.blocks.iter().any(|b| {
+        b.instrs.iter().any(
+            |inst| matches!((inst.def, &inst.op), (Some(def), MirOp::Copy(src)) if def != *src),
+        )
+    });
+    if !has_params && !has_copy {
+        return (false, true);
     }
 
     let mut any_changed = false;
+    let mut converged = false;
     for _ in 0..16 {
         let mut subst: Vec<Val> = (0..nvals as u32).map(Val).collect();
         let mut round_changed = false;
@@ -97,6 +119,7 @@ pub fn mir_copy_prop(func: &mut MirFn) {
         }
 
         if !round_changed {
+            converged = true;
             break;
         }
         any_changed = true;
@@ -145,7 +168,5 @@ pub fn mir_copy_prop(func: &mut MirFn) {
         }
     }
 
-    if any_changed {
-        infer_mir_types(func);
-    }
+    (any_changed, converged)
 }

@@ -28,14 +28,184 @@ pub use dce::mir_dce;
 pub use reassociate::mir_reassociate;
 pub use sccp::mir_sccp;
 
+use smallvec::SmallVec;
+
 use super::ir::{BlockId, MirFn, infer_mir_types};
+use super::verify::DominatorTree;
+
+/// Mutation summary returned by a MIR pass to drive fine-grained analysis
+/// cache invalidation in [`MirPipelineCtx`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PassChange {
+    /// True if any SSA instruction, constant, or block parameter changed.
+    pub values_changed: bool,
+    /// True if any CFG edge, terminator target, or block set changed.
+    pub cfg_changed: bool,
+}
+
+impl PassChange {
+    pub const UNCHANGED: Self = Self {
+        values_changed: false,
+        cfg_changed: false,
+    };
+}
+
+/// Shared analysis cache across SSA MIR optimization passes.
+///
+/// Tracks validity of [`MirFn::val_types`], lazily caches [`DominatorTree`]
+/// and Reverse Postorder (`rpo`) block order, and avoids redundant full-IR
+/// recomputations when preceding passes make no mutating changes.
+#[derive(Debug, Default)]
+pub struct MirPipelineCtx {
+    types_valid: bool,
+    dom: Option<DominatorTree>,
+    rpo: Option<Vec<BlockId>>,
+    cfg_pruned: bool,
+    #[cfg(test)]
+    pub(crate) infer_types_runs: usize,
+    #[cfg(test)]
+    pub(crate) dom_compute_runs: usize,
+}
+
+impl MirPipelineCtx {
+    /// Create a fresh context with no cached analyses (`val_types` will be
+    /// inferred on first demand).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a context whose [`MirFn::val_types`] are already up to date
+    /// (for example immediately after [`super::ssa::lower_fncode_to_mir`]).
+    pub fn with_valid_types() -> Self {
+        Self {
+            types_valid: true,
+            ..Self::default()
+        }
+    }
+
+    /// Ensure [`MirFn::val_types`] is up to date, running [`infer_mir_types`]
+    /// only when invalidated.
+    #[inline]
+    pub fn ensure_types(&mut self, func: &mut MirFn) {
+        if !self.types_valid {
+            infer_mir_types(func);
+            self.types_valid = true;
+            #[cfg(test)]
+            {
+                self.infer_types_runs += 1;
+            }
+        }
+    }
+
+    /// Return the cached [`DominatorTree`], computing it on demand if absent
+    /// or invalidated by a CFG change.
+    pub fn dom(&mut self, func: &MirFn) -> &DominatorTree {
+        if self.dom.is_none() {
+            self.dom = Some(DominatorTree::compute(func));
+            #[cfg(test)]
+            {
+                self.dom_compute_runs += 1;
+            }
+        }
+        self.dom.as_ref().expect("dominator tree initialized above")
+    }
+
+    /// Return reachable blocks in Reverse Postorder without computing a full
+    /// dominator tree when only RPO traversal order is needed.
+    pub fn rpo(&mut self, func: &MirFn) -> &[BlockId] {
+        if let Some(ref dom) = self.dom {
+            return &dom.rpo;
+        }
+        self.rpo.get_or_insert_with(|| compute_rpo(func))
+    }
+
+    /// Invalidate cached [`MirFn::val_types`] while preserving CFG analyses
+    /// (`dom` and `rpo`).
+    #[inline]
+    pub fn invalidate_values(&mut self) {
+        self.types_valid = false;
+    }
+
+    /// Invalidate both value types and CFG analyses (`dom`, `rpo`, reachability).
+    #[inline]
+    pub fn invalidate_cfg(&mut self) {
+        self.types_valid = false;
+        self.dom = None;
+        self.rpo = None;
+        self.cfg_pruned = false;
+    }
+
+    #[inline]
+    pub(crate) fn apply_change(&mut self, change: PassChange) {
+        if change.cfg_changed {
+            self.invalidate_cfg();
+        } else if change.values_changed {
+            self.invalidate_values();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_cfg_pruned(&mut self) {
+        self.cfg_pruned = true;
+    }
+
+    #[inline]
+    pub(crate) fn is_cfg_pruned(&self) -> bool {
+        self.cfg_pruned
+    }
+}
+
+/// Compute reachable blocks in Reverse Postorder (matching
+/// [`DominatorTree::compute`]'s exact DFS visitation order without building
+/// `idom` or dominator-tree child lists).
+pub(crate) fn compute_rpo(func: &MirFn) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    if n == 0 || (func.entry.0 as usize) >= n {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![func.entry];
+    }
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(BlockId, SmallVec<[BlockId; 2]>)> = vec![(
+        func.entry,
+        func.blocks[func.entry.0 as usize].term.successors(),
+    )];
+    visited[func.entry.0 as usize] = true;
+    while let Some((bb, succs)) = stack.last_mut() {
+        if let Some(s) = succs.pop() {
+            if (s.0 as usize) < n && !visited[s.0 as usize] {
+                visited[s.0 as usize] = true;
+                let child_succs = func.blocks[s.0 as usize].term.successors();
+                stack.push((s, child_succs));
+            }
+        } else {
+            let finished = *bb;
+            stack.pop();
+            postorder.push(finished);
+        }
+    }
+    postorder.reverse();
+    postorder
+}
 
 /// Remove all basic blocks unreachable from `func.entry`, compacting
-/// [`BlockId`]s and rebuilding `preds`.
-pub(crate) fn prune_unreachable_blocks(func: &mut MirFn) {
+/// [`BlockId`]s and rebuilding `preds`. Returns `true` if any unreachable
+/// block was removed.
+pub(crate) fn prune_unreachable_blocks(func: &mut MirFn) -> bool {
     let n = func.blocks.len();
     if n == 0 {
-        return;
+        return false;
+    }
+    if n == 1 {
+        let has_self = func.blocks[0].term.successors().contains(&func.entry);
+        if has_self {
+            func.rebuild_preds();
+        } else if !func.blocks[0].preds.is_empty() {
+            func.blocks[0].preds.clear();
+        }
+        return false;
     }
     let mut reachable = vec![false; n];
     let mut work = vec![func.entry];
@@ -51,7 +221,7 @@ pub(crate) fn prune_unreachable_blocks(func: &mut MirFn) {
     }
     if reachable.iter().all(|&r| r) {
         func.rebuild_preds();
-        return;
+        return false;
     }
 
     let mut old_to_new: Vec<Option<BlockId>> = vec![None; n];
@@ -72,25 +242,102 @@ pub(crate) fn prune_unreachable_blocks(func: &mut MirFn) {
     }
     func.blocks = new_blocks;
     func.rebuild_preds();
+    true
 }
 
-/// Run the full SSA MIR optimization pipeline on `func`.
+/// Run the full SSA MIR optimization pipeline on `func` using a fresh
+/// [`MirPipelineCtx`].
 pub fn run_mir_passes(func: &mut MirFn) {
-    mir_sccp(func);
-    mir_const_fold(func);
-    mir_copy_prop(func);
-    infer_mir_types(func);
-    mir_reassociate(func);
-    mir_const_fold(func);
-    infer_mir_types(func);
-    mir_algebraic_simplify(func);
-    mir_copy_prop(func);
-    infer_mir_types(func);
-    mir_cse(func);
-    mir_copy_prop(func);
-    mir_const_branch_elim(func);
-    mir_dce(func);
-    mir_copy_prop(func);
-    mir_dce(func);
-    infer_mir_types(func);
+    let mut ctx = MirPipelineCtx::new();
+    run_mir_passes_with_ctx(func, &mut ctx);
+}
+
+/// Run the full SSA MIR optimization pipeline on `func` with an explicit
+/// [`MirPipelineCtx`] that caches type validity and CFG analyses across passes.
+pub fn run_mir_passes_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) {
+    // 1. SCCP
+    let sccp_change = sccp::run_sccp(func);
+    ctx.apply_change(sccp_change);
+    ctx.mark_cfg_pruned();
+
+    // 2. ConstFold #1
+    let cf1_changed = const_fold::run_const_fold_with_ctx(func, ctx);
+    if cf1_changed {
+        ctx.invalidate_values();
+    }
+
+    // 3. CopyProp #1
+    let (cp1_changed, mut cp_converged) = copy_prop::run_copy_prop(func);
+    if cp1_changed {
+        ctx.invalidate_values();
+    }
+
+    // 4. Reassociate (#357)
+    let reassoc_changed = reassociate::run_reassociate(func, ctx);
+    if reassoc_changed {
+        ctx.invalidate_values();
+    }
+
+    // 5. ConstFold #2 (only if an intervening pass or ConstFold #1 mutated IR)
+    if (cf1_changed || cp1_changed || reassoc_changed)
+        && const_fold::run_const_fold_with_ctx(func, ctx)
+    {
+        ctx.invalidate_values();
+    }
+
+    // 6. Algebraic Simplify
+    let alg_changed = algebraic::run_algebraic_simplify(func, ctx);
+    if alg_changed {
+        ctx.invalidate_values();
+    }
+
+    // 7. CopyProp #2 (only if Algebraic created copies or CopyProp #1 hit cap)
+    if alg_changed || !cp_converged {
+        let (cp2_changed, converged) = copy_prop::run_copy_prop(func);
+        cp_converged = converged;
+        if cp2_changed {
+            ctx.invalidate_values();
+        }
+    }
+
+    // 8. CSE / GVN
+    let cse_changed = cse::run_cse(func, ctx);
+    if cse_changed {
+        ctx.invalidate_values();
+    }
+
+    // 9. CopyProp #3 (only if CSE created copies or prior CopyProp hit cap)
+    if cse_changed || !cp_converged {
+        let (cp3_changed, converged) = copy_prop::run_copy_prop(func);
+        cp_converged = converged;
+        if cp3_changed {
+            ctx.invalidate_values();
+        }
+    }
+
+    // 10. ConstBranchElim
+    let branch_elim_changed = branch_elim::run_const_branch_elim(func, ctx);
+    if branch_elim_changed {
+        ctx.invalidate_cfg();
+        ctx.mark_cfg_pruned();
+    }
+
+    // 11. DCE #1 (maintains val_types validity for surviving values)
+    let (dce1_cfg_changed, dce1_converged) = dce::run_dce(func, ctx);
+
+    // 12. CopyProp #4 (only if CFG edges were removed or prior CopyProp hit cap)
+    let cp4_changed = if branch_elim_changed || dce1_cfg_changed || !cp_converged {
+        let (changed, _) = copy_prop::run_copy_prop(func);
+        if changed {
+            ctx.invalidate_values();
+        }
+        changed
+    } else {
+        false
+    };
+
+    // 13. DCE #2 (only if CopyProp #4 mutated IR or DCE #1 hit its round cap)
+    if cp4_changed || !dce1_converged {
+        dce::run_dce(func, ctx);
+    }
 }
