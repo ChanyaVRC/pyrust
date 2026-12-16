@@ -19,7 +19,15 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // facts alive across it).  The pipeline is single-shot by design: return
     // the code unchanged instead of re-running any pass over it.
     if code.insns.iter().any(is_late_stage_guard_insn) {
-        return FnCode { fn_protos, ..code };
+        let out = FnCode { fn_protos, ..code };
+        #[cfg(debug_assertions)]
+        if let Err(err) = crate::bytecode::validate::validate_bytecode_invariants(&out) {
+            panic!(
+                "bytecode invariant violation in {} ({}): {err}",
+                out.qualname, out.filename
+            );
+        }
+        return out;
     }
     // Re-attach optimized nested prototypes and run the SSA MIR pipeline
     // (SSA construction -> verify -> 8 SSA passes -> verify -> register bytecode)
@@ -174,7 +182,7 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     crate::bytecode::intern_const_pool(&mut consts);
 
     let global_cache_interest_masks = code.global_cache_interest_masks;
-    FnCode {
+    let out = FnCode {
         insns,
         descs,
         filename: code.filename,
@@ -213,5 +221,13 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         exc_table,
         has_exc_handlers,
         dead_temps: Default::default(),
+    };
+    #[cfg(debug_assertions)]
+    if let Err(err) = crate::bytecode::validate::validate_bytecode_invariants(&out) {
+        panic!(
+            "bytecode invariant violation in {} ({}): {err}",
+            out.qualname, out.filename
+        );
     }
+    out
 }
