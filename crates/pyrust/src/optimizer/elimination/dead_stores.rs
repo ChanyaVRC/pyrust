@@ -116,7 +116,7 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
                 });
             }
         }
-        if is_terminator(insn) || matches!(insn, Insn::Jump(_) | Insn::RaiseExceptStarResidual(_)) {
+        if is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
             defined_temps.clear();
             for r in init_list.drain(..) {
                 init_regs[r as usize] = false;
@@ -160,18 +160,19 @@ fn pass_dead_store_elim(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -
         // At index `i`, `next_read`/`next_kill`/`cf_*`/`next_target` describe
         // positions `> i`.
         let dst = match &insns[i] {
-            Insn::LoadConst(r, _) | Insn::LoadNone(r) | Insn::Move(r, _) if *r >= num_locals => {
-                Some(*r)
-            }
+            Insn::LoadConst(r, _) | Insn::LoadNone(r) if *r >= num_locals => Some(*r),
+            // VM `Insn::Move` reads `src` via `vm_read`, which raises
+            // `UnboundLocalError` if the slot is unset.  Enforce
+            // `move_src_initialized[i]` uniformly across all deletion branches
+            // so removing a dead `Move` can never elide `UnboundLocalError`.
+            Insn::Move(r, _) if *r >= num_locals && move_src_initialized[i] => Some(*r),
             _ => None,
         };
         if let Some(r) = dst {
-            let is_move = matches!(insns[i], Insn::Move(..));
             // Fast path: register read nowhere in the function ⇒ provably dead.
             if !read_anywhere.contains(&r) {
                 keep[i] = false;
             } else if !escaping_temps.contains((r - num_locals) as usize)
-                && (!is_move || move_src_initialized[i])
                 && !(next_read[r as usize] < next_target
                     && next_read[r as usize] <= next_kill[r as usize])
             {

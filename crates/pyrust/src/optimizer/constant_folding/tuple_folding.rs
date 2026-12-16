@@ -24,7 +24,15 @@
 ///   named locals that could have been written by non-`LoadConst` instructions.
 /// - `insns[i-n .. i]` are exactly `LoadConst(base+j, c_j)` for j in 0..n — the
 ///   look-back must be a perfect, contiguous, in-order match.
-fn pass_fold_const_tuple(insns: Vec<Insn>, num_locals: u32, consts: &mut Vec<Value>) -> Vec<Insn> {
+/// - Every deleted `LoadConst(base+j, c_j)` is verified dead after the
+///   `BuildTuple` (including along back-edges and active exception handlers),
+///   or overwritten by `dst == base+j`; live element loads are preserved.
+fn pass_fold_const_tuple(
+    insns: Vec<Insn>,
+    descs: &[InsnDesc],
+    num_locals: u32,
+    consts: &mut Vec<Value>,
+) -> Vec<Insn> {
     let n = insns.len();
     let mut transformed = insns;
     let mut keep = vec![true; n];
@@ -42,6 +50,15 @@ fn pass_fold_const_tuple(insns: Vec<Insn>, num_locals: u32, consts: &mut Vec<Val
             }
         }
     }
+
+    let handler_stacks = if transformed
+        .iter()
+        .any(|i| matches!(i, Insn::SetupExcept(_)))
+    {
+        analyze_active_handler_stacks(&transformed)
+    } else {
+        Some(Vec::new())
+    };
 
     let mut i = 0;
     while i < n {
@@ -82,13 +99,33 @@ fn pass_fold_const_tuple(insns: Vec<Insn>, num_locals: u32, consts: &mut Vec<Val
                     // not deduplicated by intern_const_in_pool which only handles
                     // scalars, and identity equality on tuples is object-level).
                     if consts.len() < u16::MAX as usize {
+                        // Only drop each element `LoadConst(base+j, _)` when
+                        // its register is provably dead after `BuildTuple` (or
+                        // overwritten by `LoadConst(dst, new_idx)` itself).
+                        let mut can_drop = [false; 16];
+                        for (j, drop_slot) in can_drop.iter_mut().take(argc).enumerate() {
+                            let reg = base + j as u32;
+                            *drop_slot = reg == dst
+                                || !temp_reg_live_from_cfg(
+                                    &transformed,
+                                    descs,
+                                    Some(&keep),
+                                    handler_stacks.as_deref(),
+                                    i + 1,
+                                    reg,
+                                );
+                        }
+
                         let new_idx =
                             u16::try_from(consts.len()).expect("constant-pool limit checked above");
                         consts.push(tuple_val);
 
-                        // Mark the n LoadConst predecessors as removed.
-                        for j in 0..argc {
-                            keep[i - argc + j] = false;
+                        // Mark dead LoadConst predecessors as removed; keep any
+                        // element register that remains live after BuildTuple.
+                        for (j, &drop_slot) in can_drop.iter().take(argc).enumerate() {
+                            if drop_slot {
+                                keep[i - argc + j] = false;
+                            }
                         }
                         // Replace BuildTuple with LoadConst(dst, new_idx).
                         transformed[i] = Insn::LoadConst(dst, new_idx);

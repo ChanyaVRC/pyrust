@@ -86,7 +86,8 @@ fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>
             | Insn::ForIter(_, _, offset)
             | Insn::ForIterBack(_, _, offset)
             | Insn::MatchExcept(_, offset)
-            | Insn::MatchExceptStar(_, offset) => {
+            | Insn::MatchExceptStar(_, offset)
+            | Insn::TypeIsGlobalJump { offset, .. } => {
                 propagate_to(jump_target(*offset), &current) && propagate_to(pc + 1, &current)
             }
             Insn::GetItemSeqIntOrExit(_, _, _, offset) => {

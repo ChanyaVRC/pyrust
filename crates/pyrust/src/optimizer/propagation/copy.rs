@@ -237,15 +237,27 @@ fn pass_copy_prop(insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) 
             Insn::SyncModuleGlobal(reg, name_idx) => {
                 Insn::SyncModuleGlobal(s(&copies, reg), name_idx)
             }
+            // Do NOT substitute `sent_reg`: VM `YieldFrom` clobbers
+            // `regs[sent_reg]` in place (with `None` on yield and with the
+            // caller's `.send(v)` payload on resume), so redirecting it onto
+            // an aliased source register would corrupt that live variable.
+            // Also avoid aliasing `iter_reg` onto `sent_reg`.
             Insn::YieldFrom {
                 iter_reg,
                 sent_reg,
                 result_reg,
-            } => Insn::YieldFrom {
-                iter_reg: s(&copies, iter_reg),
-                sent_reg: s(&copies, sent_reg),
-                result_reg,
-            },
+            } => {
+                let new_iter = s(&copies, iter_reg);
+                Insn::YieldFrom {
+                    iter_reg: if new_iter == sent_reg {
+                        iter_reg
+                    } else {
+                        new_iter
+                    },
+                    sent_reg,
+                    result_reg,
+                }
+            }
             Insn::BuildConstKeyDict {
                 dst,
                 val_base,

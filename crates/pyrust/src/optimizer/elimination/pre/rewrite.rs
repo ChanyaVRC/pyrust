@@ -226,8 +226,14 @@ fn pre_plan_exprs(
             continue;
         }
 
+        let Some(after_temp) = next_temp.checked_add(1) else {
+            break;
+        };
+        if after_temp > MAX_FRAME_REGS {
+            break;
+        }
         let temp_reg = next_temp;
-        next_temp += 1;
+        next_temp = after_temp;
         let exit_blocks: Vec<usize> = exit_insert
             .into_iter()
             .enumerate()

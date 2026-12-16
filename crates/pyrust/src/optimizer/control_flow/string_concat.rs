@@ -68,20 +68,14 @@ fn apply_str_regs_transfer(
                 str_regs.remove(dst);
             }
         }
-        // Two destinations, so `writable_dst` cannot report them.
-        Insn::LoadSuperMethod { func, recv, .. } => {
-            str_regs.remove(func);
-            str_regs.remove(recv);
-        }
-        Insn::LoadSpecialForWith { dst, method, .. } => {
-            str_regs.remove(dst);
-            str_regs.remove(method);
-        }
-        // Any other instruction that writes a register clears its string-ness.
+        // Any other instruction that writes one or more registers clears their
+        // string-ness (covers multi-write instructions like `Unpack`,
+        // `UnpackEx`, `MatchClassPositional`, `YieldFrom.sent_reg`,
+        // `MatchExceptStar`, `LoadSuperMethod`, `LoadSpecialForWith`, etc.).
         other => {
-            if let Some(dst) = writable_dst(other, descs) {
+            for_each_write(other, descs, |dst| {
                 str_regs.remove(&dst);
-            }
+            });
         }
     }
 

@@ -36,11 +36,6 @@ fn slice_has_back_edge(insns: &[Insn]) -> bool {
     insns.iter().any(insn_is_back_edge)
 }
 
-/// Used as a forward liveness guard before removing a `LoadConst` that produced `r`.
-fn reg_is_read_in(insns: &[Insn], descs: &[InsnDesc], r: u32) -> bool {
-    insns.iter().any(|insn| insn_reads_reg(insn, descs, r))
-}
-
 /// Returns `true` when the value held in register `r` is provably dead starting
 /// at `insns[start]` — the first instruction at or after `start` that touches
 /// `r` *writes* it without first reading it.  Lets `pass_binop_const_fusion`
@@ -56,43 +51,136 @@ fn scratch_dead_after(insns: &[Insn], descs: &[InsnDesc], start: usize, r: u32) 
     const WINDOW: usize = 6;
     let end = (start + WINDOW).min(insns.len());
     for insn in &insns[start..end] {
-        // Any branch / suspend / return ends the straight-line region.
-        if matches!(
-            insn,
-            Insn::Jump(_)
-                | Insn::JumpIfFalse(..)
-                | Insn::JumpIfTrue(..)
-                | Insn::CmpJumpIfFalse(..)
-                | Insn::CmpJumpIfTrue(..)
-                | Insn::CmpJumpIfFalseConst(..)
-                | Insn::CmpJumpIfTrueConst(..)
-                | Insn::ForIter(..)
-                | Insn::ForIterBack(..)
-                | Insn::ForIterBackInt(..)
-                | Insn::SetupExcept(..)
-                | Insn::Yield { .. }
-                | Insn::YieldFrom { .. }
-                | Insn::Return(..)
-                | Insn::ReturnNone
-        ) {
+        // Any branch / suspend / exception barrier / return ends the
+        // straight-line region.
+        if is_control_flow(insn) {
             return false;
         }
         if insn_reads_reg(insn, descs, r) {
             return false; // read before any overwrite → value is live
         }
-        let mut overwrote = false;
-        for_each_write(insn, descs, |w| {
-            if w == r {
-                overwrote = true;
+        if !matches!(
+            insn,
+            Insn::MatchClassPositional(_) | Insn::CallInlineBinOp(..)
+        ) {
+            let mut overwrote = false;
+            for_each_write(insn, descs, |w| {
+                if w == r {
+                    overwrote = true;
+                }
+            });
+            if overwrote {
+                return true; // overwritten before any read → old value is dead
             }
-        });
-        if overwrote {
-            return true; // overwritten before any read → old value is dead
         }
     }
     // Hit the true end of the stream without a read → dead; otherwise (window
     // edge reached mid-stream) be conservative.
     end == insns.len()
+}
+
+/// True if register `reg` may be read before being unconditionally overwritten
+/// along any CFG (or active exception-handler) path starting at `start_pc`.
+///
+/// - `keep`: optional mask of instructions remaining in the stream; positions
+///   with `keep[pc] == false` are treated as transparent fall-throughs so an
+///   already-deleted write cannot falsely mask a later read on a back-edge.
+/// - `handler_stacks`: `Some(stacks)` from `analyze_active_handler_stacks` when
+///   exception regions are consistent (pass `Some(&[])` when the stream has no
+///   `SetupExcept`), or `None` to conservatively treat any raising instruction
+///   as potentially reaching a read of `reg`.
+fn temp_reg_live_from_cfg(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    keep: Option<&[bool]>,
+    handler_stacks: Option<&[Option<Vec<usize>>]>,
+    start_pc: usize,
+    reg: u32,
+) -> bool {
+    let n = insns.len();
+    if start_pc >= n {
+        return false;
+    }
+    let mut visited = InlineBoolBuf::new(n, false);
+    let vis = visited.as_mut_slice();
+    let mut work = Vec::new();
+    vis[start_pc] = true;
+    work.push(start_pc);
+
+    while let Some(pc) = work.pop() {
+        if keep.is_some_and(|k| !k[pc]) {
+            if pc + 1 < n && !vis[pc + 1] {
+                vis[pc + 1] = true;
+                work.push(pc + 1);
+            }
+            continue;
+        }
+        let insn = &insns[pc];
+        if insn_reads_reg(insn, descs, reg) {
+            return true;
+        }
+        if insn_may_raise(insn) {
+            match handler_stacks {
+                None => return true,
+                Some(stacks) => {
+                    if let Some(Some(active)) = stacks.get(pc) {
+                        for &h in active {
+                            if h < n && !vis[h] {
+                                vis[h] = true;
+                                work.push(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Conditional-write instructions do not overwrite their destination on
+        // every outgoing edge (e.g. `ForIter` on exhaustion, `MatchExceptStar`
+        // on non-match), so only unconditional writers kill `reg`.
+        let mut overwritten = false;
+        if !matches!(
+            insn,
+            Insn::ForIter(..)
+                | Insn::ForIterBack(..)
+                | Insn::ForIterBackInt(..)
+                | Insn::MatchExceptStar(..)
+                | Insn::MatchClassPositional(_)
+                | Insn::GetItemSeqIntOrExit(..)
+                | Insn::LenSeqOrExit(..)
+                | Insn::CallInlineBinOp(..)
+        ) {
+            for_each_write(insn, descs, |w| {
+                if w == reg {
+                    overwritten = true;
+                }
+            });
+        }
+        if overwritten {
+            continue;
+        }
+        if !matches!(insn, Insn::SetupExcept(_))
+            && let Some(off) = insn_jump_off(insn)
+        {
+            let target = pc as i64 + 1 + i64::from(off);
+            if target >= 0 && (target as usize) < n && !vis[target as usize] {
+                vis[target as usize] = true;
+                work.push(target as usize);
+            }
+            if matches!(insn, Insn::ForIterBackInt(..)) {
+                let next_target = target + 1;
+                if next_target >= 0 && (next_target as usize) < n && !vis[next_target as usize] {
+                    vis[next_target as usize] = true;
+                    work.push(next_target as usize);
+                }
+            }
+        }
+        let falls_through = !matches!(insn, Insn::Jump(_)) && !is_terminator(insn);
+        if falls_through && pc + 1 < n && !vis[pc + 1] {
+            vis[pc + 1] = true;
+            work.push(pc + 1);
+        }
+    }
+    false
 }
 
 /// Stack-backed bitset for dense temp-register offsets (`r - num_locals`).

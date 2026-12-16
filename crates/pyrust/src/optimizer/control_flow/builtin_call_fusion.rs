@@ -66,9 +66,7 @@ fn builtin_fusion_temp_dead_after(
                 return true;
             }
         }
-        if is_terminator(&insns[idx])
-            || matches!(insns[idx], Insn::Jump(_) | Insn::RaiseExceptStarResidual(_))
-        {
+        if is_terminator(&insns[idx]) || matches!(insns[idx], Insn::Jump(_)) {
             return !escapes;
         }
     }
@@ -181,7 +179,7 @@ fn pass_builtin_call_fusion(
                 }
             });
         }
-        if is_terminator(insn) || matches!(insn, Insn::Jump(_) | Insn::RaiseExceptStarResidual(_)) {
+        if is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
             defined_temps.clear();
         }
     }

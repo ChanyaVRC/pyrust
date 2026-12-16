@@ -408,18 +408,20 @@ fn copy_prop_invalidates_named_local_alias_on_call() {
 }
 
 #[test]
-fn copy_prop_substitutes_yieldfrom_iter_and_sent_regs() {
-    // Regression test for issue #1521: pass_copy_prop had no YieldFrom arm,
-    // so iter_reg and sent_reg were never substituted when copy aliases existed.
+fn copy_prop_substitutes_yieldfrom_iter_and_preserves_sent_reg() {
+    // Regression test for issue #1521 + #4170 (S2): pass_copy_prop substitutes
+    // `iter_reg` when a copy alias exists, but MUST NOT substitute `sent_reg`
+    // because VM `YieldFrom` clobbers `regs[sent_reg]` in place (with `None` on
+    // yield and the caller's `.send(v)` payload on resume).
     //
     // Sequence:
     //   [0] LoadConst(r2, 0)           r2 = some iterator object (const slot 0)
     //   [1] Move(r3, r2)               alias: r3 → r2
-    //   [2] LoadNone(r4)               sent_reg initial value
-    //   [3] Move(r5, r4)               alias: r5 → r4
+    //   [2] LoadNone(r4)               live source value
+    //   [3] Move(r5, r4)               isolated scratch sent_reg
     //   [4] LoadNone(r6)               result_reg
     //   [5] YieldFrom { iter_reg: r3, sent_reg: r5, result_reg: r6 }
-    //       → after substitution: iter_reg should become r2, sent_reg r4
+    //       → after substitution: iter_reg becomes r2, sent_reg stays r5, result_reg stays r6
     //   [6] Return(r6)
     let insns = vec![
         Insn::LoadConst(2, 0),
@@ -441,11 +443,11 @@ fn copy_prop_substitutes_yieldfrom_iter_and_sent_regs() {
             out[5],
             Insn::YieldFrom {
                 iter_reg: 2,
-                sent_reg: 4,
+                sent_reg: 5,
                 result_reg: 6,
             }
         ),
-        "iter_reg r3→r2 and sent_reg r5→r4 should be substituted; result_reg must stay r6: found {:?}",
+        "iter_reg r3→r2 should be substituted; sent_reg must stay r5 and result_reg r6: found {:?}",
         out[5]
     );
 }
