@@ -125,9 +125,23 @@ fn pattern_self(value: &Value, method: &str) -> Result<Rc<PatternData>> {
     pattern_data(value).ok_or_else(|| descriptor_error(method, PATTERN_TP_NAME, value))
 }
 
+static MATCH_FAST_METHODS_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+#[inline]
+fn ensure_match_fast_methods_installed() {
+    MATCH_FAST_METHODS_INSTALLED.call_once(|| {
+        use crate::interpreter::DirectNativeMethod;
+        DirectNativeMethod::install_fast_method("re.Match.span", match_span_fast);
+        DirectNativeMethod::install_fast_method("re.Match.start", match_start_fast);
+        DirectNativeMethod::install_fast_method("re.Match.end", match_end_fast);
+        DirectNativeMethod::install_fast_method("re.Match.group", match_group_fast);
+    });
+}
+
 /// Wrap compiled pattern state in a new `re.Pattern` instance, returning both
 /// the Python instance and its shared `Rc<PatternData>`.
 pub(crate) fn new_pattern_with_data(mut data: PatternData) -> Result<(Value, Rc<PatternData>)> {
+    ensure_match_fast_methods_installed();
     let state = api::state()?;
     data.match_class = Some(Rc::clone(&state.match_class));
     data.scanner_class = Some(Rc::clone(&state.scanner_class));
@@ -1869,6 +1883,93 @@ fn match_index(interp: &mut Interpreter, data: &MatchData, index: &Value) -> Res
         return Err(no_such_group());
     }
     Ok(number as usize)
+}
+
+/// Register-window direct native fast path for `Match.group(*args)` (#4162).
+///
+/// Handles 0, 1, or 2 positional arguments with exact `int` / `bool` / `str` /
+/// `BigInt` indices directly off `&[Value]` without `ExpandedCallArg`,
+/// `invoke_arg_buf`, or `call_site_lines`. Returns `Ok(None)` for `__index__`,
+/// `str` subclasses, unhashable keys, `>2` args, or invalid receivers so the
+/// canonical `match_group` owns every fallback diagnostic.
+fn match_group_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    match args {
+        [] => Ok(with_match_data_direct(this, |data| {
+            data.slice(0, &Value::none())
+        })),
+        [one] => match with_match_data_direct(this, |data| {
+            match_index_fast(data, one)
+                .map(|res| res.map(|index| data.slice(index, &Value::none())))
+        }) {
+            Some(Some(res)) => res.map(Some),
+            None | Some(None) => Ok(None),
+        },
+        [a, b] => match with_match_data_direct(this, |data| {
+            let i0 = match match_index_fast(data, a)? {
+                Ok(i) => i,
+                Err(err) => return Some(Err(err)),
+            };
+            let i1 = match match_index_fast(data, b)? {
+                Ok(i) => i,
+                Err(err) => return Some(Err(err)),
+            };
+            let none = Value::none();
+            Some(Ok(Value::tuple_pair(
+                data.slice(i0, &none),
+                data.slice(i1, &none),
+            )))
+        }) {
+            Some(Some(res)) => res.map(Some),
+            None | Some(None) => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Register-window direct native fast path shared by `Match.{span,start,end}` (#4162).
+#[inline]
+fn match_span_part_fast(this: &Value, args: &[Value], part: SpanPart) -> Result<Option<Value>> {
+    match args {
+        [] => Ok(with_match_data_direct(this, |data| {
+            span_value(data.regs[0], part)
+        })),
+        [group] => match with_match_data_direct(this, |data| {
+            match_index_fast(data, group)
+                .map(|res| res.map(|index| span_value(data.regs[index], part)))
+        }) {
+            Some(Some(res)) => res.map(Some),
+            None | Some(None) => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn match_span_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    match_span_part_fast(this, args, SpanPart::Span)
+}
+
+fn match_start_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    match_span_part_fast(this, args, SpanPart::Start)
+}
+
+fn match_end_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    match_span_part_fast(this, args, SpanPart::End)
 }
 
 /// `Match.group(*args)`.

@@ -1,6 +1,112 @@
 impl Interpreter {
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn exec_call_method(
+        &mut self,
+        regs: &mut RegSlice,
+        num_locals: crate::bytecode::Reg,
+        dst: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        name_idx: u16,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        // Per-site typed built-in method cache (#3379, #3921, #4162): a warm
+        // hit skips `code.names` lookup, name-based routing, registry
+        // resolution, receiver rebinding, and nested `#[inline(never)]` hops.
+        // Active frame hooks (`setprofile` / `settrace` / `monitoring`) stay on
+        // the canonical path so `c_call` / `c_return` events remain exact.
+        let fillable = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+            match Self::probe_builtin_method_cache(
+                &regs[obj as usize],
+                name_idx,
+                code,
+                call_site_pc,
+            ) {
+                BuiltinMethodSiteHit::Container(handle) => {
+                    if nargs == 1 {
+                        if let Some(arg_ref) = regs[args_base as usize].as_some()
+                            && let Some(result) =
+                                Self::try_call_direct_container_method_1arg_direct(
+                                    handle,
+                                    &regs[obj as usize],
+                                    arg_ref,
+                                )?
+                        {
+                            return Ok(result);
+                        }
+                    } else if nargs == 0 {
+                        if let Some(result) = Self::try_call_direct_container_method_0arg(
+                            handle,
+                            &regs[obj as usize],
+                        )? {
+                            return Ok(result);
+                        }
+                    } else if nargs == 2
+                        && let Some(arg0) = regs[args_base as usize].as_some()
+                        && let Some(arg1) = regs[(args_base + 1) as usize].as_some()
+                        && let Some(result) = Self::try_call_direct_container_method_2arg_ref(
+                            handle,
+                            &regs[obj as usize],
+                            arg0,
+                            arg1,
+                        )?
+                    {
+                        return Ok(result);
+                    }
+                    return self.exec_builtin_container_site_slow(
+                        regs, num_locals, obj, args_base, nargs, handle,
+                    );
+                }
+                BuiltinMethodSiteHit::Native(handle) => {
+                    let args_slice = if nargs == 0 {
+                        &[]
+                    } else {
+                        let base = args_base as usize;
+                        &(**regs)[base..base + usize::from(nargs)]
+                    };
+                    if let Some(result) = self.try_call_direct_native_method_fast(
+                        handle,
+                        &regs[obj as usize],
+                        args_slice,
+                    )? {
+                        return Ok(result);
+                    }
+                    return self.exec_builtin_native_site_slow_from_regs(
+                        regs,
+                        num_locals,
+                        obj,
+                        args_base,
+                        nargs,
+                        handle,
+                        code,
+                        call_site_pc,
+                    );
+                }
+                BuiltinMethodSiteHit::Miss { fillable } => fillable,
+            }
+        } else {
+            false
+        };
+        self.exec_call_method_miss(
+            regs,
+            num_locals,
+            dst,
+            obj,
+            name_idx,
+            args_base,
+            nargs,
+            code,
+            call_site_pc,
+            fillable,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_call_method_miss(
         &mut self,
         regs: &mut RegSlice,
         num_locals: crate::bytecode::Reg,
@@ -11,35 +117,8 @@ impl Interpreter {
         nargs: u8,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
+        fillable: bool,
     ) -> Result<Value> {
-        // Per-site typed built-in method cache (#3379, #3921): a warm hit
-        // skips `code.names` lookup, name-based routing, registry resolution,
-        // and receiver rebinding.
-        let fillable = match Self::probe_builtin_method_cache(
-            &regs[obj as usize],
-            name_idx,
-            code,
-            call_site_pc,
-        ) {
-            BuiltinMethodSiteHit::Container(handle) => {
-                return self.exec_builtin_container_site_hit(
-                    regs, num_locals, obj, args_base, nargs, handle,
-                );
-            }
-            BuiltinMethodSiteHit::Native(handle) => {
-                return self.exec_builtin_native_site_hit(
-                    regs,
-                    num_locals,
-                    obj,
-                    args_base,
-                    nargs,
-                    handle,
-                    code,
-                    call_site_pc,
-                );
-            }
-            BuiltinMethodSiteHit::Miss { fillable } => fillable,
-        };
         let method: &str = code
             .names
             .get(name_idx as usize)
@@ -344,57 +423,37 @@ impl Interpreter {
 }
 
 impl Interpreter {
-    /// Warm per-site hit on an exact built-in container receiver (#3379).
-    /// Kept out of line so `exec_call_method`'s generic body is unchanged.
+    /// Slow fallback for a cached exact built-in container method when the
+    /// inline 0/1/2-arg fast body declines (arity error, re-entrant key/arg,
+    /// or colder container method).
+    #[cold]
     #[inline(never)]
-    fn exec_builtin_container_site_hit(
+    fn exec_builtin_container_site_slow(
         &mut self,
-        regs: &mut RegSlice,
+        regs: &RegSlice,
         num_locals: crate::bytecode::Reg,
         obj: crate::bytecode::Reg,
         args_base: crate::bytecode::Reg,
         nargs: u8,
         handle: crate::interpreter::DirectContainerMethod,
     ) -> Result<Value> {
-        if nargs == 1 {
-            if let Some(arg_ref) = regs[args_base as usize].as_some()
-                && let Some(result) = Self::try_call_direct_container_method_1arg_direct(
-                    handle,
-                    &regs[obj as usize],
-                    arg_ref,
-                )?
-            {
-                return Ok(result);
-            }
-        } else if nargs == 0 {
-            if let Some(result) =
-                Self::try_call_direct_container_method_0arg(handle, &regs[obj as usize])?
-            {
-                return Ok(result);
-            }
-        } else if nargs == 2
-            && let Some(arg0) = regs[args_base as usize].as_some()
-            && let Some(arg1) = regs[(args_base + 1) as usize].as_some()
-            && let Some(result) = Self::try_call_direct_container_method_2arg_ref(
-                handle,
-                &regs[obj as usize],
-                arg0,
-                arg1,
-            )?
-        {
-            return Ok(result);
-        }
         let receiver = regs[obj as usize].clone();
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
         self.call_direct_container_method(handle, receiver, args)
     }
 
-    /// Warm per-site hit on a native-class instance method (#3379, #3632).
-    #[allow(clippy::too_many_arguments)]
+    /// General native-method dispatch for cached native-class methods without a
+    /// register-window fast path (`re.Pattern.search`, `io.StringIO.readline`,
+    /// `deque.extend`, …) or when the fast path declines.
+    ///
+    /// Kept non-`#[cold]` and stack-stages 0-arg / 1-arg calls directly so hot
+    /// native methods like `p.search(s)` stay in hot `.text` with zero
+    /// `SmallVec` / `invoke_arg_buf` churn (#4162).
     #[inline(never)]
-    fn exec_builtin_native_site_hit(
+    #[allow(clippy::too_many_arguments)]
+    fn exec_builtin_native_site_slow_from_regs(
         &mut self,
-        regs: &mut RegSlice,
+        regs: &RegSlice,
         num_locals: crate::bytecode::Reg,
         obj: crate::bytecode::Reg,
         args_base: crate::bytecode::Reg,
@@ -403,50 +462,39 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
+        let cur_line = code.line_at(call_site_pc);
         if nargs == 0 {
-            if let Some(result) =
-                Self::try_call_direct_native_method_0arg(handle, &regs[obj as usize])?
-            {
-                return Ok(result);
+            let receiver = regs[obj as usize].clone();
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
             }
-        } else if nargs == 1 {
+            let result = self.call_direct_native_method_0arg(handle, receiver);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return result;
+        }
+        if nargs == 1 {
             let arg = vm_read(regs, args_base, num_locals)?;
-            match Self::try_call_direct_native_method_1arg(handle, &regs[obj as usize], arg) {
-                Ok(result) => return Ok(result),
-                Err(arg) => {
-                    return self.exec_builtin_native_site_slow(
-                        regs,
-                        obj,
-                        smallvec::smallvec![arg],
-                        handle,
-                        code,
-                        call_site_pc,
-                    );
-                }
+            let receiver = regs[obj as usize].clone();
+            if cur_line != 0 {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
             }
+            let result = self.call_direct_native_method_1arg(handle, receiver, arg);
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return result;
         }
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
-        self.exec_builtin_native_site_slow(regs, obj, args, handle, code, call_site_pc)
-    }
-
-    /// General native-method dispatch fallback for methods that may re-enter
-    /// Python or need lazy initialization / arity diagnostics.
-    #[cold]
-    #[inline(never)]
-    fn exec_builtin_native_site_slow(
-        &mut self,
-        regs: &RegSlice,
-        obj: crate::bytecode::Reg,
-        args: smallvec::SmallVec<[Value; 4]>,
-        handle: crate::interpreter::DirectNativeMethod,
-        code: &crate::bytecode::FnCode,
-        call_site_pc: usize,
-    ) -> Result<Value> {
         let receiver = regs[obj as usize].clone();
         // Native methods may run Python code (`deque.extend(gen)`, `__eq__`
         // in `deque.count`); publish the call-site line for frames created
         // underneath, as the generic cached path does.
-        let cur_line = code.line_at(call_site_pc);
         if cur_line != 0 {
             self.cold
                 .call_site_lines

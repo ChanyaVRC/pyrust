@@ -25,7 +25,9 @@
 //! the bound-method capture path.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU8;
 
 use pyrust_core::{BuiltinState, BuiltinTypeOps, Value, ValueKind};
 
@@ -44,13 +46,68 @@ pub struct BoundMethodState {
     pub target_descriptor: Option<&'static str>,
 }
 
-pub struct BoundMethodOps;
-pub const BOUND_METHOD_OPS: &BoundMethodOps = &BoundMethodOps;
+/// Non-ZST, interior-mutable singleton ops table for bound built-in methods.
+///
+/// The private `AtomicU8` field guarantees two invariants:
+/// 1. No code outside this module can construct another `BoundMethodOps`.
+/// 2. Because `AtomicU8` has interior mutability, rustc/LLVM cannot fold
+///    `BOUND_METHOD_OPS_INSTANCE`'s address with any other static.
+///
+/// Consequently, pointer equality against `&BOUND_METHOD_OPS_INSTANCE`
+/// ([`is_bound_method_ops`]) is a sound, zero-vtable identity test proving
+/// the accompanying `BuiltinState` holds a `Box<BoundMethodState>`.
+pub struct BoundMethodOps(#[allow(dead_code)] AtomicU8);
+
+static BOUND_METHOD_OPS_INSTANCE: BoundMethodOps = BoundMethodOps(AtomicU8::new(0));
+pub static BOUND_METHOD_OPS: &BoundMethodOps = &BOUND_METHOD_OPS_INSTANCE;
 pub const TYPE_NAME: &str = "builtin_function_or_method";
 
-#[inline]
+/// Pointer-identity check proving `ops` is [`BOUND_METHOD_OPS`] without a
+/// virtual `<dyn Any>::type_id()` call.
+#[inline(always)]
+pub fn is_bound_method_ops(ops: &dyn BuiltinTypeOps) -> bool {
+    let matched = std::ptr::eq(
+        ops as *const dyn BuiltinTypeOps as *const (),
+        &BOUND_METHOD_OPS_INSTANCE as *const BoundMethodOps as *const (),
+    );
+    debug_assert_eq!(
+        matched,
+        pyrust_core::builtin_ops_is::<BoundMethodOps>(ops),
+        "BoundMethodOps pointer identity must agree with TypeId",
+    );
+    matched
+}
+
+#[inline(always)]
 fn has_bound_method_ops(ops: &dyn BuiltinTypeOps) -> bool {
-    pyrust_core::builtin_ops_is::<BoundMethodOps>(ops)
+    is_bound_method_ops(ops)
+}
+
+/// Borrow `&BoundMethodState` from a `BuiltinState` cell without a dynamic
+/// `<dyn Any>::type_id()` virtual call.
+///
+/// Access remains strictly `RefCell`-checked (`state.borrow()`).
+///
+/// # Safety
+/// The caller must guarantee (e.g. via [`is_bound_method_ops`] or a verified
+/// weak `BoundMethodState` cache identity) that `state` holds a
+/// `Box<BoundMethodState>`.
+#[inline(always)]
+pub unsafe fn with_bound_state_unchecked<R>(
+    state: &RefCell<Box<dyn Any>>,
+    f: impl FnOnce(&BoundMethodState) -> R,
+) -> R {
+    let borrow = state.borrow();
+    debug_assert!(
+        borrow.is::<BoundMethodState>(),
+        "with_bound_state_unchecked called on non-BoundMethodState",
+    );
+    let raw: *const dyn Any = &**borrow;
+    // SAFETY: Caller guarantees the concrete payload inside `Box<dyn Any>` is
+    // `BoundMethodState` (verified by `debug_assert!` above). `borrow` keeps
+    // the `RefCell` shared borrow guard alive for the entire call to `f`.
+    let bound = unsafe { &*(raw as *const BoundMethodState) };
+    f(bound)
 }
 
 impl BuiltinTypeOps for BoundMethodOps {
@@ -231,10 +288,8 @@ pub fn target_descriptor(value: &Value) -> Option<&'static str> {
     if !has_bound_method_ops(ops) {
         return None;
     }
-    let borrow = state.borrow();
-    borrow
-        .downcast_ref::<BoundMethodState>()
-        .and_then(|s| s.target_descriptor)
+    // SAFETY: `has_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+    unsafe { with_bound_state_unchecked(state, |s| s.target_descriptor) }
 }
 
 /// Extract `(name, receiver)` from a bound-method Value, or None if it's
@@ -249,9 +304,8 @@ pub fn as_bound_method(value: &Value) -> Option<(Rc<String>, Value)> {
     if !has_bound_method_ops(ops) {
         return None;
     }
-    let borrow = state.borrow();
-    let s = borrow.downcast_ref::<BoundMethodState>()?;
-    Some((Rc::clone(&s.name), s.receiver.clone()))
+    // SAFETY: `has_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+    Some(unsafe { with_bound_state_unchecked(state, |s| (Rc::clone(&s.name), s.receiver.clone())) })
 }
 
 /// Borrow `(name, receiver, target_descriptor)` from a bound-method `Value`
@@ -267,21 +321,26 @@ pub fn with_bound_method<R>(
     if !has_bound_method_ops(ops) {
         return None;
     }
-    let borrow = state.borrow();
-    let s = borrow.downcast_ref::<BoundMethodState>()?;
-    Some(f(s.name.as_str(), &s.receiver, s.target_descriptor))
+    // SAFETY: `has_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+    Some(unsafe {
+        with_bound_state_unchecked(state, |s| {
+            f(s.name.as_str(), &s.receiver, s.target_descriptor)
+        })
+    })
 }
 
 /// Borrow the captured receiver of a value already proved to be a bound method
 /// (e.g. a warm call-site cache hit) without cloning the receiver.
 #[inline]
 pub fn with_bound_receiver<R>(value: &Value, f: impl FnOnce(&Value) -> R) -> Option<R> {
-    let ValueKind::BuiltinObject { state, .. } = value.kind() else {
+    let ValueKind::BuiltinObject { ops, state } = value.kind() else {
         return None;
     };
-    let borrow = state.borrow();
-    let s = borrow.downcast_ref::<BoundMethodState>()?;
-    Some(f(&s.receiver))
+    if !has_bound_method_ops(ops) {
+        return None;
+    }
+    // SAFETY: `has_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+    Some(unsafe { with_bound_state_unchecked(state, |s| f(&s.receiver)) })
 }
 
 /// Clone the captured receiver of a value already proved to be a bound method.
@@ -298,9 +357,8 @@ pub fn module_value(value: &Value) -> Option<Value> {
     if !has_bound_method_ops(ops) {
         return None;
     }
-    let borrow = state.borrow();
-    let method = borrow.downcast_ref::<BoundMethodState>()?;
-    Some(method.module.clone())
+    // SAFETY: `has_bound_method_ops(ops)` proves `state` holds `BoundMethodState`.
+    Some(unsafe { with_bound_state_unchecked(state, |method| method.module.clone()) })
 }
 
 /// Assign the per-object `__module__` slot of a captured built-in method.
