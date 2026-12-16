@@ -261,6 +261,44 @@ impl WeakValueCache {
             _ => None,
         }
     }
+
+    /// Borrow the live `Rc<RefCell<PyClass>>` backing a cached `PyClass`
+    /// without touching any reference count (#4163).
+    ///
+    /// The callback must be read-only with respect to the global namespace so
+    /// the slot stays live for the duration of the call. Returns `None` if the
+    /// slot has expired or holds a non-class value.
+    #[inline]
+    pub fn with_py_class<R>(
+        &self,
+        f: impl FnOnce(&Rc<RefCell<PyClass>>) -> Option<R>,
+    ) -> Option<R> {
+        match &self.0 {
+            WeakValueCacheKind::Opaque(slot) => slot.with_live_opaque(|opaque| match opaque {
+                Opaque::PyClass(class) => f(class),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Return the static builtin registry name of a cached builtin function
+    /// without touching any reference count (#4163).
+    ///
+    /// Returns `None` if the slot has expired or holds a non-builtin value.
+    #[inline]
+    pub fn builtin_name(&self) -> Option<&'static str> {
+        match &self.0 {
+            WeakValueCacheKind::Opaque(slot) => slot.with_live_opaque(|opaque| match opaque {
+                Opaque::UserFunction(func) => match func.kind {
+                    UserFunctionKind::Builtin(name) => Some(name),
+                    _ => None,
+                },
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +436,7 @@ mod weak_value_cache_tests {
             function.as_function_rc().expect("builtin function backing"),
             &direct
         ));
+        assert_eq!(cache.builtin_name(), Some("__weak_cache_owned_test"));
         drop(hit);
         drop(direct);
         drop(function);
@@ -407,6 +446,7 @@ mod weak_value_cache_tests {
         );
         assert!(cache.upgrade().is_none());
         assert!(cache.upgrade_user_function().is_none());
+        assert!(cache.builtin_name().is_none());
     }
 
     #[test]
@@ -452,6 +492,13 @@ mod weak_value_cache_tests {
             let d = dict_cache.upgrade().expect("dict alive");
             assert_eq!(d.value_id(), py_dict.value_id());
             assert!(fn_cache.upgrade_user_function().is_some());
+            assert!(fn_cache.builtin_name().is_none());
+            assert_eq!(builtin_cache.builtin_name(), Some("__weak_zero_alloc_test"));
+            assert_eq!(
+                class_cache.with_py_class(|cls| Some(Rc::as_ptr(cls) as usize)),
+                class_cache.py_class_ptr()
+            );
+            assert!(dict_cache.with_py_class(|_| Some(())).is_none());
             assert!(dict_cache.upgrade_dict().is_some());
             drop((u, b, c, d));
         }

@@ -211,7 +211,9 @@ fn insn_reg_access(
         | Insn::LoadExcTraceback(dst, src)
         | Insn::GetAwaitable(dst, src)
         | Insn::Yield { src, dst }
-        | Insn::TypeIsGlobal { dst, arg: src, .. } => {
+        | Insn::TypeIsGlobal { dst, arg: src, .. }
+        | Insn::CallGlobalUnary { dst, arg: src, .. }
+        | Insn::IsInstanceGlobal { dst, arg: src, .. } => {
             if *src == target {
                 RegAccess::Reads
             } else if *dst == target {

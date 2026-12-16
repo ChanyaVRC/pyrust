@@ -893,19 +893,19 @@ mod vm_tests {
             Interpreter::probe_builtin_vectorcall(
                 &code,
                 0,
-                &Value::builtin_function("abs"),
+                &Value::builtin_function("hex"),
                 &[Value::int(-1)]
             ),
             BuiltinCallProbe::EligibleMiss(BuiltinCallCacheMiss::Registry)
         ));
-        execute_call(&code, Value::builtin_function("abs"), vec![Value::int(-1)])
+        execute_call(&code, Value::builtin_function("hex"), vec![Value::int(-1)])
             .expect("a registry callable must replace a negative class key");
         assert!(matches!(
             code.call_builtin_cache.borrow().get(0),
             Some(crate::interpreter::CallBuiltinCacheEntry::Cached(entry))
                 if matches!(
                     entry.key,
-                    crate::interpreter::formatting::CallBuiltinCacheKey::RegistryName("abs")
+                    crate::interpreter::formatting::CallBuiltinCacheKey::RegistryName("hex")
                 )
         ));
     }

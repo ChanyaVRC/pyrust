@@ -1140,6 +1140,49 @@ pub enum Insn {
         val_base: Reg,
         template_idx: DescIdx,
     },
+    /// Fused `R[dst] = f(R[arg])` where `f` (`names[name_idx]`) is a global
+    /// unary builtin (`abs`, `len`, `id`, `bool`, `ord`, `chr`, `str`) (#4163).
+    ///
+    /// Validates `name_idx` from `code.global_cache` in a single `env.borrow()`
+    /// with zero `OpaqueSlot` allocation and zero refcount traffic, reads
+    /// `&regs[arg]` in place without cloning, and falls back to exact CPython
+    /// left-to-right evaluation (`LoadGlobal(name_idx)`, `vm_read(arg)`, `Call`)
+    /// on cache miss, shadowed global, unset `arg`, audit/frame hooks, or
+    /// non-fast operand types.
+    CallGlobalUnary {
+        dst: Reg,
+        arg: Reg,
+        name_idx: u16,
+        expected_tag: u8,
+    },
+    /// Fused `R[dst] = isinstance(R[arg], T0)` (`t1_idx == u16::MAX`) or
+    /// `R[dst] = isinstance(R[arg], (T0, T1))` where `isinstance`, `T0`, and
+    /// optional `T1` are global loads (#4163).
+    ///
+    /// Validates `isinstance` and target `PyClass` bindings from
+    /// `code.global_cache` in a single `env.borrow()` with zero `OpaqueSlot`
+    /// allocation, zero `SmallTuple2` allocation, and zero `Rc<RefCell<PyClass>>`
+    /// clones. Falls back to exact CPython left-to-right evaluation
+    /// (`isinstance`, `arg`, `T0`, optional `T1`, `Call`) on miss, shadowed
+    /// binding, unset `arg`, custom metaclass/receiver hooks, or active frame
+    /// hooks.
+    IsInstanceGlobal {
+        dst: Reg,
+        arg: Reg,
+        fn_name_idx: u16,
+        t0_idx: u16,
+        t1_idx: u16,
+    },
+}
+
+impl Insn {
+    pub(crate) const UNARY_BUILTIN_ABS: u8 = 0;
+    pub(crate) const UNARY_BUILTIN_LEN: u8 = 1;
+    pub(crate) const UNARY_BUILTIN_ID: u8 = 2;
+    pub(crate) const UNARY_BUILTIN_BOOL: u8 = 3;
+    pub(crate) const UNARY_BUILTIN_ORD: u8 = 4;
+    pub(crate) const UNARY_BUILTIN_CHR: u8 = 5;
+    pub(crate) const UNARY_BUILTIN_STR: u8 = 6;
 }
 
 const _: () = {

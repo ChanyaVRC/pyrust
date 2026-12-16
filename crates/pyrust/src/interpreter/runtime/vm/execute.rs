@@ -1456,9 +1456,12 @@ impl Interpreter {
                     let name = pool_get!(code.names, *name_idx, "name");
                     vm_try!(self.check_local_binding(&regs[*reg as usize], name));
                 }
-                Insn::TypeIsGlobal { .. } | Insn::TypeIsGlobalJump { .. } => {
+                Insn::TypeIsGlobal { .. }
+                | Insn::TypeIsGlobalJump { .. }
+                | Insn::CallGlobalUnary { .. }
+                | Insn::IsInstanceGlobal { .. } => {
                     let mut jump_off: i32 = 0;
-                    vm_try!(self.exec_type_is_global_insn(
+                    vm_try!(self.exec_fused_global_builtin_insn(
                         code,
                         insn,
                         &mut regs,
@@ -1492,14 +1495,17 @@ impl Interpreter {
         }
     }
 
-    /// Out-of-line dispatcher for fused `TypeIsGlobal` / `TypeIsGlobalJump`
-    /// (#4154): keeps `run_bytecode_inner_impl`'s stack frame and switch layout
-    /// compact by unpacking the instruction operands out of line, validating
-    /// both `type` and target class globals from `code.global_cache` in a
-    /// single `self.env.borrow()` with zero `PyClass` clones/drops, and
-    /// delegating misses/hooks/unset operands to [`Self::exec_type_is_global_slow`].
+    /// Shared out-of-line dispatcher for fused global builtin opcodes
+    /// (`TypeIsGlobal`, `TypeIsGlobalJump`, `CallGlobalUnary`, and
+    /// `IsInstanceGlobal`) (#4154, #4163).
+    ///
+    /// Sharing one `#[inline(never)]` entry keeps `run_bytecode_inner_impl`'s
+    /// switch table, unwind edges, and stack frame identical to baseline while
+    /// validating global bindings from `code.global_cache` in a single
+    /// `self.env.borrow()` with zero `OpaqueSlot` allocation and zero refcount
+    /// traffic.
     #[inline(never)]
-    fn exec_type_is_global_insn(
+    fn exec_fused_global_builtin_insn(
         &mut self,
         code: &crate::bytecode::FnCode,
         insn: &crate::bytecode::Insn,
@@ -1507,54 +1513,118 @@ impl Interpreter {
         type_call_cache: &mut *const (),
         jump_off: &mut i32,
     ) -> Result<()> {
-        let (arg_reg, type_name_idx, target_name_idx) = match *insn {
-            crate::bytecode::Insn::TypeIsGlobal {
-                arg,
-                type_name_idx,
-                target_name_idx,
-                ..
-            }
-            | crate::bytecode::Insn::TypeIsGlobalJump {
-                arg,
-                type_name_idx,
-                target_name_idx,
-                ..
-            } => (arg, type_name_idx, target_name_idx),
-            _ => unreachable!("exec_type_is_global_insn called for non-TypeIsGlobal insn"),
-        };
-        let matched = match self.try_exec_type_is_global_fast(
-            code,
-            &regs[arg_reg as usize],
-            type_name_idx,
-            target_name_idx,
-            type_call_cache,
-        ) {
-            Some(m) => m,
-            None => self.exec_type_is_global_slow(
-                code,
-                regs,
-                arg_reg,
-                type_name_idx,
-                target_name_idx,
-                code.num_locals,
-            )?,
-        };
         match *insn {
-            crate::bytecode::Insn::TypeIsGlobal { dst, is_not, .. } => {
+            crate::bytecode::Insn::CallGlobalUnary {
+                dst,
+                arg,
+                name_idx,
+                expected_tag,
+            } => {
+                let result = match self.try_exec_call_global_unary_fast(
+                    code,
+                    &regs[arg as usize],
+                    name_idx,
+                    expected_tag,
+                    type_call_cache,
+                ) {
+                    Some(value) => value,
+                    None => self.exec_call_global_unary_slow(
+                        code,
+                        regs,
+                        arg,
+                        name_idx,
+                        code.num_locals,
+                    )?,
+                };
+                regs[dst as usize] = result;
+                Ok(())
+            }
+            crate::bytecode::Insn::IsInstanceGlobal {
+                dst,
+                arg,
+                fn_name_idx,
+                t0_idx,
+                t1_idx,
+            } => {
+                let result = match self.try_exec_isinstance_global_fast(
+                    code,
+                    &regs[arg as usize],
+                    fn_name_idx,
+                    t0_idx,
+                    t1_idx,
+                ) {
+                    Some(matched) => Value::bool_(matched),
+                    None => self.exec_isinstance_global_slow(
+                        code,
+                        regs,
+                        arg,
+                        fn_name_idx,
+                        t0_idx,
+                        t1_idx,
+                        code.num_locals,
+                    )?,
+                };
+                regs[dst as usize] = result;
+                Ok(())
+            }
+            crate::bytecode::Insn::TypeIsGlobal {
+                dst,
+                arg,
+                type_name_idx,
+                target_name_idx,
+                is_not,
+            } => {
+                let matched = match self.try_exec_type_is_global_fast(
+                    code,
+                    &regs[arg as usize],
+                    type_name_idx,
+                    target_name_idx,
+                    type_call_cache,
+                ) {
+                    Some(m) => m,
+                    None => self.exec_type_is_global_slow(
+                        code,
+                        regs,
+                        arg,
+                        type_name_idx,
+                        target_name_idx,
+                        code.num_locals,
+                    )?,
+                };
                 regs[dst as usize] = Value::bool_(matched ^ is_not);
+                Ok(())
             }
             crate::bytecode::Insn::TypeIsGlobalJump {
+                arg,
+                type_name_idx,
+                target_name_idx,
                 jump_if_match,
                 offset,
-                ..
             } => {
+                let matched = match self.try_exec_type_is_global_fast(
+                    code,
+                    &regs[arg as usize],
+                    type_name_idx,
+                    target_name_idx,
+                    type_call_cache,
+                ) {
+                    Some(m) => m,
+                    None => self.exec_type_is_global_slow(
+                        code,
+                        regs,
+                        arg,
+                        type_name_idx,
+                        target_name_idx,
+                        code.num_locals,
+                    )?,
+                };
                 if matched == jump_if_match {
                     *jump_off = offset;
                 }
+                Ok(())
             }
-            _ => unreachable!(),
+            _ => unreachable!("exec_fused_global_builtin_insn called for non-fused insn"),
         }
-        Ok(())
     }
 
     #[inline(always)]
@@ -1631,5 +1701,215 @@ impl Interpreter {
         let actual_type = self.call_function_expanded(type_fn, &call_args)?;
         let target_val = self.load_global_cached(code, target_name_idx)?;
         Ok(actual_type.is_identical_to(&target_val))
+    }
+
+    #[inline(always)]
+    fn try_exec_call_global_unary_fast(
+        &self,
+        code: &crate::bytecode::FnCode,
+        arg: &Value,
+        name_idx: u16,
+        expected_tag: u8,
+        type_call_cache: &mut *const (),
+    ) -> Option<Value> {
+        use crate::bytecode::Insn;
+
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || arg.is_unset() {
+            return None;
+        }
+        if expected_tag == Insn::UNARY_BUILTIN_STR || expected_tag == Insn::UNARY_BUILTIN_BOOL {
+            let cache = Self::direct_type_call_cache(type_call_cache);
+            let expected_ptr = if expected_tag == Insn::UNARY_BUILTIN_STR {
+                cache.str_class_ptr
+            } else {
+                cache.bool_class_ptr
+            };
+            let actual_ptr = {
+                let env = self.env.borrow();
+                let snapshot = env.namespace_cache_snapshot();
+                if snapshot.4 {
+                    return None;
+                }
+                code.global_cache
+                    .borrow()
+                    .get(name_idx as usize)?
+                    .lookup_py_class_ptr(
+                        snapshot.0,
+                        snapshot.1,
+                        snapshot.2,
+                        snapshot.3,
+                        |mirror_epoch, local_index, register| {
+                            env.namespace_fastlocal_cached_value(
+                                mirror_epoch,
+                                local_index,
+                                register,
+                            )
+                        },
+                        |index, key| env.namespace_root_slot_value(index, key),
+                    )?
+            };
+            if actual_ptr != expected_ptr {
+                return None;
+            }
+            return if expected_tag == Insn::UNARY_BUILTIN_STR {
+                cache.resolve_str_unary(arg)
+            } else {
+                Self::try_direct_builtin_bool(arg)
+            };
+        }
+        let builtin_name = {
+            let env = self.env.borrow();
+            let snapshot = env.namespace_cache_snapshot();
+            if snapshot.4 {
+                return None;
+            }
+            code.global_cache
+                .borrow()
+                .get(name_idx as usize)?
+                .lookup_builtin_name(
+                    snapshot.0,
+                    snapshot.1,
+                    snapshot.2,
+                    snapshot.3,
+                    |mirror_epoch, local_index, register| {
+                        env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                    },
+                    |index, key| env.namespace_root_slot_value(index, key),
+                )?
+        };
+        self.try_direct_tagged_unary_builtin_call(expected_tag, builtin_name, arg)
+    }
+
+    /// Cold fallback for `CallGlobalUnary` (#4163), preserving exact CPython
+    /// left-to-right evaluation order: `LoadGlobal(name_idx)`, `vm_read(arg)`,
+    /// then `Call`.
+    #[cold]
+    #[inline(never)]
+    fn exec_call_global_unary_slow(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        regs: &RegSlice,
+        arg_reg: crate::bytecode::Reg,
+        name_idx: u16,
+        num_locals: u32,
+    ) -> Result<Value> {
+        let callee = self.load_global_cached(code, name_idx)?;
+        let arg_val = vm_read(regs, arg_reg, num_locals)?;
+        let call_args = [ExpandedCallArg {
+            name: None,
+            value: arg_val,
+        }];
+        self.call_function_expanded(callee, &call_args)
+    }
+
+    #[inline(always)]
+    fn try_exec_isinstance_global_fast(
+        &self,
+        code: &crate::bytecode::FnCode,
+        arg: &Value,
+        fn_name_idx: u16,
+        t0_idx: u16,
+        t1_idx: u16,
+    ) -> Option<bool> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || arg.is_unset() {
+            return None;
+        }
+        let env = self.env.borrow();
+        let snapshot = env.namespace_cache_snapshot();
+        if snapshot.4 {
+            return None;
+        }
+        let global_cache = code.global_cache.borrow();
+        let builtin_name = global_cache
+            .get(fn_name_idx as usize)?
+            .lookup_builtin_name(
+                snapshot.0,
+                snapshot.1,
+                snapshot.2,
+                snapshot.3,
+                |mirror_epoch, local_index, register| {
+                    env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                },
+                |index, key| env.namespace_root_slot_value(index, key),
+            )?;
+        if !Self::is_canonical_isinstance_builtin(builtin_name) {
+            return None;
+        }
+        let t0_entry = global_cache.get(t0_idx as usize)?;
+        if t1_idx == u16::MAX {
+            return t0_entry.with_py_class(
+                snapshot.0,
+                snapshot.1,
+                snapshot.2,
+                snapshot.3,
+                |mirror_epoch, local_index, register| {
+                    env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                },
+                |index, key| env.namespace_root_slot_value(index, key),
+                |t0| crate::interpreter::isinstance_fast_class(arg, t0),
+            );
+        }
+        let t1_entry = global_cache.get(t1_idx as usize)?;
+        t0_entry.with_py_class(
+            snapshot.0,
+            snapshot.1,
+            snapshot.2,
+            snapshot.3,
+            |mirror_epoch, local_index, register| {
+                env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+            },
+            |index, key| env.namespace_root_slot_value(index, key),
+            |t0| {
+                t1_entry.with_py_class(
+                    snapshot.0,
+                    snapshot.1,
+                    snapshot.2,
+                    snapshot.3,
+                    |mirror_epoch, local_index, register| {
+                        env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                    },
+                    |index, key| env.namespace_root_slot_value(index, key),
+                    |t1| crate::interpreter::isinstance_fast_pair(arg, t0, t1),
+                )
+            },
+        )
+    }
+
+    /// Cold fallback for `IsInstanceGlobal` (#4163), preserving exact CPython
+    /// left-to-right evaluation order: `isinstance`, `arg`, `T0`, optional `T1`
+    /// (packed into `(T0, T1)`), then `Call`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_isinstance_global_slow(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        regs: &RegSlice,
+        arg_reg: crate::bytecode::Reg,
+        fn_name_idx: u16,
+        t0_idx: u16,
+        t1_idx: u16,
+        num_locals: u32,
+    ) -> Result<Value> {
+        let fn_val = self.load_global_cached(code, fn_name_idx)?;
+        let arg_val = vm_read(regs, arg_reg, num_locals)?;
+        let t0_val = self.load_global_cached(code, t0_idx)?;
+        let classinfo = if t1_idx == u16::MAX {
+            t0_val
+        } else {
+            let t1_val = self.load_global_cached(code, t1_idx)?;
+            Value::tuple(vec![t0_val, t1_val])
+        };
+        let call_args = [
+            ExpandedCallArg {
+                name: None,
+                value: arg_val,
+            },
+            ExpandedCallArg {
+                name: None,
+                value: classinfo,
+            },
+        ];
+        self.call_function_expanded(fn_val, &call_args)
     }
 }

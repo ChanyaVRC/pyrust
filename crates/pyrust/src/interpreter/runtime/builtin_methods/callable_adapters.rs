@@ -170,7 +170,7 @@ impl DirectTypeCallCache {
     /// `BigInt`s, floats, unset registers, and all other types return `None`
     /// and fall back to canonical `str()` dispatch.
     #[inline(never)]
-    fn resolve_str_unary(&self, argument: &Value) -> Option<Value> {
+    pub(super) fn resolve_str_unary(&self, argument: &Value) -> Option<Value> {
         if let Some(n) = argument.as_inline_int() {
             return Some(Value::int_string(n));
         }
@@ -330,12 +330,15 @@ impl Interpreter {
     ///   `frozenset`/dict views, and exact `collections.deque` with its native
     ///   `__len__` descriptor and backing storage).
     /// - `id(x)` (#2956): reads the one canonical definition,
-    ///   [`Value::object_id`], so the fast path cannot disagree with the
-    ///   registered builtin.
+    ///   [`Value::object_id`], guarded by `!self.audit_hooks_active`.
+    /// - `abs(x)`, `bool(x)`, `ord(x)`, `chr(x)` (#4163): exact primitive/
+    ///   container fast paths with clean fallback for subclasses, `PyInstance`,
+    ///   surrogates, `i64::MIN`, and error cases.
     ///
     /// Returns `None` for any other builtin, uninitialized register slots,
-    /// `range` lengths overflowing `i64`, subclasses/custom `__len__`, or
-    /// non-container values so the caller falls through to canonical dispatch.
+    /// `range` lengths overflowing `i64`, subclasses/custom dunders, or
+    /// unsupported/error values so the caller falls through to canonical
+    /// dispatch.
     #[inline]
     pub(super) fn try_direct_unary_builtin_call(
         &self,
@@ -348,8 +351,144 @@ impl Interpreter {
         match builtin_name {
             "len" => Self::try_direct_builtin_len(argument),
             "id" if !self.audit_hooks_active => Some(argument.object_id()),
+            "abs" | "bool" | "ord" | "chr" => {
+                Self::try_direct_unary_builtin_call_ext(builtin_name, argument)
+            }
             _ => None,
         }
+    }
+
+    #[inline(never)]
+    fn try_direct_unary_builtin_call_ext(
+        builtin_name: &'static str,
+        argument: &Value,
+    ) -> Option<Value> {
+        match builtin_name {
+            "abs" => Self::try_direct_builtin_abs(argument),
+            "bool" => Self::try_direct_builtin_bool(argument),
+            "ord" => Self::try_direct_builtin_ord_inline(argument),
+            "chr" => Self::try_direct_builtin_chr_inline(argument),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_direct_builtin_abs(argument: &Value) -> Option<Value> {
+        if let Some(n) = argument.as_inline_int() {
+            return Some(Value::int(n.abs()));
+        }
+        match argument.kind() {
+            ValueKind::Int(n) => n.checked_abs().map(Value::int),
+            ValueKind::Bool(b) => Some(Value::int(i64::from(b))),
+            ValueKind::Float(f) => Some(Value::float(f.abs())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_direct_builtin_bool(argument: &Value) -> Option<Value> {
+        if let Some(b) = argument.try_scalar_truthiness() {
+            return Some(Value::bool_(b));
+        }
+        if let Some(len) = argument.list_len() {
+            return Some(Value::bool_(len != 0));
+        }
+        match argument.kind() {
+            ValueKind::Int(n) => Some(Value::bool_(n != 0)),
+            ValueKind::Float(f) => Some(Value::bool_(f != 0.0)),
+            ValueKind::Str(s) => Some(Value::bool_(!s.is_empty())),
+            ValueKind::Bytes(b) => Some(Value::bool_(!b.is_empty())),
+            ValueKind::Tuple(items) => Some(Value::bool_(!items.is_empty())),
+            ValueKind::Dict(d) => Some(Value::bool_(!d.is_empty())),
+            ValueKind::Set(s) => Some(Value::bool_(!s.is_empty())),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn try_direct_builtin_bool_cold(argument: &Value) -> Option<Value> {
+        if argument.is_unset() {
+            return None;
+        }
+        Self::try_direct_builtin_bool(argument)
+    }
+
+    #[inline(always)]
+    pub(super) fn try_direct_builtin_ord_inline(argument: &Value) -> Option<Value> {
+        if let Some(s) = argument.as_str() {
+            let bytes = s.as_bytes();
+            if bytes.len() == 1 && bytes[0] < 0x80 {
+                return Some(Value::int(i64::from(bytes[0])));
+            }
+            let mut cps = pyrust_core::cesu8_codepoints(s);
+            let first = cps.next()?;
+            return cps.next().is_none().then(|| Value::int(i64::from(first)));
+        }
+        if let ValueKind::Bytes(b) = argument.kind() {
+            return (b.len() == 1).then(|| Value::int(i64::from(b[0])));
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(super) fn try_direct_builtin_chr_inline(argument: &Value) -> Option<Value> {
+        if let Some(n) = argument.as_inline_int() {
+            if (0..=0x10_FFFF).contains(&n)
+                && let Some(ch) = char::from_u32(n as u32)
+            {
+                let mut buf = [0u8; 4];
+                return Some(Value::string(ch.encode_utf8(&mut buf)));
+            }
+            return None;
+        }
+        if argument.is_bool() {
+            return Some(Value::string(if argument.as_bool() {
+                "\x01"
+            } else {
+                "\x00"
+            }));
+        }
+        None
+    }
+
+    /// Dispatch a fused `CallGlobalUnary` builtin-function hit by its
+    /// optimizer-assigned `expected_tag` and live global-cache `builtin_name`
+    /// (#4163). Keeps concrete Python builtin names confined to
+    /// `builtin_methods`.
+    #[inline(always)]
+    pub(super) fn try_direct_tagged_unary_builtin_call(
+        &self,
+        expected_tag: u8,
+        builtin_name: &'static str,
+        argument: &Value,
+    ) -> Option<Value> {
+        use crate::bytecode::Insn;
+
+        match expected_tag {
+            Insn::UNARY_BUILTIN_ABS if builtin_name == "abs" => {
+                Self::try_direct_builtin_abs(argument)
+            }
+            Insn::UNARY_BUILTIN_LEN if builtin_name == "len" => {
+                Self::try_direct_builtin_len(argument)
+            }
+            Insn::UNARY_BUILTIN_ID if builtin_name == "id" && !self.audit_hooks_active => {
+                Some(argument.object_id())
+            }
+            Insn::UNARY_BUILTIN_ORD if builtin_name == "ord" => {
+                Self::try_direct_builtin_ord_inline(argument)
+            }
+            Insn::UNARY_BUILTIN_CHR if builtin_name == "chr" => {
+                Self::try_direct_builtin_chr_inline(argument)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a zero-clone global-cache builtin hit names canonical
+    /// `isinstance` (#4163).
+    #[inline(always)]
+    pub(super) fn is_canonical_isinstance_builtin(builtin_name: &'static str) -> bool {
+        builtin_name == "isinstance"
     }
 
     /// Direct zero-dispatch fast path for canonical 2-argument builtins at
@@ -429,6 +568,9 @@ impl Interpreter {
         if cache.str_class_ptr == class_ptr {
             return cache.resolve_str_unary(argument);
         }
+        if cache.bool_class_ptr == class_ptr {
+            return Self::try_direct_builtin_bool_cold(argument);
+        }
         None
     }
 
@@ -441,7 +583,7 @@ impl Interpreter {
     }
 
     #[inline]
-    fn try_direct_builtin_len(argument: &Value) -> Option<Value> {
+    pub(super) fn try_direct_builtin_len(argument: &Value) -> Option<Value> {
         // Check `list` first via its dedicated tag accessor so the hottest
         // container shape avoids materialising a full `ValueKind`.
         if let Some(length) = argument.list_len() {

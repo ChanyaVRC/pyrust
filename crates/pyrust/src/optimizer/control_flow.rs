@@ -44,4 +44,5 @@ include!("control_flow/compaction.rs");
 include!("control_flow/string_concat.rs");
 include!("control_flow/cross_jumping.rs");
 include!("control_flow/type_is_fusion.rs");
+include!("control_flow/builtin_call_fusion.rs");
 include!("control_flow/for_loop_rotation.rs");

@@ -74,6 +74,8 @@ fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
             | ForIterBackInt(..)
             | TypeIsGlobal { .. }
             | TypeIsGlobalJump { .. }
+            | CallGlobalUnary { .. }
+            | IsInstanceGlobal { .. }
     )
 }
 

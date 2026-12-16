@@ -110,7 +110,9 @@ fn insn_reads_reg(insn: &Insn, descs: &[InsnDesc], r: u32) -> bool {
         | PushExcContext(s)
         | SyncModuleGlobal(s, _)
         | TypeIsGlobal { arg: s, .. }
-        | TypeIsGlobalJump { arg: s, .. } => *s == r,
+        | TypeIsGlobalJump { arg: s, .. }
+        | CallGlobalUnary { arg: s, .. }
+        | IsInstanceGlobal { arg: s, .. } => *s == r,
         MatchExceptStar(desc_idx, _) => {
             let desc = descs[*desc_idx as usize].as_match_except_star();
             desc.type_reg == r || desc.src_group == r
@@ -343,7 +345,9 @@ fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(u32)) {
         | PushExcContext(s)
         | SyncModuleGlobal(s, _)
         | TypeIsGlobal { arg: s, .. }
-        | TypeIsGlobalJump { arg: s, .. } => f(*s),
+        | TypeIsGlobalJump { arg: s, .. }
+        | CallGlobalUnary { arg: s, .. }
+        | IsInstanceGlobal { arg: s, .. } => f(*s),
         MatchExceptStar(desc_idx, _) => {
             let desc = descs[*desc_idx as usize].as_match_except_star();
             f(desc.type_reg);
