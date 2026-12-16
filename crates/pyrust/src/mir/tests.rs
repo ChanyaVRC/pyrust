@@ -1907,3 +1907,272 @@ fn mir_pipeline_ctx_invalidation_and_rpo_semantics_4171() {
     assert_eq!(ctx.infer_types_runs, 3);
     assert_eq!(ctx.dom_compute_runs, 2);
 }
+
+// ── Generalized windowed emission (#4177, Phase 4A) ──────────────────────────
+
+fn lowered_fn(src: &str) -> crate::bytecode::FnCode {
+    let mut mir = lower_source_fn(src, "f");
+    run_mir_passes(&mut mir);
+    verify_mir(&mir).unwrap();
+    lower_mir_to_fncode(&mir)
+}
+
+#[test]
+fn windowed_make_function_eliminates_default_and_annotation_moves_4177() {
+    use crate::bytecode::Insn;
+
+    // Contiguous constant defaults: 0 Moves before MakeFunction.
+    let def_code =
+        lowered_fn("def f():\n    def inner(y=1, z=2):\n        return y + z\n    return inner\n");
+    let mf_pc = def_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeFunction(..)))
+        .expect("expected MakeFunction");
+    assert_eq!(
+        total_moves(&def_code.insns[..mf_pc]),
+        0,
+        "def inner(y=1, z=2) should emit 0 Moves before MakeFunction: {:?}",
+        def_code.insns
+    );
+
+    // Contiguous global annotations: 0 Moves before MakeFunction.
+    let annot_code =
+        lowered_fn("def f():\n    def g(x: int) -> int:\n        return x\n    return g\n");
+    let annot_mf_pc = annot_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeFunction(..)))
+        .expect("expected MakeFunction");
+    assert_eq!(
+        total_moves(&annot_code.insns[..annot_mf_pc]),
+        0,
+        "def g(x: int) -> int should emit 0 Moves before MakeFunction: {:?}",
+        annot_code.insns
+    );
+
+    // Dual window: non-contiguous defaults `[local a, LoadConst 2]` + contiguous
+    // annotations `[LoadGlobal int, LoadGlobal str, LoadGlobal bool]`.
+    // Only local `a` should Move; `2`, `int`, `str`, `bool` need 0 Moves.
+    let mixed_code = lowered_fn(
+        "def f(a):\n    def g(x: int = a, y: str = 2) -> bool:\n        return (x, y)\n    return g\n",
+    );
+    let mixed_mf_pc = mixed_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeFunction(..)))
+        .expect("expected MakeFunction");
+    assert_eq!(
+        total_moves(&mixed_code.insns[..mixed_mf_pc]),
+        1,
+        "only local default `a` should Move before MakeFunction: {:?}",
+        mixed_code.insns
+    );
+
+    // Dual window where BOTH defaults and annotations are non-contiguous
+    // (`t` reused across two annotations and `b` out-of-order with const `1`).
+    // Both windows pack contiguously without overlapping.
+    let dual_code = lowered_fn(
+        "def f(a, b, t):\n    def g(x: t = b, y: int = 1) -> t:\n        return (x, y, a)\n    return g\n",
+    );
+    let dual_mf_pc = dual_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeFunction(..)))
+        .expect("expected MakeFunction");
+    let Insn::MakeFunction(desc_idx) = dual_code.insns[dual_mf_pc] else {
+        unreachable!()
+    };
+    let desc = dual_code.descs[desc_idx as usize].as_make_function();
+    assert_eq!(desc.defs_n, 2);
+    assert_eq!(desc.annots_n, 3);
+    assert_eq!(
+        desc.annots_base,
+        desc.defs_base + desc.defs_n,
+        "dual non-contiguous MakeFunction windows must pack disjointly: {desc:?}"
+    );
+    // `b`, `t`, `t` move (3 Moves); `LoadConst 1` and `LoadGlobal int` retarget directly.
+    assert_eq!(
+        total_moves(&dual_code.insns[..dual_mf_pc]),
+        3,
+        "LoadConst 1 and LoadGlobal int must retarget without Moves: {:?}",
+        dual_code.insns
+    );
+}
+
+#[test]
+fn windowed_make_class_eliminates_base_and_kwarg_moves_4177() {
+    use crate::bytecode::Insn;
+
+    // Single global base: 0 Moves before MakeClass.
+    let c1 = lowered_fn("def f():\n    class C(object):\n        pass\n    return C\n");
+    let mc1 = c1
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeClass(..)))
+        .expect("expected MakeClass");
+    assert_eq!(
+        total_moves(&c1.insns[..mc1]),
+        0,
+        "class C(object) should emit 0 Moves before MakeClass: {:?}",
+        c1.insns
+    );
+
+    // Contiguous local bases + metaclass: 0 Moves before MakeClass.
+    let c2 = lowered_fn(
+        "def f(A, B):\n    class C(A, B, metaclass=type):\n        pass\n    return C\n",
+    );
+    let mc2 = c2
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeClass(..)))
+        .expect("expected MakeClass");
+    assert_eq!(
+        total_moves(&c2.insns[..mc2]),
+        0,
+        "class C(A, B, metaclass=type) should emit 0 Moves before MakeClass: {:?}",
+        c2.insns
+    );
+
+    // Non-contiguous bases `[A, object]` + non-contiguous kwargs `[1, x]`:
+    // `object` and `1` retarget; only `A` and `x` Move.
+    let c3 =
+        lowered_fn("def f(A, x):\n    class C(A, object, k=1, m=x):\n        pass\n    return C\n");
+    let mc3 = c3
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::MakeClass(..)))
+        .expect("expected MakeClass");
+    let Insn::MakeClass(desc_idx) = c3.insns[mc3] else {
+        unreachable!()
+    };
+    let desc = c3.descs[desc_idx as usize].as_make_class();
+    assert_eq!(desc.bases_n, 2);
+    assert_eq!(desc.kwarg_n, 2);
+    assert_eq!(
+        desc.kwarg_base,
+        desc.bases_base + desc.bases_n,
+        "dual non-contiguous MakeClass windows must pack disjointly: {desc:?}"
+    );
+    assert_eq!(
+        total_moves(&c3.insns[..mc3]),
+        2,
+        "only locals `A` and `x` should Move before MakeClass: {:?}",
+        c3.insns
+    );
+}
+
+#[test]
+fn windowed_build_dict_eliminates_const_moves_4177() {
+    use crate::bytecode::Insn;
+
+    // All-constant non-str-key dict `{1: 2, 3: 4}`: 0 Moves before BuildDict.
+    let d_int = lowered_insns("def f():\n    return {1: 2, 3: 4}\n");
+    let bd1 = d_int
+        .iter()
+        .position(|i| matches!(i, Insn::BuildDict(..)))
+        .expect("expected BuildDict");
+    assert_eq!(
+        total_moves(&d_int[..bd1]),
+        0,
+        "{{1: 2, 3: 4}} should emit 0 Moves before BuildDict: {d_int:?}"
+    );
+
+    // Variable keys + constant values `{a: 1, b: 2}`: only locals `a` and `b` Move;
+    // `1` and `2` retarget directly into window slots `base+1` and `base+3`.
+    let d_var = lowered_insns("def f(a, b):\n    return {a: 1, b: 2}\n");
+    let bd2 = d_var
+        .iter()
+        .position(|i| matches!(i, Insn::BuildDict(..)))
+        .expect("expected BuildDict");
+    let Insn::BuildDict(_, base, 2, _) = d_var[bd2] else {
+        panic!("expected BuildDict(_, _, 2, _): {d_var:?}");
+    };
+    assert_eq!(
+        total_moves(&d_var[..bd2]),
+        2,
+        "{{a: 1, b: 2}} should only Move `a` and `b` (no LoadConst->Move): {d_var:?}"
+    );
+    assert!(
+        d_var[..bd2]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadConst(d, _) if *d == base + 1))
+            && d_var[..bd2]
+                .iter()
+                .any(|i| matches!(i, Insn::LoadConst(d, _) if *d == base + 3)),
+        "constant dict values must retarget directly into base+1 and base+3: {d_var:?}"
+    );
+}
+
+#[test]
+fn windowed_build_string_eliminates_fstring_moves_4177() {
+    use crate::bytecode::Insn;
+
+    for src in [
+        "def f(a, b):\n    return f\"{a}-{b}\"\n",
+        "def f(a, b):\n    return f\"pre-{a}-{b}-post\"\n",
+        "def f(a, b):\n    s = f\"{a}-{b}\"\n    return (s, a, b)\n",
+    ] {
+        let insns = lowered_insns(src);
+        let bs = insns
+            .iter()
+            .position(|i| matches!(i, Insn::BuildString(..)))
+            .expect("expected BuildString");
+        assert_eq!(
+            total_moves(&insns[..bs]),
+            0,
+            "f-string should emit 0 Moves before BuildString for {src}: {insns:?}"
+        );
+    }
+}
+
+#[test]
+fn windowed_slice_ops_eliminate_moves_4177() {
+    use crate::bytecode::Insn;
+
+    // `arr[i:j:2]`: `[i, j, 2]` occupy consecutive registers -> 0 Moves!
+    let gs1 = lowered_insns("def f(arr, i, j):\n    return arr[i:j:2]\n");
+    let gs1_pc = gs1
+        .iter()
+        .position(|i| matches!(i, Insn::GetSlice(..)))
+        .expect("expected GetSlice");
+    assert_eq!(
+        total_moves(&gs1[..gs1_pc]),
+        0,
+        "arr[i:j:2] should emit 0 Moves before GetSlice: {gs1:?}"
+    );
+
+    // Reversed locals `arr[i:j:2]` with params `(arr, j, i)`: `[i, j, 2]` is
+    // non-contiguous, so `LoadConst 2` retargets into `base + 2` and only `i, j` Move.
+    let gs2 = lowered_insns("def f(arr, j, i):\n    return arr[i:j:2]\n");
+    let gs2_pc = gs2
+        .iter()
+        .position(|i| matches!(i, Insn::GetSlice(..)))
+        .expect("expected GetSlice");
+    let Insn::GetSlice(_, _, base) = gs2[gs2_pc] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&gs2[..gs2_pc]),
+        2,
+        "only `i` and `j` should Move before GetSlice: {gs2:?}"
+    );
+    assert!(
+        gs2[..gs2_pc]
+            .iter()
+            .any(|i| matches!(i, Insn::LoadConst(d, _) if *d == base + 2)),
+        "constant slice step 2 must retarget directly into base+2: {gs2:?}"
+    );
+
+    // `BuildSlice` (via `del arr[i:j:2]`): 0 Moves before BuildSlice.
+    let bs = lowered_insns("def f(arr, i, j):\n    del arr[i:j:2]\n");
+    let bs_pc = bs
+        .iter()
+        .position(|i| matches!(i, Insn::BuildSlice(..)))
+        .expect("expected BuildSlice");
+    assert_eq!(
+        total_moves(&bs[..bs_pc]),
+        0,
+        "del arr[i:j:2] should emit 0 Moves before BuildSlice: {bs:?}"
+    );
+}

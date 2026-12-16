@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 
 use crate::ast::CaretSpan;
-use crate::bytecode::{Insn, InsnDesc, NO_ARGS_SPLAT, NO_KWARGS, Reg, push_desc};
+use crate::bytecode::{Insn, InsnDesc, NO_ARGS_SPLAT, NO_KWARGS, NO_METACLASS, Reg, push_desc};
 use crate::value::ValueKind;
 
 use crate::mir::insn_info::materialize_side_effect_insn;
@@ -173,7 +173,7 @@ impl BytecodeEmitter<'_> {
                     self.emit(Insn::Unpack(first, use_regs[0], *n), ln, sp);
                     return;
                 }
-                if self.try_emit_windowed_call_insn(
+                if self.try_emit_windowed_insn(
                     block_start_pc,
                     insn,
                     uses,
@@ -310,12 +310,105 @@ impl BytecodeEmitter<'_> {
         }
     }
 
-    /// Lower call-family `SideEffectInsn`s that populate a scratch argument window
-    /// (`CallMethod`, `CallKw`, `CallMethodKw`, `CallSuperMethod`, `CallExArgs`)
-    /// using [`Self::emit_window_operands`] so trailing single-use loads write
-    /// directly into the window without redundant `Move`s.
+    /// Populate a contiguous read-only operand window for `slot_vals` / `slot_regs`.
+    ///
+    /// When the operands already occupy consecutive registers (`r, r + 1, ...`),
+    /// reuse `r` directly in place with zero `Move`s and zero scratch growth.
+    /// Otherwise populate `self.scratch_base ..` via [`Self::emit_window_operands`].
+    fn emit_read_window_or_reuse(
+        &mut self,
+        block_start_pc: usize,
+        slot_vals: &[Val],
+        slot_regs: &[Reg],
+        ln: u32,
+        sp: CaretSpan,
+    ) -> Reg {
+        debug_assert_eq!(slot_vals.len(), slot_regs.len());
+        if is_contiguous_window(slot_regs) {
+            return slot_regs[0];
+        }
+        let base = self.scratch_base;
+        self.emit_window_operands(block_start_pc, base, slot_vals, ln, sp);
+        base
+    }
+
+    /// Populate two contiguous read-only operand windows `(regs_a, regs_b)`
+    /// belonging to a single instruction (`MakeFunction` or `MakeClass`).
+    ///
+    /// - Any window that is already contiguous (and allowed in place) is reused
+    ///   directly with zero `Move`s.
+    /// - When only one window needs materialization, it targets `self.scratch_base`
+    ///   without disturbing the in-place window (all SSA registers lie below
+    ///   `self.scratch_base`, and any value shared across both windows has
+    ///   `use_count >= 2` so `emit_window_operands` will not retarget it).
+    /// - When both windows need materialization, `combined_vals` (`[vals_a..., vals_b...]`)
+    ///   is emitted in a single `emit_window_operands` call at `self.scratch_base`
+    ///   so trailing loads across both windows can retarget in one pass.
     #[allow(clippy::too_many_arguments)]
-    fn try_emit_windowed_call_insn(
+    fn emit_dual_read_windows(
+        &mut self,
+        block_start_pc: usize,
+        combined_vals: &[Val],
+        regs_a: &[Reg],
+        regs_b: &[Reg],
+        allow_in_place_b: bool,
+        ln: u32,
+        sp: CaretSpan,
+    ) -> (Reg, Reg) {
+        let len_a = regs_a.len();
+        let len_b = regs_b.len();
+        debug_assert_eq!(combined_vals.len(), len_a + len_b);
+        let a_in_place = len_a == 0 || is_contiguous_window(regs_a);
+        let b_in_place = len_b == 0 || (allow_in_place_b && is_contiguous_window(regs_b));
+        match (a_in_place, b_in_place) {
+            (true, true) => (
+                if len_a == 0 {
+                    self.scratch_base
+                } else {
+                    regs_a[0]
+                },
+                if len_b == 0 {
+                    self.scratch_base
+                } else {
+                    regs_b[0]
+                },
+            ),
+            (true, false) => {
+                let base_a = if len_a == 0 {
+                    self.scratch_base
+                } else {
+                    regs_a[0]
+                };
+                let base_b = self.scratch_base;
+                self.emit_window_operands(block_start_pc, base_b, &combined_vals[len_a..], ln, sp);
+                (base_a, base_b)
+            }
+            (false, true) => {
+                let base_a = self.scratch_base;
+                self.emit_window_operands(block_start_pc, base_a, &combined_vals[..len_a], ln, sp);
+                let base_b = if len_b == 0 {
+                    self.scratch_base
+                } else {
+                    regs_b[0]
+                };
+                (base_a, base_b)
+            }
+            (false, false) => {
+                let base = self.scratch_base;
+                self.emit_window_operands(block_start_pc, base, combined_vals, ln, sp);
+                (base, base + len_a as Reg)
+            }
+        }
+    }
+
+    /// Lower windowed `SideEffectInsn`s (`CallMethod`, `CallKw`, `CallMethodKw`,
+    /// `CallSuperMethod`, `CallExArgs`, `BuildConstKeyDict`, `BuildDict`,
+    /// `BuildString`, `BuildSlice`, `GetSlice`, `MakeFunction`, `MakeClass`)
+    /// using in-place contiguous window reuse and [`Self::emit_window_operands`]
+    /// so trailing single-use loads write directly into the window without
+    /// redundant `Move`s.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_windowed_insn(
         &mut self,
         block_start_pc: usize,
         insn: &Insn,
@@ -424,18 +517,8 @@ impl BytecodeEmitter<'_> {
                 let new_desc = self.func.descs[*template_idx as usize].clone();
                 let n = new_desc.as_const_key_dict().keys.len();
                 debug_assert_eq!(uses.len(), n);
-                let can_reuse_in_place = !use_regs.is_empty()
-                    && use_regs
-                        .iter()
-                        .enumerate()
-                        .all(|(k, &r)| r == use_regs[0] + k as Reg);
-                let val_base = if can_reuse_in_place {
-                    use_regs[0]
-                } else {
-                    let base = self.scratch_base;
-                    self.emit_window_operands(block_start_pc, base, uses, ln, sp);
-                    base
-                };
+                let val_base =
+                    self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
                 let new_idx = push_desc(&mut self.descs, new_desc);
                 self.emit(
                     Insn::BuildConstKeyDict {
@@ -446,6 +529,95 @@ impl BytecodeEmitter<'_> {
                     ln,
                     sp,
                 );
+                true
+            }
+            Insn::BuildDict(_, _, n, key_kind_hint) => {
+                debug_assert_eq!(uses.len(), (*n as usize) * 2);
+                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                self.emit(
+                    Insn::BuildDict(effective_defs[0], base, *n, *key_kind_hint),
+                    ln,
+                    sp,
+                );
+                true
+            }
+            Insn::BuildString(_, _, n) => {
+                debug_assert_eq!(uses.len(), *n as usize);
+                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                self.emit(Insn::BuildString(effective_defs[0], base, *n), ln, sp);
+                true
+            }
+            Insn::BuildSlice(_, _) => {
+                debug_assert_eq!(uses.len(), 3);
+                let base = self.emit_read_window_or_reuse(block_start_pc, uses, use_regs, ln, sp);
+                self.emit(Insn::BuildSlice(effective_defs[0], base), ln, sp);
+                true
+            }
+            Insn::GetSlice(_, _, _) => {
+                debug_assert_eq!(uses.len(), 4);
+                let base = self.emit_read_window_or_reuse(
+                    block_start_pc,
+                    &uses[1..],
+                    &use_regs[1..],
+                    ln,
+                    sp,
+                );
+                self.emit(Insn::GetSlice(effective_defs[0], use_regs[0], base), ln, sp);
+                true
+            }
+            Insn::MakeFunction(desc_idx) => {
+                let mut desc = *self.func.descs[*desc_idx as usize].as_make_function();
+                let defs_len = desc.defs_n as usize;
+                let annots_len = desc.annots_n as usize;
+                debug_assert_eq!(uses.len(), defs_len + annots_len);
+                let (defs_base, annots_base) = self.emit_dual_read_windows(
+                    block_start_pc,
+                    uses,
+                    &use_regs[..defs_len],
+                    &use_regs[defs_len..],
+                    true,
+                    ln,
+                    sp,
+                );
+                desc.dst = effective_defs[0];
+                desc.defs_base = defs_base;
+                desc.annots_base = annots_base;
+                let new_idx = push_desc(&mut self.descs, InsnDesc::MakeFunction(desc));
+                self.emit(Insn::MakeFunction(new_idx), ln, sp);
+                true
+            }
+            Insn::MakeClass(desc_idx) => {
+                let mut desc = *self.func.descs[*desc_idx as usize].as_make_class();
+                let mut cursor = 0usize;
+                if desc.meta_reg != NO_METACLASS {
+                    desc.meta_reg = use_regs[0];
+                    cursor = 1;
+                }
+                let bases_len = desc.bases_n as usize;
+                let kwarg_len = desc.kwarg_n as usize;
+                debug_assert_eq!(uses.len(), cursor + bases_len + kwarg_len);
+                let bases_regs = &use_regs[cursor..cursor + bases_len];
+                let kwarg_regs = &use_regs[cursor + bases_len..];
+                // `exec_make_class[_meta]` clones kwarg slots directly without
+                // `vm_read`, so only reuse temp kwarg windows (`>= num_locals`)
+                // in place and copy local slots via `Move`.
+                let allow_kwarg_in_place = kwarg_regs
+                    .first()
+                    .is_some_and(|&r| r >= self.func.num_locals);
+                let (bases_base, kwarg_base) = self.emit_dual_read_windows(
+                    block_start_pc,
+                    &uses[cursor..],
+                    bases_regs,
+                    kwarg_regs,
+                    allow_kwarg_in_place,
+                    ln,
+                    sp,
+                );
+                desc.dst = effective_defs[0];
+                desc.bases_base = bases_base;
+                desc.kwarg_base = kwarg_base;
+                let new_idx = push_desc(&mut self.descs, InsnDesc::MakeClass(desc));
+                self.emit(Insn::MakeClass(new_idx), ln, sp);
                 true
             }
             _ => false,
@@ -566,4 +738,13 @@ impl BytecodeEmitter<'_> {
         };
         self.emit(insn, ln, sp);
     }
+}
+
+#[inline]
+fn is_contiguous_window(regs: &[Reg]) -> bool {
+    !regs.is_empty()
+        && regs
+            .iter()
+            .enumerate()
+            .all(|(k, &r)| r == regs[0] + k as Reg)
 }
