@@ -110,30 +110,50 @@ impl Interpreter {
         class: &Rc<RefCell<PyClass>>,
         plan: &PlainClassPlan,
     ) -> Result<Value> {
-        let argument_base = (function_register + 1) as usize;
-        let argument_end = argument_base + argument_count as usize;
-        let args = &(**registers)[argument_base..argument_end];
-        if args.iter().any(Value::is_unset) {
-            for offset in 0..crate::bytecode::Reg::from(argument_count) {
-                let register = function_register + 1 + offset;
-                if registers[register as usize].is_unset() {
-                    vm_read(registers, register, number_of_locals)?;
+        let (exception, pending) = if argument_count == 0 {
+            match &plan.shape {
+                PlainClassShape::BaseLayoutException => {
+                    Value::py_instance_exc_base_pooled(Rc::clone(class), Value::empty_tuple(), 2)
+                }
+                PlainClassShape::StopIterationLayout => Value::py_instance_exc_stop_iter_pooled(
+                    Rc::clone(class),
+                    Value::empty_tuple(),
+                    Value::none(),
+                ),
+                PlainClassShape::AllocationOnly
+                | PlainClassShape::PythonInit { .. }
+                | PlainClassShape::NativeInit { .. }
+                | PlainClassShape::NativeInitFast { .. }
+                | PlainClassShape::NativeNew { .. } => {
+                    unreachable!("construct_planned_exception_from_regs requires an exception plan")
                 }
             }
-        }
-        let (exception, pending) = match &plan.shape {
-            PlainClassShape::BaseLayoutException => {
-                instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
+        } else {
+            let argument_base = (function_register + 1) as usize;
+            let argument_end = argument_base + argument_count as usize;
+            let args = &(**registers)[argument_base..argument_end];
+            if args.iter().any(Value::is_unset) {
+                for offset in 0..crate::bytecode::Reg::from(argument_count) {
+                    let register = function_register + 1 + offset;
+                    if registers[register as usize].is_unset() {
+                        vm_read(registers, register, number_of_locals)?;
+                    }
+                }
             }
-            PlainClassShape::StopIterationLayout => {
-                instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
-            }
-            PlainClassShape::AllocationOnly
-            | PlainClassShape::PythonInit { .. }
-            | PlainClassShape::NativeInit { .. }
-            | PlainClassShape::NativeInitFast { .. }
-            | PlainClassShape::NativeNew { .. } => {
-                unreachable!("construct_planned_exception_from_regs requires an exception plan")
+            match &plan.shape {
+                PlainClassShape::BaseLayoutException => {
+                    instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
+                }
+                PlainClassShape::StopIterationLayout => {
+                    instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
+                }
+                PlainClassShape::AllocationOnly
+                | PlainClassShape::PythonInit { .. }
+                | PlainClassShape::NativeInit { .. }
+                | PlainClassShape::NativeInitFast { .. }
+                | PlainClassShape::NativeNew { .. } => {
+                    unreachable!("construct_planned_exception_from_regs requires an exception plan")
+                }
             }
         };
         if pending {

@@ -159,8 +159,8 @@ impl Drop for Value {
 }
 
 /// Destroy the `Opaque` payload of a dying `OpaqueSlot`, routing uniquely
-/// owned `Dict` (#3589) and non-finalizable `PyInstance` (#4146) bodies into
-/// their bounded per-thread pools.
+/// owned `Dict` (#3589), `Bytes` (#4166), and non-finalizable `PyInstance`
+/// (#4146) bodies into their bounded per-thread pools.
 ///
 /// Runs *after* [`notify_opaque_slot_dropping`], so any finalizable instance
 /// queued for `__del__` already has `Rc::strong_count >= 2` and bypasses
@@ -181,6 +181,26 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
                 }
             };
             pool_dict_recycle(body);
+            return;
+        }
+        Opaque::Bytes(rc)
+            if Rc::strong_count(rc) == 1
+                && Rc::weak_count(rc) == 0
+                && unsafe { (*slot_ptr).weak.get() == 1 } =>
+        {
+            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
+            // observe `(*slot_ptr).value` again; `rc` is uniquely owned
+            // (`strong == 1, weak == 0`) and no `WeakOpaqueSlot` exists
+            // (`slot.weak == 1`), so moving `rc` out transfers sole ownership
+            // to `pool_bytes_recycle` with zero aliasing and stable `id()`
+            // while alive (#4166).
+            let body = unsafe {
+                match std::ptr::read(opaque_ptr) {
+                    Opaque::Bytes(rc) => rc,
+                    _ => unreachable!(),
+                }
+            };
+            crate::pool::pool_bytes_recycle(body);
             return;
         }
         Opaque::PyInstance(rc)

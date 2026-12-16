@@ -1,3 +1,85 @@
+/// Lazy per-GIL-group cache of the 256 1-byte `bytes([i])` singletons (#4166).
+///
+/// Each byte slot is allocated at most once on first use and owned by this
+/// table until the owning GIL group / thread exits, so `b"a" is bytes([97])`
+/// holds (including across Python `threading.Thread` workers), startup pays
+/// zero eager allocation, and 1-byte singletons never enter `POOL_BYTES`.
+struct SingleByteCache([Cell<u64>; 256]);
+
+impl SingleByteCache {
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| Cell::new(UNSET_BITS)))
+    }
+
+    #[inline]
+    fn get(&self, byte: u8) -> Value {
+        let bits = self.0[byte as usize].get();
+        if bits != UNSET_BITS {
+            // SAFETY: `bits` is a live `TAG_OPAQUE` `Value` owned by this
+            // cache slot (`strong >= 1`). Cloning bumps `strong` without
+            // consuming the table's reference.
+            let cached = std::mem::ManuallyDrop::new(Value::from_bits(bits));
+            return (*cached).clone();
+        }
+        self.init_cold(byte)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_cold(&self, byte: u8) -> Value {
+        let val = Value::opaque(Opaque::Bytes(Rc::new(vec![byte])));
+        let bits = val.0;
+        // Transfer ownership of the initial `strong = 1` reference to the table.
+        std::mem::forget(val);
+        self.0[byte as usize].set(bits);
+        let cached = std::mem::ManuallyDrop::new(Value::from_bits(bits));
+        (*cached).clone()
+    }
+}
+
+impl Drop for SingleByteCache {
+    fn drop(&mut self) {
+        for cell in &self.0 {
+            let bits = cell.replace(UNSET_BITS);
+            if bits != UNSET_BITS {
+                drop(Value::from_bits(bits));
+            }
+        }
+    }
+}
+
+// Thread-local / GIL-local justification:
+// (a) Why `gil_local!`: `EMPTY_BYTES` and `SINGLE_BYTE_CACHE` hold `!Send`
+//     immutable `bytes` singletons that must be identical across Python
+//     threads sharing one GIL (`b"" is bytes()`, `b"a" is bytes([97])`).
+// (b) Multi-interpreter / multi-threaded impact: Python threads under one GIL
+//     share the immutable singletons; independent interpreters on separate OS
+//     threads own isolated tables freed cleanly on exit.
+crate::gil_local! {
+    /// Immutable empty-bytes singleton (`b""`), matching CPython `b"" is bytes()` (#4166).
+    static EMPTY_BYTES: Value = Value::opaque(Opaque::Bytes(Rc::new(Vec::new())));
+
+    /// Lazy cache of the 256 1-byte `bytes([i])` singletons (#4166).
+    static SINGLE_BYTE_CACHE: SingleByteCache = SingleByteCache::new();
+}
+
+// Thread-local justification:
+// (a) Why `thread_local!`: Non-owning raw-bits mirrors of this OS thread's
+//     home `EMPTY_TUPLE` and `EMPTY_BYTES` singletons, guarded by pointer
+//     equality against `peek_active_tls()` so single-threaded callers skip
+//     `GilLocalKey`'s `<dyn Any>::downcast_ref` check.
+// (b) Multi-interpreter / multi-threaded impact: Only populated when
+//     `ACTIVE_TLS == HOME_TLS`; `HotTlsOwner::drop` clears `ACTIVE_TLS` before
+//     dropping slots (zero dangling pointers, zero ABA), and worker threads
+//     under `GilTlsGuard` seamlessly fall back to `EMPTY_TUPLE`/`EMPTY_BYTES`.
+thread_local! {
+    static HOME_EMPTY_TUPLE: Cell<(*const crate::gil_tls::HotTlsState, u64)> =
+        const { Cell::new((std::ptr::null(), UNSET_BITS)) };
+
+    static HOME_EMPTY_BYTES: Cell<(*const crate::gil_tls::HotTlsState, u64)> =
+        const { Cell::new((std::ptr::null(), UNSET_BITS)) };
+}
+
 impl Value {
     // ── Container, function, class, and opaque object constructors ───────────
 
@@ -102,6 +184,62 @@ impl Value {
         Value::from_bits(encode_nanbox_heap_pointer(TAG_LIST_BITS, raw))
     }
 
+    /// Return the shared empty tuple singleton `()` (`() is ()` is `True`).
+    ///
+    /// Fast path for the thread's own home TLS skips `GilLocalKey`'s dynamic
+    /// `Any::downcast_ref` check with one pointer compare and one non-atomic
+    /// `Rc` strong-count increment (#4166).
+    #[inline]
+    pub fn empty_tuple() -> Self {
+        let (cached_tls, bits) = HOME_EMPTY_TUPLE
+            .try_with(Cell::get)
+            .unwrap_or((std::ptr::null(), UNSET_BITS));
+        if let Some(active) = crate::gil_tls::peek_active_tls()
+            && std::ptr::eq(active, cached_tls)
+        {
+            let v = Value::from_bits(bits);
+            // SAFETY: `active == cached_tls` proves this thread's `HOME_TLS`
+            // is active and has not entered `HotTlsOwner::drop` (which clears
+            // `ACTIVE_TLS` before dropping `EMPTY_TUPLE`), so `bits` points to
+            // the live `EMPTY_TUPLE` `Rc<TupleInner>` with `strong >= 1`.
+            unsafe {
+                Rc::increment_strong_count(v.tuple_inner_ptr());
+            }
+            return v;
+        }
+        Self::empty_tuple_slow(cached_tls.is_null())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn empty_tuple_slow(uninitialized: bool) -> Self {
+        match EMPTY_TUPLE.try_with(|t| t.clone()) {
+            Ok(val) => {
+                if uninitialized && let Some(active) = crate::gil_tls::peek_active_tls() {
+                    let home = crate::gil_tls::home_tls_owner();
+                    if std::ptr::eq(active as *const _, home.as_ptr()) {
+                        let _ = HOME_EMPTY_TUPLE.try_with(|c| c.set((active as *const _, val.0)));
+                    } else {
+                        // Worker thread under another interpreter's `GilTlsGuard`:
+                        // mark non-null with a never-matching sentinel so future
+                        // calls skip `home_tls_owner()`.
+                        let sentinel =
+                            std::ptr::without_provenance::<crate::gil_tls::HotTlsState>(1);
+                        let _ = HOME_EMPTY_TUPLE.try_with(|c| c.set((sentinel, UNSET_BITS)));
+                    }
+                }
+                val
+            }
+            Err(_) => {
+                let inner = Rc::new(TupleInner {
+                    items: Vec::new(),
+                    obj_id: next_obj_id(),
+                });
+                unsafe { Self::tuple_from_rc(inner) }
+            }
+        }
+    }
+
     pub fn tuple(mut v: Vec<Value>) -> Self {
         // Small-tuple fast path (#281): route 1- to 3-element tuples through
         // `Opaque::SmallTuple1/2/3` so the backing `Vec<Value>` heap allocation
@@ -112,7 +250,7 @@ impl Value {
                 // Empty tuple: share one immutable singleton, so `() is ()` is
                 // True (CPython parity, where `()` is a singleton) and an empty
                 // `*args` collection costs no allocation.
-                EMPTY_TUPLE.with(|t| t.clone())
+                Self::empty_tuple()
             }
             1 => {
                 let a = v.pop().unwrap();
@@ -216,7 +354,7 @@ impl Value {
     /// `SmallTuple1/2/3` representation.  Used to pack a callee's `*args`.
     pub fn tuple_from_slice(items: &[Value]) -> Self {
         match items {
-            [] => EMPTY_TUPLE.with(|t| t.clone()),
+            [] => Self::empty_tuple(),
             [a] => Value::opaque(Opaque::SmallTuple1 {
                 items: [a.clone()],
                 obj_id: next_obj_id(),
@@ -395,8 +533,112 @@ impl Value {
         Value::opaque(Opaque::Set(s))
     }
 
+    /// Return the shared empty `bytes` singleton `b""` (`b"" is bytes()` is
+    /// `True`, #4166).
+    #[inline]
+    pub fn bytes_empty() -> Self {
+        let (cached_tls, bits) = HOME_EMPTY_BYTES
+            .try_with(Cell::get)
+            .unwrap_or((std::ptr::null(), UNSET_BITS));
+        if let Some(active) = crate::gil_tls::peek_active_tls()
+            && std::ptr::eq(active, cached_tls)
+        {
+            // SAFETY: `active == cached_tls` proves `HOME_TLS` is active and
+            // owns the live `EMPTY_BYTES` `TAG_OPAQUE` value (`strong >= 1`).
+            let cached = std::mem::ManuallyDrop::new(Value::from_bits(bits));
+            return (*cached).clone();
+        }
+        Self::bytes_empty_slow(cached_tls.is_null())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bytes_empty_slow(uninitialized: bool) -> Self {
+        match EMPTY_BYTES.try_with(|b| b.clone()) {
+            Ok(val) => {
+                if uninitialized && let Some(active) = crate::gil_tls::peek_active_tls() {
+                    let home = crate::gil_tls::home_tls_owner();
+                    if std::ptr::eq(active as *const _, home.as_ptr()) {
+                        let _ = HOME_EMPTY_BYTES.try_with(|c| c.set((active as *const _, val.0)));
+                    } else {
+                        let sentinel =
+                            std::ptr::without_provenance::<crate::gil_tls::HotTlsState>(1);
+                        let _ = HOME_EMPTY_BYTES.try_with(|c| c.set((sentinel, UNSET_BITS)));
+                    }
+                }
+                val
+            }
+            Err(_) => Value::opaque(Opaque::Bytes(Rc::new(Vec::new()))),
+        }
+    }
+
+    /// Return the shared 1-byte `bytes([byte])` singleton (`b"a" is
+    /// bytes([97])` is `True`, #4166).
+    #[inline]
+    pub fn bytes_single(byte: u8) -> Self {
+        SINGLE_BYTE_CACHE
+            .try_with(|cache| cache.get(byte))
+            .unwrap_or_else(|_| Value::opaque(Opaque::Bytes(Rc::new(vec![byte]))))
+    }
+
+    /// Construct a `bytes` Value from an owned `Vec<u8>`.
+    ///
+    /// Lengths 0 and 1 return the shared empty / 1-byte singletons (CPython
+    /// 3.12 parity). Short buffers (`2..=POOL_BYTES_MAX_CAP`) reuse a parked
+    /// `Rc<Vec<u8>>` shell from `POOL_BYTES` when available (#4166).
+    #[inline]
     pub fn bytes(b: Vec<u8>) -> Self {
-        Value::opaque(Opaque::Bytes(Rc::new(b)))
+        match b.len() {
+            0 => Self::bytes_empty(),
+            1 => Self::bytes_single(b[0]),
+            len if len <= crate::pool::POOL_BYTES_MAX_CAP => {
+                let rc = match crate::pool::pool_bytes_take() {
+                    Some(mut rc) => {
+                        let slot =
+                            Rc::get_mut(&mut rc).expect("recycled bytes shell is uniquely owned");
+                        *slot = b;
+                        rc
+                    }
+                    None => Rc::new(b),
+                };
+                Value::opaque(Opaque::Bytes(rc))
+            }
+            _ => Value::opaque(Opaque::Bytes(Rc::new(b))),
+        }
+    }
+
+    /// Construct a `bytes` Value directly from a byte slice without an
+    /// intermediate `Vec<u8>` heap allocation (#4166).
+    ///
+    /// - Lengths 0 and 1 return the shared empty / 1-byte singletons.
+    /// - Lengths `2..=POOL_BYTES_MAX_CAP` reuse a parked `Rc<Vec<u8>>` and its
+    ///   retained buffer from `POOL_BYTES` (0 heap allocations on pool hit).
+    /// - Larger slices allocate directly without touching `POOL_BYTES`.
+    #[inline]
+    pub fn bytes_from_slice(slice: &[u8]) -> Self {
+        match slice.len() {
+            0 => Self::bytes_empty(),
+            1 => Self::bytes_single(slice[0]),
+            len if len <= crate::pool::POOL_BYTES_MAX_CAP => {
+                let rc = match crate::pool::pool_bytes_take() {
+                    Some(mut rc) => {
+                        let buf =
+                            Rc::get_mut(&mut rc).expect("recycled bytes shell is uniquely owned");
+                        debug_assert!(buf.is_empty());
+                        if buf.capacity() < len {
+                            let target =
+                                len.next_power_of_two().min(crate::pool::POOL_BYTES_MAX_CAP);
+                            buf.reserve_exact(target);
+                        }
+                        buf.extend_from_slice(slice);
+                        rc
+                    }
+                    None => Rc::new(slice.to_vec()),
+                };
+                Value::opaque(Opaque::Bytes(rc))
+            }
+            _ => Value::opaque(Opaque::Bytes(Rc::new(slice.to_vec()))),
+        }
     }
 
     pub fn complex(re: f64, im: f64) -> Self {
@@ -605,6 +847,105 @@ impl Value {
 
     /// Allocate a GC-tracked `BaseException`-layout `PyInstance` (`args`,
     /// `__traceback__ = None`), reusing a pre-keyed shell from
+    /// `POOL_INSTANCE_EXC` without touching TLS slot keys on pool hit (#4166).
+    #[inline]
+    pub fn py_instance_exc_base_pooled(
+        class: Rc<RefCell<PyClass>>,
+        args: Value,
+        min_slot_cap: usize,
+    ) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_exc() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled exc instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                inst.attrs.init_recycled_exc_base_fast(args, min_slot_cap);
+                rc
+            }
+            None => Self::alloc_exc_base_cold(class, args, min_slot_cap),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_exc_base_cold(
+        class: Rc<RefCell<PyClass>>,
+        args: Value,
+        min_slot_cap: usize,
+    ) -> Rc<RefCell<PyInstance>> {
+        let args_key = crate::intern_attr_key("args");
+        let tb_key = crate::intern_attr_key("__traceback__");
+        Rc::new(RefCell::new(PyInstance {
+            class,
+            attrs: InstanceAttrs::from_native_slots(
+                [(args_key, args), (tb_key, Value::none())],
+                min_slot_cap,
+            ),
+        }))
+    }
+
+    /// Allocate a GC-tracked `StopIteration`-layout `PyInstance` (`args`,
+    /// `__traceback__ = None`, `value`), reusing a pre-keyed 3-slot shell from
+    /// `POOL_INSTANCE_STOP_ITER` without touching TLS slot keys or pushing
+    /// `"value"` on pool hit (#4166).
+    #[inline]
+    pub fn py_instance_exc_stop_iter_pooled(
+        class: Rc<RefCell<PyClass>>,
+        args: Value,
+        value: Value,
+    ) -> (Self, bool) {
+        let instance = match crate::pool::pool_instance_take_stop_iter() {
+            Some(mut rc) => {
+                let inst = Rc::get_mut(&mut rc)
+                    .expect("recycled stop_iter instance is uniquely owned")
+                    .get_mut();
+                inst.class = class;
+                inst.attrs.init_recycled_exc_stop_iter_fast(args, value);
+                rc
+            }
+            None => Self::alloc_exc_stop_iter_cold(class, args, value),
+        };
+        let pending = crate::gc_registry::gc_track_returns_pending(&instance);
+        (Value::py_instance(instance), pending)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_exc_stop_iter_cold(
+        class: Rc<RefCell<PyClass>>,
+        args: Value,
+        value: Value,
+    ) -> Rc<RefCell<PyInstance>> {
+        let value_key = crate::intern_attr_key("value");
+        if let Some(mut rc) = crate::pool::pool_instance_take_exc() {
+            let inst = Rc::get_mut(&mut rc)
+                .expect("recycled exc instance is uniquely owned")
+                .get_mut();
+            inst.class = class;
+            inst.attrs.init_recycled_exc_base_fast(args, 3);
+            inst.attrs.push_recycled_exc_slot(value_key, value);
+            return rc;
+        }
+        let args_key = crate::intern_attr_key("args");
+        let tb_key = crate::intern_attr_key("__traceback__");
+        Rc::new(RefCell::new(PyInstance {
+            class,
+            attrs: InstanceAttrs::from_native_slots(
+                [
+                    (args_key, args),
+                    (tb_key, Value::none()),
+                    (value_key, value),
+                ],
+                3,
+            ),
+        }))
+    }
+
+    /// Allocate a GC-tracked `BaseException`-layout `PyInstance` (`args`,
+    /// `__traceback__ = None`), reusing a pre-keyed shell from
     /// `POOL_INSTANCE_EXC` when available (#4146).
     #[inline]
     pub fn py_instance_exc_base_tracked(
@@ -641,7 +982,7 @@ impl Value {
 
     /// Allocate a GC-tracked `StopIteration`-layout `PyInstance` (`args`,
     /// `__traceback__ = None`, `value`), reusing a pre-keyed shell from
-    /// `POOL_INSTANCE_EXC` when available (#4146).
+    /// `POOL_INSTANCE_STOP_ITER` / `POOL_INSTANCE_EXC` when available (#4146, #4166).
     #[inline]
     pub fn py_instance_exc_stop_iter_tracked(
         class: Rc<RefCell<PyClass>>,
@@ -651,27 +992,37 @@ impl Value {
         args: Value,
         value: Value,
     ) -> (Self, bool) {
-        let instance = match crate::pool::pool_instance_take_exc() {
+        let instance = match crate::pool::pool_instance_take_stop_iter() {
             Some(mut rc) => {
                 let inst = Rc::get_mut(&mut rc)
-                    .expect("recycled exc instance is uniquely owned")
+                    .expect("recycled stop_iter instance is uniquely owned")
                     .get_mut();
                 inst.class = class;
-                inst.attrs
-                    .init_recycled_exc_stop_iter(args_key, tb_key, value_key, args, value);
+                inst.attrs.init_recycled_exc_stop_iter_fast(args, value);
                 rc
             }
-            None => Rc::new(RefCell::new(PyInstance {
-                class,
-                attrs: InstanceAttrs::from_native_slots(
-                    [
-                        (Rc::clone(args_key), args),
-                        (Rc::clone(tb_key), Value::none()),
-                        (Rc::clone(value_key), value),
-                    ],
-                    3,
-                ),
-            })),
+            None => match crate::pool::pool_instance_take_exc() {
+                Some(mut rc) => {
+                    let inst = Rc::get_mut(&mut rc)
+                        .expect("recycled exc instance is uniquely owned")
+                        .get_mut();
+                    inst.class = class;
+                    inst.attrs
+                        .init_recycled_exc_stop_iter(args_key, tb_key, value_key, args, value);
+                    rc
+                }
+                None => Rc::new(RefCell::new(PyInstance {
+                    class,
+                    attrs: InstanceAttrs::from_native_slots(
+                        [
+                            (Rc::clone(args_key), args),
+                            (Rc::clone(tb_key), Value::none()),
+                            (Rc::clone(value_key), value),
+                        ],
+                        3,
+                    ),
+                })),
+            },
         };
         let pending = crate::gc_registry::gc_track_returns_pending(&instance);
         (Value::py_instance(instance), pending)

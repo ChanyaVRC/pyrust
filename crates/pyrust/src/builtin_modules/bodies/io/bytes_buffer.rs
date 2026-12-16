@@ -128,6 +128,111 @@ impl BytesIoState {
     }
 }
 
+/// Bounded number of reset `InlineOpsCell<BytesIoState>` shells parked per
+/// thread (#4166).
+const POOL_BYTESIO_STATE_CAP: usize = 16;
+
+/// Maximum `Vec<u8>` buffer capacity retained inside a parked `BytesIoState`
+/// so large streams never pin memory in `POOL_BYTESIO_STATE` (#4166).
+const POOL_BYTESIO_MAX_BUF_CAP: usize = 1024;
+
+// Thread-local justification:
+// (a) Why `thread_local!`: Parked `InlineOpsCell<BytesIoState>` cells hold
+//     emptied scratch buffers (`Inline(empty vec), pos = 0, closed = false`)
+//     with no Python-observable state, reused purely as an allocator
+//     optimization on the `BytesIO()` constructor hot path.
+// (b) Multi-interpreter / multi-threaded impact: Interpreters on one thread
+//     safely share the bounded scratch pool; each OS thread owns an
+//     independent pool drained cleanly on exit.
+thread_local! {
+    static POOL_BYTESIO_STATE: RefCell<Vec<InlineOpsStateRc>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn pool_bytesio_state_take() -> Option<InlineOpsStateRc> {
+    POOL_BYTESIO_STATE
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+#[inline(never)]
+fn bytesio_recycle_storage(state: InlineOpsStateRc) {
+    debug_assert!(is_ops(state.ops));
+    debug_assert_eq!(Rc::strong_count(&state), 1);
+    debug_assert_eq!(Rc::weak_count(&state), 0);
+    // SAFETY: `bytesio_recycle_storage` is only registered on private
+    // `BYTESIO_STATE_OPS`, which is only ever paired with `BytesIoState`.
+    let reusable = match unsafe { state.cell_unchecked::<BytesIoState>() }.try_borrow_mut() {
+        Ok(mut st) => match &mut st.backing {
+            BytesBacking::Inline(vec) if vec.capacity() <= POOL_BYTESIO_MAX_BUF_CAP => {
+                vec.clear();
+                st.pos = 0;
+                st.closed = false;
+                true
+            }
+            // Never retain exported `Shared` buffers (`memoryview`) or
+            // oversized buffers (`cap > 1024`).
+            BytesBacking::Inline(_) | BytesBacking::Shared { .. } => false,
+        },
+        Err(_) => false,
+    };
+    if !reusable {
+        return;
+    }
+    let _ = POOL_BYTESIO_STATE.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_BYTESIO_STATE_CAP
+        {
+            pool.push(state);
+        }
+    });
+}
+
+#[inline]
+fn alloc_state_from_slice(initial: &[u8]) -> InlineOpsStateRc {
+    if initial.len() <= POOL_BYTESIO_MAX_BUF_CAP
+        && let Some(cell) = pool_bytesio_state_take()
+    {
+        if !initial.is_empty() {
+            // SAFETY: `POOL_BYTESIO_STATE` only parks cells tagged with private
+            // `BYTESIO_STATE_OPS` (`BytesIoState`), already reset to
+            // `Inline(empty), pos = 0, closed = false`.
+            let mut st = unsafe { cell.cell_unchecked::<BytesIoState>() }.borrow_mut();
+            if let BytesBacking::Inline(vec) = &mut st.backing {
+                vec.extend_from_slice(initial);
+            }
+        }
+        return cell;
+    }
+    Rc::new(InlineOpsCell::new(
+        &BYTESIO_STATE_OPS,
+        BytesIoState::new(initial.to_vec()),
+    ))
+}
+
+#[inline]
+fn alloc_state_from_vec(initial: Vec<u8>) -> InlineOpsStateRc {
+    if initial.is_empty() {
+        return alloc_state_from_slice(&[]);
+    }
+    if initial.capacity() <= POOL_BYTESIO_MAX_BUF_CAP
+        && let Some(cell) = pool_bytesio_state_take()
+    {
+        {
+            // SAFETY: `POOL_BYTESIO_STATE` only parks reset `BytesIoState` cells.
+            let mut st = unsafe { cell.cell_unchecked::<BytesIoState>() }.borrow_mut();
+            st.backing = BytesBacking::Inline(initial);
+        }
+        return cell;
+    }
+    Rc::new(InlineOpsCell::new(
+        &BYTESIO_STATE_OPS,
+        BytesIoState::new(initial),
+    ))
+}
+
 static BYTESIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     is_internal_storage: true,
     copy_storage: Some(bytesio_copy_storage),
@@ -135,6 +240,7 @@ static BYTESIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     loop_step_next_name: Some(super::__pyfn_BytesIO____next___NAME),
     gc_traverse: None,
     gc_clear: None,
+    recycle: Some(bytesio_recycle_storage),
 };
 
 #[inline]
@@ -177,7 +283,7 @@ fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
             } else {
                 let rest = &buffer[start..];
                 let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                Some((Value::bytes(rest[..count].to_vec()), start + count))
+                Some((Value::bytes_from_slice(&rest[..count]), start + count))
             }
         }
         BytesBacking::Shared { buf, .. } => {
@@ -191,7 +297,7 @@ fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
             } else {
                 let rest = &buffer[start..];
                 let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                Some((Value::bytes(rest[..count].to_vec()), start + count))
+                Some((Value::bytes_from_slice(&rest[..count]), start + count))
             }
         }
     };
@@ -268,13 +374,17 @@ fn try_with_state<R>(
 }
 
 #[inline]
-pub(super) fn initialize(inst: &Rc<RefCell<PyInstance>>, initial: Vec<u8>) {
-    let cell: InlineOpsStateRc = Rc::new(InlineOpsCell::new(
-        &BYTESIO_STATE_OPS,
-        BytesIoState::new(initial),
-    ));
+pub(super) fn initialize_from_slice(inst: &Rc<RefCell<PyInstance>>, initial: &[u8]) {
+    let cell = alloc_state_from_slice(initial);
     let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
-    drop(replaced);
+    replaced.recycle_or_drop();
+}
+
+#[inline]
+pub(super) fn initialize(inst: &Rc<RefCell<PyInstance>>, initial: Vec<u8>) {
+    let cell = alloc_state_from_vec(initial);
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    replaced.recycle_or_drop();
 }
 
 pub(super) fn check_resizable(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
@@ -303,19 +413,20 @@ pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
                 BytesIoState::new_closed(),
             ));
             let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
-            drop(replaced);
+            replaced.recycle_or_drop();
             Ok(())
         }
     }
 }
 
-/// Full copy of the buffer; only `getvalue()` needs this.
-pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Vec<u8>> {
+/// Full copy of the buffer as a `bytes` `Value`; only `getvalue()` /
+/// `__getstate__()` need this.
+pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Value> {
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
         }
-        Ok(st.backing.clone_bytes())
+        Ok(st.backing.with_slice(Value::bytes_from_slice))
     })?
 }
 
@@ -337,7 +448,7 @@ pub(super) fn read(
     inst: &Rc<RefCell<PyInstance>>,
     size: Option<usize>,
     fn_name: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Value> {
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
@@ -350,7 +461,7 @@ pub(super) fn read(
                 None => total,
                 Some(size) => start.saturating_add(size).min(total),
             };
-            (buffer[start..end].to_vec(), total, end)
+            (Value::bytes_from_slice(&buffer[start..end]), total, end)
         });
         advance_cursor(st, position, total, end);
         Ok(result)
@@ -361,7 +472,7 @@ pub(super) fn read_line(
     inst: &Rc<RefCell<PyInstance>>,
     size_limit: Option<usize>,
     fn_name: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Value> {
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
@@ -374,7 +485,11 @@ pub(super) fn read_line(
             let window_len = size_limit.map_or(available, |limit| limit.min(available));
             let window = &buffer[start..start + window_len];
             let count = memchr::memchr(b'\n', window).map_or(window_len, |index| index + 1);
-            (buffer[start..start + count].to_vec(), total, start + count)
+            (
+                Value::bytes_from_slice(&buffer[start..start + count]),
+                total,
+                start + count,
+            )
         });
         advance_cursor(st, position, total, end);
         Ok(result)
@@ -389,7 +504,7 @@ pub(super) fn read_lines(
     inst: &Rc<RefCell<PyInstance>>,
     hint: i64,
     fn_name: &str,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Vec<Value>> {
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
@@ -413,11 +528,11 @@ pub(super) fn read_lines(
                 let mut line_start = 0usize;
                 for nl in memchr::memchr_iter(b'\n', remaining) {
                     let line_end = nl + 1;
-                    lines.push(remaining[line_start..line_end].to_vec());
+                    lines.push(Value::bytes_from_slice(&remaining[line_start..line_end]));
                     line_start = line_end;
                 }
                 if line_start < remaining.len() {
-                    lines.push(remaining[line_start..].to_vec());
+                    lines.push(Value::bytes_from_slice(&remaining[line_start..]));
                 }
                 return (lines, total, total);
             }
@@ -427,7 +542,7 @@ pub(super) fn read_lines(
             while consumed < remaining.len() {
                 let rest = &remaining[consumed..];
                 let line_len = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                lines.push(rest[..line_len].to_vec());
+                lines.push(Value::bytes_from_slice(&rest[..line_len]));
                 consumed += line_len;
                 if i64::try_from(consumed).unwrap_or(i64::MAX) >= hint {
                     break;
@@ -598,7 +713,7 @@ pub(super) fn read_into(
     })
 }
 
-pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Option<Value>> {
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
@@ -612,7 +727,7 @@ pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result
             }
             let rest = &buffer[start..];
             let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-            Some((rest[..count].to_vec(), start + count))
+            Some((Value::bytes_from_slice(&rest[..count]), start + count))
         });
         match next {
             Some((line, end)) => {
@@ -626,9 +741,19 @@ pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result
 
 #[cfg(test)]
 mod loop_step_tests {
-    use super::BYTESIO_STATE_OPS;
+    use super::{
+        BYTESIO_STATE_OPS, POOL_BYTESIO_MAX_BUF_CAP, POOL_BYTESIO_STATE, POOL_BYTESIO_STATE_CAP,
+        alloc_state_from_slice, buffer_handle, bytesio_recycle_storage, close, contents,
+        initialize_from_slice, seek, write,
+    };
     use crate::interpreter::Interpreter;
-    use crate::value::ValueKind;
+    use crate::value::{PyClass, Value, ValueKind};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn pool_len() -> usize {
+        POOL_BYTESIO_STATE.with(|pool| pool.borrow().len())
+    }
 
     #[test]
     fn loop_step_names_the_wired_bytesio_next() {
@@ -645,5 +770,70 @@ mod loop_step_tests {
         };
         assert_eq!(Some(name), BYTESIO_STATE_OPS.loop_step_next_name);
         assert!(BYTESIO_STATE_OPS.loop_step.is_some());
+    }
+
+    #[test]
+    fn bytesio_state_pool_recycles_inline_skips_shared_and_oversized() {
+        std::thread::spawn(|| {
+            assert_eq!(pool_len(), 0);
+            let cls = Rc::new(RefCell::new(PyClass::new(
+                "BytesIO",
+                "BytesIO",
+                None,
+                indexmap::IndexMap::new(),
+            )));
+
+            // 1. Inline small buffer recycles with pos/closed/data reset.
+            let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc = bio.as_py_instance_rc().unwrap();
+            initialize_from_slice(rc, b"hello");
+            write(rc, b" world").unwrap();
+            seek(rc, 3, 0, "seek").unwrap();
+            close(rc).unwrap();
+            drop(bio);
+            assert_eq!(pool_len(), 1);
+
+            let (bio2, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc2 = bio2.as_py_instance_rc().unwrap();
+            initialize_from_slice(rc2, b"");
+            assert_eq!(pool_len(), 0);
+            let val2 = contents(rc2, "getvalue").unwrap();
+            let ValueKind::Bytes(bytes2) = val2.kind() else {
+                panic!("expected bytes");
+            };
+            assert_eq!(bytes2.as_slice(), b"");
+            assert_eq!(seek(rc2, 0, 1, "tell").unwrap(), 0);
+            drop(bio2);
+            assert_eq!(pool_len(), 1);
+
+            // 2. Promoted Shared (memoryview getbuffer) must NEVER park.
+            let (bio_shared, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc_s = bio_shared.as_py_instance_rc().unwrap();
+            initialize_from_slice(rc_s, b"abc");
+            assert_eq!(pool_len(), 0);
+            let _buf = buffer_handle(rc_s, "getbuffer").unwrap();
+            drop(_buf);
+            drop(bio_shared);
+            assert_eq!(pool_len(), 0);
+
+            // 3. Oversized buffer (> 1024 B) must NEVER park.
+            let (bio_big, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc_b = bio_big.as_py_instance_rc().unwrap();
+            let big_data = vec![b'z'; POOL_BYTESIO_MAX_BUF_CAP + 64];
+            initialize_from_slice(rc_b, &big_data);
+            drop(bio_big);
+            assert_eq!(pool_len(), 0);
+
+            // 4. Capacity bound (16) is strictly enforced.
+            let cells: Vec<_> = (0..POOL_BYTESIO_STATE_CAP + 5)
+                .map(|_| alloc_state_from_slice(b"ab"))
+                .collect();
+            for cell in cells {
+                bytesio_recycle_storage(cell);
+            }
+            assert_eq!(pool_len(), POOL_BYTESIO_STATE_CAP);
+        })
+        .join()
+        .expect("bytesio state pool test thread");
     }
 }
