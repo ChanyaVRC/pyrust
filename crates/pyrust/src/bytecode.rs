@@ -12,6 +12,8 @@ mod code;
 mod function;
 pub(crate) mod insn_meta;
 mod instruction;
+#[cfg(any(debug_assertions, test))]
+pub(crate) mod validate;
 
 pub use cache::{
     AttrCacheEntry, KW_SLOT_VARKW, KwCallCacheEntry, KwCallExArgsCache, KwCallExSimpleCache,
@@ -63,6 +65,11 @@ mod ownership_tests {
             "insn_meta",
             include_str!("bytecode/insn_meta.rs"),
             "pub(crate) struct InsnEffects",
+        ),
+        (
+            "validate",
+            include_str!("bytecode/validate.rs"),
+            "pub(crate) fn validate_bytecode_invariants",
         ),
         (
             "code",

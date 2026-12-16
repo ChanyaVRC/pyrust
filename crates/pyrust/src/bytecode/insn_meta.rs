@@ -917,6 +917,677 @@ pub(crate) fn set_desc_idx(insn: &mut Insn, new_idx: DescIdx) -> bool {
     )
 }
 
+/// Verify that any descriptor index carried by `insn` is within `descs` and
+/// references the matching [`InsnDesc`] variant.
+///
+/// Exhaustive over all [`Insn`] variants so descriptor-backed opcodes cannot
+/// drift silently.
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn check_insn_desc(insn: &Insn, descs: &[InsnDesc]) -> Result<(), String> {
+    macro_rules! expect_desc {
+        ($idx:expr, $variant:path, $label:literal) => {{
+            let idx = *$idx as usize;
+            let Some(desc) = descs.get(idx) else {
+                return Err(format!(
+                    "descriptor index {idx} out of bounds (descs.len() == {}) for {}",
+                    descs.len(),
+                    $label
+                ));
+            };
+            if !matches!(desc, $variant(_)) {
+                return Err(format!(
+                    "descriptor index {idx} has wrong variant for {} (expected {})",
+                    $label, $label
+                ));
+            }
+            Ok(())
+        }};
+    }
+
+    match insn {
+        Insn::JumpIfIterNotIntRangeExact(idx, _) => {
+            expect_desc!(idx, InsnDesc::IntRangeExactGuard, "IntRangeExactGuard")
+        }
+        Insn::CallInlineBinOp(idx, _) => {
+            expect_desc!(idx, InsnDesc::CallInlineBinOp, "CallInlineBinOp")
+        }
+        Insn::CallMethodExpanded(idx) => {
+            expect_desc!(idx, InsnDesc::CallMethodExpanded, "CallMethodExpanded")
+        }
+        Insn::CallExArgs(idx) => expect_desc!(idx, InsnDesc::CallExArgs, "CallExArgs"),
+        Insn::CallMethodKw(idx) => expect_desc!(idx, InsnDesc::CallMethodKw, "CallMethodKw"),
+        Insn::CallSuperMethod(idx) => {
+            expect_desc!(idx, InsnDesc::CallSuperMethod, "CallSuperMethod")
+        }
+        Insn::MatchClassPositional(idx) => {
+            expect_desc!(idx, InsnDesc::MatchClassPositional, "MatchClassPositional")
+        }
+        Insn::MakeFunction(idx) => expect_desc!(idx, InsnDesc::MakeFunction, "MakeFunction"),
+        Insn::MatchExceptStar(idx, _) => {
+            expect_desc!(idx, InsnDesc::MatchExceptStar, "MatchExceptStar")
+        }
+        Insn::MakeClass(idx) => expect_desc!(idx, InsnDesc::MakeClass, "MakeClass"),
+        Insn::ListExtendCall(idx) => {
+            expect_desc!(idx, InsnDesc::ListExtendCall, "ListExtendCall")
+        }
+        Insn::DictMergeKwCall(idx) => {
+            expect_desc!(idx, InsnDesc::DictMergeKwCall, "DictMergeKwCall")
+        }
+        Insn::SetItemKwCall(idx) => expect_desc!(idx, InsnDesc::SetItemKwCall, "SetItemKwCall"),
+        Insn::BuildConstKeyDict { template_idx, .. } => {
+            expect_desc!(template_idx, InsnDesc::ConstKeyDict, "ConstKeyDict")
+        }
+
+        Insn::LoadConst(..)
+        | Insn::LoadGlobal(..)
+        | Insn::LoadClassName(..)
+        | Insn::StoreGlobal(..)
+        | Insn::LoadCell(..)
+        | Insn::StoreCell(..)
+        | Insn::DeleteCell(..)
+        | Insn::LoadClassDeref(..)
+        | Insn::LoadNone(..)
+        | Insn::Move(..)
+        | Insn::BinOp(..)
+        | Insn::BinOpInPlace(..)
+        | Insn::BinOpConst(..)
+        | Insn::BinOpImm(..)
+        | Insn::UnaryOp(..)
+        | Insn::MatchSeqExcluded(..)
+        | Insn::MatchMapping(..)
+        | Insn::GetAttr(..)
+        | Insn::GetAttrForWith(..)
+        | Insn::LoadSpecialForWith { .. }
+        | Insn::SetAttr(..)
+        | Insn::DeleteAttr(..)
+        | Insn::GetItem(..)
+        | Insn::GetItemSeqIntOrExit(..)
+        | Insn::GetSlice(..)
+        | Insn::SetItem(..)
+        | Insn::DeleteItem(..)
+        | Insn::DeleteName(..)
+        | Insn::PushTypeParamEnv
+        | Insn::PopTypeParamEnv
+        | Insn::DeleteLocal(..)
+        | Insn::Jump(..)
+        | Insn::JumpIfFalse(..)
+        | Insn::JumpIfTrue(..)
+        | Insn::CmpJumpIfFalse(..)
+        | Insn::CmpJumpIfTrue(..)
+        | Insn::CmpJumpIfFalseConst(..)
+        | Insn::CmpJumpIfTrueConst(..)
+        | Insn::JumpIfNotInt(..)
+        | Insn::JumpIfNotSeq(..)
+        | Insn::CountCmpJumpTrue(..)
+        | Insn::CountCmpJumpFalse(..)
+        | Insn::JumpIfIterNotIntRange(..)
+        | Insn::JumpIfIterNotIndexedSeq(..)
+        | Insn::JumpIfIterNotPairCursor(..)
+        | Insn::JumpIfIterNotEnumerate(..)
+        | Insn::JumpIfNotBuiltinLen(..)
+        | Insn::LenSeqOrExit(..)
+        | Insn::Call(..)
+        | Insn::CallMemo(..)
+        | Insn::CallMethod { .. }
+        | Insn::CallKw { .. }
+        | Insn::LoadSuperMethod { .. }
+        | Insn::CallSpecialForWith { .. }
+        | Insn::Return(..)
+        | Insn::ReturnNone
+        | Insn::BuildList(..)
+        | Insn::BuildListReserve(..)
+        | Insn::BuildDictReserve(..)
+        | Insn::BuildTuple(..)
+        | Insn::BuildString(..)
+        | Insn::FormatValue(..)
+        | Insn::FormatValueSpec(..)
+        | Insn::BuildSlice(..)
+        | Insn::BuildDict(..)
+        | Insn::Unpack(..)
+        | Insn::UnpackEx { .. }
+        | Insn::GetIter(..)
+        | Insn::ForIter(..)
+        | Insn::ForIterBack(..)
+        | Insn::ForIterBackInt(..)
+        | Insn::CheckLocal(..)
+        | Insn::RaiseAssert(..)
+        | Insn::RaiseValue(..)
+        | Insn::RaiseFrom(..)
+        | Insn::RaiseReRaise
+        | Insn::RaiseExceptStarResidual(..)
+        | Insn::ImportModule(..)
+        | Insn::ImportFromAttr(..)
+        | Insn::ImportStar(..)
+        | Insn::SetupExcept(..)
+        | Insn::PopExcept
+        | Insn::LoadExc(..)
+        | Insn::LoadExcTraceback(..)
+        | Insn::MatchExcept(..)
+        | Insn::EndExcept
+        | Insn::PushExcContext(..)
+        | Insn::PopExcContext
+        | Insn::MakeTypeVar(..)
+        | Insn::SetTypeVarAttr(..)
+        | Insn::MakeTypeAlias(..)
+        | Insn::PrintExpr(..)
+        | Insn::SetAdd(..)
+        | Insn::SumStep(..)
+        | Insn::ListAppend(..)
+        | Insn::ListExtend(..)
+        | Insn::DictUpdate(..)
+        | Insn::Yield { .. }
+        | Insn::YieldFrom { .. }
+        | Insn::GetAwaitable(..)
+        | Insn::RecordClassStore(..)
+        | Insn::RecordClassDel(..)
+        | Insn::Concat { .. }
+        | Insn::SyncModuleGlobal(..)
+        | Insn::DeleteModuleGlobal(..)
+        | Insn::TypeIsGlobal { .. }
+        | Insn::TypeIsGlobalJump { .. }
+        | Insn::CallGlobalUnary { .. }
+        | Insn::IsInstanceGlobal { .. } => Ok(()),
+    }
+}
+
+/// Visit every `names`-pool index directly carried on `insn` (not in `descs`).
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_insn_name_idx(insn: &Insn, mut f: impl FnMut(u16)) {
+    match insn {
+        Insn::LoadGlobal(_, idx)
+        | Insn::LoadClassName(_, _, idx)
+        | Insn::StoreGlobal(idx, _)
+        | Insn::GetAttr(_, _, idx)
+        | Insn::GetAttrForWith(_, _, idx, _)
+        | Insn::LoadSpecialForWith { name_idx: idx, .. }
+        | Insn::SetAttr(_, idx, _)
+        | Insn::DeleteAttr(_, idx)
+        | Insn::DeleteName(idx)
+        | Insn::DeleteLocal(_, idx, _)
+        | Insn::CallMethod { name_idx: idx, .. }
+        | Insn::LoadSuperMethod { name_idx: idx, .. }
+        | Insn::CheckLocal(_, idx)
+        | Insn::ImportModule(_, idx)
+        | Insn::ImportFromAttr(_, _, idx)
+        | Insn::SetTypeVarAttr(_, idx, _)
+        | Insn::SyncModuleGlobal(_, idx)
+        | Insn::DeleteModuleGlobal(idx)
+        | Insn::CallGlobalUnary { name_idx: idx, .. } => f(*idx),
+
+        Insn::TypeIsGlobal {
+            type_name_idx,
+            target_name_idx,
+            ..
+        }
+        | Insn::TypeIsGlobalJump {
+            type_name_idx,
+            target_name_idx,
+            ..
+        } => {
+            f(*type_name_idx);
+            f(*target_name_idx);
+        }
+
+        Insn::IsInstanceGlobal {
+            fn_name_idx,
+            t0_idx,
+            t1_idx,
+            ..
+        } => {
+            f(*fn_name_idx);
+            f(*t0_idx);
+            if *t1_idx != u16::MAX {
+                f(*t1_idx);
+            }
+        }
+
+        Insn::LoadConst(..)
+        | Insn::LoadCell(..)
+        | Insn::StoreCell(..)
+        | Insn::DeleteCell(..)
+        | Insn::LoadClassDeref(..)
+        | Insn::LoadNone(..)
+        | Insn::Move(..)
+        | Insn::BinOp(..)
+        | Insn::BinOpInPlace(..)
+        | Insn::BinOpConst(..)
+        | Insn::BinOpImm(..)
+        | Insn::UnaryOp(..)
+        | Insn::MatchSeqExcluded(..)
+        | Insn::MatchMapping(..)
+        | Insn::GetItem(..)
+        | Insn::GetItemSeqIntOrExit(..)
+        | Insn::GetSlice(..)
+        | Insn::SetItem(..)
+        | Insn::DeleteItem(..)
+        | Insn::PushTypeParamEnv
+        | Insn::PopTypeParamEnv
+        | Insn::Jump(..)
+        | Insn::JumpIfFalse(..)
+        | Insn::JumpIfTrue(..)
+        | Insn::CmpJumpIfFalse(..)
+        | Insn::CmpJumpIfTrue(..)
+        | Insn::CmpJumpIfFalseConst(..)
+        | Insn::CmpJumpIfTrueConst(..)
+        | Insn::JumpIfNotInt(..)
+        | Insn::JumpIfNotSeq(..)
+        | Insn::CountCmpJumpTrue(..)
+        | Insn::CountCmpJumpFalse(..)
+        | Insn::JumpIfIterNotIntRange(..)
+        | Insn::JumpIfIterNotIndexedSeq(..)
+        | Insn::JumpIfIterNotPairCursor(..)
+        | Insn::JumpIfIterNotEnumerate(..)
+        | Insn::JumpIfIterNotIntRangeExact(..)
+        | Insn::JumpIfNotBuiltinLen(..)
+        | Insn::LenSeqOrExit(..)
+        | Insn::CallInlineBinOp(..)
+        | Insn::Call(..)
+        | Insn::CallMemo(..)
+        | Insn::CallMethodExpanded(..)
+        | Insn::CallKw { .. }
+        | Insn::CallExArgs(..)
+        | Insn::CallMethodKw(..)
+        | Insn::CallSuperMethod(..)
+        | Insn::CallSpecialForWith { .. }
+        | Insn::Return(..)
+        | Insn::ReturnNone
+        | Insn::BuildList(..)
+        | Insn::BuildListReserve(..)
+        | Insn::BuildDictReserve(..)
+        | Insn::BuildTuple(..)
+        | Insn::BuildString(..)
+        | Insn::FormatValue(..)
+        | Insn::FormatValueSpec(..)
+        | Insn::BuildSlice(..)
+        | Insn::BuildDict(..)
+        | Insn::Unpack(..)
+        | Insn::UnpackEx { .. }
+        | Insn::GetIter(..)
+        | Insn::ForIter(..)
+        | Insn::ForIterBack(..)
+        | Insn::ForIterBackInt(..)
+        | Insn::RaiseAssert(..)
+        | Insn::RaiseValue(..)
+        | Insn::RaiseFrom(..)
+        | Insn::RaiseReRaise
+        | Insn::RaiseExceptStarResidual(..)
+        | Insn::MatchClassPositional(..)
+        | Insn::MakeFunction(..)
+        | Insn::ImportStar(..)
+        | Insn::SetupExcept(..)
+        | Insn::PopExcept
+        | Insn::LoadExc(..)
+        | Insn::LoadExcTraceback(..)
+        | Insn::MatchExcept(..)
+        | Insn::MatchExceptStar(..)
+        | Insn::EndExcept
+        | Insn::PushExcContext(..)
+        | Insn::PopExcContext
+        | Insn::MakeClass(..)
+        | Insn::MakeTypeVar(..)
+        | Insn::MakeTypeAlias(..)
+        | Insn::PrintExpr(..)
+        | Insn::SetAdd(..)
+        | Insn::SumStep(..)
+        | Insn::ListAppend(..)
+        | Insn::ListExtend(..)
+        | Insn::ListExtendCall(..)
+        | Insn::DictUpdate(..)
+        | Insn::DictMergeKwCall(..)
+        | Insn::SetItemKwCall(..)
+        | Insn::Yield { .. }
+        | Insn::YieldFrom { .. }
+        | Insn::GetAwaitable(..)
+        | Insn::RecordClassStore(..)
+        | Insn::RecordClassDel(..)
+        | Insn::Concat { .. }
+        | Insn::BuildConstKeyDict { .. } => {}
+    }
+}
+
+/// Visit every `names`-pool index carried on a side-table [`InsnDesc`].
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_desc_name_idx(desc: &InsnDesc, mut f: impl FnMut(u16)) {
+    match desc {
+        InsnDesc::CallMethodExpanded(d) => f(d.name_idx),
+        InsnDesc::CallMethodKw(d) => f(d.name_idx),
+        InsnDesc::CallSuperMethod(d) => f(d.name_idx),
+        InsnDesc::MakeClass(d) => f(d.name_idx),
+        InsnDesc::ListExtendCall(d) => {
+            if let KwCallName::Method { name_idx, .. } = d.name {
+                f(name_idx);
+            }
+        }
+        InsnDesc::DictMergeKwCall(d) => {
+            if let KwCallName::Method { name_idx, .. } = d.name {
+                f(name_idx);
+            }
+        }
+        InsnDesc::SetItemKwCall(d) => {
+            if let KwCallName::Method { name_idx, .. } = d.name {
+                f(name_idx);
+            }
+        }
+        InsnDesc::IntRangeExactGuard(_)
+        | InsnDesc::CallInlineBinOp(_)
+        | InsnDesc::CallExArgs(_)
+        | InsnDesc::MatchClassPositional(_)
+        | InsnDesc::MakeFunction(_)
+        | InsnDesc::MatchExceptStar(_)
+        | InsnDesc::ConstKeyDict(_) => {}
+    }
+}
+
+/// Visit every `cell_slots` index carried on `insn`.
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_insn_cell_idx(insn: &Insn, mut f: impl FnMut(u16)) {
+    match insn {
+        Insn::LoadCell(_, idx)
+        | Insn::StoreCell(idx, _)
+        | Insn::DeleteCell(idx, _)
+        | Insn::LoadClassDeref(_, idx) => f(*idx),
+
+        Insn::LoadConst(..)
+        | Insn::LoadGlobal(..)
+        | Insn::LoadClassName(..)
+        | Insn::StoreGlobal(..)
+        | Insn::LoadNone(..)
+        | Insn::Move(..)
+        | Insn::BinOp(..)
+        | Insn::BinOpInPlace(..)
+        | Insn::BinOpConst(..)
+        | Insn::BinOpImm(..)
+        | Insn::UnaryOp(..)
+        | Insn::MatchSeqExcluded(..)
+        | Insn::MatchMapping(..)
+        | Insn::GetAttr(..)
+        | Insn::GetAttrForWith(..)
+        | Insn::LoadSpecialForWith { .. }
+        | Insn::SetAttr(..)
+        | Insn::DeleteAttr(..)
+        | Insn::GetItem(..)
+        | Insn::GetItemSeqIntOrExit(..)
+        | Insn::GetSlice(..)
+        | Insn::SetItem(..)
+        | Insn::DeleteItem(..)
+        | Insn::DeleteName(..)
+        | Insn::PushTypeParamEnv
+        | Insn::PopTypeParamEnv
+        | Insn::DeleteLocal(..)
+        | Insn::Jump(..)
+        | Insn::JumpIfFalse(..)
+        | Insn::JumpIfTrue(..)
+        | Insn::CmpJumpIfFalse(..)
+        | Insn::CmpJumpIfTrue(..)
+        | Insn::CmpJumpIfFalseConst(..)
+        | Insn::CmpJumpIfTrueConst(..)
+        | Insn::JumpIfNotInt(..)
+        | Insn::JumpIfNotSeq(..)
+        | Insn::CountCmpJumpTrue(..)
+        | Insn::CountCmpJumpFalse(..)
+        | Insn::JumpIfIterNotIntRange(..)
+        | Insn::JumpIfIterNotIndexedSeq(..)
+        | Insn::JumpIfIterNotPairCursor(..)
+        | Insn::JumpIfIterNotEnumerate(..)
+        | Insn::JumpIfIterNotIntRangeExact(..)
+        | Insn::JumpIfNotBuiltinLen(..)
+        | Insn::LenSeqOrExit(..)
+        | Insn::CallInlineBinOp(..)
+        | Insn::Call(..)
+        | Insn::CallMemo(..)
+        | Insn::CallMethod { .. }
+        | Insn::CallMethodExpanded(..)
+        | Insn::CallKw { .. }
+        | Insn::CallExArgs(..)
+        | Insn::CallMethodKw(..)
+        | Insn::LoadSuperMethod { .. }
+        | Insn::CallSuperMethod(..)
+        | Insn::CallSpecialForWith { .. }
+        | Insn::Return(..)
+        | Insn::ReturnNone
+        | Insn::BuildList(..)
+        | Insn::BuildListReserve(..)
+        | Insn::BuildDictReserve(..)
+        | Insn::BuildTuple(..)
+        | Insn::BuildString(..)
+        | Insn::FormatValue(..)
+        | Insn::FormatValueSpec(..)
+        | Insn::BuildSlice(..)
+        | Insn::BuildDict(..)
+        | Insn::Unpack(..)
+        | Insn::UnpackEx { .. }
+        | Insn::GetIter(..)
+        | Insn::ForIter(..)
+        | Insn::ForIterBack(..)
+        | Insn::ForIterBackInt(..)
+        | Insn::CheckLocal(..)
+        | Insn::RaiseAssert(..)
+        | Insn::RaiseValue(..)
+        | Insn::RaiseFrom(..)
+        | Insn::RaiseReRaise
+        | Insn::RaiseExceptStarResidual(..)
+        | Insn::MatchClassPositional(..)
+        | Insn::MakeFunction(..)
+        | Insn::ImportModule(..)
+        | Insn::ImportFromAttr(..)
+        | Insn::ImportStar(..)
+        | Insn::SetupExcept(..)
+        | Insn::PopExcept
+        | Insn::LoadExc(..)
+        | Insn::LoadExcTraceback(..)
+        | Insn::MatchExcept(..)
+        | Insn::MatchExceptStar(..)
+        | Insn::EndExcept
+        | Insn::PushExcContext(..)
+        | Insn::PopExcContext
+        | Insn::MakeClass(..)
+        | Insn::MakeTypeVar(..)
+        | Insn::SetTypeVarAttr(..)
+        | Insn::MakeTypeAlias(..)
+        | Insn::PrintExpr(..)
+        | Insn::SetAdd(..)
+        | Insn::SumStep(..)
+        | Insn::ListAppend(..)
+        | Insn::ListExtend(..)
+        | Insn::ListExtendCall(..)
+        | Insn::DictUpdate(..)
+        | Insn::DictMergeKwCall(..)
+        | Insn::SetItemKwCall(..)
+        | Insn::Yield { .. }
+        | Insn::YieldFrom { .. }
+        | Insn::GetAwaitable(..)
+        | Insn::RecordClassStore(..)
+        | Insn::RecordClassDel(..)
+        | Insn::Concat { .. }
+        | Insn::SyncModuleGlobal(..)
+        | Insn::DeleteModuleGlobal(..)
+        | Insn::TypeIsGlobal { .. }
+        | Insn::TypeIsGlobalJump { .. }
+        | Insn::BuildConstKeyDict { .. }
+        | Insn::CallGlobalUnary { .. }
+        | Insn::IsInstanceGlobal { .. } => {}
+    }
+}
+
+/// Visit every iterator slot index directly carried on `insn` (not in `descs`).
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_insn_iter_slot(insn: &Insn, mut f: impl FnMut(u8)) {
+    match insn {
+        Insn::GetIter(slot, _)
+        | Insn::ForIter(_, slot, _)
+        | Insn::ForIterBack(_, slot, _)
+        | Insn::ForIterBackInt(_, slot, _)
+        | Insn::JumpIfIterNotIntRange(slot, _)
+        | Insn::JumpIfIterNotIndexedSeq(slot, _)
+        | Insn::JumpIfIterNotPairCursor(slot, _)
+        | Insn::JumpIfIterNotEnumerate(slot, _) => f(*slot),
+
+        Insn::LoadConst(..)
+        | Insn::LoadGlobal(..)
+        | Insn::LoadClassName(..)
+        | Insn::StoreGlobal(..)
+        | Insn::LoadCell(..)
+        | Insn::StoreCell(..)
+        | Insn::DeleteCell(..)
+        | Insn::LoadClassDeref(..)
+        | Insn::LoadNone(..)
+        | Insn::Move(..)
+        | Insn::BinOp(..)
+        | Insn::BinOpInPlace(..)
+        | Insn::BinOpConst(..)
+        | Insn::BinOpImm(..)
+        | Insn::UnaryOp(..)
+        | Insn::MatchSeqExcluded(..)
+        | Insn::MatchMapping(..)
+        | Insn::GetAttr(..)
+        | Insn::GetAttrForWith(..)
+        | Insn::LoadSpecialForWith { .. }
+        | Insn::SetAttr(..)
+        | Insn::DeleteAttr(..)
+        | Insn::GetItem(..)
+        | Insn::GetItemSeqIntOrExit(..)
+        | Insn::GetSlice(..)
+        | Insn::SetItem(..)
+        | Insn::DeleteItem(..)
+        | Insn::DeleteName(..)
+        | Insn::PushTypeParamEnv
+        | Insn::PopTypeParamEnv
+        | Insn::DeleteLocal(..)
+        | Insn::Jump(..)
+        | Insn::JumpIfFalse(..)
+        | Insn::JumpIfTrue(..)
+        | Insn::CmpJumpIfFalse(..)
+        | Insn::CmpJumpIfTrue(..)
+        | Insn::CmpJumpIfFalseConst(..)
+        | Insn::CmpJumpIfTrueConst(..)
+        | Insn::JumpIfNotInt(..)
+        | Insn::JumpIfNotSeq(..)
+        | Insn::CountCmpJumpTrue(..)
+        | Insn::CountCmpJumpFalse(..)
+        | Insn::JumpIfIterNotIntRangeExact(..)
+        | Insn::JumpIfNotBuiltinLen(..)
+        | Insn::LenSeqOrExit(..)
+        | Insn::CallInlineBinOp(..)
+        | Insn::Call(..)
+        | Insn::CallMemo(..)
+        | Insn::CallMethod { .. }
+        | Insn::CallMethodExpanded(..)
+        | Insn::CallKw { .. }
+        | Insn::CallExArgs(..)
+        | Insn::CallMethodKw(..)
+        | Insn::LoadSuperMethod { .. }
+        | Insn::CallSuperMethod(..)
+        | Insn::CallSpecialForWith { .. }
+        | Insn::Return(..)
+        | Insn::ReturnNone
+        | Insn::BuildList(..)
+        | Insn::BuildListReserve(..)
+        | Insn::BuildDictReserve(..)
+        | Insn::BuildTuple(..)
+        | Insn::BuildString(..)
+        | Insn::FormatValue(..)
+        | Insn::FormatValueSpec(..)
+        | Insn::BuildSlice(..)
+        | Insn::BuildDict(..)
+        | Insn::Unpack(..)
+        | Insn::UnpackEx { .. }
+        | Insn::CheckLocal(..)
+        | Insn::RaiseAssert(..)
+        | Insn::RaiseValue(..)
+        | Insn::RaiseFrom(..)
+        | Insn::RaiseReRaise
+        | Insn::RaiseExceptStarResidual(..)
+        | Insn::MatchClassPositional(..)
+        | Insn::MakeFunction(..)
+        | Insn::ImportModule(..)
+        | Insn::ImportFromAttr(..)
+        | Insn::ImportStar(..)
+        | Insn::SetupExcept(..)
+        | Insn::PopExcept
+        | Insn::LoadExc(..)
+        | Insn::LoadExcTraceback(..)
+        | Insn::MatchExcept(..)
+        | Insn::MatchExceptStar(..)
+        | Insn::EndExcept
+        | Insn::PushExcContext(..)
+        | Insn::PopExcContext
+        | Insn::MakeClass(..)
+        | Insn::MakeTypeVar(..)
+        | Insn::SetTypeVarAttr(..)
+        | Insn::MakeTypeAlias(..)
+        | Insn::PrintExpr(..)
+        | Insn::SetAdd(..)
+        | Insn::SumStep(..)
+        | Insn::ListAppend(..)
+        | Insn::ListExtend(..)
+        | Insn::ListExtendCall(..)
+        | Insn::DictUpdate(..)
+        | Insn::DictMergeKwCall(..)
+        | Insn::SetItemKwCall(..)
+        | Insn::Yield { .. }
+        | Insn::YieldFrom { .. }
+        | Insn::GetAwaitable(..)
+        | Insn::RecordClassStore(..)
+        | Insn::RecordClassDel(..)
+        | Insn::Concat { .. }
+        | Insn::SyncModuleGlobal(..)
+        | Insn::DeleteModuleGlobal(..)
+        | Insn::TypeIsGlobal { .. }
+        | Insn::TypeIsGlobalJump { .. }
+        | Insn::BuildConstKeyDict { .. }
+        | Insn::CallGlobalUnary { .. }
+        | Insn::IsInstanceGlobal { .. } => {}
+    }
+}
+
+/// Visit every iterator slot index carried on a side-table [`InsnDesc`].
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_desc_iter_slot(desc: &InsnDesc, mut f: impl FnMut(u8)) {
+    match desc {
+        InsnDesc::IntRangeExactGuard(g) => f(g.slot),
+        InsnDesc::CallInlineBinOp(_)
+        | InsnDesc::CallMethodExpanded(_)
+        | InsnDesc::CallExArgs(_)
+        | InsnDesc::CallMethodKw(_)
+        | InsnDesc::CallSuperMethod(_)
+        | InsnDesc::MatchClassPositional(_)
+        | InsnDesc::MakeFunction(_)
+        | InsnDesc::MatchExceptStar(_)
+        | InsnDesc::MakeClass(_)
+        | InsnDesc::ListExtendCall(_)
+        | InsnDesc::DictMergeKwCall(_)
+        | InsnDesc::SetItemKwCall(_)
+        | InsnDesc::ConstKeyDict(_) => {}
+    }
+}
+
+/// Visit every `fn_protos` index carried on a side-table [`InsnDesc`].
+#[inline]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(crate) fn for_each_desc_proto_idx(desc: &InsnDesc, mut f: impl FnMut(u16)) {
+    match desc {
+        InsnDesc::MakeFunction(d) => f(d.proto_idx),
+        InsnDesc::MakeClass(d) => f(d.proto_idx),
+        InsnDesc::CallInlineBinOp(d) => f(d.proto),
+        InsnDesc::IntRangeExactGuard(_)
+        | InsnDesc::CallMethodExpanded(_)
+        | InsnDesc::CallExArgs(_)
+        | InsnDesc::CallMethodKw(_)
+        | InsnDesc::CallSuperMethod(_)
+        | InsnDesc::MatchClassPositional(_)
+        | InsnDesc::MatchExceptStar(_)
+        | InsnDesc::ListExtendCall(_)
+        | InsnDesc::DictMergeKwCall(_)
+        | InsnDesc::SetItemKwCall(_)
+        | InsnDesc::ConstKeyDict(_) => {}
+    }
+}
+
 /// Exhaustive single-source-of-truth dispatch for direct constant-pool indices
 /// carried on both `&Insn` and `&mut Insn`.
 macro_rules! dispatch_insn_const_idx {
